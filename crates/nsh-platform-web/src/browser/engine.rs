@@ -55,6 +55,7 @@ impl Host for Runtime {
         *self.host.borrow_mut() = Some(services.host);
         *self.wake.borrow_mut() = Some(services.wake);
         self.timers.set_clock(services.clock);
+        *self.layout.borrow_mut() = services.layout;
         self.set_environment(&services.environment);
         Ok(())
     }

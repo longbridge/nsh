@@ -4387,26 +4387,37 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// [`Core::commit`] without counting it.
-    fn commit_items(&mut self) -> Option<MountBatch> {
+    /// Lays out what the applied ops changed, in the middle of a turn, for
+    /// a synchronous measurement (`ref.measureNow()`): the commit's rounds
+    /// run (render, text, layout, lists), and the mount items they make
+    /// stay for the turn's [`Core::commit`], which returns them with its
+    /// own as one batch. What the turn's commit settles waits for it, as if
+    /// this had not run: the layout animation (it animates all of the
+    /// turn's frames), the commands (async measures answer with the turn's
+    /// layout; scrolls, focus) and the commit's downloads, answers and
+    /// pacing. A view laid out here reports its layout (`onLayout`) here,
+    /// and again in the turn's commit if it moves again.
+    pub fn lay_out_now(&mut self) {
+        // As a commit does: the children a bulk unmount left detached go
+        // before the layout, and the containers' widths count from here.
         self.flush_detached_all();
-        // The last round's events were dispatched: a geometry no one took
-        // is stale (its node went).
-        self.geometries.clear();
-        // The downloads' file work and deadlines: their events and
-        // commands go out with this commit.
-        self.poll_downloads();
-        // JS has handled the events taken before this commit and its ops
-        // are applied: what waited for that sees the app's props, and what
-        // it changes renders with them.
-        if self.components.executor.has_due_answers() {
-            self.run_answers();
-        }
-        self.pace_commit();
-        self.sync_quit_requests();
         for c in &mut self.containers {
             c.seen.clear();
         }
+        let commands = std::mem::take(&mut self.commands);
+        let animation = self.layout_animation.take();
+        self.settle_rounds();
+        // Commands the rounds made (a press's focus) follow the turn's.
+        let made = std::mem::replace(&mut self.commands, commands);
+        self.commands.extend(made);
+        if animation.is_some() {
+            self.layout_animation = animation;
+        }
+    }
+
+    /// The commit's rounds: one, then more while the components' own lists
+    /// bind cells, watched scroll views move, or lists change length.
+    fn settle_rounds(&mut self) {
         self.commit_round();
         // The components' own lists bind the cells the layout asked for
         // here, and lay out again (JS's lists ask JS, through the engine);
@@ -4433,6 +4444,29 @@ impl<M: TextEngine> Core<M> {
             }
             self.commit_round();
         }
+    }
+
+    /// [`Core::commit`] without counting it.
+    fn commit_items(&mut self) -> Option<MountBatch> {
+        self.flush_detached_all();
+        // The last round's events were dispatched: a geometry no one took
+        // is stale (its node went).
+        self.geometries.clear();
+        // The downloads' file work and deadlines: their events and
+        // commands go out with this commit.
+        self.poll_downloads();
+        // JS has handled the events taken before this commit and its ops
+        // are applied: what waited for that sees the app's props, and what
+        // it changes renders with them.
+        if self.components.executor.has_due_answers() {
+            self.run_answers();
+        }
+        self.pace_commit();
+        self.sync_quit_requests();
+        for c in &mut self.containers {
+            c.seen.clear();
+        }
+        self.settle_rounds();
         if !self.outer_asked.is_empty() {
             self.send_outer_scrolls();
         }

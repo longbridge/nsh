@@ -306,6 +306,12 @@ expect Selected all: no
 # Selecting all of a selectable view is no error.
 tap id:select-all
 expect Selected all: yes
+# core-measure-now
+tap id:case-core-measure-now
+expect Read: none
+# Measured in the press's turn: the grown view and the view it made.
+tap id:grow
+expect Read: 80 140
 # core-ref
 tap id:case-core-ref
 # The signal and the function got their node when the views were made.

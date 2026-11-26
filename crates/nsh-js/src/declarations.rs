@@ -287,6 +287,7 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "clearSelection",
             "selectAll",
             "measure",
+            "measureNow",
             "reveal",
             "animateLayout",
         ],

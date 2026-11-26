@@ -14,6 +14,7 @@ import CoreList from "./core-list";
 import CoreListAnchor from "./core-list-anchor";
 import CoreListInitialEnd from "./core-list-initial-end";
 import CoreListPosition from "./core-list-position";
+import CoreMeasureNow from "./core-measure-now";
 import CoreMotion from "./core-motion";
 import CoreOffscreenCanvas from "./core-offscreen-canvas";
 import CoreOverlay from "./core-overlay";
@@ -49,6 +50,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-list-initial-end": CoreListInitialEnd,
   "core-motion": CoreMotion,
   "core-offscreen-canvas": CoreOffscreenCanvas,
+  "core-measure-now": CoreMeasureNow,
   "core-overlay": CoreOverlay,
   "core-primitives": CorePrimitives,
   "core-reactive": CoreReactive,

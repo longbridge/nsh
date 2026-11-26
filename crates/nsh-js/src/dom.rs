@@ -612,6 +612,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         ),
     ),
     (
+        "measureNow",
+        0,
+        decl!("(): { bounds: Bounds; pagePosition: Point } | null"),
+        decl!(
+            "What `measure()` resolves to, now: this turn's changes so far are laid out first (text, layout, lists), as a browser lays out when a script reads a box. For code that must place something by a view's size before the turn ends, such as a popup that measures itself in the same task that shows it; `measure()` otherwise, which costs no extra layout. The frames this layout makes show with the turn's own changes, as one batch, and the turn's async measurements, scrolls and layout animation still apply to all of them. A view laid out here reports `onLayout` now, and again at the end of the turn if it moves again. Not seen: list rows JS has not rendered yet, and writes inside a `batch()` still running. `null` when the view is not in the tree, or when called outside the engine's handling of an event, timer or callback."
+        ),
+    ),
+    (
         "measureScrollPosition",
         0,
         decl!("(): Promise<{ index: number; offset: number } | null>"),
@@ -734,6 +742,9 @@ unsafe extern "C" fn node_method(
     };
     if name == "measure" {
         return crate::components::measure(cx, id);
+    }
+    if name == "measureNow" {
+        return crate::components::measure_now(cx, id);
     }
     if name == "measureScrollPosition" {
         return crate::components::measure_scroll_position(cx, id);

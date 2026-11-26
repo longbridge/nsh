@@ -48,8 +48,9 @@ pub struct Measurement {
 }
 
 impl Measurement {
-    /// The JS object `ref.measure()` resolves to.
-    pub(crate) fn to_json(self) -> JsonValue {
+    /// The JS object `ref.measure()` resolves to (and `ref.measureNow()`
+    /// returns).
+    pub fn to_json(self) -> JsonValue {
         serde_json::json!({
             "bounds": {
                 "origin": { "x": self.frame.origin.x.0, "y": self.frame.origin.y.0 },

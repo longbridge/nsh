@@ -434,6 +434,8 @@ view()
 
 It resolves once the changes made so far are laid out: in Rust to a `Measurement` (`frame`, the frame in the parent as the layout handler reports it, and `page`, the top left corner), in TSX to `{ bounds, pagePosition }`. The corner is in the surface, or in the dialog the view is in, the same coordinates as touches' page positions. The offsets of the scroll views and lists around it are taken into account as the content shows with that layout: for a list, or the scroll view around a `viewport="parent"` list, an instant scroll sent with the same update counts at once, while an animated one counts as the platform reports its progress. Transforms (animations included) are not taken into account. It resolves to `None` / `null` for a view that is not on screen.
 
+In TSX, `measureNow()` returns the same object at once: the changes made so far in this task are laid out first, as a browser lays out when a script reads an element's box. Use it when something has to be placed by a view's size before the task ends, such as a popup that measures itself right after it is shown; otherwise prefer `measure()`, which adds no layout. What that layout changes is shown with the rest of the task's changes, and the task's `measure()` calls and layout animations still apply to all of them. It returns `null` for a view that is not on screen, and when it runs outside an event, timer or callback the app handles.
+
 ## The responder system
 
 When your code has to own a touch sequence (finger drawing, a custom slider, a gesture the native recognizers do not offer), use the gesture responder system. One view at a time is the **responder** and receives the moves; views negotiate who that is.

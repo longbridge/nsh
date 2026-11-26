@@ -27860,6 +27860,85 @@ fn an_absolute_view_leaving_a_hidden_absolute_block_lays_out() {
 /// `measure` gives the frame in the parent and the position in the root
 /// view, minus the offsets of the scroll views around.
 #[test]
+fn lays_out_now_for_a_synchronous_measure() {
+    use crate::element::{JsEvent, json_host};
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(30.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // A turn: the view grows, then an async measure and a layout animation
+    // are asked for before JS measures synchronously.
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(80.0))]),
+            Op::Command {
+                id: 2,
+                command: Command::Measure { call: 7 },
+            },
+            Op::Command {
+                id: ROOT_ID,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(crate::LayoutTransition::new(
+                        crate::LayoutCurve::EaseInEaseOut,
+                        200.0,
+                    )),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    c.lay_out_now();
+    assert_eq!(c.measure(2).unwrap().frame.size.height, px(80.0));
+    let mut events = Vec::new();
+    c.take_events(&mut events);
+    assert!(
+        !events.iter().any(|e| matches!(e, JsEvent::Reply { .. })),
+        "the async measure answers with the turn's layout"
+    );
+    // Later in the turn the view grows again: the turn's commit returns
+    // what both layouts changed, as one batch the animation leads.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("height", StyleValue::Number(120.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert!(matches!(batch.items[0], MountItem::LayoutAnimation(_)));
+    let heights: Vec<f32> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Frame { id: 2, frame } => Some(frame.size.height.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(heights, [80.0, 120.0]);
+    events.clear();
+    c.take_events(&mut events);
+    let answer = events
+        .into_iter()
+        .find_map(|e| match e {
+            JsEvent::Reply { call: 7, result } => json_host::result(result).unwrap(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answer["bounds"]["size"]["height"], 120.0);
+}
+
+#[test]
 fn measures_in_root_coordinates() {
     let mut c = core();
     apply(

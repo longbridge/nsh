@@ -99,6 +99,9 @@ pub(crate) struct Shared {
     pub(crate) measurer: RefCell<Option<TextMeasurer>>,
     /// Lays one line out for `measureText`'s font extent.
     pub(crate) line_measurer: RefCell<Option<LineExtentMeasurer>>,
+    /// Applies the queued ops, lays them out and measures a node for
+    /// `ref.measureNow()` (the engine's).
+    pub(crate) layout_measurer: RefCell<Option<LayoutMeasurer>>,
     /// The VM's limits.
     pub(crate) limits: Limits,
     /// Why the VM was stopped (out of memory, over a quota): no JS runs
@@ -109,6 +112,26 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Moves the queued ops to `out`, then the releases JS queued.
+    pub(crate) fn take_ops(&self, out: &mut Vec<Op>) {
+        let mut ops = self.ops.borrow_mut();
+        if out.is_empty() {
+            std::mem::swap(out, &mut ops);
+        } else {
+            out.append(&mut ops);
+        }
+        drop(ops);
+        let mut releases = self.releases.borrow_mut();
+        out.extend(releases.drain(..).map(|id| Op::Release { id }));
+        drop(releases);
+        out.extend(
+            self.animation_releases
+                .borrow_mut()
+                .drain(..)
+                .map(Op::Animation),
+        );
+    }
+
     /// Stops the VM for `reason` (the first reason wins).
     pub(crate) fn stop(&self, reason: String) {
         self.fatal.borrow_mut().get_or_insert(reason);
@@ -118,6 +141,12 @@ impl Shared {
 /// Measures the width of one line of `text` in `font`, in points.
 pub type TextMeasurer =
     Box<dyn Fn(&nsh_core::canvas::CanvasFont, &str) -> nsh_core::geometry::Points>;
+
+/// Applies `ops` (what JS queued, in order), lays the result out and
+/// measures node `id`, for `ref.measureNow()`; `ops` back, still to queue,
+/// when the engine cannot lay out now.
+pub type LayoutMeasurer =
+    Box<dyn Fn(Vec<Op>, nsh_core::NodeId) -> Result<Option<nsh_core::Measurement>, Vec<Op>>>;
 
 /// Lays one line of `text` in `font` out: the font's ascent and descent on
 /// it, in points.
@@ -352,6 +381,11 @@ impl Host {
     /// `fontBoundingBoxDescent` lay the line out with (without it they are 0).
     pub fn set_line_extent_measurer(&mut self, measurer: LineExtentMeasurer) {
         *self.shared.line_measurer.borrow_mut() = Some(measurer);
+    }
+
+    /// Sets what `ref.measureNow()` lays out and measures with.
+    pub fn set_layout_measurer(&mut self, measurer: LayoutMeasurer) {
+        *self.shared.layout_measurer.borrow_mut() = Some(measurer);
     }
 
     /// Sets the handler for uncaught exceptions (in event handlers, timers and
@@ -744,23 +778,7 @@ impl Host {
 
     /// Moves the ops committed by JS since the last call into `out`.
     pub fn take_ops(&self, out: &mut Vec<Op>) {
-        let mut ops = self.shared.ops.borrow_mut();
-        if out.is_empty() {
-            std::mem::swap(out, &mut ops);
-        } else {
-            out.append(&mut ops);
-        }
-        drop(ops);
-        let mut releases = self.shared.releases.borrow_mut();
-        out.extend(releases.drain(..).map(|id| Op::Release { id }));
-        drop(releases);
-        out.extend(
-            self.shared
-                .animation_releases
-                .borrow_mut()
-                .drain(..)
-                .map(Op::Animation),
-        );
+        self.shared.take_ops(out);
     }
 
     /// Sets native system permissions and the app-specific trusted data directory.

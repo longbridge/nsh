@@ -377,6 +377,18 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   right-to-left horizontal lists (scaleX −1). The answer settles the promise from the core's events
   (`JsEvent::Reply`), like a module call's (`nsh-js` `components.rs`). There is no `measureInWindow`: the root view is the window for a full-screen surface, and
   an embedding app knows where it put the surface.
+- **`measureNow()`** returns what `measure()` resolves to, synchronously: the ops JS queued so far in the turn are applied
+  and laid out first (`Core::lay_out_now`), as a browser lays out when a script reads a box (a popup library that
+  measures itself in the task that shows it; MUI's `Popover`). The engine calls JS with its state borrowed, so it
+  lends the state to each call into JS (`nsh-engine` `lend.rs`: the caller hands its `&mut` over for the call), and
+  the measurement, made from inside the call, applies the turn's unapplied ops, then JS's (`Host::set_layout_measurer`).
+  `lay_out_now` runs the commit's rounds and leaves their mount items in the core: the turn's commit returns them with
+  its own as one batch, its layout animation in front, so the mid-turn layout is invisible to the platform. The turn's
+  commands (async `measure()`, scrolls, focus) and layout animation wait for that commit; a view laid out mid-turn
+  reports `onLayout` then and again if the turn moves it. Not laid out: list rows JS has not bound (the engine binds
+  them between rounds) and writes inside a `batch()` still running. Outside the engine's calls (module evaluation)
+  there is no state lent and it returns `null`; on the web, a task of the browser's own (a timer, a message) measures
+  through the running app's engine (`LocalEngine::measure_now`, op 316).
 - **Touch** (React Native semantics): the `pointerEvents` style key (`none` inherited as CSS's, `box-none` / `box-only`
   React Native's, for the view alone), `hitSlop`, `delayLongPress`, `android={{ ripple }}`
   (`{ color, borderless, radius, foreground }`, Android only); press-in waits ~130ms inside scroll views; only the innermost

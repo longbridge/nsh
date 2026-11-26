@@ -67,6 +67,8 @@ struct Runtime {
     wake: RefCell<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     fonts: RefCell<Vec<String>>,
     options: RefCell<(Option<String>, Option<String>)>,
+    /// What `ref.measureNow()` lays out with (the engine's).
+    layout: RefCell<nsh_engine::browser::LayoutNow>,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -93,11 +95,40 @@ impl Default for Runtime {
             wake: RefCell::default(),
             fonts: RefCell::default(),
             options: RefCell::default(),
+            layout: RefCell::default(),
             bindings,
         }
     }
 }
 impl Runtime {
+    /// `ref.measureNow()` (op 316, `dom.js`): the ops the realm queued so
+    /// far, laid out now, and node `args[0]` measured; `null` when the
+    /// engine cannot lay out now (the ops stay queued for the turn).
+    fn measure_now(&self, args: &Value) -> Result<Value, nsh_core::element::PropError> {
+        let id = args
+            .index(0)?
+            .as_number()
+            .ok_or_else(|| nsh_core::element::PropError("invalid node ID".into()))?
+            as nsh_core::NodeId;
+        let ops = std::mem::take(&mut *self.bindings.ops.borrow_mut());
+        let layout = self.layout.borrow().clone();
+        // The engine lends its state to its calls into the realm; a task of
+        // the browser's own (a timer, a message) runs outside them, while
+        // the engine waits for its next pump.
+        let measured = layout
+            .measure(ops, id)
+            .or_else(|ops| crate::measure_now(ops, id))
+            .unwrap_or_else(|ops| {
+                let mut queued = self.bindings.ops.borrow_mut();
+                let later = std::mem::replace(&mut *queued, ops);
+                queued.extend(later);
+                None
+            });
+        let json = measured.map_or(nsh_core::JsonValue::Null, |m| m.to_json());
+        let value = self.bindings.json(&json)?;
+        Ok(Value(value.0[0] as u32))
+    }
+
     /// Makes `error` the JS exception the call throws (its class, message
     /// and `code` / ... fields); the `PropError` returned carries its
     /// message.
@@ -129,6 +160,7 @@ impl Runtime {
             900..=906 => self.standard.call(op, args),
             700..=702 => self.gestures.call(&self.bindings, op, args),
             313..=315 => self.dom.call(op, args),
+            316 => self.measure_now(args),
             600..=606 => canvas::call(&self.bindings, op, args),
             500..=507 => self.animation.call(&self.bindings, op, args),
             450..=451 => keymap::call(&self.bindings, op, args),

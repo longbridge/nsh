@@ -354,6 +354,30 @@ pub(crate) fn measure(cx: *mut JsContext, id: u32) -> JsValue {
     measure_with(cx, id, |call| Command::Measure { call })
 }
 
+/// `ref.measureNow()`: where node `id` is once the ops JS queued so far
+/// are laid out, which the engine does now (`Host::set_layout_measurer`);
+/// `null` when it cannot (the ops stay queued for the turn).
+pub(crate) fn measure_now(cx: *mut JsContext, id: u32) -> JsValue {
+    let shared = dom::shared(cx);
+    let measurer = shared.layout_measurer.borrow();
+    let Some(measurer) = measurer.as_ref() else {
+        return qjs::JS_NULL;
+    };
+    let mut ops = Vec::new();
+    shared.take_ops(&mut ops);
+    match measurer(ops, id) {
+        Ok(Some(m)) => crate::host::json_to_js(cx, &m.to_json()),
+        Ok(None) => qjs::JS_NULL,
+        Err(mut ops) => {
+            // Back in front of what was queued since (nothing: no JS ran).
+            let mut queued = shared.ops.borrow_mut();
+            ops.append(&mut queued);
+            *queued = ops;
+            qjs::JS_NULL
+        }
+    }
+}
+
 /// `ref.measureScrollPosition()`: a promise of where list `id`'s viewport
 /// starts among its rows after this turn's layout, which the core answers
 /// on the root (`Command::MeasureScrollPosition`).

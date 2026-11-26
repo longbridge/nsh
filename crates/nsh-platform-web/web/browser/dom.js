@@ -26,6 +26,8 @@ export function createDom(invoke, values, reactive, live, wake) {
   prototype.animateLayout = function (transition) { const id = values.nodeIds.get(this); if (id === undefined) throw new TypeError("nsh: not a node"); return call(314, [id, "layoutAnimation", { update: Object(transition) === transition ? transition : {} }]); };
   prototype.scrollToOffset = function (options) { return this.scrollTo({ x: options?.offset, y: options?.offset, animated: options?.animated }); };
   prototype.measure = function () { return measure(this); };
+  // What `measure()` resolves to, laid out now (the realm's ops so far first).
+  prototype.measureNow = function () { const id = values.nodeIds.get(this); if (id === undefined) throw new TypeError("nsh: not a node"); return call(316, [id]); };
   prototype.measureScrollPosition = function () { return measure(this, "scrollPosition"); };
   const finalizers = new FinalizationRegistry(id => {
     if (live()) { invoke(307, [id]); values.nodes.delete(id); wake(); }

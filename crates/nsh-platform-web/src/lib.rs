@@ -1532,6 +1532,23 @@ fn request_frames() {
     }
 }
 
+/// `ref.measureNow()` from a task of the browser's own (the engine is not
+/// calling JS): the running app's engine applies `ops`, lays them out and
+/// measures node `id`, its changes going out with the next pump. `ops`
+/// back when no app runs or its engine is busy.
+pub(crate) fn measure_now(
+    ops: Vec<nsh_core::Op>,
+    id: nsh_core::NodeId,
+) -> Result<Option<nsh_core::Measurement>, Vec<nsh_core::Op>> {
+    APP.with(|a| match a.try_borrow_mut() {
+        Ok(mut app) => match app.as_mut() {
+            Some(app) => Ok(app.engine.measure_now(ops, id)),
+            None => Err(ops),
+        },
+        Err(_) => Err(ops),
+    })
+}
+
 /// Runs the engine; the delay (ms) until it is due again, or -1.
 fn pump() -> f64 {
     let deadline = APP.with(|a| {

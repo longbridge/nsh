@@ -1360,6 +1360,72 @@ fn measure_reports_frames_and_page_positions() {
     assert!(after.iter().any(|b| shows(b, "scrolled 187")));
 }
 
+const MEASURE_NOW: &str = r#"import { mount, signal, Text, View, type ViewRef } from "nsh";
+
+const shown = signal("waiting");
+const height = signal(30);
+const open = signal(false);
+let box!: ViewRef;
+let popup!: ViewRef;
+let ghost!: ViewRef;
+const detached = <View ref={(n: ViewRef) => (ghost = n)} />;
+setTimeout(() => {
+  // In one task: a view grows and another is made, then both are measured
+  // before the turn ends, as a popup placing itself by its own size does.
+  height.set(80);
+  open.set(true);
+  const later = box.measure();
+  const grown = box.measureNow()!.bounds.size.height;
+  const made = popup.measureNow()!;
+  height.set(120);
+  void later.then((m) =>
+    shown.set(`now ${grown} made ${made.bounds.size.width} at ${made.pagePosition.y} later ${m!.bounds.size.height} gone ${ghost.measureNow()}`),
+  );
+}, 0);
+
+mount(() => (
+  <View>
+    <Text>{shown()}</Text>
+    <View ref={box} style={{ height: height() }} />
+    <If when={open()}>
+      <View ref={popup} style={{ width: 140, height: 10 }} />
+    </If>
+  </View>
+));
+void detached;
+"#;
+
+/// `ref.measureNow()` lays out what the task changed so far and answers at
+/// once (a view made in the same task included); `measure()` asked before
+/// it still answers with the turn's layout, and a view not in the tree
+/// measures `null`.
+#[test]
+fn measure_now_lays_out_the_turn_so_far() {
+    let (_engine, rx) = start(MEASURE_NOW);
+    let batches = until(&rx, |batch| {
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Text { text, .. } if text.text.starts_with("now ")))
+    });
+    let shown: Vec<_> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|i| match i {
+            MountItem::Text { text, .. } => Some(text.text.to_string()),
+            _ => None,
+        })
+        .collect();
+    // Below the text (17 points with the approximate text engine) and the
+    // box at 80.
+    assert!(
+        shown
+            .iter()
+            .any(|t| t == "now 80 made 140 at 97 later 120 gone null"),
+        "{shown:?}"
+    );
+}
+
 const CLIPBOARD: &str = r#"import { mount, signal, Text } from "nsh";
 import { Clipboard } from "nsh";
 

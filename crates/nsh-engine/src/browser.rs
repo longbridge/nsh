@@ -45,6 +45,27 @@ pub struct Services {
     /// The engine's clock, which the host's timers and `Date` read: a
     /// test's manual one moves only when the test moves it.
     pub clock: nsh_core::time::Clock,
+    /// What `ref.measureNow()` lays out and measures with.
+    pub layout: LayoutNow,
+}
+
+/// `ref.measureNow()` from the browser's JS: the engine lends its state to
+/// each of its calls into JS, which this lays out and measures with.
+#[derive(Clone, Default)]
+pub struct LayoutNow(Rc<crate::lend::Lend>);
+
+impl LayoutNow {
+    /// Applies `ops` (what JS queued, in order), lays the result out and
+    /// measures node `id`. `ops` back when the engine is not calling JS
+    /// (the browser runs a task of its own): measure with
+    /// [`crate::LocalEngine::measure_now`] then.
+    pub fn measure(
+        &self,
+        ops: Vec<Op>,
+        id: NodeId,
+    ) -> Result<Option<nsh_core::Measurement>, Vec<Op>> {
+        self.0.measure(ops, id)
+    }
 }
 
 impl Default for Services {
@@ -59,6 +80,7 @@ impl Default for Services {
             tokens: Default::default(),
             theme: Default::default(),
             clock: Default::default(),
+            layout: Default::default(),
         }
     }
 }
@@ -197,7 +219,7 @@ pub fn register(host: Rc<dyn Host>) -> Result<Registration, String> {
     })
 }
 
-pub(crate) struct Script(Rc<dyn Host>);
+pub(crate) struct Script(Rc<dyn Host>, LayoutNow);
 impl Drop for Script {
     fn drop(&mut self) {
         self.0.stop("the app was disposed".into());
@@ -230,7 +252,7 @@ impl Script {
             let host = NEXT
                 .with(|slot| slot.borrow_mut().take())
                 .ok_or_else(|| "no browser JavaScript host was registered".to_owned())?;
-            let script = Self(host);
+            let script = Self(host, LayoutNow::default());
             let services = nsh_core::element::System::new(
                 Arc::new(system.access),
                 system.data_dir,
@@ -255,6 +277,7 @@ impl Script {
                 theme,
                 // Startup runs on the engine's clock.
                 clock: nsh_core::time::current(),
+                layout: script.1.clone(),
             })?;
             Ok((script, 0))
         })();
@@ -284,6 +307,10 @@ impl Script {
             "hot update",
             "browser modules require a fresh app instance",
         );
+    }
+    /// Where the engine lends its state to the JS it calls.
+    pub(crate) fn lend(&self) -> &crate::lend::Lend {
+        &self.1.0
     }
     pub(crate) fn dispatch_event(&self, id: NodeId, event: EventKind, payload: &EventPayload) {
         self.0.dispatch_event(id, event, payload);
