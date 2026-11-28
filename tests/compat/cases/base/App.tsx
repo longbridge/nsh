@@ -56,6 +56,7 @@ import BaseRichEditorReadonlyInput from "./base-rich-editor-readonly-input";
 import BaseRichEditorNodeView from "./base-rich-editor-node-view";
 import BaseRichEditorSession from "./base-rich-editor-session";
 import BaseRichEditorTables from "./base-rich-editor-tables";
+import BaseRichEditorTaskCheckmark from "./base-rich-editor-task-checkmark";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
@@ -133,6 +134,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-rich-editor-session": BaseRichEditorSession,
   "base-rich-editor-view": BaseRichEditorView,
   "base-rich-editor-tables": BaseRichEditorTables,
+  "base-rich-editor-task-checkmark": BaseRichEditorTaskCheckmark,
   "base-tabs": BaseTabs,
   "base-tabs-orientation": BaseTabsOrientation,
   "base-toggle": BaseToggle,
