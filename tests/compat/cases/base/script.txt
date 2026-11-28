@@ -5001,7 +5001,15 @@ tap text:CheckmarkMode classes
 expect CheckmarkMode styles
 expect ✓
 style text:✓ color #0000ffff
+# Taking the part away again empties the done item's box.
+tap text:CheckmarkMode styles
+expect CheckmarkMode none
+expect TaskDone
+absent ✓
 # Unchecked, the item's box is empty again.
+tap text:CheckmarkMode none
+expect CheckmarkMode classes
+expect ✓
 tap text:✓
 absent ✓
 covers [props] RichEditor.classes
