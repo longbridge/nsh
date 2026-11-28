@@ -365,6 +365,9 @@ pub(crate) struct Held {
     backdrop: RefCell<Option<Retained<NSVisualEffectView>>>,
     /// Its title bar.
     pub(crate) title_bar: TitleBar,
+    /// The requested content minimum while AppKit suspends its native
+    /// constraint during a minimize/restore animation.
+    min_size: Cell<NSSize>,
     /// The main window's close press waiting for the app's turn: its
     /// serial and whether it closes the window.
     pending_close: Cell<Option<(u64, bool)>>,
@@ -391,6 +394,7 @@ impl Default for Held {
             transparent: Cell::new(false),
             backdrop: RefCell::new(None),
             title_bar: TitleBar::default(),
+            min_size: Cell::new(NSSize::new(0.0, 0.0)),
             pending_close: Cell::new(None),
             serial: Cell::new(0),
             focused: Cell::new(false),
@@ -406,6 +410,7 @@ impl Held {
         self.close_on_escape.set(false);
         self.close_on_blur.set(false);
         self.activate.set(true);
+        self.min_size.set(NSSize::new(0.0, 0.0));
         self.pending_close.set(None);
         // `serial` stays: a queued reply may belong to the old app.
     }
@@ -927,7 +932,13 @@ fn apply(
         crate::chrome::set_title_bar(surface, id, &held.title_bar, window, title_bar);
     }
     if let Some(min) = a.min_size {
-        window.setContentMinSize(min.map_or(NSSize::new(0.0, 0.0), ns_size));
+        let min = min.map_or(NSSize::new(0.0, 0.0), ns_size);
+        held.min_size.set(min);
+        // Keep the native constraint out of the Dock's restore transaction.
+        // It is restored after AppKit finishes deminiaturizing the window.
+        if !window.isMiniaturized() {
+            window.setContentMinSize(min);
+        }
     }
     if let Some(max) = a.max_size {
         window.setContentMaxSize(max.map_or(NSSize::new(f64::MAX, f64::MAX), ns_size));
@@ -1857,6 +1868,18 @@ pub(crate) fn main_shown(surface: &Surface) {
     if let Some(window) = surface.root.ns().window() {
         crate::window_state::shown(&surface.window, &window);
     }
+}
+
+/// Restores the current content minimum after AppKit finishes
+/// deminiaturizing a window.
+pub(crate) fn restore_min_size(surface: &Surface, target: Target, window: &NSWindow) {
+    let id = match target {
+        Target::Main => ROOT_ID,
+        Target::Own(id) => id,
+    };
+    let min =
+        with_held(surface, id, |held| held.min_size.get()).unwrap_or_else(|| NSSize::new(0.0, 0.0));
+    window.setContentMinSize(min);
 }
 
 // --- Reports ------------------------------------------------------------------------------

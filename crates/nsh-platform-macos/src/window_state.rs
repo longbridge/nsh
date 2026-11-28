@@ -47,6 +47,7 @@ use objc2_app_kit::{
     NSWindowDidMiniaturizeNotification, NSWindowDidMoveNotification,
     NSWindowDidResignKeyNotification, NSWindowDidResizeNotification,
     NSWindowWillEnterFullScreenNotification, NSWindowWillExitFullScreenNotification,
+    NSWindowWillMiniaturizeNotification,
 };
 use objc2_core_graphics::{
     CGDisplayModelNumber, CGDisplaySerialNumber, CGDisplayUnitNumber, CGDisplayVendorNumber,
@@ -95,6 +96,9 @@ pub(crate) struct Watch {
     full_screen_on_show: Cell<bool>,
     /// Counts moves and resizes, so only the last one of a burst reports.
     settle: Cell<u64>,
+    /// AppKit's native content minimum is suspended during the minimize/restore
+    /// animation and restored after `NSWindowDidDeminiaturizeNotification`.
+    min_size_suspended: Cell<bool>,
 }
 
 impl Watch {
@@ -118,6 +122,14 @@ impl Watch {
         let result = event(&mut model);
         self.full_screen.set(model);
         result
+    }
+
+    fn suspend_min_size(&self) {
+        self.min_size_suspended.set(true);
+    }
+
+    fn take_min_size_restore(&self) -> bool {
+        self.min_size_suspended.replace(false)
     }
 }
 
@@ -353,10 +365,33 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     watch.zooming.set(false);
     watch.full_screen.set(FullScreenHide::default());
     watch.full_screen_on_show.set(false);
+    watch.min_size_suspended.set(false);
     let Some(window) = window else {
         return;
     };
     let key = surface.key();
+    let will_miniaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            let window = with_watch(&surface, target, |watch| {
+                watch.suspend_min_size();
+                watch.window()
+            })
+            .flatten();
+            if let Some(window) = window {
+                window.setContentMinSize(NSSize::new(0.0, 0.0));
+            }
+        }
+    });
+    let did_deminiaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key) {
+            let restore = with_watch(&surface, target, Watch::take_min_size_restore);
+            if restore == Some(true)
+                && let Some(window) = with_watch(&surface, target, |watch| watch.window()).flatten()
+            {
+                crate::window::restore_min_size(&surface, target, &window);
+            }
+        }
+    });
     let changed_block = RcBlock::new(move |_: NonNull<NSNotification>| {
         if let Some(surface) = Surface::with_key(key) {
             if let Target::Own(_) = target {
@@ -458,6 +493,8 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     }
     // SAFETY: immutable AppKit constants.
     unsafe {
+        add(NSWindowWillMiniaturizeNotification, &will_miniaturize);
+        add(NSWindowDidDeminiaturizeNotification, &did_deminiaturize);
         add(NSWindowWillEnterFullScreenNotification, &will_enter);
         add(NSWindowDidEnterFullScreenNotification, &entered_full_screen);
         add(NSWindowWillExitFullScreenNotification, &will_leave);
@@ -1070,5 +1107,14 @@ mod tests {
             centered(NSSize::new(400.0, 1000.0), area),
             NSPoint::new(300.0, -200.0)
         );
+    }
+
+    #[test]
+    fn a_min_size_is_suspended_once_until_deminiaturization_finishes() {
+        let watch = Watch::default();
+        assert!(!watch.take_min_size_restore());
+        watch.suspend_min_size();
+        assert!(watch.take_min_size_restore());
+        assert!(!watch.take_min_size_restore());
     }
 }
