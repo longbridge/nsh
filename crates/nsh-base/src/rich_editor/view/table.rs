@@ -1,7 +1,9 @@
 //! Tables in the view: a table node is a grid whose items are its cells
 //! (rows have no view: the walk of the tree flattens them), each placed at
 //! its slots of the table's map, the columns as wide as their `colwidth`
-//! (else sized by their content, at least `cellMinWidth`), the rows at least
+//! (else sized by their content, at least `cellMinWidth`; with `fullWidth`
+//! the table is at least as wide as the editor's text and those columns share
+//! what the sized ones leave), the rows at least
 //! their `height`. Over the content box: the handles resizing columns and
 //! rows on their right and bottom borders, the current cell's column and
 //! row grips (on the table's top and left borders), which select and drag
@@ -151,10 +153,30 @@ fn track_px(value: Points) -> String {
     format!("{}px", (value.0 * 10.0).round() / 10.0)
 }
 
+/// Whether the table fills the width it is given (`fullWidth`).
+fn full_width(table: &Node) -> bool {
+    table
+        .ty()
+        .spec()
+        .extra
+        .get("fullWidth")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Saved or dragged widths take precedence. Other columns fit their content
-/// up to a readable line length.
+/// up to a readable line length, or, in a `fullWidth` table, share the room
+/// left: the grid is as wide as the scroll view and an `auto` maximum
+/// stretches into its free space (`fit-content` does not), while the
+/// `min-content` minimum keeps a column that cannot wrap whole, overflowing
+/// the grid so the table scrolls.
 pub(crate) fn column_tracks(table: &Node, preview: Option<(usize, Points)>) -> String {
     let (min, _, _) = options(table);
+    let unsized_track = if full_width(table) {
+        "minmax(min-content,auto)"
+    } else {
+        "fit-content(20rem)"
+    };
     column_widths(table)
         .into_iter()
         .enumerate()
@@ -165,7 +187,7 @@ pub(crate) fn column_tracks(table: &Node, preview: Option<(usize, Points)>) -> S
             };
             match width {
                 Some(w) => track_px(w.max(min)),
-                None => "fit-content(20rem)".to_owned(),
+                None => unsized_track.to_owned(),
             }
         })
         .collect::<Vec<_>>()
@@ -228,9 +250,16 @@ pub(crate) fn grid(wrapper: View, rv: &Rv, item: ReadSignal<BlockItem>) -> View 
             _ => None,
         }
     });
+    // A full-width table spans the scroll view while a column is left to
+    // share the room: once every column has its width, it is their sum.
+    let fills = move || {
+        let it = item.get();
+        full_width(&it.node) && column_widths(&it.node).iter().any(Option::is_none)
+    };
     wrapper
         .grid()
         .self_start()
+        .style_when(fills, |s| s.w(relative(1.0)))
         .grid_template_columns(move || {
             SharedString::from(column_tracks(&item.get().node, preview.get()))
         })

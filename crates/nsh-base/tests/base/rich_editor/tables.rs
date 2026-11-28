@@ -4,7 +4,7 @@
 //! reports its row or column; dragged, it moves them and reports nothing.
 
 use nsh_base::rich_editor::{
-    extensions::{ExtensionManager, kit},
+    extensions::{Extension, ExtensionManager, kit},
     view::RichEditorTableMenu,
 };
 use nsh_testing::{DragOptions, Screen};
@@ -35,7 +35,11 @@ fn table_session() -> EditorSession {
 }
 
 fn session_with_content(content: Value) -> EditorSession {
-    let manager = ExtensionManager::with_core(vec![kit::starter_kit(), kit::table_kit()]).unwrap();
+    session_with_kit(content, kit::table_kit())
+}
+
+fn session_with_kit(content: Value, tables: Extension) -> EditorSession {
+    let manager = ExtensionManager::with_core(vec![kit::starter_kit(), tables]).unwrap();
     let schema = manager.schema().clone();
     let doc = schema
         .node_from_json(&json!({"type": "doc", "content": content}))
@@ -172,6 +176,113 @@ fn table_columns_fit_their_content_and_scroll_without_moving_the_document() {
     .unwrap();
     assert_eq!(bounds(app.screen(), "text:Event schedule"), title);
     assert_eq!(held.state().doc().to_json(), original);
+}
+
+#[test]
+fn a_full_width_tables_columns_share_the_editors_width_and_wide_ones_still_scroll() {
+    let column_starts = |full: bool, rows: &[&[&str]]| {
+        let tables = if full {
+            kit::table_kit().configure(json!({"table": {"fullWidth": true}}))
+        } else {
+            kit::table_kit()
+        };
+        let session = session_with_kit(json!([table(rows)]), tables);
+        let mut app = Headless::start(EngineConfig {
+            viewport: Size::new(px(800.0), px(900.0)),
+            ..EngineConfig::new(nsh_testing::windowed_root_with::<Tables>(move || {
+                HarnessProps {
+                    session: Some(session.clone()),
+                }
+            }))
+        })
+        .unwrap();
+        let first = rows[0][0];
+        let last = rows[0][rows[0].len() - 1];
+        app.wait_for(&format!("text:{last}")).unwrap();
+        let s = app.screen();
+        let left = |text: &str| {
+            s.layout(&format!("text:{text}"))
+                .unwrap()
+                .unwrap()
+                .bounds
+                .left()
+                .0
+        };
+        let frame = s
+            .layout("id:rich-editor-table-scroll")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        (left(first), left(last), frame.left().0, frame.right().0)
+    };
+
+    let short: &[&[&str]] = &[&["a1", "a2"], &["b1", "b2"]];
+    let (a1, a2, _, right) = column_starts(false, short);
+    assert!(
+        a2 - a1 < 100.0,
+        "columns fit their content by default: {a1} {a2}"
+    );
+    let (a1, a2, left, right_full) = column_starts(true, short);
+    assert_eq!(right, right_full);
+    let half = (right_full - left) / 2.0;
+    assert!(
+        (a2 - a1 - half).abs() < 2.0,
+        "two columns share the width evenly: {a1} {a2} of {left}..{right_full}"
+    );
+
+    let prose = "a long paragraph of ordinary words that wraps inside its cell rather than widening the table";
+    let (_, end, left, right) = column_starts(true, &[&[prose, "End"]]);
+    assert!(
+        end < right,
+        "a long paragraph wraps in a full-width table: {end} {left}..{right}"
+    );
+
+    // Every column sized: the table is their sum, with no empty room.
+    let mut sized = table(&[&["s1", "s2"]]);
+    for c in sized["content"][0]["content"].as_array_mut().unwrap() {
+        c["attrs"] = json!({"colwidth": [100]});
+    }
+    let session = session_with_kit(
+        json!([sized]),
+        kit::table_kit().configure(json!({"table": {"fullWidth": true}})),
+    );
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Tables>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    })
+    .unwrap();
+    app.wait_for("text:s2").unwrap();
+    let s = app.screen();
+    let x = |t: &str| {
+        s.layout(&format!("text:{t}"))
+            .unwrap()
+            .unwrap()
+            .bounds
+            .left()
+            .0
+    };
+    assert!(
+        (x("s2") - x("s1") - 100.0).abs() < 1.0,
+        "saved widths are kept: {} {}",
+        x("s1"),
+        x("s2")
+    );
+
+    let wide: &[&[&str]] = &[&[
+        "ConferenceRegistrationConfirmation",
+        "InternationalRelationsCoordinator",
+        "AccessibleTransportationReservation",
+        "End",
+    ]];
+    let (_, end, _, right) = column_starts(true, wide);
+    assert!(
+        end >= right,
+        "a table wider than the editor still scrolls: {end} {right}"
+    );
 }
 
 #[test]
