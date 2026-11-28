@@ -1362,16 +1362,25 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
+/// Whether focus needs an explicit deminiaturization before ordering a
+/// window front. A key-capable window's `makeKeyAndOrderFront:` already owns
+/// that restore, so calling `deminiaturize:` first can overlap AppKit's Dock
+/// restore animation (#3624).
+fn needs_explicit_deminiaturize(focus: bool, key: bool, can_become_key: bool) -> bool {
+    focus && !(key && can_become_key)
+}
+
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if focus && window.isMiniaturized() {
+    let can_become_key = window.canBecomeKeyWindow();
+    if needs_explicit_deminiaturize(focus, key, can_become_key) && window.isMiniaturized() {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
-    if key && window.canBecomeKeyWindow() {
+    if key && can_become_key {
         window.makeKeyAndOrderFront(None);
         became_key(surface, window);
     } else {
@@ -2876,6 +2885,16 @@ mod tests {
             assert_eq!(activation(false, true, true, focus), Activation::None);
             assert_eq!(activation(false, false, false, focus), Activation::None);
         }
+    }
+
+    #[test]
+    fn key_capable_focus_uses_make_key_and_order_front_for_restore() {
+        // `makeKeyAndOrderFront:` restores a key-capable minimized window;
+        // an explicit `deminiaturize:` would overlap that Dock transaction.
+        assert!(!needs_explicit_deminiaturize(true, true, true));
+        assert!(needs_explicit_deminiaturize(true, false, true));
+        assert!(needs_explicit_deminiaturize(true, true, false));
+        assert!(!needs_explicit_deminiaturize(false, true, true));
     }
 
     #[test]
