@@ -165,12 +165,18 @@ fn full_width(table: &Node) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether column `col` of `table` takes the room the others leave in a
-/// `fullWidth` table once it has a width: the last column, every other one
-/// sized. Drawn wider than its width, a drag narrowing it shows nothing.
-fn fills_room(table: &Node, col: usize) -> bool {
+/// Whether column `col` of `table`, `drawn` wide, takes the room the
+/// others leave in a `fullWidth` table: the last column, every other one
+/// sized, and either without a width or drawn wider than its width. A drag
+/// narrowing it shows nothing. As wide as its width (the table overflows),
+/// it does not, and narrowing it narrows the table.
+fn stretched(table: &Node, col: usize, drawn: Points) -> bool {
+    let (min, _, _) = options(table);
     let widths = column_widths(table);
-    full_width(table) && col + 1 == widths.len() && widths[..col].iter().all(Option::is_some)
+    full_width(table)
+        && col + 1 == widths.len()
+        && widths[..col].iter().all(Option::is_some)
+        && widths[col].is_none_or(|w| drawn - w.max(min) > px(0.5))
 }
 
 /// Saved or dragged widths take precedence. Other columns fit their content
@@ -840,15 +846,20 @@ impl Rv {
                     });
                 }
             }
-            if !t.resizable || !is_desktop() || !contains(&t.bounds, at) {
+            if !t.resizable || !is_desktop() {
                 continue;
             }
+            // The bands `resize_handles` draws: across the table, centered on
+            // each border, so the last column's and row's reach past its edge.
+            let b = t.bounds;
             let near = |edge: Points, v: Points| (edge - v).0.abs() <= HANDLE;
+            let in_height = at.y >= b.top() && at.y < b.bottom();
+            let in_width = at.x >= b.left() && at.x < b.right();
             for (c, (left, right)) in t.cols.iter().enumerate() {
                 if c + 1 == t.cols.len() && !t.last_column_resizable {
                     continue;
                 }
-                if near(*right, at.x) {
+                if in_height && near(*right, at.x) {
                     return Some(TableDrag::ColWidth {
                         table: t.pos,
                         col: c,
@@ -859,7 +870,7 @@ impl Rv {
                 }
             }
             for (r, (top, bottom)) in t.rows.iter().enumerate() {
-                if near(*bottom, at.y) {
+                if in_width && near(*bottom, at.y) {
                     return Some(TableDrag::RowHeight {
                         table: t.pos,
                         row: r,
@@ -1050,11 +1061,12 @@ impl Rv {
         }
     }
 
-    /// Whether column `col` of the table at `table` fills a `fullWidth`
-    /// table's room ([`fills_room`]).
-    fn fills_room(&self, table: usize, col: usize) -> bool {
+    /// Whether column `col` of the table at `table`, `drawn` wide, is
+    /// stretched into a `fullWidth` table's room ([`stretched`]).
+    fn stretched(&self, table: usize, col: usize, drawn: Points) -> bool {
         let doc = self.session.state().doc().clone();
-        doc.node_at(table).is_some_and(|t| fills_room(&t, col))
+        doc.node_at(table)
+            .is_some_and(|t| stretched(&t, col, drawn))
     }
 
     /// A table gesture ended: the width, height or move it previewed, as
@@ -1082,7 +1094,7 @@ impl Rv {
                     table, col, start, ..
                 },
                 Some(TablePreview::ColWidth { width, .. }),
-            ) if width != start && !(width < start && self.fills_room(table, col)) => {
+            ) if width != start && !(width < start && self.stretched(table, col, start)) => {
                 Some(set_column_width(Some(table), col, Some(width)))
             }
             (
@@ -1409,12 +1421,19 @@ mod tests {
         );
         let all = table_of(vec![cell("a", Some(120)), cell("b", Some(80))]);
         assert_eq!(column_tracks(&all, None), "120px minmax(80px,auto)");
-        // Narrowing the last column then shows nothing: a drag saves nothing.
-        assert!(fills_room(&all, 1) && fills_room(&mixed, 1));
-        assert!(!fills_room(&all, 0));
+        // Drawn wider than its width, or without one, the last column takes
+        // the room left: narrowing it shows nothing, a drag saves nothing.
+        assert!(stretched(&all, 1, px(200.0)) && stretched(&mixed, 1, px(200.0)));
+        // As wide as its width (the table overflows), narrowing it shows.
+        assert!(!stretched(&all, 1, px(80.0)));
+        assert!(!stretched(&all, 0, px(200.0)));
         let first_unsized = table_of(vec![cell("a", None), cell("b", Some(80))]);
-        assert!(!fills_room(&first_unsized, 1));
-        assert!(!fills_room(&table(vec![tr(vec![td("a"), td("b")])]), 1));
+        assert!(!stretched(&first_unsized, 1, px(200.0)));
+        assert!(!stretched(
+            &table(vec![tr(vec![td("a"), td("b")])]),
+            1,
+            px(200.0)
+        ));
         assert_eq!(
             column_tracks(&all, Some((0, px(150.0)))),
             "150px minmax(80px,auto)"

@@ -358,8 +358,7 @@ fn a_full_width_tables_columns_share_the_editors_width_and_wide_ones_still_scrol
     let (mut app, held) = full_width_app(sized_row(&[Some(100), None]));
     let edge = table_edge(app.screen());
     assert!((edge - frame.right().0).abs() < 4.0, "edge {edge}");
-    // What a resize of the last column runs when it is let go. (A drag
-    // from its band's middle starts on the table's edge, outside it.)
+    // What a resize of the last column runs when it is let go.
     let command = set_column_width(Some(0), 1, Some(px(60.0)));
     assert!(held.run(&command));
     app.wait_until("the last column has a width", Duration::from_secs(5), |_| {
@@ -374,6 +373,41 @@ fn a_full_width_tables_columns_share_the_editors_width_and_wide_ones_still_scrol
         (edge - frame.right().0).abs() < 4.0,
         "the table still spans the editor after its last resize: edge {edge} of {frame:?}"
     );
+
+    // The last column stretched past its width into the room left: dragging
+    // it narrower shows nothing, so letting go saves nothing.
+    let (mut app, held) = full_width_app(sized_row(&[Some(100), Some(100)]));
+    let last_width = |held: &EditorSession| {
+        held.state().doc().to_json()["content"][0]["content"][0]["content"][1]["attrs"]["colwidth"]
+            [0]
+        .as_f64()
+        .unwrap()
+    };
+    let drawn = table_edge(app.screen()) - x_of(app.screen(), "s2");
+    drag_band(&mut app, 1, -30.0);
+    app.wait(Duration::from_millis(100)).unwrap();
+    assert_eq!(last_width(&held), 100.0);
+    // The same band, dragged wider (apart from the first press, so not a
+    // double click), saves its drawn width and more: the press lands.
+    app.wait(Duration::from_millis(500)).unwrap();
+    drag_band(&mut app, 1, 30.0);
+    app.wait_until("the last column widens", Duration::from_secs(5), |_| {
+        last_width(&held) > f64::from(drawn) + 20.0
+    })
+    .unwrap();
+
+    // Sized columns wider than the editor: the last column is as wide as
+    // its width, so narrowing it narrows the table and is saved.
+    let (mut app, held) = full_width_app(sized_row(&[Some(500), Some(500)]));
+    app.scroll("id:rich-editor-table-scroll", px(10_000.0))
+        .unwrap();
+    app.wait(Duration::from_millis(100)).unwrap();
+    drag_band(&mut app, 1, -50.0);
+    app.wait_until("the last column narrows", Duration::from_secs(5), |_| {
+        held.state().doc().to_json()["content"][0]["content"][0]["content"][1]["attrs"]["colwidth"]
+            == json!([450])
+    })
+    .unwrap();
 
     // Sized columns wider than the editor: the table scrolls, and a column
     // past the editor's edge still resizes.
