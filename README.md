@@ -98,6 +98,23 @@ sudo port install native-shell
 </details>
 
 <details>
+<summary>Nix</summary>
+
+Build and run `nsh` from the repository flake (Linux and Apple silicon Macs):
+
+```sh
+nix run github:longbridge/nsh -- --version
+```
+
+Or install it into your profile:
+
+```sh
+nix profile add github:longbridge/nsh
+```
+
+</details>
+
+<details>
 <summary>Windows (PowerShell)</summary>
 
 ```powershell
