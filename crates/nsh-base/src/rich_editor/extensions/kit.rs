@@ -1121,7 +1121,7 @@ pub fn list_keymap() -> Extension {
 /// `cellMinWidth` (25), `lastColumnResizable` (true),
 /// `allowTableNodeSelection` (false) and `fullWidth` (false: true makes the
 /// table at least as wide as the editor's text, its columns without a width
-/// sharing the room): Tab and Shift-Tab between cells
+/// sharing the room, else its last column taking it): Tab and Shift-Tab between cells
 /// (Tab in the last cell adds a row), Backspace and Delete deleting the
 /// table when all its cells are selected, and the plugins repairing tables
 /// and editing in them (`tables::fix_tables_plugin`,

@@ -275,9 +275,11 @@ children do. The app places them in the content box's points, which `nodeRect(po
 Tables (`view/table.rs`): the tree walk flattens a table (a node whose spec's `extra.tableRole` is `"table"`): its
 cells, row after row, are the table's children; rows have no view. The table's block is a grid (`grid()`): a column
 per column of its `TableMap`. The grid measures the rendered cells, including inline node views, with
-`fit-content(20rem)` for each automatic track (`minmax(min-content,auto)` with `fullWidth`: while a column has no
-width, the grid is as wide as the scroll view, so the free space stretches those tracks, long text wraps, and a column
-that cannot wrap overflows the grid and scrolls). A saved `colwidth` or live resize sets a track to that width, at least
+`fit-content(20rem)` for each automatic track (`minmax(min-content,auto)` with `fullWidth`: the grid is as wide as the
+scroll view, so the free space stretches those tracks, long text wraps, and a column that cannot wrap overflows the
+grid and scrolls; when every column has a width, the last one's track is `minmax(<width>,auto)`, so the table never
+shrinks below the editor's text after the last resize; a drag narrowing that column, which would show nothing, saves
+nothing). The table's hit bounds reach its last cell, so the handles of columns past the editor's edge still resize. A saved `colwidth` or live resize sets a track to that width, at least
 `cellMinWidth`. Each row fits its content and is at least its saved `height`. The horizontal scroll view gives the
 grid room to measure its contents and scrolls when it is wider than the editor. Each cell is placed at its map slots (`col-start` / `col-end` /
 `row-start` / `row-end`, so spans and rowspans need no row views) and takes its node part as other blocks do. The
