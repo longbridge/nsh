@@ -348,6 +348,12 @@ fn with_watch<R>(surface: &Surface, target: Target, f: impl FnOnce(&Watch) -> R)
     }
 }
 
+/// Suspends the native minimum immediately before a minimize/restore path.
+pub(crate) fn suspend_min_size(surface: &Surface, target: Target, window: &NSWindow) {
+    with_watch(surface, target, Watch::suspend_min_size);
+    window.setContentMinSize(NSSize::new(0.0, 0.0));
+}
+
 /// The root moved to a window (or out of one): observes that window.
 pub(crate) fn watch(surface: &Rc<Surface>) {
     let window = surface.root.ns().window();
@@ -380,6 +386,13 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
             if let Some(window) = window {
                 window.setContentMinSize(NSSize::new(0.0, 0.0));
             }
+        }
+    });
+    let did_miniaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
+        if let Some(surface) = Surface::with_key(key)
+            && let Some(window) = with_watch(&surface, target, |watch| watch.window()).flatten()
+        {
+            suspend_min_size(&surface, target, &window);
         }
     });
     let did_deminiaturize = RcBlock::new(move |_: NonNull<NSNotification>| {
@@ -494,6 +507,7 @@ pub(crate) fn observe(surface: &Surface, target: Target, watch: &Watch, window: 
     // SAFETY: immutable AppKit constants.
     unsafe {
         add(NSWindowWillMiniaturizeNotification, &will_miniaturize);
+        add(NSWindowDidMiniaturizeNotification, &did_miniaturize);
         add(NSWindowDidDeminiaturizeNotification, &did_deminiaturize);
         add(NSWindowWillEnterFullScreenNotification, &will_enter);
         add(NSWindowDidEnterFullScreenNotification, &entered_full_screen);

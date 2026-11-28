@@ -1246,6 +1246,12 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         }
         WindowRequest::Restore => {
             if window.isMiniaturized() {
+                let target = if id == ROOT_ID {
+                    Target::Main
+                } else {
+                    Target::Own(id)
+                };
+                crate::window_state::suspend_min_size(surface, target, &window);
                 window.deminiaturize(None);
             }
         }
@@ -1361,6 +1367,7 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     // keyboard, unless the app focuses it.
     order_front(
         surface,
+        id,
         window,
         activate,
         focus || (focusable && activate),
@@ -1384,8 +1391,23 @@ fn needs_explicit_deminiaturize(focus: bool, key: bool, can_become_key: bool) ->
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
-fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
+fn order_front(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    activate: bool,
+    key: bool,
+    focus: bool,
+) {
     let app = NSApplication::sharedApplication(surface.mtm);
+    if window.isMiniaturized() {
+        let target = if id == ROOT_ID {
+            Target::Main
+        } else {
+            Target::Own(id)
+        };
+        crate::window_state::suspend_min_size(surface, target, window);
+    }
     let can_become_key = window.canBecomeKeyWindow();
     if needs_explicit_deminiaturize(focus, key, can_become_key) && window.isMiniaturized() {
         window.deminiaturize(None);
@@ -1784,7 +1806,7 @@ fn first_frame(surface: &Surface, id: NodeId) {
     let key = focus || (window.canBecomeKeyWindow() && activate);
     // The root has held the keyboard since the window was made (a field
     // the app focused meanwhile keeps it).
-    order_front(surface, &window, activate, key, focus);
+    order_front(surface, id, &window, activate, key, focus);
     with_watch(surface, id, |watch| {
         crate::window_state::shown(watch, &window)
     });
