@@ -877,6 +877,78 @@ function runOffset(run, container, offset) {
   return range.toString().length;
 }
 
+/** The start (or, with `end`, the end) of `run`'s characters, as a
+ * selection boundary in its first or last text node; null when it has
+ * none. */
+function runEdge(run, end) {
+  const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+  let first = null;
+  let last = null;
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    first ??= node;
+    last = node;
+  }
+  if (!first) return null;
+  return end ? [last, last.data.length] : [first, 0];
+}
+
+/**
+ * Where a selection at the viewport point (`x`, `y`) goes in `text`, a
+ * text's element of absolutely placed runs, as a page's text would take
+ * it: on the line nearest `y` (the one whose runs reach it, else the
+ * nearest below or above), at its start left of it, at its end right of
+ * it (in a right-to-left line the other way), else at the character
+ * there. Null when the text has no characters. A browser hit-tests a
+ * point beside the runs (past a line's end, between lines) to the text's
+ * element itself, before every run.
+ */
+function textCaretAt(text, x, y) {
+  const runs = [...text.querySelectorAll(":scope > .nsh-run")].filter((run) => run.textContent);
+  if (!runs.length) return null;
+  const boxes = runs.map((run) => [run, run.getBoundingClientRect()]);
+  const away = (box) => (y < box.top ? box.top - y : y > box.bottom ? y - box.bottom : 0);
+  // The line: the nearest run's (the first, the upper one, of two as
+  // near), its runs left to right.
+  const [, near] = boxes.reduce((best, b) => (away(b[1]) < away(best[1]) ? b : best));
+  const line = boxes
+    .filter(([, box]) => box.top < near.bottom && near.top < box.bottom)
+    .sort((a, b) => a[1].left - b[1].left);
+  const [first, firstBox] = line[0];
+  const [last, lastBox] = line[line.length - 1];
+  const rtl = getComputedStyle(first).direction === "rtl";
+  if (x <= firstBox.left) return rtl ? runEdge(first, true) : runEdge(first, false);
+  if (x >= lastBox.right) return rtl ? runEdge(last, false) : runEdge(last, true);
+  // Over the line, above or below its runs: the character at `x` on it.
+  const [run, box] = line.find(([, b]) => x <= b.right) ?? line[line.length - 1];
+  const middle = (box.top + box.bottom) / 2;
+  const caret = document.caretPositionFromPoint?.(x, middle);
+  if (caret && run.contains(caret.offsetNode)) return [caret.offsetNode, caret.offset];
+  const range = document.caretRangeFromPoint?.(x, middle);
+  if (range && run.contains(range.startContainer)) return [range.startContainer, range.startOffset];
+  return runEdge(run, x - box.left > box.right - x);
+}
+
+/** The runs of the paragraph `run` is in: from the run after the last hard
+ * break before it to the run its own paragraph's hard break follows (a
+ * soft break, where a long line wrapped, is `" "`; a hard one `"\n"`). */
+function paragraphRuns(run) {
+  const isRun = (el) => el?.classList?.contains("nsh-run");
+  const sibling = (el, back) => {
+    let next = back ? el.previousElementSibling : el.nextElementSibling;
+    while (next && !isRun(next)) next = back ? next.previousElementSibling : next.nextElementSibling;
+    return next;
+  };
+  let first = run;
+  for (let before = sibling(first, true); before && before._after !== "\n"; before = sibling(before, true)) first = before;
+  let last = run;
+  while (last._after !== "\n") {
+    const after = sibling(last, false);
+    if (!after) break;
+    last = after;
+  }
+  return [first, last];
+}
+
 /** How many players the page made, kept on the document: every copy of the
  * runtime on the page counts with it, so the views' own style rules
  * (`classPrefix`) and DOM ids of two copies' players do not collide, as
@@ -9321,8 +9393,15 @@ class Player {
     // and selectable text keep theirs.
     root.addEventListener("contextmenu", (e) => this.contextMenu(e) || this.editable(e.target) || e.preventDefault());
     root.addEventListener("copy", (e) => this.copyText(e));
+    // A mouse drag that selects text, for `mendTextSelection`.
+    root.addEventListener("pointerdown", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointermove", (e) => this.textDragPointer(e), true);
+    window.addEventListener("pointerup", (e) => this.textDragPointer(e), true);
     // A selectable view's `onSelectionChange`: what a copy would give.
-    document.addEventListener("selectionchange", () => this.areaSelectionChanged());
+    document.addEventListener("selectionchange", () => {
+      this.mendTextSelection();
+      this.areaSelectionChanged();
+    });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
     root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
@@ -10548,6 +10627,10 @@ class Player {
    * text): the mouse events the browser makes of the touch would take the
    * focus to the pressable, and close the keyboard as it opens. */
   mouseDown(e) {
+    if (e.button === 0 && e.detail === 3 && this.selectParagraph(e.target)) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
@@ -10563,6 +10646,68 @@ class Player {
     e.preventDefault();
     // Which would also keep the keys from an app in an iframe.
     if (!document.hasFocus()) window.focus();
+  }
+
+  /** A triple click in selectable text selects the paragraph under it, as
+   * on a page: the text's characters from its last hard break before the
+   * press to the next. A browser selects the line instead (each line is
+   * an absolutely placed run, a block of its own). False when `target` is
+   * no selectable text's. */
+  selectParagraph(target) {
+    const run = target?.closest?.(".nsh-run");
+    if (!run || !this.selectableText(run) || run.closest(".nsh-noselect")) return false;
+    const [first, last] = paragraphRuns(run);
+    const start = runEdge(first, false);
+    const end = runEdge(last, true);
+    if (!start || !end) return false;
+    getSelection()?.setBaseAndExtent(...start, ...end);
+    return true;
+  }
+
+  /** A primary mouse button's press, moves and release: where a drag that
+   * selects text went down and where it is (viewport points) while the
+   * button is held. On the release the selection is mended once more, as
+   * the drag left it. */
+  textDragPointer(e) {
+    if (e.pointerType !== "mouse") return;
+    if (e.type === "pointerdown") {
+      this.textDrag = e.button === 0 && this.editable(e.target)
+        ? { from: [e.clientX, e.clientY], to: [e.clientX, e.clientY] }
+        : null;
+      return;
+    }
+    if (!this.textDrag) return;
+    this.textDrag.to = [e.clientX, e.clientY];
+    if (e.type === "pointerup") {
+      this.mendTextSelection();
+      this.textDrag = null;
+    }
+  }
+
+  /** While a mouse drag selects text: an end of the selection whose point
+   * is beside a text's lines (over the text's element, on none of its
+   * runs) goes where that point is on the lines (`textCaretAt`). A browser
+   * hit-tests such a point (past the end of a line, between two lines) to
+   * the element, before every run, so a drag past the end of a short last
+   * line selected back to the text's start. The selection is set only
+   * when an end moves, so the `selectionchange` it makes mends nothing
+   * and sets nothing again. True when it was set. */
+  mendTextSelection() {
+    const drag = this.textDrag;
+    const sel = getSelection();
+    if (!drag || !sel?.rangeCount) return false;
+    const mend = ([x, y]) => {
+      const el = document.elementFromPoint(x, y);
+      if (!el || !this.root.contains(el) || !el.querySelector(":scope > .nsh-run") || !this.selectableText(el)) return null;
+      return textCaretAt(el, x, y);
+    };
+    const anchor = mend(drag.from);
+    const focus = mend(drag.to);
+    const [a, ao] = anchor ?? [sel.anchorNode, sel.anchorOffset];
+    const [f, fo] = focus ?? [sel.focusNode, sel.focusOffset];
+    if (a === sel.anchorNode && ao === sel.anchorOffset && f === sel.focusNode && fo === sel.focusOffset) return false;
+    sel.setBaseAndExtent(a, ao, f, fo);
+    return true;
   }
 
   pointerDown(e) {
