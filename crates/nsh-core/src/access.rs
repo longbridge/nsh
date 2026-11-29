@@ -569,6 +569,12 @@ thread_local! {
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many local media paths this thread has resolved on the disk.
+#[cfg(test)]
+pub(crate) fn resolves() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
 /// Virtual browser paths use Unix roots. `Path::is_absolute` on
 /// wasm32-unknown-unknown always returns false because it has no OS prefix.
 pub(crate) fn absolute(path: &Path) -> bool {

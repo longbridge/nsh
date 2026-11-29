@@ -14363,6 +14363,44 @@ fn canvas_local_images_are_resolved_on_every_draw() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A drawing that names a local image many times (a map's tiles from one
+/// sheet) resolves it on the disk once, not once per draw: still on every
+/// drawing, each draw keeps it.
+#[cfg(unix)]
+#[test]
+fn a_canvas_local_image_is_resolved_once_per_drawing() {
+    let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let root = base.join(format!("canvas-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::access::canonicalize(&root).unwrap();
+    std::fs::write(root.join("sheet.png"), b"tiles").unwrap();
+    let allowed = root.to_str().unwrap().to_owned();
+    let access = Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "fs": { "read": [allowed.clone()] } }),
+        )
+        .unwrap(),
+        granted: None,
+    });
+    let mut c = core();
+    c.set_access(access.clone());
+    c.set_media_files(Arc::new(crate::access::MediaFiles::new(
+        &access,
+        None,
+        &crate::access::TrustedPaths::default(),
+        true,
+    )));
+    let image = format!("{allowed}/sheet.png");
+    let tiles = vec![image.as_str(); 500];
+    for frame in 1..=2 {
+        let before = crate::access::resolves();
+        assert_eq!(drawn_on_canvas(&mut c, &tiles, frame as f32).len(), 500);
+        assert_eq!(crate::access::resolves() - before, 1, "frame {frame}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Menu and tray icons load what the check granted, as an `<Image>`
 /// does: one the app's capabilities do not grant is dropped.
 #[test]
