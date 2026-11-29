@@ -705,7 +705,7 @@ impl Surface {
     /// engine takes longer than [`RESIZE_WAIT`] (see the module doc).
     pub(crate) fn resized(self: &Rc<Self>, width: f32, height: f32) {
         if let Some(window) = self.root.ns().window() {
-            crate::resize_bench::start(&window);
+            crate::resize_bench::start(self, &window);
         }
         let bench_t = Instant::now();
         self.resized_inner(width, height);
@@ -1001,7 +1001,7 @@ impl Surface {
         self.mounter.borrow_mut().end_batch(self);
         crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
-            crate::resize_bench::start(&window);
+            crate::resize_bench::start(self, &window);
             self.set_raster_scale(window.backingScaleFactor());
         }
         crate::access::batch_applied();

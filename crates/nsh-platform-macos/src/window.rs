@@ -489,6 +489,16 @@ pub(crate) fn primary(surface: &Surface) -> Option<(Size<Points>, f32)> {
         .map(|(w, size)| (size, w.window.backingScaleFactor() as f32))
 }
 
+/// LOCAL BENCH ONLY: the oldest normal window (the app's content window).
+pub(crate) fn bench_window(surface: &Surface) -> Option<Retained<NSWindow>> {
+    let windows = surface.windows.try_borrow().ok()?;
+    windows
+        .values()
+        .filter(|w| w.kind == WindowKind::Normal)
+        .min_by_key(|w| w.opened)
+        .map(|w| w.window.clone())
+}
+
 /// The container for surface-wide UI. Among visible windows, prefer the
 /// key normal window, then the main normal window, then another normal
 /// window. An embedded surface may have no app window of its own.

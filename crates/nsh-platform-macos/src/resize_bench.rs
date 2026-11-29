@@ -57,7 +57,21 @@ pub(crate) fn submit_started() {
 struct W(Retained<NSWindow>);
 unsafe impl Send for W {}
 
-pub(crate) fn start(window: &NSWindow) {
+thread_local! {
+    static SURFACE: std::cell::RefCell<std::rc::Weak<crate::surface::Surface>> =
+        std::cell::RefCell::new(std::rc::Weak::new());
+}
+
+/// The window holding the app's content: its oldest normal window (an app
+/// calling `currentWindow()` lives in the implicit `main` one), else `fallback`.
+fn content_window(fallback: Retained<NSWindow>) -> Retained<NSWindow> {
+    SURFACE
+        .with(|s| s.borrow().upgrade())
+        .and_then(|surface| crate::window::bench_window(&surface))
+        .unwrap_or(fallback)
+}
+
+pub(crate) fn start(surface: &std::rc::Rc<crate::surface::Surface>, window: &NSWindow) {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Ok(spec) = std::env::var("NSH_RESIZE_BENCH") else {
         return;
@@ -65,6 +79,7 @@ pub(crate) fn start(window: &NSWindow) {
     if STARTED.swap(true, Relaxed) {
         return;
     }
+    SURFACE.with(|s| *s.borrow_mut() = std::rc::Rc::downgrade(surface));
     LazyLock::force(&EPOCH);
     let mut it = spec.split(':');
     let delay: u64 = it.next().and_then(|s| s.parse().ok()).unwrap_or(8000);
@@ -74,7 +89,12 @@ pub(crate) fn start(window: &NSWindow) {
     let w = W(window.retain());
     crate::surface::after(delay, move || {
         let w = w;
-        let window = w.0;
+        let window = content_window(w.0);
+        eprintln!(
+            "resize bench: driving window {:?} {:?}",
+            window.title(),
+            window.frame().size
+        );
         let base = window.frame();
         let view = window.contentView().unwrap();
         if live {
