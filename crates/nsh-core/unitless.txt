@@ -138,7 +138,7 @@ effects::compose_color_matrices ->                               # color compone
 filesystem::FileMetadata.atime_ms                                # time (milliseconds since the epoch)
 filesystem::FileMetadata.birthtime_ms                            # time (milliseconds since the epoch)
 filesystem::FileMetadata.mtime_ms                                # time (milliseconds since the epoch)
-image::decoded::Natural::points(density)                         # a pixel density (device pixels per point)
+image::natural::Natural::points(density)                         # a pixel density (device pixels per point)
 image::decoded::Want.scale                                       # a pixel density (device pixels per point)
 image::decoded::Want::longest(density)                           # a pixel density (device pixels per point)
 image::decoded::Want::natural(scale)                             # a pixel density (device pixels per point)
