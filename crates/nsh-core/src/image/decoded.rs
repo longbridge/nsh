@@ -21,49 +21,17 @@ use std::{
 };
 
 use super::{
-    Budget, ImageData, Lease, MemoryCache,
+    Budget, ImageData, Lease, MemoryCache, Natural,
     loader::{Context, Loader, Location, Priority, Progress, Ticket, loader},
     memory::{bucket, wanted},
 };
 use crate::{
     ResizeMode,
-    geometry::{Points, Size, size},
+    geometry::{Points, Size},
 };
 
 /// The longest side an SVG is drawn at (`svg::MAX_SIDE`).
 const VECTOR_SIDE: u32 = 8192;
-
-/// An image's own size.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Natural {
-    /// A bitmap's pixels.
-    Pixels(u32, u32),
-    /// An SVG's intrinsic size in points.
-    Vector(Size<Points>),
-}
-
-impl Natural {
-    /// Its size in points: a bitmap's pixels over its file name's
-    /// `density`.
-    pub fn points(self, density: f32) -> Size<Points> {
-        match self {
-            Natural::Pixels(w, h) => size(Points(w as f32 / density), Points(h as f32 / density)),
-            Natural::Vector(points) => points,
-        }
-    }
-
-    /// The natural size of the encoded `bytes`, from their header (an SVG:
-    /// parsed), when it can be read without decoding them.
-    pub fn of(bytes: &[u8]) -> Option<Natural> {
-        #[cfg(feature = "svg")]
-        if crate::svg::sniff(bytes) {
-            return crate::svg::size(bytes).ok().map(Natural::Vector);
-        }
-        let size = imagesize::blob_size(bytes).ok()?;
-        let side = |n: usize| u32::try_from(n).ok().filter(|n| *n > 0);
-        Some(Natural::Pixels(side(size.width)?, side(size.height)?))
-    }
-}
 
 /// Which frames of an animated image a decode keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

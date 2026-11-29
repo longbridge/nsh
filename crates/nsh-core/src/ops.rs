@@ -1603,6 +1603,16 @@ impl ImageSource {
         }
     }
 
+    /// Its natural size in points: [`Self::size`], else, for bytes in
+    /// hand (a `data:` URI, a blob), the size their header gives, one
+    /// pixel a point. A URL's size is known only once it loads.
+    pub fn natural_size(&self) -> Option<Size<Points>> {
+        self.size.or_else(|| {
+            let data = self.data.as_ref()?;
+            crate::image::Natural::of(data.bytes()).map(|n| n.points(1.0))
+        })
+    }
+
     /// This source showing `data`, of media type `mime` (a blob's bytes),
     /// named by a digest of the bytes: equal images share their loads and
     /// cache entries, whatever URL named them.
