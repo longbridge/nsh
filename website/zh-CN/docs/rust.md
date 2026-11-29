@@ -366,7 +366,10 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 （`Callback<A, R>`：Rust 在调用中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`）。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
-或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。事件处理函数
+或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
+用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
+（`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的

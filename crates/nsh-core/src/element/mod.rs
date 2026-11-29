@@ -30,6 +30,7 @@
 //! expands, so both stay dense. How the core runs components:
 //! `docs/dev/components.md`.
 
+mod accessor;
 mod ambient;
 pub(crate) mod animated;
 mod asset;

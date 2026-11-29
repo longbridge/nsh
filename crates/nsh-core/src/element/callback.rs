@@ -90,7 +90,7 @@ pub struct JsCall {
 }
 
 impl JsCall {
-    fn new<A: CallbackArgs + 'static>(
+    pub(crate) fn new<A: CallbackArgs + 'static>(
         callback: Rc<dyn CallbackHandle>,
         args: A,
         reply: Option<ReplyFn>,

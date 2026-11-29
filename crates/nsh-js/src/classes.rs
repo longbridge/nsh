@@ -1175,6 +1175,27 @@ impl JsHost for CallHost<'_> {
         }))
     }
 
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let (read, handle) = crate::reactive::rust_signal(self.cx, from_raw(value));
+        let write = js::closure(self.cx, Vec::new(), move |cx, _, args| {
+            // What an effect of the write threw is the app's, reported as
+            // uncaught: Rust's post only hears whether JS has the signal.
+            let live = crate::reactive::write_live(cx, handle, args.get(0)).unwrap_or_else(|()| {
+                js::report_exception(cx);
+                true
+            });
+            Ok(V::bool(live))
+        });
+        match self.checked(write) {
+            Ok(write) => Ok((to_raw(read), write)),
+            Err(e) => {
+                // SAFETY: an owned value.
+                unsafe { qjs::JS_FreeValue(self.cx, read) };
+                Err(e)
+            }
+        }
+    }
+
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let existing = classes(self.cx)
             .wrappers
