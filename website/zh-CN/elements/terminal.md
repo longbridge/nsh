@@ -66,6 +66,7 @@ fn shell() -> impl IntoElement {
 | `lineHeight` | `number` | `18` | 每行高度，单位为点。 |
 | `accessibilityLabel` | `string` | 无 | 屏幕阅读器读出的终端名称。 |
 | `cursorClass`、`cursorStyle` | `string`、`StyleProp<ViewStyle>` | 无 | 光标：覆盖在所在单元格上、一格宽的方块，颜色和形状由应用决定。 |
+| `sendComposing` | `boolean` | `false` | 键盘正在组字时就逐次发送，而不只在提交时发送：手机键盘尚在组字的单词，每个字母一输入就送达程序（同一会话的其他屏幕也能看到）；已发送的字母被改写（自动更正、选用建议）时，发送退格和新文本。此时组字内容不在光标处绘制，由程序回显。用字母组字的输入法（拼音、假名）会先发送这些字母再删除。 |
 | `class`、`style` | `string`、`StyleProp<ViewStyle>` | 无 | 终端本身：背景、内边距、边框。 |
 
 ## 事件

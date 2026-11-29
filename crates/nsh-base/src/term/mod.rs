@@ -65,6 +65,17 @@ pub struct TerminalProps {
     /// The style of the cursor, over `cursorClass`.
     #[prop(default)]
     pub cursor_style: Prop<Style>,
+    /// Send what an input method composes as it changes, not only what it
+    /// commits (default false): each letter of a word a phone's keyboard
+    /// is still composing reaches the program as it is typed (another
+    /// screen on the same session shows it), and a change to letters sent
+    /// already (autocorrect, a suggestion, a cancel) sends backspaces and
+    /// the new text. The composition is then not drawn at the cursor: the
+    /// program echoes it. For keyboards that compose words; an input
+    /// method that composes characters from letters (pinyin, kana) would
+    /// send those letters and erase them.
+    #[prop(default)]
+    pub send_composing: Prop<bool>,
 }
 
 /// The events of a [`Terminal`].
@@ -165,6 +176,13 @@ struct Term {
 /// kept, and its end sends what that text has that the program does not
 /// (the commit, parts committed during it included; nothing when it was
 /// cancelled).
+///
+/// With `live` ([`TerminalProps::send_composing`]), a change while it
+/// composes is sent at once instead: what it adds, after a backspace for
+/// each character it changed of what was sent (the input method rewrote
+/// them). Only on platforms that keep the composed text in the field's
+/// text; the others report no change while composing, so they send the
+/// commit as before.
 #[derive(Debug, Default)]
 struct SinkText {
     /// The input's text up to what the program has.
@@ -173,16 +191,41 @@ struct SinkText {
     composing: bool,
     /// The input's text last reported while it composes, until its end.
     pending: Option<String>,
+    /// Composed text is sent as it changes.
+    live: bool,
 }
+
+/// What erases a character before the cursor (the Backspace key's byte).
+const BACKSPACE: char = '\u{7f}';
 
 impl SinkText {
     /// The input reported its text `text`: what to send of it.
     fn changed(&mut self, text: &str) -> String {
+        if self.composing && self.live {
+            return self.rewrite(text);
+        }
         if self.composing {
             self.pending = Some(text.to_owned());
             return String::new();
         }
         self.commit(text)
+    }
+
+    /// The input's text is `text` while composing, live: the program gets
+    /// it exactly, a backspace for each character sent that it no longer
+    /// has, then what it adds.
+    fn rewrite(&mut self, text: &str) -> String {
+        let (shared, bytes) = self
+            .sent
+            .chars()
+            .zip(text.chars())
+            .take_while(|(a, b)| a == b)
+            .fold((0, 0), |(n, at), (a, _)| (n + 1, at + a.len_utf8()));
+        let erased = self.sent.chars().count() - shared;
+        let mut out: String = std::iter::repeat_n(BACKSPACE, erased).collect();
+        out.push_str(&text[bytes..]);
+        text.clone_into(&mut self.sent);
+        out
     }
 
     /// An input method's composition started or changed (`composing`), or
@@ -296,17 +339,27 @@ impl Term {
 
     /// The hidden input's text changed: sends what was typed, nothing while
     /// an input method composes ([`SinkText`]).
-    fn sink_changed(&self, text: &str) {
-        let typed = self.sink_text.borrow_mut().changed(text);
+    fn sink_changed(&self, text: &str, live: bool) {
+        let typed = {
+            let mut sink = self.sink_text.borrow_mut();
+            sink.live = live;
+            sink.changed(text)
+        };
         self.send(&typed);
     }
 
     /// An input method's composition in the hidden input started, changed
     /// or ended: drawn at the cursor, hidden while it lasts; its end sends
     /// what it committed.
-    fn sink_composed(&self, c: &Composition) {
-        self.composition.set(c.composing.then(|| c.text.clone()));
-        let typed = self.sink_text.borrow_mut().composed(c.composing);
+    fn sink_composed(&self, c: &Composition, live: bool) {
+        // Sent as it changes, the program echoes it: not drawn as well.
+        self.composition
+            .set((c.composing && !live).then(|| c.text.clone()));
+        let typed = {
+            let mut sink = self.sink_text.borrow_mut();
+            sink.live = live;
+            sink.composed(c.composing)
+        };
         self.send(&typed);
     }
 
@@ -880,8 +933,12 @@ fn sink(
         .submit_behavior(SubmitBehavior::Submit)
         .value(String::new())
         .label(move || props.accessibility_label.get().unwrap_or_default())
-        .on_change(move |text: &str| change.sink_changed(text))
-        .on_composition_change(move |c: &Composition| compose.sink_composed(c))
+        .on_change(move |text: &str| {
+            change.sink_changed(text, props.send_composing.get_untracked())
+        })
+        .on_composition_change(move |c: &Composition| {
+            compose.sink_composed(c, props.send_composing.get_untracked())
+        })
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
         .on_submit(move |_: &str| submit.send("\r"))
         .on_focus(move || focus.focused.set(true))
@@ -993,7 +1050,21 @@ mod tests {
 
     /// What the terminal sends for `events`, in order.
     fn sent(events: &[Ev]) -> Vec<String> {
-        let mut sink = SinkText::default();
+        sent_with(SinkText::default(), events)
+    }
+
+    /// [`sent`] with `send_composing`.
+    fn sent_live(events: &[Ev]) -> Vec<String> {
+        sent_with(
+            SinkText {
+                live: true,
+                ..SinkText::default()
+            },
+            events,
+        )
+    }
+
+    fn sent_with(mut sink: SinkText, events: &[Ev]) -> Vec<String> {
         events
             .iter()
             .map(|e| match e {
@@ -1138,6 +1209,65 @@ mod tests {
         // nothing committed, then the typed text.
         let events = [Change("a"), Compose(true), Compose(false), Change("a你")];
         assert_eq!(sent(&events), ["a", "你"]);
+    }
+
+    #[test]
+    fn live_a_composed_word_is_sent_letter_by_letter() {
+        // A phone's keyboard composing a word, then its space.
+        let events = [
+            Change("$ "),
+            Compose(true),
+            Change("$ l"),
+            Change("$ ls"),
+            Compose(false),
+            Change("$ ls "),
+        ];
+        assert_eq!(sent_live(&events), ["$ ", "l", "s", " "]);
+        // The same without it: the word at its end.
+        assert_eq!(sent(&events), ["$ ", "ls", " "]);
+    }
+
+    #[test]
+    fn live_a_rewritten_word_is_erased_and_sent_again() {
+        // Autocorrect or a suggestion replaces letters sent already.
+        let events = [
+            Compose(true),
+            Change("helo"),
+            Change("hello"),
+            Change("help"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["helo", "\u{7f}lo", "\u{7f}\u{7f}p"]);
+        // Letters an input method composes into a character.
+        let kana = [Compose(true), Change("ni"), Change("你"), Compose(false)];
+        assert_eq!(sent_live(&kana), ["ni", "\u{7f}\u{7f}你"]);
+    }
+
+    #[test]
+    fn live_a_cancelled_composition_erases_what_it_sent() {
+        let events = [
+            Change("a"),
+            Compose(true),
+            Change("abc"),
+            Change("a"),
+            Compose(false),
+            Change("ad"),
+        ];
+        assert_eq!(sent_live(&events), ["a", "bc", "\u{7f}\u{7f}", "d"]);
+    }
+
+    #[test]
+    fn live_a_composition_outside_the_inputs_text_still_sends_its_commit_once() {
+        // Windows, GPUI and GTK report no change while composing: the
+        // commit, as without it.
+        let events = [
+            Change("a"),
+            Compose(true),
+            Compose(true),
+            Change("a你"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["a", "你"]);
     }
 
     #[test]

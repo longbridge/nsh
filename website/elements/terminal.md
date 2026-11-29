@@ -74,6 +74,7 @@ default).
 | `lineHeight` | `number` | `18` | The height of a row, in points. |
 | `accessibilityLabel` | `string` | none | What screen readers say the terminal is. |
 | `cursorClass`, `cursorStyle` | `string`, `StyleProp<ViewStyle>` | none | The cursor: a box one cell wide over the cell it is at; its color and shape are the app's. |
+| `sendComposing` | `boolean` | `false` | Send what a keyboard composes as it changes, not only what it commits: each letter of a word a phone's keyboard is still composing reaches the program at once (another screen on the same session shows it), and a change to letters sent already (autocorrect, a suggestion) sends backspaces and the new text. The composition is then not drawn at the cursor; the program echoes it. An input method that composes characters from letters (pinyin, kana) would send those letters and erase them. |
 | `class`, `style` | `string`, `StyleProp<ViewStyle>` | none | The terminal itself: its background, padding, border. |
 
 ## Events
