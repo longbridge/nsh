@@ -1625,7 +1625,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || merged.len() % SAMPLE_STRIDE != 0
+        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -1672,7 +1672,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.chunks_exact(SAMPLE_STRIDE) {
+    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),

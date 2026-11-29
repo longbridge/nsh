@@ -60,10 +60,11 @@ pub(crate) fn prepare_picked(
     }
 }
 
-/// A picked image as `Picker.java` reads it.
-struct Picked<'a, 'local> {
+/// A picked image as `Picker.java` reads it: its bytes a reference of
+/// `'bytes`, which may belong to an outer local frame than `env`'s.
+struct Picked<'a, 'local, 'bytes> {
     env: &'a mut JNIEnv<'local>,
-    bytes: JByteArray<'local>,
+    bytes: JByteArray<'bytes>,
     /// The bytes when Rust read them already: kept as they are without a
     /// copy back from Java.
     original: Option<Vec<u8>>,
@@ -73,12 +74,12 @@ struct Picked<'a, 'local> {
     orientation: i32,
 }
 
-impl<'a, 'local> Picked<'a, 'local> {
+impl<'a, 'local, 'bytes> Picked<'a, 'local, 'bytes> {
     /// `bytes` read with `Picker.probe`; its type `fallback` (else what its
     /// bytes say) when Android decodes none.
     fn new(
         env: &'a mut JNIEnv<'local>,
-        bytes: JByteArray<'local>,
+        bytes: JByteArray<'bytes>,
         fallback: &str,
         original: Option<Vec<u8>>,
     ) -> jni::errors::Result<Self> {
@@ -125,7 +126,7 @@ impl<'a, 'local> Picked<'a, 'local> {
     }
 }
 
-impl PickedSource for Picked<'_, '_> {
+impl PickedSource for Picked<'_, '_, '_> {
     fn mime(&self) -> &str {
         &self.mime
     }
@@ -149,7 +150,7 @@ impl PickedSource for Picked<'_, '_> {
         quality: Percentage,
     ) -> Option<(Vec<u8>, Size<DevicePixels>)> {
         let env = self.env;
-        let encoded = || -> jni::errors::Result<Option<(Vec<u8>, Size<DevicePixels>)>> {
+        let mut encoded = || -> jni::errors::Result<Option<(Vec<u8>, Size<DevicePixels>)>> {
             // SAFETY: the signature checked in `java::init`.
             let out = unsafe {
                 env.call_static_method_unchecked(
