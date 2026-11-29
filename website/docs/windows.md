@@ -200,7 +200,9 @@ follows Settings > Personalization > Colors live, `fontScale()` the Text size se
 effects setting and the locale the user's regional format. See [Device and environment](./device-and-environment.md).
 
 The `cursor` style follows updates while the mouse rests over a view. When a batch changes the cursor,
-Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer.
+Windows applies the new shape or `"none"` after the whole batch, using the view under the pointer in
+the client area of the app window, including an app-owned window. Removing a view with `cursor: "grab"`
+or `"grabbing"`, such as a drag preview, also refreshes the cursor under the pointer.
 The title bar and resize borders keep their system cursors.
 
 An app declares its windows with [`<Window>` and `Window.open`](../modules/nsh-desktop.md#windows): each is a

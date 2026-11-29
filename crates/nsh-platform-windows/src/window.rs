@@ -2332,24 +2332,40 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
-    let hwnd = surface.hwnd();
     let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let hwnd = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        WindowFromPoint(p)
+    };
+    // The window may show its own dialog root rather than the host surface.
+    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+        return;
+    }
     // SAFETY: plain calls with a local value; the hit test is the window's
     // own (a custom title bar's caption is not the client area).
     let over = unsafe {
-        GetCursorPos(&mut p).is_ok()
-            && WindowFromPoint(p) == hwnd
-            && SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-            )
-            .0 as u32
-                == HTCLIENT
+        SendMessageW(
+            hwnd,
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
+        )
+        .0 as u32
+            == HTCLIENT
     };
     if over {
-        update_cursor(surface, hwnd, surface.scale());
+        // SAFETY: the owned window chooses its input root and scale.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
     }
 }
 

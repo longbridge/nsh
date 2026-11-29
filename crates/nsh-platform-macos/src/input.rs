@@ -377,6 +377,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// handlers must not run.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
+    if view.state().style.cursor == Cursor::Grabbing {
+        input.cursor_dirty.set(true);
+    }
     let inside = |v: &NshView| v.is_within(view.ns());
     if !input.hovered.borrow().is_empty() {
         let left: Vec<NshView> = input
@@ -696,7 +699,17 @@ fn update_cursor(surface: &Surface, x: f32, y: f32) {
 /// (it may bring another app's cursor) and a press's end set it always.
 fn set_cursor_at(surface: &Surface, x: f32, y: f32, always: bool) {
     if surface.input.pointer.borrow().is_some() {
-        // A drag keeps the cursor it began with.
+        // A drag keeps the cursor it began with unless a JS responder's
+        // drag preview explicitly shows a closed hand.
+        if surface.input.js_block.get()
+            && pick(&event_root(surface), x, y)
+                .is_some_and(|hit| cursor_at(&hit) == Cursor::Grabbing)
+            && let Some(cursor) =
+                cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+        {
+            ns_cursor(cursor).set();
+            surface.input.cursor.set(Some(cursor));
+        }
         return;
     }
     let hit = pick(&event_root(surface), x, y);
