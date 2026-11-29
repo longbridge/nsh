@@ -155,7 +155,11 @@ impl MountSink for Sink {
                 .raster_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            crate::text::prerender(&batch, scale, &mut state)
+            crate::resize_bench::submit_started();
+            let t = Instant::now();
+            let r = crate::text::prerender(&batch, scale, &mut state);
+            crate::resize_bench::add(&crate::resize_bench::PRERENDER, t);
+            r
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
         self.send(Message::Batch(batch, sent, rasters));
@@ -700,6 +704,15 @@ impl Surface {
     /// layout at that size is applied before this returns, unless the
     /// engine takes longer than [`RESIZE_WAIT`] (see the module doc).
     pub(crate) fn resized(self: &Rc<Self>, width: f32, height: f32) {
+        if let Some(window) = self.root.ns().window() {
+            crate::resize_bench::start(&window);
+        }
+        let bench_t = Instant::now();
+        self.resized_inner(width, height);
+        crate::resize_bench::add(&crate::resize_bench::RESIZED, bench_t);
+    }
+
+    fn resized_inner(self: &Rc<Self>, width: f32, height: f32) {
         {
             let mut s = self.root.state_mut();
             if s.frame.size.width.0 == width && s.frame.size.height.0 == height {
@@ -708,6 +721,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::resize_bench::RESIZE_AT.store(crate::resize_bench::now_ns(), Ordering::Relaxed);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -722,6 +736,16 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
+        let bench_t = Instant::now();
+        self.await_layout_inner(id, size);
+        crate::resize_bench::add(&crate::resize_bench::AWAIT, bench_t);
+    }
+
+    fn await_layout_inner(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
+        use crate::resize_bench as rb;
+        if self.resize_late.get() {
+            rb::SKIPPED.fetch_add(1, Ordering::Relaxed);
+        }
         if self.resize_late.get()
             || self.mounter.try_borrow_mut().is_err()
             || self.windows.try_borrow_mut().is_err()
@@ -743,15 +767,31 @@ impl Surface {
                 // What waited for a frame comes before the new layout.
                 let queued = std::mem::take(&mut *self.queued.borrow_mut());
                 for message in queued {
+                    let t = Instant::now();
+                    if let Message::Batch(b, ..) = &message {
+                        rb::BATCHES.fetch_add(1, Ordering::Relaxed);
+                        rb::ITEMS.fetch_add(b.items.len() as u64, Ordering::Relaxed);
+                    }
                     applied |= self.handle(message, monitor.as_deref());
+                    rb::add(&rb::HANDLE, t);
                 }
                 loop {
-                    let Ok(message) = rx.recv_deadline(deadline) else {
+                    let t = Instant::now();
+                    let r = rx.recv_deadline(deadline);
+                    rb::add(&rb::WAIT, t);
+                    let Ok(message) = r else {
+                        rb::LATE.fetch_add(1, Ordering::Relaxed);
                         self.resize_late.set(true);
                         break;
                     };
                     let done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    if let Message::Batch(b, ..) = &message {
+                        rb::BATCHES.fetch_add(1, Ordering::Relaxed);
+                        rb::ITEMS.fetch_add(b.items.len() as u64, Ordering::Relaxed);
+                    }
+                    let t = Instant::now();
                     applied |= self.handle(message, monitor.as_deref());
+                    rb::add(&rb::HANDLE, t);
                     if done {
                         break;
                     }
@@ -794,6 +834,13 @@ impl Surface {
     /// Handles what the engine sent. While animations run (see the module
     /// doc), batches wait for the next frame ([`Surface::apply_queued`]).
     fn drain(self: &Rc<Self>) {
+        let bench_t = Instant::now();
+        crate::resize_bench::DRAINS.fetch_add(1, Ordering::Relaxed);
+        self.drain_inner();
+        crate::resize_bench::add(&crate::resize_bench::DRAIN_T, bench_t);
+    }
+
+    fn drain_inner(self: &Rc<Self>) {
         // Woken in a nested run loop while a batch is applied: what the
         // engine sent stays in the channel, in order, until it is done.
         if self.applying.get() {
@@ -954,6 +1001,7 @@ impl Surface {
         self.mounter.borrow_mut().end_batch(self);
         crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
+            crate::resize_bench::start(&window);
             self.set_raster_scale(window.backingScaleFactor());
         }
         crate::access::batch_applied();

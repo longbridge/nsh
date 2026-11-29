@@ -52,6 +52,7 @@ mod net;
 mod panels;
 mod picker;
 mod presenting;
+mod resize_bench;
 mod screen_color;
 mod scroll;
 mod selectable_view;
