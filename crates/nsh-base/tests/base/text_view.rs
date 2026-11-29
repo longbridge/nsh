@@ -2235,7 +2235,7 @@ fn a_right_click_on_a_link_offers_to_open_or_copy_it() {
 fn text_outside_links_keeps_the_platforms_menu_by_default() {
     let mut app = desktop::<DefaultLinkMenu>();
     app.wait_for("the guide").unwrap();
-    app.right_click("Read").unwrap();
+    app.right_click("text:Read the guide today.").unwrap();
     assert!(app.menu().is_none(), "no menu of the view's");
 }
 
@@ -2249,7 +2249,7 @@ fn the_apps_items_join_the_menu_everywhere_and_report_where() {
     app.wait_for("Heard: quote https://example.com/guide")
         .unwrap();
     // Outside the link: the app's item alone, with no URL.
-    app.right_click("Read").unwrap();
+    app.right_click("text:Read the guide today.").unwrap();
     assert_eq!(labels(&app), ["Quote"]);
     app.choose_menu_item("Quote").unwrap();
     app.wait_for("Heard: quote https://example.com/guide, quote -")
