@@ -414,7 +414,7 @@ nsh package --target macos --arch universal
 
 在 Mac App Store 之外，Mac 应用以已签名并经过公证的 `.app` 分发，用户从你的网站或 GitHub Release 下载。`nsh package --target macos --sign …` 构建应用并用你的 Developer ID 签名；公证、装订（staple）和上传则用 Apple 的命令行工具和你的发布主机完成。之后由[应用更新](./app-updates.md)让已安装的副本保持最新。
 
-`nsh publish` 没有 macOS 商店上传：NSH 目前还不能为 Mac App Store 打包。
+面向 Mac App Store 时，`nsh package --target macos --format pkg` 构建沙盒化的应用及其签名的安装包（见 [Mac App Store](#the-mac-app-store)）。
 
 #### 首次发布之前
 
@@ -496,6 +496,67 @@ nsh update-manifest *.tar.gz --notes CHANGES.md --key keys/update.secret
 | 下载后提示“Notes 已损坏，无法打开” | 归档丢失了签名（用会丢弃属性的工具压缩，或签名后被修改）：装订之后用 `ditto` 或 `tar` 归档。 |
 | 公证成功了 Gatekeeper 仍然警告 | 票据没有装订而 Mac 处于离线状态，或下载的应用不是经过公证的那个：先装订，再重新归档。 |
 | 应用无法使用摄像头、麦克风或其他受保护资源 | 在 `macos.infoPlist` 中添加用途说明，并在 `macos.entitlements` 中添加 Hardened Runtime 例外项。 |
+
+### Mac App Store
+
+`nsh package --target macos --format pkg` 构建 Mac App Store 安装包：应用以你的 Apple Distribution 证书、在其 Mac App Store 描述文件下签名，并把描述文件作为 `Contents/embedded.provisionprofile` 带在应用里；`productbuild` 再把它打成一个用 Mac Installer 证书签名的 `.pkg`，可直接上传到 App Store Connect。
+
+#### 首次发布之前
+
+每个开发者账号一次：创建 **Apple Distribution** 和 **Mac Installer Distribution** 证书（Certificates, Identifiers & Profiles → Certificates），并把两者装进打包所用 Mac 的登录钥匙串。`security find-identity -v` 会把它们列为 `Apple Distribution: Example Inc (ABCDE12345)` 和 `3rd Party Mac Developer Installer: Example Inc (ABCDE12345)`。
+
+每个应用一次：注册它的 bundle identifier（Identifiers，平台选 macOS），用 Apple Distribution 证书为它创建 **Mac App Store Connect** 类型的描述文件并下载 `.provisionprofile`，再在 App Store Connect 中创建应用记录。
+
+#### 配置应用
+
+Mac App Store 只接受沙盒化的应用，并且需要应用的类别和图标：
+
+```json
+{
+  "id": "com.example.notes",
+  "icon": "assets/icon.png",
+  "macos": {
+    "entitlements": {
+      "com.apple.security.app-sandbox": true,
+      "com.apple.security.network.client": true
+    },
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.productivity",
+      "ITSAppUsesNonExemptEncryption": false
+    }
+  }
+}
+```
+
+按应用所需加上沙盒权限，例如对外连接用 `com.apple.security.network.client`，本地服务器用 `com.apple.security.network.server`。应用的身份（`com.apple.application-identifier` 和 `com.apple.developer.team-identifier`）来自描述文件。只有描述文件才能授予的权限（`com.apple.developer.*`，例如 Associated Domains）会与描述文件核对，描述文件缺少的能力在签名前就会报告。
+
+#### 构建安装包
+
+```sh
+nsh package --target macos --arch universal --format pkg \
+  --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile Notes_Mac_App_Store.provisionprofile \
+  --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
+```
+
+这会写出 `.nsh/out/<Name>.app` 和 `.nsh/out/<Name>.pkg`。Mac App Store 自己更新应用，所以当 `nsh.json` 中有 [`"updater"`](./app-updates.md) 时，安装包会把它去掉；同一份配置仍然可以为你自己的下载渠道构建 Developer ID 应用。上传前先用 App Store Connect 检查安装包：
+
+```sh
+xcrun altool --validate-app -f .nsh/out/Notes.pkg -t macos --apiKey ABC123DEFG --apiIssuer 69a6de70-0000-0000-0000-000000000000
+```
+
+用 `xcrun altool --upload-package` 或 Apple 的 Transporter 应用上传 `.pkg`，然后在 App Store Connect 中提交该构建审核。
+
+#### 常见错误
+
+| 问题 | 处理方法 |
+|---|---|
+| `the Mac App Store only takes sandboxed apps` | 在 `macos.entitlements` 中设置 `"com.apple.security.app-sandbox": true`。 |
+| `the provisioning profile … is not a Mac App Store profile` | 该描述文件是开发或 Developer ID 类型：创建 Mac App Store Connect 类型的描述文件。 |
+| `the provisioning profile does not grant the entitlement …` | 为应用的标识符启用该能力，然后重新下载描述文件。 |
+| App Store Connect：缺少必需的图标（90236） | 在 `nsh.json` 中设置 `icon`，一张 1024×1024 的 PNG。 |
+| App Store Connect：找不到合适的应用记录 | 在 App Store Connect 中用相同的 bundle identifier 创建应用记录。 |
+| `productbuild` 找不到签名身份 | 把 Mac Installer Distribution 证书连同私钥装进登录钥匙串。 |
 
 ## Linux
 
@@ -892,7 +953,7 @@ entitlements：
   这时为应用的标识符启用对应的 capability，再重新下载描述文件。
 - **iOS 模拟器**包直接用应用写的 entitlements 签名。
 - **macOS** 包用应用的 entitlements 签名（默认 ad hoc，传入 `--sign <identity>` 时启用 Hardened Runtime）。带
-  `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：`nsh package` 会对这些项给出警告，运行前需要先嵌入对应的描述文件（`Contents/embedded.provisionprofile`）并重新签名。
+  `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：用 `--profile <file.provisionprofile>` 传入该描述文件，`nsh package` 会把它嵌入为 `Contents/embedded.provisionprofile`，将这些 entitlements 与它核对，并以其中的身份为应用签名（不传时只对这些项给出警告）。Mac App Store 安装包总是需要描述文件（见 [Mac App Store](#the-mac-app-store)）。
 
 ### 其他语言的 Info.plist 文字
 

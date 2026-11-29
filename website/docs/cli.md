@@ -222,11 +222,12 @@ Builds an installable app in release mode. A Rust app (`nsh.json` `"root"`) is p
 | `--build <BUILD>` | Build number. |
 | `--icon <ICON>` | App icon: a square PNG, ideally 1024×1024. |
 | `--sign <IDENTITY>` | iOS devices and macOS: code signing identity, e.g. `"Apple Development: …"` or `"Developer ID Application: …"`. On macOS, enables Hardened Runtime and secure timestamping. |
-| `--profile <FILE>` | iOS devices: provisioning profile (`.mobileprovision`). Entitlements come from it. Repeat it to give each app extension (`nsh.json` `ios.extensions`) its own. |
+| `--profile <FILE>` | iOS devices: provisioning profile (`.mobileprovision`). Entitlements come from it. Repeat it to give each app extension (`nsh.json` `ios.extensions`) its own. macOS: the app's profile (`.provisionprofile`), embedded, granting the entitlements only a profile can and the app's identity; with `--format pkg` a Mac App Store profile ([Packaging](./packaging.md#the-mac-app-store)). |
+| `--installer-sign <IDENTITY>` | macOS `--format pkg`: the identity that signs the installer package, e.g. `"3rd Party Mac Developer Installer: …"`. |
 | `--keystore <FILE>` | Android: release keystore. Default: the debug key in `~/.android/debug.keystore` (created if missing). |
 | `--key-alias <ALIAS>` | Android: key alias in the keystore. |
 | `--keystore-password <PASSWORD>` | Android: keystore password. Also read from `NSH_KEYSTORE_PASSWORD`. |
-| `--format <FORMAT>` | Android: `apk` (default) or `aab`, an Android App Bundle for Google Play, signed with `jarsigner`. Linux: `appimage`, `flatpak`, `deb` or `rpm`, besides the directory and archive ([Packaging](./packaging.md#linux)). Not with `--run`. |
+| `--format <FORMAT>` | Android: `apk` (default) or `aab`, an Android App Bundle for Google Play, signed with `jarsigner`. Linux: `appimage`, `flatpak`, `deb` or `rpm`, besides the directory and archive ([Packaging](./packaging.md#linux)). macOS: `pkg`, a Mac App Store installer package besides the `.app`, which needs `--sign`, `--profile` and `--installer-sign` ([Packaging](./packaging.md#the-mac-app-store)). Not with `--run`. |
 | `--abi <ABI>` | Android: the ABIs of the APK (`arm64-v8a`, `armeabi-v7a`, `x86_64`), repeated or separated by commas. Default: `arm64-v8a` and `armeabi-v7a`, plus the device's with `--run`. |
 | `--arch <ARCH>` | macOS: the processors the app runs on, `arm64` (Apple silicon), `x86_64` (Intel) or `universal` (both, in one executable). Default: this Mac's. A runner for another processor needs its Rust target (`rustup target add x86_64-apple-darwin`). |
 | `--run` | Install and launch the app afterwards: in the simulator (`ios-simulator`) or on the connected Android device; `macos`, `linux` and `windows` launch it; `web` serves the site on this machine at the address it prints. |

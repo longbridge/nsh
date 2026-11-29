@@ -718,9 +718,16 @@ struct PackageArgs {
     sign: Option<String>,
     /// Provisioning profile for devices (`.mobileprovision`). Repeat it to
     /// give each app extension (`nsh.json` `ios.extensions`) its own: every
-    /// bundle takes the profile for its identifier.
+    /// bundle takes the profile for its identifier. macOS: the app's
+    /// profile (`.provisionprofile`), embedded and granting the
+    /// entitlements only a profile can, such as a Mac App Store profile for
+    /// `--format pkg`.
     #[arg(long)]
     profile: Vec<PathBuf>,
+    /// macOS `--format pkg`: the identity that signs the installer package,
+    /// e.g. "3rd Party Mac Developer Installer: …".
+    #[arg(long)]
+    installer_sign: Option<String>,
     /// Android release keystore (default: the debug key).
     #[arg(long, requires = "key_alias")]
     keystore: Option<PathBuf>,
@@ -739,7 +746,9 @@ struct PackageArgs {
     /// AppImage (`appimage`), a Flatpak (`flatpak`), a Debian package
     /// (`deb`) or an RPM package (`rpm`); on Windows also an
     /// MSIX package (`msix`, the Microsoft Store), signed with `--sign
-    /// <cert.pfx>` when given.
+    /// <cert.pfx>` when given; on macOS also an installer package for the
+    /// Mac App Store (`pkg`), which needs `--sign`, `--profile` and
+    /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
@@ -1274,6 +1283,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 icon,
                 sign,
                 profile,
+                installer_sign,
                 keystore,
                 key_alias,
                 keystore_password,
@@ -1298,6 +1308,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 config,
                 sign: sign.as_deref(),
                 profiles: &profile,
+                installer_sign: installer_sign.as_deref(),
                 keystore: keystore.as_deref().map(|k| {
                     (
                         k,

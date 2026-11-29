@@ -644,6 +644,7 @@ fn package_for_run(
         config,
         sign: None,
         profiles: &[],
+        installer_sign: None,
         keystore: None,
         abis,
         format: crate::android::Format::Apk,

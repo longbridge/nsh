@@ -325,6 +325,9 @@ pub(crate) enum Format {
     Rpm,
     /// Windows: an MSIX package, for the Microsoft Store (`msix.rs`).
     Msix,
+    /// macOS: an installer package for the Mac App Store, besides the
+    /// `.app` (`productbuild`, signed with `--installer-sign`).
+    Pkg,
 }
 
 impl Format {
@@ -337,6 +340,7 @@ impl Format {
             Format::Deb => "deb",
             Format::Rpm => "rpm",
             Format::Msix => "msix",
+            Format::Pkg => "pkg",
         }
     }
 

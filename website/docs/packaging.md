@@ -475,7 +475,8 @@ GitHub Release. `nsh package --target macos --sign …` builds the app and signs
 notarization, stapling and uploading are done with Apple's command line tools and your release host.
 [App Updates](./app-updates.md) then keeps installed copies up to date.
 
-`nsh publish` has no macOS store upload: NSH does not package for the Mac App Store yet.
+For the Mac App Store, `nsh package --target macos --format pkg` builds a sandboxed app and its signed installer
+package instead ([The Mac App Store](#the-mac-app-store)).
 
 #### Before the first release
 
@@ -571,6 +572,82 @@ manifest, download the archive, verify it and the app's code signature, and repl
 | "Notes is damaged and can't be opened" after download | The archive lost the signature (zipped with a tool that drops attributes, or modified after signing): archive with `ditto` or `tar` after stapling. |
 | Gatekeeper warns although notarization succeeded | The ticket was not stapled and the Mac is offline, or the downloaded app is not the one notarized: staple, then archive again. |
 | The app cannot use the camera, microphone or other protected resources | Add the usage description to `macos.infoPlist` and the Hardened Runtime exception to `macos.entitlements`. |
+
+### The Mac App Store
+
+`nsh package --target macos --format pkg` builds a Mac App Store package: the app is signed with your Apple
+Distribution certificate under its Mac App Store provisioning profile, which it carries as
+`Contents/embedded.provisionprofile`, and `productbuild` wraps it in a `.pkg` signed with your Mac Installer
+certificate, ready to upload to App Store Connect.
+
+#### Before the first release
+
+Once per developer account, create an **Apple Distribution** and a **Mac Installer Distribution** certificate
+(Certificates, Identifiers & Profiles → Certificates) and install both in the login keychain of the Mac that packages
+the app. `security find-identity -v` lists them as `Apple Distribution: Example Inc (ABCDE12345)` and
+`3rd Party Mac Developer Installer: Example Inc (ABCDE12345)`.
+
+Once per app, register its bundle identifier (Identifiers, platform macOS), create a provisioning profile of the
+**Mac App Store Connect** type for it with the Apple Distribution certificate, download the `.provisionprofile`, and
+create the app's record in App Store Connect.
+
+#### Configure the app
+
+The Mac App Store takes only sandboxed apps, and needs the app's category and icon:
+
+```json
+{
+  "id": "com.example.notes",
+  "icon": "assets/icon.png",
+  "macos": {
+    "entitlements": {
+      "com.apple.security.app-sandbox": true,
+      "com.apple.security.network.client": true
+    },
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.productivity",
+      "ITSAppUsesNonExemptEncryption": false
+    }
+  }
+}
+```
+
+Add the sandbox entitlements the app uses, such as `com.apple.security.network.client` for outgoing connections or
+`com.apple.security.network.server` for a local server. The app's identity (`com.apple.application-identifier` and
+`com.apple.developer.team-identifier`) comes from the profile. Entitlements that only a profile grants
+(`com.apple.developer.*`, such as Associated Domains) are checked against it, so a capability the profile lacks is
+reported before signing.
+
+#### Build the package
+
+```sh
+nsh package --target macos --arch universal --format pkg \
+  --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile Notes_Mac_App_Store.provisionprofile \
+  --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
+```
+
+This writes `.nsh/out/<Name>.app` and `.nsh/out/<Name>.pkg`. The Mac App Store updates the app itself, so the package
+leaves out [`"updater"`](./app-updates.md) when `nsh.json` has one, and the same configuration still builds the
+Developer ID app for your own downloads. Check the package with App Store Connect before uploading it:
+
+```sh
+xcrun altool --validate-app -f .nsh/out/Notes.pkg -t macos --apiKey ABC123DEFG --apiIssuer 69a6de70-0000-0000-0000-000000000000
+```
+
+Upload the `.pkg` with `xcrun altool --upload-package` or Apple's Transporter app, then submit the build for review in
+App Store Connect.
+
+#### Common errors
+
+| Problem | What to do |
+|---|---|
+| `the Mac App Store only takes sandboxed apps` | Set `"com.apple.security.app-sandbox": true` in `macos.entitlements`. |
+| `the provisioning profile … is not a Mac App Store profile` | The profile is a development or Developer ID one: create a profile of the Mac App Store Connect type. |
+| `the provisioning profile does not grant the entitlement …` | Enable the capability for the app's identifier, then download the profile again. |
+| App Store Connect: missing required icon (90236) | Set `icon` in `nsh.json`, a 1024×1024 PNG. |
+| App Store Connect: no suitable application records were found | Create the app's record in App Store Connect with the same bundle identifier. |
+| `productbuild` cannot find the identity | Install the Mac Installer Distribution certificate with its private key in the login keychain. |
 
 ## Linux
 
@@ -1048,8 +1125,9 @@ Entitlements:
 - **The iOS simulator** is signed with the app's entitlements as they are.
 - **macOS** packages are signed with the app's entitlements, ad hoc by default or with `--sign <identity>` (Hardened
   Runtime). macOS launches an app with `com.apple.developer.*` entitlements or keychain access groups only under a
-  provisioning profile that grants them: `nsh package` warns about them, and a matching profile must be embedded as
-  `Contents/embedded.provisionprofile` and signed before the app runs.
+  provisioning profile that grants them: pass it with `--profile <file.provisionprofile>`, and `nsh package` embeds it
+  as `Contents/embedded.provisionprofile`, checks those entitlements against it and signs the app with its identity
+  (without one, it warns about them). A Mac App Store package always takes its profile ([The Mac App Store](#the-mac-app-store)).
 
 ### Info.plist text in other languages
 
