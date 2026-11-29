@@ -226,16 +226,32 @@ fn font_family(data: &[u8]) -> Result<String, String> {
         _ => Ok(data.to_vec()),
     }
     .map_err(|e| format!("the WOFF font does not decompress: {e:?}"))?;
-    let face = ttf_parser::Face::parse(&unwrapped, 0).map_err(|e| e.to_string())?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&unwrapped)?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 /// `rel` as a published path: `/`-separated, inside the directory.

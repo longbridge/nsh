@@ -2297,16 +2297,32 @@ fn woff_tables_size(data: &[u8]) -> Result<Option<u64>, String> {
 /// 1). A WOFF or WOFF2 font's is the one of the font it holds.
 pub fn font_family(data: &[u8]) -> Result<String, String> {
     let data = font_data(data)?;
-    let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("not a font: {e}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&data).map_err(|e| format!("not a font: {e}"))?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 #[cfg(test)]
@@ -2876,13 +2892,14 @@ mod tests {
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {
-            let face = ttf_parser::Face::parse(data, 0).expect("a font");
-            let family = face
-                .names()
-                .into_iter()
-                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-                .and_then(|n| n.to_string());
-            (family, face.number_of_glyphs(), face.glyph_index('P'))
+            use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+            let font = parse_font(data).expect("a font");
+            let family = font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME);
+            (
+                family,
+                font.maxp().expect("maxp").num_glyphs(),
+                font.charmap().map('P'),
+            )
         };
         let original = face(ttf);
         assert_eq!(original.0.as_deref(), Some("Pacifico"));
