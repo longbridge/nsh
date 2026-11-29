@@ -698,26 +698,67 @@ impl<M: TextEngine> Core<M> {
     /// `new` not in `old` start. A link of a text listens through its text
     /// block's links ([`crate::text::TextLink::events`]): the block is
     /// merged again.
+    ///
+    /// Both lists are sorted and hold each node once
+    /// ([`Self::sync_overlay_listeners`]). This runs every commit, and on a
+    /// desktop the hints' list holds an anchor for each link of a document
+    /// in the view: the lists are walked side by side, not each searched
+    /// for the other's nodes.
     fn rewatch(&mut self, old: &[(Key, NodeId)], new: &[(Key, NodeId)], bit: u8) {
-        for &(k, id) in old {
-            if !new.contains(&(k, id)) && self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
-                self.nodes[k as usize].overlay_watched &= !bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
-                }
-            }
+        debug_assert!(old.is_sorted() && new.is_sorted());
+        if old == new {
+            self.watching(old.len());
+            return;
         }
-        for &(k, id) in new {
-            if !old.contains(&(k, id)) {
-                self.nodes[k as usize].overlay_watched |= bit;
-                self.mark(k, super::dirty::EVENTS);
-                if self.nodes[k as usize].inline {
-                    self.mark_text_block(k);
+        let (mut i, mut j) = (0, 0);
+        loop {
+            self.watching(1);
+            let (start, (k, id)) = match (old.get(i), new.get(j)) {
+                (Some(&a), Some(&b)) if a == b => {
+                    i += 1;
+                    j += 1;
+                    continue;
                 }
+                (Some(&a), Some(&b)) if b < a => {
+                    j += 1;
+                    (true, b)
+                }
+                (Some(&a), _) => {
+                    i += 1;
+                    (false, a)
+                }
+                (None, Some(&b)) => {
+                    j += 1;
+                    (true, b)
+                }
+                (None, None) => break,
+            };
+            if start {
+                self.nodes[k as usize].overlay_watched |= bit;
+            } else if self.nodes.get(k as usize).is_some_and(|n| n.id == id) {
+                self.nodes[k as usize].overlay_watched &= !bit;
+            } else {
+                // Released since: its key may be another node's now.
+                continue;
+            }
+            self.mark(k, super::dirty::EVENTS);
+            if self.nodes[k as usize].inline {
+                self.mark_text_block(k);
             }
         }
     }
+
+    /// `n` more watched nodes looked at to tell what starts and stops
+    /// listening ([`super::components::Components::watch_work`]).
+    #[cfg(test)]
+    fn watching(&self, n: usize) {
+        let work = &self.components.watch_work;
+        work.set(work.get() + n);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn watching(&self, _n: usize) {}
 
     /// What hint overlay `key` is placed against and whose pointer it
     /// follows: its anchor, else its parent when that is a span of a text

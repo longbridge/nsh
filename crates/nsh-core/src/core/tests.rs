@@ -37962,6 +37962,166 @@ fn toolbar_core(ids: &[NodeId]) -> Core<FakeEngine> {
     c
 }
 
+/// Those of views `ids` that a hint watches for the pointer.
+fn hint_watched(c: &Core<FakeEngine>, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            c.key(id).is_ok_and(|k| {
+                c.nodes[k as usize].overlay_watched & super::overlay::watch::HINT != 0
+            })
+        })
+        .collect()
+}
+
+/// An element listens to the pointer while its tooltip's hint is in the
+/// view, whatever starts and stops listening beside it in the same commit.
+#[test]
+fn hint_anchors_listen_while_their_hints_are_in_the_view() {
+    let ids: Vec<NodeId> = (0..8).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids[..6] {
+        give_tooltip(&mut c, id, id + 2, "Tool");
+    }
+    c.commit();
+    assert_eq!(hint_watched(&c, &ids), ids[..6]);
+    // One hides, one loses its tooltip, one past them gains one.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("none"))]),
+            Op::SetProp {
+                id: ids[3],
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::None),
+            },
+        ],
+    );
+    give_tooltip(&mut c, ids[6], ids[6] + 2, "Tool");
+    c.commit();
+    assert_eq!(
+        hint_watched(&c, &ids),
+        [ids[0], ids[2], ids[4], ids[5], ids[6]]
+    );
+    // The hidden one shows again; one goes, and a view made in the same
+    // commit (which may take its key) listens for its own tooltip.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("flex"))]),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: ids[4],
+            },
+            Op::Release { id: ids[4] },
+        ],
+    );
+    add(
+        &mut c,
+        200,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 200, 202, "Tool");
+    c.commit();
+    let mut all = ids.clone();
+    all.push(200);
+    assert_eq!(
+        hint_watched(&c, &all),
+        [ids[0], ids[1], ids[2], ids[5], ids[6], 200]
+    );
+}
+
+/// What telling the anchors of `n` tooltips in the view which listen
+/// looked at over two commits, one changing none of them and one hiding
+/// one ([`Components::watch_work`]).
+fn hint_watch_work(n: u32) -> usize {
+    let ids: Vec<NodeId> = (0..n).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids {
+        give_tooltip(&mut c, id, id + 2, "Link");
+    }
+    c.commit();
+    c.components.watch_work.set(0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![style_op(
+            ids[ids.len() / 2],
+            &[("display", StyleValue::Str("none"))],
+        )],
+    );
+    c.commit();
+    c.components.watch_work.get()
+}
+
+/// Each of a document's links has a hint whose anchor listens while it is
+/// in the view, and every commit tells which anchors start and stop: it
+/// walks them once, so four times the links is about four times the work.
+#[test]
+fn hint_anchors_are_looked_at_once_a_commit() {
+    let (few, many) = (hint_watch_work(400), hint_watch_work(1_600));
+    assert!(
+        many <= 5 * few.max(1),
+        "{few} for 400 links, {many} for 1,600"
+    );
+}
+
+/// A commit that changes nothing, with `n` tooltips' hints in the view
+/// twelve views deep, as a document's links are: on a desktop, where
+/// their anchors listen to the pointer, and on a phone, where they do not.
+/// `cargo test --release -p nsh-core --lib bench_hint_overlays_per_commit
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_hint_overlays_per_commit() {
+    use crate::platform::{Idiom, Os};
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                idiom,
+                ..crate::element::Environment::default()
+            });
+            let mut parent = ROOT_ID;
+            for depth in 0..12 {
+                let id = 1_000_000 + depth * 2;
+                add(&mut c, id, Tag::View, parent, &[]);
+                parent = id;
+            }
+            for i in 0..n {
+                let id = 2 + i * 8;
+                add(
+                    &mut c,
+                    id,
+                    Tag::View,
+                    parent,
+                    &[("height", StyleValue::Number(20.0))],
+                );
+                give_tooltip(&mut c, id, id + 2, "Link");
+            }
+            c.commit();
+            c.commit();
+            let runs = 200;
+            let best = (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..runs {
+                        c.commit();
+                    }
+                    start.elapsed() / runs
+                })
+                .min()
+                .unwrap();
+            eprintln!(
+                "{idiom:?} {n} tooltips ({} anchors listening): {best:?} a commit",
+                c.overlay_state.hinting.len(),
+            );
+        }
+    }
+}
+
 #[test]
 fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);

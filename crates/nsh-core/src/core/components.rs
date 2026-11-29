@@ -890,6 +890,10 @@ pub(super) struct Components {
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
     pub(super) position_work: std::cell::Cell<usize>,
+    /// Watched nodes looked at to tell which start and stop listening to
+    /// touches or the pointer for the overlays (`Core::rewatch`).
+    #[cfg(test)]
+    pub(super) watch_work: std::cell::Cell<usize>,
     /// Mount items looked at when views take the kind of their
     /// component's root ([`Core::retag`]).
     #[cfg(test)]
@@ -1126,6 +1130,8 @@ impl Default for Components {
             placing_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
+            #[cfg(test)]
+            watch_work: Default::default(),
             #[cfg(test)]
             retag_work: Default::default(),
             #[cfg(test)]
