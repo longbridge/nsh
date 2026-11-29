@@ -132,7 +132,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release.
+    /// that point, as do its drags and release. From macOS 27 the strip of
+    /// a hidden title bar over the content (the frame above its content
+    /// layout rectangle) needs it too, where AppKit hits the app's own view
+    /// and still gives the press only to a view that is a key stop.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -210,8 +213,11 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would give it to a view outside the content
-    /// that does not accept the first mouse (the title bar's toolbar).
+    /// that is not key, AppKit would not give it to the app's own view:
+    /// either a view outside the content that does not accept the first
+    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
+    /// bar's strip over the content (a hidden title bar's), where AppKit
+    /// takes a press for the title bar's own unless its view is a key stop.
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -219,12 +225,19 @@ impl NshWindow {
         let content = self.contentView()?;
         // SAFETY: a view's superview, read on the main thread.
         let frame = unsafe { content.superview() }?;
+        let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
-        let hit = frame.hitTest(event.locationInWindow())?;
-        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
+        let hit = frame.hitTest(at)?;
+        if hit.isDescendantOf(&content) {
+            // The title bar is the frame above the content layout rectangle.
+            let layout = self.contentLayoutRect();
+            if at.y < layout.origin.y + layout.size.height {
+                return None;
+            }
+        } else if hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
-        content.hitTest(frame.convertPoint_fromView(event.locationInWindow(), None))
+        content.hitTest(frame.convertPoint_fromView(at, None))
     }
 }
 
@@ -286,7 +299,7 @@ fn make_window(
         };
         Retained::into_super(Retained::into_super(panel))
     } else {
-        new_window(mtm, rect, style, focusable, false, false)
+        new_window(mtm, rect, style, focusable, false, in_background(mtm))
     };
     // SAFETY: the window is kept in `Surface::windows` until it goes.
     unsafe { window.setReleasedWhenClosed(false) };
