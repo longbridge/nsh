@@ -605,6 +605,10 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         },
     );
     set_attributes(surface, id, &options.attributes);
+    // The app's appearance was settled before this window opened (under
+    // `run_app`, on the invisible host): it takes it now, or its menus stay
+    // light in a dark app until the appearance changes once more.
+    apply_scheme(surface, id);
     if surface.fps_window().is_none() {
         surface.fps_follow(Some((window.upcast_ref(), &overlay_of(surface, id))));
     }
