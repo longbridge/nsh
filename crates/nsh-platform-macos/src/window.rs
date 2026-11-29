@@ -1375,17 +1375,32 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
+/// Whether a minimized key-capable window needs its restore and key steps
+/// separated. `makeKeyAndOrderFront:` combines them into an AppKit transaction
+/// that can produce stepped Dock frames for a large native window.
+fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
+    minimized && key && can_become_key
+}
+
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if focus && window.isMiniaturized() {
+    let minimized = window.isMiniaturized();
+    let can_become_key = window.canBecomeKeyWindow();
+    let direct = direct_restore(minimized, key, can_become_key);
+    if focus && minimized && !direct {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
-    if key && window.canBecomeKeyWindow() {
-        window.makeKeyAndOrderFront(None);
+    if key && can_become_key {
+        if direct {
+            window.deminiaturize(None);
+            window.makeKeyWindow();
+        } else {
+            window.makeKeyAndOrderFront(None);
+        }
         became_key(surface, window);
     } else {
         window.orderFront(None);
@@ -2889,6 +2904,14 @@ mod tests {
             assert_eq!(activation(false, true, true, focus), Activation::None);
             assert_eq!(activation(false, false, false, focus), Activation::None);
         }
+    }
+
+    #[test]
+    fn minimized_key_windows_restore_before_becoming_key() {
+        assert!(direct_restore(true, true, true));
+        assert!(!direct_restore(false, true, true));
+        assert!(!direct_restore(true, false, true));
+        assert!(!direct_restore(true, true, false));
     }
 
     #[test]
