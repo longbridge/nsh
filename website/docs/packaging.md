@@ -635,8 +635,8 @@ Developer ID app for your own downloads. Check the package with App Store Connec
 xcrun altool --validate-app -f .nsh/out/Notes.pkg -t macos --apiKey ABC123DEFG --apiIssuer 69a6de70-0000-0000-0000-000000000000
 ```
 
-Upload the `.pkg` with `xcrun altool --upload-package` or Apple's Transporter app, then submit the build for review in
-App Store Connect.
+Then upload it, prepare its listing and submit it for review with [`nsh publish macos`](./publish.md#publish-to-the-mac-app-store)
+(or upload it with `xcrun altool --upload-package` or Apple's Transporter app and submit it in App Store Connect).
 
 #### Common errors
 

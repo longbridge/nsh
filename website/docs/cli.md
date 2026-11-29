@@ -532,3 +532,14 @@ the setup. Flags also accept
 `NSH_APP_STORE_APP_ID`, `NSH_APP_STORE_ISSUER_ID`, `NSH_APP_STORE_KEY_ID` and
 `NSH_APP_STORE_PRIVATE_KEY`. The app ID defaults to `nsh.json` `store.ios.appId` and the key to
 `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`, so a configured app runs `nsh publish ios <IPA>`. See [Publish to the App Store](./publish.md#upload-to-testflight) for signing, credentials and processing.
+
+## nsh publish macos
+
+```sh
+nsh publish macos <PKG> [--app-id <ID>] [--issuer-id <ID>] [--key-id <ID>] [--private-key <PATH>]
+```
+
+Uploads a Mac App Store package (`nsh package --target macos --format pkg`) to App Store Connect and takes it as far
+as `nsh publish ios` takes an IPA, with the same flags and environment variables. The app ID defaults to `nsh.json`
+`store.macos.appId`. `nsh publish status macos` and `nsh publish doctor macos` report the release state and check the
+setup. See [Publish to the Mac App Store](./publish.md#publish-to-the-mac-app-store).

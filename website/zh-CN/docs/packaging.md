@@ -545,7 +545,7 @@ nsh package --target macos --arch universal --format pkg \
 xcrun altool --validate-app -f .nsh/out/Notes.pkg -t macos --apiKey ABC123DEFG --apiIssuer 69a6de70-0000-0000-0000-000000000000
 ```
 
-用 `xcrun altool --upload-package` 或 Apple 的 Transporter 应用上传 `.pkg`，然后在 App Store Connect 中提交该构建审核。
+然后用 [`nsh publish macos`](./publish.md#publish-to-the-mac-app-store) 上传它、准备商店信息并提交审核（也可以用 `xcrun altool --upload-package` 或 Apple 的 Transporter 应用上传 `.pkg`，再在 App Store Connect 中提交审核）。
 
 #### 常见错误
 
