@@ -70,9 +70,7 @@ impl PackageTarget {
         use crate::module_meta::Platform;
         match self {
             PackageTarget::Ios => Some((&["aarch64-apple-ios"], Platform::Ios)),
-            PackageTarget::IosSimulator => {
-                Some((&[runtime::IOS_SIMULATOR_TRIPLE], Platform::Ios))
-            }
+            PackageTarget::IosSimulator => Some((&[runtime::IOS_SIMULATOR_TRIPLE], Platform::Ios)),
             PackageTarget::Macos => Some((
                 arch.unwrap_or_else(Arch::native).macos_triples(),
                 Platform::Macos,
@@ -728,11 +726,50 @@ pub(crate) fn desktop_app_json(
     info
 }
 
+/// Set by `nsh run --window-size`: the size, in points, the developer asked
+/// the window to open at. It takes the place of `nsh.json`
+/// `window.defaultSize`, which would otherwise resize the window once the
+/// app loads ([`window_json`]).
+static WINDOW_SIZE: std::sync::Mutex<Option<(f64, f64)>> = std::sync::Mutex::new(None);
+
+/// Opens this command's main window at `size` (`WxH` in points, as
+/// `--window-size` gives it) whatever `nsh.json` `window.defaultSize` says
+/// ([`WINDOW_SIZE`]). A size that is not two positive numbers is left to
+/// the host, which reads the same argument.
+pub(crate) fn set_window_size(size: &str) {
+    let parsed = size.split_once('x').and_then(|(width, height)| {
+        let (width, height) = (
+            width.trim().parse::<f64>().ok()?,
+            height.trim().parse::<f64>().ok()?,
+        );
+        (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
+            .then_some((width, height))
+    });
+    *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+}
+
 /// `nsh.json` `"window"` of the app at `entry` (checked), as JSON: the
-/// dev server's app info carries it.
+/// dev server's app info carries it. Its `defaultSize` is the size
+/// `--window-size` asked for, when it did ([`set_window_size`]).
 pub(crate) fn window_json(entry: &Path) -> Option<String> {
     let entry = dunce::canonicalize(entry).ok()?;
-    read_config(&entry).ok()?.window.map(|w| w.to_string())
+    let size = *WINDOW_SIZE.lock().unwrap_or_else(|e| e.into_inner());
+    let window = read_config(&entry).ok()?.window?;
+    Some(sized_window(window, size).to_string())
+}
+
+/// `window` (`nsh.json` `"window"`) with `size`, when there is one, as its
+/// `defaultSize` in place of its own.
+fn sized_window(mut window: serde_json::Value, size: Option<(f64, f64)>) -> serde_json::Value {
+    if let (Some((width, height)), Some(object)) = (size, window.as_object_mut())
+        && object.contains_key("defaultSize")
+    {
+        object.insert(
+            "defaultSize".to_owned(),
+            serde_json::json!({ "width": width, "height": height }),
+        );
+    }
+    window
 }
 
 /// `nsh.json` `"application"` of the app at `entry` (checked), as JSON: the
@@ -3169,6 +3206,33 @@ fn make_ipa(app: &Path, ipa: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// `nsh run --window-size` opens the window at its size, not at
+    /// `nsh.json` `window.defaultSize`, which the host would otherwise
+    /// resize the window to once the app loads (#3670).
+    #[test]
+    fn the_window_size_argument_replaces_default_size() {
+        let window = serde_json::json!({
+            "defaultSize": { "width": 1280, "height": 820 },
+            "title": "Sizes",
+        });
+        let sized = super::sized_window(window.clone(), Some((420.0, 760.0)));
+        assert_eq!(
+            sized,
+            serde_json::json!({
+                "defaultSize": { "width": 420.0, "height": 760.0 },
+                "title": "Sizes",
+            })
+        );
+        // Without the argument, or without a `defaultSize` to give way, the
+        // window is as `nsh.json` says.
+        assert_eq!(super::sized_window(window.clone(), None), window);
+        let plain = serde_json::json!({ "title": "Sizes" });
+        assert_eq!(
+            super::sized_window(plain.clone(), Some((420.0, 760.0))),
+            plain
+        );
+    }
+
     use super::*;
 
     /// `watch.ignore` reads as the watcher's skip list; without it there
