@@ -131,6 +131,11 @@ impl Headless {
             Some(hold) => (hold, true),
             None => (LANDING, false),
         };
+        if !self.touches.is_empty() {
+            return Err(
+                "a drag comes after the `touch` fingers lift: lift or cancel them first".into(),
+            );
+        }
         // A new drag lifts the finger an earlier one left down.
         if let Some(finger) = self.finger.take() {
             self.finger_lifted(finger);
@@ -202,7 +207,7 @@ impl Headless {
         };
         finger.velocity.add(0.0, start);
         if finger.reporting {
-            self.touch(TouchPhase::Start, &finger, None);
+            self.finger_touch(TouchPhase::Start, &finger, None);
         }
         // Inside a scroll view a touch presses only once it rests: a drag
         // moves away before. The mouse presses at once (a drag selects text
@@ -280,7 +285,7 @@ impl Headless {
             finger.mode = Mode::Free;
         }
         if finger.reporting {
-            self.touch(TouchPhase::Move, finger, activated);
+            self.finger_touch(TouchPhase::Move, finger, activated);
         }
         let distance = Points(tx.0.hypot(ty.0));
         // JS hears of the first move only now: its responder gets a chance
@@ -304,7 +309,7 @@ impl Headless {
                 Some((view, Candidate::Scroll { .. })) => {
                     // The scroll view takes the touches over from JS.
                     if finger.reporting {
-                        self.touch(TouchPhase::Cancel, finger, None);
+                        self.finger_touch(TouchPhase::Cancel, finger, None);
                         finger.reporting = false;
                     }
                     finger.gate = None;
@@ -349,7 +354,7 @@ impl Headless {
     /// The finger lifted: ends what it did.
     fn finger_lifted(&mut self, mut finger: Finger) {
         if finger.reporting {
-            self.touch(TouchPhase::End, &finger, None);
+            self.finger_touch(TouchPhase::End, &finger, None);
         }
         match finger.mode {
             Mode::Pan(view) => {
@@ -384,7 +389,7 @@ impl Headless {
 
     /// Sends the finger's touch of `phase` to the views listening to
     /// touches (the root hands it to the JS responder system).
-    fn touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
+    fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
         let event = TouchEvent {
             phase,
             timestamp: finger.time,
