@@ -186,6 +186,16 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   to their 32-point-tile-aligned bounds (`CanvasState::content_bounds`, translating the context by `-frame.origin`),
   and a canvas that paints nothing visible removes its content layer instead of allocating a backing store. Both
   surfaces follow the view's clipping, opacity, scale and visibility. Contents stay in the screen's format.
+- **A long panned canvas is composited from tiles** (`canvas/tiles.rs`, planned by `nsh_core::canvas::tiles`): a
+  drawing panned as a whole by a slot `translate` (maybe zoomed by a slot `scale` right after it) with at least
+  `MIN_TILED_OPS` operations after the pan has no content layer. Its content is rasterized in 256-pixel tiles on a
+  global queue (at most four at once, the nearest to the view's center first), each a `CGImage` in a sublayer of a
+  container whose transform is the pan and zoom, under a layer clipping to the view. A pan or zoom frame sets that
+  transform and plans the visible tiles, without replaying anything on the main thread; missing tiles are stood in
+  for by other levels' or the previous drawing's, and the level follows the zoom once it rests `SETTLE_MS`. Other
+  slots (a line width following the zoom) show once they rest `SETTLE_MS` too, so an animation does not discard
+  tiles every frame; then, as for a loaded image, the tiles are rasterized again (the old ones showing meanwhile).
+  `NSH_CANVAS_TILES=0` turns tiles off; shorter drawings keep the `PAN_MARGIN` layer that moves with the pan.
 - **Canvas text is laid out once** (`canvas/lines.rs`): a canvas keeps the `CTLine` of each text and font it
   draws, and the fonts, as Windows and Linux keep their DirectWrite / Pango layouts. The line takes its color from
   the context, so a fill or stroke in any color reuses it. A new drawing keeps only the lines the previous one drew,

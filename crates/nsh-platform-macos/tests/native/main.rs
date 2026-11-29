@@ -15,6 +15,8 @@
 #[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
+mod canvas_tiles;
+#[cfg(target_os = "macos")]
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod deleted_scroll;
@@ -275,6 +277,8 @@ fn main() {
                 canvas_bounds::run_scale();
             } else if std::env::var_os("NSH_CANVAS_BOUNDS_CHECK_ONLY").is_some() {
                 canvas_bounds::run();
+            } else if std::env::var_os("NSH_CANVAS_TILES_CHECK_ONLY").is_some() {
+                canvas_tiles::run();
             } else if std::env::var_os("NSH_MASK_CORNERS_CHECK_ONLY").is_some() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
@@ -313,6 +317,7 @@ fn main() {
                 gpu_view::run();
                 canvas_bounds::run();
                 canvas_bounds::run_scale();
+                canvas_tiles::run();
                 mask_corners::run();
                 menu_labels::run();
                 menu_lifetime::run();

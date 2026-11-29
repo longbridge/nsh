@@ -2291,6 +2291,11 @@ impl NshView {
 
     /// Draws its content (text, canvas) again, if it draws any.
     pub(crate) fn redraw(&self) {
+        // A canvas shown as tiles has no content layer.
+        if crate::canvas::tiles::update(self, true) {
+            self.clear_content_layers();
+            return;
+        }
         let Some((layer, _)) = self.content_layer() else {
             return;
         };
@@ -2583,6 +2588,13 @@ impl NshView {
         scale
     }
 
+    /// The device pixels per point a canvas's tiles are rasterized at
+    /// (`canvas/tiles.rs`): its content layer's density, without the bound
+    /// on a layer's size (a tile has its own).
+    pub(crate) fn tile_pixel_ratio(&self) -> CGFloat {
+        self.backing_scale() * raster_zoom(self.inherited_scale() * self.layer_scale())
+    }
+
     /// The density its own content layer of `size` draws at for its place
     /// in the tree.
     fn content_scale(&self, size: CGSize) -> CGFloat {
@@ -2626,6 +2638,9 @@ impl NshView {
     /// Its window, screen or content size changed: the content layers
     /// draw at the new density.
     fn rescale(&self) {
+        if crate::canvas::tiles::update(self, true) {
+            return;
+        }
         // Most views draw no content of their own: their ancestors' scale
         // (a walk to the root, for each view a page attaches) is not needed.
         if self.ivars().content.borrow().is_none() && self.ivars().overlay.borrow().is_none() {
@@ -2639,6 +2654,9 @@ impl NshView {
     /// scale of the transforms above it, or a zoomable scroll view's zoom.
     /// Never below the backing scale and at most 4096 pixels a side.
     pub(crate) fn draw_zoomed(&self, scale: CGFloat, zoom: CGFloat) {
+        if crate::canvas::tiles::update(self, true) {
+            return;
+        }
         for (i, surface) in [&self.ivars().content, &self.ivars().overlay]
             .into_iter()
             .enumerate()

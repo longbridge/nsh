@@ -60,6 +60,7 @@ use rustc_hash::FxHashMap;
 
 mod lines;
 mod offscreen;
+pub(crate) mod tiles;
 
 pub(crate) use offscreen::render as render_offscreen;
 
@@ -126,6 +127,8 @@ pub(crate) struct CanvasState {
     /// The margin its content layer was last sized with ([`pan_margin`]);
     /// 0: drawn as other canvases.
     margin: Cell<f64>,
+    /// A long panned drawing, shown as tiles instead ([`tiles`]).
+    tiled: Option<Box<tiles::TiledCanvas>>,
 }
 
 /// How far a panned canvas ([`pan_zoom`]) draws past each side of its view,
@@ -219,56 +222,13 @@ pub(crate) fn has_drawing(view: &NshView) -> bool {
 
 /// A new drawing: loads the images it names that are new.
 pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) {
-    let mut load = Vec::new();
-    {
+    let load = {
         let mut state = view.state_mut();
         let Some(c) = state.canvas.as_mut() else {
             return;
         };
-        // Images no longer drawn are let go, with their parts.
-        c.images
-            .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
-        let images = &c.images;
-        c.parts.get_mut().retain(|whole| {
-            images
-                .values()
-                .flatten()
-                .any(|b| std::ptr::eq::<CGImage>(&*b.image, whole))
-        });
-        for image in drawing.images() {
-            if !c.images.contains_key(&image.uri) {
-                c.images.insert(image.uri.clone(), None);
-                load.push(image.uri.clone());
-            }
-        }
-        c.split = first_animated(&drawing.ops);
-        c.pan = pan_zoom(&drawing.ops, c.split).and_then(|p| match drawing.ops[p.index] {
-            CanvasOp::Translate(x, y) => Some((x, y)),
-            _ => None,
-        });
-        c.pan_margin_stale.set(false);
-        let animated = c.split < drawing.ops.len();
-        c.layer_split = layer_split(&drawing.ops, c.split);
-        // Short static parts replay faster than a layer draws.
-        if c.split < MIN_PREFIX || !drawing.ops[..c.split].iter().any(CanvasOp::paints) {
-            c.split = 0;
-        }
-        c.split_path = prefix_path_needed(&drawing.ops, c.split);
-        c.static_bounds.set(if animated {
-            None
-        } else {
-            Some(
-                c.layer_scan
-                    .borrow_mut()
-                    .painted_after(&drawing.ops, 0, |_| 0.0),
-            )
-        });
-        c.text.get_mut().trim();
-        c.redrawn.set(0);
-        c.painted.set(None);
-        c.drawing = Some(drawing);
-        c.pan_origin.set(c.pan_now().unwrap_or_default());
-    }
+        c.set_drawing(drawing)
+    };
     // An SVG is rasterized for the screen it shows on.
     let scale = view.ns().window().map_or(2.0, |w| w.backingScaleFactor()) as f32;
     for uri in load {
@@ -292,6 +252,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
                 };
                 *slot = Some(image);
                 c.painted.set(None);
+                c.tiled_images_changed();
             }
             view.changed();
         });
@@ -312,6 +273,15 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) -> Dama
     let Some(c) = state.canvas.as_deref_mut() else {
         return Damage::None;
     };
+    if c.tiled.is_some() {
+        // The tiles move, or are rasterized again later: nothing is
+        // replayed here.
+        if c.set_tiled_args(values) {
+            drop(state);
+            tiles::update(view, false);
+        }
+        return Damage::None;
+    }
     if dropped {
         c.clear_painted();
     }
@@ -426,6 +396,54 @@ pub(crate) fn draw(
 }
 
 impl CanvasState {
+    /// Takes a new drawing: the images it names that are new, to load.
+    fn set_drawing(&mut self, drawing: Arc<Drawing>) -> Vec<Arc<str>> {
+        let mut load = Vec::new();
+        // Images no longer drawn are let go, with their parts.
+        self.images
+            .retain(|uri, _| drawing.images().any(|i| &i.uri == uri));
+        let images = &self.images;
+        self.parts.get_mut().retain(|whole| {
+            images
+                .values()
+                .flatten()
+                .any(|b| std::ptr::eq::<CGImage>(&*b.image, whole))
+        });
+        for image in drawing.images() {
+            if !self.images.contains_key(&image.uri) {
+                self.images.insert(image.uri.clone(), None);
+                load.push(image.uri.clone());
+            }
+        }
+        self.split = first_animated(&drawing.ops);
+        let pz = pan_zoom(&drawing.ops, self.split);
+        self.pan = pz.map(|p| (p.x, p.y));
+        self.pan_margin_stale.set(false);
+        let animated = self.split < drawing.ops.len();
+        self.layer_split = layer_split(&drawing.ops, self.split);
+        // Short static parts replay faster than a layer draws.
+        if self.split < MIN_PREFIX || !drawing.ops[..self.split].iter().any(CanvasOp::paints) {
+            self.split = 0;
+        }
+        self.split_path = prefix_path_needed(&drawing.ops, self.split);
+        self.static_bounds.set(if animated {
+            None
+        } else {
+            Some(
+                self.layer_scan
+                    .borrow_mut()
+                    .painted_after(&drawing.ops, 0, |_| 0.0),
+            )
+        });
+        self.text.get_mut().trim();
+        self.redrawn.set(0);
+        self.painted.set(None);
+        self.set_tiled(&drawing, pz);
+        self.drawing = Some(drawing);
+        self.pan_origin.set(self.pan_now().unwrap_or_default());
+        load
+    }
+
     /// Forgets what the content layer painted (called when the whole layer
     /// is invalidated or its draw was skipped).
     pub(crate) fn clear_painted(&self) {
@@ -438,7 +456,10 @@ impl CanvasState {
 
     /// Whether the drawing is panned as a whole ([`pan_zoom`]).
     pub(crate) fn is_panned(&self) -> bool {
-        self.pan.is_some() && self.drawing.is_some() && 0.0 < self.margin.get()
+        self.pan.is_some()
+            && self.tiled.is_none()
+            && self.drawing.is_some()
+            && 0.0 < self.margin.get()
     }
 
     /// The pan now, for a panned canvas.
@@ -457,6 +478,10 @@ impl CanvasState {
     }
 
     fn set_args(&mut self, values: &[(u16, AnimationValue)], target: Option<Painted>) -> Damage {
+        if self.tiled.is_some() {
+            self.set_tiled_args(values);
+            return Damage::None;
+        }
         let whole_ready = match (target, self.painted.get()) {
             // A panned canvas's layer moves with the pan: only its size and
             // density say it holds the whole picture.
@@ -556,7 +581,8 @@ impl CanvasState {
             return None;
         }
         let drawing = self.drawing.as_ref()?;
-        if drawing.ops.is_empty() {
+        // Tiles show it, in layers of their own.
+        if drawing.ops.is_empty() || self.tiled.is_some() {
             return None;
         }
         let m = if self.pan.is_some() {
@@ -966,6 +992,13 @@ impl Default for State {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many replays started on this thread (tests count them, jobs'
+    /// included: tests run those on their own thread).
+    pub(super) static REPLAYS: Cell<u32> = const { Cell::new(0) };
+}
+
 struct Replay<'a> {
     c: &'a CGContext,
     args: &'a [Option<AnimationValue>],
@@ -989,6 +1022,8 @@ enum Mode {
 
 impl<'a> Replay<'a> {
     fn new(c: &'a CGContext, canvas: &'a CanvasState, base: CGAffineTransform) -> Self {
+        #[cfg(test)]
+        REPLAYS.with(|n| n.set(n.get() + 1));
         Replay {
             c,
             args: &canvas.args,
