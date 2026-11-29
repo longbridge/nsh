@@ -20,9 +20,8 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    EventKind, EventPayload, ImageData, file_dialog,
-    geometry::{DevicePixels, Size},
-    picker::{Encoding, FilePickRequest, PickFormat, PickRequest, PickedFile},
+    EventKind, EventPayload, file_dialog,
+    picker::{FilePickRequest, PickFormat, PickRequest, PickedFile},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -30,10 +29,6 @@ use objc2::{
     rc::{Allocated, Retained},
     runtime::{AnyClass, AnyObject},
 };
-use objc2_core_foundation::{
-    CFData, CFDictionary, CFMutableData, CFNumber, CFString, CFType, CGFloat, kCFBooleanTrue,
-};
-use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_ui_kit::{UIView, UIViewController};
 
