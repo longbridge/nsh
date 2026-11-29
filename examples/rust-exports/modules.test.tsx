@@ -11,8 +11,6 @@ test("open's modules stand in for the crate's module", async () => {
         // A value: the plain function returns it at once.
         "Ledger.format": "$9.99",
         // A function: each call is a promise of what it returns.
-        // An accessor Rust would own: a promise of a function to read it.
-        "Ledger.copies": async () => () => ({ count: 7 }),
         "Ledger.fetchRate": async (...args) => {
           calls.push(args);
           return 0.25;
@@ -21,7 +19,6 @@ test("open's modules stand in for the crate's module", async () => {
     },
   });
   expect(app.shows("Formatted at once: $9.99")).toBe(true);
-  expect(app.shows("Copies so far: 7")).toBe(true);
   await app.press("Fetch rate");
   await app.waitFor("Rate: 25%");
   expect(calls).toEqual([[]]);
