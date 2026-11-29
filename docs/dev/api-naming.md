@@ -1017,6 +1017,18 @@ options object leaves `DragBy` as a displacement and allows both `drag` and `dra
 `Native::drag` / `drag_and_hold`, with `hold: Option<Duration>`, so each gesture keeps one entry point in both
 languages. This is a test-driver extension without a corresponding GPUI control API.
 
+## Test multi-touch
+
+`app.touch(pointers)` follows W3C WebDriver's Actions for touch pointers (Perform Actions): each `TouchPointer`
+is an input source with its own `actions`, and tick n runs every source's n-th action; `down`, `move`, `up`,
+`cancel` and `pause` are `pointerDown`, `pointerMove`, `pointerUp`, `pointerCancel` and `pause`, and fingers stay
+down across calls as WebDriver's input state does. Three deviations keep NSH's test vocabulary: `id` is a number,
+the touches' `identifier`, so a test matches `e.touches[i].identifier` without a mapping; `down` names its view
+(`target`, a selector) instead of a preceding `pointerMove` with an element `origin`; and `position` is from the
+view's top left corner, as `PressOptions.position`, where WebDriver's element origin is its center. A `move` jumps
+in its tick (no `duration`): a test that wants a path gives one move per tick. Rust's `Headless::touch` takes
+`nsh_testing::TouchPointer` / `TouchAction`. A test-driver extension without a corresponding GPUI control API.
+
 ## Test press position
 
 `app.press` takes `PressOptions.position`, a point in points from the view's top left corner (its middle when

@@ -386,6 +386,9 @@ views that report it:
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
   in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+- `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
+  `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
