@@ -10,6 +10,8 @@ test("open's modules stand in for the crate's module", async () => {
       "rust-exports/native": {
         // A value: the plain function returns it at once.
         "Ledger.format": "$9.99",
+        // State Rust owns: the call resolves to a read-only accessor.
+        "Ledger.copies": async () => () => ({ count: 3 }),
         // A function: each call is a promise of what it returns.
         "Ledger.fetchRate": async (...args) => {
           calls.push(args);
@@ -19,6 +21,7 @@ test("open's modules stand in for the crate's module", async () => {
     },
   });
   expect(app.shows("Formatted at once: $9.99")).toBe(true);
+  expect(app.shows("Copies so far: 3")).toBe(true);
   await app.press("Fetch rate");
   await app.waitFor("Rate: 25%");
   expect(calls).toEqual([[]]);
