@@ -24,6 +24,13 @@
 //!   text without their colors: panels that show it (GNOME's AppIndicator
 //!   extension, Unity, MATE, Budgie) draw it right of the icon, whatever
 //!   `title_placement` says; the others show the icon alone.
+//! - In a Flatpak sandbox the item goes by the unique name of a session bus
+//!   connection of its own, not `org.kde.StatusNotifierItem-{pid}-{n}`: the
+//!   bus proxy lets an app own only names under its id, and the sandbox's
+//!   pid is the same small number in most apps, so such names collide.
+//!   Closing the connection takes the name off the bus, which is how hosts
+//!   learn the item is gone. The app still needs
+//!   `--talk-name=org.kde.StatusNotifierWatcher` to reach the watcher.
 
 use std::{cell::RefCell, rc::Weak, sync::Arc};
 
@@ -135,7 +142,9 @@ struct Shown {
     surface: Weak<Surface>,
     bus: gio::DBusConnection,
     registrations: Vec<gio::RegistrationId>,
-    owner: gio::OwnerId,
+    /// The well-known name owned for the item; `None` when it goes by `bus`'s
+    /// unique name ([`sandboxed`]), and `bus` is its own, closed with it.
+    owner: Option<gio::OwnerId>,
     /// Stops watching for the tray's watcher.
     unwatch: Box<dyn FnOnce()>,
     name: String,
@@ -203,7 +212,12 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             Some((revision, 0i32).to_variant()),
         );
     } else {
-        let bus = match gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        let bus = if sandboxed() {
+            own_bus()
+        } else {
+            gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        };
+        let bus = match bus {
             Ok(bus) => bus,
             Err(e) => {
                 log::warn!("nsh: no session bus for the tray icon: {e}");
@@ -226,7 +240,27 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
     load_icon(surface, tray, generation);
 }
 
-/// Registers the item and its menu on `bus` and owns its name.
+/// Whether the app runs in a Flatpak sandbox.
+fn sandboxed() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
+/// A new connection to the session bus, not shared with the rest of the
+/// app: its unique name is the item's and leaves the bus when it closes.
+fn own_bus() -> Result<gio::DBusConnection, glib::Error> {
+    let address =
+        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    gio::DBusConnection::for_address_sync(
+        &address,
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+            | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None,
+        gio::Cancellable::NONE,
+    )
+}
+
+/// Registers the item and its menu on `bus` and owns its name (or, in a
+/// sandbox, goes by `bus`'s unique name).
 fn publish(
     bus: &gio::DBusConnection,
     surface: &std::rc::Rc<Surface>,
@@ -265,18 +299,25 @@ fn publish(
             }
         }
     }
-    // The name hosts know the item by; it disappears with the process.
-    let name = format!(
-        "org.kde.StatusNotifierItem-{}-{generation}",
-        std::process::id()
-    );
-    let owner = gio::bus_own_name_on_connection(
-        bus,
-        &name,
-        gio::BusNameOwnerFlags::NONE,
-        |_, _| {},
-        |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
-    );
+    // The name hosts know the item by; it disappears with the process (in a
+    // sandbox, with the connection).
+    let (name, owner) = match sandboxed().then(|| bus.unique_name()).flatten() {
+        Some(unique) => (unique.to_string(), None),
+        None => {
+            let name = format!(
+                "org.kde.StatusNotifierItem-{}-{generation}",
+                std::process::id()
+            );
+            let owner = gio::bus_own_name_on_connection(
+                bus,
+                &name,
+                gio::BusNameOwnerFlags::NONE,
+                |_, _| {},
+                |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
+            );
+            (name, Some(owner))
+        }
+    };
     // Registers with every watcher that appears, the one there now first.
     let watched = name.clone();
     let watcher = gio::bus_watch_name_on_connection(
@@ -357,7 +398,14 @@ fn remove() {
     }
     (shown.unwatch)();
     // Hosts drop an item whose name leaves the bus.
-    gio::bus_unown_name(shown.owner);
+    match shown.owner {
+        Some(owner) => gio::bus_unown_name(owner),
+        None => shown.bus.close(gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
+            }
+        }),
+    }
     let _ = shown.name;
 }
 
