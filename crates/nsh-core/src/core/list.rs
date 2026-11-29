@@ -327,8 +327,9 @@ pub(super) enum Follow {
 }
 
 /// How far a reported offset may be from a pinned one and still count as
-/// the same (platforms round offsets to pixels).
-const PIN_SLACK: f32 = 1.0;
+/// the same (platforms round offsets to pixels: the offset a scroll starts
+/// from and the one reported after it, a pixel each).
+const PIN_SLACK: f32 = 2.0;
 
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
 /// from `start` it moves with the scroll offset, as far as `end` (by
@@ -1039,6 +1040,19 @@ impl ListState {
     /// applied, so a pinned target the list is away from was left by the
     /// user.
     fn moved_to(&mut self, at: f32, settled: bool) {
+        // Within a platform's rounding of where the core put the list, the
+        // core's own offset stands. Taking the rounded one instead leaves
+        // the list a fraction short of where it went after each scroll,
+        // and a few of those add up past the slack: a list following its
+        // end then takes itself for scrolled up and stops following.
+        // A native bounce's overshoot past either end is the platform's.
+        let range = 0.0..=(self.content_len() - self.viewport).max(0.0);
+        let within = range.contains(&at) && range.contains(&self.offset);
+        let at = if within && (at - self.offset).abs() <= PIN_SLACK {
+            self.offset
+        } else {
+            at
+        };
         if at != self.offset {
             let step = at - self.offset;
             let step = if self.inverted { -step } else { step };
@@ -3149,6 +3163,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bottom_aligned_list_follows_its_end_through_rounded_offsets() {
+        // A terminal's rows at a fractional height, the browser reporting
+        // whole pixels: each report a little short of where the core put
+        // the list must not read as the user scrolling up.
+        let mut l = list(100, 18.0, 677.714);
+        l.set_alignment(ListAlignment::Bottom);
+        for i in 0..100 {
+            l.measured(i, 18.0);
+        }
+        l.anchor_end(0.0);
+        for step in 0..30 {
+            let at = l.count;
+            l.splice(at, 0, 3);
+            l.take_splice_anchor();
+            l.anchor_end(0.0);
+            for i in at..l.count {
+                l.measured(i, 18.381);
+            }
+            let scroll = l.anchor_end(0.0);
+            assert!(scroll > 0.0, "step {step} follows the end");
+            assert_eq!(l.offset, l.content_len() - l.viewport);
+            // Rounded twice over (where the scroll started and where it
+            // landed): a pixel and a half short.
+            l.reported(l.offset - 1.4, 0);
+        }
+    }
+
+    #[test]
     fn stale_offset_reports_keep_pending_scrolls() {
         let mut l = list(100, 50.0, 400.0);
         l.offset = 500.0;
@@ -3159,8 +3201,8 @@ mod tests {
         l.issue_scroll_to(1000.0, false);
         l.reported(531.0, 1);
         assert_eq!(l.offset, 1000.0);
-        l.reported(1002.0, 2);
-        assert_eq!(l.offset, 1002.0);
+        l.reported(1003.0, 2);
+        assert_eq!(l.offset, 1003.0);
         assert!(l.pending.is_empty());
     }
 

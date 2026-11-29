@@ -42,6 +42,23 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return !decor.hasOuterShadows();
     }
 
+    /** An animated frame's report goes no further ({@link Mounter#animating}). */
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (!mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+    }
+
+    /**
+     * While its animated transform is set, none: the box reports the change itself, to its
+     * parent, which holds it ({@link Mounter#animating}). A box with children that is not
+     * important for accessibility would report through the nearest ancestor that is, maybe
+     * the host, whose parent is not NSH's.
+     */
+    @Override
+    public ViewParent getParentForAccessibility() {
+        return mounter.animating == this ? null : super.getParentForAccessibility();
+    }
+
     boolean clip;
     /** 0 auto, 1 none, 2 box-none, 3 box-only. */
     int pointerEvents;

@@ -17136,6 +17136,75 @@ mod components {
         assert_eq!(props_of(&c, 4).accessibility.state.expanded, Some(true));
     }
 
+    /// A tally as its view's root: its node is made under the tally's id.
+    #[component]
+    fn RootedTally() -> impl IntoElement {
+        tally()
+    }
+
+    /// A component's host in a slot whose view's root is another component
+    /// (a library button made of a base one) takes the slot's listeners
+    /// too: its view is made after the slot gave the host its props, under
+    /// the inner component's id, and they follow it there. A press runs
+    /// the slot's listener, then the inner component's own.
+    #[test]
+    fn a_rooted_components_host_in_a_slot_takes_its_listeners() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Disclosure>();
+        registry.register::<RootedTally>();
+        c.set_components(registry);
+        let component = |id, name: &str| Op::SetProp {
+            id,
+            prop: Prop::Component(name.into()),
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                component(2, std::any::type_name::<Disclosure>()),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ComponentSlot("trigger".into()),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::View,
+                },
+                component(6, std::any::type_name::<RootedTally>()),
+                Op::Insert {
+                    parent: 4,
+                    child: 6,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        assert!(events_of(&c, 6).contains(EventKind::Press));
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(false));
+        c.component_event(6, EventKind::Press, &EventPayload::None);
+        let shown = texts(&c.commit().unwrap());
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+        assert!(shown.contains(&"Taps 1".into()), "{shown:?}");
+    }
+
     #[test]
     fn slots_are_the_glues_nodes_placed_by_the_render() {
         let mut c = core();
@@ -29240,6 +29309,52 @@ mod views {
         assert!(c.component_event(second, EventKind::Focus, &EventPayload::None));
         let shown = texts(&c.commit().unwrap());
         assert!(shown.contains(&"focus 2 blur 1".into()), "{shown:?}");
+    }
+
+    /// A focusable pad counting its presses.
+    #[component]
+    fn Pad() -> impl IntoElement {
+        let presses = signal(0);
+        view()
+            .focusable(true)
+            .on_press(move || presses.update(|n| *n += 1))
+            .child(text(move || format!("pad {}", presses.get())))
+    }
+
+    /// A pad as its view's root: its node is made under the pad's id.
+    #[component]
+    fn RootedPad() -> impl IntoElement {
+        pad()
+    }
+
+    /// Fills a focus corner with a rooted pad: a component whose view,
+    /// made once the slot places it, has another component as its root.
+    #[component]
+    fn RootedPadTop() -> impl IntoElement {
+        view().child(focus_corner().corner(rooted_pad()))
+    }
+
+    /// A Rust fill that is a component whose view's root is another
+    /// component (a library button made of a base one) hears the
+    /// listeners its place gives, as a plain element does: its view is
+    /// made after the slot is placed, under the inner component's id, and
+    /// the slot's listeners follow it there. Its own listeners run too.
+    #[test]
+    fn a_fill_rooted_in_another_component_hears_the_listeners_its_place_gives() {
+        let mut c = core();
+        c.mount_root(&Root::new::<RootedPadTop>(|| ()));
+        let batch = c.commit().unwrap();
+        let pad = native_parent(&c, text_node(&batch, "pad 0")).expect("placed");
+        let events = c.nodes[c.key(pad).unwrap() as usize].events;
+        assert!(events.contains(EventKind::Focus));
+        assert!(events.contains(EventKind::Blur));
+        // The host's own handling is what the dispatch reports.
+        c.component_event(pad, EventKind::Focus, &EventPayload::None);
+        c.component_event(pad, EventKind::Blur, &EventPayload::None);
+        assert!(c.component_event(pad, EventKind::Press, &EventPayload::None));
+        let shown = texts(&c.commit().unwrap());
+        assert!(shown.contains(&"focus 1 blur 1".into()), "{shown:?}");
+        assert!(shown.contains(&"pad 1".into()), "{shown:?}");
     }
 
     /// Logs the focus coming into its area and leaving it, and dims the
