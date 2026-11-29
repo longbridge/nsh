@@ -850,6 +850,7 @@ fn portal_scheme(value: &glib::Variant) {
     });
     if changed {
         system_changed();
+        crate::tray::scheme_changed();
     }
 }
 

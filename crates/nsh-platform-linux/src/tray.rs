@@ -10,7 +10,8 @@
 //!   order) at a few sizes, so no icon theme is needed. It loads through the
 //!   image pipeline, off the main thread: the item shows once it has. An
 //!   SVG is a template, as on macOS and Windows: painted white when the
-//!   system is dark, black when light (panels don't say their color).
+//!   system is dark, black when light (panels don't say their color), and
+//!   painted again when the portal's `color-scheme` changes.
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
 //!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
 //!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
@@ -156,6 +157,9 @@ struct Shown {
     click: u32,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
+    /// The loaded icon before painting, per side, if it is a template: it
+    /// is painted again when the system's scheme changes.
+    templates: Vec<(u32, Vec<u8>)>,
     /// The menu, numbered: entry `n` is `entries[n - 1]`.
     entries: Vec<Entry>,
     revision: u32,
@@ -344,6 +348,7 @@ fn publish(
         label: label(tray),
         click: tray.click,
         pixmaps: Vec::new(),
+        templates: Vec::new(),
         entries,
         revision: 1,
         generation,
@@ -427,17 +432,28 @@ fn load_icon(surface: &std::rc::Rc<Surface>, tray: &Tray, generation: u64) {
                 }
             };
             let mut loaded = loaded.borrow_mut();
-            loaded.push(pixmap(&texture, template, side));
+            loaded.push((side, template, canvas(&texture, side)));
             if loaded.len() < SIDES.len() {
                 return;
             }
-            let mut pixmaps = std::mem::take(&mut *loaded);
-            pixmaps.sort_by_key(|p| p.0);
+            let mut canvases = std::mem::take(&mut *loaded);
+            canvases.sort_by_key(|c| c.0);
+            let dark = crate::system::system_dark();
+            let pixmaps = canvases
+                .iter()
+                .map(|(side, template, square)| pixmap(square, dark, *template, *side))
+                .collect();
+            let templates = canvases
+                .into_iter()
+                .filter(|(_, template, _)| *template)
+                .map(|(side, _, square)| (side, square))
+                .collect();
             let current = TRAY.with(|t| {
                 let mut t = t.borrow_mut();
                 match t.as_mut() {
                     Some(shown) if shown.generation == generation => {
                         shown.pixmaps = pixmaps;
+                        shown.templates = templates;
                         true
                     }
                     _ => false,
@@ -450,10 +466,33 @@ fn load_icon(surface: &std::rc::Rc<Surface>, tray: &Tray, generation: u64) {
     }
 }
 
-/// `texture` as an `IconPixmap` entry of `side` × `side` pixels (the
-/// image fitted and centered, as menu icons are): ARGB32, unpremultiplied,
-/// in network byte order.
-fn pixmap(texture: &gdk::Texture, template: bool, side: u32) -> (i32, i32, Vec<u8>) {
+/// The system's scheme changed: a template icon is painted again, in the
+/// new color, from the pixels it loaded with (a bitmap keeps its colors).
+pub(crate) fn scheme_changed() {
+    let dark = crate::system::system_dark();
+    let repainted = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(shown) = t.as_mut() else {
+            return false;
+        };
+        if shown.templates.is_empty() {
+            return false;
+        }
+        shown.pixmaps = shown
+            .templates
+            .iter()
+            .map(|(side, square)| pixmap(square, dark, true, *side))
+            .collect();
+        true
+    });
+    if repainted {
+        emit(ITEM_PATH, ITEM_INTERFACE, "NewIcon", None);
+    }
+}
+
+/// `texture` fitted and centered in `side` × `side` pixels, as menu icons
+/// are: BGRA, premultiplied.
+fn canvas(texture: &gdk::Texture, side: u32) -> Vec<u8> {
     let mut downloader = gdk::TextureDownloader::new(texture);
     downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
     let (bytes, stride) = downloader.download_bytes();
@@ -462,10 +501,15 @@ fn pixmap(texture: &gdk::Texture, template: bool, side: u32) -> (i32, i32, Vec<u
     for y in 0..height {
         packed.extend_from_slice(&bytes[y * stride..y * stride + width * 4]);
     }
-    let mut square =
-        nsh_core::desktop::menu_icon::canvas(&packed, width as u32, height as u32, side);
+    nsh_core::desktop::menu_icon::canvas(&packed, width as u32, height as u32, side)
+}
+
+/// A [`canvas`] as an `IconPixmap` entry: a template painted white when
+/// `dark`, black when not; ARGB32, unpremultiplied, in network byte order.
+fn pixmap(square: &[u8], dark: bool, template: bool, side: u32) -> (i32, i32, Vec<u8>) {
+    let mut square = square.to_vec();
     if template {
-        let color = if crate::system::system_dark() {
+        let color = if dark {
             nsh_core::Color::rgba(255, 255, 255, 255)
         } else {
             nsh_core::Color::rgba(0, 0, 0, 255)
@@ -863,10 +907,11 @@ mod template_tests {
 
     #[test]
     fn template_is_painted_bitmap_kept() {
-        let painted = pixmap(&red(), true, 1).2;
-        let expected = if crate::system::system_dark() { 255 } else { 0 };
-        assert_eq!(painted, vec![255, expected, expected, expected]);
-        assert_eq!(pixmap(&red(), false, 1).2, vec![255, 255, 0, 0]);
+        let square = canvas(&red(), 1);
+        assert_eq!(pixmap(&square, true, true, 1).2, vec![255, 255, 255, 255]);
+        assert_eq!(pixmap(&square, false, true, 1).2, vec![255, 0, 0, 0]);
+        assert_eq!(pixmap(&square, true, false, 1).2, vec![255, 255, 0, 0]);
+        assert_eq!(pixmap(&square, false, false, 1).2, vec![255, 255, 0, 0]);
     }
 
     #[test]
