@@ -407,6 +407,57 @@ the app's, reported by `onLinkPress`. A path goes under the site's base, as a `L
 document (`#…`) and links to the app's own routes (a scheme of the app's, such as `myapp:`) are pressable text,
 reported on every click with its modifier keys.
 
+## Context menu
+
+On the desktops, a right click on a link opens a menu to open it or copy its URL: **Open Link** does what a press on
+the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link** puts its URL on the clipboard.
+`contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
+in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
+link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
+`copy`, the platform's Copy of the selection; a `label` replaces their own.
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  selectable
+  contextMenu={[
+    { id: "openLink" },
+    { id: "copyLink" },
+    { id: "copy" },
+    { id: "quote", label: "Quote in Reply" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "quote") quoteSelection(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{TextViewContextMenuSelectEvent, TextViewMenuItem, text_view};
+
+text_view()
+    .markdown(reply)
+    .selectable(true)
+    .context_menu(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY),
+        TextViewMenuItem::new("quote").with_label("Quote in Reply"),
+    ])
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "quote" {
+            quote_selection(e.url.clone());
+        }
+    })
+```
+
+The default is the link's two items, so a right click outside links keeps the platform's own menu (Copy and Select
+All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
+listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
+changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
+a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
+the platform's own text gestures.
+
 ## Render functions
 
 Render functions put the app's own content into the document. Each one takes the value of a part and returns its content (JSX in TSX, an element in Rust); a
@@ -894,6 +945,7 @@ impl Abbreviations {
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | Inline styles by part (each a `StyleProp<TextStyle>`), over the classes. |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | The document is selectable as one: a selection runs across its paragraphs, headings, cells and code blocks ([Text selection](./text-selection.md)). |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | Shown at the end of the document: inline after the last text, else on its own line. |
@@ -914,6 +966,7 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Event | Rust | Description |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
+| `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
 | `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds }`, the selected text as Copy takes it and its box, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
 

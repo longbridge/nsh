@@ -1,13 +1,14 @@
 //! Typed root parts reach the document's text before classes and styles;
 //! a table's grid takes the app's frame; inline links are stops of Tab,
 //! pressed with Return; a link's press reports the modifier keys held;
-//! blocks' `first:` and `last:` read their place among the blocks.
+//! blocks' `first:` and `last:` read their place among the blocks; a
+//! right click on a link opens its menu, with the app's items beside it.
 
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    TextViewClasses, TextViewLinkPressEvent, TextViewPart, TextViewParts, TextViewStyles,
-    TextViewTaskPressEvent, text_view,
+    TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMenuItem,
+    TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
     Color, MountItem, StyleKey,
@@ -2155,4 +2156,110 @@ mod conversion_ids {
         let distinct: HashSet<_> = ids.keys().collect();
         assert_eq!(distinct.len(), ids.len());
     }
+}
+
+/// A paragraph with a link and `items` as its context menu; the presses
+/// and choices it reported, on screen.
+fn link_menu(items: Option<Vec<TextViewMenuItem>>) -> impl IntoElement {
+    let heard = signal(Vec::<String>::new());
+    let doc = text_view()
+        .markdown("Read [the guide](https://example.com/guide) today.")
+        .on_link_press(move |e: &TextViewLinkPressEvent| {
+            let line = format!("press {}", e.url);
+            heard.update(|h| h.push(line));
+        })
+        .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
+            let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
+            heard.update(|h| h.push(line));
+        });
+    let doc = match items {
+        Some(items) => doc.context_menu(items),
+        None => doc,
+    };
+    view()
+        .child(doc)
+        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
+}
+
+#[component]
+fn DefaultLinkMenu() -> impl IntoElement {
+    link_menu(None)
+}
+
+#[component]
+fn AppLinkMenu() -> impl IntoElement {
+    link_menu(Some(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open in Browser"),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new("quote").with_label("Quote"),
+    ]))
+}
+
+#[component]
+fn NoLinkMenu() -> impl IntoElement {
+    link_menu(Some(Vec::new()))
+}
+
+fn labels(app: &Headless) -> Vec<String> {
+    app.menu()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.label)
+        .collect()
+}
+
+#[test]
+fn a_right_click_on_a_link_offers_to_open_or_copy_it() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open Link", "Copy Link"]);
+    app.choose_menu_item("Copy Link").unwrap();
+    app.wait_for("Heard: copyLink https://example.com/guide")
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/guide"),
+        "the URL was copied"
+    );
+    // Open does what a press does: the app hears the press.
+    app.right_click("the guide").unwrap();
+    app.choose_menu_item("Open Link").unwrap();
+    app.wait_for(
+        "Heard: copyLink https://example.com/guide, press https://example.com/guide, openLink https://example.com/guide",
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_outside_links_keeps_the_platforms_menu_by_default() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("Read").unwrap();
+    assert!(app.menu().is_none(), "no menu of the view's");
+}
+
+#[test]
+fn the_apps_items_join_the_menu_everywhere_and_report_where() {
+    let mut app = desktop::<AppLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open in Browser", "Copy Link", "Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide")
+        .unwrap();
+    // Outside the link: the app's item alone, with no URL.
+    app.right_click("Read").unwrap();
+    assert_eq!(labels(&app), ["Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide, quote -")
+        .unwrap();
+}
+
+#[test]
+fn no_items_leave_a_links_right_click_to_the_platform() {
+    let mut app = desktop::<NoLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert!(app.menu().is_none());
 }

@@ -701,6 +701,10 @@ style text:"First item" color #0000ffff
 expect Link: none
 tap span:the guide
 expect Link: https://example.com/guide (Command: false)
+# An item of the app's in the context menu: the text outside links
+# listens for the secondary button too, not only its links.
+expect Menu link text.
+listens id:menu-doc onContextMenu
 # A press on a task's box reports which task of the document it is and
 # the state asked for; the document stays as it was.
 expect Task: none
@@ -780,6 +784,7 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
+covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
