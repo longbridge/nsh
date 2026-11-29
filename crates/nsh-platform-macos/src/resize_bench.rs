@@ -54,6 +54,25 @@ pub(crate) fn submit_started() {
     let _ = FIRST_SUBMIT.compare_exchange(0, t, Relaxed, Relaxed);
 }
 
+/// `NSH_RESIZE_LOG=<file>`: one line per handled resize, for a real drag:
+/// `at_ms dur_ms items` (at since the first resize, items applied in it).
+pub(crate) fn log_resize(at: u64, start: Instant) {
+    use std::sync::Mutex;
+    static LOG: LazyLock<Option<Mutex<std::fs::File>>> = LazyLock::new(|| {
+        let path = std::env::var("NSH_RESIZE_LOG").ok()?;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    let Some(log) = LOG.as_ref() else { return };
+    let dur = start.elapsed().as_nanos() as u64;
+    let mut f = log.lock().unwrap();
+    let _ = writeln!(f, "{:.3} {:.3} {}", ms(at), ms(dur), ITEMS.load(Relaxed));
+}
+
 struct W(Retained<NSWindow>);
 unsafe impl Send for W {}
 
@@ -74,8 +93,14 @@ pub(crate) fn start(window: &NSWindow) {
     let w = W(window.retain());
     crate::surface::after(delay, move || {
         let w = w;
-        let window = w.0;
+        let window = target(w.0);
         let base = window.frame();
+        eprintln!(
+            "nsh resize bench: window {:?} {}x{}",
+            window.title(),
+            base.size.width,
+            base.size.height
+        );
         let view = window.contentView().unwrap();
         if live {
             for v in all_views(&view) {
@@ -92,6 +117,28 @@ pub(crate) fn start(window: &NSWindow) {
             Vec::with_capacity(steps),
         );
     });
+}
+
+/// The window the app's content is in: a `currentWindow()` app shows it
+/// in an implicitly opened `main` window, not the root's (T-J0195). Picks
+/// the largest visible window; `NSH_RESIZE_BENCH_ROOT=1` keeps the root's.
+fn target(root: Retained<NSWindow>) -> Retained<NSWindow> {
+    if std::env::var_os("NSH_RESIZE_BENCH_ROOT").is_some() {
+        return root;
+    }
+    let Some(mtm) = objc2::MainThreadMarker::new() else {
+        return root;
+    };
+    let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+    let area = |w: &NSWindow| {
+        let f = w.frame();
+        f.size.width * f.size.height
+    };
+    app.windows()
+        .iter()
+        .filter(|w| w.isVisible())
+        .max_by(|a, b| area(a).total_cmp(&area(b)))
+        .unwrap_or(root)
 }
 
 fn all_views(v: &objc2_app_kit::NSView) -> Vec<Retained<objc2_app_kit::NSView>> {

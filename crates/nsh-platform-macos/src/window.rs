@@ -1967,6 +1967,14 @@ fn send(surface: &Surface, id: NodeId, event: WindowEvent) {
 /// host's root ([`Surface::await_layout`]): AppKit's full screen and zoom
 /// animations otherwise grow the window around its old content.
 pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
+    let t = std::time::Instant::now();
+    let at = crate::resize_bench::now_ns();
+    resized_inner(surface, view);
+    crate::resize_bench::add(&crate::resize_bench::RESIZED, t);
+    crate::resize_bench::log_resize(at, t);
+}
+
+fn resized_inner(surface: &Rc<Surface>, view: &NshView) {
     let id = view.id();
     // The window's content (the container the root fills), whatever set
     // the root's own frame.

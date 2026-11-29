@@ -708,8 +708,10 @@ impl Surface {
             crate::resize_bench::start(&window);
         }
         let bench_t = Instant::now();
+        let at = crate::resize_bench::now_ns();
         self.resized_inner(width, height);
         crate::resize_bench::add(&crate::resize_bench::RESIZED, bench_t);
+        crate::resize_bench::log_resize(at, bench_t);
     }
 
     fn resized_inner(self: &Rc<Self>, width: f32, height: f32) {
