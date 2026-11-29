@@ -119,6 +119,51 @@ pub(crate) struct State {
     /// (`super::damage` partial redraws) do not re-rasterize the whole text
     /// into a new surface.
     layouts: FxHashMap<NodeId, Weak<dyn Any + Send + Sync>>,
+    /// The last `MountItem::Text` of each live text node, as the main
+    /// thread compares a new one with what its view shows
+    /// (`super::draws_the_same`).
+    drawn: FxHashMap<NodeId, Drawn>,
+}
+
+/// What a text node last got ([`State::drawn`]).
+struct Drawn {
+    text: Weak<AttributedText>,
+    layout: Weak<dyn Any + Send + Sync>,
+    origin: nsh_core::Point<Points>,
+    height: Points,
+}
+
+impl Drawn {
+    fn new(
+        text: &Arc<AttributedText>,
+        layout: &TextLayout,
+        content: nsh_core::Bounds<Points>,
+    ) -> Self {
+        Self {
+            text: Arc::downgrade(text),
+            layout: Arc::downgrade(&layout.0),
+            origin: content.origin,
+            height: content.size.height,
+        }
+    }
+
+    /// Whether `next` draws what this did, only in a box of another width:
+    /// the main thread keeps the view's picture then and drops a raster
+    /// (`super::damage`, `Mounter`'s text item), so none is painted.
+    fn same(&self, next: &Self) -> bool {
+        self.origin == next.origin
+            && self.height == next.height
+            && self
+                .text
+                .upgrade()
+                .zip(next.text.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+            && self
+                .layout
+                .upgrade()
+                .zip(next.layout.upgrade())
+                .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b))
+    }
 }
 
 /// Paints the texts of `batch` that are new, re-laid out, or resized at
@@ -131,23 +176,39 @@ pub(crate) struct State {
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
+    // Texts whose last item draws what the one before it did.
+    let mut same: FxHashSet<NodeId> = FxHashSet::default();
     for (i, item) in batch.items.iter().enumerate() {
         match item {
             MountItem::Create { id, .. } => {
                 state.sizes.remove(id);
                 state.layouts.remove(id);
+                state.drawn.remove(id);
             }
             MountItem::Frame { id, frame } => {
                 if state.sizes.insert(*id, frame.size) != Some(frame.size) {
                     resized.insert(*id);
                 }
             }
-            MountItem::Text { id, .. } => {
+            MountItem::Text {
+                id,
+                text,
+                layout,
+                content,
+            } => {
                 texts.insert(*id, i);
+                let next = Drawn::new(text, layout, *content);
+                if state.drawn.get(id).is_some_and(|last| last.same(&next)) {
+                    same.insert(*id);
+                } else {
+                    same.remove(id);
+                }
+                state.drawn.insert(*id, next);
             }
             MountItem::Delete { id } => {
                 state.sizes.remove(id);
                 state.layouts.remove(id);
+                state.drawn.remove(id);
                 texts.remove(id);
             }
             _ => {}
@@ -175,7 +236,7 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
                 .and_then(Weak::upgrade)
                 .is_some_and(|prev| Arc::ptr_eq(&prev, &layout.0));
             state.layouts.insert(id, Arc::downgrade(&layout.0));
-            if same_layout && !resized.contains(&id) {
+            if (same_layout && !resized.contains(&id)) || same.contains(&id) {
                 return None;
             }
             Some(Job {
@@ -737,5 +798,85 @@ mod tests {
             &mut state,
         );
         assert!(rasters.take(2, after_text, after_layout).is_none());
+    }
+
+    /// A resize that only widens or narrows a text's box keeps its layout
+    /// (`Core::flush_text`): its view keeps the picture it shows
+    /// (`super::super::draws_the_same`), so none is painted for it; a new
+    /// layout in the new box is.
+    #[test]
+    fn a_wider_box_with_the_same_lines_paints_nothing() {
+        let engine = CoreTextEngine::default();
+        let mut state = State::default();
+        let scale: CGFloat = 2.0;
+        let (item, size) = text_item(&engine, 2);
+        let MountItem::Text {
+            text,
+            layout,
+            content,
+            ..
+        } = &item
+        else {
+            unreachable!()
+        };
+        let frame = |width: Points| MountItem::Frame {
+            id: 2,
+            frame: Bounds::new(
+                Point::default(),
+                Size::new(width, size.height + Points(6.0)),
+            ),
+        };
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![frame(size.width + Points(8.0)), item.clone()],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, text, layout).is_some());
+
+        let mut wider = *content;
+        wider.size.width += Points(40.0);
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![
+                    frame(size.width + Points(48.0)),
+                    MountItem::Text {
+                        id: 2,
+                        text: text.clone(),
+                        layout: layout.clone(),
+                        content: wider,
+                    },
+                ],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, text, layout).is_none());
+
+        let (relaid, _) = text_item(&engine, 2);
+        let MountItem::Text {
+            layout: relaid_layout,
+            ..
+        } = &relaid
+        else {
+            unreachable!()
+        };
+        let mut rasters = prerender(
+            &MountBatch {
+                items: vec![
+                    frame(size.width + Points(88.0)),
+                    MountItem::Text {
+                        id: 2,
+                        text: text.clone(),
+                        layout: relaid_layout.clone(),
+                        content: wider,
+                    },
+                ],
+            },
+            scale,
+            &mut state,
+        );
+        assert!(rasters.take(2, text, relaid_layout).is_some());
     }
 }
