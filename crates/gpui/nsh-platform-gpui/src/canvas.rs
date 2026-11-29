@@ -2613,23 +2613,7 @@ fn fill_rule(rule: FillRule) -> sk::FillRule {
 /// The GPUI font of a canvas font, as the text engine resolves it (so
 /// widths match `measureText`), with its OpenType features.
 fn canvas_font(system: &Arc<gpui::TextSystem>, font: &CanvasFont) -> Font {
-    thread_local! {
-        /// A text engine over the app's text system, for its font choice.
-        static ENGINE: RefCell<Option<(usize, crate::text::GpuiTextEngine)>> =
-            const { RefCell::new(None) };
-    }
-    let key = Arc::as_ptr(system) as usize;
-    ENGINE.with_borrow_mut(|engine| {
-        let engine = match engine {
-            Some((k, engine)) if *k == key => engine,
-            _ => {
-                let made =
-                    crate::text::GpuiTextEngine::new(system.clone(), crate::text::ui_family());
-                &mut engine.insert((key, made)).1
-            }
-        };
-        engine.font(&font.text_style())
-    })
+    crate::text::resolved_font(system, &font.text_style())
 }
 
 /// The bounds of the rectangle `(x, y, w, h)` under `m`.

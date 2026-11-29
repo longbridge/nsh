@@ -810,6 +810,7 @@ final class Mounter {
         // focused before the frame draws.
         if (pendingFocus.id() != 0) retryFocus();
         settleKeyboardLeaving();
+        reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -2034,6 +2035,46 @@ final class Mounter {
         }
         if (held.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
+        else reportMoves();
+    }
+
+    /**
+     * The view whose animated transform {@link #transform} is setting, or null. View's
+     * transform setters report a subtree change to accessibility whenever the value moves:
+     * set every frame, that is a content change event every 100 ms for as long as the
+     * animation runs (a looping spinner keeps a screen reader busy, and `uiautomator`
+     * never finds the window idle). As with the platform's own view animations, the frames
+     * report nothing: the NSH views on the way up hold the report ({@link #holdsReport}).
+     * The view keeps the change pending, and reports nothing else of its own meanwhile,
+     * until {@link #reportMoves} sends it: once the animations rest, and after each batch
+     * (where whatever else it shows changes).
+     */
+    View animating;
+    /** The views whose reports the frames held. */
+    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+
+    /**
+     * Whether a subtree change {@code source} reports is an animated frame's, held until
+     * {@link #reportMoves}. NSH's view groups ask before passing the report up.
+     */
+    boolean holdsReport(View source) {
+        if (animating == null) return false;
+        if (!moved.contains(source)) moved.add(source);
+        return true;
+    }
+
+    /** Sends the subtree changes the animated frames held, which also clears them on the views. */
+    void reportMoves() {
+        for (int i = 0; i < moved.size(); i++) {
+            View v = moved.get(i);
+            ViewParent parent = v.getParent();
+            // Detached since: attaching it again cleared the pending change.
+            if (parent != null && v.isAttachedToWindow()) {
+                parent.notifySubtreeAccessibilityStateChanged(v, v,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        moved.clear();
     }
 
 
@@ -2105,20 +2146,42 @@ final class Mounter {
         }
     }
 
+    /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
+    private void transform(View v, int prop, float value) {
+        animating = v;
+        try {
+            switch (prop) {
+                case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
+                case 2: v.setTranslationY(value * density); break;
+                case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); break;
+                case 4: v.setScaleX(mirror(v) != 0 ? -value : value); break;
+                case 5: v.setScaleY(value); break;
+                case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); break;
+                case 8: v.setRotationX(value); break;
+                case 9: v.setRotationY((mirror(v) == 2 ? -1 : 1) * value); break;
+                default: break;
+            }
+        } finally {
+            animating = null;
+        }
+    }
+
     /** Sets animated property `prop` of view `id`. */
     private void animated(View v, int id, int prop, float value) {
         switch (prop) {
             case 0: v.setAlpha(Math.max(0, Math.min(1, value))); Box.invalidateCulledCorners(v); break;
-            case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); Box.invalidateCulledCorners(v); break;
-            case 2: v.setTranslationY(value * density); Box.invalidateCulledCorners(v); break;
-            case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); Box.invalidateCulledCorners(v); break;
-            case 4: v.setScaleX(mirror(v) != 0 ? -value : value); Box.invalidateCulledCorners(v); break;
-            case 5: v.setScaleY(value); Box.invalidateCulledCorners(v); break;
-            case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); Box.invalidateCulledCorners(v); break;
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+                transform(v, prop, value);
+                Box.invalidateCulledCorners(v);
+                break;
             case 8:
             case 9: {
-                if (prop == 8) v.setRotationX(value);
-                else v.setRotationY((mirror(v) == 2 ? -1 : 1) * value);
+                transform(v, prop, value);
                 Decor decor = decor(v);
                 if (decor != null) decor.applyBackface(v);
                 Box.invalidateCulledCorners(v);

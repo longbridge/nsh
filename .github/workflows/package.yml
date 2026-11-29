@@ -18,6 +18,7 @@ on:
       - "crates/nsh-cli/src/msix.rs"
       - "crates/nsh-cli/src/windows.rs"
       - "crates/nsh-cli/src/linux_store.rs"
+      - "crates/nsh-cli/src/linux_pkg.rs"
       - "crates/nsh-cli/src/runtime.rs"
       - "crates/nsh-cli/src/rust_app.rs"
       - "crates/nsh-cli/src/native_features.rs"
@@ -101,6 +102,37 @@ jobs:
           tar -tzf Counter.tar.gz | tee files.txt
           grep -q '^Counter/Counter$' files.txt
           grep -q '^Counter/com.example.counter.desktop$' files.txt
+
+      # The Debian package installs with apt (which takes its dependencies),
+      # the RPM package with dnf on Fedora.
+      - name: Install the Debian and RPM packages
+        run: |
+          ./target/debug/nsh package examples/counter --target linux --format deb -o "$RUNNER_TEMP/out"
+          ./target/debug/nsh package examples/counter --target linux --format rpm -o "$RUNNER_TEMP/out"
+          cd "$RUNNER_TEMP/out"
+          ls -la
+          dpkg-deb --info counter_*.deb
+          sudo apt-get install -y ./counter_*.deb
+          dpkg -L counter
+          test -x /usr/lib/com.example.counter/Counter
+          test -f /usr/share/applications/com.example.counter.desktop
+          readlink -f /usr/bin/Counter | grep -q '^/usr/lib/com.example.counter/Counter$'
+          sudo apt-get remove -y counter
+          test ! -e /usr/lib/com.example.counter
+          # The package is unsigned: rpm 6 refuses those unless told to
+          # check only its digests.
+          docker run --rm -v "$PWD:/out" fedora:latest sh -euxc '
+            echo "%_pkgverify_level digest" > /etc/rpm/macros.nsh-ci
+            rpm -qip /out/counter-*.rpm
+            rpm -qlpv /out/counter-*.rpm
+            rpm -K /out/counter-*.rpm
+            dnf install -y -q /out/counter-*.rpm
+            rpm -V counter
+            test -x /usr/lib/com.example.counter/Counter
+            readlink -f /usr/bin/Counter | grep -q "^/usr/lib/com.example.counter/Counter$"
+            dnf remove -y -q counter
+            test ! -e /usr/lib/com.example.counter
+          '
 
   windows:
     needs: changed

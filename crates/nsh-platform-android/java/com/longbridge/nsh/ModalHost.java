@@ -467,6 +467,12 @@ final class ModalHost {
             addView(content);
         }
 
+        /** An animated frame's report goes no further ({@link Mounter#animating}): the root's. */
+        @Override
+        public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+            if (!mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+        }
+
         @Override
         public boolean dispatchTouchEvent(android.view.MotionEvent e) {
             android.view.MotionEvent t = mounter.keyboardTap(e);

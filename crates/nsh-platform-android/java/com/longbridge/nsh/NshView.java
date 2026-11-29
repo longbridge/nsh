@@ -898,6 +898,12 @@ public class NshView extends FrameLayout {
     /** Attached to a window and not laid out in it yet ({@link #onLayout}). */
     private boolean firstLayoutInWindow;
 
+    /** An animated frame's report goes no further ({@link Mounter#animating}): the root box's. */
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (mounter == null || !mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+    }
+
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
