@@ -994,7 +994,12 @@ fn apply(
         ));
     }
     if let Some(pointer) = a.pointer_events {
-        window.setIgnoresMouseEvents(pointer == WindowPointerEvents::None);
+        crate::input::set_ignores_mouse_events(
+            surface,
+            id,
+            window,
+            pointer == WindowPointerEvents::None,
+        );
         // Not the window of a host the app is embedded in: it holds the
         // host's own views too.
         let own = id != ROOT_ID || surface.standalone.get();

@@ -872,6 +872,49 @@ fn repick(key: u64) {
     }
 }
 
+/// Ends hover when the window starts letting the pointer through, even
+/// if AppKit sends no exit.
+pub(crate) fn set_ignores_mouse_events(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    ignores: bool,
+) {
+    if window.ignoresMouseEvents() == ignores {
+        return;
+    }
+    window.setIgnoresMouseEvents(ignores);
+    if !ignores {
+        return;
+    }
+    let Some(root) = crate::window::root_view(surface, id) else {
+        return;
+    };
+    let input = &surface.input;
+    let inside = |view: &NshView| view.is_within(root.ns());
+    let leaves_hover = input.hovered.borrow().first().is_some_and(inside);
+    let leaves_link = input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(view, _)| inside(view));
+    if !leaves_hover && !leaves_link {
+        return;
+    }
+    input.last.set(None);
+    input.cursor.set(None);
+    let p = root
+        .ns()
+        .convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let (x, y) = (p.x as f32, p.y as f32);
+    if leaves_hover {
+        set_hovered(surface, Vec::new(), x, y, Mouse::now());
+    }
+    if leaves_link {
+        hover_link(surface, None, x, y);
+    }
+}
+
 /// An event reaches `surface` through `window`'s root view: a window of
 /// the app's own (`Window.open`), or `None` for the surface's root. What it
 /// picks, converts and focuses is in that window until the next event.
