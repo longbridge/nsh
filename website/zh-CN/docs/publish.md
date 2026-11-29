@@ -506,7 +506,7 @@ Linux 上的商店是 Flathub：用户通过 GNOME Software、KDE Discover 或 `
 | `store.linux.screenshots` | 截图 URL，第一张为默认截图。Flathub 至少需要一张 |
 | `store.linux.archiveUrl` | 每个版本压缩包的下载地址，`{version}` 替换为 `nsh.json` 的 `version` |
 | `linux.flatpak.runtimeVersion` | GNOME runtime 版本，默认为 NSH 测试所用的版本 |
-| `linux.flatpak.finishArgs` | 替换沙盒权限。默认：Wayland（X11 兜底）、IPC、GPU 和网络 |
+| `linux.flatpak.finishArgs` | 替换沙盒权限。默认：Wayland（X11 兜底）、IPC、GPU 和网络。有托盘图标的应用加上 `--talk-name=org.kde.StatusNotifierWatcher` |
 
 `store` 由 `nsh publish` 的所有商店共用，只需填写一次（见[商店文案](#store-listing)）。文案取 `en-US`（没有时取第一个语言），也可以写在 `store/en-US/` 下的文件里（`subtitle.txt`、`description.txt`、`keywords.txt`）。Flathub 用 `id` 命名应用。
 

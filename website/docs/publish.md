@@ -591,7 +591,7 @@ the pull request. Archives, AppImage and local Flatpak bundles are packages, not
 | `store.linux.screenshots` | Image URLs; the first is the default screenshot. Flathub requires at least one |
 | `store.linux.archiveUrl` | Where each release archive is downloaded from; `{version}` is `nsh.json` `version` |
 | `linux.flatpak.runtimeVersion` | The GNOME runtime version. Default: the one NSH is tested with |
-| `linux.flatpak.finishArgs` | Replaces the sandbox permissions. Default: Wayland with X11 fallback, IPC, the GPU and the network |
+| `linux.flatpak.finishArgs` | Replaces the sandbox permissions. Default: Wayland with X11 fallback, IPC, the GPU and the network. An app with a tray icon adds `--talk-name=org.kde.StatusNotifierWatcher` |
 
 `store` is shared by every store `nsh publish` targets; fill it once ([Store listing](#store-listing)).
 The listing texts come from the `en-US` locale (else the first one), and may also be files in `store/en-US/`
