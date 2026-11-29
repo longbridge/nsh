@@ -46,6 +46,7 @@ mod updater;
 mod web;
 mod windows;
 mod windows_link;
+mod xar;
 
 use std::{
     net::Ipv4Addr,
@@ -608,6 +609,11 @@ enum PublishStore {
     /// processing, give it to TestFlight groups, prepare the App Store
     /// version and listing, and submit it for review with `--submit`.
     Ios(publish_ios::Args),
+    /// Upload a Mac App Store package (`nsh package --target macos --format
+    /// pkg`) to App Store Connect, wait for processing, give it to
+    /// TestFlight groups, prepare the App Store version and listing, and
+    /// submit it for review with `--submit`.
+    Macos(publish_ios::Args),
     /// Report where a store has the app's newest release. Exits 0 live,
     /// 10 pending (processing or in review), 11 draft, 12 action needed.
     Status {
@@ -634,6 +640,8 @@ enum PublishStore {
 enum StatusStore {
     /// App Store Connect.
     Ios(publish_ios::StatusArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::StatusArgs),
     /// Every Google Play track's releases, status and rollout.
     Android {
         #[command(flatten)]
@@ -662,6 +670,8 @@ enum StatusStore {
 enum DoctorStore {
     /// App Store Connect.
     Ios(publish_ios::DoctorArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::DoctorArgs),
     /// Google Play.
     Android {
         #[command(flatten)]
@@ -927,11 +937,18 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     } = command
     {
         return match store {
-            PublishStore::Ios(args) => publish_ios::publish(&args),
+            PublishStore::Ios(args) => publish_ios::publish(&args, publish_ios::Platform::Ios),
+            PublishStore::Macos(args) => publish_ios::publish(&args, publish_ios::Platform::Macos),
             PublishStore::Status {
                 store: StatusStore::Ios(args),
             } => {
-                let code = publish_ios::print_status(&args)?;
+                let code = publish_ios::print_status(&args, publish_ios::Platform::Ios)?;
+                std::process::exit(code)
+            }
+            PublishStore::Status {
+                store: StatusStore::Macos(args),
+            } => {
+                let code = publish_ios::print_status(&args, publish_ios::Platform::Macos)?;
                 std::process::exit(code)
             }
             PublishStore::Status {
@@ -939,7 +956,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             } => play::print_status(&app, json),
             PublishStore::Doctor {
                 store: DoctorStore::Ios(args),
-            } => publish_ios::doctor(&args),
+            } => publish_ios::doctor(&args, publish_ios::Platform::Ios),
+            PublishStore::Doctor {
+                store: DoctorStore::Macos(args),
+            } => publish_ios::doctor(&args, publish_ios::Platform::Macos),
             PublishStore::Doctor {
                 store: DoctorStore::Android { app, store },
             } => play::doctor(&app, store.as_deref()),
