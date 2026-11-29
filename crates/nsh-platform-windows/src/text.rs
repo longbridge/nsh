@@ -236,17 +236,10 @@ fn add_font(data: &[u8]) -> Result<(), String> {
             );
             if !handle.is_invalid() && installed > 0 {
                 r.gdi_handles.push(handle);
-                if let Ok(face) = ttf_parser::Face::parse(data, 0) {
+                if let Ok(font) = parse_font(data) {
                     let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
-                    for n in face.names() {
-                        if matches!(
-                            n.name_id,
-                            ttf_parser::name_id::FAMILY | ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                        ) && let Some(s) = n.to_string()
-                            && !s.is_empty()
-                        {
-                            set.insert(s.to_lowercase());
-                        }
+                    for s in font_family_names(&font) {
+                        set.insert(s.to_lowercase());
                     }
                 }
             } else {
@@ -2270,12 +2263,8 @@ impl TextEngine for DWriteTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let has_family = face.names().into_iter().any(|n| {
-            (n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                || n.name_id == ttf_parser::name_id::FAMILY)
-                && n.to_string().is_some_and(|s| !s.is_empty())
-        });
+        let font = parse_font(data)?;
+        let has_family = font_family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -3747,6 +3736,34 @@ impl WinLayout {
             }
         }
     }
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's non-empty family names in Unicode encodings (the Unicode
+/// platform, or Windows' symbol or BMP encoding): typographic (name 16)
+/// and family (name 1).
+fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+    use skrifa::raw::{TableProvider as _, types::NameId};
+    let name = font.name().ok();
+    let data = name.as_ref().map(|n| n.string_data());
+    name.into_iter()
+        .flat_map(|n| n.name_record().iter())
+        .filter(|r| {
+            matches!(
+                r.name_id(),
+                NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+            ) && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .filter_map(move |r| r.string(data?).ok())
+        .map(|s| s.chars().collect::<String>())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

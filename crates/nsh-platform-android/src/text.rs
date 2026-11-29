@@ -478,18 +478,12 @@ impl TextEngine for AndroidTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let name = |id| {
-            face.names()
-                .into_iter()
-                .filter(|n| n.name_id == id && n.is_unicode())
-                .find_map(|n| n.to_string())
-        };
-        let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-            .or_else(|| name(ttf_parser::name_id::FAMILY))
+        let font = parse_font(data)?;
+        let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+            .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let weight = face.weight().to_number() as i32;
-        let italic = face.is_italic();
+        let weight = i32::from(font_weight(&font));
+        let italic = font_is_italic(&font);
         let error: Option<String> = with_env(|env| {
             let j = java();
             let family = env.new_string(&family)?;
@@ -549,4 +543,43 @@ unsafe fn call_floats(method: JStaticMethodID, args: &[jvalue]) -> Vec<f32> {
         env.get_float_array_region(&array, 0, &mut out)?;
         Ok(out)
     })
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
+}
+
+/// A font's OS/2 weight class (400 without the table).
+fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// Whether a font is italic: OS/2 says so, or its `post` italic angle is
+/// not 0.
+fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::{TableProvider as _, tables::os2::SelectionFlags};
+    font.os2()
+        .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
+        || font
+            .post()
+            .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
 }

@@ -87,7 +87,8 @@ resvg = { version = "0.48.1", default-features = false, features = [
   "memmap-fonts",
   "raster-images",
 ] }
-ttf-parser = "0.25"
+# Font tables (names, OS/2, outlines). resvg reads SVG text with it too.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # TeX formulas (`TextView`): KaTeX's parser and layout, ported to Rust.
 ratex-parser = "0.1.15"
 ratex-layout = "0.1.15"
