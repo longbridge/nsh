@@ -189,7 +189,11 @@ instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held 
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
 character it holds is a line of it, and the candidates open where its text ends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
+again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
+caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
+`shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
+than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
+too, and the sink set again. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
 marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`

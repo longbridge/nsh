@@ -883,3 +883,90 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     app.wait_for(&ready).unwrap();
     app
 }
+
+/// iOS deletes in the sink as UIKit says it does: the key press first,
+/// with the range of the sink's text the deletion takes (UTF-16), then the
+/// sink's text without it. Sent to every node, as [`compose`] is.
+fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![
+                ("key", PayloadValue::Str("Backspace".to_owned())),
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(end))),
+            ]),
+        );
+    }
+    sink_text(app, text);
+}
+
+/// On iOS the keyboard's trackpad (the space bar held) moves the sink's
+/// own caret into the text it holds, and the editor's caret follows. A
+/// Delete there takes the character before the caret, as UIKit says, even
+/// when the one after it reads the same: "hel|lo" to "he|lo", and on.
+#[test]
+fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_delete(&mut app, 2, 3, "helo");
+    see(&mut app, &doc("helo"));
+    see(&mut app, "Sel 3-3");
+    sink_delete(&mut app, 1, 2, "hlo");
+    see(&mut app, &doc("hlo"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// A platform that does not say where it deleted: the text is still the
+/// sink's, read at the caret the platform moved (it was read at the end of
+/// the text set, and "hel|lo" became "holo").
+#[test]
+fn on_ios_a_deletion_without_its_range_is_read_at_the_moved_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_text(&mut app, "helo");
+    see(&mut app, &doc("helo"));
+}
+
+/// A deletion UIKit makes away from the editor's caret (the two parted)
+/// is made at the editor's caret, where the user pressed Delete, and the
+/// sink is set again to the text before it.
+#[test]
+fn on_ios_a_deletion_away_from_the_caret_is_made_at_it() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_delete(&mut app, 1, 2, "hllo");
+    see(&mut app, &doc("hell"));
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some("hell"));
+}
+
+/// A held Delete as UIKit reports it, a character then a word at a time,
+/// each with its range: Backspaces at the caret, the sink left as the
+/// platform holds it (setting it would end the repeat).
+#[test]
+fn on_ios_a_held_delete_with_its_ranges() {
+    let mut app = start_on(paragraphs(&["hi you"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 6]);
+    see(&mut app, "Sel 7-7");
+    assert_eq!(sink(&app).as_deref(), Some("hi you"));
+    sink_delete(&mut app, 5, 6, "hi yo");
+    see(&mut app, &doc("hi yo"));
+    sink_delete(&mut app, 3, 5, "hi ");
+    see(&mut app, &doc("hi "));
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("hi you"));
+}
