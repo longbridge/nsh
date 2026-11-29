@@ -3433,7 +3433,10 @@ class Player {
   updateAria(el) {
     const p = el._props ?? {};
     const set = (name, value) => setAriaAttribute(el, name, value);
-    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : el._pressable ? "button" : null);
+    // An input that takes presses is still a text box, read on its field:
+    // its view is no button around it.
+    const button = el._pressable && el._kind !== "input";
+    const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box that is an input is its field, which keeps the focus
     // (`fieldAria`).
     set("role", el._field && p.role === "combobox" ? null : role);
@@ -3472,11 +3475,13 @@ class Player {
    * decides: pressables (Enter and Space press them) unless `focusable`
    * false, and any `focusable` view, pressable or not (its keys reach it
    * through the app's keymap); never disabled ones, those hidden from
-   * assistive technologies or those with no area (`seenByKeys`). */
+   * assistive technologies or those with no area (`seenByKeys`). An input's
+   * view is none, `focusable` or pressable: its field is its one stop
+   * (`fieldStop`), as on the desktops. */
   updateFocusable(el) {
     const p = el._props;
     const seen = this.seenByKeys(el);
-    const focusable = (p?.focusable ?? !!el._pressable) && !p?.disabled && !p?.hidden && seen;
+    const focusable = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.disabled && !p?.hidden && seen;
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
@@ -4897,8 +4902,24 @@ class Player {
       a.y += dy;
       if (a.at) a.at = [a.at[0] + dx, a.at[1] + dy];
     }
-    el.scrollLeft += dx;
-    el.scrollTop += dy;
+    // From where the last of these put it, not from the offset the
+    // browser reports back: that is rounded (to pixels), and several in
+    // one frame each adding to a rounded offset leave the list short of
+    // where the core put it by more than its slack. A list following its
+    // end then takes itself for scrolled up and stops following.
+    const [x, y] = this.scrollAim(el);
+    el.scrollLeft = x + dx;
+    el.scrollTop = y + dy;
+    el._aim = [x + dx, y + dy];
+  }
+
+  /** Where the core's last `ScrollBy` put `el`, while the browser's offset
+   * is that one rounded; else (the user or another scroll moved it since)
+   * the browser's. */
+  scrollAim(el) {
+    const [x, y] = el._aim ?? [NaN, NaN];
+    const near = (aim, at) => Math.abs(aim - at) < 1;
+    return [near(x, el.scrollLeft) ? x : el.scrollLeft, near(y, el.scrollTop) ? y : el.scrollTop];
   }
 
   op_sbh([, id, behavior]) {
@@ -10543,6 +10564,16 @@ class Player {
    * text): the mouse events the browser makes of the touch would take the
    * focus to the pressable, and close the keyboard as it opens. */
   mouseDown(e) {
+    // A tap whose press focused a field (a focus command or `autoFocus`,
+    // `pressFocus`) keeps it, wherever the finger was: the mousedown the
+    // browser makes of the tap would move the focus to the view tapped,
+    // selectable text too (a terminal's rows), and the keyboard the focus
+    // raised would close as it opens. A tap on another field takes it.
+    if (this.lastPointer === "touch" && this.pressFocus && this.pressFocus === document.activeElement
+        && !e.target?.closest?.(".nsh-field")) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it

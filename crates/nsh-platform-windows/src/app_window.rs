@@ -320,14 +320,14 @@ pub(crate) fn command(
             WindowRequest::Hide => {
                 // Asked before its first show: it opens hidden.
                 window.hidden.set(true);
-                release_owner(&window);
+                release_owner(surface, &window);
                 // SAFETY: a plain call on the window, alive while listed.
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
             WindowRequest::Show | WindowRequest::Focus => {
                 window.closed.set(false);
                 window.hidden.set(false);
-                hold_owner(&window);
+                hold_owner(surface, &window);
                 crate::shell::request(hwnd, request);
             }
             request => {
@@ -351,7 +351,10 @@ pub(crate) fn command(
 /// Shows dialog root `view` in a new window.
 fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let id = view.id();
-    if is_window(surface, id) {
+    // Do not create an HWND if the dialog root was already detached earlier
+    // in the batch (for example when `<Window open={...}>` opens and closes in
+    // the same commit).
+    if is_window(surface, id) || view.parent_view().is_none() {
         return;
     }
     let options = &open.options;
@@ -433,7 +436,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     crate::shell::sync(surface, hwnd, None, resolved);
     place(&window, open);
     window.positioned.set(true);
-    hold_owner(&window);
+    hold_owner(surface, &window);
     resized(surface, &window);
     // Shown once the engine has laid out and drawn what it shows: after
     // the batches of the size just reported ([`first_show`]), or after a
@@ -491,13 +494,25 @@ fn place(window: &AppWindow, open: &OpenWindow) {
     crate::window_state::open_at(hwnd, content, origin, center_on, options.display);
 }
 
-/// A modal window takes the input from its owner while it shows.
-fn hold_owner(window: &AppWindow) {
+/// A modal window takes the input from its owner while it shows, leaving
+/// an owner disabled independently outside NSH untouched on release.
+fn hold_owner(surface: &Surface, window: &AppWindow) {
     let (Some(owner), true) = (window.owner, window.modal) else {
         return;
     };
+    let already_held = surface.windows.borrow().iter().any(|other| {
+        other.hwnd != window.hwnd
+            && !other.closed.get()
+            && !other.hidden.get()
+            && crate::window::shell(other.hwnd)
+                .is_some_and(|s| s.disabled_owner.get() == Some(owner))
+    });
+    // SAFETY: plain enabled-state query on a live owner window.
+    let was_enabled = unsafe { IsWindowEnabled(owner).as_bool() };
     if let Some(shell) = crate::window::shell(window.hwnd)
+        && (already_held || was_enabled)
         && shell.disabled_owner.replace(Some(owner)).is_none()
+        && !already_held
     {
         // SAFETY: a plain call on a live window.
         let _ = unsafe { EnableWindow(owner, false) };
@@ -505,11 +520,23 @@ fn hold_owner(window: &AppWindow) {
 }
 
 /// A modal window gives its owner the input back (before it hides, so
-/// that the system activates the owner).
-fn release_owner(window: &AppWindow) {
-    if let Some(shell) = crate::window::shell(window.hwnd)
-        && let Some(owner) = shell.disabled_owner.take()
-    {
+/// that the system activates the owner), unless another live modal still
+/// holds that owner.
+fn release_owner(surface: &Surface, window: &AppWindow) {
+    let Some(shell) = crate::window::shell(window.hwnd) else {
+        return;
+    };
+    let Some(owner) = shell.disabled_owner.take() else {
+        return;
+    };
+    let still_held = surface.windows.borrow().iter().any(|other| {
+        other.hwnd != window.hwnd
+            && !other.closed.get()
+            && !other.hidden.get()
+            && crate::window::shell(other.hwnd)
+                .is_some_and(|s| s.disabled_owner.get() == Some(owner))
+    });
+    if !still_held {
         // SAFETY: a plain call; a window gone meanwhile ignores it.
         let _ = unsafe { EnableWindow(owner, true) };
     }
@@ -517,7 +544,7 @@ fn release_owner(window: &AppWindow) {
 
 /// The first frame was drawn (or did not come in time): the window shows,
 /// in the mode it opens in.
-fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
+fn first_show(surface: &Rc<Surface>, window: &Rc<AppWindow>) {
     // SAFETY: the timer of this window, if it runs.
     let _ = unsafe { KillTimer(Some(window.hwnd), SHOW_TIMER) };
     if window.opened.replace(true) || window.closed.get() {
@@ -528,8 +555,20 @@ fn first_show(surface: &Rc<Surface>, window: &AppWindow) {
         report_now(surface, window);
         return;
     }
-    // What the engine sent so far, then a frame of it.
+    // What the engine sent so far, then recheck whether draining hid, closed,
+    // or destroyed this window before painting or showing it.
     surface.drain();
+    if window.closed.get()
+        || !get(surface, window.id).is_some_and(|current| Rc::ptr_eq(&current, window))
+        // SAFETY: plain validity query.
+        || !unsafe { IsWindow(Some(window.hwnd)).as_bool() }
+    {
+        return;
+    }
+    if window.hidden.get() {
+        report_now(surface, window);
+        return;
+    }
     paint(surface, window);
     crate::window::show(window.hwnd);
     report_now(surface, window);
@@ -769,7 +808,7 @@ pub(crate) fn closed(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
         return;
     }
     release_children(surface, window.hwnd, true);
-    release_owner(&window);
+    release_owner(surface, &window);
     // SAFETY: a plain call on the window, alive while listed.
     let _ = unsafe { ShowWindow(window.hwnd, SW_HIDE) };
     report(surface, id, WindowEvent::Closed { cause });
@@ -1008,6 +1047,7 @@ pub(crate) fn handle(
             if let Some(window) = &window {
                 resized(surface, window);
             }
+            crate::chrome::dpi_changed(surface, hwnd);
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_SHOW => {
@@ -1041,8 +1081,22 @@ pub(crate) fn handle(
             crate::chrome::show_popup(surface, hwnd);
             Some(Some(LRESULT(0)))
         }
-        // The main window's: its menu bar, lifecycle and engine.
-        WM_NCPAINT | 0x0091 | 0x0092 | WM_COMMAND | WM_DESTROY => Some(None),
+        // Its menu bar (the application menu's): drawn dark with the app,
+        // its items acting on this window.
+        WM_NCPAINT => {
+            // SAFETY: default handling, then the dark menu bar's line.
+            let r = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            crate::chrome::paint_menu_bar_line(surface, hwnd);
+            Some(Some(r))
+        }
+        // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`.
+        0x0091 | 0x0092 => Some(crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam)),
+        WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
+            crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
+            Some(Some(LRESULT(0)))
+        }
+        // The system's handling (its bar goes in `crate::window`'s).
+        WM_COMMAND | WM_DESTROY => Some(None),
         m if m >= WM_APP => Some(None),
         _ => None,
     }
@@ -1109,6 +1163,13 @@ pub(crate) fn close_all(surface: &Surface) {
 }
 
 fn destroy(surface: &Surface, window: &AppWindow) {
+    window.closed.set(true);
+    release_owner(surface, window);
+    // SAFETY: cancelling any pending timers on the window being destroyed.
+    unsafe {
+        let _ = KillTimer(Some(window.hwnd), SHOW_TIMER);
+        let _ = KillTimer(Some(window.hwnd), STATE_TIMER);
+    }
     // The dialogs it showed go with it, answered as dismissed.
     crate::system::window_closing(surface, window.id);
     // Its views keep their trees, but the window that showed them is gone:
@@ -1612,5 +1673,423 @@ mod tests {
             let _ = DestroyWindow(hwnd);
         }
         let _ = std::fs::remove_file(path);
+    }
+
+    fn open_test_window(surface: &Rc<Surface>, id: NodeId, parent: Option<NodeId>) -> HWND {
+        use nsh_core::{
+            Command, MountItem,
+            desktop::{WindowKind, WindowOptions},
+        };
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new(format!("window-{id}"));
+        opts.options.kind = if parent.is_some() {
+            WindowKind::Dialog
+        } else {
+            WindowKind::Normal
+        };
+        opts.options.attributes = WindowAttributes::for_kind(opts.options.kind);
+        opts.options.modal = parent.is_some();
+        opts.parent = parent;
+        let mut m = surface.mounter.borrow_mut();
+        for item in [
+            MountItem::Create {
+                id,
+                kind: ViewKind::Modal,
+            },
+            MountItem::Insert {
+                parent: ROOT_ID,
+                child: id,
+                before: None,
+            },
+            MountItem::Command {
+                id,
+                command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+            },
+        ] {
+            m.apply(surface, &item);
+        }
+        m.end_batch(surface);
+        hwnd_of(surface, id).unwrap()
+    }
+
+    #[test]
+    fn removing_a_modal_window_reenables_its_parent() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let parent = open_test_window(surface, 7, None);
+        let sibling = open_test_window(surface, 8, None);
+        open_test_window(surface, 9, Some(7));
+        // SAFETY: plain enabled-state queries on test windows.
+        assert!(!unsafe { IsWindowEnabled(parent) }.as_bool());
+        // SAFETY: plain enabled-state query.
+        assert!(unsafe { IsWindowEnabled(sibling) }.as_bool());
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(surface, &nsh_core::MountItem::Remove { id: 9 });
+            m.end_batch(surface);
+        }
+        // SAFETY: plain enabled-state query.
+        let enabled = unsafe { IsWindowEnabled(parent) }.as_bool();
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(enabled, "parent still disabled after modal root removed");
+    }
+
+    #[test]
+    fn multiple_modals_keep_parent_disabled_until_the_last_one_closes() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let parent = open_test_window(surface, 7, None);
+        open_test_window(surface, 9, Some(7));
+        open_test_window(surface, 10, Some(7));
+        // SAFETY: plain enabled-state query on a test window.
+        assert!(!unsafe { IsWindowEnabled(parent) }.as_bool());
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(surface, &nsh_core::MountItem::Remove { id: 9 });
+            m.end_batch(surface);
+        }
+        // SAFETY: plain enabled-state query on a test window.
+        let after_first = unsafe { IsWindowEnabled(parent) }.as_bool();
+        assert!(
+            !after_first,
+            "parent must stay disabled while second modal remains open"
+        );
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(surface, &nsh_core::MountItem::Remove { id: 10 });
+            m.end_batch(surface);
+        }
+        // SAFETY: plain enabled-state query on a test window.
+        let after_last = unsafe { IsWindowEnabled(parent) }.as_bool();
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(
+            after_last,
+            "parent must be re-enabled once the last modal closes"
+        );
+    }
+
+    #[test]
+    fn removing_a_modal_preserves_preexisting_owner_disablement() {
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let parent = open_test_window(surface, 7, None);
+        let other = open_test_window(surface, 8, None);
+        // Simulate an external modal dialog or component hold already disabling `parent`.
+        // SAFETY: plain enable call on the test window.
+        let _ = unsafe { EnableWindow(parent, false) };
+        // SAFETY: plain enabled-state query on a test window.
+        assert!(!unsafe { IsWindowEnabled(parent) }.as_bool());
+        open_test_window(surface, 9, Some(7));
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(surface, &nsh_core::MountItem::Remove { id: 9 });
+            mounter.end_batch(surface);
+        }
+        // SAFETY: plain enabled-state queries on test windows.
+        let enabled = unsafe { IsWindowEnabled(parent) }.as_bool();
+        // SAFETY: plain enabled-state query on a test window.
+        assert!(unsafe { IsWindowEnabled(other) }.as_bool());
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(
+            !enabled,
+            "removing NSH modal re-enabled its already-disabled owner"
+        );
+    }
+
+    #[test]
+    fn first_show_respects_hide_queued_during_drain() {
+        use nsh_engine::MountSink as _;
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let a = open_test_window(surface, 7, None);
+        let window = get(surface, 7).unwrap();
+        assert!(!window.opened.get());
+        surface.queue_for_test().submit(nsh_core::MountBatch {
+            items: vec![nsh_core::MountItem::Command {
+                id: 7,
+                command: nsh_core::Command::Desktop(Box::new(DesktopCommand::Request(
+                    WindowRequest::Hide,
+                ))),
+            }],
+        });
+        first_show(surface, &window);
+        assert!(window.hidden.get(), "queued Hide must be processed");
+        // SAFETY: plain style query on the test window before destruction.
+        let visible = unsafe { GetWindowLongPtrW(a, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0 };
+        close_all(surface);
+        // SAFETY: test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(!visible, "Hide processed during drain must not show window");
+    }
+
+    #[test]
+    fn removed_window_root_does_not_open_an_orphan_window() {
+        use nsh_core::{
+            Command, MountItem, ViewKind,
+            desktop::{DesktopCommand, OpenWindow, WindowAttributes, WindowKind, WindowOptions},
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let _main_hwnd = open_test_window(surface, 2, None);
+        let _editor_hwnd = open_test_window(surface, 3, None);
+
+        let make_open = || {
+            let mut open_cmd = OpenWindow::default();
+            open_cmd.options = WindowOptions::new("viewer");
+            open_cmd.options.attributes = WindowAttributes::for_kind(WindowKind::Normal);
+            open_cmd
+        };
+
+        // 1. Same-batch transient open + remove while unrelated windows remain live.
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 7,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 7,
+                    before: None,
+                },
+                MountItem::Remove { id: 7 },
+                MountItem::Command {
+                    id: 7,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                        make_open(),
+                    )))),
+                },
+            ] {
+                mounter.apply(surface, &item);
+            }
+            mounter.end_batch(surface);
+        }
+        let after_transient = ids(surface);
+
+        // 2. Normal open followed by Remove in the next batch destroys the HWND
+        // cleanly while leaving the unrelated live windows intact.
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 8,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 8,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 8,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(
+                        make_open(),
+                    )))),
+                },
+            ] {
+                mounter.apply(surface, &item);
+            }
+            mounter.end_batch(surface);
+        }
+        let opened_hwnd = hwnd_of(surface, 8);
+        if let Some(hwnd) = opened_hwnd {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(surface, &MountItem::Remove { id: 8 });
+            mounter.end_batch(surface);
+            // SAFETY: query of the test window just destroyed.
+            let still_live = unsafe { IsWindow(Some(hwnd)).as_bool() };
+            assert!(!still_live, "Remove must destroy the opened HWND");
+        } else {
+            panic!("expected id 8 to open a window before Remove");
+        }
+        let after_close = ids(surface);
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert_eq!(
+            after_transient,
+            vec![2, 3],
+            "removed dialog root must not open an orphan AppWindow"
+        );
+        assert_eq!(
+            after_close,
+            vec![2, 3],
+            "closing viewer must preserve the two unrelated live windows"
+        );
+    }
+
+    /// The application menu of `surface`: a File menu whose one item is
+    /// Close, with Ctrl+W.
+    fn set_file_menu(surface: &Rc<Surface>) {
+        use nsh_core::{
+            desktop::{Key, MenuAction, MenuItem, MenuRole, Shortcut},
+            keymap::When,
+        };
+        let close = MenuItem::Action(MenuAction {
+            id: 0,
+            label: String::new(),
+            shortcut: Some(Shortcut {
+                ctrl: true,
+                ..Shortcut::key(Key::Char('w'))
+            }),
+            enabled: true,
+            checked: None,
+            role: Some(MenuRole::Close),
+            when: When::Auto,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        });
+        let file = MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            items: vec![close],
+            icon: None,
+            symbol: None,
+            inline: false,
+        };
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(Some(vec![file].into())));
+    }
+
+    /// The menu bar `hwnd` shows (null for none).
+    fn menu_bar(hwnd: HWND) -> HMENU {
+        // SAFETY: a plain query.
+        unsafe { GetMenu(hwnd) }
+    }
+
+    /// Whether a `WM_CLOSE` waits in `hwnd`'s queue (taken out of it).
+    fn close_posted(hwnd: HWND) -> bool {
+        let mut msg = MSG::default();
+        // SAFETY: a query of this thread's queue with a local out value.
+        unsafe { PeekMessageW(&mut msg, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }.as_bool()
+    }
+
+    /// The application menu is the menu bar of every normal window of the
+    /// app's own (#3613), not only of the hidden host: windows that open
+    /// later get it, each a menu of its own, dialogs none, and a window whose
+    /// title bar is the app's none while it is.
+    #[test]
+    fn the_application_menu_is_the_bar_of_every_normal_window() {
+        use nsh_core::MountItem;
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let first = open_test_window(surface, 2, None);
+        let dialog = open_test_window(surface, 3, Some(2));
+        let content = client_pixels(first);
+        set_file_menu(surface);
+        assert!(!menu_bar(first).is_invalid(), "a normal window shows it");
+        assert!(menu_bar(dialog).is_invalid(), "a dialog shows none");
+        assert_eq!(
+            client_pixels(first),
+            content,
+            "a window not shown yet keeps the content size it opens with"
+        );
+
+        // Opened after the menu was set.
+        let second = open_test_window(surface, 4, None);
+        assert!(!menu_bar(second).is_invalid(), "a window opening shows it");
+        assert_ne!(menu_bar(first), menu_bar(second), "each its own menu");
+
+        // A title bar of the app's own has no menu bar; the system's again
+        // shows it.
+        let titled = |style| {
+            let mut title_bar = TitleBarOptions::default();
+            title_bar.style = style;
+            let mut diff = WindowAttributes::default();
+            diff.title_bar = Some(title_bar);
+            crate::shell::apply(surface, first, &diff);
+        };
+        titled(TitleBarStyle::Hidden);
+        assert!(menu_bar(first).is_invalid(), "hidden title bar");
+        titled(TitleBarStyle::Default);
+        assert!(!menu_bar(first).is_invalid(), "system title bar");
+
+        // A window that goes takes its bar with it.
+        {
+            let mut m = surface.mounter.borrow_mut();
+            m.apply(surface, &MountItem::Remove { id: 4 });
+            m.end_batch(surface);
+        }
+        // SAFETY: a plain query of the test's window just destroyed.
+        assert!(!unsafe { IsWindow(Some(second)) }.as_bool());
+        assert!(!crate::chrome::bar_windows(surface).contains(&second));
+        assert!(!menu_bar(first).is_invalid(), "the others keep theirs");
+
+        // No menu: no bar anywhere.
+        crate::chrome::command(surface, &DesktopCommand::SetMenu(None));
+        assert!(menu_bar(first).is_invalid());
+        assert!(crate::chrome::bar_windows(surface).is_empty());
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A role of the application menu acts on the window it was chosen in
+    /// (#3613): its bar's Close closes that window, its shortcut the window
+    /// the key was pressed in, never the hidden host.
+    #[test]
+    fn a_menu_role_acts_on_the_window_it_is_chosen_in() {
+        use crate::input::Modifiers;
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let host = app.hwnd();
+        let first = open_test_window(surface, 2, None);
+        let second = open_test_window(surface, 3, None);
+        set_file_menu(surface);
+        for hwnd in [host, first, second] {
+            close_posted(hwnd);
+        }
+
+        // File > Close in the second window's bar (its first command).
+        // SAFETY: sent to the test's own window, on its thread.
+        unsafe { SendMessageW(second, WM_COMMAND, Some(WPARAM(1)), Some(LPARAM(0))) };
+        assert!(close_posted(second), "the window whose bar it is closes");
+        assert!(!close_posted(first));
+        assert!(!close_posted(host), "not the hidden host");
+        assert_eq!(
+            crate::window::shell(second).unwrap().close_command.take(),
+            Some(crate::shell::SysClose::Menu),
+            "the app hears a close press from the menu"
+        );
+
+        // Ctrl+W pressed in the first window.
+        {
+            let _root = enter(surface, 2).unwrap();
+            let ctrl_w = KeyEvent {
+                vk: 0x57,
+                down: true,
+                repeat: false,
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                scan: 0,
+                extended: false,
+                sys: false,
+                translated: false,
+            };
+            assert!(crate::chrome::shortcut(surface, &ctrl_w));
+        }
+        assert!(
+            close_posted(first),
+            "the window the key was pressed in closes"
+        );
+        assert!(!close_posted(second));
+        assert!(!close_posted(host), "not the hidden host");
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

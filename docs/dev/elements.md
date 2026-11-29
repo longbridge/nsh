@@ -362,8 +362,12 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   coordinates of touches' `pageX` / `pageY`, so `e.pageX - m.pagePosition.x` is a touch's position in the measured view whatever
   view the finger went down on (`locationX` is relative to that one). The core answers it from its layout
   (`Command::Measure`, `Core::measure`: the frames it mounted, summed up the tree), never by asking the platform: the
-  scroll views and lists around subtract their content offsets (as the platforms last reported them, `set_scroll_offset`)
-  and apply their zoom scales; transforms, native animations included, are not applied, nor is the mirroring of
+  scroll views and lists around subtract the content offset shown with the batch (`Core::content_offset`). That is the
+  platform's latest report; for a list, or the scroll view around a `viewport="parent"` list, it also counts the instant
+  scrolls the core sends or queues with the batch — keeping rows in place as rows above them measure, following the end
+  through a resize, or scrolling that surrounding view — while an animated scroll counts as the platform reports its
+  progress, not at its destination before it gets there. Both apply their zoom scales;
+  transforms, native animations included, are not applied, nor is the mirroring of
   right-to-left horizontal lists (scaleX −1). The answer settles the promise from the core's events
   (`JsEvent::Reply`), like a module call's (`nsh-js` `components.rs`). There is no `measureInWindow`: the root view is the window for a full-screen surface, and
   an embedding app knows where it put the surface.
@@ -642,6 +646,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `KeyboardMotion::aligned`), and runs the scroll view's inset and scroll in one animation of that curve; Android takes
   the IME's `WindowInsetsAnimation` (interpolator, duration, start; API 30+) and fast-forwards its animators to it
   (`Mounter.keyboardAligned`), the scroll to the input included.
+- **Presses on inputs**: an input's field keeps its own clicks and taps (the caret, a selection, the focus, its edit
+  menu), on its text or on its padding; only an `Input` that listens to presses hears them, after the focus the press
+  gives the field, and no view around it does, on every platform. A drag or a touch held on the field is the field's,
+  not a press. An input that listens is still read as its text field, not as a button around it, and is no stop of
+  Tab of its own.
 - **Controlled inputs**: each native edit carries an edit count; a `value` from JS is applied only if it is based on the latest
   edit, so a slow JS round trip can never overwrite newer typing (React Native's eventCount).
   While an input method composes, a `value` is held natively and applied when the composition ends, if no edit came
