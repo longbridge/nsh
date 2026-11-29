@@ -19,7 +19,7 @@ use std::{
 use super::{
     JsHost, JsOwned, Memo, PropError, Signal, TsTypes,
     call::ToJs,
-    callback::{CallbackHandle, Exception, JsCall},
+    callback::{CallbackHandle, JsCall, ReplyFn},
     class::{ClassDef, Ret},
     reactive::{Owner, create_root, effect},
 };
@@ -63,16 +63,15 @@ pub(crate) fn bridge<T: Ret + Clone + 'static>(read: impl Fn() -> T + 'static) -
             match writer {
                 Some(writer) => {
                     let gone = Rc::downgrade(&link);
-                    let reply: Box<dyn for<'a> FnOnce(Result<super::JsIn<'a>, Exception>)> =
-                        Box::new(move |result| {
-                            // `false`: the JS signal was collected.
-                            if let Ok(v) = result
-                                && v.host().bool(v.raw()) == Some(false)
-                                && let Some(link) = gone.upgrade()
-                            {
-                                link.gone.set(true);
-                            }
-                        });
+                    let reply: ReplyFn = Box::new(move |result| {
+                        // `false`: the JS signal was collected.
+                        if let Ok(v) = result
+                            && v.host().bool(v.raw()) == Some(false)
+                            && let Some(link) = gone.upgrade()
+                        {
+                            link.gone.set(true);
+                        }
+                    });
                     writer.post(JsCall::new(
                         writer.clone(),
                         value,
