@@ -47,7 +47,7 @@ use nsh_core::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite,
         Damage, DamageScan, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint,
-        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed,
+        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed, tiles::pan_zoom,
     },
     geometry::{Corners, Points, Radians, size},
 };
@@ -116,7 +116,7 @@ pub(crate) struct CanvasState {
     layer_scan: RefCell<DamageScan>,
     /// Cached painted bounds when no operation reads an animated slot.
     static_bounds: Cell<Option<Damage>>,
-    /// The slots of a `translate` that pans the whole drawing ([`pan_op`]).
+    /// The slots of a `translate` that pans the whole drawing ([`pan_zoom`]).
     pan: Option<(Num, Num)>,
     /// The pan its content layer was placed for ([`CanvasState::pan_shift`]).
     pan_origin: Cell<(f64, f64)>,
@@ -128,7 +128,7 @@ pub(crate) struct CanvasState {
     margin: Cell<f64>,
 }
 
-/// How far a panned canvas ([`pan_op`]) draws past each side of its view,
+/// How far a panned canvas ([`pan_zoom`]) draws past each side of its view,
 /// at most, in points. A pan moves that picture (Core Animation composites
 /// it) until it nears its edge, when it is drawn again around the new pan.
 pub(crate) const PAN_MARGIN: f64 = 256.0;
@@ -242,7 +242,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
             }
         }
         c.split = first_animated(&drawing.ops);
-        c.pan = pan_op(&drawing.ops, c.split).and_then(|i| match drawing.ops[i] {
+        c.pan = pan_zoom(&drawing.ops, c.split).and_then(|p| match drawing.ops[p.index] {
             CanvasOp::Translate(x, y) => Some((x, y)),
             _ => None,
         });
@@ -316,56 +316,6 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) -> Dama
         c.clear_painted();
     }
     c.set_args(values, target)
-}
-
-/// Whether the drawing is panned as a whole by a `translate` at `split`
-/// (its first operation reading a slot), and the translate's index: nothing
-/// before it paints, transforms or clips, and nothing after it reads the
-/// translate's slots, sets the transform or paints outside its `save`.
-/// Other slots (an animated zoom `scale`) may still be read. A pan of such
-/// a drawing moves all of it by the pan's change, in the view's points.
-fn pan_op(ops: &[CanvasOp], split: usize) -> Option<usize> {
-    let CanvasOp::Translate(x, y) = ops.get(split)? else {
-        return None;
-    };
-    if !matches!(x, Num::Slot(_)) && !matches!(y, Num::Slot(_)) {
-        return None;
-    }
-    let mut depth = 0i32;
-    for op in &ops[..split] {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => depth -= 1,
-            CanvasOp::Translate(..)
-            | CanvasOp::Scale(..)
-            | CanvasOp::Rotate(_)
-            | CanvasOp::Transform(_)
-            | CanvasOp::SetTransform(_)
-            | CanvasOp::Clip(..) => return None,
-            op if op.paints() => return None,
-            _ => {}
-        }
-    }
-    let rest = &ops[split + 1..];
-    let own = |k: u16| [x, y].iter().any(|v| matches!(v, Num::Slot(s) if *s == k));
-    if DamageScan::default().damage(rest, |_| 0.0, own) != Damage::None {
-        return None;
-    }
-    let pan_depth = depth;
-    let mut below = false;
-    for op in rest {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => {
-                depth -= 1;
-                below |= depth < pan_depth;
-            }
-            CanvasOp::SetTransform(_) => return None,
-            op if below && op.paints() => return None,
-            _ => {}
-        }
-    }
-    Some(split)
 }
 
 /// Stores animated `values` in their slots.
@@ -486,7 +436,7 @@ impl CanvasState {
         self.layer_split.is_some()
     }
 
-    /// Whether the drawing is panned as a whole ([`pan_op`]).
+    /// Whether the drawing is panned as a whole ([`pan_zoom`]).
     pub(crate) fn is_panned(&self) -> bool {
         self.pan.is_some() && self.drawing.is_some() && 0.0 < self.margin.get()
     }
@@ -2673,13 +2623,13 @@ mod tests {
     #[test]
     fn a_leading_slot_translate_pans_the_whole_drawing() {
         let ops = &panned_tree(4).ops;
-        assert_eq!(pan_op(ops, first_animated(ops)), Some(1));
+        assert_eq!(pan_zoom(ops, first_animated(ops)).map(|p| p.index), Some(1));
         let c = Num::Const;
         let dot = CanvasOp::FillRect([c(0.0), c(0.0), c(4.0), c(4.0)]);
         let pan = CanvasOp::Translate(Num::Slot(0), Num::Slot(1));
         // Something painted before the pan stays put.
         let ops = [dot.clone(), pan.clone(), dot.clone()];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // So does what is painted after the pan's `restore`.
         let ops = [
             CanvasOp::Save,
@@ -2688,15 +2638,15 @@ mod tests {
             CanvasOp::Restore,
             dot.clone(),
         ];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // A constant translate is no pan; a slot read again is not one pan.
         let ops = [CanvasOp::Translate(c(1.0), c(2.0)), dot.clone()];
-        assert_eq!(pan_op(&ops, 0), None);
+        assert_eq!(pan_zoom(&ops, 0).map(|p| p.index), None);
         let ops = [
             pan.clone(),
             CanvasOp::FillRect([Num::Slot(0), c(0.0), c(4.0), c(4.0)]),
         ];
-        assert_eq!(pan_op(&ops, first_animated(&ops)), None);
+        assert_eq!(pan_zoom(&ops, first_animated(&ops)).map(|p| p.index), None);
         // Large canvases draw a smaller margin, the largest none.
         assert_eq!(pan_margin(CGSize::new(1200.0, 800.0)), PAN_MARGIN);
         assert_eq!(pan_margin(CGSize::new(1728.0, 1000.0)), 160.0);
