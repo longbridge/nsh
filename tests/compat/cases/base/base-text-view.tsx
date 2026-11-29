@@ -13,7 +13,8 @@
 // code blocks' actions (`codeBlockActions`, the built-in copy and one of
 // the app's: `onCodeBlockAction`), `selectable`, link presses
 // (`onLinkPress`, with the modifier keys held), images' presses
-// (`onImagePress`), task boxes' presses (`onTaskPress`),
+// (`onImagePress`), task boxes' presses (`onTaskPress`), a context menu
+// with an item of the app's (`contextMenu`, `onContextMenuSelect`),
 // and the static functions
 // (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`; emphasis
 // beside CJK text read by the CJK-friendly rule, a tag that names no
@@ -93,6 +94,12 @@ function App() {
         renderCodeBlockAction={(action) => <Text>{`Action ${action.id}`}</Text>}
         onCodeBlockAction={(event) => action.set(`${event.id} ${event.code.language}`)}
         renderTableActions={(table) => <Text>{`Rows: ${table.rows?.length ?? 0}, columns: ${table.head.length}`}</Text>}
+      />
+      <TextView
+        testID="menu-doc"
+        markdown="Menu [link](https://example.com/menu) text."
+        contextMenu={[{ id: "openLink" }, { id: "copyLink" }, { id: "quote", label: "Quote" }]}
+        onContextMenuSelect={({ id, url }) => link.set(`${id} ${url ?? "-"}`)}
       />
       <Text>{`Link: ${link()}`}</Text>
       <Text>{`Code action: ${action()}`}</Text>

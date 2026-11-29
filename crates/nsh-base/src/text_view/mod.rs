@@ -16,13 +16,12 @@ mod selection;
 mod tex_text;
 mod view;
 
-pub(crate) use self::parts::merge_styles;
-
 /// Makes formulas typeset in a web runtime: the gate of its side module
 /// (`nsh_feature_math`), which holds what this reaches and nothing else does.
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
+pub(crate) use self::parts::merge_styles;
 pub use self::{
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
@@ -36,8 +35,8 @@ pub use self::{
     selection::{TextSelectionFormat, TextSelectionOptions},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
-        TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
-        TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewProps, TextViewSelectionEvent,
-        TextViewTaskPressEvent, text_view,
+        TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewImageContext,
+        TextViewImageLink, TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem,
+        TextViewProps, TextViewSelectionEvent, TextViewTaskPressEvent, text_view,
     },
 };

@@ -252,10 +252,11 @@ pub use crate::{
     text_view::{
         CodeHighlighter, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
         TextSelectionFormat, TextSelectionOptions, TextView, TextViewApi, TextViewClasses,
-        TextViewCodeAction, TextViewCodeActionEvent, TextViewElement, TextViewEvent,
-        TextViewImageContext, TextViewImageLink, TextViewLinkPressEvent, TextViewLinks,
-        TextViewMath, TextViewPart, TextViewParts, TextViewProps, TextViewSelectionEvent,
-        TextViewStyles, TextViewTaskPressEvent, text_view,
+        TextViewCodeAction, TextViewCodeActionEvent, TextViewContextMenuSelectEvent,
+        TextViewElement, TextViewEvent, TextViewImageContext, TextViewImageLink,
+        TextViewLinkPressEvent, TextViewLinks, TextViewMath, TextViewMenuItem, TextViewPart,
+        TextViewParts, TextViewProps, TextViewSelectionEvent, TextViewStyles,
+        TextViewTaskPressEvent, text_view,
     },
     theme::{DEFAULT_THEME, Theme, ThemeError, theme, theme_overrides, tokens_of},
     time_field::{

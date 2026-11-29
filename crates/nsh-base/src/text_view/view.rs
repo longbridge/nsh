@@ -5,7 +5,11 @@ use std::rc::Rc;
 use nsh_core::{
     ResizeMode,
     color::Hsla,
-    element::{InContext, Reactive, Renderer, StyleRefinement},
+    desktop::MenuRole,
+    element::{
+        InContext, Reactive, Renderer, StyleRefinement,
+        desktop::{MenuItem, popup_menu_at},
+    },
     geometry::{DefiniteLength, Length},
     keymap::Modifiers,
     prelude::*,
@@ -64,6 +68,17 @@ pub struct TextViewProps {
     /// it), while anchors in the document (`#…`) are only reported.
     #[prop(default)]
     pub links: Prop<TextViewLinks>,
+    /// The items of the menu a right click opens on the desktops, in
+    /// order. Built in: `{ id: "openLink" }` (does what a press on the link
+    /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
+    /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
+    /// the app's, shown everywhere in the view. Every choice is reported
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// The default is the link's two items; `[]` leaves every right click
+    /// to the platform. Whether the text outside links listens (an item
+    /// that is not a link's) is read when the view is made.
+    #[prop(default = default_context_menu())]
+    pub context_menu: Prop<Vec<TextViewMenuItem>>,
     /// Whether code blocks show the scroll indicator of their horizontal
     /// scroll view (default true).
     #[prop(default = true)]
@@ -141,6 +156,66 @@ pub struct TextViewMath {
     pub display: bool,
 }
 
+/// The items of a [`TextView`]'s context menu by default: the link's.
+fn default_context_menu() -> Vec<TextViewMenuItem> {
+    vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+    ]
+}
+
+/// An item of a [`TextView`]'s context menu (`contextMenu`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewMenuItem {
+    /// Which it is: `"openLink"`, `"copyLink"` and `"copy"` are built in,
+    /// other ids are the app's.
+    pub id: SharedString,
+    /// What it shows; a built-in item has its own.
+    #[prop(skip_none)]
+    pub label: Option<SharedString>,
+}
+
+impl TextViewMenuItem {
+    /// Opens the link as a press on it does (`onLinkPress`, and `links`).
+    pub const OPEN_LINK: &str = "openLink";
+    /// Copies the link's URL.
+    pub const COPY_LINK: &str = "copyLink";
+    /// The platform's Copy of the selection.
+    pub const COPY: &str = "copy";
+
+    /// Item `id`.
+    pub fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: None,
+        }
+    }
+
+    /// Showing `label`.
+    pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Whether it is one of the link's built-in items.
+    fn of_link(&self) -> bool {
+        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+}
+
+/// An item of a [`TextView`]'s context menu was chosen
+/// (`onContextMenuSelect`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewContextMenuSelectEvent {
+    /// The item's id.
+    pub id: SharedString,
+    /// The URL of the link the menu was opened on, none outside links.
+    #[prop(skip_none)]
+    pub url: Option<SharedString>,
+}
+
 /// What a press on a link of a [`TextView`] does (`links`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
 pub enum TextViewLinks {
@@ -182,6 +257,10 @@ pub enum TextViewEvent {
     /// view's selection is the one there is, and it reports it.
     #[args(event)]
     SelectionChange(TextViewSelectionEvent),
+    /// An item of the context menu was chosen (after a built-in one did
+    /// its part): its id, and the link's URL when it was opened on one.
+    #[args(event)]
+    ContextMenuSelect(TextViewContextMenuSelectEvent),
 }
 
 /// The methods of a [`TextView`]'s ref.
@@ -378,7 +457,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         reported: reported.clone(),
     });
+    // The text outside links listens only when the items have some for it:
+    // without a listener the platform's own menu shows there.
+    let text_menu = context_menu(
+        &props.context_menu.get_untracked(),
+        None,
+        cx,
+        TextViewLinks::Report,
+    );
     view()
+        .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
         .gap(px(BLOCK_GAP))
         .text_size(px(BODY_SIZE))
@@ -564,6 +652,7 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
+    context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
 }
 
@@ -598,6 +687,7 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
+            context_menu: props.context_menu.get(),
             scope,
         }
     }
@@ -614,17 +704,16 @@ impl Cx {
     /// the app when `links` says so.
     fn link_press(&self, url: SharedString) -> impl Fn(&PressEvent) + Clone + 'static {
         let (scope, links) = (self.scope, self.links);
-        move |press: &PressEvent| {
-            scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
-                url: url.clone(),
-                modifiers: press.modifiers,
-            }));
-            if links == TextViewLinks::Open && !url.starts_with('#') {
-                // Whether it opened is the platform's to show; a refused
-                // URL or capability is logged.
-                drop(open_url(url.to_string()));
-            }
-        }
+        move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
+    }
+
+    /// The context menu of a link to `url` (none outside links), when its
+    /// items have any for it.
+    fn link_menu(
+        &self,
+        url: Option<SharedString>,
+    ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -1877,6 +1966,9 @@ impl Cx {
                     // draws its characters as an `<a href>`), as a `Link`
                     // carries its `href`.
                     .__link_href(Reactive::Static(Some(url.clone())))
+                    .when_some(self.link_menu(Some(url.clone())), |t, menu| {
+                        t.on_context_menu(menu)
+                    })
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }
@@ -2187,6 +2279,82 @@ fn inline_image_shift(height: Points, line: f32) -> Points {
 
 /// A link's URL and title.
 type LinkTo = (SharedString, Option<SharedString>);
+
+/// A press on the link to `url`: reported, and opened outside the app
+/// when `links` says so.
+fn press_link(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    url: &SharedString,
+    modifiers: Modifiers,
+) {
+    scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
+        url: url.clone(),
+        modifiers,
+    }));
+    if links == TextViewLinks::Open && !url.starts_with('#') {
+        // Whether it opened is the platform's to show; a refused URL or
+        // capability is logged.
+        drop(open_url(url.to_string()));
+    }
+}
+
+/// What a right click shows of `items`: over the link to `url`, every
+/// item; outside links, all but the link's. None when that is nothing, so
+/// the platform's own menu shows.
+fn context_menu(
+    items: &[TextViewMenuItem],
+    url: Option<SharedString>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+    let items: Vec<TextViewMenuItem> = items
+        .iter()
+        .filter(|item| url.is_some() || !item.of_link())
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(move |e: &ContextMenuEvent| {
+        let menu = items
+            .iter()
+            .map(|item| {
+                let id = item.id.clone();
+                let url = url.clone();
+                let chosen = move || {
+                    match (&*id, &url) {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                            press_link(scope, links, url, Modifiers::default())
+                        }
+                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                            drop(set_clipboard(url.to_string()))
+                        }
+                        _ => {}
+                    }
+                    scope.emit(TextViewEvent::ContextMenuSelect(
+                        TextViewContextMenuSelectEvent {
+                            id: id.clone(),
+                            url: url.clone(),
+                        },
+                    ));
+                };
+                let entry = match &*item.id {
+                    TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
+                    TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
+                    TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
+                    other => MenuItem::new(other),
+                };
+                let entry = match &item.label {
+                    Some(label) => entry.label(label.to_string()),
+                    None => entry,
+                };
+                entry.on_select(chosen)
+            })
+            .collect();
+        drop(popup_menu_at(menu, e.page_position));
+    })
+}
 
 /// A link's URL and title, borrowed from its document.
 type LinkRef<'a> = (&'a str, Option<&'a str>);
