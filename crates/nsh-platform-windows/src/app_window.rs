@@ -252,13 +252,24 @@ pub(crate) struct FullscreenCandidate {
     pub(crate) priority: u8,
 }
 
+/// Priority of the window that received the key event.
+pub(crate) const INPUT_WINDOW_PRIORITY: u8 = 0;
+
+/// An input window decides alone: if it cannot go full screen, F11 does
+/// nothing rather than toggling some other window. Fallback discovery is
+/// only for events without an input window.
 pub(crate) fn select_fullscreen_target(
     windows: impl IntoIterator<Item = FullscreenCandidate>,
     host: Option<HWND>,
 ) -> Option<HWND> {
+    let windows: Vec<_> = windows.into_iter().collect();
+    let usable = |w: &FullscreenCandidate| w.visible && !w.minimized && w.eligible;
+    if let Some(input) = windows.iter().find(|w| w.priority == INPUT_WINDOW_PRIORITY) {
+        return usable(input).then_some(input.hwnd);
+    }
     windows
-        .into_iter()
-        .filter(|w| w.visible && !w.minimized && w.eligible)
+        .iter()
+        .filter(|w| usable(w))
         .min_by_key(|w| w.priority)
         .map(|w| w.hwnd)
         .or(host)
@@ -284,7 +295,7 @@ pub(crate) fn fullscreen_target(surface: &Surface, host: HWND) -> Option<HWND> {
             )
         };
         let priority = if input_hwnd == Some(w.hwnd) {
-            0
+            INPUT_WINDOW_PRIORITY
         } else if !foreground.is_invalid() && w.hwnd == foreground {
             1
         } else if focused == Some(w.hwnd) {
@@ -1874,10 +1885,15 @@ mod tests {
         let surface = app.surface();
         let parent = open_test_window(surface, 7, None);
         show_test_window(parent);
+        let sibling = open_test_window(surface, 8, None);
+        show_test_window(sibling);
         let modal = open_test_window(surface, 9, Some(7));
         show_test_window(modal);
-        // SAFETY: plain enabled-state query on the test window.
+        // SAFETY: plain enabled-state queries on the test windows.
         assert!(!unsafe { IsWindowEnabled(parent) }.as_bool());
+        // SAFETY: as above.
+        assert!(unsafe { IsWindowEnabled(sibling) }.as_bool());
+        assert!(fullscreen_eligible(sibling));
         assert!(
             !fullscreen_eligible(modal),
             "stock dialog has no maximize capability"
@@ -1889,11 +1905,46 @@ mod tests {
         close_all(surface);
         // SAFETY: test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
-        assert_ne!(
+        assert_eq!(
             selected,
-            Some(parent),
-            "F11 in the active dialog targeted its disabled parent"
+            None,
+            "F11 in an ineligible dialog targeted parent = {}, sibling = {}",
+            selected == Some(parent),
+            selected == Some(sibling)
         );
+    }
+
+    #[test]
+    fn ineligible_input_window_selects_nothing() {
+        let window = |id: usize, eligible: bool, priority: u8| FullscreenCandidate {
+            hwnd: HWND(id as *mut _),
+            visible: true,
+            minimized: false,
+            eligible,
+            priority,
+        };
+        let host = Some(HWND(99 as *mut _));
+        // An input window that cannot go full screen: nothing, not the foreground sibling or host.
+        assert_eq!(
+            select_fullscreen_target(
+                [window(1, false, INPUT_WINDOW_PRIORITY), window(2, true, 1)],
+                host
+            ),
+            None
+        );
+        assert_eq!(
+            select_fullscreen_target(
+                [window(1, true, INPUT_WINDOW_PRIORITY), window(2, true, 1)],
+                host
+            ),
+            Some(HWND(1 as *mut _))
+        );
+        // Without an input window, fall back by priority, then to the host.
+        assert_eq!(
+            select_fullscreen_target([window(3, true, 3), window(2, true, 1)], host),
+            Some(HWND(2 as *mut _))
+        );
+        assert_eq!(select_fullscreen_target([window(2, false, 1)], host), host);
     }
 
     #[test]

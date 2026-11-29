@@ -1135,11 +1135,11 @@ mod tests {
                 [
                     crate::app_window::FullscreenCandidate {
                         eligible: false,
-                        ..cand(1, 0)
+                        ..cand(1, 1)
                     },
                     crate::app_window::FullscreenCandidate {
                         minimized: true,
-                        ..cand(2, 0)
+                        ..cand(2, 2)
                     },
                     cand(3, 3),
                 ],
