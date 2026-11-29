@@ -10,8 +10,13 @@
 //! showing a [`TILE_PX`]-pixel `CGImage`. A frame plans with
 //! [`TileCache::plan`]: tiles not ready are stood in for by others (another
 //! level's, the previous drawing's) and rasterized meanwhile, at most
-//! [`MAX_JOBS`] at a time, the nearest to the view's center first. The
+//! [`max_jobs`] at a time, the nearest to the view's center first. The
 //! level follows the zoom once it has rested [`SETTLE_MS`].
+//!
+//! A tile replays every operation that sets the state, but only the paints
+//! that reach it ([`PaintIndex`], built once per drawing and slot values by
+//! the first job that needs it), with image parts and text lines kept from
+//! tile to tile ([`TileCaches`]).
 //!
 //! Other slots are shown once they rest [`SETTLE_MS`]
 //! ([`CanvasState::set_tiled_args`]): then, as for a new drawing or an
@@ -19,8 +24,9 @@
 //! stand in. Tiles replay with the images loaded when they started.
 
 use std::{
+    cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -35,8 +41,9 @@ use nsh_core::{
     canvas::{
         CanvasOp, Drawing, Num,
         tiles::{
-            MIN_TILED_OPS, PanZoom, SETTLE_MS, TILE_BUDGET_BYTES, TILE_PX, TileCache, TileKey,
-            content_bounds, fitting_level, level_for, tile_transform, tiles_enabled, visible_tiles,
+            MIN_TILED_OPS, PaintIndex, PanZoom, SETTLE_MS, TILE_BUDGET_BYTES, TILE_PX, TileCache,
+            TileKey, content_bounds, fitting_level, level_for, tile_cull_rect, tile_transform,
+            tiles_enabled, visible_tiles,
         },
     },
     geometry::{Bounds, Point, Points, Size, size},
@@ -49,13 +56,20 @@ use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext, CGImage};
 use objc2_quartz_core::{CALayer, CATransform3D};
 use rustc_hash::FxHashMap;
 
-use super::{CanvasState, Replay, slot_number};
+use super::{CanvasState, ImageParts, Replay, lines::TextCache, slot_number};
 use crate::{image::CanvasBitmap, view::NshView};
 
-/// How many tiles of a canvas are rasterized at once: enough to use a few
-/// cores, few enough that the ones nearest the view's center, asked for
-/// first, are not queued behind the rest.
-const MAX_JOBS: usize = 4;
+/// How many tiles of a canvas are rasterized at once: one per core, 4 to
+/// 8; few enough that the ones nearest the view's center, asked for first,
+/// are not queued behind the rest.
+fn max_jobs() -> usize {
+    static JOBS: OnceLock<usize> = OnceLock::new();
+    *JOBS.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .clamp(4, 8)
+    })
+}
 
 /// The bytes of a tile's pixels.
 const TILE_BYTES: usize = (TILE_PX * TILE_PX * 4) as usize;
@@ -77,8 +91,6 @@ pub(super) struct TiledCanvas {
     /// (the cache's epochs start again).
     id: u64,
     pz: PanZoom,
-    /// The first operation of the content: after the pan, and the zoom.
-    start: usize,
     generation: u64,
     cache: TileCache<CFRetained<CGImage>>,
     /// What the content paints, in content points.
@@ -92,6 +104,13 @@ pub(super) struct TiledCanvas {
     quiet_since: Option<Instant>,
     /// The cache's epoch, for jobs to skip a tile no longer wanted.
     current: Arc<AtomicU64>,
+    /// What the jobs of the current epoch replay: made by the first frame
+    /// that rasterizes, dropped when what tiles show changes.
+    snapshot: Option<Arc<Snapshot>>,
+    /// Counts snapshots, for the caches to tell a new one.
+    snapshots: u64,
+    /// The jobs' image parts and text lines, one set per job running.
+    caches: Arc<Mutex<Vec<TileCaches>>>,
     /// How often the tiles were made to show new values (tests count it).
     #[cfg(test)]
     invalidations: u32,
@@ -115,7 +134,6 @@ impl TiledCanvas {
         TiledCanvas {
             id: IDS.fetch_add(1, Ordering::Relaxed),
             pz,
-            start: Self::content_start(pz),
             generation: 0,
             cache: TileCache::new(TILE_BUDGET_BYTES),
             content: everywhere(),
@@ -123,6 +141,9 @@ impl TiledCanvas {
             args_changed: false,
             quiet_since: None,
             current: Arc::default(),
+            snapshot: None,
+            snapshots: 0,
+            caches: Arc::default(),
             #[cfg(test)]
             invalidations: 0,
             level: None,
@@ -154,6 +175,7 @@ impl TiledCanvas {
         self.shown_args.extend_from_slice(args);
         self.args_changed = false;
         self.quiet_since = None;
+        self.snapshot = None;
         self.content = content_bounds(ops, &self.pz, |s| slot_number(&self.shown_args, s))
             .unwrap_or_else(everywhere);
         #[cfg(test)]
@@ -198,11 +220,56 @@ pub(super) struct Frame {
 }
 
 /// What tiles replay: the drawing, its loaded images and the slot values
-/// the tiles show.
+/// the tiles show, and where its paints are.
 struct Snapshot {
+    /// Tells the caches a new snapshot ([`TileCaches`]).
+    id: u64,
     drawing: Arc<Drawing>,
     images: FxHashMap<Arc<str>, Option<CanvasBitmap>>,
     args: Vec<Option<AnimationValue>>,
+    pz: PanZoom,
+    /// Built by the first job that needs it, off the main thread.
+    index: OnceLock<PaintIndex>,
+}
+
+impl Snapshot {
+    fn index(&self) -> &PaintIndex {
+        self.index.get_or_init(|| {
+            PaintIndex::build(&self.drawing.ops, &self.pz, |k| slot_number(&self.args, k))
+        })
+    }
+}
+
+/// The image parts and text lines of one job, kept for the next: a tile
+/// laid out its texts and cut its sprites again otherwise. A job takes a
+/// set from the canvas's pool (or makes one) and puts it back when done,
+/// so there are as many as jobs ran at once.
+#[derive(Default)]
+struct TileCaches {
+    /// The [`Snapshot::id`] they last drew.
+    snapshot: u64,
+    parts: RefCell<ImageParts>,
+    text: RefCell<TextCache>,
+}
+
+impl TileCaches {
+    /// Takes a set from `pool` for `s`: from a previous snapshot, it keeps
+    /// the lines that one drew and the parts of `s`'s images.
+    fn take(pool: &Mutex<Vec<TileCaches>>, s: &Snapshot) -> TileCaches {
+        let taken = pool.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let mut caches = taken.unwrap_or_default();
+        if caches.snapshot != s.id {
+            caches.snapshot = s.id;
+            caches.text.get_mut().trim();
+            caches.parts.get_mut().retain(|whole| {
+                s.images
+                    .values()
+                    .flatten()
+                    .any(|b| std::ptr::eq::<CGImage>(&*b.image, whole))
+            });
+        }
+        caches
+    }
 }
 
 /// A tile to rasterize.
@@ -213,9 +280,8 @@ pub(super) struct Job {
     current: Arc<AtomicU64>,
     key: TileKey,
     pixel_ratio: f32,
-    pz: PanZoom,
-    start: usize,
     snapshot: Arc<Snapshot>,
+    caches: Arc<Mutex<Vec<TileCaches>>>,
 }
 
 /// A rasterized tile.
@@ -227,11 +293,15 @@ pub(super) struct Done {
 }
 
 // SAFETY: a job is moved to one thread and used there, its result moved
-// back to the main thread. Its `Snapshot` is shared by the jobs of a frame,
-// read concurrently on several threads: that holds only immutable data
-// (drawings and slot values are plain data; Core Graphics images are
-// immutable and thread-safe) and Core Foundation's reference counts are
-// atomic, so sharing it is as sound as if it were `Sync`.
+// back to the main thread. Its `Snapshot` is shared by the jobs of an
+// epoch, read concurrently on several threads: that holds only immutable
+// data (drawings and slot values are plain data; Core Graphics images are
+// immutable and thread-safe; the paint index is built once behind a
+// `OnceLock`) and Core Foundation's reference counts are atomic, so sharing
+// it is as sound as if it were `Sync`. The caches' pool hands each set to
+// one job at a time, behind a mutex; a set moves between threads with
+// what it holds: Core Graphics images and Core Text fonts and lines,
+// immutable and thread-safe.
 unsafe impl Send for Job {}
 // SAFETY: as for `Job`.
 unsafe impl Send for Done {}
@@ -264,7 +334,17 @@ impl Job {
     fn paint(&self) -> Option<CFRetained<CGImage>> {
         let px = TILE_PX as usize;
         let cx = bitmap_context(px, px).ok()?;
-        let c = Some(&*cx);
+        self.draw(&cx, true);
+        CGBitmapContextCreateImage(Some(&cx))
+    }
+
+    /// Replays the tile into `cx`, a fresh bitmap of [`TILE_PX`] pixels
+    /// square: every operation that sets the state, and the paints that
+    /// reach the tile (all of them unless `cull`). How many paints it
+    /// replayed.
+    fn draw(&self, cx: &CGContext, cull: bool) -> usize {
+        let px = TILE_PX as usize;
+        let c = Some(cx);
         // Its pixels, y down.
         CGContext::translate_ctm(c, 0.0, px as CGFloat);
         CGContext::scale_ctm(c, 1.0, -1.0);
@@ -291,21 +371,40 @@ impl Job {
                 ty,
             },
         );
-        let s = &self.snapshot;
-        let canvas = CanvasState {
-            drawing: Some(s.drawing.clone()),
-            images: s.images.clone(),
-            args: s.args.clone(),
-            ..CanvasState::default()
-        };
+        let s = &*self.snapshot;
         let ops = &s.drawing.ops;
-        let mut replay = Replay::new(&cx, &canvas, base);
+        let mut wanted = cull.then(|| {
+            s.index()
+                .paints_in(tile_cull_rect(self.key, self.pixel_ratio))
+                .peekable()
+        });
+        let caches = TileCaches::take(&self.caches, s);
+        let mut replay = Replay::with(cx, &s.args, &s.images, &caches.parts, &caches.text, base);
         // What comes before the pan only sets the state (`pan_zoom`).
-        for op in ops[..self.pz.index].iter().chain(&ops[self.start..]) {
+        for op in &ops[..s.pz.index] {
+            replay.op(op);
+        }
+        let mut painted = 0;
+        let start = TiledCanvas::content_start(s.pz);
+        for (i, op) in ops.iter().enumerate().skip(start) {
+            if op.paints() {
+                // In order: the paints before this one are behind.
+                if let Some(wanted) = &mut wanted {
+                    while wanted.next_if(|&j| j < i).is_some() {}
+                    if wanted.next_if_eq(&i).is_none() {
+                        continue;
+                    }
+                }
+                painted += 1;
+            }
             replay.op(op);
         }
         drop(replay);
-        CGBitmapContextCreateImage(c)
+        self.caches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(caches);
+        painted
     }
 }
 
@@ -322,7 +421,6 @@ impl CanvasState {
             // in the space after the pan and the zoom.
             Some(t) => {
                 t.pz = pz;
-                t.start = TiledCanvas::content_start(pz);
                 t
             }
             tiled => tiled.insert(Box::new(TiledCanvas::new(pz))),
@@ -334,6 +432,7 @@ impl CanvasState {
     pub(super) fn tiled_images_changed(&mut self) {
         if let Some(t) = self.tiled.as_deref_mut() {
             t.cache.mark_stale();
+            t.snapshot = None;
         }
     }
 
@@ -447,12 +546,12 @@ impl CanvasState {
             .collect();
         let missing = plan.missing;
         let mut jobs = Vec::new();
-        let mut snapshot = None;
+        let max_jobs = max_jobs();
         // Jobs of earlier epochs end soon (they skip their tile) and do
         // not hold back the current one's.
         let mut running = t.pending.iter().filter(|p| p.0 == epoch).count();
         for &key in &missing {
-            if running >= MAX_JOBS {
+            if running >= max_jobs {
                 break;
             }
             if t.pending.contains(&(epoch, key)) {
@@ -460,12 +559,17 @@ impl CanvasState {
             }
             t.pending.push((epoch, key));
             running += 1;
-            let snapshot = snapshot
+            let snapshot = t
+                .snapshot
                 .get_or_insert_with(|| {
+                    t.snapshots += 1;
                     Arc::new(Snapshot {
+                        id: t.snapshots,
                         drawing: drawing.clone(),
                         images: images.clone(),
                         args: t.shown_args.clone(),
+                        pz: t.pz,
+                        index: OnceLock::new(),
                     })
                 })
                 .clone();
@@ -475,9 +579,8 @@ impl CanvasState {
                 current: t.current.clone(),
                 key,
                 pixel_ratio,
-                pz: t.pz,
-                start: t.start,
                 snapshot,
+                caches: t.caches.clone(),
             });
         }
         // Whole device pixels: a tile rasterized at the zoom shows sharp.
@@ -755,7 +858,10 @@ mod tests {
     use objc2_quartz_core::CALayer;
 
     use super::*;
-    use crate::canvas::{CanvasState, REPLAYS};
+    use crate::{
+        canvas::{CanvasState, REPLAYS},
+        image::CanvasBitmap,
+    };
 
     /// `n` rectangles in four colors over 1500 × 1000 points, some on
     /// fractional edges, panned by slots 0 and 1 and zoomed by slot 2.
@@ -1003,6 +1109,258 @@ mod tests {
         // The tiles of the new values are all there, as a full replay.
         let worst = worst(&composited(&frame), &full_replay(&canvas));
         assert!(worst <= 1, "tiles differ from a full replay by {worst}/255");
+    }
+
+    /// A sprite sheet of 256 × 256 pixels: four 64-pixel sprites of
+    /// different colors in its top row, each with a lighter square inside
+    /// (so how they are sampled shows).
+    fn sheet() -> CanvasBitmap {
+        let cx = bitmap_context(256, 256).unwrap();
+        let c = Some(&*cx);
+        for (k, (r, g, b)) in [
+            (0.8, 0.2, 0.2),
+            (0.2, 0.6, 0.3),
+            (0.2, 0.3, 0.8),
+            (0.6, 0.5, 0.1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let x = k as CGFloat * 64.0;
+            CGContext::set_rgb_fill_color(c, r, g, b, 1.0);
+            CGContext::fill_rect(
+                c,
+                CGRect::new(CGPoint::new(x, 192.0), CGSize::new(64.0, 64.0)),
+            );
+            CGContext::set_rgb_fill_color(c, 1.0, 1.0, 0.9, 0.7);
+            CGContext::fill_rect(
+                c,
+                CGRect::new(CGPoint::new(x + 16.0, 208.0), CGSize::new(24.0, 32.0)),
+            );
+        }
+        CanvasBitmap {
+            image: objc2_core_graphics::CGBitmapContextCreateImage(c).unwrap(),
+            scale: 1.0,
+        }
+    }
+
+    const SHEET: &str = "asset:/sheet.png";
+
+    /// A canvas showing a drawing like a passive skill tree: `n` paints
+    /// (`n` operations each, about) spread over `w` × `h` points, panned by
+    /// slots 0 and 1 and zoomed by slot 2. Mostly sprites, each in its own
+    /// `save` / `translate` (some rotated, some sheared and clipped to a
+    /// kite), then rectangles, labels and lines; groups of 50 nest in a
+    /// `save` / `translate` of their own.
+    fn tree(n: usize, w: usize, h: usize) -> CanvasState {
+        use nsh_core::{
+            canvas::{CanvasFont, CanvasImage, FillRule, PathOp},
+            geometry::{ScaledPixels, px},
+        };
+        let c = Num::Const;
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+            CanvasOp::Font(CanvasFont {
+                size: px(13.0),
+                ..CanvasFont::default()
+            }),
+        ];
+        let sprite = |i: usize| {
+            Some(Bounds {
+                origin: Point::new(ScaledPixels((i % 4) as f32 * 64.0), ScaledPixels(0.0)),
+                size: Size::new(ScaledPixels(64.0), ScaledPixels(64.0)),
+            })
+        };
+        let image = || CanvasImage { uri: SHEET.into() };
+        for i in 0..n {
+            if i % 50 == 0 {
+                if i > 0 {
+                    ops.push(CanvasOp::Restore);
+                }
+                ops.push(CanvasOp::Save);
+                ops.push(CanvasOp::Translate(c(3.5), c(-2.25)));
+            }
+            let x = (i * 7919 % w) as f32 + 0.3;
+            let y = (i * 104_729 % h) as f32 + 0.6;
+            match i % 10 {
+                0..=5 => {
+                    ops.push(CanvasOp::Save);
+                    ops.push(CanvasOp::Translate(c(x), c(y)));
+                    if i % 3 == 0 {
+                        ops.push(CanvasOp::Rotate(c(i as f32 * 0.37)));
+                    }
+                    ops.push(CanvasOp::DrawImage {
+                        image: image(),
+                        source: sprite(i),
+                        dest: [c(-20.0), c(-20.0), c(40.0), c(40.0)],
+                    });
+                    ops.push(CanvasOp::Restore);
+                }
+                6 => {
+                    ops.push(CanvasOp::Save);
+                    ops.push(CanvasOp::Translate(c(x), c(y)));
+                    ops.push(CanvasOp::Transform([1.0, 0.3, 0.2, 1.0, 0.0, 0.0].map(c)));
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(PathOp::MoveTo(c(0.0), c(-18.0))));
+                    ops.push(CanvasOp::Path(PathOp::LineTo(c(14.0), c(0.0))));
+                    ops.push(CanvasOp::Path(PathOp::LineTo(c(0.0), c(18.0))));
+                    ops.push(CanvasOp::Path(PathOp::LineTo(c(-14.0), c(0.0))));
+                    ops.push(CanvasOp::Path(PathOp::Close));
+                    ops.push(CanvasOp::Clip(None, FillRule::NonZero));
+                    ops.push(CanvasOp::DrawImage {
+                        image: image(),
+                        source: sprite(i + 1),
+                        dest: [c(-25.0), c(-25.0), c(50.0), c(50.0)],
+                    });
+                    ops.push(CanvasOp::Restore);
+                }
+                7 => {
+                    ops.push(CanvasOp::FillStyle(Paint::Color(Color(0x3060d0c0))));
+                    ops.push(CanvasOp::FillRect([c(x), c(y), c(30.5), c(12.25)]));
+                }
+                8 => {
+                    ops.push(CanvasOp::FillStyle(Paint::Color(Color(0xe0e0e0ff))));
+                    ops.push(CanvasOp::FillText {
+                        text: format!("Node {}", i % 97).into(),
+                        x: c(x),
+                        y: c(y),
+                        max_width: None,
+                    });
+                }
+                _ => {
+                    ops.push(CanvasOp::StrokeStyle(Paint::Color(Color(0x806040ff))));
+                    ops.push(CanvasOp::LineWidth(c(2.0)));
+                    ops.push(CanvasOp::BeginPath);
+                    ops.push(CanvasOp::Path(PathOp::MoveTo(c(x), c(y))));
+                    ops.push(CanvasOp::Path(PathOp::LineTo(c(x + 60.0), c(y + 30.0))));
+                    ops.push(CanvasOp::Stroke(None));
+                }
+            }
+        }
+        ops.push(CanvasOp::Restore);
+        ops.push(CanvasOp::Restore);
+        let mut canvas = CanvasState {
+            images: [(Arc::from(SHEET), Some(sheet()))].into_iter().collect(),
+            ..CanvasState::default()
+        };
+        canvas.set_drawing(Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        }));
+        assert!(canvas.tiled.is_some());
+        canvas
+    }
+
+    /// The pixels of tile `job` replayed with (`cull`) or without culling,
+    /// and how many paints it replayed.
+    fn tile_pixels(job: &Job, cull: bool) -> (Vec<u8>, usize) {
+        let px = TILE_PX as usize;
+        let cx = bitmap_context(px, px).unwrap();
+        let painted = job.draw(&cx, cull);
+        // SAFETY: the bitmap Core Graphics allocated holds `px * px * 4`
+        // bytes while the context lives; read after drawing.
+        let bytes = unsafe {
+            let data = CGBitmapContextGetData(Some(&cx)).cast::<u8>();
+            std::slice::from_raw_parts(data, px * px * 4).to_vec()
+        };
+        (bytes, painted)
+    }
+
+    #[test]
+    fn culled_tiles_match_full_replay() {
+        // Zoomed in and out, at an odd level (0.6: √2 steps) too.
+        for (x, y, zoom) in [
+            (37.0, -12.0, 1.0),
+            (-300.0, -200.0, 0.6),
+            (-900.0, -500.0, 2.5),
+        ] {
+            let mut canvas = tree(5000, 2400, 1600);
+            canvas.set_args(&args(x, y, zoom), None);
+            let now = Instant::now();
+            let (mut tiles, mut drawn) = (0, 0);
+            loop {
+                let frame = canvas.tile_frame(VIEW, SCALE, now).unwrap();
+                if frame.jobs.is_empty() {
+                    break;
+                }
+                for job in frame.jobs {
+                    let (culled, some) = tile_pixels(&job, true);
+                    let (whole, all) = tile_pixels(&job, false);
+                    assert!(some <= all);
+                    let worst = worst(&culled, &whole);
+                    assert!(
+                        worst <= 1,
+                        "tile {:?} at zoom {zoom} differs by {worst}/255",
+                        job.key
+                    );
+                    tiles += 1;
+                    drawn += usize::from(whole.iter().any(|&b| b != 0));
+                    canvas.tile_done(job.run());
+                }
+            }
+            assert!(tiles >= 12, "zoom {zoom}: {tiles} tiles");
+            assert!(drawn * 2 >= tiles, "zoom {zoom}: most tiles show paints");
+        }
+    }
+
+    #[test]
+    fn tile_replays_only_nearby_paints() {
+        let mut canvas = tree(10_000, 8000, 6000);
+        canvas.set_args(&args(-2000.0, -1500.0, 1.0), None);
+        let frame = canvas.tile_frame(VIEW, SCALE, Instant::now()).unwrap();
+        let job = &frame.jobs[0];
+        let (_, all) = tile_pixels(job, false);
+        assert_eq!(all, 10_000, "every paint, unculled");
+        let (_, painted) = tile_pixels(job, true);
+        assert!(
+            painted * 20 <= all,
+            "{painted} of {all} paints replayed for one tile"
+        );
+    }
+
+    /// Time to rasterize every visible tile of a 9,000-sprite tree in a
+    /// 1200 × 800 view at pixel ratio 2, jobs run on threads as the global
+    /// queue runs them (a new one as each finishes):
+    /// `cargo test --release -p nsh-platform-macos --lib bench_tiles_sharpen -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_tiles_sharpen() {
+        let view = CGSize::new(1200.0, 800.0);
+        for zoom in [0.5f32, 1.0, 2.0] {
+            let mut canvas = tree(9000, 6000, 4000);
+            canvas.set_args(&args(-1500.0, -1000.0, zoom), None);
+            let start = Instant::now();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (mut running, mut tiles, mut busy) = (0, 0, Duration::ZERO);
+            loop {
+                let frame = canvas.tile_frame(view, 2.0, start).unwrap();
+                for job in frame.jobs {
+                    running += 1;
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let t = Instant::now();
+                        let done = job.run();
+                        tx.send((done, t.elapsed())).unwrap()
+                    });
+                }
+                if running == 0 {
+                    break;
+                }
+                let (done, spent) = rx.recv().unwrap();
+                busy += spent;
+                canvas.tile_done(done);
+                running -= 1;
+                tiles += 1;
+            }
+            println!(
+                "9000 sprites, zoom {zoom}: {tiles} tiles sharp in {:?} ({:?} a tile, {} at once)",
+                start.elapsed(),
+                busy / tiles,
+                max_jobs(),
+            );
+        }
     }
 
     #[test]

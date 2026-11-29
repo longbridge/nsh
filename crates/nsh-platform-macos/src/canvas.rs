@@ -1006,7 +1006,14 @@ struct Replay<'a> {
     parts: &'a RefCell<ImageParts>,
     text: &'a RefCell<lines::TextCache>,
     state: State,
-    stack: Vec<State>,
+    /// The states `save` saved, each with whether the context's graphics
+    /// state was saved with it: only a clip changes that state for later
+    /// operations (paints save and restore around what they set), so a
+    /// `save` saves it only once a clip follows in it. Saving it for every
+    /// `save` costs much (a sprite's `save` / `restore` around its
+    /// transform, thousands of them) and contends between the threads
+    /// rasterizing tiles.
+    stack: Vec<(State, bool)>,
     /// The current path, in the view's space.
     path: CFRetained<CGMutablePath>,
     /// The view's space in the context's base space ([`draw`]).
@@ -1022,14 +1029,35 @@ enum Mode {
 
 impl<'a> Replay<'a> {
     fn new(c: &'a CGContext, canvas: &'a CanvasState, base: CGAffineTransform) -> Self {
+        Self::with(
+            c,
+            &canvas.args,
+            &canvas.images,
+            &canvas.parts,
+            &canvas.text,
+            base,
+        )
+    }
+
+    /// A replay with slot values `args` and the images `images`, keeping
+    /// image parts and text lines in `parts` and `text` (a tile's job keeps
+    /// them across tiles, [`tiles`]).
+    fn with(
+        c: &'a CGContext,
+        args: &'a [Option<AnimationValue>],
+        images: &'a FxHashMap<Arc<str>, Option<CanvasBitmap>>,
+        parts: &'a RefCell<ImageParts>,
+        text: &'a RefCell<lines::TextCache>,
+        base: CGAffineTransform,
+    ) -> Self {
         #[cfg(test)]
         REPLAYS.with(|n| n.set(n.get() + 1));
         Replay {
             c,
-            args: &canvas.args,
-            images: &canvas.images,
-            parts: &canvas.parts,
-            text: &canvas.text,
+            args,
+            images,
+            parts,
+            text,
             state: State::default(),
             stack: Vec::new(),
             path: CGMutablePath::new(),
@@ -1059,14 +1087,13 @@ impl<'a> Replay<'a> {
     fn op(&mut self, op: &CanvasOp) {
         let c = self.cx();
         match op {
-            CanvasOp::Save => {
-                self.stack.push(self.state.clone());
-                CGContext::save_g_state(c);
-            }
+            CanvasOp::Save => self.stack.push((self.state.clone(), false)),
             CanvasOp::Restore => {
-                if let Some(s) = self.stack.pop() {
+                if let Some((s, saved)) = self.stack.pop() {
                     self.state = s;
-                    CGContext::restore_g_state(c);
+                    if saved {
+                        CGContext::restore_g_state(c);
+                    }
                 }
             }
             CanvasOp::Translate(x, y) => {
@@ -1102,6 +1129,15 @@ impl<'a> Replay<'a> {
                 self.paint(&path, Mode::Stroke);
             }
             CanvasOp::Clip(path, rule) => {
+                // The clip ends at the innermost `save`'s `restore`: the
+                // context's state is the same as when that `save` ran (no
+                // clip since, or it saved already).
+                if let Some((_, saved)) = self.stack.last_mut()
+                    && !*saved
+                {
+                    *saved = true;
+                    CGContext::save_g_state(c);
+                }
                 let path = self.resolve(path.as_deref());
                 CGContext::add_path(c, Some(&path));
                 match rule {
@@ -2134,6 +2170,48 @@ mod tests {
         let row = if flipped { py } else { 79 - py };
         let at = (row * 200 + px) * 4;
         [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+    }
+
+    #[test]
+    fn a_clip_ends_with_the_save_it_is_in() {
+        let c = Num::Const;
+        let clip = |w: f32| {
+            let path: nsh_core::canvas::Path =
+                Arc::from([PathOp::Rect([c(0.0), c(0.0), c(w), c(40.0)])]);
+            CanvasOp::Clip(Some(path), FillRule::NonZero)
+        };
+        let fill = |color: u32, y: f32| {
+            [
+                CanvasOp::FillStyle(Paint::Color(Color(color))),
+                CanvasOp::FillRect([c(0.0), c(y), c(100.0), c(20.0)]),
+            ]
+        };
+        let mut ops = vec![
+            CanvasOp::Save,
+            clip(60.0),
+            // A clip two saves in, the outer one clipping nothing.
+            CanvasOp::Save,
+            CanvasOp::Save,
+            clip(30.0),
+            CanvasOp::Restore,
+            CanvasOp::Restore,
+        ];
+        ops.extend(fill(0x0000ffff, 0.0));
+        ops.push(CanvasOp::Restore);
+        ops.extend(fill(0xff0000ff, 20.0));
+        let canvas = CanvasState {
+            drawing: Some(Arc::new(Drawing {
+                ops,
+                ..Drawing::default()
+            })),
+            ..CanvasState::default()
+        };
+        let bytes = pixels(&canvas);
+        // BGRA: blue to the first clip's edge, not only the second's.
+        assert_eq!(pixel(&bytes, true, 45.0, 10.0), [255, 0, 0, 255]);
+        assert_eq!(pixel(&bytes, true, 75.0, 10.0)[3], 0);
+        // Red past both clips, after their `restore`s.
+        assert_eq!(pixel(&bytes, true, 90.0, 30.0), [0, 0, 255, 255]);
     }
 
     #[test]

@@ -152,7 +152,17 @@ pub fn content_bounds(
     pz: &PanZoom,
     slots: impl Fn(u16) -> f32,
 ) -> Option<Bounds<Points>> {
-    let value = |k: u16| {
+    let value = content_values(pz, slots);
+    let Damage::Rect(b) = DamageScan::default().painted_after(ops, pz.index + 1, value) else {
+        return None;
+    };
+    Some(to_content(pz, b))
+}
+
+/// The slot values that put the drawing in its content space: no pan (but
+/// its constant part, [`to_content`]), a zoom of 1, other slots `slots`.
+fn content_values(pz: &PanZoom, slots: impl Fn(u16) -> f32) -> impl Fn(u16) -> f32 {
+    move |k: u16| {
         if pz.zoom == Some(Num::Slot(k)) {
             1.0
         } else if pz.x == Num::Slot(k) || pz.y == Num::Slot(k) {
@@ -160,21 +170,217 @@ pub fn content_bounds(
         } else {
             slots(k)
         }
-    };
-    let Damage::Rect(b) = DamageScan::default().painted_after(ops, pz.index + 1, value) else {
-        return None;
-    };
-    // A constant offset of the pan is not part of the content.
+    }
+}
+
+/// `b`, scanned with [`content_values`], in content points: a constant
+/// offset of the pan is not part of the content.
+fn to_content(pz: &PanZoom, b: Bounds<Points>) -> Bounds<Points> {
     let constant = |v: Num| match v {
         Num::Const(c) => c,
         Num::Slot(_) => 0.0,
     };
-    Some(rect(
+    rect(
         b.origin.x.0 - constant(pz.x),
         b.origin.y.0 - constant(pz.y),
         b.size.width.0,
         b.size.height.0,
-    ))
+    )
+}
+
+/// Where each painting operation of a panned drawing ([`pan_zoom`]) paints
+/// in its content space, to rasterize a tile with only the paints that
+/// reach it ([`PaintIndex::paints_in`]).
+///
+/// A tile replayed with every operation that is not a paint (`save` /
+/// `restore`, transforms, clips, styles, fonts, paths: what later paints
+/// depend on) and only the paints meeting its area ([`tile_cull_rect`])
+/// has the pixels of a full replay: a skipped paint changes no pixel of
+/// the tile. A paint whose area can not be told from its shape (a
+/// composite operation other than `source-over`, a shadow, an image at its
+/// natural size, unbounded geometry) is in every tile.
+///
+/// Built once per drawing and slot values (off the main thread: a scan of
+/// every operation), queried once per tile; paints are bucketed in a grid
+/// over the content so a query looks only at those near its area.
+#[derive(Debug, Clone, Default)]
+pub struct PaintIndex {
+    /// How many operations the drawing has (the bitset's length).
+    ops: usize,
+    /// The bounded paints: operation index and bounds (`x0, y0, x1, y1`).
+    paints: Vec<(u32, [f32; 4])>,
+    /// The paints in every tile.
+    unbounded: Vec<u32>,
+    /// Paints too large for the grid (in more than [`GRID_SPREAD`] cells):
+    /// indices into `paints`, checked by every query.
+    large: Vec<u32>,
+    /// The grid: its origin, cell side and size in cells.
+    origin: [f32; 2],
+    cell: f32,
+    cols: usize,
+    rows: usize,
+    /// The paints of each cell (indices into `paints`), row by row: those
+    /// of cell `i` are `entries[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+/// The most cells along a side of a [`PaintIndex`]'s grid.
+const GRID_MAX: usize = 256;
+
+/// The most cells a paint is listed in; larger ones are checked by every
+/// query.
+const GRID_SPREAD: usize = 64;
+
+impl PaintIndex {
+    /// Indexes the paints after the pan (and the zoom) of `ops`, panned by
+    /// `pz` ([`pan_zoom`]), other slots read through `slots`.
+    pub fn build(ops: &[CanvasOp], pz: &PanZoom, slots: impl Fn(u16) -> f32) -> PaintIndex {
+        let mut index = PaintIndex {
+            ops: ops.len(),
+            ..PaintIndex::default()
+        };
+        let value = content_values(pz, slots);
+        let mut lo = [f32::INFINITY; 2];
+        let mut hi = [f32::NEG_INFINITY; 2];
+        DamageScan::default().each_paint(ops, pz.index + 1, value, |i, bounds| {
+            let Some(b) = bounds else {
+                index.unbounded.push(i as u32);
+                return;
+            };
+            let b = to_content(pz, b);
+            let b = [b.origin.x.0, b.origin.y.0, b.right().0, b.bottom().0];
+            lo = [lo[0].min(b[0]), lo[1].min(b[1])];
+            hi = [hi[0].max(b[2]), hi[1].max(b[3])];
+            index.paints.push((i as u32, b));
+        });
+        if index.paints.is_empty() {
+            return index;
+        }
+        // About two paints a cell, square cells.
+        let (w, h) = ((hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0));
+        let cells = (index.paints.len() / 2).max(1) as f32;
+        let mut cell = (w * h / cells).sqrt();
+        cell = cell.max(w / GRID_MAX as f32).max(h / GRID_MAX as f32);
+        index.origin = lo;
+        index.cell = cell;
+        index.cols = ((w / cell).ceil() as usize).clamp(1, GRID_MAX);
+        index.rows = ((h / cell).ceil() as usize).clamp(1, GRID_MAX);
+        // Counted, then placed (compressed rows).
+        let mut counts = vec![0u32; index.cols * index.rows + 1];
+        let mut spans = Vec::with_capacity(index.paints.len());
+        for (k, (_, b)) in index.paints.iter().enumerate() {
+            let (cols, rows) = index.span(*b);
+            if cols.len() * rows.len() > GRID_SPREAD {
+                index.large.push(k as u32);
+                spans.push(None);
+                continue;
+            }
+            for row in rows.clone() {
+                for col in cols.clone() {
+                    counts[row * index.cols + col] += 1;
+                }
+            }
+            spans.push(Some((cols, rows)));
+        }
+        let mut starts = Vec::with_capacity(counts.len());
+        let mut total = 0u32;
+        for count in &counts {
+            starts.push(total);
+            total += count;
+        }
+        let mut next = starts.clone();
+        index.entries = vec![0; total as usize];
+        for (k, span) in spans.into_iter().enumerate() {
+            let Some((cols, rows)) = span else { continue };
+            for row in rows {
+                for col in cols.clone() {
+                    let at = &mut next[row * index.cols + col];
+                    index.entries[*at as usize] = k as u32;
+                    *at += 1;
+                }
+            }
+        }
+        index.starts = starts;
+        index
+    }
+
+    /// The columns and rows of the grid that `b` (`x0, y0, x1, y1`) meets,
+    /// clamped to the grid.
+    fn span(&self, b: [f32; 4]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+        let at = |v: f32, origin: f32, n: usize| {
+            let c = ((v - origin) / self.cell).floor();
+            c.clamp(0.0, (n - 1) as f32) as usize
+        };
+        let cols = at(b[0], self.origin[0], self.cols)..at(b[2], self.origin[0], self.cols) + 1;
+        let rows = at(b[1], self.origin[1], self.rows)..at(b[3], self.origin[1], self.rows) + 1;
+        (cols, rows)
+    }
+
+    /// The indices of the painting operations that may paint in `area` (in
+    /// content points): those whose bounds meet it and those that are
+    /// unbounded, in order. An area that is not finite has all of them.
+    pub fn paints_in(&self, area: Bounds<Points>) -> impl Iterator<Item = usize> + use<> {
+        let mut bits = vec![0u64; self.ops.div_ceil(64)];
+        let mut set = |i: u32| bits[i as usize / 64] |= 1 << (i % 64);
+        for &i in &self.unbounded {
+            set(i);
+        }
+        let r = [
+            area.origin.x.0,
+            area.origin.y.0,
+            area.right().0,
+            area.bottom().0,
+        ];
+        if !r.iter().all(|v| v.is_finite()) {
+            for &(i, _) in &self.paints {
+                set(i);
+            }
+        } else {
+            let meets = |b: &[f32; 4]| b[0] <= r[2] && r[0] <= b[2] && b[1] <= r[3] && r[1] <= b[3];
+            let mut check = |k: u32| {
+                let (i, b) = &self.paints[k as usize];
+                if meets(b) {
+                    set(*i);
+                }
+            };
+            for &k in &self.large {
+                check(k);
+            }
+            let grid = [
+                self.origin[0],
+                self.origin[1],
+                self.origin[0] + self.cols as f32 * self.cell,
+                self.origin[1] + self.rows as f32 * self.cell,
+            ];
+            if !self.starts.is_empty() && meets(&grid) {
+                let (cols, rows) = self.span(r);
+                for row in rows {
+                    for col in cols.clone() {
+                        let cell = row * self.cols + col;
+                        let (a, b) = (self.starts[cell], self.starts[cell + 1]);
+                        for &k in &self.entries[a as usize..b as usize] {
+                            check(k);
+                        }
+                    }
+                }
+            }
+        }
+        bits.into_iter().enumerate().flat_map(|(word, mut w)| {
+            std::iter::from_fn(move || {
+                (w != 0).then(|| {
+                    let bit = w.trailing_zeros() as usize;
+                    w &= w - 1;
+                    word * 64 + bit
+                })
+            })
+        })
+    }
+
+    /// How many painting operations it indexes (after the pan).
+    pub fn paint_count(&self) -> usize {
+        self.paints.len() + self.unbounded.len()
+    }
 }
 
 /// The level of tiles for `zoom`: `round(2·log2(zoom))`, each level √2 times
@@ -225,6 +431,20 @@ fn tile_side(level: i32, pixel_ratio: f32) -> f32 {
 pub fn tile_rect(key: TileKey, pixel_ratio: f32) -> Bounds<Points> {
     let side = tile_side(key.level, pixel_ratio);
     rect(key.col as f32 * side, key.row as f32 * side, side, side)
+}
+
+/// The area of the content whose paints can reach the pixels of tile
+/// `key` ([`tile_rect`] grown by a device pixel, for anti-aliasing): a tile
+/// replays only the paints meeting it ([`PaintIndex::paints_in`]).
+pub fn tile_cull_rect(key: TileKey, pixel_ratio: f32) -> Bounds<Points> {
+    let r = tile_rect(key, pixel_ratio);
+    let px = 1.0 / (pixel_ratio * level_scale(key.level));
+    rect(
+        r.origin.x.0 - px,
+        r.origin.y.0 - px,
+        r.size.width.0 + 2.0 * px,
+        r.size.height.0 + 2.0 * px,
+    )
 }
 
 /// The transform (`a, b, c, d, e, f`, as `setTransform` takes it) to replay
@@ -652,6 +872,62 @@ mod tests {
         assert!(b.origin.x <= px(10.0) && b.origin.x >= px(5.0));
         assert!(b.right() >= px(40.0) && b.right() <= px(45.0));
         assert!(b.bottom() >= px(60.0) && b.bottom() <= px(65.0));
+    }
+
+    #[test]
+    fn paint_index_finds_only_paints_meeting_rect() {
+        let c = Num::Const;
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+        ];
+        // 1,000 squares of 10 points, 20 apart: 40 columns, 25 rows.
+        let mut squares = Vec::new();
+        for i in 0..1000 {
+            let (x, y) = ((i % 40) as f32 * 20.0, (i / 40) as f32 * 20.0);
+            squares.push((ops.len(), x, y));
+            ops.push(CanvasOp::FillRect([c(x), c(y), c(10.0), c(10.0)]));
+        }
+        // An image at its natural size: unbounded, always replayed.
+        let unbounded = ops.len();
+        ops.push(CanvasOp::DrawImage {
+            image: crate::canvas::CanvasImage {
+                uri: "sheet.png".into(),
+            },
+            source: None,
+            dest: [c(5000.0), c(5000.0), c(f32::NAN), c(f32::NAN)],
+        });
+        // A square moved into the query by a translate in a `save`.
+        ops.push(CanvasOp::Save);
+        ops.push(CanvasOp::Translate(c(-1000.0), c(-1000.0)));
+        let moved = ops.len();
+        ops.push(CanvasOp::FillRect([c(1050.0), c(1050.0), c(10.0), c(10.0)]));
+        ops.push(CanvasOp::Restore);
+        // The same square after the `restore`: far away.
+        ops.push(CanvasOp::FillRect([c(1050.0), c(1050.0), c(10.0), c(10.0)]));
+        ops.push(CanvasOp::Restore);
+        let pz = pan_zoom(&ops, 1).unwrap();
+        let index = PaintIndex::build(&ops, &pz, |_| 0.0);
+        // Edges in the gaps between squares: anti-aliasing margins do not
+        // reach them.
+        let query = rect(35.0, 35.0, 60.0, 40.0);
+        let mut expected: Vec<usize> = squares
+            .iter()
+            .filter(|&&(_, x, y)| x + 10.0 > 35.0 && x < 95.0 && y + 10.0 > 35.0 && y < 75.0)
+            .map(|&(i, ..)| i)
+            .collect();
+        assert_eq!(expected.len(), 6, "three columns, two rows");
+        expected.push(unbounded);
+        expected.push(moved);
+        let found: Vec<usize> = index.paints_in(query).collect();
+        assert_eq!(found, expected);
+        // A rect over nothing finds only what is unbounded.
+        let found: Vec<usize> = index
+            .paints_in(rect(-500.0, -500.0, 100.0, 100.0))
+            .collect();
+        assert_eq!(found, vec![unbounded]);
+        assert_eq!(index.paint_count(), 1003);
     }
 
     #[test]
