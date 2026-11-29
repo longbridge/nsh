@@ -17,9 +17,11 @@ pub(crate) struct SystemConfig {
     pub(crate) app_url: nsh_core::url_scheme::AppUrlCell,
     pub(crate) data_dir: Option<std::path::PathBuf>,
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
-    /// desktop app's own, beside the running runner. `process.run` of an
-    /// `asset:/…` program resolves it through this.
-    pub(crate) asset_base: Option<nsh_core::image::loader::AssetBase>,
+    /// desktop app's own, beside the running runner. Read by QuickJS's
+    /// host only: `process.run` of an `asset:/…` program resolves it
+    /// through this, and nothing runs a program on the web.
+    #[cfg_attr(not(feature = "js-core"), allow(dead_code))]
+    pub(crate) asset_base: Option<nsh_core::image::AssetBase>,
     pub(crate) paths: nsh_core::access::TrustedPaths,
     pub(crate) wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     /// The embedding app's side of `nsh/host`.

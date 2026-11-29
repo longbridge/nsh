@@ -65,8 +65,7 @@ pub(crate) struct Shared {
     /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
     /// desktop app's own. `process.run` of an `asset:/…` program resolves
     /// it through this.
-    pub(crate) system_asset_base:
-        RefCell<Option<nsh_core::image::loader::AssetBase>>,
+    pub(crate) system_asset_base: RefCell<Option<nsh_core::image::AssetBase>>,
     pub(crate) system_paths: RefCell<nsh_core::access::TrustedPaths>,
     /// The VM's counts of limited resources for Rust modules (`net`'s
     /// sockets), handed to their calls' `System`.
@@ -767,10 +766,7 @@ impl Host {
     /// Sets where the app's bundled (`asset:/…`) files are on disk: a
     /// packaged desktop app's own, beside the running runner (`process.run`
     /// of an `asset:/…` program resolves it through this).
-    pub fn set_system_asset_base(
-        &self,
-        base: Option<nsh_core::image::loader::AssetBase>,
-    ) {
+    pub fn set_system_asset_base(&self, base: Option<nsh_core::image::AssetBase>) {
         *self.shared.system_asset_base.borrow_mut() = base;
     }
 

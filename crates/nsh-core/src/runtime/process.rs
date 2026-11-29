@@ -581,9 +581,8 @@ mod native {
             // ships, where the host put it. The package-relative form is
             // required: a tail with a root (`asset://bin/sh` strips to
             // `/bin/sh`) or a `..` would leave the asset directories, and
-            // a resolved file that has left them (a symlink inside) does
-            // too — the host's own `file()` gives the first directory that
-            // has the file, checked against the roots it names.
+            // a file that has left them through a link does not run
+            // either.
             let command = match command.strip_prefix("asset:/") {
                 Some(path) if !path.starts_with('@') => {
                     return Err(JsError::Type(format!(
@@ -611,16 +610,13 @@ mod native {
                         ))
                         .with_code("ENOENT"));
                     }
-                    let resolved = base.file(path).filter(|file| file.is_file());
-                    // The file must stay one of the host's bundled files,
-                    // after its links are resolved: a symlink inside the
-                    // asset directories that points outside them does not
-                    // run (`holds` checks the lexically resolved path).
-                    let in_roots = resolved.as_ref().is_some_and(|file| {
-                        let link_free = crate::access::canonicalize(file);
-                        link_free.as_ref().is_ok_and(|real| base.holds(real))
-                    });
-                    match resolved.filter(|_| in_roots) {
+                    // The first directory that has the file, which must
+                    // still be one of their files once the links of both
+                    // are resolved.
+                    match base
+                        .file(path)
+                        .filter(|file| file.is_file() && base.confines(file))
+                    {
                         Some(file) => file.to_string_lossy().into_owned(),
                         None => {
                             return Err(JsError::Error(format!("the app ships no `{command}`"))
@@ -1753,8 +1749,10 @@ mod tests {
     }
 
     /// An `asset:/…` command resolves to the file the host's asset
-    /// directories have, refuses a path leading out of them, and refuses
-    /// where the assets are served (the dev server) or unknown.
+    /// directories have, and refuses what would leave them: a tail with a
+    /// root (a host executable's path), a `..`, a link inside that leads
+    /// out. It refuses too where there is no file to run (the dev server,
+    /// a host with no asset directories).
     #[test]
     fn an_asset_program_resolves_within_the_asset_directories() {
         use std::sync::Arc;
@@ -1764,7 +1762,8 @@ mod tests {
         use crate::element::{JsError, System};
         use crate::image::AssetBase;
 
-        let assets = std::env::temp_dir().join(format!("nsh-asset-run-{}", std::process::id()));
+        let temp = std::env::temp_dir();
+        let assets = temp.join(format!("nsh-asset-run-{}", std::process::id()));
         let tool = assets.join("@app/tools/tool.exe");
         std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
         #[cfg(windows)]
@@ -1777,31 +1776,31 @@ mod tests {
         }
         let base = AssetBase::Directories(vec![
             assets.clone(),
-            std::env::temp_dir().join(format!("nsh-asset-run-other-{}", std::process::id())),
+            temp.join(format!("nsh-asset-run-other-{}", std::process::id())),
         ]);
-        let grants = |name: &str| Capabilities {
-            process: crate::access::ProcessGrants {
-                execute: vec![name.into()],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
         let message_of = |error: JsError| match error {
             JsError::Type(message) | JsError::Range(message) | JsError::Error(message) => message,
             JsError::Fields(fields) => fields.message,
         };
-        // A desktop OS: the test process itself (the default is a mobile
-        // one, which `Launch` refuses before anything else).
-        let os = if cfg!(target_os = "windows") {
-            crate::platform::Os::Windows
-        } else if cfg!(target_os = "macos") {
-            crate::platform::Os::MacOs
-        } else {
-            crate::platform::Os::Linux
+        // The file `launch` names and `tool` are one file, links resolved.
+        let same_file = |command: &str| {
+            assert_eq!(
+                crate::access::canonicalize(std::path::Path::new(command)).unwrap(),
+                crate::access::canonicalize(&tool).unwrap()
+            );
         };
-        let system = System {
+        // A system whose asset directories are `base` and which grants
+        // `name` alone, on a desktop OS (the default is a mobile one, which
+        // `Launch` refuses before anything else).
+        let granted = |name: &str| System {
             access: Arc::new(Access {
-                declared: grants("asset:/@app/tools/tool.exe"),
+                declared: Capabilities {
+                    process: crate::access::ProcessGrants {
+                        execute: vec![name.into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
                 granted: None,
             }),
             data_dir: Some(assets.parent().unwrap().join("data")),
@@ -1809,36 +1808,31 @@ mod tests {
             paths: Default::default(),
             quotas: Default::default(),
             locals: Default::default(),
-            os,
+            os: if cfg!(target_os = "windows") {
+                crate::platform::Os::Windows
+            } else if cfg!(target_os = "macos") {
+                crate::platform::Os::MacOs
+            } else {
+                crate::platform::Os::Linux
+            },
             ..Default::default()
         };
 
-        // Resolved where the directories have it (the first that does).
+        // Resolved where the directories have it.
         let launch = Launch::new(
-            &system,
+            &granted("asset:/@app/tools/tool.exe"),
             "asset:/@app/tools/tool.exe".into(),
             Vec::new(),
             None,
             None,
         )
         .unwrap();
-        assert_eq!(
-            std::path::PathBuf::from(&launch.command),
-            crate::access::canonicalize(&tool).unwrap()
-        );
+        same_file(&launch.command);
 
-        // A path leading out of the asset directories is refused, even when
-        // the manifest granted that exact name.
-        let escape = grants("asset:/@app/../../outside.exe");
-        let escape = System {
-            access: Arc::new(Access {
-                declared: escape,
-                granted: None,
-            }),
-            ..system.clone()
-        };
+        // A path leading out of the asset directories is refused, granted
+        // as written.
         let error = Launch::new(
-            &escape,
+            &granted("asset:/@app/../../outside.exe"),
             "asset:/@app/../../outside.exe".into(),
             Vec::new(),
             None,
@@ -1848,20 +1842,19 @@ mod tests {
         .unwrap();
         assert!(message_of(error).contains(".."));
 
-        // A rooted tail is not a bundled file, however it is granted: it
-        // would replace the asset directory and run a host executable
-        // (`asset://bin/sh` strips to `/bin/sh`); a name without the
-        // `@<package>` root is the same refusal. Each grant names the
-        // command it covers.
-        for name in ["asset://bin/sh", "asset:/app"] {
-            let granted = System {
-                access: Arc::new(Access {
-                    declared: grants(name),
-                    granted: None,
-                }),
-                ..system.clone()
-            };
-            let error = Launch::new(&granted, name.into(), Vec::new(), None, None)
+        // A tail with a root is not a bundled file, however it is granted:
+        // joined to a directory it would replace that directory and run a
+        // host executable (`asset://bin/sh` strips to `/bin/sh`; a Windows
+        // drive, or a share, the same). A name without the `@<package>`
+        // root is the same refusal.
+        for name in [
+            "asset://bin/sh",
+            "asset:/C:/Windows/System32/cmd.exe",
+            "asset://localhost/C$/Windows/System32/cmd.exe",
+            "asset:/\\\\localhost\\c$\\Windows\\System32\\cmd.exe",
+            "asset:/app",
+        ] {
+            let error = Launch::new(&granted(name), name.into(), Vec::new(), None, None)
                 .err()
                 .unwrap();
             let message = message_of(error);
@@ -1871,21 +1864,20 @@ mod tests {
             );
         }
 
-        // A symlink inside the asset directories that leads outside them
-        // does not run either (Windows makes symlinks a privilege, so the
-        // platform without it just skips the link case).
-        let outside = std::env::temp_dir().join(format!(
-            "nsh-asset-run-outside-{}-{}.exe",
-            std::process::id(),
-            std::process::id().to_string() + "-t"
-        ));
-        std::fs::write(&outside, b"MZ").unwrap();
+        // A link inside the asset directories that leads out of them does
+        // not run, granted by the name it has there: the file it names is
+        // not one of their files once the links are resolved. (Windows
+        // makes a symbolic link a privilege, so there the case is not
+        // made.) The directories themselves reached through a link still
+        // hold their own.
         #[cfg(unix)]
         {
+            let outside = temp.join(format!("nsh-asset-run-outside-{}", std::process::id()));
+            std::fs::write(&outside, b"#!/bin/sh\n").unwrap();
             let link = assets.join("@app/link.exe");
             std::os::unix::fs::symlink(&outside, &link).unwrap();
             let error = Launch::new(
-                &system,
+                &granted("asset:/@app/link.exe"),
                 "asset:/@app/link.exe".into(),
                 Vec::new(),
                 None,
@@ -1895,13 +1887,30 @@ mod tests {
             .unwrap();
             assert!(message_of(error).contains("the app ships no"));
             std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(&outside).unwrap();
+
+            let alias = temp.join(format!("nsh-asset-run-alias-{}", std::process::id()));
+            std::os::unix::fs::symlink(&assets, &alias).unwrap();
+            let linked = System {
+                asset_base: Some(AssetBase::Directory(alias.clone())),
+                ..granted("asset:/@app/tools/tool.exe")
+            };
+            let launch = Launch::new(
+                &linked,
+                "asset:/@app/tools/tool.exe".into(),
+                Vec::new(),
+                None,
+                None,
+            )
+            .unwrap();
+            same_file(&launch.command);
+            std::fs::remove_file(&alias).unwrap();
         }
-        std::fs::remove_file(&outside).unwrap();
 
         // Served over HTTP (the dev server): no file to run.
         let http = System {
             asset_base: Some(AssetBase::Http("http://127.0.0.1:8799/assets/".into())),
-            ..system.clone()
+            ..granted("asset:/@app/tools/tool.exe")
         };
         let error = Launch::new(
             &http,
@@ -1917,7 +1926,7 @@ mod tests {
         // No asset directories at all.
         let none = System {
             asset_base: None,
-            ..system.clone()
+            ..granted("asset:/@app/tools/tool.exe")
         };
         let error = Launch::new(
             &none,

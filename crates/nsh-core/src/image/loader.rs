@@ -87,18 +87,9 @@ pub fn decoders() -> usize {
     cores.saturating_sub(1).clamp(1, 4)
 }
 
-/// Where a surface's bundled (`asset:/…`) files are.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum AssetBase {
-    /// Served over HTTP (the dev server): `http://host:port/assets/`.
-    Http(String),
-    /// A directory on disk.
-    Directory(PathBuf),
-    /// Directories on disk, looked in in order: a file is the first
-    /// directory's that has it (the app's own files, then an embedding
-    /// app's, say).
-    Directories(Vec<PathBuf>),
-}
+/// Of every target ([in `image`](super::AssetBase)); its files are read
+/// here.
+pub use super::AssetBase;
 
 impl AssetBase {
     /// The file of `path` (relative, `/`-separated) on disk: in the first
@@ -121,9 +112,8 @@ impl AssetBase {
 
     /// Whether `path` is one of its bundled files (by its text, `..`
     /// resolved): those are the app's own, read whatever `fs.read` roots
-    /// it declares. A `process.run` of an `asset:/…` program checks the
-    /// executable it resolves the same way, after its links are resolved.
-    pub(crate) fn holds(&self, path: &std::path::Path) -> bool {
+    /// it declares.
+    fn holds(&self, path: &std::path::Path) -> bool {
         let path = crate::access::lexical(path);
         let dirs = match self {
             AssetBase::Http(_) => return false,
@@ -132,6 +122,24 @@ impl AssetBase {
         };
         dirs.iter()
             .any(|dir| path.starts_with(crate::access::lexical(dir)))
+    }
+
+    /// Whether `file`, a path [`file`](Self::file) gave, is one of the
+    /// files of its directories with the links of both resolved: a link
+    /// inside the directories that leads out of them is not (a directory
+    /// reached through a link still holds its own). `false` over HTTP, and
+    /// for what cannot be resolved.
+    pub(crate) fn confines(&self, file: &std::path::Path) -> bool {
+        let dirs = match self {
+            AssetBase::Http(_) => return false,
+            AssetBase::Directory(dir) => std::slice::from_ref(dir),
+            AssetBase::Directories(dirs) => dirs.as_slice(),
+        };
+        let Ok(file) = crate::access::canonicalize(file) else {
+            return false;
+        };
+        dirs.iter()
+            .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
 }
 
