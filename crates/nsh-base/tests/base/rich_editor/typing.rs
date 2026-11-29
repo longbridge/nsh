@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use nsh_base::rich_editor::state::TextSelection;
+
 use super::*;
 
 fn tree(s: &str) -> String {
@@ -615,6 +617,37 @@ fn on_macos_the_sink_holds_whole_characters() {
     keys(&mut app, &["end"]);
     see(&mut app, "Sel 5-5");
     assert_eq!(sink(&app).as_deref(), Some("三四"));
+}
+
+/// On macOS the sink holds the text before the caret, which the app sets
+/// after each edit: the caret the platform reports for an edit is the
+/// edit's own and moves nothing. Typing after a caret the app placed (no
+/// key, no press) goes in where the caret is, keystroke after keystroke.
+#[test]
+fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
+    let make = || {
+        let schema = schema();
+        let mut plugins = markdown(Default::default());
+        plugins.extend(starter::plugins(&schema));
+        let doc = schema.node_from_json(&paragraphs(&["Cloud"])).unwrap();
+        let selection = TextSelection::create(&doc, 6, None);
+        let state = EditorState::create(
+            EditorStateConfig::new(schema)
+                .doc(doc)
+                .selection(selection)
+                .plugins(plugins),
+        )
+        .unwrap();
+        EditorSession::new(state, NodeViews::new())
+    };
+    let mut app = start_session(make, Os::MacOs, true, Idiom::Desktop);
+    see(&mut app, "Sel 6-6");
+    app.type_text("id:editor", "协作").unwrap();
+    see(&mut app, &doc("Cloud协作"));
+    see(&mut app, "Sel 8-8");
+    app.type_text("id:editor", "Z").unwrap();
+    see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
 }
 
 // Placeholder and read-only.
