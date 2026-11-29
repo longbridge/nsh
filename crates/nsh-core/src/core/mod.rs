@@ -5435,9 +5435,17 @@ impl<M: TextEngine> Core<M> {
         let files = self.media_files.clone();
         let mut refused = Vec::new();
         let checked = &mut self.canvas_images;
+        // Each file's answer for this drawing: a drawing names the same
+        // image many times (a game's map draws thousands of tiles from a
+        // few sheets), and resolving a file is disk work, once per image.
+        let mut files_here: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
+            rustc_hash::FxHashMap::default();
         drawing.ops.retain_mut(|op| match op {
             crate::canvas::CanvasOp::DrawImage { image, .. } => {
-                let granted = match checked.get(&image.uri) {
+                let granted = match checked
+                    .get(&image.uri)
+                    .or_else(|| files_here.get(&image.uri))
+                {
                     Some(granted) => granted.clone(),
                     None => {
                         let granted = access
@@ -5452,6 +5460,8 @@ impl<M: TextEngine> Core<M> {
                                 checked.clear();
                             }
                             checked.insert(image.uri.clone(), granted.clone());
+                        } else {
+                            files_here.insert(image.uri.clone(), granted.clone());
                         }
                         granted
                     }
@@ -5469,6 +5479,9 @@ impl<M: TextEngine> Core<M> {
             }
             _ => true,
         });
+        // Reported once per drawing, not per draw.
+        refused.sort_unstable();
+        refused.dedup();
         for uri in refused {
             self.deny(media_not_granted(
                 "a canvas image",
