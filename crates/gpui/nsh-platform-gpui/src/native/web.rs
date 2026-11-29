@@ -269,6 +269,7 @@ mod imp {
 
     impl Drop for Built {
         fn drop(&mut self) {
+            release_keyboard(&self.webview);
             let _ = self.webview.set_visible(false);
             #[cfg(target_os = "linux")]
             {
@@ -810,6 +811,7 @@ mod imp {
     }
 
     fn hide(built: &Built) -> anyhow::Result<()> {
+        release_keyboard(&built.webview);
         built.webview.set_visible(false)?;
         #[cfg(target_os = "linux")]
         if let Some(surface) = &built.surface {
@@ -817,6 +819,38 @@ mod imp {
         }
         Ok(())
     }
+
+    /// Gives the keyboard back to GPUI's view when `webview`, about to be
+    /// hidden or torn down, holds it.
+    ///
+    /// AppKit hands a hidden or removed first responder's keyboard to the
+    /// window, not to GPUI's view, and GPUI's key handling lives on its view,
+    /// so the app would get no key or IME event for the rest of the window's
+    /// life. A web view that does not hold the keyboard is left alone, so
+    /// another native view keeps its focus.
+    #[cfg(target_os = "macos")]
+    fn release_keyboard(webview: &wry::WebView) {
+        use objc2_app_kit::NSView;
+        use wry::WebViewExtMacOS as _;
+
+        let view = webview.webview();
+        let Some(window) = view.window() else {
+            return;
+        };
+        let holds = window.firstResponder().is_some_and(|responder| {
+            responder
+                .downcast_ref::<NSView>()
+                .is_some_and(|responder| responder.isDescendantOf(&view))
+        });
+        if holds && let Err(err) = webview.focus_parent() {
+            log::warn!("web view: cannot give the keyboard back: {err:#}");
+        }
+    }
+
+    /// Only macOS is known to strand the keyboard this way (#3663); other
+    /// platforms keep their behaviour.
+    #[cfg(not(target_os = "macos"))]
+    fn release_keyboard(_webview: &wry::WebView) {}
 
     fn warn_base_url(has: bool) {
         static WARNED: AtomicBool = AtomicBool::new(false);
