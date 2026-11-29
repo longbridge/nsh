@@ -93,6 +93,7 @@ default).
 | `write(data)` | Shows the program's output. |
 | `write_bytes(data)` | *(Rust)* Feeds raw output bytes (`&[u8]`) directly to the emulator without requiring valid UTF-8 chunk boundaries. |
 | `reset()` | Clears the screen and the scrollback. |
+| `clear_input()` | Forgets what was typed into the hidden input, as Enter does: for an app that sends Enter to the program itself (a key bar), so a phone's keyboard composes only what is typed next. |
 | `text()` | The text of every line, as a promise. |
 | `focus()` | Takes the keyboard focus, showing the software keyboard on phones. |
 

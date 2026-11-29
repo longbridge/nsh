@@ -135,6 +135,13 @@ impl TerminalApi {
     pub fn focus(&self) {
         self.term.sink.focus();
     }
+
+    /// Forgets what was typed into the terminal's hidden input, as Enter
+    /// does: for an app that sends Enter to the program itself (a key bar),
+    /// so a phone's keyboard composes only what is typed next.
+    pub fn clear_input(&self) {
+        self.term.clear_input();
+    }
 }
 
 #[derive(Clone)]
@@ -193,6 +200,10 @@ struct SinkText {
     pending: Option<String>,
     /// Composed text is sent as it changes.
     live: bool,
+    /// Where in `sent` (in characters) the composition began: live, what
+    /// was sent before it is never erased (an input method rewriting more
+    /// than its composition, a suggestion for the whole input).
+    composed_from: usize,
 }
 
 /// What erases a character before the cursor (the Backspace key's byte).
@@ -215,15 +226,20 @@ impl SinkText {
     /// it exactly, a backspace for each character sent that it no longer
     /// has, then what it adds.
     fn rewrite(&mut self, text: &str) -> String {
-        let (shared, bytes) = self
+        let shared = self
             .sent
             .chars()
             .zip(text.chars())
             .take_while(|(a, b)| a == b)
-            .fold((0, 0), |(n, at), (a, _)| (n + 1, at + a.len_utf8()));
-        let erased = self.sent.chars().count() - shared;
-        let mut out: String = std::iter::repeat_n(BACKSPACE, erased).collect();
-        out.push_str(&text[bytes..]);
+            .count();
+        let sent = self.sent.chars().count();
+        let keep = shared.max(self.composed_from.min(sent));
+        let mut out: String = std::iter::repeat_n(BACKSPACE, sent - keep).collect();
+        let from = text
+            .char_indices()
+            .nth(keep)
+            .map_or(text.len(), |(at, _)| at);
+        out.push_str(&text[from..]);
         text.clone_into(&mut self.sent);
         out
     }
@@ -231,6 +247,9 @@ impl SinkText {
     /// An input method's composition started or changed (`composing`), or
     /// ended: what to send, what the end committed.
     fn composed(&mut self, composing: bool) -> String {
+        if composing && !self.composing {
+            self.composed_from = self.sent.chars().count();
+        }
         self.composing = composing;
         if composing {
             return String::new();
@@ -363,6 +382,19 @@ impl Term {
         self.send(&typed);
     }
 
+    /// Empties the hidden input after a line was sent: a phone's keyboard
+    /// composes only what is typed next, not every line typed into the
+    /// input before (run together, they read as one long word it offers to
+    /// correct). An edit like the user's, reported as a change that only
+    /// deletes, so nothing goes to the program.
+    fn clear_input(&self) {
+        let typed = self.sink_text.borrow().sent.encode_utf16().count() as u32;
+        if typed > 0 {
+            self.sink.set_selection(0, typed);
+            self.sink.insert_text("");
+        }
+    }
+
     fn paste(&self, text: &str) {
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         match self.emu.borrow().modes().bracketed_paste {
@@ -389,7 +421,11 @@ impl Term {
                     },
                     move |_| {
                         let modes = term.emu.borrow().modes();
-                        term.send(&bytes.encode(modes));
+                        let data = bytes.encode(modes);
+                        term.send(&data);
+                        if data == "\r" {
+                            term.clear_input();
+                        }
                     },
                 );
             }
@@ -940,7 +976,10 @@ fn sink(
             compose.sink_composed(c, props.send_composing.get_untracked())
         })
         .on_paste(move |p: &PasteEvent| paste.paste(&p.text))
-        .on_submit(move |_: &str| submit.send("\r"))
+        .on_submit(move |_: &str| {
+            submit.send("\r");
+            submit.clear_input();
+        })
         .on_focus(move || focus.focused.set(true))
         .on_blur(move || blur.focused.set(false))
 }
@@ -1254,6 +1293,20 @@ mod tests {
             Change("ad"),
         ];
         assert_eq!(sent_live(&events), ["a", "bc", "\u{7f}\u{7f}", "d"]);
+    }
+
+    #[test]
+    fn live_a_rewrite_never_erases_what_was_sent_before_the_composition() {
+        // A suggestion for the whole input, earlier lines included: only
+        // the composed word is erased; what came before stays.
+        let events = [
+            Change("pwdls"),
+            Compose(true),
+            Change("pwdlsgi"),
+            Change("how'd i"),
+            Compose(false),
+        ];
+        assert_eq!(sent_live(&events), ["pwdls", "gi", "\u{7f}\u{7f} i"]);
     }
 
     #[test]
