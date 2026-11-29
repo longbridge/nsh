@@ -479,7 +479,7 @@ impl<T: Ret + 'static> Later<T> {
     pub(crate) fn into_future(self) -> ModuleFuture {
         Box::pin(async move {
             let result: JsResult = match self.0.await {
-                Ok(v) => Ok(Box::new(v)),
+                Ok(v) => Ok(v.boxed()),
                 Err(e) => Err(e),
             };
             result
