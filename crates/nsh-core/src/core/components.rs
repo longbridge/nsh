@@ -2801,8 +2801,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             inst.dirty = false;
+            let rooted = inst.rooted;
             let failed = self.render(host, &mut inst);
+            let rerooted = inst.rooted != rooted;
             self.components.instances.insert(host, inst);
+            if rerooted {
+                self.follow_base(host, rooted);
+            }
             if let Some(message) = failed {
                 self.component_failed(host, message);
             }
