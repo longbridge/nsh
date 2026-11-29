@@ -1361,6 +1361,29 @@ impl fmt::Debug for TextLayout {
     }
 }
 
+/// What a text block asks of its engine besides its characters, runs and
+/// attachments: CSS's `text-indent`, and whatever a later release adds.
+///
+/// Passed to [`TextEngine::prepare_with`]; an engine that does not opt into
+/// that method lays the text out without them, as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextOptions {
+    /// `textIndent`: how far the first line of each paragraph starts in
+    /// from the leading edge, in points. A negative value hangs it into the
+    /// margin. `None` is no indent.
+    pub indent: Option<Points>,
+}
+
+impl TextOptions {
+    /// Sets [`Self::indent`].
+    #[must_use]
+    pub fn indent(mut self, indent: impl Into<Option<Points>>) -> Self {
+        self.indent = indent.into();
+        self
+    }
+}
+
 /// The platform text engine (CoreText, Android `StaticLayout`, ...).
 ///
 /// All methods run on the engine thread, so implementations must not touch
@@ -1384,6 +1407,18 @@ pub trait TextEngine {
     ) -> Self::Prepared {
         let _ = alignments;
         self.prepare(text)
+    }
+
+    /// Prepares text with the block's [`TextOptions`]. Existing engines keep
+    /// their layout until they opt into this extension.
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let _ = options;
+        self.prepare_aligned(text, alignments)
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1505,6 +1540,15 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
         (**self).prepare_aligned(text, alignments)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        (**self).prepare_with(text, alignments, options)
     }
 
     fn breaks_lines_greedily(&self) -> bool {

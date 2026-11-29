@@ -1161,6 +1161,9 @@ impl Node {
 struct TextContext<P> {
     text: Arc<AttributedText>,
     alignments: crate::AttachmentAlignments,
+    /// What the block asks of its engine beyond its characters
+    /// ([`crate::TextOptions`]: `textIndent`).
+    options: crate::TextOptions,
     /// The UTF-16 offsets of the attachments of [`Self::text`] that are
     /// the horizontal padding of a span ([`span_padding`]), not views.
     spacers: Vec<u32>,
@@ -1232,6 +1235,7 @@ impl<P> TextContext<P> {
         Self {
             layout_hash: text.layout_hash(),
             alignments: Default::default(),
+            options: Default::default(),
             spacers: Vec::new(),
             text,
             prepared: None,
@@ -9417,6 +9421,45 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// `textIndent` in effect for `key`: the nearest node that sets it,
+    /// with an `em` value resolved against that node's font size (an
+    /// inherited length does not grow with a child's font, as in CSS).
+    fn inherited_text_indent(&self, key: Key) -> Option<Points> {
+        let mut k = key;
+        while k != NO_KEY {
+            let style = &self.nodes[k as usize].text_style;
+            // A node sets one of the two (`textIndent` clears the other).
+            if let Some(em) = style.text_indent_em {
+                return Some(Points(self.font_size_at(k) * em));
+            }
+            if let Some(points) = style.text_indent {
+                return Some(points);
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        None
+    }
+
+    /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
+    /// percentage of the inherited one), else the one it inherits.
+    fn font_size_at(&self, key: Key) -> f32 {
+        let mut em = 1.0f32;
+        let mut k = key;
+        loop {
+            let style = &self.nodes[k as usize].text_style;
+            if let Some(scale) = style.font_size_em {
+                em *= scale;
+            } else if let Some(size) = style.font_size {
+                return size.0 * em;
+            }
+            let parent = self.nodes[k as usize].parent;
+            if parent == NO_KEY {
+                return self.base_text_style().font_size.0 * em;
+            }
+            k = parent;
+        }
+    }
+
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
@@ -9482,6 +9525,10 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let options = crate::TextOptions::default().indent(
+            self.inherited_text_indent(key)
+                .map(|indent| indent * multiplier),
+        );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
@@ -9517,7 +9564,7 @@ impl<M: TextEngine> Core<M> {
             cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
             cx.laid_out = None;
         }
-        if *cx.text == text && cx.alignments == alignments {
+        if *cx.text == text && cx.alignments == alignments && cx.options == options {
             if inserted {
                 // New attachment views: placed with the next final layout.
                 cx.laid_out = None;
@@ -9527,6 +9574,7 @@ impl<M: TextEngine> Core<M> {
         if !cx.text.metadata_eq(&text)
             && !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && cx.text.rendering_eq(&text)
         {
             cx.text = Arc::new(text);
@@ -9539,6 +9587,7 @@ impl<M: TextEngine> Core<M> {
         // text has a layout of its own text, made again).
         if !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && colors_at_draw
             && cx
                 .laid_out
@@ -9555,8 +9604,10 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
-        let same_layout = cx.text.layout_eq(&text) && cx.alignments == alignments;
+        let same_layout =
+            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
         cx.alignments = alignments;
+        cx.options = options;
         cx.text = Arc::new(text);
         // Platform typesetting state embeds colors too (unless it draws
         // them from the text, above): rebuild it.
@@ -9567,7 +9618,7 @@ impl<M: TextEngine> Core<M> {
             p.0 = f32::NAN;
         }
         if !same_layout {
-            cx.layout_hash = cx.alignments.layout_hash(&cx.text);
+            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
@@ -10869,8 +10920,15 @@ impl<M: TextEngine> Core<M> {
                 if matches!(&cx.laid_out, Some(l) if l.content == content) {
                     continue;
                 }
-                let text = Arc::new(fitted(engine, &cx.text, &cx.alignments, size, min));
-                let prepared = engine.prepare_aligned(&text, &cx.alignments);
+                let text = Arc::new(fitted(
+                    engine,
+                    &cx.text,
+                    &cx.alignments,
+                    &cx.options,
+                    size,
+                    min,
+                ));
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
                 cx.laid_out = Some(LaidText {
                     content,
@@ -10912,9 +10970,9 @@ impl<M: TextEngine> Core<M> {
                 // a window's resize does to most text, typeset for nothing.
                 Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
                 _ => {
-                    let prepared = cx
-                        .prepared
-                        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                    let prepared = cx.prepared.get_or_insert_with(|| {
+                        engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
+                    });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
                     if report_lines {
@@ -12483,6 +12541,7 @@ fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
     alignments: &crate::AttachmentAlignments,
+    options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
 ) -> AttributedText {
@@ -12506,10 +12565,16 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
-        let full = engine.measure(&engine.prepare_aligned(&all, alignments), Some(size.width));
+        let full = engine.measure(
+            &engine.prepare_with(&all, alignments, options),
+            Some(size.width),
+        );
         let limited = if t.max_lines > 0 {
             engine
-                .measure(&engine.prepare_aligned(t, alignments), Some(size.width))
+                .measure(
+                    &engine.prepare_with(t, alignments, options),
+                    Some(size.width),
+                )
                 .height
         } else {
             Points(f32::INFINITY)
@@ -12733,7 +12798,7 @@ fn text_baseline<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let baseline = engine.first_baseline(prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
@@ -12974,7 +13039,7 @@ fn measure_text<M: TextEngine>(
             }
             let prepared = cx
                 .prepared
-                .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
             // Round up so rendering never truncates the last glyph, to a
             // device pixel: to a whole point the box grows past the text by
             // up to a point, all of it below the last line.
@@ -13057,7 +13122,7 @@ fn narrower_lines<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -13266,6 +13331,20 @@ fn root_style(viewport: Size<Points>) -> taffy::Style {
     };
     crate::style::resolve_normal_alignment(&mut style);
     style
+}
+
+/// The hash of a text context's content, attachments and options: it keys
+/// the measurement caches.
+fn text_layout_hash(
+    alignments: &crate::AttachmentAlignments,
+    text: &crate::AttributedText,
+    options: &crate::TextOptions,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    alignments.layout_hash(text).hash(&mut h);
+    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// `align` in a layout of direction `rtl`: left and right trade places

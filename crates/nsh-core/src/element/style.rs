@@ -4280,6 +4280,20 @@ pub trait Styled: Sized {
         self
     }
 
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value hangs it into
+    /// the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
+        self
+    }
+
     /// Inside a text, its bottom on the baseline (the default:
     /// `align-baseline`).
     fn align_baseline(mut self) -> Self {
