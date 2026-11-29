@@ -1916,14 +1916,15 @@ mod tests {
 
     #[test]
     fn ineligible_input_window_selects_nothing() {
+        let hwnd = |id: usize| HWND(id as *mut _);
         let window = |id: usize, eligible: bool, priority: u8| FullscreenCandidate {
-            hwnd: HWND(id as *mut _),
+            hwnd: hwnd(id),
             visible: true,
             minimized: false,
             eligible,
             priority,
         };
-        let host = Some(HWND(99 as *mut _));
+        let host = Some(hwnd(99));
         // An input window that cannot go full screen: nothing, not the foreground sibling or host.
         assert_eq!(
             select_fullscreen_target(
@@ -1937,12 +1938,12 @@ mod tests {
                 [window(1, true, INPUT_WINDOW_PRIORITY), window(2, true, 1)],
                 host
             ),
-            Some(HWND(1 as *mut _))
+            Some(hwnd(1))
         );
         // Without an input window, fall back by priority, then to the host.
         assert_eq!(
             select_fullscreen_target([window(3, true, 3), window(2, true, 1)], host),
-            Some(HWND(2 as *mut _))
+            Some(hwnd(2))
         );
         assert_eq!(select_fullscreen_target([window(2, false, 1)], host), host);
     }
