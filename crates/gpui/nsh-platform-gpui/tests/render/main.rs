@@ -375,6 +375,7 @@ fn main() {
     }
     if std::env::var_os("NSH_RENDER_BENCH").is_some() {
         zoom_frames(&mut cx);
+        long_input_frames(&mut cx);
     }
 }
 
@@ -578,6 +579,54 @@ fn zoom_frames(cx: &mut HeadlessAppContext) {
         let mean = times.iter().sum::<f64>() / times.len() as f64;
         println!(
             "render: {what}: mean {mean:.2} ms, median {:.2} ms, p95 {:.2} ms, max {:.2} ms a frame ({changed} of 12 samples changed)",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times[times.len() - 1],
+        );
+    }
+}
+
+/// A single-line field holding 10,240 characters, a character added every
+/// 16 ms (as typing it does), or at rest.
+fn long_input_app(typing: bool) -> String {
+    format!(
+        r##"
+import {{ mount, signal, View }} from "nsh";
+import {{ Input }} from "nsh/base";
+
+function App() {{
+  const value = signal("abcd".repeat(2560));
+  if ({typing}) setInterval(() => value.set(value() + "e"), 16);
+  return (
+    <View style={{{{ flex: 1, padding: 8 }}}}>
+      <Input autoFocus value={{value()}} style={{{{ height: 30 }}}} />
+    </View>
+  );
+}}
+mount(App);
+"##
+    )
+}
+
+/// What drawing a frame of a long single-line field costs, at rest and
+/// while it grows: `NSH_RENDER_BENCH=1`.
+fn long_input_frames(cx: &mut HeadlessAppContext) {
+    for (typing, what) in [(false, "long input at rest"), (true, "long input typing")] {
+        let window = open(cx, &long_input_app(typing));
+        let warm = Instant::now();
+        while warm.elapsed() < Duration::from_secs(2) {
+            draw(cx, window);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let mut times = Vec::new();
+        while times.len() < 120 {
+            times.push(draw(cx, window).as_secs_f64() * 1e3);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        times.sort_by(f64::total_cmp);
+        let mean = times.iter().sum::<f64>() / times.len() as f64;
+        println!(
+            "render: {what}: mean {mean:.2} ms, median {:.2} ms, p95 {:.2} ms, max {:.2} ms a frame",
             times[times.len() / 2],
             times[times.len() * 95 / 100],
             times[times.len() - 1],

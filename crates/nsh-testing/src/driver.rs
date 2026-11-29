@@ -59,6 +59,11 @@ pub(crate) trait Driver: Send {
     fn drop_held(&mut self) -> Result<(), String> {
         Err("`drop` runs headless and on Linux for now".into())
     }
+    /// Several fingers at once, an action of each per tick (`app.touch`).
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        let _ = pointers;
+        Err(headless_only("touch"))
+    }
     fn press_key(&mut self, keys: &str) -> Result<(), String>;
     /// Holds (`down`) or lets go of modifier keys for the pointer's steps.
     fn hold_keys(&mut self, keys: &str, down: bool) -> Result<(), String> {
@@ -275,6 +280,9 @@ impl Driver for Headless {
     }
     fn drop_held(&mut self) -> Result<(), String> {
         Headless::drop_held(self)
+    }
+    fn touch(&mut self, pointers: &[crate::TouchPointer]) -> Result<(), String> {
+        Headless::touch(self, pointers)
     }
     fn press_key(&mut self, keys: &str) -> Result<(), String> {
         Headless::press_key(self, keys)

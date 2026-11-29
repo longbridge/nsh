@@ -29,9 +29,10 @@ Choosing an item, a press outside, Escape, the Android back button and VoiceOver
 - screen readers on macOS and Windows.
 
 Return, Space or Down on the focused trigger opens the menu with the keyboard focus on its first enabled item, and Up
-with it on its last; the arrow keys then move between the items. A press opens it with no item focused; in a popup Down or Home then
+with it on its last; the arrow keys then move between the items. A press opens it with no item focused; Down or Home then
 focuses the first enabled item and Up or End the last, even while a field outside the menu keeps editing (a search
-field beside the trigger); a field inside the menu keeps its own arrows. Page Down moves to the last enabled item in view and Page Up to
+field beside the trigger); in a sheet, with a hardware keyboard, they act on the items it shows; a field inside the
+menu keeps its own arrows. Page Down moves to the last enabled item in view and Page Up to
 the first, a view at a time, stopping at the ends (a `MenuList` the same, see [Long lists](#long-lists)). In a popup the pointer moving over an item gives
 it the keyboard focus, so the keys go on from the item under the pointer; style an item's `focus:` state as its
 `hover:` one. In a popup a letter or digit moves the focus to the next enabled item whose text (or
@@ -43,8 +44,10 @@ its first enabled item; Left on one of its items, or Escape, closes it and puts 
 the pointer opened closes when the arrow keys move the focus to another item of its menu.
 
 ```tsx tabs
-import { Text, View } from "nsh";
+import { Image, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
+import chevronLeft from "./icons/chevron-left.svg"; // Lucide chevron-left
+import chevronRight from "./icons/chevron-right.svg"; // Lucide chevron-right
 
 function Item(props: { label: string; onSelect: () => void }) {
   return (
@@ -66,8 +69,18 @@ function FileMenu() {
       <Item label="Open…" onSelect={openFile} />
       <MenuSeparator class="my-1 h-px bg-gray-200" />
       <Submenu
-        trigger={<View class="px-3 py-2"><Text>Share ›</Text></View>}
-        back={<View class="px-3 py-2"><Text>‹ Back</Text></View>}
+        trigger={
+          <View class="flex-row items-center justify-between gap-2 px-3 py-2">
+            <Text>Share</Text>
+            <Image src={chevronRight} class="size-4 tint-muted-foreground" />
+          </View>
+        }
+        back={
+          <View class="flex-row items-center gap-2 px-3 py-2">
+            <Image src={chevronLeft} class="size-4 tint-muted-foreground" />
+            <Text>Back</Text>
+          </View>
+        }
       >
         <Item label="Mail" onSelect={mail} />
         <Item label="Copy link" onSelect={copyLink} />
@@ -78,8 +91,16 @@ function FileMenu() {
 ```
 
 ```rust tabs
-use nsh_base::{menu, menu_item, menu_separator, submenu};
+use nsh_base::{menu, menu_item, menu_separator, submenu, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-right and chevron-left, in the crate's assets/icons.
+const CHEVRON_RIGHT: ImageAsset = asset!("icons/chevron-right.svg");
+const CHEVRON_LEFT: ImageAsset = asset!("icons/chevron-left.svg");
+
+fn icon(src: ImageAsset) -> impl IntoElement {
+    image(src).size(px(16.0)).tint_color(move || theme().muted_foreground)
+}
 
 fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
     menu_item()
@@ -99,8 +120,27 @@ fn file_menu() -> impl IntoElement {
         .child(menu_separator().h(px(1.0)).my_1().bg(rgb(0xe5e7eb)))
         .child(
             submenu()
-                .trigger(view().px_3().py_2().child(text("Share ›")))
-                .back(view().px_3().py_2().child(text("‹ Back")))
+                .trigger(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(text("Share"))
+                        .child(icon(CHEVRON_RIGHT)),
+                )
+                .back(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(icon(CHEVRON_LEFT))
+                        .child(text("Back")),
+                )
                 .child(item("Mail", || log::info!("mail")))
                 .child(item("Copy link", || log::info!("link"))),
         )

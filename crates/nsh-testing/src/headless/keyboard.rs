@@ -549,9 +549,12 @@ impl Headless {
 
     /// The app moved the focus (`focus()`, `blur()`) in `batch`, applied
     /// with input `focused` focused before it: platforms tell the views as
-    /// when the user moves it. The screen applied the calls on inputs;
-    /// where Tab stops at views that take presses, a call on one of those
-    /// moves the keyboard focus as Tab does (the batch's last call counts).
+    /// when the user moves it. The screen applied the calls on inputs; a
+    /// call on a view that takes presses moves the keyboard focus to it as
+    /// Tab does on the desktops (the batch's last call counts), on every
+    /// platform: iOS makes the view first responder and Android focuses
+    /// it, for a hardware keyboard, though Tab here stops only at inputs
+    /// there.
     pub(super) fn focus_calls(&mut self, batch: &MountBatch, focused: Option<NodeId>) {
         let now = self.screen.focused();
         if now != focused {
@@ -577,9 +580,6 @@ impl Headless {
                 self.send(new, EventKind::Focus, EventPayload::None);
                 self.select_on_focus(new);
             }
-        }
-        if !self.tabs_to_views() {
-            return;
         }
         let mut key = self.screen.key_focus();
         let mut to = None;
@@ -639,10 +639,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 }
 

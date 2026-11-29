@@ -4,6 +4,30 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Overlay watches compared in one pass (`core/overlay.rs`, 2026-11-29, Linux x86_64, Ryzen 9 7950X, against
+`7e3cf5479`): every commit tells which nodes start and stop listening for the overlays (`Core::rewatch`), and on a
+desktop that list holds the anchor of every hint in the view, one per link of a `TextView` or a `Link`. Each node of
+the old list was searched for in the new one and each of the new in the old, so a commit that changed nothing still
+compared every anchor with every other. Both lists are sorted, and are now walked side by side.
+`bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200 commits that change
+nothing, tooltips twelve views deep):
+
+| Tooltips | Desktop before | Desktop after | Phone (no anchor listens), both |
+|---:|---:|---:|---:|
+| 250 | 31 µs | 18 µs | 16 µs |
+| 1,000 | 274 µs | 78 µs | 72 µs |
+| 2,000 | 944 µs | 176 µs | 163–164 µs |
+| 4,000 | 3,365 µs | 410 µs | 338–344 µs |
+
+`examples/bench/link-hints` (2,000 Markdown links in a `TextView`, opened on Linux, eight presses of a counter beside
+them; debug, five alternating runs of each version): a press's commit went from 61.4 ms (61.0–63.7) to 3.9 ms
+(3.7–4.9), the median of the 40. The mount (8,033 items, 21,008 nodes, 588 ms) and each press's one item are the same.
+`hint_anchors_are_looked_at_once_a_commit` keeps the anchors looked at in step with the links (320,598 and 5,122,398
+for 400 and 1,600 before, sixteen times). What remains grows with the hints too: every commit still works out which
+overlays are in the view, walking the views around each. The counter control (eight presses of `+1`, five alternating
+debug runs) keeps 9 commits, 148 ops, 128 mount items and 30 nodes; its summed commit times stay within their
+run-to-run spread (median 1,732 / 1,743 µs).
+
 Queued computations run without an ancestor list (`reactive.rs`, 2026-11-28, Linux x86_64, Ryzen 9 7950X, release,
 against `25b304afe`): every computation run from the queue (`run_top`) allocated a list holding itself before looking
 for stale owners to run first, which it almost never finds. The list now holds only those owners and the computation

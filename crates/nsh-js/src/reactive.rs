@@ -1063,6 +1063,39 @@ pub(crate) unsafe extern "C" fn signal(
     object(cx, class, id)
 }
 
+/// A signal object holding `value` (taken) for a value Rust owns
+/// (`JsHost::new_signal`), and its handle for [`write_live`], which does
+/// not keep it.
+pub(crate) fn rust_signal(cx: *mut JsContext, value: JsValue) -> (JsValue, (u32, u32)) {
+    let g = unsafe { graph(cx) };
+    let id = g.signal(value, Equals::Default);
+    let class = g.data.classes.signal;
+    let obj = object(cx, class, id);
+    // As the object's opaque has it.
+    let handle = unpack(unsafe { qjs::JS_GetOpaque(obj, class) });
+    (obj, handle)
+}
+
+/// Writes `value` (borrowed) to the signal `handle` names, if JS still has
+/// it: whether it did; `Err` when an effect it ran threw.
+pub(crate) fn write_live(
+    cx: *mut JsContext,
+    (id, generation): (u32, u32),
+    value: JsValue,
+) -> Result<bool, ()> {
+    if !unsafe { graph(cx) }.live(id, generation, GENERATION_MASK) {
+        return Ok(false);
+    }
+    let value = unsafe { qjs::JS_DupValue(cx, value) };
+    r::write(Js(cx), id, value);
+    let r = finish(cx, UNDEFINED);
+    if unsafe { qjs::JS_IsException(r) } {
+        Err(())
+    } else {
+        Ok(true)
+    }
+}
+
 /// Whether `v` (borrowed) is a signal object (`signal()`), and whether
 /// it is a memo's (`memo()`, read-only).
 pub(crate) fn signal_kind(cx: *mut JsContext, v: JsValue) -> (bool, bool) {

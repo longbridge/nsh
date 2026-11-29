@@ -45,6 +45,7 @@ mod menus;
 mod net;
 mod pointer;
 mod selection;
+mod touches;
 mod windows;
 
 pub use audio::AudioCall;
@@ -370,6 +371,10 @@ pub struct Headless {
     focus_before: Vec<(NodeId, Option<NodeId>)>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
+    /// The fingers `touch` steps put down, in the order they went down.
+    touches: Vec<touches::HeldTouch>,
+    /// Milliseconds since the first of [`Headless::touches`] went down.
+    touch_time: f64,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -620,6 +625,8 @@ impl Headless {
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
             finger: None,
+            touches: Vec::new(),
+            touch_time: 0.0,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -2499,10 +2506,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 
     /// The step `submit(<selector>)`: the return key in the input
@@ -2668,12 +2672,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        // Always reported: the engine keeps the text for layout and for
-        // dropping stale values, whether JS listens or not.
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 
     /// Input `id` took the focus: with `selectTextOnFocus` its whole text
@@ -2704,6 +2703,28 @@ impl Headless {
                 ("end", PayloadValue::Number(end)),
             ]),
         );
+    }
+
+    /// The user's edit of input `id`: `onChangeText` with `payload` and
+    /// the caret it leaves ([`Self::report_selection`]), in the order the
+    /// platform reports them. AppKit tells of the selection
+    /// (`textViewDidChangeSelection:`) before the text (`textDidChange:`),
+    /// so an app reads the caret against the text it set last, not against
+    /// the value it sets for this edit; GTK and Win32 report the text
+    /// first.
+    pub(crate) fn report_edit(&self, id: NodeId, payload: EventPayload) {
+        let selection_first = self.environment.os == Os::MacOs;
+        if selection_first {
+            self.report_selection(id);
+        }
+        // Always reported: the engine keeps the text for layout and for
+        // dropping stale values, whether JS listens or not.
+        self.engine
+            .control()
+            .dispatch_event(id, EventKind::ChangeText, payload);
+        if !selection_first {
+            self.report_selection(id);
+        }
     }
 
     /// `onSelectionChange` and `onCaretMove` of input `id` after an edit,

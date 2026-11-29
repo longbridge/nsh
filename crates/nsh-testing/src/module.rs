@@ -1213,6 +1213,108 @@ impl DragOptions {
     }
 }
 
+/// A finger of [`App::touch`] and its actions, one per tick: W3C
+/// WebDriver's touch pointer input source.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchPointer {
+    /// The touch's `identifier` while the finger is down; later `touch`
+    /// steps name the finger by it.
+    pub id: u32,
+    /// What it does, the first in the first tick. A finger with fewer
+    /// actions rests in the ticks after its last.
+    pub actions: Vec<TouchAction>,
+}
+
+/// What a finger does in a tick ([`TouchPointer::actions`]).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchAction {
+    /// `"down"` on `target`, `"move"` to `position`, `"up"`, `"cancel"`
+    /// (the system cancels the touch) or `"pause"`.
+    #[prop(rename = "type")]
+    pub kind: TouchActionType,
+    /// What a `"down"` lands on (a selector).
+    pub target: Option<String>,
+    /// Where a `"down"` lands in `target` (its middle when omitted), or
+    /// where a `"move"` goes in the view the finger went down on: points
+    /// from the view's top left corner.
+    pub position: Option<Point<Points>>,
+    /// How long a `"pause"` makes its tick last, in milliseconds (a display
+    /// frame at least).
+    pub duration: Option<f64>,
+}
+
+/// A [`TouchAction`]'s `type`: W3C WebDriver's `pointerDown`,
+/// `pointerMove`, `pointerUp`, `pointerCancel` and `pause`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum TouchActionType {
+    /// The finger goes down.
+    #[default]
+    Down,
+    /// The finger moves.
+    Move,
+    /// The finger lifts.
+    Up,
+    /// The system cancels the finger's touch.
+    Cancel,
+    /// The finger does nothing this tick.
+    Pause,
+}
+
+impl TouchPointer {
+    /// The pointer `self` describes; an action with a field its type does
+    /// not take, or without one it needs, is a `TypeError`.
+    fn resolve(self) -> Result<crate::TouchPointer, JsError> {
+        let id = self.id;
+        let actions = self
+            .actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let wrong = |what: &str| {
+                    JsError::Type(format!(
+                        "touch pointer {id}, action {}: a `{}` {what}",
+                        i + 1,
+                        a.kind.js_name()
+                    ))
+                };
+                let action = match a.kind {
+                    TouchActionType::Down => crate::TouchAction::Down {
+                        target: a.target.clone().ok_or_else(|| wrong("needs a `target`"))?,
+                        position: a.position,
+                    },
+                    TouchActionType::Move => crate::TouchAction::Move {
+                        position: a.position.ok_or_else(|| wrong("needs a `position`"))?,
+                    },
+                    TouchActionType::Up => crate::TouchAction::Up,
+                    TouchActionType::Cancel => crate::TouchAction::Cancel,
+                    TouchActionType::Pause => crate::TouchAction::Pause {
+                        duration: a
+                            .duration
+                            .map(duration)
+                            .transpose()
+                            .map_err(JsError::Range)?,
+                    },
+                };
+                if a.target.is_some() && a.kind != TouchActionType::Down {
+                    return Err(wrong("takes no `target`"));
+                }
+                if a.position.is_some()
+                    && !matches!(a.kind, TouchActionType::Down | TouchActionType::Move)
+                {
+                    return Err(wrong("takes no `position`"));
+                }
+                if a.duration.is_some() && a.kind != TouchActionType::Pause {
+                    return Err(wrong("takes no `duration`"));
+                }
+                Ok(action)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::TouchPointer::new(id, actions))
+    }
+}
+
 /// An action of the context menu the app shows (`app.menu()`).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct MenuEntry {
@@ -2212,6 +2314,23 @@ impl App {
     /// Lifts the finger `dragAndHold` left down, where it is.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
+    }
+
+    /// Several fingers at once, as W3C WebDriver's Actions drive touch
+    /// pointers: each pointer is a finger with an action per tick, and a
+    /// tick runs the n-th action of every finger, then a display frame (or
+    /// its longest `pause`) passes. The views listening to touches hear
+    /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
+    /// `pointerType` `"touch"`, with each finger's `id` as its
+    /// `identifier`. Fingers stay down across steps until they lift or are
+    /// cancelled. Native presses, pans and scroll views do not take these
+    /// touches (`press` and `drag` drive those). Headless only for now.
+    pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
+        let pointers = pointers
+            .into_iter()
+            .map(TouchPointer::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        step(&this, move |app| app.touch(&pointers)).await
     }
 
     /// The mouse's secondary button over the middle of what `selector`

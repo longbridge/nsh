@@ -233,6 +233,9 @@ pub(crate) fn run(
         );
     }
     window.check(target, crate::rust_app::is_root(entry))?;
+    if let Some(size) = window.size {
+        crate::package::set_window_size(size);
+    }
     validate_listen(listen, target)?;
     if matches!(
         target,

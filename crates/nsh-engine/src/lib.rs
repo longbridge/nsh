@@ -2778,6 +2778,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         app_url: app_url.clone(),
                         data_dir: data_dir(&config),
+                        // Nowhere on the web, where no file runs.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        #[cfg(target_arch = "wasm32")]
+                        asset_base: None,
                         paths: bundle_system_paths(bundle),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
