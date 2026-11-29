@@ -238,7 +238,7 @@ fn add_font(data: &[u8]) -> Result<(), String> {
                 r.gdi_handles.push(handle);
                 if let Ok(font) = parse_font(data) {
                     let set = r.gdi_families.get_or_insert_with(FxHashSet::default);
-                    for s in family_names(&font) {
+                    for s in font_family_names(&font) {
                         set.insert(s.to_lowercase());
                     }
                 }
@@ -2264,7 +2264,7 @@ impl TextEngine for DWriteTextEngine {
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
         let font = parse_font(data)?;
-        let has_family = family_names(&font).next().is_some();
+        let has_family = font_family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -3749,7 +3749,7 @@ fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
 /// A font's non-empty family names in Unicode encodings (the Unicode
 /// platform, or Windows' symbol or BMP encoding): typographic (name 16)
 /// and family (name 1).
-fn family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+fn font_family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
     use skrifa::raw::{TableProvider as _, types::NameId};
     let name = font.name().ok();
     let data = name.as_ref().map(|n| n.string_data());
