@@ -59,6 +59,12 @@ const AA: f32 = 2.0;
 /// the baseline, in ems: more than any common glyph takes.
 const TEXT_EM: f32 = 1.5;
 
+/// How much more text's bounds take on every side, in ems, for a paint
+/// skipped outside an area ([`DamageScan::each_paint`]): the heuristic
+/// bounds ignore the baseline (`top` puts the glyphs below `y`, `bottom`
+/// above) and the font's actual glyphs.
+const TEXT_CULL_MARGIN_EM: f32 = 1.0;
+
 /// An axis-aligned box in view space; empty when `min > max`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bounds {
@@ -436,8 +442,9 @@ impl DamageScan {
     /// `source-over` or a shadow color, an image at its natural size, empty
     /// or not finite bounds. Paints that leave every pixel untouched (a
     /// transparent color) are bounded as any other: a platform skipping a
-    /// paint outside an area then never depends on that judgment. Clips are
-    /// ignored (bounds are of the unclipped shapes).
+    /// paint outside an area then never depends on that judgment. Text
+    /// takes an em more on every side than for damage. Clips are ignored
+    /// (bounds are of the unclipped shapes).
     pub(crate) fn each_paint(
         &mut self,
         ops: &[CanvasOp],
@@ -655,7 +662,12 @@ impl DamageScan {
                             state.stroke_dep || state.line_width_dep || state.dash_dep
                         };
                     d.then(|| {
-                        let b = text_bounds(&state, text, n(*x), n(*y), max_width.map(|m| m.0));
+                        // A paint skipped outside an area must not reach it
+                        // whatever the baseline and glyphs: an em more on
+                        // every side ([`DamageScan::each_paint`]).
+                        let margin = if per_op { TEXT_CULL_MARGIN_EM } else { 0.0 };
+                        let b =
+                            text_bounds(&state, text, n(*x), n(*y), max_width.map(|m| m.0), margin);
                         if fill {
                             b
                         } else {
@@ -865,7 +877,14 @@ fn rect(m: &Matrix, [x, y, w, h]: [f32; 4]) -> Bounds {
 }
 
 /// Generous bounds of `text` at (`x`, `y`).
-fn text_bounds(state: &State, text: &str, x: f32, y: f32, max_width: Option<f32>) -> Bounds {
+fn text_bounds(
+    state: &State,
+    text: &str,
+    x: f32,
+    y: f32,
+    max_width: Option<f32>,
+    margin_em: f32,
+) -> Bounds {
     let em = state.font_size;
     let mut w = text.chars().count() as f32 * em * TEXT_EM;
     if let Some(max) = max_width.filter(|m| *m >= 0.0) {
@@ -879,14 +898,15 @@ fn text_bounds(state: &State, text: &str, x: f32, y: f32, max_width: Option<f32>
         CanvasTextAlign::Start | CanvasTextAlign::End => (-w, w),
     };
     // Overhangs (italics, accents) past the advance.
-    let pad = em * 0.5;
+    let pad = em * (0.5 + margin_em);
+    let up_down = em * (TEXT_EM + margin_em);
     let mut b = Bounds::EMPTY;
     b.add_box(
         &state.ctm,
         x + left - pad,
-        y - em * TEXT_EM,
+        y - up_down,
         x + right + pad,
-        y + em * TEXT_EM,
+        y + up_down,
     );
     b
 }

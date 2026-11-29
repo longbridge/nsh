@@ -11,8 +11,8 @@
 //! √2 times larger or smaller than it was rasterized; the platform
 //! rasterizes at a new level once the zoom has rested for [`SETTLE_MS`].
 //!
-//! [`TileCache`] keeps the tiles of a canvas within [`TILE_BUDGET_BYTES`] and
-//! says each frame which to composite and which to rasterize
+//! [`TileCache`] keeps the tiles of a canvas within a budget that follows
+//! its view ([`budget_for`]) and says each frame which to composite and which to rasterize
 //! ([`TileCache::plan`]). A frame never waits for a tile: one not ready yet is
 //! stood in for by the previous drawing's tile or another level's, and the
 //! tiles of a previous drawing stay until the new one's visible tiles are all
@@ -26,9 +26,13 @@ use crate::geometry::{Bounds, Points, Size, rect};
 /// The side of a tile, in device pixels.
 pub const TILE_PX: u32 = 256;
 
-/// How many bytes of tiles a canvas keeps at most; the least recently drawn
-/// go first.
+/// How many bytes of tiles a canvas keeps at least ([`budget_for`]); the
+/// least recently drawn go first.
 pub const TILE_BUDGET_BYTES: usize = 64 << 20;
+
+/// How many bytes of tiles a canvas keeps at most, however large its view
+/// ([`budget_for`]).
+pub const TILE_BUDGET_MAX_BYTES: usize = 512 << 20;
 
 /// How long the zoom rests, in milliseconds, before tiles are rasterized at
 /// its level; until then the tiles of the previous level are scaled.
@@ -513,26 +517,53 @@ pub fn visible_tiles(
     tiles
 }
 
+/// The most tiles of a side of `side` content points along one axis that a
+/// view `len` points long shows at `zoom`: its span with a tile of margin on
+/// each side, in any alignment ([`visible_tiles`]).
+fn most_tiles(len: f32, zoom: f32, side: f32) -> f32 {
+    (len / zoom / side).ceil() + 3.0
+}
+
+/// The bytes of tiles a canvas with a view of `view` points at
+/// `pixel_ratio` keeps ([`TileCache::set_budget`], [`fitting_level`]):
+/// three times its visible tiles at the zoom's own level (with their
+/// margin, at the zoom farthest out that rounds to the level), within
+/// [`TILE_BUDGET_BYTES`] ..= [`TILE_BUDGET_MAX_BYTES`]. A view of a
+/// Retina window takes many more tiles than a small one: with a fixed
+/// budget it would be shown a level coarser than its zoom.
+pub fn budget_for(view: Size<Points>, pixel_ratio: f32) -> usize {
+    // A zoom rounds to a level within 2^±¼ of its scale (`level_for`).
+    let zoom = 2f32.powf(-0.25);
+    let side = TILE_PX as f32 / pixel_ratio;
+    let count = f64::from(most_tiles(view.width.0, zoom, side))
+        * f64::from(most_tiles(view.height.0, zoom, side));
+    let bytes = 3.0 * count * TILE_BYTES as f64;
+    if !(bytes.is_finite() && pixel_ratio > 0.0) {
+        return TILE_BUDGET_BYTES;
+    }
+    (bytes.min(TILE_BUDGET_MAX_BYTES as f64) as usize).max(TILE_BUDGET_BYTES)
+}
+
 /// `level`, or the finest coarser level whose visible tiles ([`visible_tiles`],
-/// at any pan) take at most half of [`TILE_BUDGET_BYTES`]: zoomed far out of
-/// the level the tiles were rasterized at, a view would ask for more tiles
-/// than the cache keeps, evicting the ones it shows.
+/// at any pan) take at most half of `budget` ([`budget_for`]): zoomed far
+/// out of the level the tiles were rasterized at, or with a view too large
+/// even for [`TILE_BUDGET_MAX_BYTES`], a view would ask for more tiles than
+/// the cache keeps, evicting the ones it shows.
 pub fn fitting_level(
     view: Size<Points>,
     zoom: f32,
     level: i32,
     pixel_ratio: f32,
     content: Bounds<Points>,
+    budget: usize,
 ) -> i32 {
-    // The most tiles of a side of `side` along one axis: the view's span
-    // with a tile of margin on each side, in any alignment, or the
-    // content's.
+    // The view's tiles along one axis, or the content's.
     let most = |len: f32, content: f32, side: f32| {
-        let view = (len / zoom / side).ceil() + 3.0;
+        let view = most_tiles(len, zoom, side);
         let content = (content / side).ceil() + 1.0;
         f64::from(view.min(content).max(0.0))
     };
-    let budget = (TILE_BUDGET_BYTES / 2 / TILE_BYTES) as f64;
+    let budget = (budget / 2 / TILE_BYTES) as f64;
     let mut level = level.clamp(*LEVELS.start(), *LEVELS.end());
     while level > *LEVELS.start() {
         let side = tile_side(level, pixel_ratio);
@@ -650,7 +681,7 @@ impl<T> TileCache<T> {
             self.bytes -= old.bytes;
         }
         self.bytes += bytes;
-        self.evict(key);
+        self.evict(Some(key));
     }
 
     /// What to composite and rasterize for the tiles `visible`
@@ -746,6 +777,13 @@ impl<T> TileCache<T> {
         }
     }
 
+    /// Keeps at most `budget_bytes` of tiles from now on ([`budget_for`]),
+    /// evicting the least recently drawn over a lower one.
+    pub fn set_budget(&mut self, budget_bytes: usize) {
+        self.budget = budget_bytes;
+        self.evict(None);
+    }
+
     /// Makes the current drawing's tiles stand-ins that are rasterized
     /// again: what they show changed (a slot other than the pan's and the
     /// zoom's, an image that arrived).
@@ -782,11 +820,11 @@ impl<T> TileCache<T> {
 
     /// Evicts the least recently used tiles, stand-ins first, until the
     /// tiles fit the budget; never `keep`.
-    fn evict(&mut self, keep: TileKey) {
+    fn evict(&mut self, keep: Option<TileKey>) {
         while self.bytes > self.budget {
             let oldest = |map: &HashMap<TileKey, Entry<T>>| {
                 map.iter()
-                    .filter(|(k, _)| **k != keep)
+                    .filter(|(k, _)| Some(**k) != keep)
                     .min_by_key(|(_, e)| e.used)
                     .map(|(k, _)| *k)
             };
@@ -1170,13 +1208,75 @@ mod tests {
             height: px(600.0),
         };
         let content = rect(-100_000.0, -100_000.0, 200_000.0, 200_000.0);
-        let level = fitting_level(view, 0.25, 0, 2.0, content);
+        let level = fitting_level(view, 0.25, 0, 2.0, content, TILE_BUDGET_BYTES);
         assert!(level < 0);
         let tiles = visible_tiles(view, (0.0, 0.0), 0.25, level, 2.0, content);
         let tile_bytes = (TILE_PX * TILE_PX * 4) as usize;
         assert!(tiles.len() * tile_bytes <= 32 << 20);
         // A level that already fits is kept.
-        assert_eq!(fitting_level(view, 1.0, 0, 2.0, content), 0);
+        assert_eq!(
+            fitting_level(view, 1.0, 0, 2.0, content, TILE_BUDGET_BYTES),
+            0
+        );
+    }
+
+    #[test]
+    fn fitting_level_keeps_exact_level_for_retina_windows() {
+        let content = rect(-100_000.0, -100_000.0, 200_000.0, 200_000.0);
+        for (w, h) in [(1200.0, 800.0), (3456.0, 2234.0)] {
+            let view = Size::<Points> {
+                width: px(w),
+                height: px(h),
+            };
+            let budget = budget_for(view, 2.0);
+            // At the level's own scale, and at the smallest zoom that
+            // rounds to it (most tiles).
+            for (zoom, level) in [(1.0, 0), (2f32.powf(-0.249), 0), (2.0, 2), (0.71, -1)] {
+                assert_eq!(
+                    fitting_level(view, zoom, level, 2.0, content, budget),
+                    level,
+                    "{w} x {h} at zoom {zoom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn budget_follows_view() {
+        let view = |w: f32, h: f32| Size::<Points> {
+            width: px(w),
+            height: px(h),
+        };
+        // A small view keeps the floor.
+        assert_eq!(budget_for(view(300.0, 200.0), 1.0), TILE_BUDGET_BYTES);
+        // Three times the visible set with its margin.
+        let small = budget_for(view(1200.0, 800.0), 2.0);
+        assert!(small > TILE_BUDGET_BYTES, "{small}");
+        let tiles = visible_tiles(
+            view(1200.0, 800.0),
+            (0.0, 0.0),
+            1.0,
+            0,
+            2.0,
+            rect(-1e5, -1e5, 2e5, 2e5),
+        );
+        assert!(small >= 3 * tiles.len() * TILE_BYTES);
+        // Larger with the view and the pixel ratio, up to the cap.
+        assert!(budget_for(view(2400.0, 1600.0), 2.0) > small);
+        assert!(budget_for(view(1200.0, 800.0), 3.0) > small);
+        assert_eq!(budget_for(view(3456.0, 2234.0), 2.0), TILE_BUDGET_MAX_BYTES);
+        assert_eq!(budget_for(view(1e6, 1e6), 2.0), TILE_BUDGET_MAX_BYTES);
+        // Nonsense keeps the floor.
+        assert_eq!(budget_for(view(f32::NAN, 800.0), 2.0), TILE_BUDGET_BYTES);
+        assert_eq!(budget_for(view(1200.0, 800.0), 0.0), TILE_BUDGET_BYTES);
+        // A lower budget evicts down to it.
+        let mut cache = TileCache::<u32>::new(4 * TILE_BYTES);
+        for col in 0..4 {
+            cache.insert(cache.epoch(), key(0, col, 0), col as u32, TILE_BYTES);
+        }
+        cache.set_budget(2 * TILE_BYTES);
+        let keys: Vec<_> = (0..4).map(|col| key(0, col, 0)).collect();
+        assert_eq!(cache.plan(&keys).missing.len(), 2);
     }
 
     #[test]

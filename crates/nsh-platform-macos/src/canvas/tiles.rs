@@ -42,8 +42,8 @@ use nsh_core::{
         CanvasOp, Drawing, Num,
         tiles::{
             MIN_TILED_OPS, PaintIndex, PanZoom, SETTLE_MS, TILE_BUDGET_BYTES, TILE_PX, TileCache,
-            TileKey, content_bounds, fitting_level, level_for, tile_cull_rect, tile_transform,
-            tiles_enabled, visible_tiles,
+            TileKey, budget_for, content_bounds, fitting_level, level_for, tile_cull_rect,
+            tile_transform, tiles_enabled, visible_tiles,
         },
     },
     geometry::{Bounds, Point, Points, Size, size},
@@ -93,6 +93,9 @@ pub(super) struct TiledCanvas {
     pz: PanZoom,
     generation: u64,
     cache: TileCache<CFRetained<CGImage>>,
+    /// The cache's budget: it follows the view's size and pixel ratio
+    /// ([`budget_for`]).
+    budget: usize,
     /// What the content paints, in content points.
     content: Bounds<Points>,
     /// The slot values the tiles show: those other than the pan's and the
@@ -136,6 +139,7 @@ impl TiledCanvas {
             pz,
             generation: 0,
             cache: TileCache::new(TILE_BUDGET_BYTES),
+            budget: TILE_BUDGET_BYTES,
             content: everywhere(),
             shown_args: Vec::new(),
             args_changed: false,
@@ -524,7 +528,15 @@ impl CanvasState {
             }
         }
         let points = size(Points(view.width as f32), Points(view.height as f32));
-        let level = fitting_level(points, zoom, level, pixel_ratio, t.content);
+        // A view not laid out yet (or hidden) keeps the tiles it had.
+        if view.width > 0.0 && view.height > 0.0 && pixel_ratio > 0.0 {
+            let budget = budget_for(points, pixel_ratio);
+            if budget != t.budget {
+                t.budget = budget;
+                t.cache.set_budget(budget);
+            }
+        }
+        let level = fitting_level(points, zoom, level, pixel_ratio, t.content, t.budget);
         let visible = if view.width > 0.0 && view.height > 0.0 && pixel_ratio > 0.0 {
             visible_tiles(points, pan, zoom, level, pixel_ratio, t.content)
         } else {
@@ -1306,6 +1318,78 @@ mod tests {
     }
 
     #[test]
+    fn culled_text_matches_full_replay_at_any_baseline() {
+        use nsh_core::{
+            canvas::{CanvasFont, CanvasTextAlign, CanvasTextBaseline},
+            geometry::px,
+        };
+        let c = Num::Const;
+        // Labels with ascenders, descenders and accents around the seams of
+        // 128-point tiles (zoom 1 at pixel ratio 2), in each baseline.
+        let mut ops = vec![
+            CanvasOp::Save,
+            CanvasOp::Translate(Num::Slot(0), Num::Slot(1)),
+            CanvasOp::Scale(Num::Slot(2), Num::Slot(2)),
+            CanvasOp::FillStyle(Paint::Color(Color(0x202020ff))),
+        ];
+        let baselines = [
+            CanvasTextBaseline::Top,
+            CanvasTextBaseline::Bottom,
+            CanvasTextBaseline::Middle,
+            CanvasTextBaseline::Hanging,
+            CanvasTextBaseline::Ideographic,
+        ];
+        let aligns = [
+            CanvasTextAlign::Left,
+            CanvasTextAlign::Right,
+            CanvasTextAlign::Center,
+        ];
+        for i in 0..600usize {
+            if i % 40 == 0 {
+                ops.push(CanvasOp::Font(CanvasFont {
+                    size: px([18.0, 31.0, 44.0][i / 40 % 3]),
+                    italic: i / 40 % 2 == 1,
+                    ..CanvasFont::default()
+                }));
+                ops.push(CanvasOp::TextBaseline(baselines[i / 40 % 5]));
+                ops.push(CanvasOp::TextAlign(aligns[i / 120 % 3]));
+            }
+            let seam = |k: usize| (k % 6) as f32 * 128.0 + (k % 7) as f32 * 3.0 - 9.0;
+            ops.push(CanvasOp::FillText {
+                text: "ÅgyjQ|Éf".into(),
+                x: c(seam(i)),
+                y: c(seam(i / 6)),
+                max_width: None,
+            });
+        }
+        ops.push(CanvasOp::Restore);
+        let mut canvas = CanvasState::default();
+        canvas.set_drawing(Arc::new(Drawing {
+            ops,
+            ..Drawing::default()
+        }));
+        canvas.set_args(&args(20.0, 10.0, 1.0), None);
+        let now = Instant::now();
+        let mut tiles = 0;
+        loop {
+            let frame = canvas.tile_frame(VIEW, SCALE, now).unwrap();
+            if frame.jobs.is_empty() {
+                break;
+            }
+            for job in frame.jobs {
+                let (culled, some) = tile_pixels(&job, true);
+                let (whole, all) = tile_pixels(&job, false);
+                assert!(some < all, "tile {:?} culls", job.key);
+                let worst = worst(&culled, &whole);
+                assert!(worst <= 1, "tile {:?} differs by {worst}/255", job.key);
+                tiles += 1;
+                canvas.tile_done(job.run());
+            }
+        }
+        assert!(tiles >= 12, "{tiles} tiles");
+    }
+
+    #[test]
     fn tile_replays_only_nearby_paints() {
         let mut canvas = tree(10_000, 8000, 6000);
         canvas.set_args(&args(-2000.0, -1500.0, 1.0), None);
@@ -1359,6 +1443,24 @@ mod tests {
                 start.elapsed(),
                 busy / tiles,
                 max_jobs(),
+            );
+        }
+    }
+
+    #[test]
+    fn a_retina_window_is_tiled_at_its_zooms_level() {
+        for view in [CGSize::new(1200.0, 800.0), CGSize::new(3456.0, 2234.0)] {
+            let mut canvas = tree(9000, 6000, 4000);
+            canvas.set_args(&args(-1500.0, -1000.0, 1.0), None);
+            let frame = canvas.tile_frame(view, 2.0, Instant::now()).unwrap();
+            assert_eq!(frame.composite.level, 0, "{view:?}");
+            let t = canvas.tiled.as_deref().unwrap();
+            assert_eq!(
+                t.budget,
+                budget_for(
+                    size(Points(view.width as f32), Points(view.height as f32)),
+                    2.0
+                )
             );
         }
     }

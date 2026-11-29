@@ -200,6 +200,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   operation, are in every tile), with image parts and text lines kept from tile to tile in a pool of caches.
   `Replay` saves the context's graphics state for a `save` only once a clip follows in it: only clips change that
   state for later operations, and thousands of saves contend between the tile jobs.
+  The tile budget follows the view (`budget_for`: three times the visible tiles at the zoom's level, 64 to 512 MiB), so
+  a Retina window's tiles are rasterized at the zoom's own level; only a view too large for the cap shows a coarser one.
   `NSH_CANVAS_TILES=0` turns tiles off; shorter drawings keep the `PAN_MARGIN` layer that moves with the pan.
 - **Canvas text is laid out once** (`canvas/lines.rs`): a canvas keeps the `CTLine` of each text and font it
   draws, and the fonts, as Windows and Linux keep their DirectWrite / Pango layouts. The line takes its color from
