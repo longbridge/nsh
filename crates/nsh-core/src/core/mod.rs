@@ -6271,10 +6271,11 @@ impl<M: TextEngine> Core<M> {
         match prop {
             Prop::Source(source) => {
                 if let Some(image) = node.image.as_mut() {
-                    let size = source.as_ref().and_then(|s| s.size);
                     // A `data:` URI is decoded here, once, not by every
                     // platform at every load.
-                    image.source = source.map(ImageSource::inline);
+                    let source = source.map(ImageSource::inline);
+                    let size = source.as_ref().and_then(ImageSource::natural_size);
+                    image.source = source;
                     flags |= dirty::IMAGE;
                     let layout = node.layout.expect("image layout");
                     if let Some(LeafContext::Image(natural)) =
@@ -12149,19 +12150,55 @@ fn content_box(l: &taffy::Layout) -> Bounds<Points> {
     )
 }
 
+/// An image's minimum and maximum content-box sizes ([`image_size`]).
+#[derive(Default)]
+struct ImageLimits {
+    min: taffy::Size<Option<f32>>,
+    max: taffy::Size<Option<f32>>,
+}
+
+impl ImageLimits {
+    fn width(&self, w: f32) -> f32 {
+        clamp_side(w, self.min.width, self.max.width)
+    }
+
+    fn height(&self, h: f32) -> f32 {
+        clamp_side(h, self.min.height, self.max.height)
+    }
+}
+
+fn clamp_side(v: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    let v = max.map_or(v, |max| v.min(max));
+    min.map_or(v, |min| v.max(min))
+}
+
 /// Size of an image with a known natural size: fill a known dimension and
-/// keep the aspect ratio for the other.
-fn image_size(natural: Size<Points>, w: Option<f32>, h: Option<f32>) -> taffy::Size<f32> {
+/// keep the aspect ratio for the other, within `limits`.
+fn image_size(
+    natural: Size<Points>,
+    w: Option<f32>,
+    h: Option<f32>,
+    limits: &ImageLimits,
+) -> taffy::Size<f32> {
     let ratio = if natural.height > Points::ZERO {
         natural.width / natural.height
     } else {
         1.0
     };
     let (width, height) = match (w, h) {
-        (Some(w), None) => (w, w / ratio),
-        (None, Some(h)) => (h * ratio, h),
+        (Some(w), None) => (w, limits.height(w / ratio)),
+        (None, Some(h)) => (limits.width(h * ratio), h),
         (Some(w), Some(h)) => (w, h),
-        (None, None) => (natural.width.0, natural.height.0),
+        (None, None) => {
+            let width = limits.width(natural.width.0);
+            let height = width / ratio;
+            let clamped = limits.height(height);
+            if clamped == height {
+                (width, height)
+            } else {
+                (limits.width(clamped * ratio), clamped)
+            }
+        }
     };
     taffy::Size { width, height }
 }
@@ -12521,6 +12558,37 @@ fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    // An image with a natural size keeps its aspect ratio within its
+    // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
+    // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
+    // clamps the measured size afterwards, one axis at a time.
+    let image_limits = match &cx {
+        Some(LeafContext::Image(Some(_))) => {
+            let parent = input.parent_size;
+            let content = |v: Option<f32>, inset: f32| {
+                v.map(|v| match style.box_sizing {
+                    taffy::BoxSizing::BorderBox => (v - inset).max(0.0),
+                    taffy::BoxSizing::ContentBox => v,
+                })
+            };
+            let inset = (style.padding.resolve_or_zero(parent.width, |_, _| 0.0)
+                + style.border.resolve_or_zero(parent.width, |_, _| 0.0))
+            .sum_axes();
+            let min: taffy::Size<Option<f32>> = style.min_size.maybe_resolve(parent, |_, _| 0.0);
+            let max: taffy::Size<Option<f32>> = style.max_size.maybe_resolve(parent, |_, _| 0.0);
+            ImageLimits {
+                min: taffy::Size {
+                    width: content(min.width, inset.width),
+                    height: content(min.height, inset.height),
+                },
+                max: taffy::Size {
+                    width: content(max.width, inset.width),
+                    height: content(max.height, inset.height),
+                },
+            }
+        }
+        _ => ImageLimits::default(),
+    };
     let mut output = taffy::compute_leaf_layout(
         input,
         style,
@@ -12540,6 +12608,9 @@ fn measure_leaf_size<M: TextEngine>(
                 width: available.width.map_definite_value(|w| w.max(0.0)),
                 height: available.height.map_definite_value(|h| h.max(0.0)),
             };
+            if let Some(LeafContext::Image(Some(natural))) = cx {
+                return image_size(*natural, known.width, known.height, &image_limits);
+            }
             measure_content(engine, cache, cx, known, available, input_max_height)
         },
     );
@@ -12612,7 +12683,9 @@ fn measure_content<M: TextEngine>(
                 }),
             }
         }
-        Some(LeafContext::Image(Some(natural))) => image_size(*natural, known.width, known.height),
+        Some(LeafContext::Image(Some(natural))) => {
+            image_size(*natural, known.width, known.height, &ImageLimits::default())
+        }
         Some(LeafContext::Native(Some(own))) => taffy::Size {
             width: known.width.unwrap_or(own.width.0),
             height: known.height.unwrap_or(own.height.0),

@@ -58649,3 +58649,69 @@ fn bench_measure_list_row() {
     c.commit();
     run(&c, "in-flight");
 }
+
+/// A `data:` image with no size in its style lays out at its own size, as an
+/// asset does: the bytes are in hand, so their header gives the size. One
+/// side set keeps the aspect ratio. (Native platforms had laid it out at
+/// nothing; Omamail #545.)
+#[test]
+fn data_image_uses_the_size_in_its_bytes() {
+    // A 60×30 PNG's header, percent-encoded into a `data:` URI.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(60u32.to_be_bytes());
+    png.extend(30u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let uri: String = std::iter::once("data:image/png,".to_owned())
+        .chain(png.iter().map(|b| format!("%{b:02X}")))
+        .collect();
+    let source = || {
+        Prop::Source(Some(ImageSource {
+            uri: uri.as_str().into(),
+            ..ImageSource::default()
+        }))
+    };
+    let mut c = core();
+    let mut ops = Vec::new();
+    // Unsized; a width; a max width narrower than the image; stretched to
+    // the column (320 points) within a max width.
+    for (id, align, side) in [
+        (2, "flex-start", None),
+        (3, "flex-start", Some(("width", 120.0))),
+        (4, "flex-start", Some(("maxWidth", 40.0))),
+        (5, "stretch", Some(("maxWidth", 100.0))),
+    ] {
+        ops.push(Op::Create {
+            id,
+            tag: Tag::Image,
+        });
+        let mut style = vec![("alignSelf", StyleValue::Str(align))];
+        if let Some((prop, value)) = side {
+            style.push((prop, StyleValue::Number(value)));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::SetProp { id, prop: source() });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, 2).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((60.0, 30.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 3).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((120.0, 60.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 4).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((40.0, 20.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 50.0))
+    );
+}

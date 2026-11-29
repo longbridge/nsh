@@ -35,6 +35,8 @@ mod gpu_view;
 #[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
+mod image_natural_size;
+#[cfg(target_os = "macos")]
 mod image_placeholder;
 #[cfg(target_os = "macos")]
 mod ime;
@@ -209,6 +211,8 @@ fn main() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
                 input_focus::run();
+            } else if std::env::var_os("NSH_IMAGE_NATURAL_SIZE_CHECK_ONLY").is_some() {
+                image_natural_size::run();
             } else if std::env::var_os("NSH_IMAGE_PLACEHOLDER_CHECK_ONLY").is_some() {
                 image_placeholder::run();
             } else if std::env::var_os("NSH_INPUT_CLIP_CHECK_ONLY").is_some() {
@@ -317,6 +321,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 input_clip::run();
+                image_natural_size::run();
                 image_placeholder::run();
                 fitting_input::run();
                 input_focus::run();
