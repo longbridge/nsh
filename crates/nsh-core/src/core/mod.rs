@@ -4179,7 +4179,7 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
             // Platforms count the scrolls they applied; lists count theirs.
-            if let Command::ScrollTo { x, y, .. } = command
+            if let Command::ScrollTo { x, y, animated } = command
                 && self.nodes[key as usize].kind == Kind::Scroll
             {
                 let horizontal = self.nodes[key as usize]
@@ -4187,7 +4187,13 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .is_some_and(|s| s.horizontal);
                 let to = if horizontal { x.0 } else { y.0 };
-                self.scroll_issued(key, PendingScroll::To(to));
+                self.scroll_issued(
+                    key,
+                    PendingScroll::To {
+                        offset: to,
+                        animated,
+                    },
+                );
                 if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
                 }
@@ -4738,6 +4744,7 @@ impl<M: TextEngine> Core<M> {
             self.inherited_text_style(key).inherit(&node.text_style),
             node.paragraph.font_multiplier(self.font_scale),
         );
+        text.paragraph_strut = Some(style);
         if multiline {
             text.push(&broken_runs(content), style);
         } else {
@@ -9222,7 +9229,9 @@ impl<M: TextEngine> Core<M> {
             .map(|align| (align, node.text_style.text_align_physical))
             .or_else(|| self.inherited_text_align(key))
             .unwrap_or_default();
+        let base = inherited.inherit(&node.text_style);
         let mut text = AttributedText {
+            paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
@@ -9240,7 +9249,6 @@ impl<M: TextEngine> Core<M> {
                 .or(highlight),
             ..AttributedText::default()
         };
-        let base = inherited.inherit(&node.text_style);
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
@@ -9258,6 +9266,9 @@ impl<M: TextEngine> Core<M> {
         } = parts;
         self.hide_attachments(key, false);
         if multiplier != 1.0 {
+            if let Some(strut) = &mut text.paragraph_strut {
+                *strut = scaled(*strut, multiplier);
+            }
             for span in &mut text.spans {
                 span.style = scaled(span.style, multiplier);
             }
@@ -11464,7 +11475,7 @@ impl<M: TextEngine> Core<M> {
                 outer_to = Some((o.start + offset, animated));
                 continue;
             }
-            scrolls_to.push(offset);
+            scrolls_to.push((offset, animated));
             let (x, y) = if horizontal {
                 (Points(offset), Points::ZERO)
             } else {
@@ -11487,7 +11498,7 @@ impl<M: TextEngine> Core<M> {
         if let (Some(offset), Some(o)) = (retarget, &outer) {
             outer_to = Some((o.start + offset, true));
         } else if let Some(offset) = retarget {
-            scrolls_to.push(offset);
+            scrolls_to.push((offset, true));
             let (x, y) = if horizontal {
                 (Points(offset), Points::ZERO)
             } else {
@@ -11797,8 +11808,8 @@ impl<M: TextEngine> Core<M> {
         if anchor != 0.0 {
             list.issue_scroll_by(anchor);
         }
-        for offset in scrolls_to {
-            list.issue_scroll_to(offset);
+        for (offset, animated) in scrolls_to {
+            list.issue_scroll_to(offset, animated);
         }
         let scroll_by = (anchor != 0.0).then(|| {
             let (dx, dy) = if horizontal {
@@ -12206,6 +12217,10 @@ fn fitted<M: TextEngine>(
 ) -> AttributedText {
     let scaled = |scale: f32| {
         let mut t = text.clone();
+        if let Some(strut) = &mut t.paragraph_strut {
+            strut.font_size *= scale;
+            strut.line_height *= scale;
+        }
         for span in &mut t.spans {
             span.style.font_size *= scale;
             span.style.line_height *= scale;
