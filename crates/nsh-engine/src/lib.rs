@@ -4977,8 +4977,13 @@ mod tests {
         let root = std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                    .join(".cache/nsh-benchs-test-tmp")
+                // Windows names the home `USERPROFILE`.
+                std::path::PathBuf::from(
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .expect("HOME or USERPROFILE"),
+                )
+                .join(".cache/nsh-benchs-test-tmp")
             });
         assert!(root.is_absolute() && !root.starts_with("/tmp"));
         let directory = root.join(format!("nsh-bundle-anchors-{}", std::process::id()));
