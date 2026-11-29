@@ -56,6 +56,7 @@ pub(crate) fn sink_edit(old: &str, caret: usize, new: &str) -> SinkEdit {
 /// No guess, as [`sink_edit`] has to make from the texts alone: "hello"
 /// to "helo" reads the same whichever "l" went, and read from the start
 /// it is the one after the caret.
+#[cfg(any(feature = "rich-editor", test))]
 pub(crate) fn exact_deletion(
     old: &str,
     caret: usize,
