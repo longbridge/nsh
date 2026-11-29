@@ -1424,30 +1424,34 @@ impl Items {
         });
     }
 
-    /// Binds the keys that move the focus into the menu's items while
-    /// `active` and none of them has it (a menu the pointer opened), as
-    /// the desktops' menus take them: Down and Home focus the first
-    /// enabled item, Up and End the last, Page Down and Page Up a page
-    /// from either end; from the item the pointer is on when its focus is
-    /// still on its way. Once an item has the focus, its own keys take
-    /// over. While the keyboard focus is outside the menu (`outside`) they
-    /// fire even though a text input edits: the pointer opens a menu over
-    /// a field that keeps editing, and the open menu takes its arrows, not
-    /// the field's caret. While it is in the menu, a field of the menu's
-    /// own (a filter) keeps them.
+    /// Binds the keys that move the focus into the items of level
+    /// `level` (the menu's, or the submenu a sheet shows) while `active`
+    /// and none of them has it (a menu the pointer opened), as the
+    /// desktops' menus take them: Down and Home focus the first enabled
+    /// item, Up and End the last, Page Down and Page Up a page from either
+    /// end; from the item the pointer is on when its focus is still on its
+    /// way. Once an item has the focus, its own keys take over. While the
+    /// keyboard focus is outside the menu (`outside`) they fire even
+    /// though a text input edits: the pointer opens a menu over a field
+    /// that keeps editing, and the open menu takes its arrows, not the
+    /// field's caret. While it is in the menu, a field of the menu's own
+    /// (a filter) keeps them.
     fn bind_entry_keys(
         &self,
         active: impl Fn() -> bool + Clone + 'static,
         outside: impl Fn() -> bool + Clone + 'static,
+        level: impl Fn() -> u32 + Clone + 'static,
     ) {
-        let enter = |items: Items| {
+        let enter = |items: Items, level: Rc<dyn Fn() -> u32>| {
             move |step| {
+                let level = level.clone();
                 items.in_turn(move |items| match items.moved_to() {
                     Some(key) => items.step(key, step),
-                    None => items.step_in(0, None, step),
+                    None => items.step_in(level(), None, step),
                 })
             }
         };
+        let level: Rc<dyn Fn() -> u32> = Rc::new(level);
         let current = self.focused;
         for (when, wanted) in [(When::NotEditing, false), (When::Always, true)] {
             let (active, outside) = (active.clone(), outside.clone());
@@ -1455,7 +1459,7 @@ impl Items {
                 move || active() && current.get().is_none() && outside() == wanted,
                 when,
                 ITEM_KEYS,
-                enter(self.clone()),
+                enter(self.clone(), level.clone()),
             );
         }
     }
@@ -1657,19 +1661,37 @@ fn surface(
     };
     let presence = PopupPresence::new(move || !sheet && open.get(), parts.looks());
     let items = Items::new(keyed);
-    // A popup opened with no item focused (by the pointer) takes the
-    // arrows, Home and End as well.
-    if !sheet {
-        // Whether the keyboard focus is in the popup: a field of the menu's
-        // own (a filter) keeps its arrows; one outside it (the field the
-        // pointer left editing) does not.
+    // A sheet comes in and goes with its motion; a popup with the app's
+    // transitions between its looks.
+    let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
+    // The sheet's panel, as `presence.popup()` is the popup.
+    let panel_ref = element_ref();
+    // A menu opened with no item focused (by the pointer, a tap) takes the
+    // arrows, Home and End as well: a popup's, and a sheet's with a
+    // hardware keyboard (an iPhone's, an Android tablet's), whose keys
+    // act on the level it shows, as a select's sheet takes them.
+    {
+        // Whether the keyboard focus is in the popup or sheet: a field of
+        // the menu's own (a filter) keeps its arrows; one outside it (the
+        // field the pointer left editing) does not.
+        let surface_ref = if sheet { panel_ref } else { presence.popup() };
         let inside = signal(false);
-        presence.popup().on_focus_in(move || inside.set(true));
-        presence.popup().on_focus_out(move || inside.set(false));
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
-            move || presence.mounted() && open.get(),
+            move || {
+                open.get()
+                    && if sheet {
+                        motion.shown.get()
+                    } else {
+                        presence.mounted()
+                    }
+            },
             move || !inside.get(),
+            move || path.with(|p| p.last().copied().unwrap_or(0)),
         );
+    }
+    if !sheet {
         // Letters and digits move the focus by typeahead in the level the
         // keys are in, as the desktops' menus do; a text field in the menu
         // keeps them. Each opening starts again.
@@ -1742,9 +1764,6 @@ fn surface(
             None => dismiss(OpenChangeReason::Cancel),
         }
     };
-    // A sheet comes in and goes with its motion; a popup with the app's
-    // transitions between its looks.
-    let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The keyboard focus in a trigger's popup as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
@@ -1834,6 +1853,7 @@ fn surface(
                     .bottom(move || Length::from(keyboard_lift()))
                     .max_h(bottom_panel_max_height)
                     .role(AccessibilityRole::Menu)
+                    .element_ref(&panel_ref)
                     .app_class(parts.popup_class)
                     .inline_style(parts.popup_style)
                     .bind_translate_y(&motion.y)
