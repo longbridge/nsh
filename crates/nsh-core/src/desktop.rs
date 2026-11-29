@@ -1051,30 +1051,27 @@ impl MenuItem {
     }
 
     /// The index in `items` (a menu bar's top-level items) of its Window
-    /// menu: the first submenu holding a window role (`Minimize`, `Zoom`,
-    /// `ToggleFullScreen` or `Close`), at any depth. macOS lists the app's
-    /// open windows at its end.
+    /// menu: the first submenu holding a window role (`Minimize`, `Zoom` or
+    /// `Close`), at any depth; failing that, the first holding
+    /// `ToggleFullScreen`, which macOS menus usually put under View. macOS
+    /// lists the app's open windows at its end.
     #[doc(hidden)]
     pub fn window_menu(items: &[MenuItem]) -> Option<usize> {
-        fn has_window_role(items: &[MenuItem]) -> bool {
+        fn has_role(items: &[MenuItem], role: &impl Fn(MenuRole) -> bool) -> bool {
             items.iter().any(|item| match item {
-                MenuItem::Action(action) => matches!(
-                    action.role,
-                    Some(
-                        MenuRole::Minimize
-                            | MenuRole::Zoom
-                            | MenuRole::ToggleFullScreen
-                            | MenuRole::Close
-                    )
-                ),
-                MenuItem::Submenu { items, .. } => has_window_role(items),
+                MenuItem::Action(action) => action.role.is_some_and(role),
+                MenuItem::Submenu { items, .. } => has_role(items, role),
                 MenuItem::Separator => false,
             })
         }
-        items.iter().position(|item| match item {
-            MenuItem::Submenu { items, .. } => has_window_role(items),
-            _ => false,
-        })
+        let first = |role: &dyn Fn(MenuRole) -> bool| {
+            items.iter().position(|item| match item {
+                MenuItem::Submenu { items, .. } => has_role(items, &role),
+                _ => false,
+            })
+        };
+        first(&|r| matches!(r, MenuRole::Minimize | MenuRole::Zoom | MenuRole::Close))
+            .or_else(|| first(&|r| r == MenuRole::ToggleFullScreen))
     }
 
     /// Calls `f` with the icon of every item of `items`, submenus' too.
@@ -1417,6 +1414,19 @@ mod tests {
             MenuItem::window_menu(&[action(Some(MenuRole::Close))]),
             None
         );
+        // Full screen under an earlier View menu: Window is still the one with
+        // Minimize or Close.
+        let view_then_window = vec![
+            sub(vec![action(Some(MenuRole::Copy))]),
+            sub(vec![action(None), action(Some(MenuRole::ToggleFullScreen))]),
+            sub(vec![
+                action(Some(MenuRole::Minimize)),
+                action(Some(MenuRole::Close)),
+            ]),
+        ];
+        assert_eq!(MenuItem::window_menu(&view_then_window), Some(2));
+        // With no other window role, the menu holding full screen.
+        assert_eq!(MenuItem::window_menu(&view_then_window[..2]), Some(1));
     }
 
     #[test]
