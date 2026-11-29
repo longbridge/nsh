@@ -306,6 +306,35 @@ pub(crate) fn ui_family_for(system: &TextSystem) -> SharedString {
 /// again.
 static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The current [`FONT_GENERATION`]: a font resolved at another one may
+/// name a family that is now registered.
+pub(crate) fn font_generation() -> u64 {
+    FONT_GENERATION.load(Ordering::Acquire)
+}
+
+/// The GPUI font `style` is set in, as text views resolve it: the first
+/// family of its `fontFamily` list the system has, the others it has as
+/// fallbacks (canvas text and inputs, which must measure as text views
+/// do). Resolved by an engine this thread keeps over `system`, which
+/// caches each style's font.
+pub(crate) fn resolved_font(system: &Arc<TextSystem>, style: &ResolvedTextStyle) -> Font {
+    thread_local! {
+        /// A text engine over the app's text system, for its font choice.
+        static ENGINE: RefCell<Option<(usize, GpuiTextEngine)>> = const { RefCell::new(None) };
+    }
+    let key = Arc::as_ptr(system) as usize;
+    ENGINE.with_borrow_mut(|engine| {
+        let engine = match engine {
+            Some((k, engine)) if *k == key => engine,
+            _ => {
+                let made = GpuiTextEngine::new(system.clone(), ui_family());
+                &mut engine.insert((key, made)).1
+            }
+        };
+        engine.font(style)
+    })
+}
+
 /// Fonts registered so far: the text system they went to, a hash of their
 /// data and their family names (a family a platform does not list yet
 /// still resolves).
@@ -468,8 +497,7 @@ impl GpuiTextEngine {
         fonts
     }
 
-    /// The GPUI font `style` is set in (canvas text, which must measure as
-    /// `measureText` does).
+    /// The GPUI font `style` is set in (see [`resolved_font`]).
     pub(crate) fn font(&self, style: &ResolvedTextStyle) -> Font {
         self.face(style).font.clone()
     }
@@ -3268,7 +3296,7 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::OnceLock;
 
     use super::*;
@@ -3292,7 +3320,7 @@ mod tests {
         fn flush(&self) {}
     }
 
-    fn system() -> Arc<TextSystem> {
+    pub(crate) fn system() -> Arc<TextSystem> {
         static LOGGER: TestLogger = TestLogger;
         if log::set_logger(&LOGGER).is_ok() {
             log::set_max_level(log::LevelFilter::Info);
@@ -3334,7 +3362,7 @@ mod tests {
     /// list none (DirectWrite enumerates no fonts in their session), and
     /// every font then resolves to GPUI's fallback, so weights and
     /// registered fonts cannot be told apart there.
-    fn lists_fonts() -> bool {
+    pub(crate) fn lists_fonts() -> bool {
         !system().all_font_names().is_empty()
     }
 
