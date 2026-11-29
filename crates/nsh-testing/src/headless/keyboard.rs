@@ -639,10 +639,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 }
 
