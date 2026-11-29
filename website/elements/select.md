@@ -23,9 +23,10 @@ sections, the highlighted row and what screen readers hear. The look is the app'
 the list, the rows, the sections' headers and the search field, or draws the rows itself.
 
 ```tsx tabs
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";
+import chevronDown from "./icons/chevron-down.svg"; // Lucide chevron-down
 
 const FRUITS = [
   { value: "apple", title: "Apple" },
@@ -51,7 +52,7 @@ function App() {
       trigger={
         <View class="h-9 w-48 flex-row items-center justify-between rounded-md border border-input px-3 hover:bg-accent active:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
           <Text class={fruit() ? "text-foreground" : "text-muted-foreground"}>{title() ?? "Pick a fruit"}</Text>
-          <Text class="text-muted-foreground">▾</Text>
+          <Image src={chevronDown} class="size-4 tint-muted-foreground" />
         </View>
       }
     />
@@ -68,6 +69,9 @@ mount(() => (
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, select, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-down, in the crate's assets/icons.
+const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
 
 const FRUITS: [(&str, &str); 5] = [
     ("apple", "Apple"),
@@ -121,7 +125,11 @@ fn fruit_select() -> impl IntoElement {
                 .border_color(move || theme().input)
                 .hover(|s| s.bg(move || theme().accent))
                 .child(text(title))
-                .child(text("▾").text_color(move || theme().muted_foreground)),
+                .child(
+                    image(CHEVRON_DOWN)
+                        .size(px(16.0))
+                        .tint_color(move || theme().muted_foreground),
+                ),
         )
         .render_item(|item: &SelectEntry| {
             view()
