@@ -154,6 +154,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
+  whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
+  sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
+  input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
+  there (`exact_deletion`).
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition

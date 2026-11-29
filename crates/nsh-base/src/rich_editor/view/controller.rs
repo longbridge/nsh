@@ -13,6 +13,7 @@ use std::{
 };
 
 use nsh_core::{
+    EventPayload, PayloadValue,
     keymap::{Modifiers, When},
     platform::Os,
     prelude::*,
@@ -46,7 +47,7 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
     },
-    sink_text::{common_prefix, sink_edit, utf16_to_byte},
+    sink_text::{common_prefix, exact_deletion, sink_edit, utf16_to_byte},
 };
 
 /// The sink is emptied once it holds this many bytes (and no composition
@@ -189,6 +190,11 @@ struct Sink {
     /// The sink's edit is being applied on iOS: the keys it makes leave the
     /// sink as the platform holds it, checked once they ran.
     editing: bool,
+    /// The range of its text (UTF-16) the platform said it is about to
+    /// delete, read with the text it reports next (`sink_edited`): iOS
+    /// says where each deletion is, which the text after it cannot (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    deletion: Option<(usize, usize)>,
 }
 
 impl Sink {
@@ -983,45 +989,60 @@ impl Rv {
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
         let holds_context = sink_holds_context();
-        let (edit, composed) = {
+        let (edit, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
             // What the sink was set to when emptied: nothing, or on iOS the
             // text before the caret.
             let set = std::mem::take(&mut sink.text);
-            let (base, caret) = match sink.emptied.take() {
-                // The platform dropped the value set: the text still extends
-                // what it last reported, at least as far as it extends the
-                // value set (read against the value set, the edit would have
-                // typed again the text the platform held). A text equal to
-                // what it held was typed again into the emptied sink:
-                // platforms report each edit, so an edit to the text the
-                // platform kept would show. Linux reports the edits made
-                // before it is idle as one: there, the text deleted and typed
-                // again before the empty value arrives reads the same, and is
-                // inserted a second time.
-                Some(old)
-                    if text != old
-                        && text.starts_with(old.as_str())
-                        && old.len() >= common_prefix(&set, text) =>
-                {
-                    let len = old.len();
-                    (old, len)
-                }
-                Some(_) => {
-                    let len = set.len();
-                    (set, len)
-                }
-                None => {
-                    let caret = sink.caret.take().unwrap_or(set.len());
-                    (set, caret)
-                }
-            };
-            let edit = sink_edit(&base, caret, text);
-            sink.reported = None;
-            sink.text = text.to_owned();
-            sink.caret = (edit.caret < text.len()).then_some(edit.caret);
-            sink.editing = holds_context;
-            (edit, sink.composition.is_some())
+            // Where the editor's caret stands in what was set: the end,
+            // unless the platform moved the sink's own caret since
+            // (`follow_sink_caret`, the keyboard's trackpad).
+            let set_caret = sink.caret.take().unwrap_or(set.len());
+            let emptied = sink.emptied.take();
+            // A deletion the platform said it makes, where it makes it: read
+            // against the text it held, the value set or, when it dropped
+            // that, the text it last reported.
+            let exact = sink.deletion.take().and_then(|range| {
+                exact_deletion(&set, set_caret, range, text).or_else(|| {
+                    let old = emptied.as_deref()?;
+                    exact_deletion(old, old.len(), range, text)
+                })
+            });
+            if let Some((edit, aligned)) = exact {
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), !aligned)
+            } else {
+                let (base, caret) = match emptied {
+                    // The platform dropped the value set: the text still extends
+                    // what it last reported, at least as far as it extends the
+                    // value set (read against the value set, the edit would have
+                    // typed again the text the platform held). A text equal to
+                    // what it held was typed again into the emptied sink:
+                    // platforms report each edit, so an edit to the text the
+                    // platform kept would show. Linux reports the edits made
+                    // before it is idle as one: there, the text deleted and typed
+                    // again before the empty value arrives reads the same, and is
+                    // inserted a second time.
+                    Some(old)
+                        if text != old
+                            && text.starts_with(old.as_str())
+                            && old.len() >= common_prefix(&set, text) =>
+                    {
+                        let len = old.len();
+                        (old, len)
+                    }
+                    Some(_) | None => (set, set_caret),
+                };
+                let edit = sink_edit(&base, caret, text);
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), false)
+            }
         };
         self.sink_value.set(text.to_owned());
         // Reported here, not in `text_input`: a soft keyboard's text reaches
@@ -1055,7 +1076,10 @@ impl Rv {
             // On iOS the platform's text stays while it still ends with the
             // caret's (setting it again would stop a held Delete), unless the
             // edit went elsewhere (an input rule, a new block).
-            sink.text.len() > SINK_LIMIT || holds_context && !sink.holds(&context)
+            // A deletion the platform made away from the editor's caret
+            // (the two had parted) was made at the caret, where it shows:
+            // the sink no longer holds what is before it.
+            astray || sink.text.len() > SINK_LIMIT || holds_context && !sink.holds(&context)
         };
         if refill {
             self.empty_sink();
@@ -1247,11 +1271,48 @@ impl Rv {
     }
 
     /// A key the sink reports itself (soft keyboards: Backspace in an
-    /// empty sink).
-    pub(crate) fn sink_key(&self, key: &str) {
+    /// empty sink), and on iOS where a deletion it is about to make goes
+    /// (`range`, UTF-16 in its text).
+    pub(crate) fn sink_key(&self, key: &str, range: Option<(usize, usize)>) {
         if key == "Backspace" && self.sink.borrow().text.is_empty() {
             self.key(&KeyEvent::new("Backspace"));
+            return;
         }
+        let mut sink = self.sink.borrow_mut();
+        // Where the platform is about to delete (iOS says): read with the
+        // text it reports next. Composing, the text is the composition's.
+        sink.deletion = match (key, range) {
+            ("Backspace", Some((start, end))) if start < end && !sink.composing => {
+                Some((start, end))
+            }
+            _ => None,
+        };
+    }
+
+    /// The sink's key press: its key, and where the platform says the edit
+    /// goes (`start`, `end`, UTF-16, on iOS).
+    pub(crate) fn sink_key_event(&self, payload: &EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let Some(PayloadValue::Str(key)) = field("key") else {
+            return;
+        };
+        let range = match (field("start"), field("end")) {
+            (Some(PayloadValue::Number(start)), Some(PayloadValue::Number(end)))
+                if *start >= 0.0 && *end >= *start =>
+            {
+                Some((*start as usize, *end as usize))
+            }
+            _ => None,
+        };
+        self.sink_key(key, range);
     }
 
     // Keys.

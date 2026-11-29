@@ -2180,7 +2180,10 @@ fn sink(rv: Rv) -> impl IntoElement {
         .on_composition_change(move |c: &Composition| {
             composition.composition_changed(c.composing, &c.text)
         })
-        .on_key_press(move |k: &str| key.sink_key(k))
+        // With where the edit goes, when the platform says (iOS).
+        .on(EventKind::KeyPress, move |p: &EventPayload| {
+            key.sink_key_event(p)
+        })
         .on_paste(move |p: &PasteEvent| paste.paste_event(p))
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
