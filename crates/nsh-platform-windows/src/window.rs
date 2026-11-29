@@ -1397,7 +1397,7 @@ fn handle(
     // The session ends (signing out, shutting down, the Restart Manager):
     // the surface's window, or an embedded one's root ([`observe_root`]).
     if data.window.is_none()
-        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam)
+        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam, lparam)
     {
         return Some(LRESULT(result));
     }

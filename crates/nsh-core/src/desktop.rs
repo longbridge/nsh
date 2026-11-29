@@ -115,9 +115,10 @@ impl ApplicationOptions {
     }
 }
 
-/// Additional sources of quit requests on standalone macOS apps. Both
-/// options default to false and require a quit request listener. Other
-/// platforms and embedded views keep their existing lifecycle.
+/// Additional sources of quit requests on standalone apps: `system` on
+/// macOS and Windows, `main_window_close` on macOS. Both options default to
+/// false and require a quit request listener. Other platforms and embedded
+/// views keep their existing lifecycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
 #[non_exhaustive]
 pub struct QuitRequestOptions {
@@ -1166,15 +1167,18 @@ pub enum DesktopCommand {
     /// platform reports them on the root ([`WindowEvent::QuitRequest`])
     /// instead, and the app sends [`DesktopCommand::Quit`] when it is
     /// ready. The system ending the app quits either way by default;
-    /// macOS can include it with [`DesktopCommand::SetQuitRequestOptions`].
+    /// macOS and Windows can include it with
+    /// [`DesktopCommand::SetQuitRequestOptions`].
     /// Sent when it changes; `true` until the first. On the
     /// web, while it is `false`, the user leaving the page is the request.
     SetQuitOnRequest(bool),
-    /// Sets the additional macOS quit request sources. Both default to
-    /// false. Other platforms ignore this command.
+    /// Sets the additional quit request sources (macOS; `system` on
+    /// Windows too). Both default to false. Other platforms ignore this
+    /// command.
     SetQuitRequestOptions(QuitRequestOptions),
-    /// Cancels a pending macOS quit request, including the system's
-    /// logout or shutdown. Nothing happens without a pending request.
+    /// Cancels a pending quit request on macOS and Windows, including the
+    /// system's logout or shutdown. Nothing happens without a pending
+    /// request.
     CancelQuitRequest,
     /// The application menu (macOS's menu bar, the window's menu bar on
     /// Windows and Linux; not shown there while the title bar is hidden,
