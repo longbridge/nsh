@@ -279,6 +279,8 @@ fn main() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
+            } else if std::env::var_os("NSH_WINDOW_HOVER_CHECK_ONLY").is_some() {
+                window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
                 nested_bounce::run();
             } else if std::env::var_os("NSH_PRESS_MOMENTUM_CHECK_ONLY").is_some() {

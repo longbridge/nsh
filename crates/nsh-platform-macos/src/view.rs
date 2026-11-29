@@ -873,17 +873,17 @@ define_class!(
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            self.pointer(event);
+            self.tracking_pointer(event);
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &NSEvent) {
-            self.pointer(event);
+            self.tracking_pointer(event);
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
-            self.pointer(event);
+            self.tracking_pointer(event);
         }
 
         /// Which end of the pen comes near the tablet (its eraser).
@@ -897,6 +897,9 @@ define_class!(
         // The root sets NSH's cursor; other views pass it up to it.
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, event: &NSEvent) {
+            if self.ignores_mouse_events() {
+                return;
+            }
             match self.input_surface() {
                 Some(surface) => crate::input::cursor_update(&surface, Some(event)),
                 // SAFETY: NSView's own handling (passes it up).
@@ -1525,6 +1528,19 @@ impl ViewObj {
         };
         let q = holder.convertPoint_fromView(point, outer.as_deref());
         native.hitTest(q).unwrap_or_else(me)
+    }
+
+    /// An AppKit tracking area can still get events when its window lets
+    /// the pointer through.
+    fn ignores_mouse_events(&self) -> bool {
+        self.window()
+            .is_some_and(|window| window.ignoresMouseEvents())
+    }
+
+    fn tracking_pointer(&self, event: &NSEvent) {
+        if !self.ignores_mouse_events() {
+            self.pointer(event);
+        }
     }
 
     fn pointer(&self, event: &NSEvent) {
