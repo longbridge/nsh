@@ -16,6 +16,8 @@ use nsh_core::element::{
 };
 use rustc_hash::FxHashMap;
 
+use super::DataTableAggregate;
+
 /// What a cell holds.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) enum Cell {
@@ -61,7 +63,7 @@ impl Cell {
     }
 }
 
-fn format_number(n: f64) -> String {
+pub(crate) fn format_number(n: f64) -> String {
     if n.is_nan() {
         String::new()
     } else if n.fract() == 0.0 && n.abs() < 1e15 {
@@ -152,11 +154,48 @@ impl DataTableRows {
     /// `key` that is at `position` among the columns.
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
         static EMPTY: Cell = Cell::Empty;
-        let column = match self.names.get(key) {
+        self.column(key, position)
+            .and_then(|c| c.get(row))
+            .unwrap_or(&EMPTY)
+    }
+
+    /// The cells of the column named `key` that is at `position` among the
+    /// columns.
+    fn column(&self, key: &str, position: usize) -> Option<&Vec<Cell>> {
+        match self.names.get(key) {
             Some(&c) => self.named.get(c),
             None => self.indexed.get(position),
-        };
-        column.and_then(|c| c.get(row)).unwrap_or(&EMPTY)
+        }
+    }
+
+    /// The footer value of the column `key` at `position` for `aggregate`:
+    /// the sum, count or average of its cells over the rows given. `None`
+    /// for a sum or an average with no number to take.
+    pub(crate) fn aggregate(
+        &self,
+        key: &str,
+        position: usize,
+        aggregate: DataTableAggregate,
+    ) -> Option<f64> {
+        let (mut numbers, mut values, mut sum) = (0usize, 0usize, 0.0);
+        for cell in self.column(key, position).map_or(&[][..], Vec::as_slice) {
+            match cell {
+                Cell::Empty => {}
+                Cell::Number(n) => {
+                    numbers += 1;
+                    values += 1;
+                    sum += n;
+                }
+                _ => values += 1,
+            }
+        }
+        match aggregate {
+            DataTableAggregate::Sum => (numbers > 0 && sum.is_finite()).then_some(sum),
+            DataTableAggregate::Count => Some(values as f64),
+            DataTableAggregate::Average => {
+                (numbers > 0 && sum.is_finite()).then_some(sum / numbers as f64)
+            }
+        }
     }
 
     fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {

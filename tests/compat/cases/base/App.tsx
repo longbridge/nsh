@@ -19,6 +19,7 @@ import BaseDialogBackdrop from "./base-dialog-backdrop";
 import BaseDataTable from "./base-data-table";
 import BaseDataTableActivate from "./base-data-table-activate";
 import BaseDataTableFitGrow from "./base-data-table-fit-grow";
+import BaseDataTableFooter from "./base-data-table-footer";
 import BaseDiff from "./base-diff";
 import BaseDock from "./base-dock";
 import BaseDockTabScroll from "./base-dock-tab-scroll";
@@ -97,6 +98,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-data-table": BaseDataTable,
   "base-data-table-activate": BaseDataTableActivate,
   "base-data-table-fit-grow": BaseDataTableFitGrow,
+  "base-data-table-footer": BaseDataTableFooter,
   "base-diff": BaseDiff,
   "base-dock": BaseDock,
   "base-dock-tab-scroll": BaseDockTabScroll,

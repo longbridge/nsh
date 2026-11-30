@@ -11,7 +11,7 @@ demo: el-data-table
 cells in view are made, so a table of a million rows and ten thousand columns scrolls as a small one does. Rows,
 columns or cells select, with the pointer and the keyboard; columns have fixed widths, resize with a drag of their
 edge, move with a drag of their title, stay at the left or the right while the others scroll, and sort. Titles can sit under group
-labels, and a cell or a title can be drawn by the app.
+labels, a footer row can sum, count or average columns, and a cell or a title can be drawn by the app.
 
 `DataTable` supplies layout, alignment, virtualization and interaction. The app gives its parts their padding,
 colors, borders and selection feedback through `classes` and `styles`. Rust makes one with
@@ -89,6 +89,8 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `selectable` | Whether it takes part in selection. A column of buttons or checkboxes sets `false`. Default `true`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
+| `footer` | Its footer cell's aggregate (`"sum"`, `"count"` or `"average"`), over the rows in `data` (see [Footer totals](#footer-totals)). Default none. |
+| `footerClass` | Classes of the column's footer cell, after the `footerCell` part's. |
 | `positiveClass` | Classes of the column's cells that hold a rise: a number above zero, or a text starting with `+`. |
 | `negativeClass` | Classes of the column's cells that hold a fall: a number below zero, or a text starting with `-`. |
 
@@ -291,6 +293,34 @@ grows. Growing and fitting by themselves report no `onColumnResize`; `columnWidt
 />
 ```
 
+## Footer totals
+
+A column's `footer` puts an aggregate under it in a footer row that stays at the bottom while the rows and
+columns scroll: the `sum` of its numbers, how many of its cells hold a value (`count`), or the `average` of its
+numbers. The row shows when a column has one, or when `footerLabel` names it; the label sits in the row header
+(when `rowHeader` shows one). Its cells align and scroll with their columns, fixed ones included, and take the
+`footer` and `footerCell` parts and the column's `footerClass`.
+
+```tsx
+<DataTable
+  columns={[
+    { key: "name", title: "Name" },
+    { key: "score", title: "Score", align: "end", footer: "average" },
+    { key: "won", title: "Won", align: "end", footer: "sum" },
+    { key: "played", title: "Played", align: "end", footer: "count" },
+  ]}
+  data={people}
+  footerLabel="Total"
+  rowHeader
+  class="flex-1"
+/>
+```
+
+The aggregates cover the rows `data` holds, from `dataStart`, not rows the app has not handed over: a table that
+pages shows the aggregate of the page it holds. They are computed natively over the cells, so a live table updates
+its footer without calling into JS, and a sum or an average of a column with no numbers is blank. A column's
+`footerClass` styles its own footer cell; the app's `footer` part styles the row's background and rule.
+
 ## Live data
 
 A quote table changes many times a second. The app formats the rows in view and a reach around them (it knows them
@@ -395,6 +425,8 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `header` | The header across the table, its rows of group labels and titles |
 | `groupCell` | A group label above the columns it spans |
 | `headerCell` | Every column's title cell |
+| `footer` | The footer row across the table: its rule, background and label |
+| `footerCell` | Every column's footer cell, the label's included |
 | `headerContent` | The label and sort button's layout row; set their gap here |
 | `headerCellDragging` | The dragged title, after `headerCell` |
 | `headerCellSorted` | The title of the column the table is sorted by, after `headerCell` |
@@ -432,6 +464,7 @@ parts provide the table's structure and alignment; their classes supply the appe
 | `cellClasses` | `.cell_classes(..)` | `DataTableCellClass[]` | `[]` | Classes of single cells, by data row and column index, after the part's and the column's `cellClass`. The cell's text stays the table's. |
 | `rowHeight` | `.row_height(..)` | `number` | `32` | The height of a body row, in points; in a terminal a row is one Cell. |
 | `headerHeight` | `.header_height(..)` | `number` | the row height | The height of a title row; in a terminal a title row is one Cell. |
+| `footerLabel` | `.footer_label(..)` | `string` | none | Names the footer row's summary, in its row header cell; with no column `footer` it is the only reason the row shows. |
 | `groups` | `.groups(..)` | `DataTableColumnGroup[][]` | `[]` | Labels above the columns, lowest level first. |
 | `sort` | `.sort(..)` | `DataTableSort` | | What the data is sorted by, shown on the title. |
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | Presses and keys select rows. |

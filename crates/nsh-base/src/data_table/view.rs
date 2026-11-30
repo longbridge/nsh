@@ -37,13 +37,13 @@ use super::{
     DataTableAlign, DataTableCell, DataTableCellPosition, DataTableCellRange, DataTableHeaderCell,
     DataTablePart, DataTableProps, DataTableSortDirection,
     columns::Columns,
-    controller::{CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, secondary_modifier},
+    controller::{
+        CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, STRIP, secondary_modifier,
+    },
     selection::Selection,
 };
 use crate::{HandleEdge, text_view::merge_styles};
 
-/// The thickness of the desktops' horizontal scroll bar's band.
-const STRIP: f32 = 12.0;
 /// The room the drop line takes.
 const DROP_LINE: f32 = 2.0;
 /// Rows and columns that scaled content places its rows and columns
@@ -108,12 +108,14 @@ fn part<E: Element>(el: E, props: DataTableProps, which: DataTablePart) -> E {
 /// `parts` with the column's own classes after the parts', which are the
 /// more specific: a title's `headerClass` (`row` is `None`), a cell's
 /// `cellClass`, the `positiveClass` or `negativeClass` its value calls
-/// for, then the cell's `cellClasses` entry.
+/// for, then the cell's `cellClasses` entry; a footer cell's
+/// `footerClass`.
 fn column_parts<E: Element>(
     el: E,
     dt: &Dt,
     def: Memo<Option<usize>>,
     row: Option<Memo<Option<usize>>>,
+    footer: bool,
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
 ) -> E {
     let props = dt.props;
@@ -122,6 +124,9 @@ fn column_parts<E: Element>(
     let extra = computed(move || {
         dt.layout_rev.get();
         let def = def.get()?;
+        if footer {
+            return dt.st.borrow().defs.get(def)?.footer_class.clone();
+        }
         let (own, positive, negative) = {
             let st = dt.st.borrow();
             let column = st.defs.get(def)?;
@@ -202,7 +207,9 @@ pub(crate) fn render(dt: Dt) -> impl IntoElement {
     let (body_dt, header_dt, hit_dt, strip_dt, over_dt) =
         (dt.clone(), dt.clone(), dt.clone(), dt.clone(), dt.clone());
     let bar_dt = dt.clone();
-    let (body_dt2, header_dt2) = (dt.clone(), dt.clone());
+    let body_dt2 = dt.clone();
+    let (header_dt2, footer_dt) = (dt.clone(), dt.clone());
+    let footer_shown_dt = dt.clone();
     let family = move || props.font_family.get();
     part(
         view()
@@ -248,6 +255,10 @@ pub(crate) fn render(dt: Dt) -> impl IntoElement {
                 )
                 .otherwise(move || header(header_dt2.clone(), false)),
             )
+            .child(when(
+                move || footer_shown_dt.footer_shown(),
+                move || footer(footer_dt.clone()),
+            ))
             .child(strip(strip_dt, strip_x))
             .child(projected_vertical_bar(bar_dt))
             .child(overlays(over_dt)),
@@ -370,6 +381,7 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
     let props = dt.props;
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
     let (top_dt, height_dt, width_dt) = (dt.clone(), dt.clone(), dt.clone());
+    let bottom_dt = dt.clone();
     let (press, hover, menu) = (dt.clone(), dt.clone(), dt.clone());
     let indicator_dt = dt.clone();
     let wheel = dt.clone();
@@ -379,7 +391,10 @@ fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
         .absolute()
         .left_0()
         .right_0()
-        .bottom_0()
+        .bottom(move || {
+            let g = bottom_dt.geo();
+            Length::from(px(g.footer + g.strip))
+        })
         .top(move || Length::from(px(top_dt.geo().header)))
         .scrollbar(move || {
             if indicator_dt.web_desktop && indicator_dt.geo().y.scaled() {
@@ -551,20 +566,9 @@ impl Lead {
 /// under the scrolling columns (between the fixed ones, which do not move),
 /// whose own scroll view the bar belongs to, moving the table's.
 fn strip(dt: Dt, lead: Lead) -> impl IntoElement {
-    let props = dt.props;
     let shown = {
         let dt = dt.clone();
-        move || {
-            is_desktop()
-                && props
-                    .horizontal_scrollbar
-                    .get()
-                    .unwrap_or(props.scrollbar.get())
-                && {
-                    let g = dt.geo();
-                    g.x.extent() > g.x.viewport
-                }
-        }
+        move || dt.geo().strip_shown
     };
     let width_dt = dt.clone();
     when(shown, move || {
@@ -849,6 +853,7 @@ fn body(dt: Dt, custom: bool) -> impl IntoElement {
     let props = dt.props;
     let w = windows(&dt);
     let top_dt = dt.clone();
+    let bottom_dt = dt.clone();
     let (lead_dt, fixed_dt, scroll_dt) = (dt.clone(), dt.clone(), dt.clone());
     let end_dt = dt.clone();
     let right_dt = dt.clone();
@@ -858,7 +863,10 @@ fn body(dt: Dt, custom: bool) -> impl IntoElement {
         // Clear of a terminal's scroll bar column, whose bar is not drawn
         // over content.
         .right(move || Length::from(px(right_dt.geo().bar)))
-        .bottom_0()
+        .bottom(move || {
+            let g = bottom_dt.geo();
+            Length::from(px(g.footer + g.strip))
+        })
         .top(move || Length::from(px(top_dt.geo().header)))
         .overflow_hidden()
         .pointer_events(PointerEvents::None)
@@ -1512,6 +1520,7 @@ fn cell(
         &col_dt,
         def,
         Some(row),
+        false,
         list,
     );
     if custom {
@@ -1663,6 +1672,175 @@ fn header(dt: Dt, custom: bool) -> impl IntoElement {
     .child(header_region(end_dt, Region::End, w, custom))
     .child(corner(corner_dt))
     .child(move_line(dt))
+}
+
+// The footer.
+
+/// The footer row: the label in the row header and every column's aggregate,
+/// in the body's regions, under the rows and over the desktops' bar.
+fn footer(dt: Dt) -> impl IntoElement {
+    let props = dt.props;
+    let w = windows(&dt);
+    let (right_dt, height_dt, bottom_dt) = (dt.clone(), dt.clone(), dt.clone());
+    let (lead_dt, fixed_dt, scroll_dt, end_dt) = (dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    part(
+        view()
+            .absolute()
+            .left_0()
+            .right(move || Length::from(px(right_dt.geo().bar)))
+            .bottom(move || Length::from(px(bottom_dt.geo().strip)))
+            .h(move || Length::from(px(height_dt.geo().footer)))
+            .overflow_hidden()
+            // A summary, not the rows: presses and wheels belong to the
+            // table around it.
+            .pointer_events(PointerEvents::None),
+        props,
+        DataTablePart::Footer,
+    )
+    .child(footer_region(scroll_dt, Region::Scroll, w))
+    .child(footer_region(fixed_dt, Region::Fixed, w))
+    .child(footer_region(end_dt, Region::End, w))
+    .child(footer_lead(lead_dt))
+}
+
+fn footer_region(dt: Dt, which: Region, w: Windows) -> impl IntoElement {
+    let (left_dt, width_dt, x_dt, cell_dt) = (dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    let shown = {
+        let dt = dt.clone();
+        move || match which {
+            Region::Fixed | Region::End => dt.has_fixed(which),
+            _ => true,
+        }
+    };
+    let list = match which {
+        Region::Fixed => w.fixed_cols,
+        Region::End => w.end_cols,
+        _ => w.scroll_cols,
+    };
+    when(shown, move || {
+        let (left_dt, width_dt, x_dt, cell_dt) = (
+            left_dt.clone(),
+            width_dt.clone(),
+            x_dt.clone(),
+            cell_dt.clone(),
+        );
+        view()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .overflow_hidden()
+            .left(move || Length::from(px(left_dt.region_left(which))))
+            .map(move |v| region_width(v, width_dt.clone(), which))
+            .child(
+                view()
+                    .role(AccessibilityRole::Row)
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(move || match which {
+                        Region::Scroll => {
+                            let g = x_dt.geo();
+                            let origin = x_dt.scroll_start(w.col_origin.get());
+                            on_pixel(origin - g.cx)
+                        }
+                        _ => Length::from(px(0.0)),
+                    })
+                    .child(each(
+                        list,
+                        |def: &usize| *def,
+                        move |def, _| footer_cell(cell_dt.clone(), def.get_untracked(), which, w),
+                    )),
+            )
+    })
+}
+
+/// One column's footer cell, placed and aligned as its cells are.
+fn footer_cell(dt: Dt, def: usize, which: Region, w: Windows) -> impl IntoElement {
+    let align = dt
+        .st
+        .borrow()
+        .defs
+        .get(def)
+        .map_or(DataTableAlign::Start, |c| c.align);
+    let (left_dt, width_dt, text_dt, col_dt) = (dt.clone(), dt.clone(), dt.clone(), dt.clone());
+    let label = text(move || text_dt.footer_text(def))
+        .number_of_lines(1)
+        .flex_1()
+        .min_w(px(0.0))
+        .map(move |t| match align {
+            DataTableAlign::Start => t.text_left(),
+            DataTableAlign::Center => t.text_center(),
+            DataTableAlign::End => t.text_right(),
+        });
+    column_parts(
+        view()
+            .role(AccessibilityRole::Cell)
+            .absolute()
+            .top_0()
+            .h(relative(1.0))
+            .left(move || {
+                left_dt.layout_rev.get();
+                let st = left_dt.st.borrow();
+                let Some(display) = st.columns.display_of(def) else {
+                    return Length::from(px(0.0));
+                };
+                let origin = match which {
+                    Region::Scroll => st.columns.start(w.col_origin.get().min(st.columns.len())),
+                    Region::End => st.columns.start(st.columns.end_start()),
+                    _ => 0.0,
+                };
+                Length::from(px((st.columns.start(display) - origin) as f32))
+            })
+            .w(move || {
+                width_dt.layout_rev.get();
+                Length::from(px(width_dt.st.borrow().columns.width(def)))
+            })
+            .flex_row()
+            .items_center()
+            .overflow_hidden(),
+        &col_dt,
+        computed(move || Some(def)),
+        None,
+        true,
+        move || vec![DataTablePart::FooterCell],
+    )
+    .child(label)
+}
+
+/// The footer's row header cell: the app's label for the summary.
+fn footer_lead(dt: Dt) -> impl IntoElement {
+    let props = dt.props;
+    let shown = {
+        let dt = dt.clone();
+        move || dt.row_header_shown() && props.footer_label.get().is_some()
+    };
+    when(shown, move || {
+        let (width_dt, label_dt) = (dt.clone(), dt.clone());
+        view()
+            .role(AccessibilityRole::Row)
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left_0()
+            .w(move || Length::from(px(width_dt.geo().lead)))
+            .child(
+                part(
+                    view()
+                        .absolute()
+                        .inset_0()
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden(),
+                    props,
+                    DataTablePart::FooterCell,
+                )
+                .child(
+                    text(move || label_dt.props.footer_label.get().unwrap_or_default())
+                        .number_of_lines(1),
+                ),
+            )
+    })
 }
 
 /// The corner above the row headers.
@@ -2017,6 +2195,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         &col_dt,
         computed(move || Some(def)),
         None,
+        false,
         list,
     );
     let _ = &st_dt;
@@ -2322,6 +2501,7 @@ fn overlays(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let empty_dt = dt.clone();
     let top_dt = dt.clone();
+    let bottom_dt = dt.clone();
     let wheel_dt = dt.clone();
     let is_empty = move || empty_dt.row_count() == 0 && !empty_dt.props.loading.get();
     let loading = move || props.loading.get();
@@ -2329,7 +2509,10 @@ fn overlays(dt: Dt) -> impl IntoElement {
         .absolute()
         .left_0()
         .right_0()
-        .bottom_0()
+        .bottom(move || {
+            let g = bottom_dt.geo();
+            Length::from(px(g.footer + g.strip))
+        })
         .top(move || Length::from(px(top_dt.geo().header)))
         .pointer_events(PointerEvents::BoxNone)
         .child(when(is_empty, move || {

@@ -34,6 +34,18 @@ pub enum DataTableAlign {
     End,
 }
 
+/// An aggregate a column's footer cell shows (`footer`): the sum, the count
+/// or the average of its cells over the rows in `data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PropEnum)]
+pub enum DataTableAggregate {
+    /// The sum of its numbers.
+    Sum,
+    /// How many of its cells hold a value (a number, a text or a boolean).
+    Count,
+    /// The mean of its numbers.
+    Average,
+}
+
 /// Where a column stays while the others scroll sideways (`fixed`): JS's
 /// `true` is [`ColumnFixed::Left`], `false` [`ColumnFixed::None`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -158,6 +170,13 @@ pub struct DataTableColumn {
     /// Classes of its title, after the `headerCell` part's.
     #[prop(skip_none)]
     pub header_class: Option<SharedString>,
+    /// Its cell in the footer row (`footerLabel`, `footer`): what it sums,
+    /// counts or averages over the rows in `data` (default none).
+    #[prop(skip_none)]
+    pub footer: Option<DataTableAggregate>,
+    /// Classes of its footer cell, after the `footerCell` part's.
+    #[prop(skip_none)]
+    pub footer_class: Option<SharedString>,
     /// Classes of its cells that hold a rise: a number above zero, or a
     /// text starting with `+` (`"text-green-600"` in a quote table).
     #[prop(skip_none)]
@@ -425,9 +444,10 @@ pub struct DataTableDump {
 /// (`selectOnModifierPress`, `onRowPress`, `onColumnPress`, `cellClasses`).
 /// Columns resize, move, stay fixed at the left and sort (the app sorts:
 /// `sort`, `onSortChange`), titles can sit under group
-/// labels, and a cell or a title can be drawn by the app (`renderCell`,
-/// `renderHeaderCell`). The table supplies layout and alignment; the app
-/// styles its parts (`classes`, `styles`).
+/// labels, a footer row sums, counts or averages columns over the rows held
+/// (`footer`, `footerLabel`), and a cell or a title can be drawn by the app
+/// (`renderCell`, `renderHeaderCell`). The table supplies layout and alignment;
+/// the app styles its parts (`classes`, `styles`).
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {
@@ -462,6 +482,11 @@ pub struct DataTableProps {
     pub row_height: Prop<Points>,
     /// The height of a title row, in points (default the row height).
     pub header_height: Prop<Option<Points>>,
+    /// A footer row under the rows, each column's `footer` aggregate under
+    /// it, with this label in its row header cell (default no footer). The
+    /// aggregates cover the rows in `data` (`dataStart` on): a table that
+    /// pages shows the aggregate of the page it holds.
+    pub footer_label: Prop<Option<SharedString>>,
     /// Labels above the columns, the lowest level first: each level spans
     /// the columns as the `span`s say (a level's spans add up to the number
     /// of columns, or of the level below).

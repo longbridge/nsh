@@ -22,6 +22,7 @@ use super::{
     DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection, DataTableTarget,
     axis::{Anchor, Axis},
     columns::{Columns, Spec},
+    data::format_number,
     selection::{self, Move, Nav, Selectable, Selection},
 };
 use crate::window::RowWindow;
@@ -42,6 +43,8 @@ const COPY_ROWS: usize = 100_000;
 pub(crate) const MOVE_SLOP: f32 = 4.0;
 /// The longest between two presses of a resize handle that fit its column.
 const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// The thickness of the desktops' horizontal scroll bar's band.
+pub(crate) const STRIP: f32 = 12.0;
 
 /// What the layout and the windows need of the table, read at one moment.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +52,14 @@ pub(crate) struct Geo {
     pub(crate) row_height: f32,
     /// The height of all the title rows.
     pub(crate) header: f32,
+    /// The height of the footer row, above the desktops' horizontal bar
+    /// (0 when there is none).
+    pub(crate) footer: f32,
+    /// Whether the desktops' horizontal bar shows at the foot.
+    pub(crate) strip_shown: bool,
+    /// The height the desktops' horizontal bar takes at the foot, under the
+    /// footer row: its band there, else 0 (over the body).
+    pub(crate) strip: f32,
     /// The width of the row header column.
     pub(crate) lead: f32,
     /// The width of the columns fixed at the start.
@@ -526,6 +537,34 @@ impl Dt {
         }
     }
 
+    /// Whether a footer row shows (tracked): the app labels one, or a column
+    /// has an aggregate.
+    pub(crate) fn footer_shown(&self) -> bool {
+        self.layout_rev.get();
+        self.props.footer_label.get().is_some()
+            || self.st.borrow().defs.iter().any(|c| c.footer.is_some())
+    }
+
+    /// The text of the footer cell of column `def` (tracked): the aggregate
+    /// of its cells over the rows in `data`, or nothing.
+    pub(crate) fn footer_text(&self, def: usize) -> SharedString {
+        self.layout_rev.get();
+        let Some((aggregate, key)) = self
+            .st
+            .borrow()
+            .defs
+            .get(def)
+            .and_then(|c| c.footer.map(|a| (a, c.key.clone())))
+        else {
+            return SharedString::default();
+        };
+        self.props.data.with(|data| {
+            data.aggregate(&key, def, aggregate)
+                .map(|v| SharedString::from(format_number(v)))
+                .unwrap_or_default()
+        })
+    }
+
     /// The text of the cell of `row` in column `def`: empty outside the
     /// rows given (tracked).
     pub(crate) fn cell_text(&self, row: usize, def: usize) -> SharedString {
@@ -674,6 +713,11 @@ impl Dt {
         let (width, height) = (size.width.0.max(0.0), size.height.0.max(0.0));
         let row_height = self.row_height();
         let header = self.header_row_height() * self.header_levels() as f32;
+        let footer = if self.footer_shown() {
+            self.row_height()
+        } else {
+            0.0
+        };
         let lead = self.lead_width();
         let rows = self.row_count();
         let (fixed, end, scroll_width) = {
@@ -684,10 +728,6 @@ impl Dt {
                 st.columns.scroll_width(),
             )
         };
-        let y = Axis::new(
-            rows as f64 * row_height as f64,
-            (height - header).max(0.0) as f64,
-        );
         // What the hit layer's scroll view keeps beside its content for its
         // bar (a terminal's column): none until laid out.
         let bar = self
@@ -698,11 +738,33 @@ impl Dt {
             scroll_width,
             (width - lead - fixed - end - bar).max(0.0) as f64,
         );
+        let strip_shown = is_desktop()
+            && self
+                .props
+                .horizontal_scrollbar
+                .get()
+                .unwrap_or(self.props.scrollbar.get())
+            && x.extent() > x.viewport;
+        // The footer row sits above the desktops' bar, which then takes its
+        // own band at the foot; without a footer it lies over the body, as
+        // before.
+        let strip = if footer > 0.0 && strip_shown {
+            STRIP
+        } else {
+            0.0
+        };
+        let y = Axis::new(
+            rows as f64 * row_height as f64,
+            (height - header - footer - strip).max(0.0) as f64,
+        );
         let cx = self.offset_on(&x, self.scroll_x.get(), self.anchor_x, self.drag_x);
         let cy = self.offset_on(&y, self.scroll_y.get(), self.anchor_y, self.drag_y);
         Geo {
             row_height,
             header,
+            footer,
+            strip_shown,
+            strip,
             lead,
             fixed,
             end,

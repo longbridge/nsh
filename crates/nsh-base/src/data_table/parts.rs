@@ -63,6 +63,10 @@ parts! {
     group_cell => GroupCell,
     /// Every column's title cell.
     header_cell => HeaderCell,
+    /// The footer row across the table: its rule, background and label.
+    footer => Footer,
+    /// Every column's footer cell.
+    footer_cell => FooterCell,
     /// The label and sort button's layout row inside a title cell.
     header_content => HeaderContent,
     /// A title being dragged, after `headerCell`.

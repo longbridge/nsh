@@ -9,8 +9,8 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSort, DataTableSortDirection,
-    data_table, resize_handle,
+    DataTableAggregate, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSort,
+    DataTableSortDirection, data_table, resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size,
@@ -1009,4 +1009,234 @@ fn typed_row_styles_merge_in_order_the_later_winning() {
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
     assert_eq!(color("text:AAPL"), nsh_core::Color(0xff00_00ff));
     assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
+}
+
+/// A column whose footer cell is `aggregate`.
+fn footer_column(key: &str, aggregate: DataTableAggregate) -> DataTableColumn {
+    let mut column = column(key);
+    column.footer = Some(aggregate);
+    column
+}
+
+/// Two quotes, the second without a symbol: a footer counts the symbols,
+/// sums the quantities and averages the prices.
+#[component]
+fn FooterQuotes() -> impl IntoElement {
+    data_table()
+        .h(px(200.0))
+        .columns(vec![
+            footer_column("symbol", DataTableAggregate::Count),
+            footer_column("qty", DataTableAggregate::Sum),
+            footer_column("last", DataTableAggregate::Average),
+        ])
+        .data(
+            DataTableRows::new(2)
+                .texts("symbol", ["AAPL"])
+                .numbers("qty", [10.0, 20.0])
+                .numbers("last", [2.0, 4.0]),
+        )
+}
+
+#[test]
+fn a_footer_row_sits_under_the_rows_with_each_columns_aggregate() {
+    let mut app = start::<FooterQuotes>();
+    app.wait_for("30").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let top = |text: &str| {
+        nodes
+            .iter()
+            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+            .unwrap_or_else(|| panic!("{text} on screen"))
+            .bounds
+            .origin
+            .y
+            .0
+    };
+    assert_eq!(top("1"), top("30"), "the count and the sum share a row");
+    assert_eq!(top("3"), top("30"), "the average too");
+    assert!(
+        top("30") > top("20"),
+        "under the rows: {:?}",
+        app.screen().texts()
+    );
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .expect("the grid");
+    assert!(
+        grid.children.iter().any(|row| {
+            row.role == Some(AccessibilityRole::Row)
+                && row
+                    .children
+                    .iter()
+                    .any(|cell| cell.role == Some(AccessibilityRole::Cell) && cell.name == "30")
+        }),
+        "the footer's cells are in a row"
+    );
+}
+
+/// A footer's label names the summary in the row header.
+#[component]
+fn LabelledFooter() -> impl IntoElement {
+    data_table()
+        .h(px(160.0))
+        .row_header(true)
+        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+        .footer_label("Total")
+}
+
+#[test]
+fn a_footer_label_names_the_summary_in_the_row_header() {
+    let mut app = start::<LabelledFooter>();
+    app.wait_for("Total").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let top = |text: &str| {
+        nodes
+            .iter()
+            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+            .unwrap_or_else(|| panic!("{text} on screen"))
+            .bounds
+            .origin
+            .y
+            .0
+    };
+    assert_eq!(top("Total"), top("15"), "the label is the summary's row");
+}
+
+/// A table of ten rows that holds only the two from row 4: the footer sums
+/// what it holds, as paging components do.
+#[component]
+fn PagedFooter() -> impl IntoElement {
+    data_table()
+        .h(px(160.0))
+        .row_header(true)
+        .row_count(Some(10))
+        .data_start(4)
+        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+        .footer_label("Total")
+}
+
+#[test]
+fn a_footer_aggregates_the_rows_the_table_holds() {
+    let mut app = start::<PagedFooter>();
+    app.wait_for("15").unwrap();
+    assert!(app.shows("15"), "{:?}", app.screen().texts());
+}
+
+/// A footer cell takes the `footerCell` part, the label included.
+#[component]
+fn StyledFooter() -> impl IntoElement {
+    use nsh_base::{DataTableStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+    let mut styles = DataTableStyles::default();
+    styles.footer_cell = Some(color(0x00ff00));
+    data_table()
+        .h(px(160.0))
+        .row_header(true)
+        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+        .footer_label("Total")
+        .styles(styles)
+}
+
+#[test]
+fn a_footer_cell_takes_the_footer_cell_part() {
+    let app = start::<StyledFooter>();
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:Total"), nsh_core::Color(0x00ff_00ff));
+    assert_eq!(color("text:15"), nsh_core::Color(0x00ff_00ff));
+}
+
+/// A footer cell takes its column's `footerClass` after the part's classes.
+#[component]
+fn ClassedFooter() -> impl IntoElement {
+    let mut qty = footer_column("qty", DataTableAggregate::Sum);
+    qty.footer_class = Some("text-[#0000ff]".into());
+    data_table()
+        .h(px(160.0))
+        .columns(vec![qty])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+}
+
+#[test]
+fn a_footer_cell_takes_its_columns_footer_class() {
+    let app = start::<ClassedFooter>();
+    assert_eq!(
+        app.screen().span_style("text:15").unwrap().color,
+        nsh_core::Color(0x0000_ffff)
+    );
+}
+
+/// A wide table whose first column is fixed: the footer's cells sit under
+/// the cells of their own regions, the fixed column's too.
+#[component]
+fn FixedFooter() -> impl IntoElement {
+    let summed = |key: &str, width: f32| {
+        let mut column = footer_column(key, DataTableAggregate::Sum);
+        column.width = Some(px(width));
+        column
+    };
+    let mut fixed = summed("a", 100.0);
+    fixed.fixed = nsh_base::data_table::ColumnFixed::Left;
+    data_table()
+        .h(px(160.0))
+        .columns(vec![fixed, summed("b", 300.0), summed("c", 300.0)])
+        .data(
+            DataTableRows::new(2)
+                .numbers("a", [10.0, 10.0])
+                .numbers("b", [2.0, 2.0])
+                .numbers("c", [3.0, 3.0]),
+        )
+}
+
+#[test]
+fn a_fixed_columns_footer_stays_under_its_cells() {
+    let mut app = start::<FixedFooter>();
+    app.wait_for("20").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let left = |text: &str| {
+        nodes
+            .iter()
+            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+            .unwrap_or_else(|| panic!("{text} on screen"))
+            .bounds
+            .origin
+            .x
+            .0
+    };
+    assert_eq!(left("20"), left("10"), "under the fixed column");
+    assert_eq!(left("4"), left("2"), "under a scrolling column");
+}
+
+/// A quantity that the app changes: the footer follows it.
+#[component]
+fn LiveFooter() -> impl IntoElement {
+    let qty = signal(5.0);
+    view()
+        .child(dynamic(move || {
+            data_table()
+                .h(px(160.0))
+                .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+                .data(DataTableRows::new(2).numbers("qty", [qty.get(), 1.0]))
+        }))
+        .child(
+            view()
+                .test_id("add")
+                .h(px(20.0))
+                .on_press(move || qty.update(|qty| *qty += 1.0))
+                .child(text("Add")),
+        )
+}
+
+#[test]
+fn a_footer_follows_the_rows_it_aggregates() {
+    let mut app = start::<LiveFooter>();
+    app.wait_for("6").unwrap();
+    app.press("id:add").unwrap();
+    app.wait_for("7").unwrap();
 }

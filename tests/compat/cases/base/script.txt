@@ -4688,6 +4688,15 @@ expect Name
 tap id:widths
 expect Widths: fill 390 fitted true
 
+# base-data-table-footer
+tap id:case-base-data-table-footer
+# The footer row names its summary in the row header and sums and averages
+# the rows held under its columns.
+expect Total
+expect 30
+expect 3
+covers [props] DataTable.footerLabel
+
 # base-rich-editor-session
 tap id:case-base-rich-editor-session
 tap text:RunSession

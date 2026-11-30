@@ -11,7 +11,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
+| `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `DataTableAggregate` (a footer cell's `Sum`, `Count` or `Average`), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
 | `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
@@ -118,6 +118,22 @@ number is above / below zero, or whose text starts with `+` / `-` (`Cell::sign`)
 gallery's demo ticks as gpui-component's data table story does: every 33 ms a third of the rows of the page held move
 and only those are formatted again, so a tick over the million stocks costs what is on screen. The stocks it does not
 show keep the quote they opened with, computed from their id.
+
+## Footer
+
+A footer row (`footerLabel`, or a column's `footer`) is laid out as the header is, in the same regions and over the
+columns' widths (`footer`, `view.rs`), but at the bottom: it moves with the horizontal scroll and stays under the
+rows as they scroll vertically. Its height is `Geo::footer` (a body row's, or a Cell in a terminal), taken from `y`'s
+viewport and from the body, the hit layer and the empty and loading overlays. On the desktops the horizontal bar keeps
+its own band under it (`Geo::strip`, `STRIP`), so the footer never covers the bar; with no footer the bar lies over
+the body's last points as before.
+
+`DataTableAggregate` is computed in Rust over the rows in `data` (`DataTableRows::aggregate`, `data.rs`), never in JS:
+`Sum` and `Average` take the numeric cells and are blank with none, `Count` counts the cells with a value. The scope is
+the rows held, not `rowCount`: a paged table shows the aggregate of the page it holds, as the user page says.
+`footer_text` reads the columns through `layout_rev` and the data through `data`, so a tick changes the footer without
+a render of the rows. A column's `footerClass` comes after the `footerCell` part (`column_parts`), and the label takes
+the `footerCell` part in the row header's place.
 
 ## Performance
 
