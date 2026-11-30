@@ -186,6 +186,8 @@ export class Values {
   }
   retain(id) { this.slot(id).refs++; return id; }
   release(id) {
+    // Wasm passes ids as i32: from generation 2048 on they arrive negative.
+    id >>>= 0;
     if (this.closed || id < 4) return;
     const slot = this.slot(id);
     if (--slot.refs !== 0) return;
