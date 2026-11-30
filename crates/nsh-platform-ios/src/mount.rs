@@ -2296,6 +2296,7 @@ impl Mounter {
                 crate::keyboard::request_focus(input.editor_view());
             }
             (Command::Blur, Native::Input(input)) => {
+                crate::input::cancel_pending_focus(input.editor_view());
                 input.editor_view().resignFirstResponder();
             }
             // `ref.focus()` / `ref.blur()` on a view that is not an input:

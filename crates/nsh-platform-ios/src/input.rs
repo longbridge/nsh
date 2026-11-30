@@ -89,6 +89,9 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// `autoFocus` was refused because the input had no window yet: it
+    /// takes the focus as it enters one ([`focus_in_window`]).
+    focus_pending: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -115,6 +118,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_pending: Cell::new(false),
         }
     }
 }
@@ -127,6 +131,14 @@ define_class!(
     pub(crate) struct Field;
 
     impl Field {
+        /// An `autoFocus` refused before the field had a window.
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            focus_in_window(self, self.ivars());
+        }
+
         #[unsafe(method(textRectForBounds:))]
         fn text_rect(&self, bounds: CGRect) -> CGRect {
             inset(bounds, self.ivars().insets.get())
@@ -463,6 +475,14 @@ define_class!(
             self.scroll_changed();
         }
 
+        /// An `autoFocus` refused before the text area had a window.
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            focus_in_window(self, self.ivars());
+        }
+
         /// The viewport's size changes in layout.
         #[unsafe(method(layoutSubviews))]
         fn layout_subviews(&self) {
@@ -752,6 +772,24 @@ fn clipped_paste(view: &UIView, range: NSRange, text: Retained<NSString>) -> Ret
 }
 
 /// The ivars of input view `view` (a field or a text area).
+/// Takes the focus `autoFocus` asked for while the input had no window
+/// (`InputIvars::focus_pending`), now that it is in one. The other
+/// platforms keep such a request too: macOS retries until the view is in a
+/// window, Android keeps a refused `focus()`.
+fn focus_in_window(view: &UIView, ivars: &InputIvars) {
+    if view.window().is_some() && ivars.focus_pending.replace(false) {
+        view.becomeFirstResponder();
+    }
+}
+
+/// An input's own `blur()`: drops an `autoFocus` still waiting for a
+/// window, so the input does not take the focus after it.
+pub(crate) fn cancel_pending_focus(view: &UIView) {
+    if let Some(ivars) = ivars_of(view) {
+        ivars.focus_pending.set(false);
+    }
+}
+
 fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
@@ -1416,7 +1454,17 @@ impl Input {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            let view = self.editor_view();
+            // UIKit refuses a view with no window, which is where an input
+            // mounted in the same batch as its container is: its views enter
+            // the window after their props are applied. The input takes the
+            // focus as it enters one.
+            if !view.becomeFirstResponder()
+                && view.window().is_none()
+                && let Some(ivars) = ivars_of(view)
+            {
+                ivars.focus_pending.set(true);
+            }
         }
     }
 
