@@ -186,6 +186,11 @@ pub struct RichEditorPastedFiles {
     pub too_large: Vec<RichEditorUnreadFile>,
     /// `file:` URLs of local files copied in a file manager.
     pub uris: Vec<String>,
+    /// Plain text copied along with the files (an Office copy carries a
+    /// picture of the selection as well as its text), or empty.
+    pub text: String,
+    /// The same content as HTML when the clipboard had it, or empty.
+    pub html: String,
 }
 
 /// A `RichEditor`'s selection, in document positions.

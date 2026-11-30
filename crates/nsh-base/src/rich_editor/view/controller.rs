@@ -1943,8 +1943,9 @@ impl Rv {
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
     /// as it is; HTML that parses to nothing falls back to the text.
-    /// A paste: files go to the app (`onPasteFiles`), text and HTML into
-    /// the document.
+    /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
+    /// copied along with them, which the app inserts if it wants; otherwise
+    /// text and HTML go into the document.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
         if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
         {
@@ -1970,6 +1971,8 @@ impl Rv {
                         })
                         .collect(),
                     uris: p.uris.clone(),
+                    text: p.text.clone(),
+                    html: p.html.clone(),
                 }));
             return;
         }
