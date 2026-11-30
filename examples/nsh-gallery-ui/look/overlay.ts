@@ -161,7 +161,7 @@ export function dialogText(): TextStyle {
  * of 10-point corners (`radius.inset`) and 12 by 14 points of padding; on
  * a touch screen, a banner across the width under the status bar, as the
  * system's are: the card's corners (`radius.card`), 14 by 16 points of
- * padding. Its title takes `toastTitle`, its description `toastText`.
+ * padding and a menu's soft shadow (`finish.menu`). Its title takes `toastTitle`, its description `toastText`.
  */
 export function toastLook(): ViewStyle {
   return {
@@ -176,6 +176,9 @@ export function toastLook(): ViewStyle {
     borderColor: colors.border,
     backgroundColor: colors.raised,
     ...finish.raised,
+    // A banner floats over the page's content, so it casts a floating
+    // surface's soft shadow (a menu's) to stand off what it covers.
+    ...(pointer ? {} : { boxShadow: finish.menu.boxShadow }),
   };
 }
 
