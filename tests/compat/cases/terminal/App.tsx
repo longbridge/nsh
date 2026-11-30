@@ -5,11 +5,13 @@
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseSelectPlaceholder from "./base-select-placeholder";
+import BaseTextViewCodeLabel from "./base-text-view-code-label";
 import ModDeviceTerminal from "./mod-device-terminal";
 import StyleDeviceVariants from "./style-device-variants";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-select-placeholder": BaseSelectPlaceholder,
+  "base-text-view-code-label": BaseTextViewCodeLabel,
   "mod-device-terminal": ModDeviceTerminal,
   "style-device-variants": StyleDeviceVariants,
 };

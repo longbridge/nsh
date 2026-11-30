@@ -8,8 +8,7 @@
 // gives it (`textStyle`), parts styled by `classes` and `styles`
 // (the root's text styles passing to every part; a table's grid,
 // `tableGrid`, takes its frame), code blocks without
-// their scroll indicator (`codeBlockScrollbar`) or a terminal's
-// language label (`codeBlockLanguageLabel`), tables without theirs
+// their scroll indicator (`codeBlockScrollbar`), tables without theirs
 // (`tableScrollbar`),
 // code blocks' actions (`codeBlockActions`, the built-in copy and one of
 // the app's: `onCodeBlockAction`), `selectable`, link presses
@@ -87,7 +86,6 @@ function App() {
       <TextView
         markdown={MARKDOWN}
         codeBlockScrollbar={false}
-        codeBlockLanguageLabel={false}
         tableScrollbar={false}
         classes={{ root: "text-[#0000ff]" }}
         styles={{ tableGrid: { backgroundColor: "#00ff00" } }}
