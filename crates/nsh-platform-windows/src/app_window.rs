@@ -1102,7 +1102,12 @@ pub(crate) fn handle(
         }
         // The system's handling (its bar goes in `crate::window`'s).
         WM_COMMAND | WM_DESTROY => Some(None),
-        m if m >= WM_APP => Some(None),
+        m if m >= WM_APP => {
+            if m == crate::notifications::taskbar_button_created() {
+                crate::notifications::reapply_badge(surface, hwnd);
+            }
+            Some(None)
+        }
         _ => None,
     }
 }
