@@ -89,20 +89,25 @@ pub(crate) fn tab_value(a: AreaCx, panel: &PanelId) -> Option<DockTab> {
 
 /// The toolbar at the end of the tab bar of `group`: what `renderToolbar`
 /// draws for its displayed tab, nothing without the prop or a shown panel.
+/// It takes the room the tabs leave in the bar, so what it draws can fill
+/// it (`flex-1`) or sit at its end (`ml-auto`).
 pub(crate) fn toolbar(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_toolbar.get())
+    bar_part(a, group, true, |a| a.props.render_toolbar.get())
 }
 
 /// The content at the start of the tab bar of `group`, before its tabs:
 /// what `renderTabBarPrefix` draws for its displayed tab, nothing without
 /// the prop or a shown panel.
 pub(crate) fn prefix(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_tab_bar_prefix.get())
+    bar_part(a, group, false, |a| a.props.render_tab_bar_prefix.get())
 }
 
+/// The render of `group`'s displayed tab by `renderer`, in a view of its
+/// own; with `grow`, that view takes the room left in the bar.
 fn bar_part(
     a: AreaCx,
     group: Memo<Option<Group>>,
+    grow: bool,
     renderer: impl Fn(AreaCx) -> Option<Renderer<DockTab>> + 'static,
 ) -> AnyElement {
     let value = computed(move || {
@@ -112,7 +117,12 @@ fn bar_part(
     dynamic(move || {
         let render = renderer(a)?;
         let value = value.get()?;
-        Some(render.render(value.panel.to_string(), value))
+        let part = render.render(value.panel.to_string(), value);
+        Some(match grow {
+            // No narrower than what it draws: the tabs scroll first.
+            true => part.flex_1(),
+            false => part,
+        })
     })
 }
 

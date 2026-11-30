@@ -68,8 +68,10 @@ use crate::{
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
 /// `right`), in points (TS: `titleBar()`). Reading subscribes to changes,
-/// including entering and leaving full screen. These are zero with a
-/// system title bar and on platforms without desktop windows.
+/// including entering and leaving full screen. In macOS full screen the
+/// height stays and `left` is the traffic lights' width only while the
+/// system shows them (pointer at the top of the screen). These are zero
+/// with a system title bar and on platforms without desktop windows.
 pub fn title_bar() -> Edges<Points> {
     if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         return Edges::default();

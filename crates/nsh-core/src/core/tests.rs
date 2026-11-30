@@ -3204,6 +3204,176 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A scroll view 236 points long on its axis with 8 points of padding
+/// around one child `child` long, and `extra` ops after.
+fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
+    let (main, cross) = if horizontal {
+        ("width", "height")
+    } else {
+        ("height", "width")
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        ),
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(horizontal),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(
+            3,
+            &[
+                (main, StyleValue::Number(child)),
+                ("flexShrink", StyleValue::Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+    ];
+    ops.extend(extra);
+    apply(&mut c, ops);
+    c
+}
+
+fn scroll_content_size(batch: &MountBatch, id: NodeId) -> Option<Size<Points>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ScrollContent { id: i, size } if *i == id => Some(*size),
+        _ => None,
+    })
+}
+
+/// A scroll view's content extent holds its padding once on each side:
+/// content that fits with its padding is as long as the view, so it does
+/// not scroll, and content past it scrolls to its end padding and no
+/// further.
+#[test]
+fn scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(false, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 236.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 516.0)));
+}
+
+/// So does a horizontal one's, along its width (its trailing padding the
+/// right one).
+#[test]
+fn horizontal_scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(true, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// Right to left, a horizontal scroll view's trailing padding is its left
+/// one: each side's padding is still held once.
+#[test]
+fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
+    // A style replaces the one before it: the view's size again, with
+    // uneven side padding.
+    let rtl = vec![style_op(
+        2,
+        &[
+            ("width", StyleValue::Number(236.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("direction", StyleValue::Str("rtl")),
+            ("paddingVertical", StyleValue::Number(8.0)),
+            ("paddingLeft", StyleValue::Number(12.0)),
+            ("paddingRight", StyleValue::Number(4.0)),
+        ],
+    )];
+    let mut c = padded_scroll(true, 220.0, rtl);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// An absolutely positioned child reaches the extent with its own box,
+/// without the end padding that follows the content in flow, as in CSS: a
+/// child 50 points long 300 points into the padding box ends the content
+/// at 350.
+#[test]
+fn scroll_content_ends_at_an_absolute_child_without_padding() {
+    let absolute = vec![
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(
+            4,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(300.0)),
+                ("height", StyleValue::Number(50.0)),
+                ("width", StyleValue::Number(50.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    let mut c = padded_scroll(false, 20.0, absolute);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 350.0)));
+}
+
+/// A scroll view with nothing in it is its padding: an empty content box
+/// between its leading and trailing padding, as a CSS scroll container's.
+#[test]
+fn an_empty_scroll_view_is_its_padding() {
+    let mut c = padded_scroll(
+        false,
+        20.0,
+        vec![Op::Remove {
+            parent: 2,
+            child: 3,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 16.0)));
+}
+
 /// `scrollsToTop` reaches the scroll view's mounted behavior (iOS sets
 /// `UIScrollView.scrollsToTop` from it): on by default, off when the app
 /// says so, and on again.
@@ -38313,6 +38483,46 @@ fn bench_hint_overlays_per_commit() {
     }
 }
 
+/// Rust rows each of a width of its own, as a chart's bars are: the core
+/// keeps each style's lowered rules, found by the style's hash
+/// (`Components::lowered`).
+mod own_widths {
+    use super::*;
+    use crate::{element::Root, prelude::*};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct BarsProps {
+        #[prop(default)]
+        n: u32,
+    }
+
+    #[component]
+    fn Bars(props: BarsProps) -> impl IntoElement {
+        view().children((0..props.n).map(|i| view().w(px(1.0 + i as f32)).h(px(4.0))))
+    }
+
+    /// The mount of `n` bars, the first commit included.
+    /// `cargo test --release -p nsh-core --lib bench_bars_of_their_own_widths
+    /// -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_bars_of_their_own_widths() {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let best = (0..5)
+                .map(|_| {
+                    let mut c = core();
+                    let start = std::time::Instant::now();
+                    c.mount_root(&Root::new::<Bars>(move || BarsProps { n }));
+                    c.commit().unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            eprintln!("{n} bars: {best:?} a mount");
+        }
+    }
+}
+
 #[test]
 fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
@@ -48223,6 +48433,50 @@ mod terminal_layout {
             _ => None,
         });
         assert_eq!(content, Some(size_pt(320.0, 160.0)));
+    }
+
+    /// A padded scroll view's content holds its padding once on each
+    /// side, as with Taffy's layout: a horizontal one's column of padding
+    /// each side (from 16pt) around a text that fits is as wide as the
+    /// view, and around a wider one scrolls to the right column and no
+    /// further.
+    #[test]
+    fn a_scroll_view_holds_its_trailing_padding_once() {
+        let content = |width: f32| {
+            let mut ops = node(
+                2,
+                Tag::Scroll,
+                ROOT_ID,
+                &[("width", V::Number(160.0)), ("padding", V::Number(16.0))],
+            );
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            });
+            ops.extend(node(
+                4,
+                Tag::Text,
+                2,
+                &[("width", V::Number(width)), ("flexShrink", V::Number(0.0))],
+            ));
+            ops.push(Op::CreateText {
+                id: 5,
+                text: "ABCDE".into(),
+            });
+            ops.push(Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            });
+            let batch = laid_out(ops);
+            assert_eq!(frame_of(&batch, 4).map(|f| f.origin.x.0), Some(8.0));
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScrollContent { id: 2, size } => Some(size.width.0),
+                _ => None,
+            })
+        };
+        assert_eq!(content(144.0), Some(160.0));
+        assert_eq!(content(400.0), Some(416.0));
     }
 
     #[test]
