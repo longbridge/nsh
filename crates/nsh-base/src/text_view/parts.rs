@@ -309,6 +309,26 @@ where
     Style::from_decls(decls.cloned())
 }
 
+/// `el` with `style`, the merged style of parts the component picks by
+/// its own state (a selected row's, a focused block's). A bound style
+/// follows typed styles only when it has some as the element is made
+/// ([`Element::inline_style`]), so a typed style of a part the state adds
+/// later would never apply: with `typed` (the app's part styles have typed
+/// styles), it is bound to follow them whenever they come
+/// ([`Element::state_inline_style`]). Without (a TSX app's), it binds as
+/// before, at no extra cost.
+pub(crate) fn state_part_style<E: Element>(
+    el: E,
+    typed: bool,
+    style: impl Fn() -> Style + 'static,
+) -> E {
+    if typed {
+        el.state_inline_style(style)
+    } else {
+        el.inline_style(style)
+    }
+}
+
 #[cfg(test)]
 mod merge_tests {
     use nsh_core::{PropertyValue, StyleKey};

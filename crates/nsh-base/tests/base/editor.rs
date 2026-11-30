@@ -1558,3 +1558,44 @@ fn typed_decoration_styles_reach_their_text_and_rows_the_later_winning() {
     assert_eq!(color("id:editor >> text:def"), Color(0x00ff_00ff));
     assert_eq!(color("id:editor >> text:ghi"), Color(0x0000_ffff));
 }
+
+/// A typed `lineStyle` the decorations have from the start follows its
+/// decoration to a row that had none as it was made: `Move` takes it from
+/// line 1 to line 2.
+#[test]
+fn a_typed_line_style_follows_its_decoration_to_another_row() {
+    use nsh_base::editor::{EditorDecoration, EditorPosition, EditorRange};
+    use nsh_core::Color;
+
+    #[component]
+    fn Moving() -> impl IntoElement {
+        let line = signal(0u32);
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                    editor()
+                        .default_value("abc\ndef")
+                        .decorations(move || {
+                            let mut d = EditorDecoration::default();
+                            let at = line.get();
+                            d.range = EditorRange::new(
+                                EditorPosition::new(at, 0),
+                                EditorPosition::new(at, 3),
+                            );
+                            d.line_style = Some(typed_color(0xff0000));
+                            vec![d]
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text("Move").on_press(move || line.set(1)))
+    }
+
+    let mut app = start_component::<Moving>("def");
+    let color = |app: &Headless, selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color(&app, "id:editor >> text:abc"), Color(0xff00_00ff));
+    assert_ne!(color(&app, "id:editor >> text:def"), Color(0xff00_00ff));
+    app.press("text:Move").unwrap();
+    assert_eq!(color(&app, "id:editor >> text:def"), Color(0xff00_00ff));
+    assert_ne!(color(&app, "id:editor >> text:abc"), Color(0xff00_00ff));
+}
