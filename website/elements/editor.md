@@ -453,8 +453,8 @@ long document with many images makes only those on screen. Without `renderBlock`
 
 A block is not text. The caret moves up and down past it, selections and copies leave it out, and the gutter beside it
 is empty. A press, a drag or the pointer over it is its content's, and the caret stays where it is; a wheel or a finger
-over it scrolls the text. The editor's height, scrolling to a line or to the caret, and scrolling while a drag selects
-count its room.
+over it scrolls the text. The editor's height, scrolling to a line or to the caret, scrolling while a drag selects, and
+the page Page Up and Page Down move by count its room.
 
 Blocks move with their lines as the text is edited, until the app sets new ones: a line break typed at either end of a
 line leaves its blocks beside its text, lines added above move them down, and the blocks of a deleted line stay where

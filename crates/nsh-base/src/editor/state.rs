@@ -1024,8 +1024,9 @@ impl State {
         )
     }
 
-    /// How many rows a page moves: the viewport's height in rows, less
-    /// one kept for context.
+    /// How tall a page is in rows of a line's height: the viewport's
+    /// height less a line kept for context. A page moves by that height,
+    /// taller rows and blocks counted.
     pub(crate) fn page_rows(&self, viewport: Points) -> usize {
         ((viewport.0 / self.line_height().0.max(1.0)) as usize)
             .saturating_sub(1)
@@ -3450,6 +3451,27 @@ mod tests {
         // A press in the room is the block's: the state's rows say no
         // row's text is there.
         assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_page_moves_by_the_viewports_height_blocks_counted() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("a\nb\nc\nd\ne\nf");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        // A viewport 80 tall pages by 60: from line 0 (its text at 0)
+        // into the block's room, so to line 1, the row after it.
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+        st.selections = Selections::single(Selection::caret(0));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 2);
+        // From line 1 (at 70) to 130: line 4.
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 8);
+        // And up by the same height, selecting: from 130 to 70, line 1.
+        st.editing(page, |e| e.run(Command::PageUp { select: true }));
+        assert_eq!(st.selections.primary().range(), 2..8);
     }
 
     #[test]

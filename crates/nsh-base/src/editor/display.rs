@@ -888,6 +888,30 @@ impl DisplayMap {
             .min(last)
     }
 
+    /// The display row a page of `rows` rows (negative: up) moves `row` to:
+    /// the one whose slot is that many line heights from `row`'s text, so
+    /// a page is a height, the taller rows' and the blocks' room counted;
+    /// at least a row on. Below 0 above the first row, the row count past
+    /// the last.
+    pub(crate) fn paged(&self, row: usize, rows: isize) -> isize {
+        let from = row as isize;
+        if self.tops.is_empty() || rows == 0 {
+            return from + rows;
+        }
+        let y = self.row_top(row).0 + rows as f32 * self.line_height;
+        let to = if y < 0.0 {
+            -1
+        } else if Points(y) >= self.rows_height() {
+            self.rows.len() as isize
+        } else {
+            self.row_at_y(Points(y)) as isize
+        };
+        match rows > 0 {
+            true => to.max(from + 1),
+            false => to.min(from - 1),
+        }
+    }
+
     /// Every row's height, with the blocks' room.
     pub(crate) fn rows_height(&self) -> Points {
         self.slot_top(self.rows.len())
@@ -1340,6 +1364,10 @@ impl RowLayout for MapLayout<'_> {
 
     fn row_range(&self, row: usize) -> Range<usize> {
         self.map.row(row).range.clone()
+    }
+
+    fn paged(&self, row: usize, rows: isize) -> isize {
+        self.map.paged(row, rows)
     }
 }
 
@@ -3249,6 +3277,28 @@ mod tests {
         with_blocks(&mut map, &buffer, &[]);
         assert_eq!(map.row_top(2), px(40.0));
         assert!(!map.in_block_room(px(30.0)));
+    }
+
+    #[test]
+    fn a_page_counts_the_blocks_room() {
+        let buffer = Buffer::new("0\n1\n2\n3\n4\n5\n6\n7");
+        let mut map = map(&buffer, None, vec![]);
+        // Without blocks, a page of 3 rows is 3 rows.
+        assert_eq!(map.paged(0, 3), 3);
+        // 100 below line 1: rows 0 and 1 at 0 and 20, the block from 40,
+        // row 2 at 140.
+        with_blocks(&mut map, &buffer, &[(1, false, 100.0)]);
+        // 60 down from row 0 is in row 1's slot; from row 1, still: a row
+        // on at least.
+        assert_eq!(map.paged(0, 3), 1);
+        assert_eq!(map.paged(1, 3), 2);
+        // Past the block the rows are a line tall again.
+        assert_eq!(map.paged(2, 3), 5);
+        assert_eq!(map.paged(5, -3), 2);
+        assert_eq!(map.paged(2, -3), 1);
+        // Beyond the first and the last row.
+        assert_eq!(map.paged(1, -3), -1);
+        assert_eq!(map.paged(6, 3), 8);
     }
 
     #[test]

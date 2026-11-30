@@ -417,7 +417,7 @@ block widgets and Zed's blocks: an image under its Markdown source, a review's c
 A block stands above its line's first row or below its last and is as tall as the app says (Monaco's `heightInPx`;
 the editor does not measure its content). It is not a row: the display map gives each row a slot, the room of the
 blocks beside it and its text, and everything placed by rows (carets, selections, presses, the gutter, guides) keeps
-asking for a row's text, while the scrolling, the rows' box and `minRows` / `maxRows` count the slots. So the caret
+asking for a row's text, while the scrolling, the rows' box, a page's move and `minRows` / `maxRows` count the slots. So the caret
 moves past a block as past no row, selections and copies leave it out, and the gutter beside it is empty. Blocks are
 anchored to their lines and carried through edits with the text, as decorations are, until the app sets new ones; a
 fold hides those of the lines it hides.
