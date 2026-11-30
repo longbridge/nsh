@@ -46,8 +46,11 @@
 //!   `[Video: …]` / `[Web page: …]` / `[name: not available in the
 //!   terminal]` line in their box, and a picture on a terminal of 16
 //!   colors or fewer its `[label]` (the mounter logs each content kind
-//!   once). A control whose content is all left out (an icon button)
-//!   draws its accessibility label as its label.
+//!   once). A control the layout lays out as its accessibility label (an
+//!   icon button whose content is all left out, `ViewStyle::shows_label`)
+//!   draws that label, and so does one whose only content is a picture
+//!   the terminal does not show; a control whose content is nothing (an
+//!   empty press target pinned over a card) draws none.
 //! - **Clipping**: a text draws inside its own view's box; a view that
 //!   clips, scrolls or has a border keeps its children inside its content
 //!   box (the border excluded), anchored overlays stand inside the
@@ -1803,16 +1806,46 @@ fn cut_label(label: &str, room: usize) -> std::borrow::Cow<'_, str> {
     cut.into()
 }
 
-/// The label an icon button shows: its accessibility label, trimmed, when
-/// all its content is left out (every child laid out empty or hidden), as
-/// the layout then gives it a row as wide as that label.
+/// The label a control shows in place of its content: its accessibility
+/// label, trimmed, where the layout laid the control out as that label
+/// (`ViewStyle::shows_label`: an icon button, its content all left out, a
+/// row as wide as the label in its place), and where nothing of the
+/// control draws but a picture the layout kept a box for and the terminal
+/// does not show (not loaded yet, or too few colors: a carousel's
+/// thumbnail), which leaves the control's own box blank. A control whose
+/// content draws nothing because it is nothing (an empty press target
+/// pinned over a card) shows no label: the layout gave it no row of one,
+/// so the label would cover what is under it.
 fn icon_label<'a>(tree: &Mounter, view: &'a NshView) -> Option<&'a str> {
     if view.text.is_some() || view.field.is_some() || view.canvas.is_some() {
         return None;
     }
     let label = view.props.accessibility.label.as_deref()?.trim();
-    let empty = !view.children.iter().any(|&child| draws(tree, child));
-    (empty && !label.is_empty()).then_some(label)
+    let shown = view.style.shows_label
+        || (!view.children.iter().any(|&child| draws(tree, child))
+            && view
+                .children
+                .iter()
+                .any(|&child| blank_picture(tree, child)));
+    (shown && !label.is_empty()).then_some(label)
+}
+
+/// Whether `id` or a view inside it is a picture with a box the terminal
+/// leaves blank: it has not loaded, or the terminal cannot draw it.
+fn blank_picture(tree: &Mounter, id: NodeId) -> bool {
+    tree.get(id).is_some_and(|view| {
+        view.frame.size.width > Points::ZERO
+            && view.frame.size.height > Points::ZERO
+            && ((view.kind == ViewKind::Image
+                && !view
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| tree.images.shows(image)))
+                || view
+                    .children
+                    .iter()
+                    .any(|&child| blank_picture(tree, child)))
+    })
 }
 
 /// The line that stands in for content the terminal cannot show: a video,

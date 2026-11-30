@@ -748,6 +748,11 @@ struct Node {
     /// the platform draws one exactly where the layout reserved it. `None`
     /// off a terminal: the border as styled.
     cell_border: Option<u8>,
+    /// In a terminal, its layout laid it out as its accessibility label in
+    /// place of its content (`terminal_layout`'s icon controls): mounted as
+    /// [`ViewStyle::shows_label`], so the platform draws the label exactly
+    /// where the layout gave it a row.
+    cell_label: bool,
     /// The multiline input a built-in bar is beside, at its frame and just
     /// above it (a bar of a scroll view draws above all of its children).
     beside: Key,
@@ -966,6 +971,7 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
+        style.shows_label = self.cell_label;
         if let Some(sides) = self.cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
@@ -1077,6 +1083,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
+            cell_label: false,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
@@ -10944,7 +10951,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.set_frame(key, frame);
         }
-        self.sync_cell_border(key, &unrounded);
+        self.sync_cell_style(key, layout, &unrounded);
         let kind = self.nodes[key as usize].kind;
         if kind == Kind::Input {
             let content = content_box(&l);
@@ -10988,9 +10995,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// In a terminal, mounts node `key` without the borders its layout
-    /// `l` gives no Cell (`Node::cell_border`), again when that changes;
-    /// off a terminal, with its borders as styled again.
-    fn sync_cell_border(&mut self, key: Key, l: &taffy::Layout) {
+    /// `l` gives no Cell (`Node::cell_border`) and with whether that layout
+    /// shows its label (`Node::cell_label`), again when either changes;
+    /// off a terminal, with its borders as styled again and no label.
+    fn sync_cell_style(&mut self, key: Key, layout: LayoutId, l: &taffy::Layout) {
         let w = self.nodes[key as usize].view_style.borders.widths;
         let styled = [w.top, w.right, w.bottom, w.left]
             .iter()
@@ -11003,11 +11011,13 @@ impl<M: TextEngine> Core<M> {
                 .enumerate()
                 .fold(0u8, |m, (bit, &v)| m | (u8::from(v > 0.0) << bit))
         });
+        let label = self.layout.labelled(layout);
         let node = &mut self.nodes[key as usize];
-        if node.cell_border == sides {
+        if node.cell_border == sides && node.cell_label == label {
             return;
         }
         node.cell_border = sides;
+        node.cell_label = label;
         let id = node.id;
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });

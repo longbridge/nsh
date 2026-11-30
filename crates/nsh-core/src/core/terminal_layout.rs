@@ -30,7 +30,9 @@
 //!   larger than an icon with a fill the user handles, an animated fill
 //!   or a ring's outline; a control
 //!   whose content is all left out (an icon button) is its accessibility
-//!   label in one row, left out without one;
+//!   label in one row, left out without one; the platform draws a label
+//!   on that control only (`ViewStyle::shows_label`), never on a control
+//!   whose content is nothing (an empty press target pinned over a card);
 //! - **block**: a border is one Cell on each side that has one, only on a
 //!   card: a container (a box holding views with content that are not
 //!   only texts: spacers and bars do not count) padded 12pt or more above
@@ -64,7 +66,9 @@
 //!   views (as a maximum), on a box holding a scroll view that grows into
 //!   what is left (a picker's grid under its search field) and on a clip
 //!   of no height (a closed reveal);
-//!   a box with content is its content's height. A box without content
+//!   a box with content is its content's height, up to its maximum,
+//!   which holds on every box (a text field past it scrolls its text, a
+//!   text is clipped). A box without content
 //!   or an image with one side and an `aspectRatio` takes the other side
 //!   from it in points (a photo filling its tile's width).
 //!   When the children of a row do not fit, the gaps give first (down to
@@ -377,6 +381,10 @@ pub(crate) trait Tree {
     fn insets(&self, node: NodeId) -> Insets;
     /// Records [`Tree::insets`].
     fn set_insets(&mut self, node: NodeId, insets: Insets);
+    /// Records whether its last full layout laid it out as its label
+    /// ([`Kind::labelled`]): the painter draws that label there, and only
+    /// there.
+    fn set_labelled(&mut self, node: NodeId, labelled: bool);
     /// The background behind `node`: the nearest opaque fill of a box
     /// around it ([`Role::fill`]), `None` for the page's.
     fn backdrop(&self, node: NodeId) -> Option<Color>;
@@ -1757,8 +1765,11 @@ pub(crate) fn compute(
         }
     }
     let inner = |v: Option<i32>, i: i32| v.map(|v| (v - i).max(0));
-    if inputs.run_mode == RunMode::PerformLayout && (k.measures || k.empty || k.labelled) {
-        tree.set_insets(node, Insets { border, padding });
+    if inputs.run_mode == RunMode::PerformLayout {
+        tree.set_labelled(node, k.labelled);
+        if k.measures || k.empty || k.labelled {
+            tree.set_insets(node, Insets { border, padding });
+        }
     }
     if role.splitter != Splitter::No
         && (0..tree.child_count(node)).all(|i| hidden(tree, tree.child(node, i)))
@@ -1823,9 +1834,11 @@ pub(crate) fn compute(
             w: grid.up_cols(out.size.width),
             h: grid.up_rows(out.size.height),
         };
+        // Its maximum holds as on any box: a field's text past it scrolls
+        // in the field (a composer's draft), a text's is clipped.
         let size = Cells {
             w: fixed_w.unwrap_or_else(|| clamp(content.w + inset.x(), min_w, max_w)),
-            h: fixed_h.unwrap_or(content.h + inset.y()),
+            h: fixed_h.unwrap_or_else(|| clamp(content.h + inset.y(), min_h, max_h)),
         };
         return LayoutOutput::from_outer_size(grid.size(size));
     }

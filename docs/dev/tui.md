@@ -465,8 +465,10 @@ draws, in order:
    is open, an icon-only disclosure `▸`, `▾` while open. A disclosure with a label (an `expanded` pressable without
    `hasPopup`: a collapsible's trigger) gets `▸` / `▾` two Cells before its label's first glyph (one when only one is
    free), muted, the accent while focused, unless its label starts with one (`nsh-base`'s accordion and tree rows
-   draw their own); only a popup's trigger stands raised while open. Content counts only when
-   it draws: a wrapper around an icon the terminal leaves out is empty;
+   draw their own); only a popup's trigger stands raised while open. The label is drawn only where the layout
+   reserved its row: the core mounts that decision (`ViewStyle::shows_label`), as it does a border's sides, so the
+   painter never decides it apart from the layout. A control whose content is nothing (an empty press target pinned
+   over a card) has no such row and draws no label over what is under it;
 5. its children, offset by a scroll view's offset (and sticky cells' shifts), clipped to the view's content box
    (inside its border) when it clips, scrolls or has a border; an anchored overlay is clipped only to the surface;
 6. a scroll view's scroll bar (`scrollbar.rs`);
@@ -524,7 +526,8 @@ depends on `TerminalCapabilities::graphics`:
   placement whose key (picture, Cells, mode, position, tint, Cell pixels) changes, or whose view goes, queues
   `a=d,d=I` for its id.
 
-A control whose content is a picture shows its label until the picture has loaded (`draws`).
+A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot
+draw it (`blank_picture`): the picture's box, which the layout kept, is blank meanwhile.
 
 **Nothing is drawn** for radii other than a border's corners, shadows,
 outlines and focus rings, opacity, filters, blend modes, backdrop effects, transforms other than translation
