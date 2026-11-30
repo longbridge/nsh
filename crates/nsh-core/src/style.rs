@@ -761,6 +761,12 @@ pub struct ViewStyle {
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
+    /// In a terminal, the layout gave the view one row of its
+    /// accessibility label in place of its content (an icon button whose
+    /// icon a terminal leaves out): the platform draws the label there, and
+    /// on no other view. Not a style: the core sets it at mount time,
+    /// always `false` off a terminal.
+    pub shows_label: bool,
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1097,6 +1103,7 @@ impl ViewStyle {
         cursor: Cursor::Auto,
         transition: None,
         animation: None,
+        shows_label: false,
     };
 }
 

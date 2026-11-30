@@ -816,6 +816,69 @@ fn an_icon_button_lays_out_its_wide_label_whole_or_cuts_it_with_an_ellipsis() {
     );
 }
 
+/// Cards whose whole face is one press target: a labelled control pinned
+/// over the card (every inset 0) holding an empty view, and one holding
+/// nothing, under an icon button beside a title.
+#[component]
+fn CoveredCards() -> impl IntoElement {
+    let card = |title: &'static str, holds: bool| {
+        let cover = view()
+            .absolute()
+            .top(px(0.0))
+            .right(px(0.0))
+            .bottom(px(0.0))
+            .left(px(0.0))
+            .label("Ask about the weather this week")
+            .on_press(|_: &()| {});
+        view()
+            .p(px(12.0))
+            .border_1()
+            .child(text("Prompt"))
+            .child(text(title))
+            .child(if holds { cover.child(view()) } else { cover })
+    };
+    view()
+        .flex_1()
+        .child(card("Weather", true))
+        .child(card("Travel", false))
+        .child(
+            view().flex_row().child(text("Title")).child(
+                view()
+                    .label("More")
+                    .w(px(16.0))
+                    .on_press(|_: &()| {})
+                    .child(
+                        canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                            .w(px(16.0))
+                            .h(px(16.0)),
+                    ),
+            ),
+        )
+        .child(text("ready"))
+}
+
+#[test]
+fn a_press_target_over_a_card_does_not_draw_its_label_over_the_cards_text() {
+    // Only a control the layout laid out as its label (an icon button,
+    // its icon left out) draws it: the empty press targets got no row of
+    // their label, so their label would cover the card's own text.
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+    view.load(App::Rust(Root::new::<CoveredCards>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "ready");
+    let buffer = terminal.backend().buffer();
+    let screen = (0..16)
+        .map(|y| row(buffer, y, 0..40))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!screen.contains("Ask about"), "{screen}");
+    for title in ["Prompt", "Weather", "Travel"] {
+        assert!(screen.contains(title), "{title}: {screen}");
+    }
+    assert!(screen.contains("TitleMore"), "{screen}");
+}
+
 #[component]
 fn Disclosures() -> impl IntoElement {
     let trigger = |label: &'static str, state: AccessibilityState| {
