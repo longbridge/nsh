@@ -242,7 +242,12 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
     let (name, current) = native::shipped(&sys).await;
     let app_name = name.unwrap_or_else(executable_name);
     let current_version = current.unwrap_or_default();
-    let update = match native::check(sys.clone(), options.channel, options.locale).await {
+    let check = super::UpdateCheckOptions {
+        channel: options.channel,
+        locale: options.locale,
+        url: None,
+    };
+    let update = match native::check(sys.clone(), check).await {
         Ok(Some(update)) => update,
         Ok(None) => {
             if !quiet {

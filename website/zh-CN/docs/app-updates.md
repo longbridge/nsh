@@ -48,6 +48,26 @@ group: delivery
 }
 ```
 
+### 运行时指定的更新源
+
+应用在运行时才知道服务器地址时，可以在打包时配置签名公钥，并允许应用代码指定清单。
+
+```json
+{
+  "updater": {
+    "source": "runtime",
+    "publicKey": "<keys/update.pub 的内容>"
+  }
+}
+```
+
+调用 `checkForUpdate({ url })` 时传入清单地址。配置 `packages.roots` 后，OTA 也可以通过
+`checkForPackage({ url })` 使用这项授权。两种检查可以使用同一份签名清单，也可以使用各自的清单。
+每次检查时都传入地址的应用可以省略 `nsh.json` 里的 `github` 和 `url`。
+
+明文 HTTP 更新源需要在 `updater` 下显式配置 `"allowHttp": true`。签名与清单放在同一目录。
+通过明文 HTTP 获取的压缩包、增量补丁、更新说明和 OTA 包必须与清单同源。NSH 内置的下载客户端允许重定向到 HTTPS，或从 HTTP 跳转到同源 HTTP，也允许跳转到本机的 HTTP 地址以便本地测试。应用仍使用打包时配置的公钥验签。
+
 ## 使用
 
 ```tsx
