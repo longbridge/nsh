@@ -1904,8 +1904,11 @@ impl Rv {
         tr.set_origin(TransactionOrigin::Api);
         self.session
             .dispatch(tr)
-            .map(|_| ())
-            .map_err(|e| format!("setDocJson: {e}"))
+            .map_err(|e| format!("setDocJson: {e}"))?;
+        // The sink held what was typed into the document this replaced:
+        // an input method must not read it as text still there.
+        self.empty_sink();
+        Ok(())
     }
 
     // The clipboard.
