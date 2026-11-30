@@ -2279,10 +2279,12 @@ impl NshView {
     fn clear_content_layers(&self) {
         if self.is_leaf_layer() {
             // A leaf's content layer is what shows it in its parent: kept
-            // (in its place among its siblings), only emptied.
+            // (in its place among its siblings), only emptied, with no size
+            // as a layer that holds no picture ([`Self::resize_content_layers`]).
             if let Some((layer, _)) = &*self.ivars().content.borrow() {
                 // SAFETY: clearing the layer's contents.
                 unsafe { layer.setContents(None) };
+                layer.setBounds(CGRect::ZERO);
             }
         } else if let Some((layer, _)) = self.ivars().content.borrow_mut().take() {
             layer.removeFromSuperlayer();
@@ -2944,7 +2946,10 @@ impl NshView {
             .map(|(l, _)| l.clone());
         // A view asked to draw while its box was empty made no content layer
         // and drew nothing.
-        let had_layer = content.is_some();
+        // A leaf's is kept with no size while it holds no picture.
+        let had_layer = content
+            .as_ref()
+            .is_some_and(|l| l.bounds().size.width > 0.0 && l.bounds().size.height > 0.0);
         let resized = match content {
             Some(layer) => {
                 let changed = self.content_frame(&layer) != bounds;
