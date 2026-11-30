@@ -66,6 +66,10 @@ struct LayoutNode<C> {
     /// In a terminal, the border and padding its last full layout gave it
     /// ([`terminal_layout::Insets`]).
     insets: terminal_layout::Insets,
+    /// In a terminal, whether its last full layout laid it out as its
+    /// accessibility label (an icon button whose icon is left out), and
+    /// how.
+    labelled: terminal_layout::Labelled,
     parent: Option<NodeId>,
     /// The list a cell is a row of: a cell is laid out apart, a root
     /// ([`LayoutTree::set_host`]).
@@ -111,6 +115,7 @@ impl<C> LayoutNode<C> {
             style,
             role: Role::default(),
             insets: terminal_layout::Insets::default(),
+            labelled: terminal_layout::Labelled::No,
             parent: None,
             host: None,
             children: Vec::new(),
@@ -227,6 +232,17 @@ impl<C> LayoutTree<C> {
     /// The Cell grid of a terminal surface, if it is one.
     pub(crate) fn grid(&self) -> Option<Grid> {
         self.grid
+    }
+
+    /// Whether `node`'s last layout in a terminal laid it out as its
+    /// accessibility label in place of its content (an icon button whose
+    /// icon is left out), and how; `No` off a terminal.
+    pub(crate) fn labelled(&self, node: NodeId) -> terminal_layout::Labelled {
+        if self.grid.is_some() {
+            self.nodes[key(node)].labelled
+        } else {
+            terminal_layout::Labelled::No
+        }
     }
 
     /// Lays out in a terminal's Cells from now on ([`terminal_layout`]),
@@ -1008,6 +1024,10 @@ where
 
     fn set_insets(&mut self, node: NodeId, insets: terminal_layout::Insets) {
         self.tree.nodes[key(node)].insets = insets;
+    }
+
+    fn set_labelled(&mut self, node: NodeId, labelled: terminal_layout::Labelled) {
+        self.tree.nodes[key(node)].labelled = labelled;
     }
 
     fn set_framed(&mut self, framed: bool) {

@@ -3866,6 +3866,11 @@ fn placeholder(
     // placeholder's baseline, away from the text and caret.
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setAlignment(align);
+    // The field's cell clips its placeholder (`new_editor`); the focused
+    // field editor lays it out with this style, whose default word
+    // wrapping would push an overflowing word onto a hidden second line,
+    // so the placeholder would change on every focus change.
+    paragraph.setLineBreakMode(NSLineBreakMode::ByClipping);
     let attributes = text_attributes(font, &color, config.style.letter_spacing);
     // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit
     // attribute key taking an `NSParagraphStyle`.
@@ -4818,6 +4823,7 @@ mod tests {
                 .downcast::<objc2_app_kit::NSParagraphStyle>()
                 .unwrap();
                 assert_eq!(style.alignment(), align);
+                assert_eq!(style.lineBreakMode(), NSLineBreakMode::ByClipping);
                 assert_eq!(style.minimumLineHeight(), 0.0);
                 assert_eq!(style.maximumLineHeight(), 0.0);
             }

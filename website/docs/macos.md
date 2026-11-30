@@ -337,7 +337,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 (`platform.idiom` is `"desktop"`), `os_version()` (`platform.version`) is the macOS version, and dark mode follows the system's appearance live. See
 [Device and environment](./device-and-environment.md).
 
-Input is a desktop's: the mouse, the trackpad (scrolling with momentum, stretching past the edges and springing back as in AppKit's scroll views, pinch and rotation) and the keyboard.
+Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
 closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
 for what is underneath.

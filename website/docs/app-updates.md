@@ -54,6 +54,28 @@ come from ([channels](../modules/nsh-updater.md#channels)).
 }
 ```
 
+### A feed chosen at run time
+
+An app that learns its server address at run time can ship a signing key and let its code choose the manifest.
+
+```json
+{
+  "updater": {
+    "source": "runtime",
+    "publicKey": "<contents of keys/update.pub>"
+  }
+}
+```
+
+Pass the manifest URL to `checkForUpdate({ url })`. With `packages.roots` configured, `checkForPackage({ url })` uses
+the same opt-in for OTA. You can pass the same manifest URL to both checks, or use separate signed manifests.
+`github` and `url` in `nsh.json` are optional when the app supplies the URL at each check.
+
+Add `"allowHttp": true` under `updater` for a plain-HTTP runtime feed. Its signature is fetched beside the manifest.
+Archives, patches, notes and OTA packages served over plain HTTP must stay on the manifest's origin. NSH's built-in
+transport follows redirects to HTTPS, same-origin HTTP from an HTTP hop, or loopback HTTP for local testing. The app
+still verifies the manifest with its packaged key.
+
 ## Use it
 
 ```tsx

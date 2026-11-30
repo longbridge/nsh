@@ -288,9 +288,6 @@ pub struct AppView {
     surface: Rc<Surface>,
     hwnd: HWND,
     options: RefCell<AppOptions>,
-    /// The view is [`run_app`]'s: the standalone app's, not one embedded in
-    /// another app.
-    standalone: Cell<bool>,
     #[cfg(feature = "dev")]
     pub(crate) dev: RefCell<Option<crate::dev::DevSession>>,
 }
@@ -345,7 +342,6 @@ impl AppView {
             surface,
             hwnd,
             options: RefCell::new(options),
-            standalone: Cell::new(false),
             #[cfg(feature = "dev")]
             dev: RefCell::new(None),
         });
@@ -505,7 +501,7 @@ impl AppView {
         &self,
         options: &AppOptions,
     ) -> Option<Arc<dyn nsh_core::desktop::LoginItemBackend>> {
-        (options.login_item && self.standalone.get()).then(|| {
+        (options.login_item && self.surface.standalone.get()).then(|| {
             Arc::new(crate::login_item::LoginItem::new(&options.app_id))
                 as Arc<dyn nsh_core::desktop::LoginItemBackend>
         })
@@ -607,6 +603,10 @@ fn initial_environment() -> Environment {
 /// would run inside `ExitProcess`, after the graphics DLLs and their driver
 /// threads are gone, and the process would end with a stray exit code.
 pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::ExitCode {
+    if unregistering(std::env::args_os().skip(1)) {
+        crate::notifications::unregister(&options.app_id);
+        return std::process::ExitCode::SUCCESS;
+    }
     wait_for_replaced_process();
     options.notifications = true;
     /// The app, moved to the UI thread.
@@ -642,6 +642,14 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> std::process::Exit
         .recv()
         .is_ok_and(|code| code == std::process::ExitCode::SUCCESS);
     std::process::exit(if succeeded { 0 } else { 1 })
+}
+
+/// Whether the app was started with
+/// [`UNREGISTER_ARG`](nsh_core::notifications::windows_registry::UNREGISTER_ARG),
+/// which an installer passes from its uninstall step: the app then removes
+/// its notification registration and exits without opening a window.
+fn unregistering(mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.any(|arg| arg == nsh_core::notifications::windows_registry::UNREGISTER_ARG)
 }
 
 thread_local! {
@@ -761,7 +769,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
             return std::process::ExitCode::FAILURE;
         }
     };
-    view.standalone.set(true);
+    view.surface.standalone.set(true);
     crate::linking::launch(view.surface());
     match source {
         AppSource::Rust(root) => view.load(App::Rust(root)),
@@ -941,7 +949,7 @@ mod tests {
         assert!(embedded.login_item(&options).is_none());
         // `run_app`'s own view, when its runner turns it on.
         let standalone = AppView::new(None, options.clone()).unwrap();
-        standalone.standalone.set(true);
+        standalone.surface.standalone.set(true);
         assert!(standalone.login_item(&options).is_some());
         assert!(standalone.login_item(&AppOptions::default()).is_none());
         STANDALONE.set(false);
@@ -1099,5 +1107,22 @@ mod tests {
         assert!(crate::window::shell(view.hwnd()).unwrap().attrs().taskbar);
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(view.hwnd()) };
+    }
+
+    #[test]
+    fn the_unregister_argument_is_recognised_anywhere() {
+        let args = |list: &[&str]| {
+            list.iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert!(unregistering(args(&["--nsh-unregister"]).into_iter()));
+        assert!(unregistering(
+            args(&["--x", "--nsh-unregister"]).into_iter()
+        ));
+        assert!(!unregistering(args(&[]).into_iter()));
+        assert!(!unregistering(
+            args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
+        ));
     }
 }

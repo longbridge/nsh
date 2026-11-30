@@ -18,6 +18,7 @@ import {
 
 function App() {
   const update = signal("pending");
+  const runtimeUpdate = signal("pending");
   const check = signal("pending");
   const download = signal("pending");
   const restart = signal("pending");
@@ -28,6 +29,10 @@ function App() {
   checkForUpdate({ channel: "beta" }).then(
     (found) => update.set(found === null ? "null" : found.version),
     () => update.set("rejected"),
+  );
+  checkForUpdate({ url: "https://updates.example/latest.json" }).then(
+    (found) => runtimeUpdate.set(found === null ? "null" : found.version),
+    () => runtimeUpdate.set("rejected"),
   );
   checkForPackage().then(
     (found) => check.set(found === null ? "null" : `build ${found.build}`),
@@ -55,6 +60,7 @@ function App() {
       <Text>{`Shell: ${shell.version ?? "none"} build ${shell.build ?? "none"}, packages ${shell.packages}`}</Text>
       <Text>{`NSH version: ${/^\d+\.\d+\.\d+/.test(shell.nshVersion) ? "semver" : shell.nshVersion}`}</Text>
       <Text>{`Update: ${update()}`}</Text>
+      <Text>{`Runtime update: ${runtimeUpdate()}`}</Text>
       <Text>{`Check: ${check()}`}</Text>
       <Text>{`Download: ${download()}`}</Text>
       <Text>{`Restart: ${restart()}`}</Text>

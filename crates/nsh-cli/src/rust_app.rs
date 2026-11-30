@@ -2829,9 +2829,14 @@ panic = \"abort\"
         )
     }
 
-    /// Writes `<ws>/hack` with no dependencies, unless it is there.
+    /// Writes `<ws>/hack` with no dependencies, unless it is there under
+    /// its current name: the name follows the app's crates ([`bin_name`]),
+    /// and one left from before they changed is no package the other
+    /// members' `workspace-hack` dependency finds.
     fn write_hack_placeholder(&self, ws: &Path) -> anyhow::Result<()> {
-        if ws.join("hack/Cargo.toml").is_file() {
+        let current = fs::read_to_string(ws.join("hack/Cargo.toml")).unwrap_or_default();
+        let name = format!("\nname = {:?}\n", self.bin("hack"));
+        if current.contains(&name) {
             return Ok(());
         }
         self.write_hack(ws, "", "")
@@ -2875,10 +2880,9 @@ panic = \"abort\"
     /// ([`HOST_ONLY_FEATURES`]): `nsh test` builds without them.
     fn unify_features(&self, ws: &Path) {
         if !self.unify {
-            let current = fs::read_to_string(ws.join("hack/Cargo.toml")).unwrap_or_default();
-            if current.lines().nth(1) != Some("# key: ") {
-                let _ = self.write_hack(ws, "", "");
-            }
+            // Written only when it differs: a filled hack, or one under the
+            // name of the app's former crates.
+            let _ = self.write_hack(ws, "", "");
             return;
         }
         let Some(triple) = crate::runtime::rustc_host(None) else {
@@ -2964,6 +2968,27 @@ panic = \"abort\"
         format!("{:x}", hash.finalize())
     }
 
+    /// Whether one of the app's crates ships an SVG file under its
+    /// `assets/` directory, which `asset!`/`assets!` build only with
+    /// nsh-core's `svg` feature.
+    fn ships_svg(&self) -> bool {
+        fn has_svg(dir: &Path) -> bool {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|e| {
+                let path = e.path();
+                if path.is_dir() {
+                    has_svg(&path)
+                } else {
+                    path.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("svg"))
+                }
+            })
+        }
+        self.crates.iter().any(|c| has_svg(&c.dir.join("assets")))
+    }
+
     /// Writes the crate `<ws>/describe`: the program that describes the
     /// app's UI sets (nsh-core `ui::description`), linking only its crates
     /// and what their registries need, so `nsh` learns of them without
@@ -2976,8 +3001,17 @@ panic = \"abort\"
                  [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\nnsh-core = {}\n{}\n{}\n",
                 self.bin("describe"),
                 self.bin("describe"),
-                // The sets' declarations make `.nsh/types`.
-                self.nsh.dep("nsh-core", ", features = [\"declarations\"]"),
+                // The sets' declarations make `.nsh/types`; an SVG asset of
+                // the app's crates (`assets!`) builds only with `svg`, which
+                // no runner's nsh-platform brings into this graph.
+                self.nsh.dep(
+                    "nsh-core",
+                    if self.ships_svg() {
+                        ", features = [\"declarations\", \"svg\"]"
+                    } else {
+                        ", features = [\"declarations\"]"
+                    }
+                ),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -5323,6 +5357,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The hack is named after the app's crates: when they change, one
+    /// left in the workspace is written again under the new name, or the
+    /// other members' dependency on it finds no package.
+    #[test]
+    fn hack_follows_a_change_of_crates() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-hack-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        write_crate(&one, "app-one", "", "");
+        write_crate(&two, "app-two", "", "");
+        let before = app(&dir, &[("app-one", one.clone())], None);
+        let mut after = app(&dir, &[("app-one", one), ("app-two", two)], None);
+        after.unify = false;
+        let ws = after.workspace.clone();
+        let hack = ws.join("hack/Cargo.toml");
+        let name = |app: &RustApp| format!("\nname = {:?}\n", app.bin("hack"));
+        assert_ne!(name(&before), name(&after));
+        let filled = "[dependencies]\nlog = \"0.4\"\n";
+
+        // The placeholder replaces a filled hack of the former crates...
+        before.write_hack(&ws, "abc", filled).unwrap();
+        after.write_hack_placeholder(&ws).unwrap();
+        let written = std::fs::read_to_string(&hack).unwrap();
+        assert!(written.contains(&name(&after)), "{written}");
+        assert!(!written.contains("dependencies"), "{written}");
+        // ...and keeps one of the current crates.
+        after.write_hack(&ws, "abc", filled).unwrap();
+        after.write_hack_placeholder(&ws).unwrap();
+        let written = std::fs::read_to_string(&hack).unwrap();
+        assert_eq!(written.lines().nth(1), Some("# key: abc"), "{written}");
+
+        // Describing alone rewrites an empty hack of the former crates.
+        before.write_hack(&ws, "", "").unwrap();
+        after.write_workspace().unwrap();
+        let written = std::fs::read_to_string(&hack).unwrap();
+        assert!(written.contains(&name(&after)), "{written}");
+        assert!(!written.contains(&name(&before)), "{written}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Writes the crate `package` in `dir` with `lib` as its `src/lib.rs`
     /// and `deps` in its `[dependencies]`.
     fn write_crate(dir: &Path, package: &str, lib: &str, deps: &str) {
@@ -7160,10 +7234,43 @@ panic = \"abort\"
             .map(|l| l.split(' ').next().unwrap())
             .collect();
         assert_eq!(nsh, ["nsh-core"], "{manifest}");
+        assert!(
+            manifest.contains("features = [\"declarations\"]"),
+            "{manifest}"
+        );
         assert!(manifest.contains("name = \"nsh-app-charts-aebab085-describe\""));
         // Named after its first crate and a digest of all of them: another
         // app's crates build apart.
         assert!(read("test/Cargo.toml").contains("name = \"nsh-app-charts-aebab085-test\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The describing program compiles the app's crates, whose `assets!`
+    /// fail without nsh-core's `svg` when they ship an SVG: it turns `svg`
+    /// on then, and only then.
+    #[test]
+    fn the_describe_program_has_svg_when_a_crate_ships_an_svg_asset() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-svg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("native/icons");
+        let app = app(&dir, &[("icons", crate_dir.clone())], None);
+        let describe = || {
+            app.write_workspace().unwrap();
+            std::fs::read_to_string(app.workspace.join("describe/Cargo.toml")).unwrap()
+        };
+        std::fs::create_dir_all(crate_dir.join("assets/icons")).unwrap();
+        std::fs::write(crate_dir.join("assets/logo.png"), b"").unwrap();
+        let manifest = describe();
+        assert!(
+            manifest.contains("features = [\"declarations\"]"),
+            "{manifest}"
+        );
+        std::fs::write(crate_dir.join("assets/icons/close.SVG"), b"<svg/>").unwrap();
+        let manifest = describe();
+        assert!(
+            manifest.contains("features = [\"declarations\", \"svg\"]"),
+            "{manifest}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

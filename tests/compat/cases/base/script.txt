@@ -928,6 +928,7 @@ covers [props] Menu.backdropStyle
 covers [props] Menu.trigger
 covers [events] Menu.onOpenChange
 covers [props] MenuItem.closeOnSelect
+covers [props] MenuItem.destructive
 covers [events] MenuItem.onSelect
 covers [props] Submenu.trigger
 covers [props] Submenu.open
@@ -1132,6 +1133,11 @@ noprop id:plain accessibilityDescription
 # A plain item stays a menuitem with no checked state.
 prop id:plain role menuitem
 prop id:plain accessibilityState {}
+# `destructive`: its `data-destructive:` classes apply, a plain item's do
+# not; it stays a menuitem for screen readers.
+style id:delete backgroundColor #444444ff
+nostyle id:plain backgroundColor
+prop id:delete role menuitem
 # Choosing a radio closes the menu (`closeOnSelect` defaults to true).
 tap text:SizeItem
 expect Sort: size
@@ -4357,11 +4363,11 @@ expect alpha
 # level 2 folds the inner block alone.
 # The gutter's strip of decorations' marks is `gutterDecorationsWidth`
 # wide, before the line numbers and the fold markers: the gutter is
-# 12 + 4 + 15 + 20 + 4 wide.
-frame below:parent:parent:parent:parent:span:c(); 0 0 55 200
-# Its vertical scroll view (below the layer drawn over it) keeps its bar
+# 12 + 4 + 15 + 20 + 4 wide, before the text's horizontal scroll view.
+frame below:scroll:span:c(); 0 0 55 200
+# Its vertical scroll view, around the horizontal one, keeps its bar
 # within `scrollbarInset`.
-prop below:parent:parent:parent:parent:parent:parent:span:c(); scrollbarInset top=6 right=2 bottom=6
+prop scroll:scroll:span:c(); scrollbarInset top=6 right=2 bottom=6
 tap id:fold-level
 expect Folded: 1-2
 # Folding the outer block recursively keeps the inner one folded, so
@@ -4478,6 +4484,24 @@ expect end
 tap id:measure
 expect Rows: 40 20 40
 covers [props] Editor.decorations
+
+# base-editor-blocks
+tap id:case-base-editor-blocks
+# Each block holds what `renderBlock` rendered for it.
+expect Block photo 60
+expect Block note 30
+# The content holds the three rows of 20 and the blocks' room.
+expect Content: 300x150
+# A press on a block's content is its own: the caret does not move.
+tap id:block-photo
+expect Pressed: 1
+expect Caret: none
+# The second line is below the block under the first, the third below
+# the block above it.
+tap id:measure
+expect Rows: 80 130
+covers [props] Editor.blocks
+covers [props] Editor.renderBlock
 
 # base-diff
 tap id:case-base-diff

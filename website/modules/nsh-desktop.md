@@ -489,7 +489,7 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
-Standalone macOS apps can include the system's requests in the same confirmation:
+Standalone macOS, Windows and Linux apps can include the system's requests in the same confirmation:
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -511,6 +511,18 @@ app's cleanup runs, then AppKit terminates the process. Rust hosts put that clea
 after `run_app`. `cancelQuitRequest()` cancels the system request and keeps the app running. An unanswered system
 request is cancelled after 110 seconds, before AppKit's logout timeout. Removing the last listener or changing the
 options also cancels a pending request.
+
+On Windows, the app answers the system at once and holds the session open while it decides. Windows lists it among
+the apps that keep the session from ending, and the session ends once `quit()` has quit the app. `cancelQuitRequest()`
+keeps the app running, and the user can still end the session from that screen, which quits the app as before. An
+installer that closes the app (the Restart Manager) and a forced shutdown always quit without asking.
+
+On Linux, the request comes only where a session manager asks apps before the session ends: the GNOME session manager,
+or the XDG desktop portal's Inhibit in a Flatpak or Snap sandbox. There the app holds a logout inhibitor while it
+decides, and the session manager lists it among the apps keeping the session open. `quit()` releases it and quits the
+app; `cancelQuitRequest()` keeps the app running and keeps the inhibitor until one of the app's windows has the focus
+again, so the logout stays refused. Without a session manager (most tiling compositors), nothing asks before the
+session ends: the app runs its cleanup and quits as before, also when systemd stops it with SIGTERM.
 
 While a confirmation is pending, repeated Quit requests share it. If a system request arrives during that
 confirmation, the same answer also approves or cancels the system request.

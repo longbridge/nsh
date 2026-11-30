@@ -266,6 +266,54 @@ fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElem
 
 放在末端的标记则写在内容里，在条目上加 `group`，用 `group-checked:` 类设置它的样式。
 
+<a id="destructive-items"></a>
+
+## 破坏性条目
+
+删除、移除、停止这类操作的条目设置 `destructive`。条目会带上 `data-destructive` 属性，`data-destructive:` 类随之生效（例如标签用主题的 `destructive` 颜色、高亮带一层浅色）；在条目上加 `group`，图标可以用 `group-data-destructive:` 跟随。外观仍由应用决定，和其他状态一样；屏幕阅读器把它当作普通条目读出，所以标签要写清楚做什么（“删除”，而不是“确定”）。
+
+```tsx tabs
+import { Image, Text } from "nsh";
+import { MenuItem } from "nsh/base";
+import trash from "./icons/trash.svg"; // Lucide trash-2
+
+<MenuItem
+  destructive
+  onSelect={remove}
+  class="group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 data-destructive:text-destructive data-destructive:hover:bg-destructive/10 data-destructive:focus:bg-destructive/10"
+>
+  <Image src={trash} class="size-4 tint-muted-foreground group-data-destructive:tint-destructive" />
+  <Text>Delete</Text>
+</MenuItem>
+```
+
+```rust tabs
+use nsh_base::menu_item;
+use nsh_core::prelude::*;
+
+// Lucide trash-2, in the crate's assets/icons.
+const TRASH: ImageAsset = asset!("icons/trash.svg");
+
+fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .destructive(true)
+        .on_select(on_select)
+        .app_class(Some(SharedString::from(
+            "group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 \
+             data-destructive:text-destructive data-destructive:hover:bg-destructive/10 \
+             data-destructive:focus:bg-destructive/10",
+        )))
+        .child(
+            image(TRASH)
+                .size(px(16.0))
+                .app_class(Some(SharedString::from("tint-muted-foreground group-data-destructive:tint-destructive"))),
+        )
+        .child(text("Delete"))
+}
+```
+
+破坏性条目放在最后、分隔线之后，避免在选其他条目时误选。系统菜单的 `MenuButtonItem` 有自己的 `destructive`（见下文 MenuButton 一节）。
+
 <a id="entrance-and-exit"></a>
 
 ## 出现与离开
@@ -477,6 +525,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 |---|---|---|---|---|
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不可选择；`disabled:` 样式生效。 |
 | `checked` | `.checked(..)` | `boolean` | 无 | 是否勾选，设置后它就是可勾选的条目；值由应用持有。 |
+| `destructive` | `.destructive(..)` | `boolean` | `false` | 破坏性操作：`data-destructive:` 类生效（见[破坏性条目](#destructive-items)）。 |
 | `checkedStyle` | `.checked_style(..)` | `StyleProp<ViewStyle>` | 无 | 勾选时的样式，与 `checked:` 类相同。 |
 | `role` | `.role(..)` | `AccessibilityRole` | 有 `checked` 时为 `"menuitemcheckbox"`，否则为 `"menuitem"` | 它对屏幕阅读器而言是什么；一组选项中的一个用 `"menuitemradio"`。 |
 | `indicatorClass`、`indicatorStyle` | `.indicator_class(..)`、`.indicator_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 指示部件，位于内容之前；它的 `checked:` 和 `disabled:` 类跟随条目。 |
@@ -484,7 +533,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `closeOnSelect` | `.close_on_select(..)` | `boolean` | `true` | 选择它会关闭菜单。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容不足以说明时，屏幕阅读器读出的文字。 |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | 无 | 名称之外的说明，屏幕阅读器在名称之后读出：例如这个选项做什么。 |
-| `children`、`class`、`style` | `.child(..)`、样式方法 | | 无 | 它的内容和外观，支持 `hover:`、`active:` 和 `checked:` 状态。 |
+| `children`、`class`、`style` | `.child(..)`、样式方法 | | 无 | 它的内容和外观，支持 `hover:`、`active:`、`checked:` 和 `data-destructive:` 状态。 |
 
 ### Submenu
 

@@ -3204,6 +3204,176 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A scroll view 236 points long on its axis with 8 points of padding
+/// around one child `child` long, and `extra` ops after.
+fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
+    let (main, cross) = if horizontal {
+        ("width", "height")
+    } else {
+        ("height", "width")
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        ),
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(horizontal),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(
+            3,
+            &[
+                (main, StyleValue::Number(child)),
+                ("flexShrink", StyleValue::Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+    ];
+    ops.extend(extra);
+    apply(&mut c, ops);
+    c
+}
+
+fn scroll_content_size(batch: &MountBatch, id: NodeId) -> Option<Size<Points>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ScrollContent { id: i, size } if *i == id => Some(*size),
+        _ => None,
+    })
+}
+
+/// A scroll view's content extent holds its padding once on each side:
+/// content that fits with its padding is as long as the view, so it does
+/// not scroll, and content past it scrolls to its end padding and no
+/// further.
+#[test]
+fn scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(false, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 236.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 516.0)));
+}
+
+/// So does a horizontal one's, along its width (its trailing padding the
+/// right one).
+#[test]
+fn horizontal_scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(true, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// Right to left, a horizontal scroll view's trailing padding is its left
+/// one: each side's padding is still held once.
+#[test]
+fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
+    // A style replaces the one before it: the view's size again, with
+    // uneven side padding.
+    let rtl = vec![style_op(
+        2,
+        &[
+            ("width", StyleValue::Number(236.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("direction", StyleValue::Str("rtl")),
+            ("paddingVertical", StyleValue::Number(8.0)),
+            ("paddingLeft", StyleValue::Number(12.0)),
+            ("paddingRight", StyleValue::Number(4.0)),
+        ],
+    )];
+    let mut c = padded_scroll(true, 220.0, rtl);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// An absolutely positioned child reaches the extent with its own box,
+/// without the end padding that follows the content in flow, as in CSS: a
+/// child 50 points long 300 points into the padding box ends the content
+/// at 350.
+#[test]
+fn scroll_content_ends_at_an_absolute_child_without_padding() {
+    let absolute = vec![
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(
+            4,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(300.0)),
+                ("height", StyleValue::Number(50.0)),
+                ("width", StyleValue::Number(50.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    let mut c = padded_scroll(false, 20.0, absolute);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 350.0)));
+}
+
+/// A scroll view with nothing in it is its padding: an empty content box
+/// between its leading and trailing padding, as a CSS scroll container's.
+#[test]
+fn an_empty_scroll_view_is_its_padding() {
+    let mut c = padded_scroll(
+        false,
+        20.0,
+        vec![Op::Remove {
+            parent: 2,
+            child: 3,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 16.0)));
+}
+
 /// `scrollsToTop` reaches the scroll view's mounted behavior (iOS sets
 /// `UIScrollView.scrollsToTop` from it): on by default, off when the app
 /// says so, and on again.
@@ -27231,6 +27401,70 @@ mod views {
         assert!(holder.is_none(), "no holder keeps what left it");
     }
 
+    /// Wraps each of its children in a view of its own, placing them from
+    /// a signal of them.
+    #[derive(Default)]
+    struct Wraps;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct WrapsProps {
+        children: Children,
+    }
+
+    impl Component for Wraps {
+        type Props = WrapsProps;
+        type Event = NoEvent;
+
+        fn view(props: WrapsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            view().children_each(props.children, |child, _| view().p_1().child(child))
+        }
+    }
+
+    /// A list whose rows are wrapping components, each given a text while
+    /// `shown`; a press hides the texts, then replaces the row.
+    #[component]
+    fn WrappedRows() -> impl IntoElement {
+        let items = signal(vec![1]);
+        let shown = signal(true);
+        view()
+            .on_press(move || {
+                shown.set(false);
+                items.set(vec![2]);
+            })
+            .child(each(
+                items,
+                |n| *n,
+                move |item, _| {
+                    Wraps::element(WrapsProps {
+                        children: Children::default(),
+                    })
+                    .child(when(shown, move || text(format!("row {}", item.get()))))
+                },
+            ))
+    }
+
+    #[test]
+    fn content_leaves_a_nested_component_whose_row_went_in_the_same_commit() {
+        let mut c = core();
+        c.mount_root(&Root::new::<WrappedRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let host = root_host(&batch);
+        let row = text_node(&batch, "row 1");
+        // The text's region queues its patch first; the row then goes, and
+        // the wrapping component's view with it, before the commit applies
+        // either.
+        assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(c.key(row).is_err(), "the text went");
+        assert!(texts(&batch).is_empty(), "{:?}", batch.items);
+        let wrapping = c
+            .components
+            .instances
+            .values()
+            .find(|i| !i.js_children.is_empty());
+        assert!(wrapping.is_none(), "no component keeps what left it");
+    }
+
     /// JSX text straight in a component's children (`<Button>Open</Button>`):
     /// JS sends a raw text run, kept without a node until a use needs one.
     /// The component places it, so it gets its node.
@@ -32715,6 +32949,95 @@ mod rust_windows {
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
     }
 
+    /// A dialog with a disabled button, an enabled one and a field.
+    #[derive(Clone, PartialEq, Props)]
+    struct FocusDialogProps {
+        #[prop(default)]
+        auto: bool,
+    }
+
+    #[component]
+    fn FocusDialog(props: FocusDialogProps) -> impl IntoElement {
+        let auto = props.auto;
+        view().child(view().on_press(|| {})).child(
+            modal()
+                .child(text("title"))
+                .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input().auto_focus(auto)),
+        )
+    }
+
+    fn open_focus_dialog(os: crate::platform::Os, auto: bool) -> (MountBatch, Option<NodeId>) {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&crate::element::Root::new::<FocusDialog>(move || {
+            FocusDialogProps { auto }
+        }));
+        let batch = c.commit().unwrap();
+        let ok = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == "ok" => Some(*id),
+            _ => None,
+        });
+        let button = ok.and_then(|ok| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == ok => Some(*parent),
+                _ => None,
+            })
+        });
+        (batch, button)
+    }
+
+    fn focus_commands(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_opening_focuses_its_first_enabled_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let (batch, button) = open_focus_dialog(os, false);
+            let button = button.expect("the ok button");
+            assert_eq!(focus_commands(&batch), [button], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
+        let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert!(
+            focus_commands(&batch).is_empty(),
+            "{:?}",
+            focus_commands(&batch)
+        );
+    }
+
+    #[test]
+    fn a_dialog_on_a_phone_moves_no_focus() {
+        for os in [crate::platform::Os::Ios, crate::platform::Os::Android] {
+            let (batch, _) = open_focus_dialog(os, false);
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
@@ -38156,6 +38479,46 @@ fn bench_hint_overlays_per_commit() {
                 "{idiom:?} {n} tooltips ({} anchors listening): {best:?} a commit",
                 c.overlay_state.hinting.len(),
             );
+        }
+    }
+}
+
+/// Rust rows each of a width of its own, as a chart's bars are: the core
+/// keeps each style's lowered rules, found by the style's hash
+/// (`Components::lowered`).
+mod own_widths {
+    use super::*;
+    use crate::{element::Root, prelude::*};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct BarsProps {
+        #[prop(default)]
+        n: u32,
+    }
+
+    #[component]
+    fn Bars(props: BarsProps) -> impl IntoElement {
+        view().children((0..props.n).map(|i| view().w(px(1.0 + i as f32)).h(px(4.0))))
+    }
+
+    /// The mount of `n` bars, the first commit included.
+    /// `cargo test --release -p nsh-core --lib bench_bars_of_their_own_widths
+    /// -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_bars_of_their_own_widths() {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let best = (0..5)
+                .map(|_| {
+                    let mut c = core();
+                    let start = std::time::Instant::now();
+                    c.mount_root(&Root::new::<Bars>(move || BarsProps { n }));
+                    c.commit().unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            eprintln!("{n} bars: {best:?} a mount");
         }
     }
 }
@@ -47348,6 +47711,93 @@ mod terminal_layout {
         );
         assert_eq!(frame_of(&batch, 5), Some(rect(56.0, 0.0, 32.0, 16.0)));
         assert!(left_out(&batch, 8));
+        // The painter draws the label of the one laid out as its label.
+        assert!(view_style_of(&batch, 5).is_some_and(|s| s.shows_label));
+    }
+
+    #[test]
+    fn a_cover_control_over_a_card_is_not_shown_as_its_label() {
+        // A card's whole-card press target: a labelled control pinned over
+        // it (absolute, every inset 0) holding one empty view, and a
+        // labelled control holding nothing. Neither is an icon control
+        // whose content was left out: their content is nothing, so the
+        // layout gives them no row of their label and the painter must not
+        // draw it over the card's text.
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("alignSelf", V::Str("flex-start")),
+                ("padding", V::Number(12.0)),
+                ("borderWidth", V::Number(1.0)),
+            ],
+        );
+        ops.extend(text(3, 2, "Card title"));
+        for (id, holds) in [(5, true), (7, false)] {
+            ops.extend(view(
+                id,
+                2,
+                &[
+                    ("position", V::Str("absolute")),
+                    ("top", V::Number(0.0)),
+                    ("right", V::Number(0.0)),
+                    ("bottom", V::Number(0.0)),
+                    ("left", V::Number(0.0)),
+                ],
+            ));
+            ops.push(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            });
+            ops.push(Op::SetProp {
+                id,
+                prop: Prop::Accessibility(AccessibilityProp::Label(Some("Open the card".into()))),
+            });
+            if holds {
+                ops.extend(view(id + 1, id, &[]));
+            }
+        }
+        let batch = laid_out(ops);
+        for id in [5, 7] {
+            // Pinned over the card's rows, not one row of its label.
+            let frame = frame_of(&batch, id).unwrap();
+            assert!(frame.size.height > px(16.0), "{id}: {frame:?}");
+            assert!(
+                view_style_of(&batch, id).is_none_or(|s| !s.shows_label),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_measured_leaf_stops_at_its_maximum_height() {
+        // A maximum adds no rows, so it holds for a text and a field as for
+        // any box: past it their content scrolls (a field) or is clipped.
+        // Thirty rows of 40 columns (320pt) each.
+        let long = "x".repeat(40 * 30);
+        let mut ops = view(2, ROOT_ID, &[]);
+        ops.extend(text(3, 2, &long));
+        ops.push(style_op(3, &[("maxHeight", V::Number(80.0))]));
+        ops.extend(node(5, Tag::Input, 2, &[("maxHeight", V::Number(80.0))]));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Multiline(true),
+        });
+        let mut c = core();
+        terminal(&mut c, true);
+        apply(&mut c, ops);
+        let text = frame_of(&c.commit().unwrap(), 3).unwrap();
+        c.input_changed(5, &long, 1);
+        let field = frame_of(&c.commit().unwrap(), 5).unwrap();
+        // Five rows of 16pt, not thirty.
+        assert_eq!(text.size.height, px(80.0), "{text:?}");
+        assert_eq!(field.size.height, px(80.0), "{field:?}");
+        assert_eq!(field.origin.y, px(80.0), "under the text: {field:?}");
+        // Short content keeps its own height under the maximum.
+        c.input_changed(5, &"x".repeat(50), 2);
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.height), Some(px(32.0)));
     }
 
     #[test]
@@ -47773,6 +48223,50 @@ mod terminal_layout {
             _ => None,
         });
         assert_eq!(content, Some(size_pt(320.0, 160.0)));
+    }
+
+    /// A padded scroll view's content holds its padding once on each
+    /// side, as with Taffy's layout: a horizontal one's column of padding
+    /// each side (from 16pt) around a text that fits is as wide as the
+    /// view, and around a wider one scrolls to the right column and no
+    /// further.
+    #[test]
+    fn a_scroll_view_holds_its_trailing_padding_once() {
+        let content = |width: f32| {
+            let mut ops = node(
+                2,
+                Tag::Scroll,
+                ROOT_ID,
+                &[("width", V::Number(160.0)), ("padding", V::Number(16.0))],
+            );
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            });
+            ops.extend(node(
+                4,
+                Tag::Text,
+                2,
+                &[("width", V::Number(width)), ("flexShrink", V::Number(0.0))],
+            ));
+            ops.push(Op::CreateText {
+                id: 5,
+                text: "ABCDE".into(),
+            });
+            ops.push(Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            });
+            let batch = laid_out(ops);
+            assert_eq!(frame_of(&batch, 4).map(|f| f.origin.x.0), Some(8.0));
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScrollContent { id: 2, size } => Some(size.width.0),
+                _ => None,
+            })
+        };
+        assert_eq!(content(144.0), Some(160.0));
+        assert_eq!(content(400.0), Some(416.0));
     }
 
     #[test]
@@ -49909,9 +50403,14 @@ mod terminal_layout {
         assert_eq!(frame_of(&batch, 15).map(|f| f.origin.x), Some(Points(16.0)));
     }
 
-    #[test]
-    fn a_popup_trigger_shown_as_its_chevron_is_one_column() {
-        let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
+    /// An icon-only popup trigger padded each side (`Merge options`), with
+    /// `beside` after it in its row, `gap` apart.
+    fn icon_popup_trigger(beside: Option<&str>, gap: f32) -> MountBatch {
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[("flexDirection", V::Str("row")), ("gap", V::Number(gap))],
+        );
         ops.extend(pressable(
             3,
             2,
@@ -49932,12 +50431,42 @@ mod terminal_layout {
             3,
             &[("width", V::Number(16.0)), ("height", V::Number(16.0))],
         ));
-        let batch = laid_out(ops);
-        // `▾` in place of its label, with its padding's column each side.
+        if let Some(beside) = beside {
+            ops.extend(text(5, 2, beside));
+        }
+        laid_out(ops)
+    }
+
+    #[test]
+    fn a_popup_trigger_flush_against_words_is_one_column_of_its_arrow() {
+        // A split button's other half: the words beside it say what it
+        // opens, so it shows `▾` in place of its label, with its padding's
+        // column each side.
+        let batch = icon_popup_trigger(Some("Merge"), 0.0);
         assert_eq!(
             frame_of(&batch, 3).map(|f| f.size.width),
             Some(Points(24.0))
         );
+        let style = view_style_of(&batch, 3).unwrap();
+        assert!(style.shows_label && style.label_arrow_only);
+    }
+
+    #[test]
+    fn a_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+        // Alone, or apart from the words in its row (a toolbar's), only
+        // its name says what it opens: `Merge options ▾`, 15 columns, and
+        // its padding's column each side.
+        for batch in [
+            icon_popup_trigger(None, 0.0),
+            icon_popup_trigger(Some("Merge"), 8.0),
+        ] {
+            assert_eq!(
+                frame_of(&batch, 3).map(|f| f.size.width),
+                Some(Points(17.0 * 8.0))
+            );
+            let style = view_style_of(&batch, 3).unwrap();
+            assert!(style.shows_label && !style.label_arrow_only);
+        }
     }
 
     #[test]
@@ -50434,6 +50963,70 @@ mod terminal_layout {
         let batch = laid_out(ops);
         assert_eq!(frame_of(&batch, 6), Some(rect(160.0, 0.0, 8.0, 16.0)));
         assert_eq!(frame_of(&batch, 8).map(|f| f.origin.x), Some(Points(168.0)));
+    }
+
+    #[test]
+    fn a_labelled_resize_handle_is_a_divider_not_its_label() {
+        // A panel's resize handle pinned on its edge: an adjustable control
+        // with an accessibility label, holding only its grip (a small bar in
+        // an absolute strip). Its content is all left out, as an icon
+        // button's is, but it is a divider: one column, and the painter
+        // draws no label over it (one column would cut it to `…`).
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("width", V::Number(160.0)),
+                ("flexDirection", V::Str("row")),
+            ],
+        );
+        ops.extend(text(3, 2, "Sidebar"));
+        ops.extend(view(
+            5,
+            2,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("right", V::Number(-2.5)),
+                ("width", V::Number(6.0)),
+                ("cursor", V::Str("col-resize")),
+            ],
+        ));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Role(
+                crate::AccessibilityRole::Adjustable,
+            )),
+        });
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Label(Some("Resize the sidebar".into()))),
+        });
+        ops.extend(view(
+            6,
+            5,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("left", V::Number(1.5)),
+                ("width", V::Number(3.0)),
+                ("justifyContent", V::Str("center")),
+            ],
+        ));
+        ops.extend(view(
+            7,
+            6,
+            &[("width", V::Number(3.0)), ("height", V::Number(0.0))],
+        ));
+        let batch = laid_out(ops);
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.width), Some(Points(8.0)));
+        assert!(
+            view_style_of(&batch, 5).is_none_or(|s| !s.shows_label),
+            "{:?}",
+            view_style_of(&batch, 5)
+        );
     }
 
     #[test]

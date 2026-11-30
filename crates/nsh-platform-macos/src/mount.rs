@@ -415,6 +415,7 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 crate::file_drop::deleted(surface, *id);
+                crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
                     crate::access::deleted(&view);
                     crate::text_input::deleted(&view);
@@ -536,6 +537,8 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, &old);
                 view.moved();
                 crate::decor::style_changed(view, &old);
+                // A leaf that gets a decoration becomes a view (#2066).
+                view.settle_leaf();
                 crate::access::style_changed(view, &old);
             }
             MountItem::Text {
