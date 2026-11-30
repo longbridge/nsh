@@ -1,6 +1,6 @@
 ---
 title: DataTable
-description: "The DataTable component: a table of rows and columns that scrolls both ways over any number of either, with fixed, resizable, movable and sortable columns, row, column and cell selection, rows the app serves a page at a time, group labels, keyboard navigation and cells the app draws."
+description: "The DataTable component: a table of rows and columns that scrolls both ways over any number of either, with columns that hide, fix, resize, move and sort, row, column and cell selection, rows the app serves a page at a time, group labels, keyboard navigation and cells the app draws."
 group: base
 demo: el-data-table
 ---
@@ -87,6 +87,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
 | `selectable` | Whether it takes part in selection. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
 | `positiveClass` | Classes of the column's cells that hold a rise: a number above zero, or a text starting with `+`. |
@@ -99,7 +100,8 @@ height). `rowHeader` adds a column of row numbers at the left, which selects row
 ### Group labels
 
 `groups` puts labels above the columns, the lowest level first. Each level is a list of `{ label, span }` whose spans
-add up to the number of columns, or of the level below.
+add up to the number of columns, or of the level below. A hidden column takes no span: the spans count the columns
+shown.
 
 ```tsx
 <DataTable

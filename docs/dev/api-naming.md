@@ -234,6 +234,10 @@ component module like GPUI Kit's `gpui_component::table::ColumnFixed`, and follo
 `ColumnFixed::None` represents the unfixed state that GPUI Kit stores as `Option::None`.
 Left-fixed columns lead the order and right-fixed columns close it.
 
+`DataTable`'s column `hidden` is NSH's addition: GPUI Kit's `gpui_component::table::ColumnFixed` and
+gpui-component's `TableDelegate` have no column visibility. It names the state, as `StatusBar`'s `hidden` does,
+rather than a `visible` flag, and defaults false.
+
 `panActivation`'s `direction` and `edge` have no counterpart in `gpui-kit` or react-native-gesture-handler (which
 says a direction with a one-sided `activeOffsetX` range). `edge` and its `left` / `right` / `top` / `bottom` are
 UIKit's `UIScreenEdgePanGestureRecognizer.edges` and AndroidX `ViewDragHelper`'s `EDGE_*`; `direction` and its
