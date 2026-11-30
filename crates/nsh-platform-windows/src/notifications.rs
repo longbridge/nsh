@@ -159,7 +159,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
     match command {
         NotificationCommand::SetBadge(count) => {
             BADGE.set(*count);
-            apply_badge(surface);
+            for window in std::iter::once(root(surface)).chain(crate::app_window::hwnds(surface)) {
+                apply_badge(window);
+            }
         }
         NotificationCommand::Permission { id, ask: _ } => {
             answer_permission(surface, *id, permission());
@@ -206,9 +208,9 @@ pub(crate) fn taskbar_button_created() -> u32 {
 }
 
 /// Puts the count back on the taskbar button just made.
-pub(crate) fn button_created(surface: &Rc<Surface>) {
+pub(crate) fn button_created(window: HWND) {
     if BADGE.get() > 0 {
-        apply_badge(surface);
+        apply_badge(window);
     }
 }
 
@@ -553,16 +555,15 @@ fn answer_shown(surface: &Surface, id: u32, shown: bool) {
     );
 }
 
-/// The top-level window of `surface`: the one with a taskbar button.
+/// The top-level window that hosts `surface`.
 fn root(surface: &Surface) -> HWND {
     // SAFETY: a plain call; a destroyed window gives a null one.
     unsafe { GetAncestor(surface.hwnd(), GA_ROOT) }
 }
 
-/// Shows [`BADGE`] on the surface's taskbar button. Without a button yet this
-/// fails, and [`button_created`] does it again.
-fn apply_badge(surface: &Surface) {
-    let window = root(surface);
+/// Shows [`BADGE`] on a window's taskbar button. If the button does not
+/// exist yet, [`button_created`] reapplies the badge when the shell makes it.
+fn apply_badge(window: HWND) {
     if window.is_invalid() {
         return;
     }
