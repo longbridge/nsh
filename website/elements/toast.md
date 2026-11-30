@@ -23,9 +23,11 @@ own `toast(...)` on these, as the gallery does (`examples/gallery/toast.tsx`) an
 built on `gpui-base`'s toasts.
 
 Place them as the device expects. With a pointer, toasts are cards in a bottom corner that come up from below and are
-swiped sideways. On a phone or tablet, the system's notifications drop in from the top: show toasts there as banners
-across the width, inside the safe area (`placement="topCenter"`, the overlay at `top` with `safeArea().top`), entering
-from above and swiped up (`swipeDirection="up"`), so they stay clear of a tab bar and the keyboard. The gallery and the
+swiped sideways. On a phone or tablet, show them as capsules across the width at the bottom of the safe area, just above
+the bottom toolbar (`placement="bottomCenter"`, the overlay at `bottom` with `safeArea().bottom` plus the toolbar's
+height): fully round ends, a light glass background with a soft shadow, the kind's icon and the title on the left and
+the action (an Undo) on the right. They rise in, the next one peeks behind the newest, and a swipe down dismisses one
+(`swipeDirection="down"`). The gallery and the
 demo on this page switch on `platform.desktop`.
 
 ```tsx tabs
