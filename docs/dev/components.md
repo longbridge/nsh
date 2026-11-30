@@ -181,7 +181,11 @@ reasons: `reactive-components.md`.
   `text_view::merge_styles`, which gathers declarations alone in one pass): later ones win among declarations and,
   at equal variant rank, among typed styles of one kind, static or bound, while an element applies its declarations
   after its typed styles and its bound typed styles after its static ones, so a component applies an app's part
-  style after its own bound styles), `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
+  style after its own bound styles; a bound style follows typed styles only when it has some as the element is made,
+  so the style of parts a component picks by its own state (a selected row, a focused block, a reused row's
+  decorations) goes through `text_view::state_part_style`, which binds it with `state_inline_style` when the styles
+  the element can pick are typed; an element that keeps one part all its life needs no such binding),
+  `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
   instance each is a memo of its own, so a new value from JS or from a parent reaches only what read it
   (`props.title.get()` in a binding, `get_untracked()` in a listener). A plain field is read once. The JS face
   decodes a prop when JS sets it and sends the typed value (`Prop::RustProp`, an `AnyValue`); one of the wrong type

@@ -1010,3 +1010,58 @@ fn typed_row_styles_merge_in_order_the_later_winning() {
     assert_eq!(color("text:AAPL"), nsh_core::Color(0xff00_00ff));
     assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
 }
+
+/// Quotes whose only typed part styles (`StyleRefinement`, as a Rust app
+/// types them) are on parts the table adds as its state changes: a
+/// selected row red, a hovered one blue, the sorted title green. Pressing
+/// `Sort` sorts by symbol.
+#[component]
+fn TypedStateStyles() -> impl IntoElement {
+    use nsh_base::{DataTableStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+    let mut styles = DataTableStyles::default();
+    styles.row_selected = Some(color(0xff0000));
+    styles.row_hover = Some(color(0x0000ff));
+    styles.header_cell_sorted = Some(color(0x00ff00));
+    let sorted = signal(false);
+    view()
+        .child(
+            data_table()
+                .h(px(200.0))
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                .sort(move || {
+                    sorted.get().then(|| {
+                        let mut sort = DataTableSort::default();
+                        sort.key = "symbol".into();
+                        sort
+                    })
+                })
+                .styles(styles),
+        )
+        .child(text("Sort").on_press(move || sorted.set(true)))
+}
+
+#[test]
+fn typed_styles_of_parts_the_state_adds_apply_when_it_adds_them() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TypedStateStyles>())
+    };
+    // A desktop, for the pointer to rest on a row.
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let color = |app: &Headless, selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_ne!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    app.press("text:AAPL").unwrap();
+    assert_eq!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    app.hover("text:MSFT").unwrap();
+    assert_eq!(color(&app, "text:MSFT"), nsh_core::Color(0x0000_ffff));
+    assert_ne!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+    app.press("text:Sort").unwrap();
+    assert_eq!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+}

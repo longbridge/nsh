@@ -21,7 +21,7 @@ mod view;
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
-pub(crate) use self::parts::merge_styles;
+pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
