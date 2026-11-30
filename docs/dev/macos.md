@@ -226,12 +226,12 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   demo's pulsing sparklines redrew all 22 rows at 120 Hz). A canvas in sight redraws only the area its changed values
   cover (`NshView::redraw_rect`: `setNeedsDisplayInRect:` on the content layer; `docs/dev/canvas.md`, "Partial
   redraws").
-- **Trackpad scrolls are shown in step with the display** (`scroll.rs`, `Resampled`): gesture and momentum events
-  are resampled to the display's frames. Mouse wheels (no phases) still move at once, as AppKit's; on a
-  `smoothWheel` view they glide on the curve every desktop shares (`nsh_core::scroll::wheel_glide`, Chromium's), unless
-  the system reduces motion, and a view's `wheelLineHeight` replaces AppKit's 10-point line. Precise scrolls outside a
-  gesture never glide. Anything else that moves the
-  view (a drag, an animated scroll, a spring back) first shows where the events got to (`settle`).
+- **Trackpad scrolls are shown in step with the display** (`scroll.rs`, `Resampled`): gesture events are resampled to
+  the display's frames (a glide sets each frame's offset itself). Mouse wheels (no phases) still move at once, as
+  AppKit's; on a `smoothWheel` view they glide on the curve every desktop shares (`nsh_core::scroll::wheel_glide`,
+  Chromium's), unless the system reduces motion, and a view's `wheelLineHeight` replaces AppKit's 10-point line.
+  Precise scrolls outside a gesture never glide. Anything else that moves the view (a drag, an animated scroll, a
+  spring back) first shows where the events got to (`settle`).
 - **Trackpads stretch content past the edges as `NSScrollView` does** (`scroll.rs`, `gesture_move`): a twentieth of
   the fingers' travel past the edge, AppKit's `_NSElasticDeltaForReboundDelta` on macOS 26 (tabulated, and measured
   with an `NSScrollView` logging its events: 300 points of the fingers' deltas past the top showed 15, 719 showed 37;
@@ -241,21 +241,41 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   stiff past its top short of its threshold, as AppKit's refresh controller: the fingers' moves divided by
   `0.1 + 0.9 p^4` of the share `p` of the threshold shown, which takes 5.6 times the threshold to reach it
   (`stretch_for`).
-- **Content springs back from past the edges as in `NSScrollView`** (`scroll.rs`, `Phase::Bounce`), on AppKit's
+- **A flick glides as `NSScrollView`'s do** (`scroll.rs`, `GestureSpeed`, `Phase::Coast`, `glide_at`): an `NSScrollView`
+  (responsive scrolling) glides on its own when the fingers lift rather than following the system's momentum events, and
+  so does NSH. AppKit's two halves were tabulated on macOS 26 by calling them from a script and checked by hand with a
+  trackpad, hooked in a test process beside a live `NSScrollView`. The speed is `_NSScrollingConcurrentEventMonitor`'s
+  `velocity`: each event counts along the axis it moves most along (vertically when both are equal) as its move over the
+  time since the last event taken, which is all of the speed where there is none yet or it turns, and otherwise four
+  fifths of it, the rest the speed so far; an event within 2 ms of the last one taken is left out, and one 200 ms or
+  more after it starts over from 0. Resting fingers send events that move by 0, so a stop before the lift leaves next to
+  nothing. It gave the speed `NSScrollView`'s glides started at in 72 of 74 flicks. The glide is
+  `_NSScrollingMomentumCatesCalculator`'s, each axis on its own: at `v` points per second it lasts `cbrt(v / 4000)`
+  seconds, its speed falling as the cube of the time left, so it goes `v T / 4`; each of the 121 glides hooked away from
+  the edges was headed within a point of where it puts them. In 70 of those flicks the system's momentum events, which
+  NSH followed before, took the content 3.8 times as far for light ones (under 2 points per ms; medians), 1.9 times for
+  medium and 1.1 times for strong ones. NSH starts the glide when the system's momentum begins rather than at the lift:
+  the system sends it when fingers lift moving (within 13 ms in every flick measured), so gestures without it
+  (`nsh test`'s scrolls, synthesized events) still stop where the fingers leave them; in the two hand flicks without it,
+  AppKit's glides went 0 and 18 points. The glide goes on from where the fingers left the content as the frames show it,
+  the momentum's events move nothing, `onMomentumStart` comes as it begins and `onMomentumEnd` and `onScrollEnd` as it
+  ends. It stops where it shows if the system's momentum ends first, as `NSScrollView`'s did by hand both when fingers
+  touched the trackpad (for fingers that rest there the momentum's end is all the system sends) and when the momentum
+  ran out early in fast flicks (with 13 to 37 points of the glide left), and at a mouse press anywhere. Not copied:
+  AppKit kept no speed for a gesture whose first move came within 2 ms of its start (one flick of 74 lost its glide),
+  and once counted a momentum event already queued at the lift.
+- **Content springs back from past the edges as in `NSScrollView`** (`scroll.rs`, `Motion::Spring`), on AppKit's
   spring, `_NSElasticDeltaForTimeDelta` (tabulated on macOS 26, the function WebKit's rubber band calls): content `x0`
   past the edge moving at `v` is `(x0 + 0.31 v t) e^(-t / 80 ms)` past it `t` later. Let go past an edge, the content
-  springs back from where it shows at the fingers' speed as they lift (none after a pause: the velocity tracker's; at
-  rest it falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end. The system's momentum running into an edge of a
-  view that bounces carries the content past it from the frame that shows it at the edge, leaving it at the momentum's
-  speed, and springs back; the momentum's remaining events go unused, as WebKit's rubber band on macOS ignores them,
-  and `onMomentumEnd` and `onScrollEnd` come when the content is back. Measured against `NSScrollView` with a trackpad
-  on a 120 Hz display, run into the top at 12.8 points per ms it went 114 points past (about 9 points for each point
-  per ms), out in about 70 ms, back to a tenth of that by about 390 ms (at any speed) and within a point by about 600
-  ms. The speed is the events' move over their time about two events back (`event_speed`): the interval `Resampled`
-  smooths still holds a gesture's two events a frame as the momentum begins (5 to 7 ms rather than 8.3) and one
-  event's time wanders around the frames (6 and 10 ms apart at 120 Hz), so one event's move over either measured a
-  flick near an edge, whose momentum runs into it in its first events, up to 1.7 times as fast. A view with
-  `bounces: false` stops at the edge and ends with the system's momentum.
+  springs back from where it shows at the fingers' speed as they lift (`GestureSpeed`: none after a stop; at rest it
+  falls as `e^(-t / 80 ms)`), with `onScrollEnd` at the end; moving back in fast enough that a glide from there would
+  take it past the edge, it glides in instead, as AppKit's glide calculator takes it on from past an edge (`let_go`).
+  A glide that runs into an edge of a view that bounces leaves it at its speed there and springs back, as the
+  calculator does (tabulated: from the edge, at the curve's speed there), and `onMomentumEnd` and `onScrollEnd` come
+  when the content is back. Measured against `NSScrollView` with a trackpad on a 120 Hz display, run into the top at
+  12.8 points per ms it went 114 points past (about 9 points for each point per ms), out in about 70 ms, back to a
+  tenth of that by about 390 ms (at any speed) and within a point by about 600 ms. A view with `bounces: false` stops
+  its glide at the edge, which ends it.
 - **One hop per commit.** The engine runs on its own thread; its sink queues each commit and wakes the main queue once
   (`DispatchQueue::main`), and the main thread applies every queued batch in order (`surface.rs`, `mount.rs`).
   While native animations or the platform's own (a scroll glide, a zoom) run, batches are spread over frames so a
@@ -373,7 +393,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
 | Decoration | `decor.rs`, `visual.rs` | The view's layer for one radius (circular or continuous), shape layers for differing radii and borders whose sides differ or are dashed / dotted; box and inset shadows, gradients, outlines, filters (iOS's `visual.rs`), `mixBlendMode` as the layer's compositing filter; a backdrop as a subview: an `NSVisualEffectView` with `macos={{ backdrop }}`'s material, blending and state or the blur's popover material, or glass with `glassTintColor`, with the background moved to a fill layer above it; `apply` caches what it set, so per-frame calls are cheap; a layer has one mask, so when the view's own layer carries the corner shape for differing radii, `clipPath` and `maskImage` mask that shape instead of the layer, and corners and effect apply together (`tests/native/mask_corners.rs`) |
 | Images | `image.rs`, `blur.rs` | Loaded through the core's shared loader and decoded images (`docs/dev/images.md` "Loading and memory"): ImageIO thumbnails at the view's size bucket, in the process's image budget, downloaded with `NSURLSession` (the core loader's transport hook, so the system's proxies, authentication and ATS apply), leased by the views showing them; blur and color filters baked into variants in the same budget; `asset:/`, http(s), `file:`, `data:`; tint as a colored layer masked by the image; animated GIF / APNG / WebP as a keyframe animation of `contents` |
 | Canvas | `canvas.rs` | The recorded drawing replayed with Core Graphics (iOS); drawings that clear or composite go into a transparency layer, so they only touch the canvas's own pixels |
-| Scroll views | `scroll.rs` | Offsets of their own (deceleration, snap durations, the indicator's geometry and reveal distances are `nsh_core::scroll`'s, the other desktops'), shown by the container's bounds origin when it contains inputs, otherwise by its layer's `sublayerTransform` and committed to its bounds origin at rest; trackpad scrolls follow the system's phases and momentum (rubber banding while the fingers are down, as stiff as `NSScrollView`'s, past an edge the innermost view along the gesture whose content overflows or that pulls to refresh, or for a vertical gesture the outermost vertical view when none overflows, a spring back after, `NSScrollView`'s; momentum that runs into an edge of a view that bounces goes past it and springs back the same way; a mouse press anywhere stops the momentum), notched wheels move 10 points per line (or the view's `wheelLineHeight`; gliding on a `smoothWheel` view) and stay on their view for 200 ms; mouse drags never scroll (they are the app's: pans, responders, text selection); snapping and paging glide from where the fingers lift; sticky cells; the indicator and refresh spinner in an overlay view that lets the mouse through (the root still lets the mouse drag the indicator as a scroll bar, and the indicator shows and is kept as on Linux); the keyboard scrolls as on Linux; a field that gets the focus is scrolled into view; zoomable views (`maximumZoomScale` above `minimumZoomScale`) scroll both ways, zoom with trackpad pinches and Control + wheel around the pointer and with `zoomTo` (eased, as the web's), center content smaller than the viewport (`centerContent`) and show no indicator |
+| Scroll views | `scroll.rs` | Offsets of their own (deceleration, snap durations, the indicator's geometry and reveal distances are `nsh_core::scroll`'s, the other desktops'), shown by the container's bounds origin when it contains inputs, otherwise by its layer's `sublayerTransform` and committed to its bounds origin at rest; trackpad scrolls follow the system's phases (rubber banding while the fingers are down, as stiff as `NSScrollView`'s, past an edge the innermost view along the gesture whose content overflows or that pulls to refresh, or for a vertical gesture the outermost vertical view when none overflows, a spring back after, `NSScrollView`'s) and a flick glides as `NSScrollView`'s do once the system's momentum begins, at the fingers' speed as AppKit measures it and on AppKit's curve, not with the momentum's events (a glide into an edge of a view that bounces goes past it and springs back the same way; the momentum's end, which fingers touching the trackpad bring, or a mouse press anywhere stops it), notched wheels move 10 points per line (or the view's `wheelLineHeight`; gliding on a `smoothWheel` view) and stay on their view for 200 ms; mouse drags never scroll (they are the app's: pans, responders, text selection); snapping and paging glide from where the fingers lift, at their speed as AppKit measures it; sticky cells; the indicator and refresh spinner in an overlay view that lets the mouse through (the root still lets the mouse drag the indicator as a scroll bar, and the indicator shows and is kept as on Linux); the keyboard scrolls as on Linux; a field that gets the focus is scrolled into view; zoomable views (`maximumZoomScale` above `minimumZoomScale`) scroll both ways, zoom with trackpad pinches and Control + wheel around the pointer and with `zoomTo` (eased, as the web's), center content smaller than the viewport (`centerContent`) and show no indicator |
 | Input | `input.rs`, `nsh_core::input` | The root's `hitTest:` takes every mouse event inside it, and NSH picks the view itself (transforms inverted, `overflow`, `pointerEvents`, hit slop, hidden screens, views animating out); a hosted view gets the event from AppKit only where NSH's picking lands on it, even below `pointerEvents: none` overlays (`native_at`): AppKit's own picking would give a web view the clicks on what NSH draws over it (a menu outside its parent's frame, transformed views) and on web views that are hidden, animating out or under `pointerEvents: none`. Touches for the responder system, `panActivation` gates, presses, long presses, pressed and hovered states, `onMouseEnter` / `onMouseLeave` / `onMouseMove`, cursors (`NSCursor`), native pans, trackpad pinch and rotation (Control + wheel pinches), the mouse's back button goes back; the decisions over plain data (a press's events, `panActivation` gates, hover changes, hit areas, wheel latching) are `nsh_core::input`'s, shared with the other desktop backends |
 | Keyboard | `keyboard.rs`, `keymap.rs`, `input.rs` | One local monitor per surface (`addLocalMonitorForEventsMatchingMask:`) sees `KeyDown`, `KeyUp` and `FlagsChanged` before AppKit dispatches them: the app's keymap match first, then the focused custom view's raw event and its mounted capture rules, then the menus and the responder's defaults (see "Keyboard"); interest and capture follow the logical keyboard ancestry (`ViewProps::key_parent` for a portaled `Overlay`), not the native insert parent; the first responder's `keyDown:` / `keyUp:` / `flagsChanged:` report raw events too when AppKit or a host hands a key to a view directly (the same event is not reported twice); a left press focuses the innermost `focusable={true}` view |
 | Text inputs | `text_input.rs` | `NSTextField` / `NSSecureTextField`, multiline `NSTextView` in an `NSScrollView` (it bounces only while its text overflows), hosted at the content box in a view that fills the input (`InputPad`: a click on the padding, or beside a field's line, goes to the editor at the nearest point; hidden while the input or its content box has no area, as in a `display: none` subtree, since it does not clip), borderless (the view draws the decoration); edit counts drop stale JS values; offsets are `NSString`'s UTF-16; a click outside a field that edits leaves the focus in it (the root refuses first responder during a mouse press), `blur()` and Escape hand it over; return does what `submitBehavior` says (see "Keyboard") |
