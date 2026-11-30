@@ -808,6 +808,7 @@ impl Surface {
             None => return,
         };
         let mut applied = false;
+        let inner_end = Cell::new(None::<Instant>);
         quiet(|| {
             for message in messages {
                 // A batch waits while the platform's own animations run;
@@ -825,10 +826,22 @@ impl Surface {
                 applied |= self.handle(message, monitor.as_deref());
             }
             if applied {
+                let t = Instant::now();
                 self.write_animations();
+                let a = t.elapsed();
                 self.revisit();
+                if std::env::var_os("NSH_BENCH_MOUNT").is_some() && t.elapsed().as_secs_f64() > 0.001 {
+                    log::info!(target: "nsh::bench", "drain write_animations {:.2} revisit {:.2}", a.as_secs_f64() * 1000.0, (t.elapsed() - a).as_secs_f64() * 1000.0);
+                }
             }
+            inner_end.set(Some(Instant::now()));
         });
+        if let Some(e) = inner_end.get()
+            && e.elapsed().as_secs_f64() > 0.002
+            && std::env::var_os("NSH_BENCH_MOUNT").is_some()
+        {
+            log::info!(target: "nsh::bench", "drain ca_commit {:.2}", e.elapsed().as_secs_f64() * 1000.0);
+        }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.
             let cost = start.elapsed();
@@ -941,8 +954,13 @@ impl Surface {
             *at = Some(now);
         }
         crate::access::prepare(batch);
+        let bench = std::env::var_os("NSH_BENCH_MOUNT").is_some()
+            && batch.items.iter().filter(|i| matches!(i, MountItem::Create { .. })).count() >= 50;
+        let t0 = std::time::Instant::now();
+        let mut kinds: [(u32, f64); 6] = [(0, 0.0); 6];
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
+            let ti = std::time::Instant::now();
             self.anim.borrow_mut().apply(item);
             if !matches!(
                 item,
@@ -950,17 +968,56 @@ impl Surface {
             ) {
                 self.mounter.borrow_mut().apply(self, item);
             }
+            if bench {
+                let k = match item {
+                    MountItem::Create { .. } => 0,
+                    MountItem::Insert { .. } => 1,
+                    MountItem::Text { .. } => 2,
+                    MountItem::Frame { .. } => 3,
+                    MountItem::ViewStyle { .. } => 4,
+                    _ => 5,
+                };
+                kinds[k].0 += 1;
+                kinds[k].1 += ti.elapsed().as_secs_f64() * 1000.0;
+            }
         }
+        let te = std::time::Instant::now();
         self.mounter.borrow_mut().end_batch(self);
+        let end_ms = te.elapsed().as_secs_f64() * 1000.0;
+        let apply_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let tr = std::time::Instant::now();
         crate::text_input::warm_later(self);
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
+        let raster_ms = tr.elapsed().as_secs_f64() * 1000.0;
+        let ta = std::time::Instant::now();
         crate::access::batch_applied();
+        let access_ms = ta.elapsed().as_secs_f64() * 1000.0;
+        let tw = std::time::Instant::now();
         crate::window::batch_applied(self);
+        let window_ms = tw.elapsed().as_secs_f64() * 1000.0;
+        let tm = std::time::Instant::now();
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
+        }
+        let model_ms = tm.elapsed().as_secs_f64() * 1000.0;
+        if bench {
+            let flush_ms = 0.0;
+            log::info!(target: "nsh::bench", "after raster {raster_ms:.2} access {access_ms:.2} window {window_ms:.2} test_model {model_ms:.2}");
+            let names = ["create", "insert", "text", "frame", "style", "other"];
+            let parts: Vec<String> = names
+                .iter()
+                .zip(kinds.iter())
+                .map(|(n, (c, ms))| format!("{n} {c}/{ms:.2}"))
+                .collect();
+            log::info!(
+                target: "nsh::bench",
+                "mount apply {apply_ms:.2} end_batch {end_ms:.2} flush {flush_ms:.2} views {} | {}",
+                self.mounter.borrow().views.len(),
+                parts.join(" ")
+            );
         }
     }
 
