@@ -261,6 +261,11 @@ pub struct DiffViewProps {
     /// The language, as the editor's `language` (a name, an extension or a
     /// file name); default plain text (with a `patch`, its file's).
     pub language: Prop<Option<SharedString>>,
+    /// Whitespace changes do not count (default false): lines that differ
+    /// only in whitespace are unchanged. A line break is not whitespace
+    /// here: a missing final line break still differs.
+    #[prop(default)]
+    pub ignore_whitespace: Prop<bool>,
     /// Side by side (default) or one over the other.
     #[prop(default)]
     pub layout: Prop<DiffLayout>,

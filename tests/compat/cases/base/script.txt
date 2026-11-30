@@ -4596,6 +4596,10 @@ expect Scrolled: 0 470 390x600 390x100
 tap id:read-offset
 expect Offset: 0 470
 expect line TWENTY-FIVE
+# `ignoreWhitespace` compares lines without their whitespace: a line that
+# changed only there counts no change.
+tap id:whitespace
+expect Whitespace: 0 0 0
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -4607,6 +4611,7 @@ covers [props] DiffView.oldValue
 covers [props] DiffView.newValue
 covers [props] DiffView.patch
 covers [props] DiffView.contextLines
+covers [props] DiffView.ignoreWhitespace
 covers [props] DiffView.renderSeparator
 covers [props] DiffView.renderHunkActions
 covers [props] DiffView.renderFileHeader
