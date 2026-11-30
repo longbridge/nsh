@@ -531,17 +531,17 @@ final class ScrollBox extends FrameLayout implements Node {
         public void fling(int velocity) {
             if (ScrollBox.this.fling(velocity) || getChildCount() == 0) return;
             int height = getHeight() - getPaddingBottom() - getPaddingTop();
-            glide.start(getScrollY(), velocity, getChildAt(0).getHeight() - height, height / 2);
+            glide.start(getScrollY(), velocity, getChildAt(0).getHeight() - height, height / 2, bounces);
             postInvalidateOnAnimation();
         }
 
         @Override
         public void computeScroll() {
             super.computeScroll();
-            int y = glide.step();
+            int y = glide.step(getScrollY());
             if (y != Integer.MIN_VALUE) {
                 scrollTo(getScrollX(), y);
-                postInvalidateOnAnimation();
+                if (glide.consumed(y, getScrollY())) postInvalidateOnAnimation();
             }
         }
 
@@ -618,17 +618,17 @@ final class ScrollBox extends FrameLayout implements Node {
         public void fling(int velocity) {
             if (ScrollBox.this.fling(velocity) || getChildCount() == 0) return;
             int width = getWidth() - getPaddingRight() - getPaddingLeft();
-            glide.start(getScrollX(), velocity, getChildAt(0).getWidth() - width, width / 2);
+            glide.start(getScrollX(), velocity, getChildAt(0).getWidth() - width, width / 2, bounces);
             postInvalidateOnAnimation();
         }
 
         @Override
         public void computeScroll() {
             super.computeScroll();
-            int x = glide.step();
+            int x = glide.step(getScrollX());
             if (x != Integer.MIN_VALUE) {
                 scrollTo(x, getScrollY());
-                postInvalidateOnAnimation();
+                if (glide.consumed(x, getScrollX())) postInvalidateOnAnimation();
             }
         }
 
@@ -975,19 +975,28 @@ final class ScrollBox extends FrameLayout implements Node {
     private static final class Glide {
         private final OverScroller curve;
         private int shift;
+        private int last;
+        private boolean bounded;
 
         Glide(Context context) {
             curve = new OverScroller(context);
         }
 
-        /** ScrollView.fling's own arguments, along the axis (px, px/s). */
-        void start(int pos, int velocity, int max, int over) {
+        void start(int pos, int velocity, int max, int over, boolean bounces) {
+            bounded = bounces;
             shift = 0;
-            curve.fling(pos, 0, velocity, 0, 0, Math.max(0, max), 0, 0, over, 0);
+            last = 0;
+            if (bounded) {
+                curve.fling(pos, 0, velocity, 0, 0, Math.max(0, max), 0, 0, over, 0);
+            } else {
+                // Keep the release curve but consume deltas against the live view.
+                // A layout or anchor adjustment must not restart the curve.
+                curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
+            }
         }
 
         void shift(int d) {
-            if (!curve.isFinished()) shift += d;
+            if (bounded && !curve.isFinished()) shift += d;
         }
 
         void stop() {
@@ -999,8 +1008,21 @@ final class ScrollBox extends FrameLayout implements Node {
         }
 
         /** The position for this frame, or {@code Integer.MIN_VALUE} when not gliding. */
-        int step() {
-            return curve.computeScrollOffset() ? curve.getCurrX() + shift : Integer.MIN_VALUE;
+        int step(int current) {
+            if (!curve.computeScrollOffset()) return Integer.MIN_VALUE;
+            int pos = curve.getCurrX();
+            if (bounded) return pos + shift;
+            int target = current + (pos - last);
+            last = pos;
+            return target;
+        }
+
+        boolean consumed(int target, int actual) {
+            // Like NestedScrollView: at a real edge, discard unconsumed
+            // momentum. A later layout must not resurrect a settled fling.
+            if (bounded || target == actual) return true;
+            stop();
+            return false;
         }
     }
 
