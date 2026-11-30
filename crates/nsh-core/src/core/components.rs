@@ -227,6 +227,9 @@ pub(super) struct Instance {
     root: Option<Expanded>,
     /// The host's JS children, in order.
     pub(super) js_children: Vec<NodeId>,
+    /// Those of `js_children` that are text (a string, a `Text`), which
+    /// `children_each` tells its wrappers ([`Child::is_text`]).
+    js_texts: FxHashSet<NodeId>,
     pub(super) children_at: Placement,
     /// Lazy children (`#[prop(lazy)]`): whether JS was told to make them.
     children_wanted: bool,
@@ -250,8 +253,9 @@ pub(super) struct Instance {
     /// a record is large, and a map's free slots are as large as its
     /// entries.
     pub(super) bound: FxHashMap<NodeId, Box<super::views::BoundNode>>,
-    /// In a view placing its JS children one by one: them, as a signal.
-    pub(super) js_kids: Option<crate::element::Signal<Vec<NodeId>>>,
+    /// In a view placing its JS children one by one: them, each with
+    /// whether it is text, as a signal.
+    pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, bool)>>>,
     /// A cell of a view's list: the owner of the row it shows.
     cell_owner: Option<crate::element::Owner>,
     /// ... and the index its content reads (its [`Position`]): a cell
@@ -394,6 +398,7 @@ impl Instance {
             given_events: EventMask::default(),
             root: None,
             js_children,
+            js_texts: FxHashSet::default(),
             children_at: Placement::None,
             children_wanted: false,
             slots: Vec::new(),
@@ -429,8 +434,22 @@ impl Instance {
             // component's content and the list row it is in changed
             // together. Its content still leaves it, but its view, and so
             // what read the signal, is gone.
-            children.try_set(self.js_children.clone());
+            children.try_set(self.js_kids());
         }
+    }
+
+    /// Its JS children, each with whether it is text.
+    fn js_kids(&self) -> Vec<(NodeId, bool)> {
+        self.js_children
+            .iter()
+            .map(|&c| (c, self.js_texts.contains(&c)))
+            .collect()
+    }
+
+    /// Node `child` left its JS children.
+    fn forget_js_child(&mut self, child: NodeId) {
+        self.js_children.retain(|&c| c != child);
+        self.js_texts.remove(&child);
     }
 }
 
@@ -2160,14 +2179,18 @@ impl<M: TextEngine> Core<M> {
                 // until a use needs one: the view places it, so it does.
                 let run = self.runs.contains_key(&child);
                 self.materialize_run(child)?;
-                self.key(child)?;
+                let key = self.key(child)?;
+                let is_text = matches!(self.nodes[key as usize].kind, Kind::Text | Kind::RawText);
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let moved = inst.js_children.contains(&child);
-                inst.js_children.retain(|&c| c != child);
+                inst.forget_js_child(child);
                 let at = before.and_then(|b| inst.js_children.iter().position(|&c| c == b));
                 inst.js_children
                     .insert(at.unwrap_or(inst.js_children.len()), child);
+                if is_text {
+                    inst.js_texts.insert(child);
+                }
                 let place = inst.children_at;
                 inst.js_children_changed();
                 if was_empty || place == Placement::Each {
@@ -2211,7 +2234,7 @@ impl<M: TextEngine> Core<M> {
             }
             Op::Remove { parent, child } if self.is_host(parent) => {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
-                inst.js_children.retain(|&c| c != child);
+                inst.forget_js_child(child);
                 inst.js_children_changed();
                 let place = inst.children_at;
                 if inst.js_children.is_empty() || place == Placement::Each {
@@ -4163,22 +4186,24 @@ impl<M: TextEngine> Core<M> {
                 }
                 inst.children_at = Placement::Each;
                 {
-                    let children = *inst.js_kids.get_or_insert_with(|| {
-                        crate::element::signal_with(
-                            inst.js_children.clone(),
+                    let children = match inst.js_kids {
+                        Some(children) => children,
+                        None => *inst.js_kids.insert(crate::element::signal_with(
+                            inst.js_kids(),
                             crate::element::SignalEquals::Never,
-                        )
-                    });
+                        )),
+                    };
                     // A wrapper per child, kept while the child stays; its
                     // position follows it.
                     let place = place.clone();
                     let count = crate::element::computed(move || children.with(Vec::len));
                     let region = crate::element::each(
                         children,
-                        |&child: &NodeId| child,
+                        |&(child, _): &(NodeId, bool)| child,
                         move |child, index| {
                             let at = Position::of(index.node(), count.node());
-                            place(Child::js(child.get_untracked()), at)
+                            let (child, text) = child.get_untracked();
+                            place(Child::js(child, text), at)
                         },
                     );
                     each.push(NewChild::Made(owner, region.0));
@@ -4511,7 +4536,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let count = inst.js_children.len();
-        inst.js_children.retain(|&c| c != child);
+        inst.forget_js_child(child);
         if inst.js_children.len() == count {
             return;
         }

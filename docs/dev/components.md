@@ -204,7 +204,8 @@ reasons: `reactive-components.md`.
   - `children: Prop<Children>`: `.child(props.children)` puts them all at one place among the view's own children;
     `.children_each(props.children, |child, at| view().py_3().child(child))` wraps each one (an `Each` keyed by
     the child's node: a child that stays keeps its wrapper; `at` is a `Position`: `index()`, `count()`,
-    `is_first()`, `is_last()`, signals read in bindings).
+    `is_first()`, `is_last()`, signals read in bindings). `child.is_text()` says whether it is text (a string or a
+    `Text`), so a view can wrap only those in a text of its own and place an icon as it is.
   - `render_code: Prop<Option<Renderer<CodeBlock>>>`: a render function, `renderCode?: (value: CodeBlock) =>
     JSX.Element` in TS (optional; `T`'s TS type, its named types declared), for content the app draws for values the
     view has (a code block of a document, a mention). A renderer of `InContext<A, B>` (a value and what surrounds it) is `(value: A, context:

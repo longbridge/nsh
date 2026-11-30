@@ -17991,6 +17991,134 @@ mod components {
         assert_eq!(frame_of(&batch, w6).map(|f| f.origin.y.0), Some(26.0));
     }
 
+    thread_local! {
+        /// What [`Labels`] was told of each child it placed, in order.
+        static TOLD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Wraps each text child in a text of its own (its label) and places
+    /// any other child as it is.
+    #[derive(Clone, PartialEq, Props)]
+    struct LabelsProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Labels(props: LabelsProps) -> impl IntoElement {
+        view().children_each(props.children, |child, _| {
+            TOLD.with(|t| t.borrow_mut().push(child.is_text()));
+            if child.is_text() {
+                crate::element::text("").child(child).into_element()
+            } else {
+                child.into_element()
+            }
+        })
+    }
+
+    #[test]
+    fn children_each_tells_text_children_from_other_elements() {
+        TOLD.with(|t| t.borrow_mut().clear());
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Labels>();
+        c.set_components(registry);
+        // `<Labels>Save<Text>As</Text><View /></Labels>`.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Labels>().into()),
+                },
+                Op::CreateText {
+                    id: 4,
+                    text: "Save".into(),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 8,
+                    text: "As".into(),
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 8,
+                    before: None,
+                },
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                style_op(10, &[("width", StyleValue::Number(16.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        // The string and the `Text` are text; the view is not.
+        assert_eq!(TOLD.with(|t| t.take()), [true, true, false]);
+        // The view is placed as it is, in the component's view.
+        let parent_of = |batch: &MountBatch, id: NodeId| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+                _ => None,
+            })
+        };
+        assert_eq!(parent_of(&batch, 10), Some(2));
+
+        // A view inserted later is not text either; a string is.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 12,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 12,
+                    before: Some(4),
+                },
+                Op::CreateText {
+                    id: 14,
+                    text: "Later".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 14,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(TOLD.with(|t| t.take()), [false, true]);
+        assert_eq!(parent_of(&batch, 12), Some(2));
+    }
+
     /// Ticks every 20ms from `start` until 3, then reports it; shows
     /// whether the window is wide.
     #[derive(Clone, Copy, PartialEq, Props)]
