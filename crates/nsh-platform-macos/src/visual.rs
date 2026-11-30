@@ -988,23 +988,31 @@ impl Visual {
     }
 
     /// `brightness()` below 1: a black veil over the view (exact for opaque
-    /// content). Brighter values are not drawn.
+    /// content). Above 1, a white veil takes `1 - 1 / brightness`, the
+    /// reciprocal of what the same amount below 1 takes: CSS multiplies the
+    /// view's colors, which a compositor veil only approximates (and Core
+    /// Image, which `blur` does not load at launch, could do exactly).
     fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
-        if brightness >= 1.0 {
+        if brightness == 1.0 {
             if let Some(v) = self.veil.take() {
                 v.removeFromSuperlayer();
             }
             return;
         }
+        let (color, opacity) = if brightness > 1.0 {
+            (Color::rgba(255, 255, 255, 255), 1.0 - 1.0 / brightness)
+        } else {
+            (Color::BLACK, 1.0 - brightness.max(0.0))
+        };
         let v = self.veil.get_or_insert_with(|| {
             let v = CALayer::new();
             v.setZPosition(VEIL_Z);
-            v.setBackgroundColor(cg_color(Color::BLACK).as_deref());
             layer.addSublayer(&v);
             v
         });
         v.setFrame(local);
-        v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
+        v.setBackgroundColor(cg_color(color).as_deref());
+        v.setOpacity(opacity.clamp(0.0, 1.0));
         let mask = mask_layer(v);
         mask.setFrame(local);
         mask.setPath(Some(&rounded(local, radii)));
@@ -1533,6 +1541,42 @@ mod tests {
             casters[0].fillColor().is_some(),
             "masked: the stand-in is drawn"
         );
+    }
+
+    /// `brightness()` is a veil: black below 1, white above it (at the
+    /// reciprocal of the darkening below 1 would take), and none at exactly
+    /// 1. The layer carries the color and opacity without a window.
+    #[test]
+    fn a_brightness_veil_darkens_below_one_and_lightens_above_it() {
+        use objc2_core_graphics::CGColor;
+
+        let layer = CALayer::new();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 32.0));
+        let radii = CornerRadii::all(px(8.0));
+        let mut visual = Visual::default();
+        fn veil(visual: &Visual) -> &CALayer {
+            visual.veil.as_deref().expect("a veil")
+        }
+        let color = |layer: &CALayer| layer.backgroundColor().expect("a color");
+
+        visual.set_veil(&layer, 0.5, local, radii);
+        let black = color(veil(&visual));
+        assert!(CGColor::equal_to_color(
+            Some(&black),
+            cg_color(Color::BLACK).as_deref()
+        ));
+        assert!((veil(&visual).opacity() - 0.5).abs() < 1e-6);
+
+        visual.set_veil(&layer, 1.25, local, radii);
+        let white = color(veil(&visual));
+        assert!(CGColor::equal_to_color(
+            Some(&white),
+            cg_color(Color::rgba(255, 255, 255, 255)).as_deref()
+        ));
+        assert!((veil(&visual).opacity() - 0.2).abs() < 1e-6);
+
+        visual.set_veil(&layer, 1.0, local, radii);
+        assert!(visual.veil.is_none(), "exactly 1 leaves no veil");
     }
 
     /// `macos={{ backdrop }}` wins over glass and the blur; glass wins over
