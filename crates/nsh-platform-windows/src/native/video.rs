@@ -291,7 +291,10 @@ impl VideoItem {
     /// a removal animation).
     pub(crate) fn close(&self) {
         self.serial.set(self.serial.get() + 1);
-        if let Some(engine) = self.engine.borrow_mut().take() {
+        // Released before the calls: Shutdown pumps messages, and a paint
+        // reads the engine again (the controls' state).
+        let engine = self.engine.borrow_mut().take();
+        if let Some(engine) = engine {
             // SAFETY: calls on a live engine; it is not used afterwards.
             unsafe {
                 let _ = engine.Pause();
