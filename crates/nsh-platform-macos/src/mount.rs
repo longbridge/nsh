@@ -537,6 +537,8 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, &old);
                 view.moved();
                 crate::decor::style_changed(view, &old);
+                // A leaf that gets a decoration becomes a view (#2066).
+                view.settle_leaf();
                 crate::access::style_changed(view, &old);
             }
             MountItem::Text {
