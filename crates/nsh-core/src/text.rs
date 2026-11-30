@@ -1767,6 +1767,9 @@ pub struct ApproxPrepared {
     strut_font: Points,
     line: Points,
     max_lines: u32,
+    /// `textIndent`: how far each paragraph's first line starts in, in
+    /// points (0 by default).
+    indent: Points,
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
@@ -1789,6 +1792,7 @@ impl Default for ApproxPrepared {
             strut_font: font,
             line: font * 1.2,
             max_lines: 0,
+            indent: Points::ZERO,
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
@@ -1804,7 +1808,9 @@ impl Default for ApproxPrepared {
 /// half-leading around the natural `1.2 × font size` ascent (its descent 0 when
 /// unspaced, its x height `0.5 × font size`), where attachments are placed by
 /// [`TextAttachment::ascent`] on the line their character wraps to (its lines,
-/// carets and hits are those of one line).
+/// carets and hits are those of one line). A `textIndent` starts each
+/// paragraph's first line that far in and narrows it by as much; a negative
+/// one is 0 here, having no margin to hang into.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ApproxTextEngine;
 
@@ -1846,6 +1852,7 @@ impl TextEngine for ApproxTextEngine {
             },
             line,
             max_lines: text.max_lines,
+            indent: Points::ZERO,
             attachments: text
                 .attachments
                 .iter()
@@ -1857,6 +1864,22 @@ impl TextEngine for ApproxTextEngine {
             astral,
             breaks,
         }
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let mut prepared = self.prepare_aligned(text, alignments);
+        // A negative indent hangs, and the approximate model has no
+        // margin to hang into: it is 0 here.
+        prepared.indent = options
+            .indent
+            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0)
+            .unwrap_or(Points::ZERO);
+        prepared
     }
 
     /// The first line's baseline from the top of the box (natural ascent plus
@@ -1871,8 +1894,28 @@ impl TextEngine for ApproxTextEngine {
         let wrap = |chars: usize| {
             let width = Points(chars as f32 * prepared.font.0 * 0.55);
             match max_width {
-                Some(max) if width > max && max > Points::ZERO => (max, (width / max).ceil()),
-                _ => (width, 1.0),
+                // No indent: the historic product order decides the last
+                // bit, and with it how many lines a width gives.
+                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
+                    match width > max {
+                        true => (max, (width / max).ceil()),
+                        false => (width, 1.0),
+                    }
+                }
+                Some(max) if max > Points::ZERO => {
+                    // A paragraph's first line starts `indent` in, so it
+                    // holds `indent` less and is `indent` wider as a box.
+                    let first = (max - prepared.indent).max(Points::ZERO);
+                    if width <= first {
+                        (width + prepared.indent, 1.0)
+                    } else {
+                        (
+                            first + prepared.indent,
+                            1.0 + ((width - first) / max).ceil(),
+                        )
+                    }
+                }
+                _ => (width + prepared.indent, 1.0),
             }
         };
         let (width, mut lines) = match prepared.breaks.is_empty() {
