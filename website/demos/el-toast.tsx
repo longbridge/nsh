@@ -43,7 +43,7 @@ function App() {
     <View style={{ flex: 1, backgroundColor: ui().page, padding: 20, paddingTop: 24, gap: 14 }}>
       <Text style={{ fontSize: 22, fontWeight: "700", color: ui().text }}>toast</Text>
       <Text style={{ color: ui().muted }}>
-        {desktop ? "Show a few; rest the pointer on the stack to expand it and stop their time" : "Show a few; touch the stack to expand it, swipe one right to dismiss it"}
+        {desktop ? "Show a few; rest the pointer on the stack to expand it and stop their time" : "Show a few; touch the stack to expand it, swipe one up to dismiss it"}
       </Text>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
         {action("Copy the link", () => push({ title: "Copied", description: "The link is on the clipboard" }))}
@@ -55,10 +55,18 @@ function App() {
       </View>
       <Log title="ToastManager.advance · onExpandedChange" lines={events()} minHeight={130} />
 
-      <Overlay style={{ pointerEvents: "box-none", left: 0, right: 0, bottom: 0, padding: 16, paddingBottom: safeArea().bottom + 16, alignItems: wide() ? "flex-end" : "center" }}>
+      {/* With a pointer, cards in the bottom right corner (centered in a
+          narrow window); on a touch screen, banners across the top. */}
+      <Overlay
+        style={
+          desktop
+            ? { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, padding: 16, paddingBottom: safeArea().bottom + 16, alignItems: wide() ? "flex-end" : "center" }
+            : { pointerEvents: "box-none", left: 0, right: 0, top: 0, paddingTop: safeArea().top + 8, paddingBottom: 16, paddingLeft: safeArea().left + 12, paddingRight: safeArea().right + 12, alignItems: "center" }
+        }
+      >
         <ToastStack
-          placement={wide() ? "bottomRight" : "bottomCenter"}
-          style={{ width: 340, maxWidth: "100%" }}
+          placement={desktop ? (wide() ? "bottomRight" : "bottomCenter") : "topCenter"}
+          style={desktop ? { width: 340, maxWidth: "100%" } : { width: "100%", maxWidth: 480 }}
           onExpandedChange={({ expanded: open }) => {
             expanded.set(open);
             log(`onExpandedChange · ${open}`);
@@ -77,9 +85,10 @@ function App() {
                   accessibilityLabel={content().title}
                   onDismissRequest={() => dismiss(t().id)}
                   class="transition-all duration-200 ease-out"
-                  startingClass="opacity-0 translate-y-4"
+                  startingClass={desktop ? "opacity-0 translate-y-4" : "opacity-0 -translate-y-4"}
                   endingClass="opacity-0 scale-95"
                   swipingClass="transition-none"
+                  swipeDirection={desktop ? "right" : "up"}
                   style={toastLook()}
                 >
                   <View style={{ flex: 1, gap: 2 }}>

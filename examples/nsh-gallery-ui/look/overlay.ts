@@ -157,34 +157,39 @@ export function dialogText(): TextStyle {
 
 /**
  * A toast (`nsh/base`'s `Toast`'s `style`): a row 12 points apart on the
- * raised fill and finish with the border's edge, 10-point corners
- * (`radius.inset`), 12 by 14 points of padding. Its title takes
- * `toastTitle`, its description `toastText`.
+ * raised fill and finish with the border's edge. With a pointer, a card
+ * of 10-point corners (`radius.inset`) and 12 by 14 points of padding; on
+ * a touch screen, a banner across the width under the status bar, as the
+ * system's are: the card's corners (`radius.card`), 14 by 16 points of
+ * padding and a menu's soft shadow (`finish.menu`). Its title takes `toastTitle`, its description `toastText`.
  */
 export function toastLook(): ViewStyle {
   return {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: radius.inset,
+    paddingVertical: pointer ? 12 : 14,
+    paddingHorizontal: pointer ? 14 : 16,
+    borderRadius: pointer ? radius.inset : radius.card,
     borderCurve: "continuous",
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.raised,
     ...finish.raised,
+    // A banner floats over the page's content, so it casts a floating
+    // surface's soft shadow (a menu's) to stand off what it covers.
+    ...(pointer ? {} : { boxShadow: finish.menu.boxShadow }),
   };
 }
 
-/** A toast's title: 14 points semibold. */
+/** A toast's title: 14 points semibold with a pointer, 15 on a touch screen. */
 export function toastTitle(): TextStyle {
-  return { fontSize: 14, fontWeight: "600", color: colors.text };
+  return { fontSize: pointer ? 14 : 15, fontWeight: "600", color: colors.text };
 }
 
-/** A toast's description: 13 points, muted, its figures tabular. */
+/** A toast's description: 13 points with a pointer, 14 on a touch screen, muted, its figures tabular. */
 export function toastText(): TextStyle {
-  return { fontSize: 13, color: colors.muted, fontVariant: ["tabular-nums"] };
+  return { fontSize: pointer ? 13 : 14, color: colors.muted, fontVariant: ["tabular-nums"] };
 }
 
 /** The size of a toast's action: 28 points tall with a pointer, 10 points

@@ -4,12 +4,12 @@
 // gpui-component's notifications are on gpui-base's: a `ToastManager` keeps
 // the toasts and their lifecycle, a `ToastStack` lays them out, a `Toast`
 // is each one's root.
-import { cleanup, computed, createMotion, Overlay, signal, Text, View } from "nsh";
+import { cleanup, computed, createMotion, Overlay, platform, signal, Text, View } from "nsh";
 import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
 import { safeArea } from "nsh";
 import { play, type SoundName } from "../nsh-gallery-ui/sound";
 import { LucideIcon, type LucideIconName } from "./icons";
-import { colors, desktop, TERMINAL_COLUMN, terminal, toastActionLabel, toastActionLook, toastCloseLook, toastLook, toastText, toastTitle } from "./ui";
+import { colors, TERMINAL_COLUMN, terminal, toastActionLabel, toastActionLook, toastCloseLook, toastLook, toastText, toastTitle } from "./ui";
 
 /** What a toast is about: the icon and the tone it shows. */
 export type ToastKind = "success" | "error" | "warning" | "info" | "loading";
@@ -34,6 +34,12 @@ export interface ToastContent {
 
 /** How many show at once. */
 const LIMIT = 3;
+/** A pointer and a keyboard: toasts in the bottom right corner, as cards
+ * that come up from below and are swiped right. On a touch screen (a phone,
+ * a tablet, a phone's browser) they are banners at the top, across the
+ * width inside the safe area, that drop in and are swiped up, as the
+ * system's notifications are. */
+const pointer = platform.desktop;
 /** How often the lifecycle advances while a toast is mounted. */
 const TICK = 50;
 
@@ -221,9 +227,10 @@ function Item(props: { entry: ToastEntry }) {
       accessibilityLabel={[content().title, content().description].filter(Boolean).join(". ")}
       onDismissRequest={() => dismissToast(props.entry.id)}
       class="transition-all duration-200 ease-out"
-      startingClass="opacity-0 translate-y-4"
+      startingClass={pointer ? "opacity-0 translate-y-4" : "opacity-0 -translate-y-4"}
       endingClass="opacity-0 scale-95"
       swipingClass="transition-none"
+      swipeDirection={pointer ? "right" : "up"}
       style={toastLook()}
     >
       {() => (kind() ? <KindIcon kind={kind()!} /> : null)}
@@ -268,7 +275,9 @@ function Item(props: { entry: ToastEntry }) {
   );
 }
 
-/** Where the toasts show: at the bottom, inside the safe area; a terminal's on its bottom row. */
+/** Where the toasts show, inside the safe area: in the bottom right corner
+ * with a pointer, at the top across the width on a touch screen; a
+ * terminal's on its bottom row. */
 export function Toaster() {
   if (terminal) {
     return (
@@ -286,11 +295,15 @@ export function Toaster() {
   }
   return (
     <Overlay
-      style={{ pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingHorizontal: 16, paddingTop: 16, paddingBottom: safeArea().bottom + 16, alignItems: desktop() ? "flex-end" : "center" }}
+      style={
+        pointer
+          ? { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingHorizontal: 16, paddingTop: 16, paddingBottom: safeArea().bottom + 16, alignItems: "flex-end" }
+          : { pointerEvents: "box-none", left: 0, right: 0, top: 0, paddingTop: safeArea().top + 8, paddingBottom: 16, paddingLeft: safeArea().left + 12, paddingRight: safeArea().right + 12, alignItems: "center" }
+      }
     >
       <ToastStack
-        placement={desktop() ? "bottomRight" : "bottomCenter"}
-        style={{ width: 340, maxWidth: "100%" }}
+        placement={pointer ? "bottomRight" : "topCenter"}
+        style={pointer ? { width: 340, maxWidth: "100%" } : { width: "100%", maxWidth: 480 }}
         onExpandedChange={({ expanded: open }) => expanded.set(open)}
         onCancel={() => {
           const newest = shown().filter((e) => e.status !== "ending").at(-1);
