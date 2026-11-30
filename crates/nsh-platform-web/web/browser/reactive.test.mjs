@@ -437,6 +437,33 @@ test("canvas records paths and gradients through the shared Rust decoder", { ski
   dispose();f.close();
 });
 
+// #3725: a canvas redrawn every frame read each recorded number through a
+// value slot of its own, and every slot used up its generations in about
+// 4,000 reads: the value table grew for as long as the canvas drew.
+test("a canvas redrawn many times reads its recording without using up value slots", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose,draws=0;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){
+    const t=tick();draws++;
+    for(let i=0;i<200;i++){cx.fillStyle=i%2?"#ff0000":"#0000ff";cx.fillRect(i,t,1,1);}
+    const path=new canvas.Path2D();path.rect(0,0,10,10);cx.stroke(path);
+  }});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  const used = () => f.values.slots.reduce((sum,slot)=>sum+(slot?.generation??0),0);
+  const before = { used: used(), slots: f.values.slots.length };
+  const frames = 100;
+  for(let t=1;t<=frames;t++)tick.set(t);
+  assert.equal(draws,frames+1);
+  // About 1,400 values a frame: read one by one, 140,000 slot uses and
+  // dozens of retired slots. Read at once, the path (an object) and a few
+  // calls' arguments a frame.
+  assert.ok(used()-before.used < frames*20, `slot uses: ${used()-before.used}`);
+  assert.ok(f.values.slots.length-before.slots < 4, `slots: ${before.slots} -> ${f.values.slots.length}`);
+  dispose();f.close();
+});
+
 test("nsh's OffscreenCanvas records as a canvas view does and asks the engine to render", { skip: !path }, async () => {
   const f = await fixture();
   const requests=[];
