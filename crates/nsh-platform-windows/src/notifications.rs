@@ -38,7 +38,10 @@ use std::{
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    notifications::{Notification, NotificationCommand, NotificationEvent, NotificationPermission},
+    notifications::{
+        Notification, NotificationCommand, NotificationEvent, NotificationPermission,
+        windows_registry,
+    },
 };
 use windows::{
     Data::Xml::Dom::XmlDocument,
@@ -46,7 +49,7 @@ use windows::{
         NotificationSetting, ToastNotification, ToastNotificationManager, ToastNotifier,
     },
     Win32::{
-        Foundation::{ERROR_NOT_FOUND, HWND, RECT},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, HWND, RECT},
         Graphics::Gdi::{
             ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
             CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
@@ -59,7 +62,7 @@ use windows::{
                 CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, CoCreateInstance, CoRegisterClassObject,
                 IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
             },
-            Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW},
+            Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyW, RegDeleteTreeW, RegSetKeyValueW},
         },
         UI::{
             HiDpi::GetSystemMetricsForDpi,
@@ -246,8 +249,8 @@ fn notifier() -> Option<Result<ToastNotifier>> {
 /// Registers the app's id for the current user; again on each run that needs
 /// it, as the executable may have moved.
 fn register(id: &str, name: &str) -> Result<()> {
-    let class = class_key(&class_id(id));
-    let app_key = format!("Software\\Classes\\AppUserModelId\\{id}");
+    let class = windows_registry::class_key(id);
+    let app_key = windows_registry::app_key(id);
     set_value(&app_key, Some("DisplayName"), name)?;
     set_value(&app_key, Some("CustomActivator"), &class)?;
     // The icon toasts show by the app's name; without one, a blank one.
@@ -262,12 +265,38 @@ fn register(id: &str, name: &str) -> Result<()> {
     if !cfg!(feature = "dev") {
         let exe = std::env::current_exe().map_err(|_| windows::core::Error::from_thread())?;
         set_value(
-            &format!("Software\\Classes\\CLSID\\{class}\\LocalServer32"),
+            &format!(
+                "{}\\LocalServer32",
+                windows_registry::class_registry_key(id)
+            ),
             None,
             &format!("\"{}\" {ACTIVATED_ARG}", exe.display()),
         )?;
     }
     Ok(())
+}
+
+/// Removes what [`register`] wrote for the app `id`, so that Settings no
+/// longer lists it and an old toast does not start a removed executable:
+/// `run_app` does it for [`windows_registry::UNREGISTER_ARG`], the argument
+/// an installer's uninstall step passes. Keys already gone are fine.
+pub(crate) fn unregister(id: &str) {
+    for key in [
+        windows_registry::app_key(id),
+        windows_registry::class_registry_key(id),
+    ] {
+        // SAFETY: a valid string.
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&key)) };
+        // SAFETY: as above; the tree removed, the key itself goes.
+        let status = if status.is_ok() {
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(&key)) }
+        } else {
+            status
+        };
+        if status.is_err() && status != ERROR_FILE_NOT_FOUND {
+            log::warn!("notifications: cannot remove {key}: {status:?}");
+        }
+    }
 }
 
 /// Sets a string under `HKEY_CURRENT_USER`, making the key when missing.
@@ -422,26 +451,9 @@ fn hash(text: &str) -> u128 {
     })
 }
 
-/// The COM class of the app `id`: derived from it, so each app has its own
-/// and a run finds what an earlier one registered.
+/// The COM class of the app `id` ([`windows_registry::class_id`]).
 fn class_id(id: &str) -> GUID {
-    let hash = hash(&format!("nsh.notifications:{id}"));
-    // A version 4 layout, in the RFC 4122 variant.
-    let bits = (hash & !(0xF_u128 << 76) & !(0x3_u128 << 62)) | (0x4_u128 << 76) | (0x2_u128 << 62);
-    GUID::from_u128(bits)
-}
-
-/// `class` as registry keys write it.
-fn class_key(class: &GUID) -> String {
-    let bits = class.to_u128();
-    format!(
-        "{{{:08X}-{:04X}-{:04X}-{:04X}-{:012X}}}",
-        (bits >> 96) as u32,
-        (bits >> 80) as u16,
-        (bits >> 64) as u16,
-        (bits >> 48) as u16,
-        bits & 0xFFFF_FFFF_FFFF,
-    )
+    GUID::from_u128(windows_registry::class_id(id))
 }
 
 /// Makes the app's [`Activator`]s for COM.
@@ -784,10 +796,9 @@ mod tests {
         let class = class_id("com.example.app");
         assert_eq!(class, class_id("com.example.app"));
         assert_ne!(class, class_id("com.example.other"));
-        let key = class_key(&class);
-        assert_eq!(key.len(), 38, "{key}");
-        assert_eq!(&key[15..16], "4", "{key}");
-        assert!(matches!(&key[20..21], "8" | "9" | "A" | "B"), "{key}");
+        // The key the installer's uninstaller removes names this class.
+        let key = windows_registry::class_key("com.example.app");
+        assert_eq!(key, format!("{{{class:?}}}"));
     }
 
     #[test]
