@@ -1449,6 +1449,7 @@ static NEGATIVE: &[&str] = &[
     "col",
     "row",
     "tracking",
+    "indent",
     "underline-offset",
     "outline-offset",
     "bg-linear",
@@ -2294,6 +2295,15 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
+    ("indent", |t, v, n| {
+        // `indent-[2em]` stays relative to the font size, as `textIndent`
+        // takes it; Tailwind's spacing steps are points.
+        if let Some(a) = arbitrary(v) {
+            let a = if n { format!("-{a}") } else { a };
+            return one(arb(K::TextIndent, &a)?);
+        }
+        one(spacing(K::TextIndent, t, v, n, false)?)
+    }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
     ("decoration", |t, v, _| {
         if let Some(n) = int(v) {

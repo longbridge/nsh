@@ -602,6 +602,13 @@ fn typography() {
     let (_, props) = styled_with("truncate", ClassEnvironment::default(), (390.0, 844.0), 0);
     assert_eq!(props.number_of_lines, Some(1));
     assert_eq!(props.no_wrap, Some(true));
+    // `text-indent`: Tailwind's spacing steps in points, `em` relative to
+    // the font size, and a negative one hangs the first line.
+    assert_eq!(styled("indent-4").text.text_indent, Some(px(16.0)));
+    assert_eq!(styled("-indent-2").text.text_indent, Some(px(-8.0)));
+    let s = styled("indent-[2em]");
+    assert_eq!(s.text.text_indent, None);
+    assert_eq!(s.text.text_indent_em, Some(2.0));
 }
 
 #[test]
