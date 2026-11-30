@@ -611,6 +611,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 drawInCorners(canvas);
                 return;
             }
+            culledCorners = false;
             canvas.save();
             canvas.clipPath(shape);
             super.dispatchDraw(canvas);
@@ -621,17 +622,15 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         }
     }
 
-    /** Whether the last {@link #drawInCorners} display list skipped any corner layer or dispatch. */
+    /**
+     * Whether the last {@link #drawInCorners} display list skipped any corner
+     * layer or dispatch. While true, {@link #onDescendantInvalidated}
+     * invalidates this box so its display list re-records (running up to four
+     * {@link #hasDrawingInRect} walks) on any descendant change, including
+     * property-only animations such as transforms or alpha. Keep
+     * {@link #hasDrawingInRect} lightweight and allocation-free.
+     */
     private boolean culledCorners;
-
-    /** Invalidates ancestor boxes whose recorded corner-culling display list may depend on {@code v}. */
-    static void invalidateCulledCorners(View v) {
-        for (ViewParent p = v.getParent(); p instanceof View; p = p.getParent()) {
-            if (p instanceof Box && ((Box) p).culledCorners) {
-                ((Box) p).invalidate();
-            }
-        }
-    }
 
     /**
      * Draws the children clipped to continuous corners without clipping to

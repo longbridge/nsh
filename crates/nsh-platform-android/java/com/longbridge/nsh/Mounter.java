@@ -1709,7 +1709,6 @@ final class Mounter {
         v.setRotationX(d.rotateX);
         v.setRotationY(back * d.rotateY);
         setPerspective(v, d.perspective);
-        Box.invalidateCulledCorners(v);
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
@@ -2169,7 +2168,7 @@ final class Mounter {
     /** Sets animated property `prop` of view `id`. */
     private void animated(View v, int id, int prop, float value) {
         switch (prop) {
-            case 0: v.setAlpha(Math.max(0, Math.min(1, value))); Box.invalidateCulledCorners(v); break;
+            case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
             case 1:
             case 2:
             case 3:
@@ -2177,17 +2176,15 @@ final class Mounter {
             case 5:
             case 6:
                 transform(v, prop, value);
-                Box.invalidateCulledCorners(v);
                 break;
             case 8:
             case 9: {
                 transform(v, prop, value);
                 Decor decor = decor(v);
                 if (decor != null) decor.applyBackface(v);
-                Box.invalidateCulledCorners(v);
                 break;
             }
-            case 10: setPerspective(v, value); Box.invalidateCulledCorners(v); break;
+            case 10: setPerspective(v, value); break;
             case 7: {
                 Decor decor = decor(v);
                 int color = Float.floatToRawIntBits(value);
