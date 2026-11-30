@@ -500,6 +500,14 @@ pub(crate) struct Ivars {
     leaf_host: RefCell<Option<Retained<CALayer>>>,
 }
 
+/// Leaves (#2066) are shown by their content layer alone, in their parent's
+/// container layer. `NSH_PROTO_OLD_LEAF` (bench only) keeps the backing
+/// layer in a host layer, for an A/B in one build.
+fn single_leaf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NSH_PROTO_OLD_LEAF").is_none())
+}
+
 define_class!(
     /// Draws a text or canvas view's content into its content layer.
     #[unsafe(super(NSObject))]
@@ -2105,13 +2113,23 @@ impl NshView {
         }
         self.compact_leaves();
         if self.ivars().leaves.borrow().is_empty() {
-            for child in children {
+            for child in &children {
                 c.addSubview(child.ns());
             }
         }
         // Leaves (#2066) move with the layer they are in, and stay leaves.
         if let (Some(host), Some(to)) = (&*self.ivars().leaf_host.borrow(), c.layer()) {
             to.addSublayer(host);
+        }
+        if single_leaf()
+            && self.has_leaves()
+            && let Some(to) = c.layer()
+        {
+            for leaf in &children {
+                if let Some(layer) = leaf.shown_layer() {
+                    to.addSublayer(&layer);
+                }
+            }
         }
         *self.ivars().container.borrow_mut() = Some(c.clone());
         self.size_container();
@@ -2203,7 +2221,7 @@ impl NshView {
     /// drawn again separately, [`NshView::redraw`]).
     pub(crate) fn restyle(&self) {
         // Opacity is the layer's (an animated one changes without a move).
-        if let Some(layer) = self.ns().layer() {
+        if let Some(layer) = self.shown_layer() {
             layer.setOpacity(self.state().opacity().clamp(0.0, 1.0));
         }
         crate::decor::apply(self);
@@ -2277,7 +2295,14 @@ impl NshView {
     /// Removes any retained content and overlay layers so Core Animation
     /// releases their backing stores immediately.
     fn clear_content_layers(&self) {
-        if let Some((layer, _)) = self.ivars().content.borrow_mut().take() {
+        if self.single_leaf_layer() {
+            // A leaf's content layer is what shows it in its parent: kept
+            // (in its place among its siblings), only emptied.
+            if let Some((layer, _)) = &*self.ivars().content.borrow() {
+                // SAFETY: clearing the layer's contents.
+                unsafe { layer.setContents(None) };
+            }
+        } else if let Some((layer, _)) = self.ivars().content.borrow_mut().take() {
             layer.removeFromSuperlayer();
         }
         if let Some((layer, _)) = self.ivars().overlay.borrow_mut().take() {
@@ -2411,10 +2436,10 @@ impl NshView {
             .as_ref()
             .map(|(l, _)| l.clone());
         if let Some(layer) = existing {
-            let frame_changed = layer.frame() != bounds;
+            let frame_changed = self.content_frame(&layer) != bounds;
             if frame_changed {
                 let resized = layer.bounds().size != bounds.size;
-                layer.setFrame(bounds);
+                self.set_content_frame(&layer, bounds);
                 if resized {
                     layer.setContentsScale(self.content_scale(bounds.size));
                 }
@@ -2423,6 +2448,14 @@ impl NshView {
             return Some((layer, frame_changed));
         }
         let host = self.ns().layer()?;
+        let layer = self.new_content_layer(bounds);
+        host.addSublayer(&layer);
+        self.clip_content(&layer);
+        Some((layer, true))
+    }
+
+    /// A new content layer at `bounds` (in no layer), kept as its content.
+    fn new_content_layer(&self, bounds: CGRect) -> Retained<CALayer> {
         let mtm = MainThreadMarker::from(&*self.0);
         let drawer = mtm
             .alloc::<Drawer>()
@@ -2454,10 +2487,73 @@ impl NshView {
         // shadows), below the children and the borders in front.
         layer.setZPosition(crate::decor::BEHIND / 2.0);
         layer.setFrame(bounds);
-        host.addSublayer(&layer);
         *self.ivars().content.borrow_mut() = Some((layer.clone(), drawer));
-        self.clip_content(&layer);
-        Some((layer, true))
+        layer
+    }
+
+    /// Where its content layer is in its own space: a leaf's content layer
+    /// is placed in its parent's, at its own origin
+    /// ([`NshView::set_layer_geometry`]).
+    fn content_frame(&self, layer: &CALayer) -> CGRect {
+        if self.single_leaf_layer() {
+            layer.bounds()
+        } else {
+            layer.frame()
+        }
+    }
+
+    /// Puts its content layer at `bounds` ([`NshView::content_frame`]).
+    fn set_content_frame(&self, layer: &CALayer, bounds: CGRect) {
+        if self.single_leaf_layer() {
+            layer.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), bounds.size));
+        } else {
+            layer.setFrame(bounds);
+        }
+    }
+
+    /// Whether it is a leaf shown by its content layer alone.
+    fn single_leaf_layer(&self) -> bool {
+        single_leaf() && self.is_leaf_layer()
+    }
+
+    /// The layer its position, transform, opacity and visibility go on:
+    /// a leaf's content layer, or its view's layer.
+    fn shown_layer(&self) -> Option<Retained<CALayer>> {
+        if self.single_leaf_layer() {
+            return self.ivars().content.borrow().as_ref().map(|(l, _)| l.clone());
+        }
+        self.ns().layer()
+    }
+
+    /// Its content layer, made (empty, at its size) if it has none: what
+    /// shows it as a leaf.
+    fn leaf_content_layer(&self) -> Retained<CALayer> {
+        if let Some((layer, _)) = &*self.ivars().content.borrow() {
+            return layer.clone();
+        }
+        let size = self.ns().frame().size;
+        let layer = self.new_content_layer(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        layer.setNeedsDisplay();
+        layer
+    }
+
+    /// Puts its content layer back in its view's layer, as a view's, once it
+    /// is no longer a leaf.
+    fn unleaf_content_layer(&self) {
+        let Some(layer) = self.ivars().content.borrow().as_ref().map(|(l, _)| l.clone()) else {
+            return;
+        };
+        layer.removeFromSuperlayer();
+        layer.setTransform(IDENTITY);
+        layer.setOpacity(1.0);
+        layer.setHidden(false);
+        layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+        layer.setZPosition(crate::decor::BEHIND / 2.0);
+        let size = layer.bounds().size;
+        layer.setFrame(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        if let Some(host) = self.ns().layer() {
+            host.addSublayer(&layer);
+        }
     }
 
     /// Puts a panned canvas's content layer, which draws
@@ -2693,7 +2789,7 @@ impl NshView {
         }
         let content = self.ivars().content.borrow();
         let (layer, _) = content.as_ref()?;
-        let frame = layer.frame();
+        let frame = self.content_frame(layer);
         let (rx0, ry0) = (rect.origin.x.0 as CGFloat, rect.origin.y.0 as CGFloat);
         let (rx1, ry1) = (
             rx0 + rect.size.width.0 as CGFloat,
@@ -2741,7 +2837,7 @@ impl NshView {
             }
             layer
         };
-        let origin = layer.frame().origin;
+        let origin = self.content_frame(&layer).origin;
         let local_x = rect.origin.x.0 as CGFloat - origin.x;
         let local_y = rect.origin.y.0 as CGFloat - origin.y;
         // Layer space is y up unless its contents are flipped
@@ -2846,6 +2942,7 @@ impl NshView {
         // AppKit sizes a view's layer only while the view is in a
         // hierarchy: a leaf's is sized here.
         if self.is_leaf_layer()
+            && !single_leaf()
             && let Some(layer) = self.ns().layer()
         {
             let bounds = CGRect::new(CGPoint::new(0.0, 0.0), rect.size);
@@ -2873,9 +2970,9 @@ impl NshView {
         let had_layer = content.is_some();
         let resized = match content {
             Some(layer) => {
-                let changed = layer.frame() != bounds;
+                let changed = self.content_frame(&layer) != bounds;
                 if changed {
-                    layer.setFrame(bounds);
+                    self.set_content_frame(&layer, bounds);
                 }
                 self.clip_content(&layer);
                 changed
@@ -2906,7 +3003,7 @@ impl NshView {
     /// layer-backed view's anchor, position and transform when it moves the
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
-        let Some(layer) = self.ns().layer() else {
+        let Some(layer) = self.shown_layer() else {
             return;
         };
         let (transform, opacity, hidden) = {
@@ -3101,14 +3198,25 @@ impl NshView {
     /// with no view in the hierarchy (#2066): AppKit's per-subview cost
     /// (geometry, display and accessibility bookkeeping) is skipped.
     fn insert_leaf(&self, parent: &NshView, before: Option<&NshView>) {
-        let (Some(parent_layer), Some(layer)) = (parent.leaf_host(), self.ns().layer()) else {
+        let single = single_leaf();
+        let (parent_layer, layer) = if single {
+            (parent.container().layer(), Some(self.leaf_content_layer()))
+        } else {
+            (parent.leaf_host(), self.ns().layer())
+        };
+        let (Some(parent_layer), Some(layer)) = (parent_layer, layer) else {
             return self.insert_view(parent, before);
         };
+        if single {
+            // Among its siblings' views and layers, not behind the parent's
+            // decoration as in its own view's layer.
+            layer.setZPosition(0.0);
+        }
         // The layer order is the child order: the list is put in it when
         // read ([`NshView::order_leaves`]), not searched for `before` here,
         // which made reordering n leaves O(n²).
         let below = before
-            .and_then(|b| b.ns().layer())
+            .and_then(|b| b.shown_layer())
             .filter(|b| b.superlayer().as_deref() == Some(&*parent_layer));
         match &below {
             Some(b) => {
@@ -3204,7 +3312,9 @@ impl NshView {
             return false;
         }
         let s = self.state();
-        s.events == Default::default()
+        // Shown by its content layer alone, it has no layer to decorate.
+        (!single_leaf() || crate::decor::bare(&s))
+            && s.events == Default::default()
             && *s.props == Default::default()
             && s.tracked == 0
             && s.natives.is_empty()
@@ -3260,7 +3370,12 @@ impl NshView {
         if !self.ivars().leaves_unordered.replace(false) {
             return;
         }
-        let Some(host) = self.ivars().leaf_host.borrow().clone() else {
+        let host = if single_leaf() {
+            self.container().layer()
+        } else {
+            self.ivars().leaf_host.borrow().clone()
+        };
+        let Some(host) = host else {
             return;
         };
         // SAFETY: a main-thread read of the host's sublayers.
@@ -3273,7 +3388,12 @@ impl NshView {
         // on top, rather than lost.
         let mut rest = Vec::new();
         for leaf in leaves.drain(..) {
-            match leaf.layer() {
+            let layer = if single_leaf() {
+                NshView(leaf.clone()).shown_layer()
+            } else {
+                leaf.layer()
+            };
+            match layer {
                 Some(layer) => {
                     by_layer.insert(Retained::as_ptr(&layer) as usize, leaf);
                 }
@@ -3302,7 +3422,9 @@ impl NshView {
             leaf.ivars().listed_in.set(0);
             leaf.ivars().listed_by.borrow_mut().take();
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
-            if let Some(layer) = leaf.ns().layer() {
+            if single_leaf() {
+                leaf.unleaf_content_layer();
+            } else if let Some(layer) = leaf.ns().layer() {
                 layer.removeFromSuperlayer();
             }
             leaf.insert_view(self, None);
@@ -3335,7 +3457,9 @@ impl NshView {
                 }
                 parent.adjust_waiting(self.ivars().waiting.get(), false);
             }
-            if let Some(layer) = self.ns().layer() {
+            if single_leaf() {
+                self.unleaf_content_layer();
+            } else if let Some(layer) = self.ns().layer() {
                 layer.removeFromSuperlayer();
             }
             crate::sight::moved();

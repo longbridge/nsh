@@ -1,0 +1,5 @@
+{
+  "name": "Leaf check",
+  "id": "com.example.leaf-check",
+  "capabilities": { "windows": true, "application": true }
+}
