@@ -12,9 +12,20 @@
 //! ([`fix`]). The views of one mount get their props before any of them
 //! starts the environment (they start on the next frame), so a page's web
 //! views register together. A scheme first asked for once the environment is
-//! made is not registered: a warning says so, and its URLs fail. Each scheme
-//! is registered without an authority (its URLs have an opaque origin, as
-//! `data:` URLs do) and with every origin allowed (`AllowedOrigins` `*`).
+//! made is not registered: a warning says so, and its URLs fail.
+//!
+//! Each scheme is registered with an authority, as secure and with every
+//! origin allowed (`HasAuthorityComponent`, `TreatAsSecure`,
+//! `AllowedOrigins` `*`). Without an authority WebView2 gives the scheme's
+//! URLs an opaque origin and `TreatAsSecure` does nothing: pages can load
+//! them as images and style sheets but never `fetch` them, and `https`
+//! pages cannot read them at all (mixed content). With one, its URLs are
+//! read like `https` ones, from pages of any origin but an opaque one
+//! (HTML without a base URL), whose requests WebView2 never lets through.
+//! The price is the URL's form: Chromium parses the scheme like `http`, so
+//! `scheme:name/rest` reaches the handler as `scheme://name/rest`, its first
+//! segment a host in lower case, while `scheme://host/path` reaches it as
+//! written. The portable form is the latter (`nsh_core::web_resource`).
 //!
 //! Each web view watches the requests of its own schemes
 //! (`WebResourceRequested` with a `scheme:*` filter) and passes them to its
@@ -154,8 +165,15 @@ fn options(schemes: &[String]) -> Option<ICoreWebView2EnvironmentOptions> {
         .iter()
         .map(|scheme| {
             let registration = CoreWebView2CustomSchemeRegistration::new(scheme.clone());
-            // SAFETY: sets the value of a registration only this thread holds.
-            unsafe { registration.set_allowed_origins(vec!["*".to_owned()]) };
+            // SAFETY: sets the values of a registration only this thread
+            // holds.
+            unsafe {
+                registration.set_allowed_origins(vec!["*".to_owned()]);
+                // Without both, `fetch` never reads the scheme and `https`
+                // pages read nothing of it (see the module's docs).
+                registration.set_has_authority_component(true);
+                registration.set_treat_as_secure(true);
+            }
             Some(ICoreWebView2CustomSchemeRegistration::from(registration))
         })
         .collect();
@@ -607,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn options_register_the_schemes_for_every_origin() {
+    fn options_register_the_schemes_as_secure_for_every_origin() {
         let options = options(&["gallery".to_owned()]).unwrap();
         let options: ICoreWebView2EnvironmentOptions4 = options.cast().unwrap();
         let mut count = 0u32;
@@ -631,6 +649,11 @@ mod tests {
                 .unwrap();
             assert_eq!(origins_count, 1);
             assert_eq!(take_pwstr(*origins), "*");
+            let mut authority = windows::core::BOOL(0);
+            registration.HasAuthorityComponent(&mut authority).unwrap();
+            let mut secure = windows::core::BOOL(0);
+            registration.TreatAsSecure(&mut secure).unwrap();
+            assert!(authority.as_bool() && secure.as_bool());
             windows::Win32::System::Com::CoTaskMemFree(Some(origins as _));
             windows::Win32::System::Com::CoTaskMemFree(Some(list as _));
         }

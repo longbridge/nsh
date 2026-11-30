@@ -306,8 +306,8 @@ web_view("https://example.com")
 ### 应用提供的资源
 
 页面可以从应用自己的 URL scheme 加载应用持有的字节（内存或磁盘中的图片、邮件的附件）。`url_scheme` 指定 scheme
-和应答其请求的 Rust 函数；页面像引用其他 URL 一样引用它的 URL（`<img src="app-image:42">`、
-`fetch("app-image:42")`），网页引擎像加载任何子资源一样加载它们：字节原样传给页面，不经过页面的脚本。几十 MB
+和应答其请求的 Rust 函数；页面像引用其他 URL 一样引用它的 URL（`<img src="app-image://img/42">`、
+`fetch("app-image://img/42")`），网页引擎像加载任何子资源一样加载它们：字节原样传给页面，不经过页面的脚本。几十 MB
 的图片也能以读文件的速度加载。
 
 ```rust
@@ -338,11 +338,16 @@ scheme 以字母开头，后接字母、数字、`+`、`-` 或 `.`，且不能�
 macOS、Linux 和 Windows 提供它们（WebKit 的 `WKURLSchemeHandler`、`webkit_web_context_register_uri_scheme` 和
 WebView2 的自定义 scheme 注册）。
 
+URL 请写成 `scheme://host/path` 的形式（`app-image://img/42`）：所有平台都把这种 URL 原样交给处理函数。Windows
+像读取 `https` URL 一样读取 scheme 的 URL，页面才能 `fetch` 它们；因此在 Windows 上 `app-image:42` 到达处理函数时是
+`app-image://42/`，第一段成为主机名并转为小写。
+
 在 Windows 上，WebView2 在应用最先创建网页视图时为应用的所有网页视图一次性注册 scheme：同一页面上的网页视图一起
 注册各自的 scheme，之后创建的网页视图带来的新 scheme 无法使用，日志中会有警告。提供多个 scheme 的应用应把它们交给
 最先显示的网页视图。在那里，失败的请求应答 HTTP 404（图片的 `error` 事件；`fetch` 得到一个 `ok` 为 false 的响应）；
-从 HTML 加载且没有 base URL 的页面可以加载该 scheme 的图片和样式表，但不能 `fetch` 它，因为 WebView2 不放行来自
-该页面不透明来源、带 `Origin` 头的请求。
+从 HTML 加载且没有 base URL 的页面可以加载该 scheme 的图片和样式表，但不能 `fetch` 它，也不能用 `XMLHttpRequest`
+读取它，因为 WebView2 不放行来自该页面不透明来源、带 `Origin` 头的请求；页面的脚本需要读取 scheme 时，请给页面
+一个 base URL。
 
 ### 已登录的页面：请求头
 

@@ -312,7 +312,7 @@ web_view("https://example.com")
 
 A page can load bytes the app holds (images it has in memory or on disk, a message's attachments) from a URL scheme
 of the app's own. `url_scheme` names the scheme and the Rust function that answers its requests; the page refers to
-its URLs as to any other (`<img src="app-image:42">`, `fetch("app-image:42")`), and the web engine loads them as it
+its URLs as to any other (`<img src="app-image://img/42">`, `fetch("app-image://img/42")`), and the web engine loads them as it
 loads any subresource, bytes as they are, beside the page's scripts. Images of tens of megabytes load at the speed
 of a file.
 
@@ -345,12 +345,17 @@ A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of t
 read when the web view is made. iOS, macOS, Linux and Windows serve them (WebKit's `WKURLSchemeHandler`,
 `webkit_web_context_register_uri_scheme` and WebView2's custom scheme registrations).
 
+Write the URLs as `scheme://host/path` (`app-image://img/42`): every platform hands them to the handler as the page
+wrote them. Windows reads a scheme's URLs as it reads `https` ones, so that pages can `fetch` them, and there
+`app-image:42` reaches the handler as `app-image://42/`, its first segment a host in lower case.
+
 On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's
 web views register theirs together, and a scheme that a web view made later brings fails, with a warning in the
 log. An app that serves several schemes gives them to the web views it shows first. A failed request answers HTTP
 404 there (the image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML
-without a base URL can load the scheme's images and style sheets but not `fetch` it, since WebView2 lets no request
-with an `Origin` header through from that page's opaque origin.
+without a base URL can load the scheme's images and style sheets but cannot `fetch` it or read it with
+`XMLHttpRequest`, since WebView2 lets no request with an `Origin` header through from that page's opaque origin; give
+such a page a base URL when its scripts read the scheme.
 
 ### Signed-in pages: request headers
 

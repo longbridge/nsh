@@ -2,8 +2,9 @@
 //! app serves ([`WebView::url_scheme`](crate::element::WebView::url_scheme)),
 //! answered by the app's handler with bytes and a MIME type.
 //!
-//! The page refers to them as to any subresource (`<img src="app-image:1">`,
-//! `fetch("app-image:1")`), and the platform's web engine loads them through
+//! The page refers to them as to any subresource
+//! (`<img src="app-image://img/1">`, `fetch("app-image://img/1")`), and the
+//! platform's web engine loads them through
 //! its own scheme handler (WebKit's `WKURLSchemeHandler` on iOS and macOS,
 //! `webkit_web_context_register_uri_scheme` on Linux, WebView2's custom
 //! scheme registrations and `WebResourceRequested` on Windows, which
@@ -23,6 +24,11 @@
 //!
 //! The schemes are read when the platform makes the web view, as
 //! `incognito` is: a web view serves the schemes of its first props.
+//!
+//! URLs of the form `scheme://host/path` reach the handler as the page
+//! wrote them on every platform. Windows reads a scheme's URLs as it reads
+//! `https` ones, so that pages may `fetch` them: there `scheme:name/rest`
+//! arrives as `scheme://name/rest`, its first segment a host in lower case.
 
 use std::{
     fmt,
@@ -161,7 +167,8 @@ impl WebResourceRequest {
         (request, WebResourceCancel(cancelled))
     }
 
-    /// The URL requested (`app-image:1`), as the page's engine resolved it.
+    /// The URL requested (`app-image://img/1`), as the page's engine
+    /// resolved it.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -239,7 +246,7 @@ mod tests {
         Arc<Mutex<Vec<Option<WebResource>>>>,
     ) {
         let answers = Arc::new(Mutex::new(Vec::new()));
-        let (request, cancel) = WebResourceRequest::new("app-image:1", "GET", {
+        let (request, cancel) = WebResourceRequest::new("app-image://img/1", "GET", {
             let answers = answers.clone();
             move |answer| answers.lock().unwrap().push(answer)
         });
@@ -261,7 +268,7 @@ mod tests {
     #[test]
     fn answers_once() {
         let (request, _cancel, answers) = new_request();
-        assert_eq!(request.url(), "app-image:1");
+        assert_eq!(request.url(), "app-image://img/1");
         assert_eq!(request.method(), "GET");
         let resource = WebResource::new("image/png", vec![1, 2, 3]);
         std::thread::spawn(move || request.respond(resource))
