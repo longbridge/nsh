@@ -1284,7 +1284,9 @@ const FIELD_SAMPLE: &str = "00000000000000000000";
 
 /// Measured leaves: text blocks and images with a known natural size.
 enum LeafContext<P> {
-    Text(TextContext<P>),
+    /// Boxed: a text's context is far larger than an image's, and a leaf
+    /// slot of every node would carry the difference.
+    Text(Box<TextContext<P>>),
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
@@ -8570,7 +8572,7 @@ impl<M: TextEngine> Core<M> {
                 node.base_layout.take().map(|b| *b)
             }
             .unwrap_or_default();
-            let cx = LeafContext::Text(TextContext::new(Arc::default()));
+            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
             let layout = self.layout.new_leaf_with_context(style, cx);
             self.layout.set_tag(layout, key);
             node.layout = Some(layout);
@@ -13652,7 +13654,9 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(TextContext::new(Arc::default()))),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
+            Arc::default(),
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,
