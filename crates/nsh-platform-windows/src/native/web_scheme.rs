@@ -29,17 +29,18 @@
 //! the new document's) and when it goes (dropping its [`SchemeServer`]).
 //!
 //! An answer is an HTTP 200 response with its `Content-Type`,
-//! `Content-Length` and `Access-Control-Allow-Origin: *` headers. WebView2
-//! has no way to fail a request with a network error, so a failed or
-//! cancelled request is answered 404: an image fails to load, and a
-//! `fetch` resolves with a response that is not `ok`.
+//! `Content-Length` and `Access-Control-Allow-Origin: *` headers, whose
+//! bytes WebView2 reads where the app's answer holds them
+//! ([`BytesStream`]). WebView2 has no way to fail a request with a network
+//! error, so a failed or cancelled request is answered 404: an image fails
+//! to load, and a `fetch` resolves with a response that is not `ok`.
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap},
     rc::Rc,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -57,8 +58,17 @@ use webview2_com::{
     NavigationStartingEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
-    Win32::{Foundation::E_OUTOFMEMORY, UI::Shell::SHCreateMemStream},
-    core::{HSTRING, Interface, PWSTR},
+    Win32::{
+        Foundation::{
+            E_NOTIMPL, S_OK, STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION, STG_E_INVALIDPOINTER,
+        },
+        System::Com::{
+            ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC,
+            STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
+            STREAM_SEEK_SET,
+        },
+    },
+    core::{HRESULT, HSTRING, Interface, PWSTR, Ref, implement},
 };
 
 use crate::window::UiThread;
@@ -171,7 +181,7 @@ impl Pending {
         let response = match answer {
             Some(resource) => response(
                 &self.env,
-                Some(&resource.bytes),
+                Some(resource.bytes.clone()),
                 200,
                 "OK",
                 &format!(
@@ -402,21 +412,15 @@ fn finish(id: u64, answer: Option<WebResource>) {
 const CORS: &str = "Access-Control-Allow-Origin: *";
 
 /// A response of `status` (`reason`) with `body` and `headers` (one per
-/// line).
+/// line). WebView2 reads the body where it is ([`BytesStream`]).
 pub(super) fn response(
     env: &ICoreWebView2Environment,
-    body: Option<&[u8]>,
+    body: Option<Arc<[u8]>>,
     status: i32,
     reason: &str,
     headers: &str,
 ) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
-    let stream = match body {
-        // SAFETY: a plain call: the stream holds a copy of the bytes, which
-        // WebView2 reads on threads of its own (`SHCreateMemStream`'s
-        // streams are thread-safe).
-        Some(bytes) => Some(unsafe { SHCreateMemStream(Some(bytes)) }.ok_or(E_OUTOFMEMORY)?),
-        None => None,
-    };
+    let stream = body.map(|bytes| IStream::from(BytesStream::new(bytes, 0)));
     // SAFETY: a WebView2 call on the live environment with a live stream.
     unsafe {
         env.CreateWebResourceResponse(
@@ -425,6 +429,148 @@ pub(super) fn response(
             &HSTRING::from(reason),
             &HSTRING::from(headers),
         )
+    }
+}
+
+/// A read-only stream over the bytes of an answer, which WebView2 reads
+/// without their being copied into a stream of its own first (an answer is
+/// often an image of megabytes). WebView2 may read it on threads of its
+/// own: the position is behind a lock, and the bytes never change.
+#[implement(IStream)]
+struct BytesStream {
+    bytes: Arc<[u8]>,
+    /// The read position, which may be past the end (after a seek).
+    position: Mutex<u64>,
+}
+
+impl BytesStream {
+    fn new(bytes: Arc<[u8]>, position: u64) -> Self {
+        Self {
+            bytes,
+            position: Mutex::new(position),
+        }
+    }
+
+    fn position(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.position.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl ISequentialStream_Impl for BytesStream_Impl {
+    fn Read(&self, pv: *mut core::ffi::c_void, cb: u32, pcbread: *mut u32) -> HRESULT {
+        if pv.is_null() {
+            return STG_E_INVALIDPOINTER;
+        }
+        let mut position = self.position();
+        let start = usize::try_from(*position)
+            .unwrap_or(usize::MAX)
+            .min(self.bytes.len());
+        let count = (self.bytes.len() - start).min(cb as usize);
+        // SAFETY: the caller's buffer holds `cb` bytes, at least `count`,
+        // and cannot overlap the bytes, which no caller is given.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.bytes[start..].as_ptr(), pv.cast(), count);
+        }
+        *position = (start + count) as u64;
+        if !pcbread.is_null() {
+            // SAFETY: the caller's out value, when it passes one.
+            unsafe { *pcbread = count as u32 };
+        }
+        // Fewer bytes than asked for, or none, at the end: still a success.
+        S_OK
+    }
+
+    fn Write(&self, _pv: *const core::ffi::c_void, _cb: u32, _pcbwritten: *mut u32) -> HRESULT {
+        STG_E_ACCESSDENIED
+    }
+}
+
+impl IStream_Impl for BytesStream_Impl {
+    fn Seek(
+        &self,
+        dlibmove: i64,
+        dworigin: STREAM_SEEK,
+        plibnewposition: *mut u64,
+    ) -> windows::core::Result<()> {
+        let mut position = self.position();
+        let base = match dworigin {
+            STREAM_SEEK_SET => 0,
+            STREAM_SEEK_CUR => *position,
+            STREAM_SEEK_END => self.bytes.len() as u64,
+            _ => return Err(STG_E_INVALIDFUNCTION.into()),
+        };
+        // A position before the start is an error, as with any stream.
+        let moved = base
+            .checked_add_signed(dlibmove)
+            .ok_or(STG_E_INVALIDFUNCTION)?;
+        *position = moved;
+        if !plibnewposition.is_null() {
+            // SAFETY: the caller's out value, when it passes one.
+            unsafe { *plibnewposition = moved };
+        }
+        Ok(())
+    }
+
+    fn SetSize(&self, _libnewsize: u64) -> windows::core::Result<()> {
+        Err(STG_E_ACCESSDENIED.into())
+    }
+
+    fn CopyTo(
+        &self,
+        _pstm: Ref<IStream>,
+        _cb: u64,
+        _pcbread: *mut u64,
+        _pcbwritten: *mut u64,
+    ) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Commit(&self, _grfcommitflags: &STGC) -> windows::core::Result<()> {
+        // Nothing is written, so nothing waits to be.
+        Ok(())
+    }
+
+    fn Revert(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn LockRegion(
+        &self,
+        _liboffset: u64,
+        _cb: u64,
+        _dwlocktype: &LOCKTYPE,
+    ) -> windows::core::Result<()> {
+        Err(STG_E_INVALIDFUNCTION.into())
+    }
+
+    fn UnlockRegion(
+        &self,
+        _liboffset: u64,
+        _cb: u64,
+        _dwlocktype: u32,
+    ) -> windows::core::Result<()> {
+        Err(STG_E_INVALIDFUNCTION.into())
+    }
+
+    fn Stat(&self, pstatstg: *mut STATSTG, _grfstatflag: &STATFLAG) -> windows::core::Result<()> {
+        if pstatstg.is_null() {
+            return Err(STG_E_INVALIDPOINTER.into());
+        }
+        // SAFETY: the caller's out value. The stream has no name, so the
+        // caller has nothing to free whatever `grfstatflag` asks.
+        unsafe {
+            *pstatstg = STATSTG {
+                r#type: STGTY_STREAM.0 as u32,
+                cbSize: self.bytes.len() as u64,
+                grfMode: STGM_READ,
+                ..Default::default()
+            };
+        }
+        Ok(())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IStream> {
+        Ok(BytesStream::new(self.bytes.clone(), *self.position()).into())
     }
 }
 
@@ -487,6 +633,69 @@ mod tests {
             assert_eq!(take_pwstr(*origins), "*");
             windows::Win32::System::Com::CoTaskMemFree(Some(origins as _));
             windows::Win32::System::Com::CoTaskMemFree(Some(list as _));
+        }
+    }
+
+    #[test]
+    fn streams_the_bytes_without_writing() {
+        // WebView2 may read it on threads of its own.
+        fn shared<T: Send + Sync>() {}
+        shared::<BytesStream>();
+        let stream: IStream = BytesStream::new(Arc::from(&b"hello world"[..]), 0).into();
+        let mut buf = [0u8; 8];
+        let mut read = 0u32;
+        // SAFETY: COM calls on the stream made above with local buffers.
+        unsafe {
+            assert_eq!(
+                stream.Read(buf.as_mut_ptr().cast(), 5, Some(&mut read)),
+                S_OK
+            );
+            assert_eq!((read, &buf[..5]), (5, &b"hello"[..]));
+            // The end: fewer bytes, then none.
+            assert_eq!(
+                stream.Read(buf.as_mut_ptr().cast(), 8, Some(&mut read)),
+                S_OK
+            );
+            assert_eq!((read, &buf[..6]), (6, &b" world"[..]));
+            assert_eq!(
+                stream.Read(buf.as_mut_ptr().cast(), 8, Some(&mut read)),
+                S_OK
+            );
+            assert_eq!(read, 0);
+
+            let mut at = 0u64;
+            stream.Seek(-5, STREAM_SEEK_END, Some(&mut at)).unwrap();
+            assert_eq!(at, 6);
+            let copy = stream.Clone().unwrap();
+            stream.Seek(2, STREAM_SEEK_CUR, Some(&mut at)).unwrap();
+            assert_eq!(at, 8);
+            assert!(stream.Seek(-1, STREAM_SEEK_SET, None).is_err());
+            // The clone keeps the position it was made at.
+            copy.Read(buf.as_mut_ptr().cast(), 8, Some(&mut read))
+                .ok()
+                .unwrap();
+            assert_eq!((read, &buf[..5]), (5, &b"world"[..]));
+            // Past the end: nothing to read.
+            stream.Seek(100, STREAM_SEEK_SET, None).unwrap();
+            assert_eq!(
+                stream.Read(buf.as_mut_ptr().cast(), 8, Some(&mut read)),
+                S_OK
+            );
+            assert_eq!(read, 0);
+
+            let mut stat = STATSTG::default();
+            stream
+                .Stat(&mut stat, windows::Win32::System::Com::STATFLAG_NONAME)
+                .unwrap();
+            assert_eq!(
+                (stat.r#type, stat.cbSize, stat.pwcsName.is_null()),
+                (STGTY_STREAM.0 as u32, 11, true)
+            );
+            assert_eq!(
+                stream.Write(buf.as_ptr().cast(), 1, None),
+                STG_E_ACCESSDENIED
+            );
+            assert!(stream.SetSize(0).is_err());
         }
     }
 

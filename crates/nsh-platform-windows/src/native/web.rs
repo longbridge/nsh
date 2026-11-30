@@ -1815,7 +1815,7 @@ impl WebItem {
                 return Ok(());
             };
             // SAFETY: WebView2 calls on the event's live objects; the
-            // stream holds a copy of the bytes.
+            // response holds the HTML.
             unsafe {
                 let request = args.Request()?;
                 let mut uri = PWSTR::null();
@@ -1825,7 +1825,7 @@ impl WebItem {
                 }
                 let response = super::web_scheme::response(
                     &env,
-                    Some(html.as_bytes()),
+                    Some(Arc::from(html)),
                     200,
                     "OK",
                     "Content-Type: text/html; charset=utf-8",
