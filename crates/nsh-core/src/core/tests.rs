@@ -42797,6 +42797,98 @@ fn content_culling_turned_back_on_gives_up_far_rows() {
     assert!(made.contains(&(10 + 2 * 39)), "{made:?}");
 }
 
+/// A scroll view of height 100 holding `rows` rows of `height` points in a
+/// wrapper (id 4), the rows' ids `10 + 2 * i`, committed (and what waits
+/// made) at the top.
+fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(child_view(4, 2, rows as f32 * height, &[]));
+    for i in 0..rows {
+        ops.extend(child_view(10 + 2 * i, 4, height, &[]));
+    }
+    apply(&mut c, ops);
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    c
+}
+
+#[test]
+fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 50 under a viewport of 100.
+    let mut c = culled_rows(80, 50.0);
+    // The user scrolls 200 down: a frame later the platform has moved as
+    // far again, and the next. The window reaches three steps further
+    // than the viewport and its overscan, to 1000.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(19)), "{made:?}");
+    assert!(!made.contains(&row(20)), "{made:?}");
+    // A jump (a step of more than eight viewports, a scroll bar dragged
+    // across) reaches no further than the overscan: to 2200.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2000.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(43)), "{made:?}");
+    assert!(!made.contains(&row(44)), "{made:?}");
+    // Up: the window reaches up, from 1800 - 100 - 3 * 200.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(1800.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(22)), "{made:?}");
+    assert!(!made.contains(&row(21)), "{made:?}");
+}
+
+#[test]
+fn a_scroll_the_core_sent_makes_nothing_ahead() {
+    let row = |i: u32| 10 + 2 * i;
+    let mut c = culled_rows(80, 50.0);
+    // The core scrolls to 200 (its first issued scroll), and the platform
+    // reports it applied: a jump, not the user's motion.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(200.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 1);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(7)), "{made:?}");
+    assert!(!made.contains(&row(8)), "{made:?}");
+}
+
+#[test]
+fn where_a_fast_scroll_goes_next_is_made_at_once() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 2: the views past the viewport are many, and wait for the
+    // turn's budget (`pace.rs`), nearest first.
+    let mut c = culled_rows(1000, 2.0);
+    // Scrolled 200 down: the next step's rows (to 500) show in the next
+    // frame and are made at once; those further (to 1000) wait.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(249)), "{made:?}");
+    assert!(!made.contains(&row(499)), "{made:?}");
+}
+
 #[test]
 fn culled_text_is_estimated_and_measured_once_it_comes_near() {
     let mut c = core();
@@ -42915,8 +43007,10 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
         c.measure(100 + 2 * 99).unwrap().frame,
         rect(0.0, 500.0 + 99.0 * 50.0, 320.0, 50.0)
     );
-    // Scrolled to 600: the placeholders within a viewport of it (500 to
-    // 800) ask for their rows, once, with no view.
+    // Scrolled to 600 in one step: the placeholders within a viewport of
+    // it (500 to 800), and as far past it as the scroll's next steps go
+    // (eight viewports at most: to 1600), ask for their rows, once, with
+    // no view.
     c.set_scroll_offset(2, point(Points::ZERO, Points(600.0)), 0);
     let batch = c.commit();
     assert!(
@@ -42924,7 +43018,10 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
             .as_ref()
             .is_none_or(|b| created_in(b).iter().all(|&id| id < 100))
     );
-    assert_eq!(asked_rows(&mut c), [100, 102, 104, 106, 108, 110]);
+    assert_eq!(
+        asked_rows(&mut c),
+        (100..=142).step_by(2).collect::<Vec<NodeId>>()
+    );
     c.set_scroll_offset(2, point(Points::ZERO, Points(590.0)), 0);
     c.commit();
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
