@@ -51,7 +51,8 @@ Most contributions we take improve what NSH already has. In order of preference:
   the ones we most want. Common in the domain means the design and API that comparable components (GPUI Kit's
   first, then well-known code editors, diff viewers, data grids and rich text editors) share. A `DiffView` option that diff viewers generally offer fits; one shaped by a single app's workflow does not,
   and belongs in the app, built on the component's parts and slots.
-- **Bringing an existing feature to every platform** where a backend lacks it.
+- **Bringing an existing feature to every platform** where a backend lacks it. The GPUI backend is the exception:
+  see [The GPUI backend](#the-gpui-backend).
 
 These need no prior issue.
 
@@ -76,6 +77,18 @@ written.
 
 Reviewers, people and AI agents alike, judge scope first: a pull request that adds public API or a dependency is
 checked against this section before its implementation is reviewed.
+
+### The GPUI backend
+
+The GPUI backend (`crates/gpui`) is for embedding: it lets a GPUI or GPUI Kit app show NSH content inside its own
+windows, so NSH extends the GPUI app. It is not a standalone desktop backend, and it does not follow AppKit, Win32 or
+GTK feature for feature. "Every platform NSH supports" in the points above does not include it: a new NSH feature does
+not need a GPUI implementation, and porting another backend's feature to GPUI is not a contribution in itself.
+
+A change to `crates/gpui` is accepted only as a bug fix or a performance improvement within the backend's scope,
+keeping up with NSH and GPUI Fast, or something an embedding GPUI app needs and cannot do itself, agreed on an issue
+first. Application, window, menu, system and native-component features are out of scope. The rules and the review
+checklist are in [docs/dev/gpui.md](docs/dev/gpui.md#scope).
 
 ### What NSH does not accept
 

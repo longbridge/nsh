@@ -24,8 +24,68 @@ JS root keeps the implicit first window (`window-model.md`), which the backend o
 checks this using `open_app_window`. `tests::standalone_windows` is still ignored: it assumes the old host is the app's
 window for title, sizing and focus. This backend is 待平台验证; the rest of this page describes the code as it is.
 
-Every area of the other desktop backends is ported; "Not implemented, or different" lists where GPUI's primitives make
-it draw or behave differently.
+The backend's areas were ported from the Windows backend; "Not implemented, or different" lists where GPUI's
+primitives make it draw or behave differently. [Scope](#scope) decides what is added from here on.
+
+## Scope
+
+The GPUI backend exists so that a GPUI or GPUI Kit app can show NSH content inside its own windows: NSH extends the
+GPUI app, and the GPUI app stays in charge of its application, its windows and everything around the `AppView`. It is
+not a fourth standalone desktop backend and does not aim at parity with AppKit, Win32 or GTK. Standalone NSH apps run
+and are packaged with those backends. This section decides what changes to `crates/gpui` are accepted; it applies on
+top of the scope rules in `CONTRIBUTING.md`, and reviewers check it before reading the code.
+
+**In scope**: what an embedded `AppView` needs to show and run NSH content.
+
+- Drawing and laying out what a surface mounts (views, styles, text, images, canvases) with GPUI's primitives.
+- Input inside the surface: pointer, scrolling, keys, input methods, focus, text editing and selection, files dropped
+  on it, and the accessibility nodes of its views.
+- What NSH builds from its own views: `nsh/base` components, navigation stacks, modals, and dialogs drawn inside the
+  surface.
+- The environment read from the host and the system: color scheme, locale, font scale, reduced motion, scale factor.
+- The embedding API (`AppView`, `AppOptions`) and the ways a GPUI app and its NSH content talk to each other.
+- The development host (`nsh run --target gpui`, `nsh test --target gpui`), as far as it is needed to run and check the
+  above. It is a tool for the backend, not a product.
+
+**Out of scope**: these belong to the GPUI app that embeds NSH, or to the OS's own backend for a standalone NSH app.
+
+- Application and process features: app menus and the menu bar, the Dock, quit and reopen handling, status items,
+  notifications, URL schemes, file associations, global shortcuts, updates, packaging and signing (`nsh package`
+  refuses `--target gpui`).
+- Window management beyond what embedding needs: window chrome and title bars, window-level attributes and resize
+  rules. An embedded `AppView` never changes its host's window or application state.
+- New native components or OS frameworks wrapped for GPUI. Web views and videos are the ones the backend has; no new
+  one is added (GPU views draw nothing here).
+- Rendering beyond GPUI's primitives: effects that need offscreen passes (blur, backdrop filters, blend modes, shader
+  effects, transitions that picture their children) and transformed glyphs. The backend does not grow a renderer of
+  its own for them. If GPUI Fast gains such a primitive on its own grounds, the backend may use it.
+- Parity for its own sake. A feature that lands in the AppKit, Win32 or GTK backend needs no GPUI implementation: on
+  GPUI the command is ignored with the one-time warning backends give for unsupported commands, and the difference is
+  listed under "Not implemented, or different". That list records differences; it is not a backlog.
+
+The out-of-scope features the backend already has (the development host's window chrome and menus, quit and Dock
+reopen routing, `AppView::own_window`, `open_app_window`) stay as they are. They get fixes when they break, and no new
+options or behavior.
+
+**Accepted changes.** A pull request that touches `crates/gpui` must be one of:
+
+1. A bug fix in scope: wrong drawing, broken input, a crash, a leak.
+2. A performance improvement in scope.
+3. Keeping up with NSH and GPUI Fast: compile fixes, protocol items the core requires, version updates.
+4. Something an embedding GPUI app needs and cannot do itself through `AppView` or its own GPUI code. The app and the
+   need are named in an issue a maintainer agreed to before the pull request.
+
+The pull request says which of these it is. Any other change, in particular one justified by "the macOS, Windows or
+Linux backend has it", is closed with a pointer to this section, without a review of its code.
+
+**Review checklist** for people and AI agents reviewing a change to `crates/gpui`, before the implementation:
+
+- Which of the four accepted kinds is it? None → close.
+- Does it add to the application or window protocol, chrome, menus, system APIs or native components? → out of scope.
+- Is its only reason that another backend does it? → out of scope.
+- Can an embedded `AppView` now change its host's window or application? → reject.
+- Does it add a dependency or a feature flag to the GPUI workspace? → only for an accepted kind, with its cost stated.
+- Does an NSH feature pull request add a GPUI implementation it does not need? → ask for it to be left out.
 
 ## Building and checking
 
