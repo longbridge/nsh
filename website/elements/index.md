@@ -488,7 +488,8 @@ its selection with the arrow keys) sets `focusable` and binds its keys while foc
 opens a page.
 
 A ref's `focus()` moves the keyboard focus to a stop as Tab does (its focus styles show and `onFocus` fires), say to
-give it back to the trigger of a popup that closed, and `blur()` takes it off.
+give it back to the trigger of a popup that closed, and `blur()` takes it off. A view that does not have the focus
+keeps it where it is on `blur()`: an input editing elsewhere goes on editing. `Keyboard.dismiss()` ends any editing.
 
 A view around the focus styles itself with `focus-within:` (`focusWithinStyle`, `.focus_within(..)`) while the focus
 is on it or on any view inside it: a field's frame around the input that edits, a toolbar while one of its buttons has

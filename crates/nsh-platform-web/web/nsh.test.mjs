@@ -1168,6 +1168,52 @@ test("setAccessibilityFocus leaves the keyboard focus in a field the user is typ
   }
 });
 
+test("blur takes the focus off its own view only; the root's off any", () => {
+  const { player } = fakePlayer();
+  const focusable = (children = []) => {
+    const el = {
+      children,
+      blurred: 0,
+      contains(other) { return other === this || this.children.some((c) => c.contains(other)); },
+      blur() { this.blurred += 1; if (globalThis.document.activeElement === this) globalThis.document.activeElement = null; },
+    };
+    return el;
+  };
+  const field = focusable();
+  const input = { _field: field, contains: (other) => other === field };
+  const label = focusable();
+  const item = focusable([label]);
+  const root = focusable([item]);
+  const views = new Map([[1, root], [2, item], [3, input]]);
+  player.view = (id) => views.get(id);
+  const blur = (id) => player.op_cmd([0, id, "blur"]);
+  try {
+    // A field edits (a dialog's that took the focus as it opened): an item
+    // that no longer has the focus, or a view gone, blurs nothing.
+    globalThis.document = { activeElement: field };
+    blur(2);
+    blur(9);
+    assert.equal(document.activeElement, field);
+    assert.equal(field.blurred, 0);
+    // The item, or a view inside it, has the focus: it goes.
+    document.activeElement = item;
+    blur(2);
+    assert.equal(item.blurred, 1);
+    document.activeElement = label;
+    blur(2);
+    assert.equal(label.blurred, 1);
+    // An input blurs its field; the root (`dismiss_keyboard`) any focus.
+    document.activeElement = field;
+    blur(3);
+    assert.equal(field.blurred, 1);
+    document.activeElement = field;
+    blur(1);
+    assert.equal(field.blurred, 2);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("a touch whose press focused a field leaves the focus there", () => {
   const { player } = fakePlayer();
   player.editable = (target) => target.field === true;
