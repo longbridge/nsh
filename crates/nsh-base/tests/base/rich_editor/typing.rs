@@ -970,3 +970,64 @@ fn on_ios_a_held_delete_with_its_ranges() {
     see(&mut app, "Sel 4-4");
     assert_eq!(sink(&app).as_deref(), Some("hi you"));
 }
+
+/// An editor whose ref's `setDocJson` a press on `replace` runs with an
+/// empty document, as a composer clears itself after Send.
+#[component]
+fn ReplaceHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let shown = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session(paragraphs(&[""])))
+                    .size_full()
+                    .component_ref(&r)
+                    .on_change(move |_: &_| {
+                        if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                            shown.set(doc_text(&session_doc(&api.doc_json())));
+                        }
+                    }),
+            ),
+        )
+        .child(
+            view()
+                .test_id("replace")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                        api.set_doc_json(paragraphs(&[""])).unwrap();
+                    }
+                }),
+        )
+        .child(text(move || format!("Doc {:?}", shown.get())))
+        .child(text("Ready"))
+}
+
+/// The document's JSON as a node of the test schema.
+fn session_doc(json: &Value) -> Node {
+    schema().node_from_json(json).unwrap()
+}
+
+/// Replacing the document from the app empties the sink: the text typed
+/// before is no longer there, so an input method must not read it as the
+/// context before the caret.
+#[test]
+fn set_doc_json_empties_the_sink() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ReplaceHarness>())
+    })
+    .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.type_text("id:editor", "first message").unwrap();
+    see(&mut app, &doc("first message"));
+    app.press("id:replace").unwrap();
+    see(&mut app, &doc(""));
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    app.type_text("id:editor", "second message").unwrap();
+    see(&mut app, &doc("second message"));
+    assert_eq!(sink(&app).as_deref(), Some("second message"));
+}
