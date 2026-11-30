@@ -406,6 +406,9 @@ impl Hud {
             if std::env::var_os("NSH_BENCH_VIEWS").is_some() {
                 let (views, layers) = bench_count_views(self.panel.mtm());
                 line.push_str(&format!(" views {views} layers {layers}"));
+                if views > 500 {
+                    log::info!(target: "nsh::bench", "layer kinds {}", bench_layer_kinds(self.panel.mtm()));
+                }
             }
             log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", line);
         }
@@ -820,4 +823,29 @@ fn bench_count_views(mtm: MainThreadMarker) -> (usize, usize) {
         }
     }
     n
+}
+
+/// Local bench only (#2066): layers by class, delegate class and whether
+/// they hold sublayers.
+fn bench_layer_kinds(mtm: MainThreadMarker) -> String {
+    use objc2::runtime::AnyObject;
+    fn walk(l: &objc2_quartz_core::CALayer, depth: usize, m: &mut std::collections::BTreeMap<String, usize>) {
+        let class = AnyObject::class(l).name().to_string_lossy().into_owned();
+        let delegate = unsafe { l.delegate() }
+            .map(|d| AnyObject::class(d.as_ref()).name().to_string_lossy().into_owned())
+            .unwrap_or_else(|| "-".into());
+        let subs = unsafe { l.sublayers() };
+        let n = subs.as_ref().map_or(0, |s| s.len());
+        let has_contents = unsafe { l.contents() }.is_some();
+        let key = format!("{class}/{delegate}/{}{}", if n > 0 { "parent" } else { "leaf" }, if has_contents { "+c" } else { "" });
+        *m.entry(key).or_default() += 1;
+        if let Some(s) = subs { for c in s.iter() { walk(&c, depth + 1, m); } }
+    }
+    let mut m = std::collections::BTreeMap::new();
+    for w in objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter() {
+        if let Some(c) = w.contentView() { if let Some(l) = c.layer() { walk(&l, 0, &mut m); } }
+    }
+    let mut v: Vec<_> = m.into_iter().collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1));
+    v.iter().map(|(k, n)| format!("{k}={n}")).collect::<Vec<_>>().join(" ")
 }

@@ -513,6 +513,7 @@ define_class!(
     unsafe impl CALayerDelegate for Drawer {
         #[unsafe(method(drawLayer:inContext:))]
         fn draw_layer(&self, layer: &CALayer, cx: &CGContext) {
+            let _t = crate::view::bench::Timer::new(3);
             let Some(view) = self.ivars().load() else {
                 return;
             };
@@ -3754,5 +3755,26 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.max((100.0, 100.0)), (100.0, 200.0));
+    }
+}
+
+/// Local bench only (#2066).
+pub(crate) mod bench {
+    use std::cell::Cell;
+    thread_local! {
+        pub(crate) static ACC: [Cell<(u32, f64)>; 4] = const { [Cell::new((0, 0.0)), Cell::new((0, 0.0)), Cell::new((0, 0.0)), Cell::new((0, 0.0))] };
+    }
+    pub(crate) struct Timer(usize, std::time::Instant);
+    impl Timer {
+        pub(crate) fn new(k: usize) -> Self { Timer(k, std::time::Instant::now()) }
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            let e = self.1.elapsed().as_secs_f64() * 1000.0;
+            ACC.with(|a| { let (n, t) = a[self.0].get(); a[self.0].set((n + 1, t + e)); });
+        }
+    }
+    pub(crate) fn take() -> [(u32, f64); 4] {
+        ACC.with(|a| [a[0].replace((0, 0.0)), a[1].replace((0, 0.0)), a[2].replace((0, 0.0)), a[3].replace((0, 0.0))])
     }
 }

@@ -809,6 +809,7 @@ impl Surface {
         };
         let mut applied = false;
         let inner_end = Cell::new(None::<Instant>);
+        crate::view::bench::take();
         quiet(|| {
             for message in messages {
                 // A batch waits while the platform's own animations run;
@@ -841,6 +842,8 @@ impl Surface {
             && std::env::var_os("NSH_BENCH_MOUNT").is_some()
         {
             log::info!(target: "nsh::bench", "drain ca_commit {:.2}", e.elapsed().as_secs_f64() * 1000.0);
+            let d = crate::view::bench::take();
+            log::info!(target: "nsh::bench", "drain draws {}/{:.2}", d[3].0, d[3].1);
         }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.
@@ -958,8 +961,22 @@ impl Surface {
             && batch.items.iter().filter(|i| matches!(i, MountItem::Create { .. })).count() >= 50;
         let t0 = std::time::Instant::now();
         let mut kinds: [(u32, f64); 6] = [(0, 0.0); 6];
+        if bench { crate::view::bench::take(); }
         self.mounter.borrow_mut().begin_batch(&batch.items);
-        for item in &batch.items {
+        // Prototype (#2066): a new subtree is built out of the window and
+        // attached by its root last.
+        let proto = std::env::var_os("NSH_PROTO_DETACHED").is_some();
+        let created: std::collections::HashSet<NodeId> = if proto {
+            batch.items.iter().filter_map(|i| match i { MountItem::Create { id, .. } => Some(*id), _ => None }).collect()
+        } else { Default::default() };
+        let outer = |i: &MountItem| matches!(i, MountItem::Insert { parent, child, .. } if created.contains(child) && !created.contains(parent));
+        let ordered: Vec<&MountItem> = if proto {
+            batch.items.iter().filter(|i| !outer(i)).chain(batch.items.iter().filter(|i| outer(i))).collect()
+        } else { batch.items.iter().collect() };
+        if bench && proto {
+            log::info!(target: "nsh::bench", "proto detached: {} outer inserts deferred", batch.items.iter().filter(|i| outer(i)).count());
+        }
+        for item in ordered {
             let ti = std::time::Instant::now();
             self.anim.borrow_mut().apply(item);
             if !matches!(
@@ -1006,6 +1023,8 @@ impl Surface {
         if bench {
             let flush_ms = 0.0;
             log::info!(target: "nsh::bench", "after raster {raster_ms:.2} access {access_ms:.2} window {window_ms:.2} test_model {model_ms:.2}");
+            let cb = crate::view::bench::take();
+            log::info!(target: "nsh::bench", "callbacks superview {}/{:.2} window {}/{:.2} sharpen {}/{:.2}", cb[0].0, cb[0].1, cb[1].0, cb[1].1, cb[2].0, cb[2].1);
             let names = ["create", "insert", "text", "frame", "style", "other"];
             let parts: Vec<String> = names
                 .iter()
