@@ -851,13 +851,17 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
     let menu = ed.clone();
     let layout = ed.clone();
     let (hover, hover_end) = (ed.clone(), ed.clone());
-    let claim = ed.clone();
-    // A block's room belongs to its block, which lies over the rows' box: a
-    // press or a drag reaching the rows there (a block with no content, a
-    // platform passing an unhandled touch on) leaves the caret alone.
+    // A block with content owns its room, lying over the rows' box: a press
+    // or a drag reaching the rows there (a platform passing an unhandled
+    // touch on) leaves the caret alone. Blank blocks take no pointer, so a
+    // press over one reaches the rows and lands on the row of text whose
+    // slot holds it (`State::offset_at`), as on GPUI Kit's spacers.
     let room = {
         let ed = ed.clone();
-        move |y: Points| ed.st.borrow().display.in_block_room(y)
+        move |y: Points| {
+            props.render_block.with_untracked(|r| r.is_some())
+                && ed.st.borrow().display.in_block_room(y)
+        }
     };
     let el = view().relative().h(move || Length::from(height()));
     let el = match layer {
@@ -933,14 +937,12 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         .on_mouse_leave(move |_: &MouseEvent| hover_end.hover_out())
         // The mouse selects as it drags (a finger scrolls): the rows take
         // its touches, which the scroll views around them keep off.
-        .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
-            let in_room = claim
-                .st
-                .borrow()
-                .display
-                .in_block_room(request.event.location.y);
-            if desktop && !in_room {
-                request.claim();
+        .claim_touches(TouchClaim::on_start().ask({
+            let room = room.clone();
+            move |request: &ClaimRequest| {
+                if desktop && !room(request.event.location.y) {
+                    request.claim();
+                }
             }
         }))
         .keep_touches(desktop)
@@ -1005,9 +1007,10 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
 /// The app's blocks beside the rows in view (`blocks`), each holding what
 /// `renderBlock` renders for it (nothing without it: blank room). In the
 /// scroll view, so a wheel or a finger over a block scrolls the text, and
-/// over the rows' box but not in it: its presses, drags and the pointer
-/// over it are its content's, never the rows' (the caret stays where it
-/// is). The layer itself takes no pointer.
+/// over the rows' box but not in it: a block with content takes the
+/// presses, drags and pointer over it, never the rows (the caret stays
+/// where it is); blank room takes none, so they reach the rows. The layer
+/// itself takes no pointer.
 fn blocks(ed: Ed) -> impl IntoElement {
     let props = ed.props;
     let shown = computed(move || {
@@ -1039,6 +1042,14 @@ fn blocks(ed: Ed) -> impl IntoElement {
                     .top(move || Length::from(b.with(|b| b.top)))
                     .h(move || Length::from(b.with(|b| b.height)))
                     .overflow_hidden()
+                    // Blank room passes the pointer to the rows below it.
+                    .pointer_events(move || {
+                        if props.render_block.with(|r| r.is_some()) {
+                            PointerEvents::Auto
+                        } else {
+                            PointerEvents::None
+                        }
+                    })
                     .cursor(Cursor::Default)
                     .child(dynamic(move || {
                         content.with(|_| ());

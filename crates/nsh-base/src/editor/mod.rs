@@ -164,8 +164,9 @@ pub struct EditorProps {
     pub blocks: Prop<Vec<EditorBlock>>,
     /// The content of a block (`blocks`), filling its room: rendered when
     /// the block comes into view, kept while it stays in view and its block
-    /// is unchanged, released when it leaves. Without it blocks are empty
-    /// room.
+    /// is unchanged, released when it leaves. Without it blocks are blank
+    /// room, and a press or a drag over one lands on the row of text beside
+    /// it.
     pub render_block: Prop<Option<Renderer<EditorBlock>>>,
     /// The width of the gutter's strip of decorations' marks
     /// ([`EditorDecoration::gutter`]), in points (default 3). The strip,

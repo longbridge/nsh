@@ -362,9 +362,9 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 
 ## 块
 
-`blocks` 在两行之间留出一块空间，放应用自己的内容，由 `renderBlock` 渲染：Markdown 笔记应用在 `![](…)` 源码那一行下面显示图片，代码评审在所评论的行下面显示评论，检查工具在问题所在行下面显示问题。块指定它的 `line`（从 0 开始），位于这一行的上方或下方（`placement`，默认 `below`；软换行的行，块在它第一个显示行的上方或最后一个显示行的下方），高 `height` 点。内容填满这块空间，宽度与文本区相同；放不下的部分被裁掉。`id` 让内容得以保留：块进入视野时渲染，块留在视野中且不变时保留，离开视野时释放，所以有很多图片的长文档只创建屏幕上的那些。没有 `renderBlock` 时，块是一块空白。
+`blocks` 在两行之间留出一块空间，放应用自己的内容，由 `renderBlock` 渲染：Markdown 笔记应用在 `![](…)` 源码那一行下面显示图片，代码评审在所评论的行下面显示评论，检查工具在问题所在行下面显示问题。块指定它的 `line`（从 0 开始），位于这一行的上方或下方（`placement`，默认 `below`；Rust 中用 `EditorBlock::above(id, line, height)` 或 `EditorBlock::below(id, line, height)`；软换行的行，块在它第一个显示行的上方或最后一个显示行的下方），高 `height` 点。内容填满这块空间，宽度与文本区相同；放不下的部分被裁掉。`id` 让内容得以保留：块进入视野时渲染，块留在视野中且不变时保留，离开视野时释放，所以有很多图片的长文档只创建屏幕上的那些。没有 `renderBlock` 时，块是一块空白。
 
-块不是文本。光标上下移动时越过它，选区和复制不包含它，它旁边的行号槽是空的。在它上面的按下、拖动和指针都属于它的内容，光标留在原处；在它上面滚动滚轮或滑动手指会滚动文本。编辑器的高度、滚动到某一行或光标处、拖动选择时的自动滚动，以及 Page Up / Page Down 翻过的一页，都计入它的高度。
+块不是文本。光标上下移动时越过它，选区和复制不包含它，它旁边的行号槽是空的。有 `renderBlock` 时，在块上面的按下、拖动和指针都属于它的内容，光标留在原处。空白的块（没有 `renderBlock`）把它们交给文本：在它上面按下或拖动，落在它旁边那一行上，按指针的横向位置定位（在一行上方的块落在这一行的第一个显示行，下方的块落在最后一个显示行）。在块上面滚动滚轮或滑动手指会滚动文本。编辑器的高度、滚动到某一行或光标处、拖动选择时的自动滚动，以及 Page Up / Page Down 翻过的一页，都计入它的高度。
 
 编辑文本时，块跟着它的行移动，直到应用传入新的块：在一行的任一端输入换行，块仍留在这一行的文本旁；上方新增的行把块往下推；一行被删掉时，它的块留在原处，靠在接替它位置的那一行旁边。折叠会隐藏被折叠的行的块，以及折叠首行下方的块。在终端中，块占整行。
 
@@ -394,6 +394,26 @@ const images = computed(() => {
   )}
   class="flex-1"
 />
+```
+
+Rust 中：
+
+```rust
+use nsh_base::{editor, editor::EditorBlock};
+use nsh_core::prelude::*;
+
+// 第 0 行上方一张卡片，第 4 行下方留出图片的空间。
+fn note() -> impl IntoElement {
+    editor()
+        .default_value("# Trip\n\nDay one\n\n![](beach.jpg)\n")
+        .soft_wrap(true)
+        .blocks(vec![
+            EditorBlock::above("summary", 0, px(48.0)),
+            EditorBlock::below("beach.jpg#0", 4, px(180.0)),
+        ])
+        .render_block(|block: &EditorBlock| view().flex_1().child(text(block.id.clone())))
+        .flex_1()
+}
 ```
 
 <a id="folding"></a>

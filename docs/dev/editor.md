@@ -423,8 +423,10 @@ anchored to their lines and carried through edits with the text, as decorations 
 fold hides those of the lines it hides.
 
 The view makes the blocks of the rows it makes and no others. They lie in the scroll view, so a wheel or a finger over
-one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one is its content's and never
-moves the caret. Their content is a renderer's, as a list's rows are: rendered when a block comes into view, again only
+one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one with content is its
+content's and never moves the caret. Blank blocks (no `renderBlock`) take no pointer: a press or a drag reaches the
+rows and lands on the row whose slot holds it, at the pointer's x (above a line, its first row; below, its last), as on
+GPUI Kit's spacers. Their content is a renderer's, as a list's rows are: rendered when a block comes into view, again only
 when the app changes it, and never asked for while rows draw.
 
 ### Folds

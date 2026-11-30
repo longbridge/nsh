@@ -3454,6 +3454,35 @@ mod tests {
     }
 
     #[test]
+    fn a_press_in_a_blocks_room_lands_on_the_row_beside_it() {
+        // Line 0 wraps into two rows, with a block 10 tall above it and one
+        // 30 tall below it.
+        let mut st = state("aaaa bbbb cccc\nxy");
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        assert!(st.set_blocks(vec![
+            EditorBlock::above("top", 0, px(10.0)),
+            EditorBlock::below("under", 0, px(30.0)),
+        ]));
+        assert_eq!(st.display.row_top(0), px(10.0));
+        assert_eq!(st.display.row_top(1), px(30.0));
+        assert_eq!(st.display.row_top(2), px(80.0));
+        // Above the line: on its first row, at the pointer's x (two
+        // characters in), as a GPUI Kit spacer's row is.
+        assert!(st.display.in_block_room(px(5.0)));
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(5.0))), 2);
+        // Below it: on its last row, at the pointer's x.
+        assert!(st.display.in_block_room(px(60.0)));
+        let last = st.display.row(1).range.start;
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(60.0))), last + 2);
+        // Past the last row's end: that row's end, not the next line's.
+        assert_eq!(
+            st.offset_at(Pt::new(px(300.0), px(60.0))),
+            st.buffer.line_end(0)
+        );
+    }
+
+    #[test]
     fn a_page_moves_by_the_viewports_height_blocks_counted() {
         use crate::editor::commands::Command;
 

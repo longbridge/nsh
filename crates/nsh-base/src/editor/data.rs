@@ -415,9 +415,12 @@ impl EditorToken {
 /// line.
 ///
 /// A block is not text: carets move past it, selections and copies leave
-/// it out, and the gutter beside it is empty. Presses, drags and the
-/// pointer over it are its content's; a wheel or a finger over it scrolls
-/// the text. It moves with its line as the text is edited (and stays with
+/// it out, and the gutter beside it is empty. With `renderBlock`, presses,
+/// drags and the pointer over it are its content's and never move the
+/// caret; without it (blank room, as GPUI Kit's spacers), a press or a
+/// drag over it lands on the row of text beside it, at the pointer's x:
+/// above a line, on the line's first row; below it, on its last. A wheel
+/// or a finger over it scrolls the text. It moves with its line as the text is edited (and stays with
 /// the line's text when a line break is typed at either end of it); when
 /// its line is deleted, it stays where the deleted text was, beside the
 /// line that takes its place. A fold hides the blocks of the lines it
@@ -440,7 +443,7 @@ pub struct EditorBlock {
 }
 
 impl EditorBlock {
-    /// Block `id`, `height` tall, below line `line`.
+    /// Block `id`, `height` tall, below line `line` (as [`Self::below`]).
     pub fn new(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
         EditorBlock {
             id: id.into(),
@@ -448,6 +451,16 @@ impl EditorBlock {
             placement: EditorBlockPlacement::default(),
             height,
         }
+    }
+
+    /// Block `id`, `height` tall, above line `line`'s first row.
+    pub fn above(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
+        EditorBlock::new(id, line, height).placement(EditorBlockPlacement::Above)
+    }
+
+    /// Block `id`, `height` tall, below line `line`'s last row.
+    pub fn below(id: impl Into<SharedString>, line: u32, height: Points) -> EditorBlock {
+        EditorBlock::new(id, line, height)
     }
 
     /// Above or below its line.

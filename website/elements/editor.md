@@ -446,14 +446,17 @@ that is not empty; a range overlapping an earlier labeled one shows its text.
 `blocks` make room between two lines for content of the app's own, which `renderBlock` renders: a Markdown notes app
 shows an image under the line of its `![](…)` source, a review shows a comment under the line it is about, a linter a
 problem under its line. A block names its `line` (from 0), stands `above` or `below` it (`placement`, `below` by
-default; a soft-wrapped line's blocks stand above its first row or below its last) and is `height` points tall. Its
+default; in Rust `EditorBlock::above(id, line, height)` or `EditorBlock::below(id, line, height)`; a soft-wrapped
+line's blocks stand above its first row or below its last) and is `height` points tall. Its
 content fills that room, as wide as the text area; what does not fit is clipped. `id` keeps the content: it is rendered
 when the block comes into view, kept while the block stays in view and unchanged, and released when it leaves, so a
 long document with many images makes only those on screen. Without `renderBlock` a block is blank room.
 
 A block is not text. The caret moves up and down past it, selections and copies leave it out, and the gutter beside it
-is empty. A press, a drag or the pointer over it is its content's, and the caret stays where it is; a wheel or a finger
-over it scrolls the text. The editor's height, scrolling to a line or to the caret, scrolling while a drag selects, and
+is empty. With `renderBlock`, a press, a drag or the pointer over a block is its content's, and the caret stays where it
+is. A blank block (no `renderBlock`) passes them to the text: a press or a drag over it lands on the row beside it, at
+the pointer's x (above a line, on its first row; below, on its last). A wheel or a finger over a block scrolls the
+text. The editor's height, scrolling to a line or to the caret, scrolling while a drag selects, and
 the page Page Up and Page Down move by count its room.
 
 Blocks move with their lines as the text is edited, until the app sets new ones: a line break typed at either end of a
@@ -487,6 +490,26 @@ const images = computed(() => {
   )}
   class="flex-1"
 />
+```
+
+In Rust:
+
+```rust
+use nsh_base::{editor, editor::EditorBlock};
+use nsh_core::prelude::*;
+
+// A card above line 0 and an image's room below line 4.
+fn note() -> impl IntoElement {
+    editor()
+        .default_value("# Trip\n\nDay one\n\n![](beach.jpg)\n")
+        .soft_wrap(true)
+        .blocks(vec![
+            EditorBlock::above("summary", 0, px(48.0)),
+            EditorBlock::below("beach.jpg#0", 4, px(180.0)),
+        ])
+        .render_block(|block: &EditorBlock| view().flex_1().child(text(block.id.clone())))
+        .flex_1()
+}
 ```
 
 ## Folding
