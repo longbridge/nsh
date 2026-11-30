@@ -400,8 +400,8 @@ Not supported, or different:
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes
   or a custom host's `AppOptions::transparent`; the view's blending never enables transparency itself.
-- **Inputs**: content types and autofill, keyboard types, autocapitalization, letter spacing; input accessory views
-  are never shown (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
+- **Inputs**: content types and autofill, keyboard types, autocapitalization; input accessory views are never shown
+  (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
 - **`WebView`'s `scrollable={false}`** keeps the mouse wheel and the trackpad from scrolling the page: they scroll
   the app's scroll views around it, as on iOS. The page still scrolls with its keyboard (Space, the arrows) and its own
   scripts, and trackpad swipes between its pages (`allowsBackForwardNavigationGestures`) stop as well.
