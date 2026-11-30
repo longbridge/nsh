@@ -8,12 +8,14 @@
 // gives it (`textStyle`), parts styled by `classes` and `styles`
 // (the root's text styles passing to every part; a table's grid,
 // `tableGrid`, takes its frame), code blocks without
-// their scroll indicator (`codeBlockScrollbar`), tables without
-// theirs (`tableScrollbar`),
+// their scroll indicator (`codeBlockScrollbar`) or a terminal's
+// language label (`codeBlockLanguageLabel`), tables without theirs
+// (`tableScrollbar`),
 // code blocks' actions (`codeBlockActions`, the built-in copy and one of
 // the app's: `onCodeBlockAction`), `selectable`, link presses
 // (`onLinkPress`, with the modifier keys held), images' presses
-// (`onImagePress`), task boxes' presses (`onTaskPress`),
+// (`onImagePress`), task boxes' presses (`onTaskPress`), a context menu
+// with an item of the app's (`contextMenu`, `onContextMenuSelect`),
 // and the static functions
 // (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`; emphasis
 // beside CJK text read by the CJK-friendly rule, a tag that names no
@@ -85,6 +87,7 @@ function App() {
       <TextView
         markdown={MARKDOWN}
         codeBlockScrollbar={false}
+        codeBlockLanguageLabel={false}
         tableScrollbar={false}
         classes={{ root: "text-[#0000ff]" }}
         styles={{ tableGrid: { backgroundColor: "#00ff00" } }}
@@ -93,6 +96,12 @@ function App() {
         renderCodeBlockAction={(action) => <Text>{`Action ${action.id}`}</Text>}
         onCodeBlockAction={(event) => action.set(`${event.id} ${event.code.language}`)}
         renderTableActions={(table) => <Text>{`Rows: ${table.rows?.length ?? 0}, columns: ${table.head.length}`}</Text>}
+      />
+      <TextView
+        testID="menu-doc"
+        markdown="Menu [link](https://example.com/menu) text."
+        contextMenu={[{ id: "openLink" }, { id: "copyLink" }, { id: "quote", label: "Quote" }]}
+        onContextMenuSelect={({ id, url }) => link.set(`${id} ${url ?? "-"}`)}
       />
       <Text>{`Link: ${link()}`}</Text>
       <Text>{`Code action: ${action()}`}</Text>

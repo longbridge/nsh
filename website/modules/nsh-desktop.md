@@ -489,7 +489,7 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
-Standalone macOS apps can include the system's requests in the same confirmation:
+Standalone macOS and Windows apps can include the system's requests in the same confirmation:
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -511,6 +511,12 @@ app's cleanup runs, then AppKit terminates the process. Rust hosts put that clea
 after `run_app`. `cancelQuitRequest()` cancels the system request and keeps the app running. An unanswered system
 request is cancelled after 110 seconds, before AppKit's logout timeout. Removing the last listener or changing the
 options also cancels a pending request.
+
+On Windows, the app answers the system at once and holds the session open while it decides. Windows lists it among
+the apps that keep the session from ending, and the session ends once `quit()` has quit the app. `cancelQuitRequest()`
+keeps the app running, and the user can still end the session from that screen, which quits the app as before. An
+installer that closes the app (the Restart Manager) and a forced shutdown always quit without asking. Linux keeps its
+default behavior.
 
 While a confirmation is pending, repeated Quit requests share it. If a system request arrives during that
 confirmation, the same answer also approves or cancels the system request.

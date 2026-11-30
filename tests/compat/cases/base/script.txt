@@ -701,6 +701,10 @@ style text:"First item" color #0000ffff
 expect Link: none
 tap span:the guide
 expect Link: https://example.com/guide (Command: false)
+# An item of the app's in the context menu: the text outside links
+# listens for the secondary button too, not only its links.
+expect Menu link text.
+listens id:menu-doc onContextMenu
 # A press on a task's box reports which task of the document it is and
 # the state asked for; the document stays as it was.
 expect Task: none
@@ -768,6 +772,7 @@ covers [props] TextView.classes
 covers [props] TextView.styles
 covers [props] selectable
 covers [props] TextView.codeBlockScrollbar
+covers [props] TextView.codeBlockLanguageLabel
 covers [props] TextView.tableScrollbar
 covers [props] TextView.streamingCaret
 covers [props] TextView.renderCustom
@@ -780,6 +785,7 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
+covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
@@ -923,6 +929,7 @@ covers [props] Menu.backdropStyle
 covers [props] Menu.trigger
 covers [events] Menu.onOpenChange
 covers [props] MenuItem.closeOnSelect
+covers [props] MenuItem.destructive
 covers [events] MenuItem.onSelect
 covers [props] Submenu.trigger
 covers [props] Submenu.open
@@ -1127,6 +1134,11 @@ noprop id:plain accessibilityDescription
 # A plain item stays a menuitem with no checked state.
 prop id:plain role menuitem
 prop id:plain accessibilityState {}
+# `destructive`: its `data-destructive:` classes apply, a plain item's do
+# not; it stays a menuitem for screen readers.
+style id:delete backgroundColor #444444ff
+nostyle id:plain backgroundColor
+prop id:delete role menuitem
 # Choosing a radio closes the menu (`closeOnSelect` defaults to true).
 tap text:SizeItem
 expect Sort: size

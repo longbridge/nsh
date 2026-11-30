@@ -613,11 +613,22 @@ fn paint_glyphs(cx: &mut DrawCx<'_>, layout: &Layout, ox: f32, oy: f32, color: C
         return;
     }
     let size = px(layout.size * cx.transform_scale());
-    let mut glyphs = Vec::with_capacity(layout.glyphs.len());
+    // Only the glyphs the clip shows: a long line scrolled in a narrow
+    // field would otherwise hand GPUI every glyph of it each frame. A
+    // glyph reaches about its size from its origin; two sizes of slack
+    // keep wide glyphs, overhangs and emoji at the edges.
+    let reach = size * 2.0;
+    let clip = cx.clip;
+    let (left, right) = (clip.left() - reach, clip.right() + reach);
+    let (top, bottom) = (clip.top() - reach, clip.bottom() + reach);
+    let mut glyphs = Vec::new();
     for line in &layout.lines {
         let y = oy + line.y + line.baseline;
         for g in &layout.glyphs[line.glyphs.clone()] {
-            glyphs.push((cx.map(ox + line.x + g.x, y), *g));
+            let p = cx.map(ox + line.x + g.x, y);
+            if p.x >= left && p.x <= right && p.y >= top && p.y <= bottom {
+                glyphs.push((p, *g));
+            }
         }
     }
     let tint = cx.color(color);

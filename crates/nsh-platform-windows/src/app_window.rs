@@ -582,8 +582,13 @@ fn place(window: &AppWindow, open: &OpenWindow) {
         }
         Some(WindowPosition::Center) => (None, None),
         None if options.display.is_some() => (None, None),
-        // Where the system places it.
-        None => return crate::window_state::size_content(hwnd, content),
+        // Where the system places it, unless that leaves it outside the
+        // work area (a default size larger than a small or scaled display).
+        None => {
+            crate::window_state::size_content(hwnd, content);
+            crate::window_state::open_in_work_area(hwnd, content);
+            return;
+        }
     };
     crate::window_state::open_at(hwnd, content, origin, center_on, options.display);
 }
@@ -1191,7 +1196,12 @@ pub(crate) fn handle(
         }
         // The system's handling (its bar goes in `crate::window`'s).
         WM_COMMAND | WM_DESTROY => Some(None),
-        m if m >= WM_APP => Some(None),
+        m if m >= WM_APP => {
+            if m == crate::notifications::taskbar_button_created() {
+                crate::notifications::reapply_badge(surface, hwnd);
+            }
+            Some(None)
+        }
         _ => None,
     }
 }

@@ -17,9 +17,11 @@ Taffy layout and the native modules are the same as on every other platform, so 
 everywhere. `os()` (`platform.os` in TSX) is the OS it runs on (macOS, Windows or Linux) and TSX's `desktop={{…}}`
 props apply.
 
-Every element and module of the [macOS](./macos.md) (AppKit), [Windows](./windows.md) (Win32) and
-[Linux](./linux.md) (GTK) backends is there; where GPUI draws something its own way, [Differences](#differences)
-says how.
+The backend covers what NSH content needs inside a GPUI app: drawing, layout, text, input, focus, accessibility and
+the components NSH builds from its own views. Application and window features (menus, the Dock, notifications,
+packaging, window chrome) belong to the GPUI app that embeds NSH, and the backend does not follow the
+[macOS](./macos.md), [Windows](./windows.md) and [Linux](./linux.md) backends feature for feature. A feature they
+have may do nothing here; [Differences](#differences) lists where GPUI draws or behaves differently.
 
 ## How it works
 

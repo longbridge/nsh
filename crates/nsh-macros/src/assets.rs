@@ -226,16 +226,32 @@ fn font_family(data: &[u8]) -> Result<String, String> {
         _ => Ok(data.to_vec()),
     }
     .map_err(|e| format!("the WOFF font does not decompress: {e:?}"))?;
-    let face = ttf_parser::Face::parse(&unwrapped, 0).map_err(|e| e.to_string())?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&unwrapped)?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 /// `rel` as a published path: `/`-separated, inside the directory.
@@ -385,13 +401,23 @@ pub(crate) fn assets(span: Span) -> syn::Result<TokenStream> {
 
 /// `assets!()` of package `package`, whose files are in `dir`.
 fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> {
-    let mut found = Vec::new();
-    if dir.is_dir() {
-        files(dir, &mut found)
-            .map_err(|e| syn::Error::new(span, format!("{}: {e}", dir.display())))?;
+    if !dir.is_dir() {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "the crate has no assets directory at {} (`assets!()` lists \
+                 the crate's `assets/` directory)",
+                dir.display()
+            ),
+        ));
     }
+    let mut found = Vec::new();
+    files(dir, &mut found).map_err(|e| syn::Error::new(span, format!("{}: {e}", dir.display())))?;
     let ui = quote!(::nsh_core::element);
     let mut entries = Vec::new();
+    // Cargo builds the crate again when a shipped file changes (`asset!`
+    // tracks its one file the same way).
+    let mut tracked = Vec::new();
     for file in &found {
         let rel = file.strip_prefix(dir).expect("listed under the directory");
         let Some(path) = published(rel) else {
@@ -402,6 +428,9 @@ fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> 
         };
         let uri = format!("asset:/@{package}/{path}");
         let source = source(file, span)?;
+        tracked.push(quote!(
+            const _: &[u8] = ::core::include_bytes!(#source);
+        ));
         let variant = match kind(file) {
             Kind::Image | Kind::Svg => quote!(Image),
             Kind::Font => quote!(Font),
@@ -417,6 +446,7 @@ fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> 
         .then(|| quote!(::nsh_core::__require_svg!();));
     Ok(quote! {{
         #require_svg
+        #(#tracked)*
         const FILES: &[#ui::AssetFile] = &[#(#entries),*];
         FILES
     }})
@@ -602,6 +632,47 @@ mod tests {
             files.contains(&format!("source:{:?}", source.to_str().unwrap()).replace(' ', "")),
             "{files}"
         );
+        // Cargo builds the crate again when a shipped file changes.
+        for name in [
+            "bounce.gif",
+            "fonts/OFL.txt",
+            "fonts/Script.ttf",
+            "logo@2x.png",
+        ] {
+            // The walk names the file with this platform's separators.
+            let mut path = dir.clone();
+            for part in name.split('/') {
+                path = path.join(part);
+            }
+            assert!(
+                files.contains(
+                    &format!("include_bytes ! ({:?})", path.to_str().unwrap()).replace(' ', "")
+                ),
+                "{name}: {files}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `assets!()` of a crate without the directory fails the build, naming
+    /// the path (silently listing none ships no files, however many the
+    /// crate keeps elsewhere). An empty directory still lists nothing.
+    #[test]
+    fn assets_of_a_crate_without_the_directory_fail_the_build() {
+        let dir = std::env::temp_dir().join(format!("nsh-asset-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = assets_in(&dir, "app", Span::call_site())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no assets directory"), "{error}");
+        assert!(
+            error.contains(&dir.to_string_lossy().to_string()),
+            "{error}"
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = code(assets_in(&dir, "app", Span::call_site()).unwrap());
+        assert!(out.contains("&[]"), "{out}");
+        assert!(!out.contains("include_bytes"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

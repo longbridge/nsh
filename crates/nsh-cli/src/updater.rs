@@ -26,6 +26,11 @@ pub(crate) struct UpdaterConfig {
     pub(crate) github: Option<String>,
     /// The manifest's URL on a host of the app's own.
     pub(crate) url: Option<String>,
+    /// Lets the app name a manifest at each update check.
+    pub(crate) source: Option<nsh_updater::UpdateSource>,
+    /// Runtime feeds may use plain HTTP on their own origin.
+    #[serde(default)]
+    pub(crate) allow_http: bool,
     /// Other manifests the app's code may check instead, by name
     /// (`checkForUpdate({ channel })`).
     #[serde(default)]
@@ -67,6 +72,8 @@ fn runtime_config(config: &AppConfig, id: &str) -> anyhow::Result<Option<Config>
     runtime.name = config.name.clone();
     runtime.github = updater.github.clone();
     runtime.url = updater.url.clone();
+    runtime.source = updater.source;
+    runtime.allow_http = updater.allow_http;
     runtime.channels = updater.channels.clone();
     runtime.public_key = updater.public_key.clone();
     runtime.build = Some(config.build.unwrap_or(1).into());
@@ -703,6 +710,23 @@ mod tests {
             .unwrap();
         assert_eq!(result, tar);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_package_keeps_a_shared_runtime_source() {
+        let key = "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w=";
+        let config: AppConfig = serde_json::from_str(&format!(
+            r#"{{"version":"1.2.0","updater":{{"publicKey":"{key}","source":"runtime",
+                "allowHttp":true,"packages":{{"roots":["{key}"]}}}}}}"#
+        ))
+        .unwrap();
+        let runtime = runtime_config(&config, "dev.app").unwrap().unwrap();
+        let bytes = serde_json::to_vec(&runtime).unwrap();
+        let shipped = Config::parse(&bytes).unwrap();
+        assert!(!shipped.has_source() && !shipped.runtime_packages());
+        let url = "http://10.0.0.2/latest.json";
+        assert!(shipped.app_feed(url).is_ok());
+        assert!(shipped.package_feed(url).is_ok());
     }
 
     #[test]

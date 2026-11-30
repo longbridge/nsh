@@ -45,6 +45,7 @@ mod menus;
 mod net;
 mod pointer;
 mod selection;
+mod touches;
 mod windows;
 
 pub use audio::AudioCall;
@@ -370,6 +371,10 @@ pub struct Headless {
     focus_before: Vec<(NodeId, Option<NodeId>)>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
+    /// The fingers `touch` steps put down, in the order they went down.
+    touches: Vec<touches::HeldTouch>,
+    /// Milliseconds since the first of [`Headless::touches`] went down.
+    touch_time: f64,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -620,6 +625,8 @@ impl Headless {
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
             finger: None,
+            touches: Vec::new(),
+            touch_time: 0.0,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -4340,8 +4347,8 @@ mod tests {
             _ => panic!("{s} is shown"),
         };
         let (confirm, close) = (id(&app, "id:confirm"), id(&app, "id:close"));
-        // Into the dialog, around inside it, never to the page under it.
-        app.press_key("tab").unwrap();
+        // Opened with its first control focused, Tab goes around inside
+        // it, never to the page under it.
         assert_eq!(app.screen().key_focus(), Some(confirm));
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().key_focus(), Some(close));
@@ -4406,11 +4413,9 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
                 app.press_key("return").unwrap();
                 app.wait_for("id:close").unwrap();
-                // The focus leaves the page under the dialog: Return
-                // presses nothing there.
-                assert_eq!(app.screen().key_focus(), None, "{os:?}");
+                // The focus leaves the page under the dialog for the
+                // dialog's first control.
                 let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
-                app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
                 app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");

@@ -1137,7 +1137,8 @@ macro_rules! define_field {
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
                 // active descendant, its linked element the list
-                // ([`crate::access::combobox_field`]).
+                // ([`crate::access::combobox_field`]). Its cell, the
+                // element clients read, answers the same.
                 #[unsafe(method_id(accessibilityRole))]
                 fn accessibility_role(&self) -> Option<Retained<NSString>> {
                     match self.combobox() {
@@ -1148,9 +1149,11 @@ macro_rules! define_field {
                     }
                 }
 
+                // The input's name ([`crate::access::editor_field`]); its
+                // cell, the element clients read, answers it too.
                 #[unsafe(method_id(accessibilityLabel))]
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
-                    match self.combobox() {
+                    match self.editor_field() {
                         Some(field) => field.label.map(|l| NSString::from_str(&l)),
                         // SAFETY: NSTextField's own label.
                         None => unsafe { msg_send![super(self), accessibilityLabel] },
@@ -1350,17 +1353,48 @@ macro_rules! define_field {
     };
 }
 
-/// What a field of an input answers for its view.
+/// What an editor of an input answers for its view.
 trait FieldOf {
+    /// The input's name and state, when the editor is the input's element.
+    fn editor_field(&self) -> Option<crate::access::EditorField>;
     /// The input view's combo box, when the field is one.
     fn combobox(&self) -> Option<crate::access::ComboboxField>;
 }
 
 impl<T: objc2::DefinedClass<Ivars = OnceCell<Ctx>>> FieldOf for T {
+    fn editor_field(&self) -> Option<crate::access::EditorField> {
+        let (_, view, _) = self.ivars().get()?.get()?;
+        crate::access::editor_field(&view)
+    }
+
     fn combobox(&self) -> Option<crate::access::ComboboxField> {
         let (_, view, _) = self.ivars().get()?.get()?;
         crate::access::combobox_field(&view)
     }
+}
+
+/// Whether `attribute` is `AXInvalid` ([`crate::access::INVALID_ATTRIBUTE`]).
+fn is_invalid_attribute(attribute: &NSString) -> bool {
+    attribute.to_string() == crate::access::INVALID_ATTRIBUTE
+}
+
+/// `names` with `AXInvalid` beside them while the content is `invalid`:
+/// NSAccessibility has no property for it, so the editor answers it, as
+/// the view does for other elements.
+fn with_invalid(names: Retained<NSArray>, invalid: bool) -> Retained<NSArray> {
+    if invalid {
+        let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
+        // SAFETY: an array of attribute names, which are strings.
+        unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
+    } else {
+        names
+    }
+}
+
+/// The value of `AXInvalid`, as WebKit gives it.
+fn invalid_value(invalid: bool) -> Retained<AnyObject> {
+    let value = NSString::from_str(if invalid { "true" } else { "false" });
+    Retained::into_super(Retained::into_super(value))
 }
 
 define_field!(
@@ -1661,6 +1695,52 @@ define_text_view!(
             }
             // SAFETY: NSTextView's own method.
             unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
+        }
+
+        // The input's name and state are its text view's
+        // ([`crate::access::editor_field`]).
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                // SAFETY: NSTextView's own label.
+                None => unsafe { msg_send![super(self), accessibilityLabel] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibility_help(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                // SAFETY: NSTextView's own help.
+                None => unsafe { msg_send![super(self), accessibilityHelp] },
+            }
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_accessibility_enabled(&self) -> bool {
+            match self.editor_field() {
+                Some(field) => !field.disabled,
+                // SAFETY: NSTextView's own state.
+                None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityAttributeNames))]
+        fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+            // SAFETY: NSTextView's own attributes.
+            let names: Retained<NSArray> =
+                unsafe { msg_send![super(self), accessibilityAttributeNames] };
+            with_invalid(names, self.editor_field().is_some_and(|f| f.invalid))
+        }
+
+        #[unsafe(method_id(accessibilityAttributeValue:))]
+        fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
+            match self.editor_field() {
+                Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
+                // SAFETY: NSTextView's own answer.
+                _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+            }
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -2011,6 +2091,18 @@ fn cell_ctx(cell: &NSCell) -> Option<Ctx> {
     field_ctx_of(&view)
 }
 
+/// The input's name and state, for its field's `cell`.
+fn cell_editor_field(cell: &NSCell) -> Option<crate::access::EditorField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::editor_field(&view)
+}
+
+/// The input view's combo box, for its field's `cell`.
+fn cell_combobox(cell: &NSCell) -> Option<crate::access::ComboboxField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::combobox_field(&view)
+}
+
 /// Whether `action` is AppKit's semantic `AXConfirm` action.
 fn is_confirm_action(action: &NSString) -> bool {
     // SAFETY: immutable AppKit accessibility action constant.
@@ -2079,6 +2171,96 @@ macro_rules! define_field_cell {
                         layout.setUsesFontLeading(false);
                     }
                     text
+                }
+
+                // The field's cell is the element accessibility clients
+                // read: it has the input's name and state
+                // ([`crate::access::editor_field`]).
+                #[unsafe(method_id(accessibilityLabel))]
+                fn accessibility_label(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                        // SAFETY: NSTextFieldCell's own label.
+                        None => unsafe { msg_send![super(self), accessibilityLabel] },
+                    }
+                }
+
+                // A combo box's cell is the combo box clients read, as the
+                // field says ([`crate::access::combobox_field`]).
+                #[unsafe(method_id(accessibilityRole))]
+                fn accessibility_role(&self) -> Option<Retained<NSString>> {
+                    match cell_combobox(self) {
+                        Some(_) => Some(NSString::from_str("AXComboBox")),
+                        // SAFETY: NSTextFieldCell's own role.
+                        None => unsafe { msg_send![super(self), accessibilityRole] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityExpanded))]
+                fn is_accessibility_expanded(&self) -> bool {
+                    match cell_combobox(self) {
+                        Some(field) => field.expanded,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilitySelectedChildren))]
+                fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.active) {
+                        Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityLinkedUIElements))]
+                fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.controls) {
+                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityHelp))]
+                fn accessibility_help(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                        // SAFETY: NSTextFieldCell's own help.
+                        None => unsafe { msg_send![super(self), accessibilityHelp] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityEnabled))]
+                fn is_accessibility_enabled(&self) -> bool {
+                    match cell_editor_field(self) {
+                        Some(field) => !field.disabled,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityAttributeNames))]
+                fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+                    // SAFETY: NSTextFieldCell's own attributes.
+                    let names: Retained<NSArray> =
+                        unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                    with_invalid(names, cell_editor_field(self).is_some_and(|f| f.invalid))
+                }
+
+                #[unsafe(method_id(accessibilityAttributeValue:))]
+                fn accessibility_attribute_value(
+                    &self,
+                    attribute: &NSString,
+                ) -> Option<Retained<AnyObject>> {
+                    match cell_editor_field(self) {
+                        Some(field) if is_invalid_attribute(attribute) => {
+                            Some(invalid_value(field.invalid))
+                        }
+                        // SAFETY: NSTextFieldCell's own answer.
+                        _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+                    }
                 }
 
                 #[unsafe(method_id(accessibilityActionNames))]

@@ -338,6 +338,16 @@ fn Palette() -> impl IntoElement {
 }
 
 #[test]
+fn a_vertical_toolbar_reports_its_axis_to_screen_readers() {
+    let app = start::<Palette>();
+    assert_eq!(
+        app.screen()
+            .accessibility_orientation("role:toolbar[Tools]"),
+        Ok(Some(Axis::Vertical))
+    );
+}
+
+#[test]
 fn down_and_up_move_along_a_column_and_left_and_right_are_left_to_the_items() {
     let mut app = start::<Palette>();
     app.press_key("tab").unwrap();

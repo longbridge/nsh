@@ -177,6 +177,7 @@ expect Running package: none
 expect Shell: none build none, packages false
 expect NSH version: semver
 expect Update: null
+expect Runtime update: null
 expect Check: null
 expect Download: rejected
 expect Restart: rejected

@@ -31,7 +31,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -988,18 +991,40 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar.
+/// Darkens (or not) a top-level window's title bar. A shown window's
+/// frame is redrawn when it changes: DWM keeps the caption it painted
+/// until the frame changes, while its text and buttons already follow.
 pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     let value: i32 = dark.into();
-    // SAFETY: a BOOL-sized attribute value.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    let mut current: i32 = 0;
+    // SAFETY: BOOL-sized attribute values; plain calls on a live window.
+    unsafe {
+        let known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut current as *mut i32 as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+        let set = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         )
-    };
+        .is_ok();
+        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1375,7 +1400,7 @@ fn handle(
     // The session ends (signing out, shutting down, the Restart Manager):
     // the surface's window, or an embedded one's root ([`observe_root`]).
     if data.window.is_none()
-        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam)
+        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam, lparam)
     {
         return Some(LRESULT(result));
     }
@@ -2310,24 +2335,40 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
-    let hwnd = surface.hwnd();
     let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let hwnd = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        WindowFromPoint(p)
+    };
+    // The window may show its own dialog root rather than the host surface.
+    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+        return;
+    }
     // SAFETY: plain calls with a local value; the hit test is the window's
     // own (a custom title bar's caption is not the client area).
     let over = unsafe {
-        GetCursorPos(&mut p).is_ok()
-            && WindowFromPoint(p) == hwnd
-            && SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-            )
-            .0 as u32
-                == HTCLIENT
+        SendMessageW(
+            hwnd,
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
+        )
+        .0 as u32
+            == HTCLIENT
     };
     if over {
-        update_cursor(surface, hwnd, surface.scale());
+        // SAFETY: the owned window chooses its input root and scale.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
     }
 }
 

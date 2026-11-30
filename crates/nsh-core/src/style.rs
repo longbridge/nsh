@@ -761,6 +761,19 @@ pub struct ViewStyle {
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
+    /// In a terminal, the layout gave the view one row of its
+    /// accessibility label in place of its content (an icon button whose
+    /// icon a terminal leaves out): the platform draws the label there, and
+    /// on no other view. Not a style: the core sets it at mount time,
+    /// always `false` off a terminal.
+    pub shows_label: bool,
+    /// In a terminal, the label the layout gave the view
+    /// ([`Self::shows_label`]) is a popup trigger's arrow alone (`▾`): the
+    /// words it is flush against (a split button's main action) say what
+    /// it opens. Another popup trigger's label is its name and the arrow.
+    /// Not a style: the core sets it at mount time, always `false` off a
+    /// terminal.
+    pub label_arrow_only: bool,
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1097,6 +1110,8 @@ impl ViewStyle {
         cursor: Cursor::Auto,
         transition: None,
         animation: None,
+        shows_label: false,
+        label_arrow_only: false,
     };
 }
 

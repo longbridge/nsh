@@ -50,8 +50,8 @@ use std::{
 use nsh_core::{
     Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowEvent,
-        WindowKind, WindowRequest, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowKind,
+        WindowRequest, menu_icon,
     },
     geometry::{Edges, Points},
 };
@@ -190,10 +190,9 @@ pub(crate) struct Chrome {
     tracked_popup: RefCell<Option<Arc<[MenuItem]>>>,
     #[cfg(feature = "dev")]
     test_choice: Cell<Option<(u32, Option<MenuRole>)>>,
-    /// The app listens to quit requests
-    /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item and its
-    /// Ctrl+Q ask it ([`ask_quit`]).
-    asks_quit: Cell<bool>,
+    /// Whether the app listens to quit requests, the request it has not
+    /// answered yet, and its options ([`crate::quit_request`]).
+    pub(crate) quit_requests: crate::quit_request::QuitRequests,
 }
 
 impl Chrome {
@@ -437,9 +436,15 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Quit => quit(surface),
         // The core applies it; the platform sees it for completeness.
         DesktopCommand::SetQuitMode(_) => {}
-        DesktopCommand::SetQuitOnRequest(quit) => c.asks_quit.set(!quit),
-        // Additional quit request sources are currently macOS-only.
-        DesktopCommand::SetQuitRequestOptions(_) | DesktopCommand::CancelQuitRequest => {}
+        DesktopCommand::SetQuitOnRequest(quit) => {
+            crate::quit_request::set_listening(surface, !quit)
+        }
+        DesktopCommand::SetQuitRequestOptions(options) => {
+            crate::quit_request::set_options(surface, *options);
+        }
+        DesktopCommand::CancelQuitRequest => {
+            crate::quit_request::answer(surface);
+        }
         // Quits as above, then the runner starts the app again; an
         // embedding app's window is its own.
         DesktopCommand::Restart => {
@@ -610,25 +615,12 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f3
     );
 }
 
-/// The user asked to quit (the Quit item, its Ctrl+Q): while the app
-/// listens to quit requests, it hears this one ([`WindowEvent::QuitRequest`])
-/// and decides, and this is true; false when quitting goes on.
-fn ask_quit(surface: &Surface) -> bool {
-    if !surface.chrome.asks_quit.get() {
-        return false;
-    }
-    surface.event(
-        ROOT_ID,
-        EventKind::Window,
-        EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
-    );
-    true
-}
-
 /// Quits the app, as its `quit` role: the windows close without asking
 /// (`closeOnPress` is not read), then the message loop ends, also while a
-/// tray icon would keep it running.
+/// tray icon would keep it running. It approves a pending quit request,
+/// the session's end included.
 fn quit(surface: &Surface) {
+    crate::quit_request::answer(surface);
     crate::window_close::close(surface);
     // SAFETY: a plain call. The loop gets `WM_QUIT` only after the posted
     // close: the window closes first.
@@ -2449,7 +2441,8 @@ fn choose(
     match role {
         // An embedding app's window is its own to close or keep.
         Some(MenuRole::Quit) if top_level(host) => {
-            if !ask_quit(surface) {
+            // The app hears it and decides while it listens.
+            if !crate::quit_request::ask(surface, false) {
                 quit(surface);
             }
         }
@@ -3041,16 +3034,6 @@ mod tests {
 
     fn selection(text: &NshView) -> Option<(u32, u32)> {
         text.state().text.as_ref().unwrap().area_range.get()
-    }
-
-    #[test]
-    fn quit_requests_ask_the_app_only_while_it_listens() {
-        let surface = Surface::new(Environment::default());
-        assert!(!ask_quit(&surface), "quits as before");
-        surface.chrome.asks_quit.set(true);
-        assert!(ask_quit(&surface), "the app decides");
-        surface.chrome.asks_quit.set(false);
-        assert!(!ask_quit(&surface), "quits again");
     }
 
     #[test]

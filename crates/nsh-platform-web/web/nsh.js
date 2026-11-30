@@ -9333,9 +9333,7 @@ class Player {
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
-    // No page menu over the app (nor iOS's callout on a long press); fields
-    // and selectable text keep theirs.
-    root.addEventListener("contextmenu", (e) => this.contextMenu(e) || this.editable(e.target) || e.preventDefault());
+    root.addEventListener("contextmenu", (e) => this.contextMenu(e));
     root.addEventListener("copy", (e) => this.copyText(e));
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => this.areaSelectionChanged());

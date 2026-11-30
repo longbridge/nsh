@@ -646,6 +646,12 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// component's handlers, alive until a collection.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
+    if matches!(
+        view.state().style.cursor,
+        nsh_core::Cursor::Grab | nsh_core::Cursor::Grabbing
+    ) {
+        input.cursor_changed.set(true);
+    }
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
         let inside = holds(view, v);

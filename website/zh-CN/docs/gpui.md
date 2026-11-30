@@ -13,8 +13,9 @@ Windows 和 Linux 上表现一致。它是嵌入 GPUI 和 GPUI Kit 应用的后�
 [Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）。核心、响应式图、渲染器、Taffy 布局以及原生模块与其他所有平台完全相同，因此同一个应用可以在所有
 平台上运行。`os()`（TSX 中的 `platform.os`）是它所运行的操作系统（macOS、Windows 或 Linux），并会应用 TSX 的 `desktop={{…}}` 属性。
 
-[macOS](./macos.md)（AppKit）、[Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）后端的元素和模块它都具备；
-GPUI 用自己方式绘制的地方，见[差异](#差异)。
+这个后端覆盖 NSH 内容在 GPUI 应用里所需的部分：绘制、布局、文字、输入、焦点、无障碍，以及 NSH 用自己的视图构建的组件。应用和窗口层面的功能
+（菜单、Dock、通知、打包、窗口装饰）由嵌入 NSH 的 GPUI 应用负责，这个后端不逐项对齐 [macOS](./macos.md)、[Windows](./windows.md) 和
+[Linux](./linux.md) 后端的功能。它们具备的功能在这里可能不起作用；GPUI 绘制或行为不同的地方，见[差异](#差异)。
 
 ## 工作方式
 

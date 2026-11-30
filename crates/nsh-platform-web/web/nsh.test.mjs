@@ -165,6 +165,48 @@ test("links the app shows no menu for keep the browser's context menu", () => {
   assert.equal(player.contextMenu(e), false);
 });
 
+test("a right click keeps the browser menu unless an app view takes it", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  globalThis.window = new EventTarget();
+  globalThis.document = { addEventListener() {}, createElement: fakeElement };
+  try {
+    const { player } = fakePlayer();
+    const root = fakeElement("div");
+    const view = fakeElement("div");
+    Object.assign(view, {
+      _id: 2,
+      parentNode: root,
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    });
+    const opened = [];
+    player.root = root;
+    player.event = (id, name) => opened.push([id, name]);
+    player.point = (at) => [at.clientX, at.clientY];
+    player.installInput();
+
+    const rightClick = () => {
+      const event = new Event("contextmenu", { cancelable: true });
+      fire(root, event.type, {
+        target: view, button: 2, pointerType: "mouse", clientX: 10, clientY: 10,
+        preventDefault: () => event.preventDefault(),
+      });
+      return event.defaultPrevented;
+    };
+
+    assert.equal(rightClick(), false);
+    assert.deepEqual(opened, []);
+    view._events = new Set(["onContextMenu"]);
+    assert.equal(rightClick(), true);
+    assert.deepEqual(opened, [[2, "onContextMenu"]]);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("maxLength counts characters and cuts between user-perceived characters", () => {
   assert.equal(charLength("a😀𠀀"), 3);
   assert.equal(clipChars("hello", 3), "hel");

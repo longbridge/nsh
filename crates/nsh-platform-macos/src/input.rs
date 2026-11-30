@@ -377,6 +377,9 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
 /// handlers must not run.
 pub(crate) fn removed(surface: &Surface, view: &NshView) {
     let input = &surface.input;
+    if view.state().style.cursor == Cursor::Grabbing {
+        input.cursor_dirty.set(true);
+    }
     let inside = |v: &NshView| v.is_within(view.ns());
     if !input.hovered.borrow().is_empty() {
         let left: Vec<NshView> = input
@@ -428,6 +431,27 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     if !root.ns().isDescendantOf(view.ns()) {
         window.makeFirstResponder(Some(root.ns()));
     }
+}
+
+/// The view `id` is deleted: what tracks it by id goes with it. Node ids are
+/// never reused and the core sends nothing for a deleted node, so an entry
+/// left here is never replaced and nothing else would remove it (a recycled
+/// list adds one per row it ever made). A view that only leaves its window
+/// ([`removed`]) is kept: it can come back.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    surface.input.hover_tracked.borrow_mut().remove(&id);
+    surface.input.gestures.borrow_mut().remove(&id);
+}
+
+/// How many views the surface tracks for hover and for native gestures, for
+/// the checks of what a deleted view leaves behind.
+#[cfg(feature = "dev")]
+pub(crate) fn tracked_counts(surface: &Surface) -> (usize, usize) {
+    let input = &surface.input;
+    (
+        input.hover_tracked.borrow().len(),
+        input.gestures.borrow().len(),
+    )
 }
 
 /// Sets or clears interaction state `bit` of `view` and reports the
@@ -696,7 +720,17 @@ fn update_cursor(surface: &Surface, x: f32, y: f32) {
 /// (it may bring another app's cursor) and a press's end set it always.
 fn set_cursor_at(surface: &Surface, x: f32, y: f32, always: bool) {
     if surface.input.pointer.borrow().is_some() {
-        // A drag keeps the cursor it began with.
+        // A drag keeps the cursor it began with unless a JS responder's
+        // drag preview explicitly shows a closed hand.
+        if surface.input.js_block.get()
+            && pick(&event_root(surface), x, y)
+                .is_some_and(|hit| cursor_at(&hit) == Cursor::Grabbing)
+            && let Some(cursor) =
+                cursor_to_set(always, surface.input.cursor.get(), Cursor::Grabbing)
+        {
+            ns_cursor(cursor).set();
+            surface.input.cursor.set(Some(cursor));
+        }
         return;
     }
     let hit = pick(&event_root(surface), x, y);
@@ -869,6 +903,49 @@ fn repick(key: u64) {
     if let Some((x, y)) = surface.input.last.get() {
         crate::surface::quiet(|| hover(&surface, x, y, Mouse::now()));
         set_cursor_at(&surface, x, y, false);
+    }
+}
+
+/// Ends hover when the window starts letting the pointer through, even
+/// if AppKit sends no exit.
+pub(crate) fn set_ignores_mouse_events(
+    surface: &Surface,
+    id: NodeId,
+    window: &NSWindow,
+    ignores: bool,
+) {
+    if window.ignoresMouseEvents() == ignores {
+        return;
+    }
+    window.setIgnoresMouseEvents(ignores);
+    if !ignores {
+        return;
+    }
+    let Some(root) = crate::window::root_view(surface, id) else {
+        return;
+    };
+    let input = &surface.input;
+    let inside = |view: &NshView| view.is_within(root.ns());
+    let leaves_hover = input.hovered.borrow().first().is_some_and(inside);
+    let leaves_link = input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(view, _)| inside(view));
+    if !leaves_hover && !leaves_link {
+        return;
+    }
+    input.last.set(None);
+    input.cursor.set(None);
+    let p = root
+        .ns()
+        .convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let (x, y) = (p.x as f32, p.y as f32);
+    if leaves_hover {
+        set_hovered(surface, Vec::new(), x, y, Mouse::now());
+    }
+    if leaves_link {
+        hover_link(surface, None, x, y);
     }
 }
 

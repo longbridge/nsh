@@ -88,8 +88,9 @@ macro_rules! __require_svg {
     () => {
         ::core::compile_error!(
             "this app uses SVG assets, but NSH was built without the `svg` feature: \
-             add \"svg\" to the features of the nsh-platform-* dependency (it is on \
-             by default; `default-features = false` turns it off)"
+             add \"svg\" to the features of the crate's `nsh-core` dependency (a \
+             `nsh-platform-*` dependency has it on by default; `default-features = \
+             false` turns it off)"
         );
     };
 }

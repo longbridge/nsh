@@ -14363,6 +14363,44 @@ fn canvas_local_images_are_resolved_on_every_draw() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A drawing that names a local image many times (a map's tiles from one
+/// sheet) resolves it on the disk once, not once per draw: still on every
+/// drawing, each draw keeps it.
+#[cfg(unix)]
+#[test]
+fn a_canvas_local_image_is_resolved_once_per_drawing() {
+    let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let root = base.join(format!("canvas-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::access::canonicalize(&root).unwrap();
+    std::fs::write(root.join("sheet.png"), b"tiles").unwrap();
+    let allowed = root.to_str().unwrap().to_owned();
+    let access = Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "fs": { "read": [allowed.clone()] } }),
+        )
+        .unwrap(),
+        granted: None,
+    });
+    let mut c = core();
+    c.set_access(access.clone());
+    c.set_media_files(Arc::new(crate::access::MediaFiles::new(
+        &access,
+        None,
+        &crate::access::TrustedPaths::default(),
+        true,
+    )));
+    let image = format!("{allowed}/sheet.png");
+    let tiles = vec![image.as_str(); 500];
+    for frame in 1..=2 {
+        let before = crate::access::resolves();
+        assert_eq!(drawn_on_canvas(&mut c, &tiles, frame as f32).len(), 500);
+        assert_eq!(crate::access::resolves() - before, 1, "frame {frame}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Menu and tray icons load what the check granted, as an `<Image>`
 /// does: one the app's capabilities do not grant is dropped.
 #[test]
@@ -32677,6 +32715,95 @@ mod rust_windows {
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
     }
 
+    /// A dialog with a disabled button, an enabled one and a field.
+    #[derive(Clone, PartialEq, Props)]
+    struct FocusDialogProps {
+        #[prop(default)]
+        auto: bool,
+    }
+
+    #[component]
+    fn FocusDialog(props: FocusDialogProps) -> impl IntoElement {
+        let auto = props.auto;
+        view().child(view().on_press(|| {})).child(
+            modal()
+                .child(text("title"))
+                .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input().auto_focus(auto)),
+        )
+    }
+
+    fn open_focus_dialog(os: crate::platform::Os, auto: bool) -> (MountBatch, Option<NodeId>) {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&crate::element::Root::new::<FocusDialog>(move || {
+            FocusDialogProps { auto }
+        }));
+        let batch = c.commit().unwrap();
+        let ok = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == "ok" => Some(*id),
+            _ => None,
+        });
+        let button = ok.and_then(|ok| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == ok => Some(*parent),
+                _ => None,
+            })
+        });
+        (batch, button)
+    }
+
+    fn focus_commands(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_opening_focuses_its_first_enabled_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let (batch, button) = open_focus_dialog(os, false);
+            let button = button.expect("the ok button");
+            assert_eq!(focus_commands(&batch), [button], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
+        let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert!(
+            focus_commands(&batch).is_empty(),
+            "{:?}",
+            focus_commands(&batch)
+        );
+    }
+
+    #[test]
+    fn a_dialog_on_a_phone_moves_no_focus() {
+        for os in [crate::platform::Os::Ios, crate::platform::Os::Android] {
+            let (batch, _) = open_focus_dialog(os, false);
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
@@ -37960,6 +38087,166 @@ fn toolbar_core(ids: &[NodeId]) -> Core<FakeEngine> {
         );
     }
     c
+}
+
+/// Those of views `ids` that a hint watches for the pointer.
+fn hint_watched(c: &Core<FakeEngine>, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            c.key(id).is_ok_and(|k| {
+                c.nodes[k as usize].overlay_watched & super::overlay::watch::HINT != 0
+            })
+        })
+        .collect()
+}
+
+/// An element listens to the pointer while its tooltip's hint is in the
+/// view, whatever starts and stops listening beside it in the same commit.
+#[test]
+fn hint_anchors_listen_while_their_hints_are_in_the_view() {
+    let ids: Vec<NodeId> = (0..8).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids[..6] {
+        give_tooltip(&mut c, id, id + 2, "Tool");
+    }
+    c.commit();
+    assert_eq!(hint_watched(&c, &ids), ids[..6]);
+    // One hides, one loses its tooltip, one past them gains one.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("none"))]),
+            Op::SetProp {
+                id: ids[3],
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::None),
+            },
+        ],
+    );
+    give_tooltip(&mut c, ids[6], ids[6] + 2, "Tool");
+    c.commit();
+    assert_eq!(
+        hint_watched(&c, &ids),
+        [ids[0], ids[2], ids[4], ids[5], ids[6]]
+    );
+    // The hidden one shows again; one goes, and a view made in the same
+    // commit (which may take its key) listens for its own tooltip.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("flex"))]),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: ids[4],
+            },
+            Op::Release { id: ids[4] },
+        ],
+    );
+    add(
+        &mut c,
+        200,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 200, 202, "Tool");
+    c.commit();
+    let mut all = ids.clone();
+    all.push(200);
+    assert_eq!(
+        hint_watched(&c, &all),
+        [ids[0], ids[1], ids[2], ids[5], ids[6], 200]
+    );
+}
+
+/// What telling the anchors of `n` tooltips in the view which listen
+/// looked at over two commits, one changing none of them and one hiding
+/// one ([`Components::watch_work`]).
+fn hint_watch_work(n: u32) -> usize {
+    let ids: Vec<NodeId> = (0..n).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids {
+        give_tooltip(&mut c, id, id + 2, "Link");
+    }
+    c.commit();
+    c.components.watch_work.set(0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![style_op(
+            ids[ids.len() / 2],
+            &[("display", StyleValue::Str("none"))],
+        )],
+    );
+    c.commit();
+    c.components.watch_work.get()
+}
+
+/// Each of a document's links has a hint whose anchor listens while it is
+/// in the view, and every commit tells which anchors start and stop: it
+/// walks them once, so four times the links is about four times the work.
+#[test]
+fn hint_anchors_are_looked_at_once_a_commit() {
+    let (few, many) = (hint_watch_work(400), hint_watch_work(1_600));
+    assert!(
+        many <= 5 * few.max(1),
+        "{few} for 400 links, {many} for 1,600"
+    );
+}
+
+/// A commit that changes nothing, with `n` tooltips' hints in the view
+/// twelve views deep, as a document's links are: on a desktop, where
+/// their anchors listen to the pointer, and on a phone, where they do not.
+/// `cargo test --release -p nsh-core --lib bench_hint_overlays_per_commit
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_hint_overlays_per_commit() {
+    use crate::platform::{Idiom, Os};
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                idiom,
+                ..crate::element::Environment::default()
+            });
+            let mut parent = ROOT_ID;
+            for depth in 0..12 {
+                let id = 1_000_000 + depth * 2;
+                add(&mut c, id, Tag::View, parent, &[]);
+                parent = id;
+            }
+            for i in 0..n {
+                let id = 2 + i * 8;
+                add(
+                    &mut c,
+                    id,
+                    Tag::View,
+                    parent,
+                    &[("height", StyleValue::Number(20.0))],
+                );
+                give_tooltip(&mut c, id, id + 2, "Link");
+            }
+            c.commit();
+            c.commit();
+            let runs = 200;
+            let best = (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..runs {
+                        c.commit();
+                    }
+                    start.elapsed() / runs
+                })
+                .min()
+                .unwrap();
+            eprintln!(
+                "{idiom:?} {n} tooltips ({} anchors listening): {best:?} a commit",
+                c.overlay_state.hinting.len(),
+            );
+        }
+    }
 }
 
 #[test]
@@ -47150,6 +47437,93 @@ mod terminal_layout {
         );
         assert_eq!(frame_of(&batch, 5), Some(rect(56.0, 0.0, 32.0, 16.0)));
         assert!(left_out(&batch, 8));
+        // The painter draws the label of the one laid out as its label.
+        assert!(view_style_of(&batch, 5).is_some_and(|s| s.shows_label));
+    }
+
+    #[test]
+    fn a_cover_control_over_a_card_is_not_shown_as_its_label() {
+        // A card's whole-card press target: a labelled control pinned over
+        // it (absolute, every inset 0) holding one empty view, and a
+        // labelled control holding nothing. Neither is an icon control
+        // whose content was left out: their content is nothing, so the
+        // layout gives them no row of their label and the painter must not
+        // draw it over the card's text.
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("alignSelf", V::Str("flex-start")),
+                ("padding", V::Number(12.0)),
+                ("borderWidth", V::Number(1.0)),
+            ],
+        );
+        ops.extend(text(3, 2, "Card title"));
+        for (id, holds) in [(5, true), (7, false)] {
+            ops.extend(view(
+                id,
+                2,
+                &[
+                    ("position", V::Str("absolute")),
+                    ("top", V::Number(0.0)),
+                    ("right", V::Number(0.0)),
+                    ("bottom", V::Number(0.0)),
+                    ("left", V::Number(0.0)),
+                ],
+            ));
+            ops.push(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            });
+            ops.push(Op::SetProp {
+                id,
+                prop: Prop::Accessibility(AccessibilityProp::Label(Some("Open the card".into()))),
+            });
+            if holds {
+                ops.extend(view(id + 1, id, &[]));
+            }
+        }
+        let batch = laid_out(ops);
+        for id in [5, 7] {
+            // Pinned over the card's rows, not one row of its label.
+            let frame = frame_of(&batch, id).unwrap();
+            assert!(frame.size.height > px(16.0), "{id}: {frame:?}");
+            assert!(
+                view_style_of(&batch, id).is_none_or(|s| !s.shows_label),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_measured_leaf_stops_at_its_maximum_height() {
+        // A maximum adds no rows, so it holds for a text and a field as for
+        // any box: past it their content scrolls (a field) or is clipped.
+        // Thirty rows of 40 columns (320pt) each.
+        let long = "x".repeat(40 * 30);
+        let mut ops = view(2, ROOT_ID, &[]);
+        ops.extend(text(3, 2, &long));
+        ops.push(style_op(3, &[("maxHeight", V::Number(80.0))]));
+        ops.extend(node(5, Tag::Input, 2, &[("maxHeight", V::Number(80.0))]));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Multiline(true),
+        });
+        let mut c = core();
+        terminal(&mut c, true);
+        apply(&mut c, ops);
+        let text = frame_of(&c.commit().unwrap(), 3).unwrap();
+        c.input_changed(5, &long, 1);
+        let field = frame_of(&c.commit().unwrap(), 5).unwrap();
+        // Five rows of 16pt, not thirty.
+        assert_eq!(text.size.height, px(80.0), "{text:?}");
+        assert_eq!(field.size.height, px(80.0), "{field:?}");
+        assert_eq!(field.origin.y, px(80.0), "under the text: {field:?}");
+        // Short content keeps its own height under the maximum.
+        c.input_changed(5, &"x".repeat(50), 2);
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.height), Some(px(32.0)));
     }
 
     #[test]
@@ -49711,9 +50085,14 @@ mod terminal_layout {
         assert_eq!(frame_of(&batch, 15).map(|f| f.origin.x), Some(Points(16.0)));
     }
 
-    #[test]
-    fn a_popup_trigger_shown_as_its_chevron_is_one_column() {
-        let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
+    /// An icon-only popup trigger padded each side (`Merge options`), with
+    /// `beside` after it in its row, `gap` apart.
+    fn icon_popup_trigger(beside: Option<&str>, gap: f32) -> MountBatch {
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[("flexDirection", V::Str("row")), ("gap", V::Number(gap))],
+        );
         ops.extend(pressable(
             3,
             2,
@@ -49734,12 +50113,42 @@ mod terminal_layout {
             3,
             &[("width", V::Number(16.0)), ("height", V::Number(16.0))],
         ));
-        let batch = laid_out(ops);
-        // `▾` in place of its label, with its padding's column each side.
+        if let Some(beside) = beside {
+            ops.extend(text(5, 2, beside));
+        }
+        laid_out(ops)
+    }
+
+    #[test]
+    fn a_popup_trigger_flush_against_words_is_one_column_of_its_arrow() {
+        // A split button's other half: the words beside it say what it
+        // opens, so it shows `▾` in place of its label, with its padding's
+        // column each side.
+        let batch = icon_popup_trigger(Some("Merge"), 0.0);
         assert_eq!(
             frame_of(&batch, 3).map(|f| f.size.width),
             Some(Points(24.0))
         );
+        let style = view_style_of(&batch, 3).unwrap();
+        assert!(style.shows_label && style.label_arrow_only);
+    }
+
+    #[test]
+    fn a_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+        // Alone, or apart from the words in its row (a toolbar's), only
+        // its name says what it opens: `Merge options ▾`, 15 columns, and
+        // its padding's column each side.
+        for batch in [
+            icon_popup_trigger(None, 0.0),
+            icon_popup_trigger(Some("Merge"), 8.0),
+        ] {
+            assert_eq!(
+                frame_of(&batch, 3).map(|f| f.size.width),
+                Some(Points(17.0 * 8.0))
+            );
+            let style = view_style_of(&batch, 3).unwrap();
+            assert!(style.shows_label && !style.label_arrow_only);
+        }
     }
 
     #[test]
@@ -50236,6 +50645,70 @@ mod terminal_layout {
         let batch = laid_out(ops);
         assert_eq!(frame_of(&batch, 6), Some(rect(160.0, 0.0, 8.0, 16.0)));
         assert_eq!(frame_of(&batch, 8).map(|f| f.origin.x), Some(Points(168.0)));
+    }
+
+    #[test]
+    fn a_labelled_resize_handle_is_a_divider_not_its_label() {
+        // A panel's resize handle pinned on its edge: an adjustable control
+        // with an accessibility label, holding only its grip (a small bar in
+        // an absolute strip). Its content is all left out, as an icon
+        // button's is, but it is a divider: one column, and the painter
+        // draws no label over it (one column would cut it to `…`).
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("width", V::Number(160.0)),
+                ("flexDirection", V::Str("row")),
+            ],
+        );
+        ops.extend(text(3, 2, "Sidebar"));
+        ops.extend(view(
+            5,
+            2,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("right", V::Number(-2.5)),
+                ("width", V::Number(6.0)),
+                ("cursor", V::Str("col-resize")),
+            ],
+        ));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Role(
+                crate::AccessibilityRole::Adjustable,
+            )),
+        });
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Label(Some("Resize the sidebar".into()))),
+        });
+        ops.extend(view(
+            6,
+            5,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("left", V::Number(1.5)),
+                ("width", V::Number(3.0)),
+                ("justifyContent", V::Str("center")),
+            ],
+        ));
+        ops.extend(view(
+            7,
+            6,
+            &[("width", V::Number(3.0)), ("height", V::Number(0.0))],
+        ));
+        let batch = laid_out(ops);
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.width), Some(Points(8.0)));
+        assert!(
+            view_style_of(&batch, 5).is_none_or(|s| !s.shows_label),
+            "{:?}",
+            view_style_of(&batch, 5)
+        );
     }
 
     #[test]
@@ -58648,4 +59121,70 @@ fn bench_measure_list_row() {
     .unwrap();
     c.commit();
     run(&c, "in-flight");
+}
+
+/// A `data:` image with no size in its style lays out at its own size, as an
+/// asset does: the bytes are in hand, so their header gives the size. One
+/// side set keeps the aspect ratio. (Native platforms had laid it out at
+/// nothing; Omamail #545.)
+#[test]
+fn data_image_uses_the_size_in_its_bytes() {
+    // A 60×30 PNG's header, percent-encoded into a `data:` URI.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(60u32.to_be_bytes());
+    png.extend(30u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let uri: String = std::iter::once("data:image/png,".to_owned())
+        .chain(png.iter().map(|b| format!("%{b:02X}")))
+        .collect();
+    let source = || {
+        Prop::Source(Some(ImageSource {
+            uri: uri.as_str().into(),
+            ..ImageSource::default()
+        }))
+    };
+    let mut c = core();
+    let mut ops = Vec::new();
+    // Unsized; a width; a max width narrower than the image; stretched to
+    // the column (320 points) within a max width.
+    for (id, align, side) in [
+        (2, "flex-start", None),
+        (3, "flex-start", Some(("width", 120.0))),
+        (4, "flex-start", Some(("maxWidth", 40.0))),
+        (5, "stretch", Some(("maxWidth", 100.0))),
+    ] {
+        ops.push(Op::Create {
+            id,
+            tag: Tag::Image,
+        });
+        let mut style = vec![("alignSelf", StyleValue::Str(align))];
+        if let Some((prop, value)) = side {
+            style.push((prop, StyleValue::Number(value)));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::SetProp { id, prop: source() });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, 2).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((60.0, 30.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 3).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((120.0, 60.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 4).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((40.0, 20.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 50.0))
+    );
 }

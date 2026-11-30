@@ -22,7 +22,7 @@
 //! from there on paint (the ones before it still set the state).
 //!
 //! A drawing panned by an animated `translate` before anything it paints
-//! ([`pan_op`]: a map, a tree view) is rasterized past the view by
+//! ([`pan_zoom`]: a map, a tree view) is rasterized past the view by
 //! [`PAN_MARGIN`] ([`Panned`]): a frame in which only the pan moved shows
 //! the same textures moved, in whole pixels, so panning costs no replay;
 //! nearing the edge, the strips that come in are replayed on a worker
@@ -61,7 +61,7 @@ use nsh_core::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite,
         Damage, DamageScan, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint,
-        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed,
+        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed, tiles::pan_zoom,
     },
     geometry::{Corners, Points, Radians, size},
 };
@@ -120,7 +120,7 @@ pub(crate) struct CanvasState {
     /// it on ([`prefix_path_needed`]).
     split: usize,
     split_path: bool,
-    /// The operation that pans the whole drawing ([`pan_op`]), when one
+    /// The operation that pans the whole drawing ([`pan_zoom`]), when one
     /// does: its raster then moves with the pan on the GPU ([`Panned`]).
     pan: Option<usize>,
     /// The panned drawing rasterized ([`draw_panned`]).
@@ -348,7 +348,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         c.text.borrow_mut().trim();
         c.split = first_animated(&drawing.ops);
         c.split_path = prefix_path_needed(&drawing.ops, c.split);
-        c.pan = pan_op(&drawing.ops, c.split);
+        c.pan = pan_zoom(&drawing.ops, c.split).map(|p| p.index);
         c.drawing = Some(drawing);
         c.dirty.set(Damage::All);
     }
@@ -794,57 +794,7 @@ struct Recentre {
 /// ARGB32 pixels with their stride.
 type Strip = ([i32; 4], Vec<u8>, usize);
 
-/// The operation of `ops` that pans everything the drawing paints, if one
-/// does: the first one reading a slot (`split`) is a `translate`, nothing
-/// before it paints, transforms or clips, and nothing after it reads its
-/// slots, sets the transform or paints outside the `save` it is in. When
-/// only its slots change, moving the raster shows what a replay at the new
-/// pan would; other slots (a zoom) draw it again.
-fn pan_op(ops: &[CanvasOp], split: usize) -> Option<usize> {
-    let CanvasOp::Translate(x, y) = ops.get(split)? else {
-        return None;
-    };
-    if !matches!(x, Num::Slot(_)) && !matches!(y, Num::Slot(_)) {
-        return None;
-    }
-    let mut depth = 0i32;
-    for op in &ops[..split] {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => depth -= 1,
-            CanvasOp::Translate(..)
-            | CanvasOp::Scale(..)
-            | CanvasOp::Rotate(_)
-            | CanvasOp::Transform(_)
-            | CanvasOp::SetTransform(_)
-            | CanvasOp::Clip(..) => return None,
-            op if op.paints() => return None,
-            _ => {}
-        }
-    }
-    let rest = &ops[split + 1..];
-    let own = |k: u16| [x, y].iter().any(|v| matches!(v, Num::Slot(s) if *s == k));
-    if DamageScan::default().damage(rest, |_| 0.0, own) != Damage::None {
-        return None;
-    }
-    let pan_depth = depth;
-    let mut below = false;
-    for op in rest {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => {
-                depth -= 1;
-                below |= depth < pan_depth;
-            }
-            CanvasOp::SetTransform(_) => return None,
-            op if below && op.paints() => return None,
-            _ => {}
-        }
-    }
-    Some(split)
-}
-
-/// Draws a panned canvas ([`pan_op`]): rasterizes it when it is new, and
+/// Draws a panned canvas ([`pan_zoom`]): rasterizes it when it is new, and
 /// when the pan nears the edge of what was rasterized moves the pixels
 /// that stay and replays only the strips that come in; otherwise only
 /// moves the textures.
@@ -2976,7 +2926,7 @@ mod tests {
             ops.extend_from_slice(&dot);
             ops.extend_from_slice(post);
             let split = first_animated(&ops);
-            pan_op(&ops, split)
+            pan_zoom(&ops, split).map(|p| p.index)
         };
         assert_eq!(pan(&[], &[]), Some(0));
         assert_eq!(pan(&[Op::Save], &[Op::Restore]), Some(1));
