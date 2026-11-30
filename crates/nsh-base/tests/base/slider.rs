@@ -190,6 +190,17 @@ fn a_vertical_slider_has_its_minimum_at_the_bottom() {
 }
 
 #[test]
+fn a_vertical_thumb_reports_its_axis_to_screen_readers() {
+    let mut props = controlled(40.0);
+    props.vertical = true;
+    let app = start(props);
+    assert_eq!(
+        app.screen().accessibility_orientation("role:adjustable"),
+        Ok(Some(Axis::Vertical))
+    );
+}
+
+#[test]
 fn a_ranges_thumbs_never_cross_and_part_the_way_the_pointer_goes() {
     let mut app = start(controlled((20.0, 60.0)));
     assert_eq!(app.screen().count("role:adjustable").unwrap(), 2);

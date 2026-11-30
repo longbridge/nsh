@@ -695,6 +695,7 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             .disabled(disabled)
             .accessible(true)
             .role(AccessibilityRole::Adjustable)
+            .accessibility_orientation(Some(axis))
             .optional_label(label)
             .accessibility_value(move || {
                 if quiet.get()
