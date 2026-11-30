@@ -54,7 +54,9 @@
 //! - **Clipping**: a text draws inside its own view's box; a view that
 //!   clips, scrolls or has a border keeps its children inside its content
 //!   box (the border excluded), anchored overlays stand inside the
-//!   surface; a one-line text cut at its right edge ends in `…`.
+//!   surface; a one-line text cut at its right edge ends in `…`; a wide
+//!   character something is drawn over half of (a popup's line) is
+//!   blanked, as a terminal draws one whole or not at all.
 //!
 //! Drawing the same tree twice changes no Cell.
 
@@ -3804,6 +3806,63 @@ fn gradient(
         }
     }
     Some(color_at((size.width.0 / 2.0, size.height.0 / 2.0)))
+}
+
+/// Keeps every wide character of `area` whole: one whose second half
+/// (or third) something was drawn over after it (a popup's line, a mark
+/// pinned on a text) is blanked, keeping its style. A terminal draws a
+/// wide character over both its Cells, and ratatui's diff skips the Cell
+/// after one (it takes a buffer to hold none drawn there), so the Cell
+/// drawn over would never show and the character would cover it.
+pub(crate) fn keep_wide_glyphs_whole(buffer: &mut Buffer, area: Rect) {
+    let area = area.intersection(buffer.area);
+    for y in area.y..area.bottom() {
+        let mut x = area.x;
+        while x < area.right() {
+            let width = glyph_width(buffer, x, y);
+            if width < 2 {
+                x += 1;
+                continue;
+            }
+            let end = x.saturating_add(width).min(area.right());
+            if (x + 1..end).any(|after| buffer[(after, y)].symbol() != " ") {
+                buffer[(x, y)].set_symbol(" ");
+                x += 1;
+            } else {
+                x = end;
+            }
+        }
+    }
+}
+
+/// Blanks the wide character before Cell (`x`, `y`) that reaches into
+/// it, keeping its style: the Cell is about to be emptied (a popup's box
+/// over what is behind it), and the character would go on covering it.
+pub(crate) fn blank_wide_glyph_before(buffer: &mut Buffer, x: u16, y: u16) {
+    let area = buffer.area;
+    if y < area.y || y >= area.bottom() {
+        return;
+    }
+    // A Cell reaches as far as its width: a wide character two Cells.
+    let first = x.saturating_sub(2).max(area.x);
+    for before in first..x.min(area.right()) {
+        if before + glyph_width(buffer, before, y) > x {
+            buffer[(before, y)].set_symbol(" ");
+        }
+    }
+}
+
+/// How many Cells the symbol of Cell (`x`, `y`) covers; a Cell a graphics
+/// protocol draws over (skipped in the diff) counts as one.
+fn glyph_width(buffer: &Buffer, x: u16, y: u16) -> u16 {
+    use unicode_width::UnicodeWidthStr;
+    let cell = &buffer[(x, y)];
+    let symbol = cell.symbol();
+    // ASCII, most Cells, is one Cell wide.
+    if cell.diff_option == ratatui_core::buffer::CellDiffOption::Skip || symbol.len() == 1 {
+        return 1;
+    }
+    u16::try_from(symbol.width()).unwrap_or(u16::MAX)
 }
 
 /// Blanks the symbols in `rect`, keeping each Cell's background.
