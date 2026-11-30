@@ -402,7 +402,12 @@ impl Hud {
                     drain_stat(&mut p.canvas),
                 ]
             });
-            log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", log_line(&snapshot, &phases));
+            let mut line = log_line(&snapshot, &phases);
+            if std::env::var_os("NSH_BENCH_VIEWS").is_some() {
+                let (views, layers) = bench_count_views(self.panel.mtm());
+                line.push_str(&format!(" views {views} layers {layers}"));
+            }
+            log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", line);
         }
         let mode = self.mode.get();
         self.panel.setHidden(mode == FpsMode::Hidden);
@@ -792,4 +797,27 @@ mod tests {
         assert!(readings(&snapshot).ends_with("GC   2 in 10s  longest 94.2"));
         assert!(log_line(&snapshot, &Default::default()).ends_with(" gc 2/94.2"));
     }
+}
+
+/// Local bench only (#2066): the NSViews and CALayers under every window's
+/// content view.
+fn bench_count_views(mtm: MainThreadMarker) -> (usize, usize) {
+    fn layers(l: &objc2_quartz_core::CALayer) -> usize {
+        1 + unsafe { l.sublayers() }
+            .map(|s| s.iter().map(|c| layers(&c)).sum())
+            .unwrap_or(0)
+    }
+    fn views(v: &NSView) -> usize {
+        1 + v.subviews().iter().map(|c| views(&c)).sum::<usize>()
+    }
+    let mut n = (0, 0);
+    for w in objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter() {
+        if let Some(c) = w.contentView() {
+            n.0 += views(&c);
+            if let Some(l) = c.layer() {
+                n.1 += layers(&l);
+            }
+        }
+    }
+    n
 }
