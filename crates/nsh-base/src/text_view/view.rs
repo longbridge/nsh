@@ -83,6 +83,13 @@ pub struct TextViewProps {
     /// scroll view (default true).
     #[prop(default = true)]
     pub code_block_scrollbar: Prop<bool>,
+    /// Whether code blocks name their language where the view shows it:
+    /// in a terminal, a label above the code (default true). Off where the
+    /// app names the language itself, around the view (a header of its
+    /// own over a view that shows only the code); the code is highlighted
+    /// by its language either way.
+    #[prop(default = true)]
+    pub code_block_language_label: Prop<bool>,
     /// Whether tables show the scroll indicator of their horizontal scroll
     /// view (default true).
     #[prop(default = true)]
@@ -623,6 +630,8 @@ struct Cx {
     styles: TextViewStyles,
     selectable: bool,
     code_scroll_indicator: bool,
+    /// Whether a terminal's code block names its language above it.
+    code_language_label: bool,
     table_scrollbar: bool,
     caret: Option<Slot>,
     render_custom: Option<Renderer<CustomNode>>,
@@ -668,6 +677,7 @@ impl Cx {
             styles: props.styles.get(),
             selectable: props.selectable.get(),
             code_scroll_indicator: props.code_block_scrollbar.get(),
+            code_language_label: props.code_block_language_label.get(),
             table_scrollbar: props.table_scrollbar.get(),
             caret: props.streaming_caret.get(),
             render_custom: props.render_custom.get(),
@@ -1408,7 +1418,7 @@ impl Cx {
     /// a Cell each side (at most the text's width, its longer lines
     /// wrapping), from the text's left edge, with no rows of padding; its
     /// language named above it in reverse (` ts `, bold, on the border
-    /// color).
+    /// color), unless the app names it (`codeBlockLanguageLabel`).
     fn terminal_code_block(&self, code: &CodeBlock, tail: bool) -> AnyElement {
         let body = match &self.highlighter {
             Some(h) => text("").children(h.spans(code)),
@@ -1426,7 +1436,7 @@ impl Cx {
             .language
             .as_deref()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| self.code_language_label && !l.is_empty())
             .map(|l| {
                 self.chrome(text(format!(" {l} ")))
                     .flex_none()

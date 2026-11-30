@@ -464,6 +464,41 @@ test("a canvas redrawn many times reads its recording without using up value slo
   dispose();f.close();
 });
 
+// #3725: every signal update and redraw still puts a few values in slots
+// (a call's arguments and result), and the same few slots are reused: one
+// used up its 4,096 generations every few seconds and was retired for good,
+// so the table grew until it ran out of ids. Generations now start over.
+test("a canvas redrawn for long reuses its value slots once their generations are used up", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){cx.fillRect(0,tick(),1,1);}});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  f.values.collect(f.values.trace);
+  const slots = f.values.slots.length;
+  const generations = () => f.values.slots.map(slot=>slot?.generation??0);
+  // Slots neither held nor free to reuse: retired.
+  const retired = () => {
+    const free = new Set([...f.values.freeSlots,...f.values.resting]);
+    return f.values.slots.filter((slot,i)=>i>=4&&!slot.refs&&!free.has(i)).length;
+  };
+  // A slot rests at most once between two accountings, so the generations
+  // each moved, modulo 4,096, count the slot's uses.
+  let used = 0, t = 0;
+  for (let round = 0; round < 40; round++) {
+    const before = generations();
+    for (let frame = 0; frame < 60; frame++) tick.set(++t);
+    used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
+    // As the page does at most every 100 ms, outside every call into Wasm.
+    f.values.collect(f.values.trace);
+  }
+  assert.ok(used > 3*4096, `slot uses: ${used}`);
+  assert.equal(retired(), 0);
+  assert.ok(f.values.slots.length - slots < 4, `slots: ${slots} -> ${f.values.slots.length}`);
+  dispose();f.close();
+});
+
 test("nsh's OffscreenCanvas records as a canvas view does and asks the engine to render", { skip: !path }, async () => {
   const f = await fixture();
   const requests=[];

@@ -195,6 +195,7 @@ pub(crate) fn draw(
                 track: false,
                 frame: None,
                 parent: None,
+                in_text: false,
             };
             let joined = painter.dividers.len();
             painter.view(modal, Point::default(), clip, 1.0, page, layer, true, None);
@@ -272,6 +273,10 @@ struct Layer {
     /// The parent's visible Cells: where no box around draws lines, a
     /// divider's ends join only lines inside its parent.
     parent: Option<Rect>,
+    /// Inside a text: an inline view (a mention, a source chip) sits in
+    /// its line, between the text's own characters, and floats over
+    /// nothing ([`floats_with_shadow`]).
+    in_text: bool,
 }
 
 struct Painter<'a> {
@@ -866,7 +871,7 @@ impl Painter<'_> {
         // its shadow is a Cell left blank each side, and the row below it
         // when the shadow falls down, so no word behind it runs into its
         // label or shows in the gap under it.
-        if !layer.overlay && !visible.is_empty() && floats_with_shadow(view) {
+        if !layer.overlay && !layer.in_text && !visible.is_empty() && floats_with_shadow(view) {
             clear_shadow(self.buffer, visible, clip, view);
         }
         if layer.overlay && surface && !visible.is_empty() {
@@ -1240,23 +1245,31 @@ impl Painter<'_> {
             if control && let Some(label) = &icon {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
-                // An icon-only popup trigger (a split button's chevron, a
-                // menu's) shows which way its popup opens, set apart from
-                // a label beside it, and an icon-only disclosure whether
-                // it is open; its name stays its accessible name.
+                // An icon-only popup trigger shows its name and which way
+                // its popup opens (`More ▾`), or the arrow alone where the
+                // layout found words beside it that name it (a split
+                // button's main action, `ViewStyle::label_arrow_only`); an
+                // icon-only disclosure shows whether it is open. Its name
+                // stays its accessible name.
                 let state = view.props.accessibility.state;
-                let arrow = state.expanded.is_some();
-                let label = match (state.expanded, state.has_popup) {
-                    (Some(true), true) => "▴",
-                    (Some(false), true) | (Some(true), false) => "▾",
-                    (Some(false), false) => "▸",
-                    (None, _) => label.as_str(),
+                let arrow = match (state.expanded, state.has_popup) {
+                    (Some(true), true) => Some("▴"),
+                    (Some(false), true) | (Some(true), false) => Some("▾"),
+                    (Some(false), false) => Some("▸"),
+                    (None, _) => None,
                 };
+                let named = arrow.is_some() && state.has_popup && !view.style.label_arrow_only;
+                let label = match arrow {
+                    Some(arrow) if !named => arrow,
+                    _ => label.as_str(),
+                };
+                // The room of the name, before a trigger's ` ▾`.
+                let name_room = if named { (room - 2).max(0) } else { room };
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
                     Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > room as usize =>
+                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
                     {
                         name
                     }
@@ -1266,7 +1279,7 @@ impl Painter<'_> {
                     // An arrow stands in the middle of its box: a trigger
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
-                    let x = if arrow {
+                    let x = if arrow.is_some() && !named {
                         let width = unicode_width::UnicodeWidthStr::width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
@@ -1275,8 +1288,19 @@ impl Painter<'_> {
                     };
                     // A row short of room shrinks an icon button below its
                     // label: the label is cut on a character's edge (never
-                    // half of a wide one), its last Cell `…`.
-                    let cut = cut_label(label, room.max(0) as usize);
+                    // half of a wide one), its last Cell `…`. A trigger's
+                    // name is cut before its arrow, which stays.
+                    let cut = match arrow.filter(|_| named) {
+                        Some(arrow) => {
+                            let name = cut_label(label, name_room as usize);
+                            if name.is_empty() {
+                                arrow.into()
+                            } else {
+                                format!("{name} {arrow}").into()
+                            }
+                        }
+                        None => cut_label(label, room.max(0) as usize),
+                    };
                     let drawn = dialog::put(
                         self.buffer,
                         x,
@@ -1308,6 +1332,7 @@ impl Painter<'_> {
             view.props.accessibility.state.disabled || view.states & state::DISABLED != 0;
         let mut child_layer = layer.clone();
         child_layer.disabled |= own_disabled;
+        child_layer.in_text |= view.kind == ViewKind::Text;
         if view.kind == ViewKind::Scroll {
             child_layer.viewport = Some(children_clip);
         }
@@ -3985,12 +4010,16 @@ fn emphasize_border(buffer: &mut Buffer, bounds: CellBounds, visible: Rect) {
 }
 
 /// Whether `view` casts an outer shadow: on a screen, it floats over what
-/// is around it.
+/// is around it. A ring (a shadow of no offset and no blur, only spread:
+/// `ring`, a focus or selection outline) casts none: it outlines the box
+/// where it stands.
 fn floats_with_shadow(view: &NshView) -> bool {
-    view.style
-        .effects
-        .as_deref()
-        .is_some_and(|effects| effects.box_shadows.iter().any(|shadow| !shadow.inset))
+    view.style.effects.as_deref().is_some_and(|effects| {
+        effects.box_shadows.iter().any(|shadow| {
+            !shadow.inset
+                && (shadow.blur.0 > 0.0 || shadow.offset_x.0 != 0.0 || shadow.offset_y.0 != 0.0)
+        })
+    })
 }
 
 /// Blanks the Cells a floating box's shadow covers around `visible`

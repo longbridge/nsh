@@ -751,8 +751,9 @@ struct Node {
     /// In a terminal, its layout laid it out as its accessibility label in
     /// place of its content (`terminal_layout`'s icon controls): mounted as
     /// [`ViewStyle::shows_label`], so the platform draws the label exactly
-    /// where the layout gave it a row.
-    cell_label: bool,
+    /// where the layout gave it a row ([`ViewStyle::label_arrow_only`]
+    /// when it is a popup trigger's arrow alone).
+    cell_label: terminal_layout::Labelled,
     /// The multiline input a built-in bar is beside, at its frame and just
     /// above it (a bar of a scroll view draws above all of its children).
     beside: Key,
@@ -971,7 +972,8 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
-        style.shows_label = self.cell_label;
+        style.shows_label = self.cell_label != terminal_layout::Labelled::No;
+        style.label_arrow_only = self.cell_label == terminal_layout::Labelled::Arrow;
         if let Some(sides) = self.cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
@@ -1083,7 +1085,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
-            cell_label: false,
+            cell_label: terminal_layout::Labelled::No,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
@@ -1650,6 +1652,9 @@ pub struct Core<M: TextEngine> {
     /// A shown modal closed; focus reports restore context until the next
     /// user action, rather than requesting another hint.
     restoring_modal_focus: bool,
+    /// Modals made in this commit: each gives the keyboard focus to its
+    /// first control as it opens (`focus_opened_modals`).
+    modals_opened: Vec<(Key, NodeId)>,
     /// The view in the `FOCUS_VISIBLE` state, by key and id
     /// (`classes::update_focus_visible`).
     focus_visible_on: Option<(Key, NodeId)>,
@@ -1946,6 +1951,7 @@ impl<M: TextEngine> Core<M> {
             focus_by_pointer: false,
             pointer_keymap: None,
             restoring_modal_focus: false,
+            modals_opened: Vec::new(),
             focus_visible_on: None,
             focus_visible_moved: false,
             projected_focus: Vec::new(),
@@ -3912,6 +3918,7 @@ impl<M: TextEngine> Core<M> {
         // a web view left with neither of them cancels what it holds, and
         // the cancel commands go out with this batch.
         self.sync_download_listeners();
+        self.focus_opened_modals();
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
@@ -4390,20 +4397,39 @@ impl<M: TextEngine> Core<M> {
         let control = self.is_control(key);
         // A control's label in columns (a wide character takes two): what it shows
         // when all its content is left out (an icon button).
+        let popup = control
+            && self.nodes[key as usize].props.as_ref().is_some_and(|p| {
+                p.accessibility.state.expanded.is_some() && p.accessibility.state.has_popup
+            });
         let (label, word) = control
             .then(|| self.nodes[key as usize].props.as_ref())
             .flatten()
             .map_or((0, 0), |p| {
-                // A popup's trigger (its `expanded` set) shows as one
-                // chevron, `▾` or `▴`, in place of its label.
-                if p.accessibility.state.expanded.is_some() {
-                    return (1, 1);
+                let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
+                let name = p
+                    .accessibility
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty());
+                match (p.accessibility.state.expanded, name) {
+                    // A disclosure shows whether it is open, `▸` or `▾`,
+                    // and a popup's trigger with no name which way it
+                    // opens, `▾` or `▴`, in place of its label.
+                    (Some(_), _) if !popup => (1, 1),
+                    (Some(_), None) => (1, 1),
+                    // Another popup's trigger shows its name, then the
+                    // arrow (`Merge options ▾`), or the arrow alone where
+                    // words beside it name it (`terminal_layout`'s
+                    // `arrow_only`).
+                    (Some(_), Some(l)) => {
+                        let first = l.split_whitespace().next().unwrap_or("");
+                        (cols(l).saturating_add(2), cols(first).saturating_add(2))
+                    }
+                    (None, l) => l.map_or((0, 0), |l| {
+                        (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
+                    }),
                 }
-                p.accessibility.label.as_deref().map_or((0, 0), |l| {
-                    let l = l.trim();
-                    let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
-                    (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
-                })
             });
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
@@ -4464,6 +4490,7 @@ impl<M: TextEngine> Core<M> {
             control,
             label,
             word,
+            popup,
             disclosure,
             marked,
             text: matches!(kind, Kind::Text | Kind::Input),
@@ -8155,6 +8182,102 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// A dialog opening gives the keyboard focus to its first control, as
+    /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
+    /// is already inside it or goes there in this commit (`autoFocus`, the
+    /// app's `focus()`). Desktops and the web only: a phone would raise
+    /// its keyboard for a field.
+    fn focus_opened_modals(&mut self) {
+        let opened = std::mem::take(&mut self.modals_opened);
+        if !self.has_window() {
+            return;
+        }
+        for (modal, id) in opened {
+            // Opened and removed again in the same commit.
+            let Some(node) = self.nodes.get(modal as usize).filter(|n| n.id == id) else {
+                continue;
+            };
+            if node.kind != Kind::Modal
+                || !node.created
+                || node.parent == NO_KEY
+                || !self.displayed_in_tree(modal)
+                // A window of the app's own is no dialog.
+                || self.window_ids.values().any(|(root, _)| *root == node.id)
+            {
+                continue;
+            }
+            if self
+                .focus
+                .is_some_and(|(key, _)| self.is_ancestor(modal, key))
+            {
+                continue;
+            }
+            let inside = |this: &Self, id: NodeId| {
+                this.key(id).is_ok_and(|key| this.is_ancestor(modal, key))
+            };
+            let asked = self
+                .commands
+                .iter()
+                .any(|(to, c)| matches!(c, Command::Focus) && inside(self, *to))
+                || self.mount.iter().any(|m| {
+                    matches!(
+                        m,
+                        MountItem::Command {
+                            id: to,
+                            command: Command::Focus,
+                        } if inside(self, *to)
+                    )
+                });
+            if asked {
+                continue;
+            }
+            // A field that focuses itself (`autoFocus`) is `Err`.
+            if let Ok(Some(id)) = self.first_control(modal) {
+                self.commands.push((id, Command::Focus));
+            }
+        }
+    }
+
+    /// The first view under `key` (depth first) the keyboard focus can go
+    /// to: an enabled input, or an enabled view that takes presses or is
+    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// `Err` when an input under it focuses itself (`autoFocus`).
+    fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let mut found = None;
+        let mut stack: Vec<Key> = self.nodes[key as usize]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+            {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            if let Some(input) = node.input.as_ref() {
+                if input.config.auto_focus {
+                    return Err(());
+                }
+                if found.is_none() && !disabled && focusable != Some(false) {
+                    found = Some(node.id);
+                }
+            } else if found.is_none()
+                && !disabled
+                && (focusable == Some(true)
+                    || (focusable.is_none() && node.mounted_events().contains(EventKind::Press)))
+            {
+                found = Some(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        Ok(found)
+    }
+
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
         while key != NO_KEY {
             if key == ancestor {
@@ -8382,6 +8505,9 @@ impl<M: TextEngine> Core<M> {
             .filter(|f| !f.origin.x.0.is_nan());
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
+        if node.kind == Kind::Modal {
+            self.modals_opened.push((key, node.id));
+        }
         if node.kind == Kind::Text {
             self.measure_for_real(key);
         }

@@ -553,6 +553,15 @@ impl AppView {
         }
     }
 
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.

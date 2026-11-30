@@ -36,10 +36,13 @@ export interface ToastContent {
 const LIMIT = 3;
 /** A pointer and a keyboard: toasts in the bottom right corner, as cards
  * that come up from below and are swiped right. On a touch screen (a phone,
- * a tablet, a phone's browser) they are banners at the top, across the
- * width inside the safe area, that drop in and are swiped up, as the
- * system's notifications are. */
+ * a tablet, a phone's browser) they are capsules across the width at the
+ * bottom of the safe area, over the bottom toolbar's reach, that rise in,
+ * stack with the next one peeking behind and are swiped down. */
 const pointer = platform.desktop;
+/** On a touch screen, the room a toast leaves under it for the bottom
+ * toolbar most screens keep there (a 44-point bar and its margins). */
+const TOOLBAR = 64;
 /** How often the lifecycle advances while a toast is mounted. */
 const TICK = 50;
 
@@ -159,9 +162,11 @@ const kinds: Record<ToastKind, { icon: LucideIconName; tint: () => string }> = {
 function KindIcon(props: { kind: ToastKind }) {
   const m = createMotion(props.kind === "loading" ? {} : { enter: "zoomIn", duration: 220 });
   if (props.kind === "loading") void m.play("spin", { duration: 900 });
+  // A touch screen's capsule takes a larger mark, as its title is larger.
+  const size = pointer ? 18 : 24;
   return (
-    <View style={{ width: 18, height: 18, ...m.style }}>
-      <LucideIcon name={kinds[props.kind].icon} size={18} tint={kinds[props.kind].tint()} />
+    <View style={{ width: size, height: size, ...m.style }}>
+      <LucideIcon name={kinds[props.kind].icon} size={size} tint={kinds[props.kind].tint()} />
     </View>
   );
 }
@@ -227,10 +232,10 @@ function Item(props: { entry: ToastEntry }) {
       accessibilityLabel={[content().title, content().description].filter(Boolean).join(". ")}
       onDismissRequest={() => dismissToast(props.entry.id)}
       class="transition-all duration-200 ease-out"
-      startingClass={pointer ? "opacity-0 translate-y-4" : "opacity-0 -translate-y-4"}
+      startingClass="opacity-0 translate-y-4"
       endingClass="opacity-0 scale-95"
       swipingClass="transition-none"
-      swipeDirection={pointer ? "right" : "up"}
+      swipeDirection={pointer ? "right" : "down"}
       style={toastLook()}
     >
       {() => (kind() ? <KindIcon kind={kind()!} /> : null)}
@@ -276,7 +281,8 @@ function Item(props: { entry: ToastEntry }) {
 }
 
 /** Where the toasts show, inside the safe area: in the bottom right corner
- * with a pointer, at the top across the width on a touch screen; a
+ * with a pointer, across the width above the bottom toolbar on a touch
+ * screen; a
  * terminal's on its bottom row. */
 export function Toaster() {
   if (terminal) {
@@ -298,11 +304,11 @@ export function Toaster() {
       style={
         pointer
           ? { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingHorizontal: 16, paddingTop: 16, paddingBottom: safeArea().bottom + 16, alignItems: "flex-end" }
-          : { pointerEvents: "box-none", left: 0, right: 0, top: 0, paddingTop: safeArea().top + 8, paddingBottom: 16, paddingLeft: safeArea().left + 12, paddingRight: safeArea().right + 12, alignItems: "center" }
+          : { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingTop: 16, paddingBottom: safeArea().bottom + TOOLBAR, paddingLeft: safeArea().left + 12, paddingRight: safeArea().right + 12, alignItems: "center" }
       }
     >
       <ToastStack
-        placement={pointer ? "bottomRight" : "topCenter"}
+        placement={pointer ? "bottomRight" : "bottomCenter"}
         style={pointer ? { width: 340, maxWidth: "100%" } : { width: "100%", maxWidth: 480 }}
         onExpandedChange={({ expanded: open }) => expanded.set(open)}
         onCancel={() => {

@@ -529,7 +529,8 @@ depends on `TerminalCapabilities::graphics`:
 A control whose content is a picture shows its label until the picture has loaded, or where the terminal cannot
 draw it (`blank_picture`): the picture's box, which the layout kept, is blank meanwhile.
 
-**Nothing is drawn** for radii other than a border's corners, shadows,
+**Nothing is drawn** for radii other than a border's corners, shadows (a box that casts one, an offset or blurred
+shadow, keeps a blank Cell each side of it; a ring, or a view in a line of text, keeps none),
 outlines and focus rings, opacity, filters, blend modes, backdrop effects, transforms other than translation
 (rounded to Cells), icons, videos, web views and native views without a terminal rendering: the
 terminal cannot show them well, so they are left out rather than imitated (the core gives icon-sized videos,

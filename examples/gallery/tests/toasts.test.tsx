@@ -3,7 +3,7 @@
 // `ToastStack` and `Toast`) from a button, shown by its `Toaster`; they
 // close by themselves, by their action, by their close button, by back
 // (the stack's `onCancel`) and by `dismissToast`; on a phone they are
-// banners across the top and a swipe up takes one away (the toast's
+// capsules across the bottom and a swipe down takes one away (the toast's
 // `onDismissRequest`); `updateToast` turns a loading toast
 // into its result in place. Then on a desktop: a card in the bottom right
 // corner, swiped right, and the pointer on the stack expands it and stops
@@ -70,28 +70,30 @@ test("at most three show at once, the older ones waiting", async () => {
   expect(app.texts()).not.toContain("Copied");
 });
 
-test("on a phone, a toast is a banner across the top, inside the safe area", async () => {
+test("on a phone, a toast is a capsule across the bottom, above the toolbar", async () => {
   await app.press("Copy the link");
   await app.waitFor("Copied");
   const toast = app.layout("role:alert")!;
   const screen = app.layout("Copy the link")!;
   expect(toast).not.toBeNull();
   expect(screen).not.toBeNull();
-  // In the top quarter of the window, nearly as wide as the phone's 390
-  // points, 12 points from each side.
-  expect(toast.y).toBeLessThan(200);
+  // In the bottom of the window (844 points tall), clear of the bottom
+  // toolbar, nearly as wide as the phone's 390 points, 12 points from
+  // each side, with fully round ends.
+  expect(toast.y).toBeGreaterThan(600);
+  expect(toast.y + toast.height).toBeLessThanOrEqual(844 - 64);
   expect(toast.width).toBeGreaterThan(350);
   expect(toast.x).toBeGreaterThanOrEqual(12);
 });
 
-test("a swipe up takes a toast away", async () => {
+test("a swipe down takes a toast away", async () => {
   await app.press("Copy the link");
   await app.waitFor("Copied");
   // Sideways it stays.
   await app.drag("Copied", { x: 120, y: 0 });
   await app.wait(300);
   expect(app.texts()).toContain("Copied");
-  await app.drag("Copied", { x: 0, y: -120 });
+  await app.drag("Copied", { x: 0, y: 120 });
   await app.wait(300);
   expect(app.texts()).not.toContain("Copied");
 });

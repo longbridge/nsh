@@ -947,6 +947,7 @@ impl Abbreviations {
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
 | `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
+| `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | Shown at the end of the document: inline after the last text, else on its own line. |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `(node: TextViewCustomNode) => JSX.Element` | | Shows custom nodes. |

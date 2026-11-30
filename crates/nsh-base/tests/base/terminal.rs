@@ -934,6 +934,33 @@ fn a_terminals_code_block_is_a_band_as_wide_as_its_longest_line_under_its_langua
     );
 }
 
+/// A code block whose language the app names itself, in a header of its
+/// own around the view (the view shows only the code, highlighted by its
+/// language).
+#[component]
+fn OwnHeader() -> impl IntoElement {
+    view().child(text("Python · 2 lines")).child(
+        text_view()
+            .code_block_language_label(false)
+            .markdown("```python\nprint(1)\nprint(2)\n```"),
+    )
+}
+
+#[test]
+fn a_code_block_shows_no_language_label_where_the_app_names_it() {
+    let at = text_bounds::<OwnHeader>();
+    assert!(!at.iter().any(|(t, _)| t == " python "), "{at:?}");
+    // The code right under the app's header, still its band.
+    let header = at["Python · 2 lines"];
+    let code = at
+        .iter()
+        .find(|(t, _)| t.starts_with("print(1)"))
+        .unwrap_or_else(|| panic!("{at:?}"))
+        .1;
+    assert_eq!(code.origin.y.0 - header.origin.y.0, CELL, "{at:?}");
+    assert_eq!(code.origin.x.0 - header.origin.x.0, COLUMN, "{at:?}");
+}
+
 /// A table too wide for the view: a short column and a long one.
 #[component]
 fn WideTable() -> impl IntoElement {

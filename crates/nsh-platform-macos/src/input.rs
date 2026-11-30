@@ -433,6 +433,27 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     }
 }
 
+/// The view `id` is deleted: what tracks it by id goes with it. Node ids are
+/// never reused and the core sends nothing for a deleted node, so an entry
+/// left here is never replaced and nothing else would remove it (a recycled
+/// list adds one per row it ever made). A view that only leaves its window
+/// ([`removed`]) is kept: it can come back.
+pub(crate) fn deleted(surface: &Surface, id: NodeId) {
+    surface.input.hover_tracked.borrow_mut().remove(&id);
+    surface.input.gestures.borrow_mut().remove(&id);
+}
+
+/// How many views the surface tracks for hover and for native gestures, for
+/// the checks of what a deleted view leaves behind.
+#[cfg(feature = "dev")]
+pub(crate) fn tracked_counts(surface: &Surface) -> (usize, usize) {
+    let input = &surface.input;
+    (
+        input.hover_tracked.borrow().len(),
+        input.gestures.borrow().len(),
+    )
+}
+
 /// Sets or clears interaction state `bit` of `view` and reports the
 /// states when they changed and the view tracks the bit.
 pub(crate) fn set_state(surface: &Surface, view: &NshView, bit: u16, on: bool) {

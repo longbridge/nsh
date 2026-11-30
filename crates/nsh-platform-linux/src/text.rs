@@ -1266,6 +1266,11 @@ mod fontconfig {
         pub(super) fn FcConfigDestroy(config: *mut c_void);
         pub(super) fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
         pub(super) fn FcConfigCreate() -> *mut c_void;
+        pub(super) fn FcConfigParseAndLoadFromMemory(
+            config: *mut c_void,
+            buffer: *const u8,
+            complain: c_int,
+        ) -> c_int;
         pub(super) fn FcPatternGetString(
             pattern: *mut c_void,
             object: *const c_char,
@@ -1358,9 +1363,28 @@ fn font_file_of(font: &pango::Font) -> Option<String> {
     }
 }
 
+/// Fontconfig's `10-scale-bitmap-fonts.conf`, which every system config
+/// includes: a bitmap face (color emoji) is scaled from its strike to the
+/// size asked for. Without it, cairo draws the strike as is (Noto Color
+/// Emoji's is 109px), far bigger than the space the text was laid out in.
+const SCALE_BITMAP_FONTS: &std::ffi::CStr = cr#"<?xml version="1.0"?><fontconfig>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<edit name="pixelsizefixupfactor" mode="assign"><divide>
+<name target="pattern">pixelsize</name><name target="font">pixelsize</name>
+</divide></edit></match>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<test name="pixelsizefixupfactor" compare="not_eq"><double>1.0</double></test>
+<edit name="matrix" mode="assign"><times><name>matrix</name><matrix>
+<name>pixelsizefixupfactor</name><double>0</double>
+<double>0</double><name>pixelsizefixupfactor</name>
+</matrix></times></edit>
+<edit name="size" mode="assign"><divide><name>size</name><name>pixelsizefixupfactor</name></divide></edit>
+</match></fontconfig>"#;
+
 /// A font map whose Fontconfig configuration holds only `file`, without
 /// the user's rules: a description resolves to a face of that file, never
-/// to another font a `<match>` rule prefers (#3583).
+/// to another font a `<match>` rule prefers (#3583). Bitmap faces are still
+/// scaled to the size asked for ([`SCALE_BITMAP_FONTS`]).
 fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
     struct Config(*mut c_void);
     impl Drop for Config {
@@ -1376,6 +1400,14 @@ fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
         return None;
     }
     let config = Config(config);
+    // SAFETY: the config is ours alone; the rules are a NUL-terminated
+    // string that outlives the call.
+    if unsafe {
+        fontconfig::FcConfigParseAndLoadFromMemory(config.0, SCALE_BITMAP_FONTS.as_ptr().cast(), 1)
+    } == 0
+    {
+        log::warn!("cannot load the bitmap font scaling rules");
+    }
     // SAFETY: the config is ours alone; the path outlives the call.
     if unsafe { fontconfig::FcConfigAppFontAddFile(config.0, path.as_ptr()) } == 0 {
         return None;
@@ -3367,6 +3399,33 @@ mod tests {
         let (_, shaped) = desc.split_once('\n').expect("the shaped face's file");
         let drawn = main_font(desc).expect("a font");
         assert_eq!(font_file_of(&drawn).as_deref(), Some(shaped));
+    }
+
+    /// A color emoji is drawn at the size it was laid out at, not at its
+    /// bitmap strike's (109px for Noto Color Emoji): the main thread's
+    /// single-file font map keeps Fontconfig's bitmap scaling.
+    #[test]
+    fn color_emoji_are_drawn_at_the_laid_out_size() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let size = style.font_size.0;
+        let t = text(&[("\u{1F4A1}", style)]);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let run = &l.runs[0];
+        if !run.font.desc.contains('\n') {
+            eprintln!("skipped: no font file for {}", run.font.desc);
+            return;
+        }
+        let drawn = main_font(&run.font.desc).expect("a font");
+        let (ink, _) = drawn.glyph_extents(run.glyphs[0].id);
+        let height = from_pango(ink.height());
+        assert!(
+            height > 0.0 && height < size * 2.0,
+            "{} drawn {height}pt tall at {size}pt",
+            run.font.desc
+        );
     }
 
     #[test]

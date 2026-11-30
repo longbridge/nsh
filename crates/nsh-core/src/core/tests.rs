@@ -32715,6 +32715,95 @@ mod rust_windows {
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
     }
 
+    /// A dialog with a disabled button, an enabled one and a field.
+    #[derive(Clone, PartialEq, Props)]
+    struct FocusDialogProps {
+        #[prop(default)]
+        auto: bool,
+    }
+
+    #[component]
+    fn FocusDialog(props: FocusDialogProps) -> impl IntoElement {
+        let auto = props.auto;
+        view().child(view().on_press(|| {})).child(
+            modal()
+                .child(text("title"))
+                .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input().auto_focus(auto)),
+        )
+    }
+
+    fn open_focus_dialog(os: crate::platform::Os, auto: bool) -> (MountBatch, Option<NodeId>) {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&crate::element::Root::new::<FocusDialog>(move || {
+            FocusDialogProps { auto }
+        }));
+        let batch = c.commit().unwrap();
+        let ok = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == "ok" => Some(*id),
+            _ => None,
+        });
+        let button = ok.and_then(|ok| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == ok => Some(*parent),
+                _ => None,
+            })
+        });
+        (batch, button)
+    }
+
+    fn focus_commands(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_opening_focuses_its_first_enabled_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let (batch, button) = open_focus_dialog(os, false);
+            let button = button.expect("the ok button");
+            assert_eq!(focus_commands(&batch), [button], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
+        let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert!(
+            focus_commands(&batch).is_empty(),
+            "{:?}",
+            focus_commands(&batch)
+        );
+    }
+
+    #[test]
+    fn a_dialog_on_a_phone_moves_no_focus() {
+        for os in [crate::platform::Os::Ios, crate::platform::Os::Android] {
+            let (batch, _) = open_focus_dialog(os, false);
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
@@ -49996,9 +50085,14 @@ mod terminal_layout {
         assert_eq!(frame_of(&batch, 15).map(|f| f.origin.x), Some(Points(16.0)));
     }
 
-    #[test]
-    fn a_popup_trigger_shown_as_its_chevron_is_one_column() {
-        let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
+    /// An icon-only popup trigger padded each side (`Merge options`), with
+    /// `beside` after it in its row, `gap` apart.
+    fn icon_popup_trigger(beside: Option<&str>, gap: f32) -> MountBatch {
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[("flexDirection", V::Str("row")), ("gap", V::Number(gap))],
+        );
         ops.extend(pressable(
             3,
             2,
@@ -50019,12 +50113,42 @@ mod terminal_layout {
             3,
             &[("width", V::Number(16.0)), ("height", V::Number(16.0))],
         ));
-        let batch = laid_out(ops);
-        // `▾` in place of its label, with its padding's column each side.
+        if let Some(beside) = beside {
+            ops.extend(text(5, 2, beside));
+        }
+        laid_out(ops)
+    }
+
+    #[test]
+    fn a_popup_trigger_flush_against_words_is_one_column_of_its_arrow() {
+        // A split button's other half: the words beside it say what it
+        // opens, so it shows `▾` in place of its label, with its padding's
+        // column each side.
+        let batch = icon_popup_trigger(Some("Merge"), 0.0);
         assert_eq!(
             frame_of(&batch, 3).map(|f| f.size.width),
             Some(Points(24.0))
         );
+        let style = view_style_of(&batch, 3).unwrap();
+        assert!(style.shows_label && style.label_arrow_only);
+    }
+
+    #[test]
+    fn a_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+        // Alone, or apart from the words in its row (a toolbar's), only
+        // its name says what it opens: `Merge options ▾`, 15 columns, and
+        // its padding's column each side.
+        for batch in [
+            icon_popup_trigger(None, 0.0),
+            icon_popup_trigger(Some("Merge"), 8.0),
+        ] {
+            assert_eq!(
+                frame_of(&batch, 3).map(|f| f.size.width),
+                Some(Points(17.0 * 8.0))
+            );
+            let style = view_style_of(&batch, 3).unwrap();
+            assert!(style.shows_label && !style.label_arrow_only);
+        }
     }
 
     #[test]

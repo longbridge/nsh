@@ -1198,7 +1198,7 @@ impl AppView {
             && let Some(action) = crate::key_scheme::terminal(stroke)
         {
             self.keyboard
-                .action(action, &mut self.tree, &self.geometry, &control, modifiers)
+                .action(action, &mut self.tree, &self.geometry, &control)
         } else {
             Handled::Ignored
         };

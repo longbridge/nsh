@@ -350,7 +350,7 @@ blocks are one blank row apart and nothing trails the last (`shown_before` skips
 rule); headings drop their `#` marks and take their level's color in bold,
 with a `─` rule under h1 only (`terminal_heading`); a quote is `▎` in the accent before muted text; code blocks and
 formulas are bands as wide as their longest line plus a Cell each side (`terminal_band`), a code block under its
-language label; an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
+language label (none with `codeBlockLanguageLabel` off, where the app names the language around the view); an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
 tint where the terminal draws no bands; tables fit the view by narrowing their widest column, never below
 `MIN_COLUMN` Cells (`fit_columns`, cached in one `computed` from the table's laid-out width, with cells and rules
 borrowing its column widths through `Memo::with`), their cells wrapping with the sides as tall as the row
