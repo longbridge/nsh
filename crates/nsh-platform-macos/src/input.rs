@@ -299,9 +299,8 @@ struct Pointer {
 struct Wheel {
     /// The scroll view it moves (none until a delta finds one).
     view: Option<NshView>,
-    /// Accumulated deltas, for the velocity.
-    total: (f32, f32),
-    velocity: VelocityTracker,
+    /// The fingers' speed, as AppKit measures it.
+    speed: crate::scroll::GestureSpeed,
     /// Began with fingers resting (`MayBegin`) and has not scrolled yet.
     held: bool,
 }
@@ -3650,7 +3649,7 @@ fn wheel_event(
         if let Some(w) = input.wheel.borrow_mut().take()
             && let Some(held) = w.view
         {
-            crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+            crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
         }
     }
     if moved {
@@ -3797,7 +3796,7 @@ fn scroll_event(surface: &Rc<Surface>, event: &NSEvent, x: f32, y: f32, time: f6
         return;
     }
     if !momentum.is_empty() {
-        return momentum_event(surface, momentum, dx, dy, time);
+        return momentum_event(surface, momentum, time);
     }
     if phase.is_empty() {
         if !precise {
@@ -3850,12 +3849,9 @@ fn wheel_step(surface: &Rc<Surface>, x: f32, y: f32, dx: f32, dy: f32, notched: 
 }
 
 fn new_wheel(view: Option<NshView>, time: f64) -> Wheel {
-    let mut velocity = VelocityTracker::default();
-    velocity.add(time, point(Points(0.0), Points(0.0)));
     Wheel {
         view,
-        total: (0.0, 0.0),
-        velocity,
+        speed: crate::scroll::GestureSpeed::began(time),
         held: false,
     }
 }
@@ -3878,7 +3874,7 @@ fn gesture_event(
         if let Some(w) = input.wheel.borrow_mut().take()
             && let Some(view) = w.view
         {
-            crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+            crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
         }
         let scroll = pick(&event_root(surface), x, y).and_then(|hit| {
             chain(&hit.view)
@@ -3900,9 +3896,13 @@ fn gesture_event(
             if let Some(w) = input.wheel.borrow_mut().take()
                 && let Some(view) = w.view
             {
-                crate::scroll::wheel_end(surface, &view, 0.0, 0.0);
+                crate::scroll::wheel_end(surface, &view, crate::scroll::Offset::default(), time);
             }
             *input.wheel.borrow_mut() = Some(new_wheel(None, time));
+        }
+        // From the begin, after fingers resting too.
+        if let Some(w) = input.wheel.borrow_mut().as_mut() {
+            w.speed = crate::scroll::GestureSpeed::began(time);
         }
     }
     if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) {
@@ -3910,6 +3910,12 @@ fn gesture_event(
             // Changes without a begin (synthesized events): steps.
             wheel_step(surface, x, y, dx, dy, false, time);
             return;
+        }
+        if phase.contains(NSEventPhase::Changed)
+            && let Some(w) = input.wheel.borrow_mut().as_mut()
+        {
+            // Resting fingers' events, which move by 0, count too.
+            w.speed.add(time, dx, dy);
         }
         if dx == 0.0 && dy == 0.0 {
             return;
@@ -3927,7 +3933,7 @@ fn gesture_event(
                     w.held = false;
                 }
             } else {
-                crate::scroll::wheel_end(surface, &held, 0.0, 0.0);
+                crate::scroll::wheel_end(surface, &held, crate::scroll::Offset::default(), time);
                 *input.wheel.borrow_mut() = Some(new_wheel(None, time));
             }
         }
@@ -3945,35 +3951,27 @@ fn gesture_event(
                 w.view = Some(view);
             }
         }
-        let view = {
-            let mut wheel = input.wheel.borrow_mut();
-            let Some(w) = wheel.as_mut() else { return };
-            w.total.0 += dx;
-            w.total.1 += dy;
-            w.velocity
-                .add(time, point(Points(w.total.0), Points(w.total.1)));
-            w.view.clone()
-        };
+        let view = input.wheel.borrow().as_ref().and_then(|w| w.view.clone());
         if let Some(view) = view {
             crate::scroll::wheel(surface, &view, dx, dy, false, time);
         }
     }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
-        let Some(mut w) = input.wheel.borrow_mut().take() else {
+        let Some(w) = input.wheel.borrow_mut().take() else {
             return;
         };
-        let Some(view) = w.view.take() else { return };
-        w.velocity
-            .add(time, point(Points(w.total.0), Points(w.total.1)));
-        let (vx, vy) = w.velocity.velocity();
-        crate::scroll::wheel_end(surface, &view, vx, vy);
+        let Some(view) = w.view else { return };
+        crate::scroll::wheel_end(surface, &view, w.speed.get(), time);
         *input.momentum.borrow_mut() = Some(view);
         input.momentum_last.set(time);
     }
 }
 
-/// The system's momentum after a gesture: it goes to the gesture's view.
-fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, dx: f32, dy: f32, time: f64) {
+/// The system's momentum after a gesture, which goes to the gesture's
+/// view: the view glides as `NSScrollView` does from when it begins
+/// ([`crate::scroll::momentum_begin`]) until it ends, and its events move
+/// nothing.
+fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, time: f64) {
     let input = &surface.input;
     let Some(view) = input.momentum.borrow().clone() else {
         return;
@@ -3984,10 +3982,10 @@ fn momentum_event(surface: &Rc<Surface>, phase: NSEventPhase, dx: f32, dy: f32, 
         input.momentum.borrow_mut().take();
         return;
     }
-    if phase.intersects(NSEventPhase::Began | NSEventPhase::Changed) && (dx != 0.0 || dy != 0.0) {
-        crate::scroll::momentum(surface, &view, dx, dy, time);
-    }
     if phase.intersects(NSEventPhase::Ended | NSEventPhase::Cancelled) {
+        // `NSScrollView`'s glide ends with the momentum, whether it ran out
+        // or fingers touched the trackpad: fingers that rest there send
+        // nothing else.
         end_momentum(surface);
     }
 }
