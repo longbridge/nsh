@@ -155,10 +155,10 @@ pub(crate) struct IosStore {
 
 impl StoreConfig {
     /// The App Store Connect settings of `platform`'s app.
-    pub(crate) fn apple(&self, platform: crate::publish_ios::Platform) -> &IosStore {
+    pub(crate) fn apple(&self, platform: crate::apple::ApplePlatform) -> &IosStore {
         match platform {
-            crate::publish_ios::Platform::Ios => &self.ios,
-            crate::publish_ios::Platform::Macos => &self.macos,
+            crate::apple::ApplePlatform::Ios => &self.ios,
+            crate::apple::ApplePlatform::Macos => &self.macos,
         }
     }
 }

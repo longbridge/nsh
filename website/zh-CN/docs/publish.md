@@ -265,7 +265,7 @@ nsh publish ios .nsh/out/Notes.ipa
 3. 创建一个构建上传，按 Apple 要求的分片流式上传 IPA，并提交它的 MD5 校验和。
 4. 打印上传 ID 和应用的 TestFlight 页面。
 5. 等待 Apple 处理构建（`--timeout` 分钟，默认 60），按 `store.ios.usesNonExemptEncryption` 回答出口合规问题，并把构建分发给 `store.ios.betaGroups`（或 `--beta-group`）中的 TestFlight 群组。
-6. 创建或复用以 IPA 版本号命名的 App Store 版本，关联该构建，设置发布方式，并写入[商店文案](#store-listing)和截图。**只有**带 `--submit` 时才提交 App 审核。
+6. 创建或复用以 IPA 版本号命名的 App Store 版本，关联该构建，设置发布方式，并写入[商店文案](#store-listing)和截图。App Store Connect 每个平台只保留一个可编辑的版本：若另一个版本仍在准备中（新应用的记录自带 "1.0"），它会改用 IPA 的版本号，`nsh publish` 会提示这一点。**只有**带 `--submit` 时才提交 App 审核。
 
 | 参数 | 含义 |
 |---|---|
@@ -340,7 +340,7 @@ nsh publish doctor macos
 nsh publish macos .nsh/out/Notes.pkg
 ```
 
-安装包的版本和构建号取自它的 `Distribution` 文件，由 `productbuild` 根据应用的 `Info.plist` 写入；每次上传都需要新的 `build`。新应用的记录自带一个可编辑的版本 "1.0"：`nsh publish` 会把它改成安装包的版本，而不是另建一个。`nsh publish status macos` 报告最新的版本和构建。
+安装包的版本和构建号取自它的 `Distribution` 文件，由 `productbuild` 根据应用的 `Info.plist` 写入；每次上传都需要新的 `build`。与 iOS 一样，仍在准备中的版本（例如新应用记录自带的 "1.0"）会改用安装包的版本号。`nsh publish status macos` 报告最新的版本和构建。
 
 ### 只能在 App Store Connect 中设置的内容
 
