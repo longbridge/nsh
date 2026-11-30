@@ -195,6 +195,7 @@ pub(crate) fn draw(
                 track: false,
                 frame: None,
                 parent: None,
+                in_text: false,
             };
             let joined = painter.dividers.len();
             painter.view(modal, Point::default(), clip, 1.0, page, layer, true, None);
@@ -272,6 +273,10 @@ struct Layer {
     /// The parent's visible Cells: where no box around draws lines, a
     /// divider's ends join only lines inside its parent.
     parent: Option<Rect>,
+    /// Inside a text: an inline view (a mention, a source chip) sits in
+    /// its line, between the text's own characters, and floats over
+    /// nothing ([`floats_with_shadow`]).
+    in_text: bool,
 }
 
 struct Painter<'a> {
@@ -866,7 +871,7 @@ impl Painter<'_> {
         // its shadow is a Cell left blank each side, and the row below it
         // when the shadow falls down, so no word behind it runs into its
         // label or shows in the gap under it.
-        if !layer.overlay && !visible.is_empty() && floats_with_shadow(view) {
+        if !layer.overlay && !layer.in_text && !visible.is_empty() && floats_with_shadow(view) {
             clear_shadow(self.buffer, visible, clip, view);
         }
         if layer.overlay && surface && !visible.is_empty() {
@@ -1327,6 +1332,7 @@ impl Painter<'_> {
             view.props.accessibility.state.disabled || view.states & state::DISABLED != 0;
         let mut child_layer = layer.clone();
         child_layer.disabled |= own_disabled;
+        child_layer.in_text |= view.kind == ViewKind::Text;
         if view.kind == ViewKind::Scroll {
             child_layer.viewport = Some(children_clip);
         }
@@ -4004,12 +4010,16 @@ fn emphasize_border(buffer: &mut Buffer, bounds: CellBounds, visible: Rect) {
 }
 
 /// Whether `view` casts an outer shadow: on a screen, it floats over what
-/// is around it.
+/// is around it. A ring (a shadow of no offset and no blur, only spread:
+/// `ring`, a focus or selection outline) casts none: it outlines the box
+/// where it stands.
 fn floats_with_shadow(view: &NshView) -> bool {
-    view.style
-        .effects
-        .as_deref()
-        .is_some_and(|effects| effects.box_shadows.iter().any(|shadow| !shadow.inset))
+    view.style.effects.as_deref().is_some_and(|effects| {
+        effects.box_shadows.iter().any(|shadow| {
+            !shadow.inset
+                && (shadow.blur.0 > 0.0 || shadow.offset_x.0 != 0.0 || shadow.offset_y.0 != 0.0)
+        })
+    })
 }
 
 /// Blanks the Cells a floating box's shadow covers around `visible`
