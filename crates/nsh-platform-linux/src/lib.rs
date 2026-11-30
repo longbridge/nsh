@@ -47,6 +47,7 @@ mod native;
 mod navigation;
 mod notifications;
 mod presenting;
+mod quit_request;
 mod scroll;
 mod selectable_view;
 mod session;

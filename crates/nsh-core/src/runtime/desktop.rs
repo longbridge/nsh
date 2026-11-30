@@ -86,7 +86,7 @@ impl Application {
         desktop(cx, DesktopCommand::SetQuitRequestOptions(options));
     }
 
-    /// Cancels the pending quit request on standalone macOS and Windows
+    /// Cancels the pending quit request on standalone macOS, Windows and Linux
     /// apps, including an intercepted logout or shutdown (on Windows, the
     /// user can still end the session anyway). Call `quit()` to approve
     /// instead. Repeated requests share the pending confirmation until

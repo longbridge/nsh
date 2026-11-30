@@ -12193,20 +12193,19 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
-/// A scroll view's scrollable extent from its rounded layout: the overflow
-/// rectangle is measured from the padding box origin and stops at the
-/// children's border boxes, so the leading border and trailing padding are
-/// added. The cross axis keeps the viewport's length, which the content
-/// spans (a vertical scroll view's width, a horizontal one's height). The
-/// main axis is the content's own extent, below the viewport too: a platform
-/// adds its own insets around the viewport (iOS's bars under a large title),
-/// and a floor there gives it a range to scroll over content that fits.
+/// A scroll view's scrollable extent from its rounded layout. The overflow
+/// rectangle is CSS's scrollable overflow, measured from the padding box
+/// origin: a scroll container's in-flow content reaches its trailing
+/// padding there (an empty one is its padding), and an absolutely
+/// positioned child its own box, so only the leading border is added. The
+/// cross axis keeps the viewport's length, which the content spans (a
+/// vertical scroll view's width, a horizontal one's height). The main axis
+/// is the content's own extent, below the viewport too: a platform adds its
+/// own insets around the viewport (iOS's bars under a large title), and a
+/// floor there gives it a range to scroll over content that fits.
 fn scroll_extent(l: &taffy::Layout, horizontal: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
-    let (width, height) = (
-        l.border.left + o.right() + l.padding.right,
-        l.border.top + o.bottom() + l.padding.bottom,
-    );
+    let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
     if horizontal {
         size_pt(width, height.max(l.size.height))
     } else {

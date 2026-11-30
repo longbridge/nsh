@@ -1170,10 +1170,10 @@ pub enum DesktopCommand {
     /// web, while it is `false`, the user leaving the page is the request.
     SetQuitOnRequest(bool),
     /// Sets the additional quit request sources (macOS; `system` on
-    /// Windows too). Both default to false. Other platforms ignore this
+    /// Windows and, with a session manager, Linux too). Both default to false. Other platforms ignore this
     /// command.
     SetQuitRequestOptions(QuitRequestOptions),
-    /// Cancels a pending quit request on macOS and Windows, including the
+    /// Cancels a pending quit request on macOS, Windows and Linux, including the
     /// system's logout or shutdown. Nothing happens without a pending
     /// request.
     CancelQuitRequest,

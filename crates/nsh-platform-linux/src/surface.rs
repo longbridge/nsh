@@ -395,6 +395,11 @@ impl Surface {
         self.key
     }
 
+    /// Every surface of this thread.
+    pub(crate) fn all() -> Vec<Rc<Surface>> {
+        SURFACES.with(|s| s.borrow().values().filter_map(Weak::upgrade).collect())
+    }
+
     /// The surface `key` names, while it exists.
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
@@ -497,6 +502,7 @@ impl Surface {
     pub(crate) fn stop(&self) {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
+        crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
