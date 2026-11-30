@@ -27231,6 +27231,70 @@ mod views {
         assert!(holder.is_none(), "no holder keeps what left it");
     }
 
+    /// Wraps each of its children in a view of its own, placing them from
+    /// a signal of them.
+    #[derive(Default)]
+    struct Wraps;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct WrapsProps {
+        children: Children,
+    }
+
+    impl Component for Wraps {
+        type Props = WrapsProps;
+        type Event = NoEvent;
+
+        fn view(props: WrapsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            view().children_each(props.children, |child, _| view().p_1().child(child))
+        }
+    }
+
+    /// A list whose rows are wrapping components, each given a text while
+    /// `shown`; a press hides the texts, then replaces the row.
+    #[component]
+    fn WrappedRows() -> impl IntoElement {
+        let items = signal(vec![1]);
+        let shown = signal(true);
+        view()
+            .on_press(move || {
+                shown.set(false);
+                items.set(vec![2]);
+            })
+            .child(each(
+                items,
+                |n| *n,
+                move |item, _| {
+                    Wraps::element(WrapsProps {
+                        children: Children::default(),
+                    })
+                    .child(when(shown, move || text(format!("row {}", item.get()))))
+                },
+            ))
+    }
+
+    #[test]
+    fn content_leaves_a_nested_component_whose_row_went_in_the_same_commit() {
+        let mut c = core();
+        c.mount_root(&Root::new::<WrappedRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let host = root_host(&batch);
+        let row = text_node(&batch, "row 1");
+        // The text's region queues its patch first; the row then goes, and
+        // the wrapping component's view with it, before the commit applies
+        // either.
+        assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(c.key(row).is_err(), "the text went");
+        assert!(texts(&batch).is_empty(), "{:?}", batch.items);
+        let wrapping = c
+            .components
+            .instances
+            .values()
+            .find(|i| !i.js_children.is_empty());
+        assert!(wrapping.is_none(), "no component keeps what left it");
+    }
+
     /// JSX text straight in a component's children (`<Button>Open</Button>`):
     /// JS sends a raw text run, kept without a node until a use needs one.
     /// The component places it, so it gets its node.

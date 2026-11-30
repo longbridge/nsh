@@ -419,6 +419,19 @@ impl Instance {
             root_test_id_applied: None,
         }
     }
+
+    /// Its JS children changed: the view placing them one by one follows.
+    fn js_children_changed(&self) {
+        if let Some(children) = self.js_kids {
+            // A nested component's view goes with the run that made it,
+            // which can go in this commit before the region holding the
+            // component is reconciled and releases it: a region in the
+            // component's content and the list row it is in changed
+            // together. Its content still leaves it, but its view, and so
+            // what read the signal, is gone.
+            children.try_set(self.js_children.clone());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2156,9 +2169,7 @@ impl<M: TextEngine> Core<M> {
                 inst.js_children
                     .insert(at.unwrap_or(inst.js_children.len()), child);
                 let place = inst.children_at;
-                if let Some(children) = inst.js_kids {
-                    children.set(inst.js_children.clone());
-                }
+                inst.js_children_changed();
                 if was_empty || place == Placement::Each {
                     self.components.mark(parent);
                 }
@@ -2201,9 +2212,7 @@ impl<M: TextEngine> Core<M> {
             Op::Remove { parent, child } if self.is_host(parent) => {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 inst.js_children.retain(|&c| c != child);
-                if let Some(children) = inst.js_kids {
-                    children.set(inst.js_children.clone());
-                }
+                inst.js_children_changed();
                 let place = inst.children_at;
                 if inst.js_children.is_empty() || place == Placement::Each {
                     self.components.mark(parent);
@@ -4506,9 +4515,7 @@ impl<M: TextEngine> Core<M> {
         if inst.js_children.len() == count {
             return;
         }
-        if let Some(children) = inst.js_kids {
-            children.set(inst.js_children.clone());
-        }
+        inst.js_children_changed();
         let place = inst.children_at;
         if inst.js_children.is_empty() || place == Placement::Each {
             self.components.mark(nested);
