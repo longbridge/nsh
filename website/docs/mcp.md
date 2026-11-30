@@ -96,7 +96,7 @@ curl -s https://mcp.nsh.dev/health
 Ask for the UI you want in plain words. The model first reads the NSH docs, then calls `preview` with the code. The preview appears under the model's reply:
 
 ```text
-┌ NSH web preview · Calculator · Running        [Desktop|Phone] [Dark] [Restart] [Source] [Download] ┐
+┌ Calculator · Running                                                     [▭|▯]  ☾  ↻  <>  ↓  ⤢ ┐
 │                                                                                                    │
 │                         your UI, running on NSH's web runtime                                      │
 │                                                                                                    │
@@ -104,13 +104,16 @@ Ask for the UI you want in plain words. The model first reads the NSH docs, then
 └ [Send errors to AI]  [Ask for a change…                                                   ] [Send] ┘
 ```
 
+The toolbar buttons are icons; hover one for its name.
+
 | Control | What it does |
 |---|---|
-| **Desktop / Phone** | Runs the UI at a desktop size or in a phone-sized frame with the phone idiom. It restarts the UI. |
-| **Light / Dark** | Switches the UI's theme. |
-| **Restart** | Starts the UI again from a clean state. |
-| **Source** | Shows the files the model wrote. |
-| **Download** | Saves the project as a ZIP (see [Keep working on it](#keep-working-on-it)). |
+| **Desktop / Phone** (monitor, phone) | Runs the UI at a desktop size or in a phone-sized frame with the phone idiom. It restarts the UI. |
+| **Dark / Light** (moon, sun) | Switches the UI's theme. The preview starts in the chat's theme. |
+| **Restart** (circular arrow) | Starts the UI again from a clean state. |
+| **Source** (`<>`) | Shows the files the model wrote, with syntax highlighting. |
+| **Download** (down arrow) | Saves the project as a ZIP (see [Keep working on it](#keep-working-on-it)). |
+| **Full screen** (expand arrows) | Shows the preview over the whole chat, in chats that offer it. |
 | **Send errors to AI** | Sends the compile or runtime errors to the model, which fixes them and calls `preview` again. |
 | **Ask for a change** | Sends your request, with the current errors, to the model. |
 
@@ -228,7 +231,7 @@ Shows a project in the chat. It validates the project and returns it with its re
 | `project.entry` | string | The entry file, usually `App.tsx`. |
 | `project.files` | object | Every file, by relative path, as text. |
 | `preview.viewport` | `"desktop"` or `"phone"`, optional | How the preview starts. Default `desktop`. |
-| `preview.theme` | `"light"` or `"dark"`, optional | How the preview starts. Default `light`. |
+| `preview.theme` | `"light"` or `"dark"`, optional | How the preview starts. Default: the chat's theme. |
 
 The revision is the first 16 hex digits of a SHA-256 hash of the project. The same code always gets the same revision.
 

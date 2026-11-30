@@ -96,7 +96,7 @@ curl -s https://mcp.nsh.dev/health
 用平常的话描述你想要的界面就行。模型会先读 NSH 文档，再带着代码调用 `preview`。预览出现在模型回复的下方：
 
 ```text
-┌ NSH web preview · Calculator · Running        [Desktop|Phone] [Dark] [Restart] [Source] [Download] ┐
+┌ Calculator · Running                                                     [▭|▯]  ☾  ↻  <>  ↓  ⤢ ┐
 │                                                                                                    │
 │                         你的界面，运行在 NSH 的 Web 运行时上                                         │
 │                                                                                                    │
@@ -104,13 +104,16 @@ curl -s https://mcp.nsh.dev/health
 └ [Send errors to AI]  [Ask for a change…                                                   ] [Send] ┘
 ```
 
+工具栏按钮都是图标，鼠标悬停可以看到名称。
+
 | 控件 | 作用 |
 |---|---|
-| **Desktop / Phone** | 以桌面尺寸运行界面，或放进手机尺寸的框里、按手机形态运行。切换时界面会重新启动。 |
-| **Light / Dark** | 切换界面的浅色和深色主题。 |
-| **Restart** | 从干净的状态重新启动界面。 |
-| **Source** | 查看模型写的文件。 |
-| **Download** | 把项目下载为 ZIP（见[继续开发](#keep-working-on-it)）。 |
+| **Desktop / Phone**（显示器、手机图标） | 以桌面尺寸运行界面，或放进手机尺寸的框里、按手机形态运行。切换时界面会重新启动。 |
+| **Dark / Light**（月亮、太阳图标） | 切换界面的浅色和深色主题。预览默认跟随对话的主题。 |
+| **Restart**（环形箭头） | 从干净的状态重新启动界面。 |
+| **Source**（`<>`） | 查看模型写的文件，带语法高亮。 |
+| **Download**（向下箭头） | 把项目下载为 ZIP（见[继续开发](#keep-working-on-it)）。 |
+| **Full screen**（展开箭头） | 让预览铺满整个对话区域，需要对话支持全屏。 |
 | **Send errors to AI** | 把编译错误或运行时错误发给模型，模型修好后再次调用 `preview`。 |
 | **Ask for a change** | 把你的修改要求连同当前的错误一起发给模型。 |
 
@@ -228,7 +231,7 @@ nsh run
 | `project.entry` | string | 入口文件，通常是 `App.tsx`。 |
 | `project.files` | object | 所有文件，键是相对路径，值是文本内容。 |
 | `preview.viewport` | `"desktop"` 或 `"phone"`，可选 | 预览开始时的尺寸，默认 `desktop`。 |
-| `preview.theme` | `"light"` 或 `"dark"`，可选 | 预览开始时的主题，默认 `light`。 |
+| `preview.theme` | `"light"` 或 `"dark"`，可选 | 预览开始时的主题，默认跟随对话的主题。 |
 
 版本号（revision）取项目 SHA-256 哈希的前 16 位十六进制数，同样的代码总是得到同样的版本号。
 
