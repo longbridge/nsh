@@ -397,6 +397,10 @@ struct ScrollState {
     zoom: f32,
     /// The content offset the platform reported.
     offset: (f32, f32),
+    /// How far the platform's last report moved it, when the user (not the
+    /// core's own scrolls) did: what it makes reaches ahead by it
+    /// ([`ScrollState::lead`]).
+    step: (f32, f32),
     /// Scrolls the core sent a plain scroll view since its native view was
     /// made (`ScrollBy` items and `ScrollTo` commands; lists count theirs in
     /// their state): platforms report how many they applied.
@@ -441,6 +445,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            step: (0.0, 0.0),
             issued: 0,
             target: None,
             dependents: Vec::new(),
@@ -2392,8 +2397,14 @@ impl<M: TextEngine> Core<M> {
         let mut moved = false;
         if let Some(scroll) = node.scroll.as_mut() {
             moved = scroll.offset != (x, y);
+            // A scroll the core sent is a jump, not the user's motion.
+            let issued = scroll.target.is_some_and(|(n, _)| n <= applied);
+            scroll.step = match issued {
+                true => (0.0, 0.0),
+                false => (x - scroll.offset.0, y - scroll.offset.1),
+            };
             scroll.offset = (x, y);
-            if scroll.target.is_some_and(|(n, _)| n <= applied) {
+            if issued {
                 scroll.target = None;
             }
             if !scroll.dependents.is_empty() {
