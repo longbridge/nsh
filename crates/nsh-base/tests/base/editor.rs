@@ -910,9 +910,10 @@ fn rows_follow_the_user_s_text_size() {
 
 #[test]
 fn the_rows_text_lets_the_pointer_through_to_the_scroll_views() {
-    // The rows are drawn over the scroll views: a finger or a wheel on a
-    // row's glyphs reaches the scroll views below, as on blank space, so a
-    // view from the row's text up takes no pointer.
+    // The rows are drawn over the rows' box that takes the pointer: a
+    // finger or a wheel on a row's glyphs reaches it and the scroll views
+    // around it, as on blank space, so a view from the row's text up takes
+    // no pointer.
     #[derive(Default)]
     struct Seen {
         texts: HashMap<NodeId, String>,

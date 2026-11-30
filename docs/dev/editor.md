@@ -99,11 +99,12 @@ by the line height. New decorations lay out again only the lines whose fonts cha
 
 The view is a vertical `Scroll` of a row of the gutter and the text area (a horizontal `Scroll` without soft wrap).
 The scroll views take the wheel, the scroll bars, touches, presses and the pointer's cursor; the text and foreground
-decorations are drawn over them and take no input (only a folded row's text takes presses, for its placeholder), so a
-finger or a wheel on a row's glyphs scrolls as on blank space. Only the rows in view and a margin around them are made
-(`window.rs`'s `RowWindow`, which the `DiffView` shares); each row is an absolutely placed view holding one `Text`
-whose spans are the row's runs of one token and one set of decorations (`State::row_content`). The rows' box draws,
-from back to front: the rulers, indent guides, search matches, selections, the matching brackets, the rows, the
+decorations are drawn over what takes them, in the scroll views too, and take no input (only a folded row's text takes
+presses, for its placeholder), so a finger or a wheel on a row's glyphs scrolls as on blank space. Only the rows in view
+and a margin around them are made (`window.rs`'s `RowWindow`, which the `DiffView` shares); each row is an absolutely
+placed view holding one `Text` whose spans are the row's runs of one token and one set of decorations
+(`State::row_content`). The rows' box draws, from back to front: the rulers, indent guides, search matches, selections,
+the matching brackets, the rows, the
 whitespace marks, diagnostics' marks, the placeholder and the carets. In a terminal a row is one Cell, whatever `lineHeight` is (`terminal::row_height`, the `DiffView`'s too):
 rows on another step would land on the Cell grid unevenly, a blank row every few lines.
 
@@ -131,9 +132,8 @@ extends the selection to the pointer again; it stops when the pointer comes back
 the content's size and the viewport's, once laid out and whenever one of them differs from the last report. The
 height is the vertical scroll view's content; the width is the viewport's plus how far the horizontal scroll view's
 content outgrows it (none while lines wrap, `x` then 0), so the offset stays within `contentSize - size` as a scroll
-view's does. It is how an app draws a separator or a fade at an edge the text scrolls under: the rows are drawn over
-the scroll views, so a mask or a view laid over the editor reaches neither cleanly. Like the other reports it is emitted
-whether or not the app listens; an event with no handler is dropped before it reaches JS.
+view's does. It is how an app draws a separator or a fade at an edge the text scrolls under. Like the other reports it
+is emitted whether or not the app listens; an event with no handler is dropped before it reaches JS.
 
 Revisions (`Signal<u64>` in `Ed`) keep a change to the parts that depend on it: `text_rev` (the text or its layout),
 `hl_rev` (highlighting progressed), `sel_rev` (selections), `marks_rev` (diagnostics, decorations, matches),
@@ -502,3 +502,5 @@ range's text.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
 - A label replaces a range on one line; nothing shows a box at a position without replacing text (an inlay hint).
+- The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead
+  of it (a scroll bar dragged across a long file) can show part of the text area empty until the rows come.
