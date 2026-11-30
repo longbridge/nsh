@@ -149,6 +149,15 @@ pub(crate) fn cargo_check(app: &RustApp) -> anyhow::Result<()> {
         }
         let mut cmd = krate.cargo("check");
         cmd.arg("--all-targets");
+        // An SVG the crate ships in its `assets/` makes its `assets!()`
+        // expand the core's `__require_svg!`, which fails the build
+        // without the core's `svg` feature: this `cargo check` runs in
+        // the crate's own directory, where the app's manifest decides the
+        // dependency's features, so `nsh` turns it on here, as it does
+        // for the generated describe and test crates.
+        if krate.ships_svgs() && krate.declares_nsh_core() {
+            cmd.args(["--features", "nsh-core/svg"]);
+        }
         crate::ui::cargo_as(&mut cmd, ["checking", "checked"], krate.package())?;
     }
     Ok(())

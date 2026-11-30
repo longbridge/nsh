@@ -508,6 +508,35 @@ impl AppCrate {
         matches!(self.link, Link::Cargo(Some(_)) | Link::Nsh(_))
     }
 
+    /// Whether it ships an SVG in its `assets/` directory, at any depth
+    /// and by any case of the extension, as `assets!()` reads them.
+    pub(crate) fn ships_svgs(&self) -> bool {
+        fn ships(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.filter_map(Result::ok).any(|entry| {
+                let path = entry.path();
+                path.is_dir() && ships(&path)
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            })
+        }
+        ships(&self.dir.join("assets"))
+    }
+
+    /// Whether its manifest depends on `nsh-core` directly (not as a
+    /// dev-dependency), so `--features nsh-core/svg` names a dependency
+    /// of its.
+    pub(crate) fn declares_nsh_core(&self) -> bool {
+        nsh_dependencies(self).is_ok_and(|deps| {
+            deps.iter()
+                .any(|dep| dep["name"].as_str() == Some("nsh-core"))
+        })
+    }
+
     /// Whether it is one of nsh's own nshm ([`Link::Nsh`]).
     fn is_nsh(&self) -> bool {
         matches!(self.link, Link::Nsh(_))
@@ -2968,11 +2997,40 @@ panic = \"abort\"
         format!("{:x}", hash.finalize())
     }
 
+    /// The core's `svg` feature, quoted, that a generated crate's
+    /// `nsh-core` dependency adds when any of the app's crates ships an
+    /// SVG in its `assets/` directory: their `assets!()` expands the
+    /// core's `__require_svg!`, which fails a build without the feature.
+    /// Empty where none does, so apps without SVGs build exactly as
+    /// before (the runners turn the feature on through their
+    /// `nsh-platform-*` dependency; the web runtime draws SVGs itself,
+    /// where the macro asks nothing).
+    fn svg_features(&self) -> &'static str {
+        if self.crates_ship_svgs() {
+            "\"svg\""
+        } else {
+            ""
+        }
+    }
+
+    /// Whether any of the app's crates ships an SVG in its `assets/`
+    /// directory.
+    fn crates_ship_svgs(&self) -> bool {
+        self.crates.iter().any(AppCrate::ships_svgs)
+    }
+
     /// Writes the crate `<ws>/describe`: the program that describes the
     /// app's UI sets (nsh-core `ui::description`), linking only its crates
     /// and what their registries need, so `nsh` learns of them without
     /// building them into itself.
     fn write_describe(&self, ws: &Path) -> anyhow::Result<()> {
+        // The sets' declarations make `.nsh/types`, and the crates'
+        // `assets!()` need the core's `svg` feature when any of them ships
+        // an SVG ([`Self::svg_features`]).
+        let extra = match self.svg_features() {
+            "" => ", features = [\"declarations\"]".to_owned(),
+            svg => format!(", features = [\"declarations\", {svg}]"),
+        };
         write(
             &ws.join("describe/Cargo.toml"),
             &format!(
@@ -2980,8 +3038,7 @@ panic = \"abort\"
                  [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\nnsh-core = {}\n{}\n{}\n",
                 self.bin("describe"),
                 self.bin("describe"),
-                // The sets' declarations make `.nsh/types`.
-                self.nsh.dep("nsh-core", ", features = [\"declarations\"]"),
+                self.nsh.dep("nsh-core", &extra),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -3009,6 +3066,10 @@ panic = \"abort\"
     /// Rust app's root. It bundles nothing (`nsh-testing` with `js`, without
     /// `bundle`): `nsh` builds the entries it asks for.
     fn write_test(&self, ws: &Path) -> anyhow::Result<()> {
+        let extra = match self.svg_features() {
+            "" => String::new(),
+            svg => format!(", features = [{svg}]"),
+        };
         write(
             &ws.join("test/Cargo.toml"),
             &format!(
@@ -3017,7 +3078,7 @@ panic = \"abort\"
                  nsh-core = {}\nnsh-testing = {}\nnsh-base = {}\n{}\n{}\n",
                 self.bin("test"),
                 self.bin("test"),
-                self.nsh.dep("nsh-core", ""),
+                self.nsh.dep("nsh-core", &extra),
                 self.nsh.dep("nsh-testing", ", features = [\"js\"]"),
                 self.nsh.dep("nsh-base", ""),
                 self.dependencies(),
@@ -7208,6 +7269,49 @@ panic = \"abort\"
         // Named after its first crate and a digest of all of them: another
         // app's crates build apart.
         assert!(read("test/Cargo.toml").contains("name = \"nsh-app-charts-aebab085-test\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The generated `describe` and `test` crates compile the app's
+    /// crates' `assets!()`: when a crate ships an SVG in its `assets/`,
+    /// they carry the core's `svg` feature for it, and where none does
+    /// they build exactly as before.
+    #[test]
+    fn the_generated_crates_carry_the_svg_feature_an_app_s_assets_need() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-svg-{}", std::process::id()));
+        let svg_app = app(&dir, &[("charts", dir.join("native/charts"))], None);
+        std::fs::create_dir_all(dir.join("native/charts/assets")).unwrap();
+        std::fs::write(dir.join("native/charts/assets/icon.svg"), "<svg/>").unwrap();
+        svg_app.write_workspace().unwrap();
+        let read = |file: &str| std::fs::read_to_string(svg_app.workspace.join(file)).unwrap();
+        assert!(
+            read("describe/Cargo.toml").contains("features = [\"declarations\", \"svg\"]"),
+            "{}",
+            read("describe/Cargo.toml")
+        );
+        assert!(
+            read("test/Cargo.toml").contains("features = [\"svg\"]"),
+            "{}",
+            read("test/Cargo.toml")
+        );
+
+        // An app whose crates ship no SVGs builds exactly as before.
+        let plain = app(
+            &dir.join("plain"),
+            &[("charts", dir.join("plain/native/charts"))],
+            None,
+        );
+        plain.write_workspace().unwrap();
+        let read = |file: &str| std::fs::read_to_string(plain.workspace.join(file)).unwrap();
+        assert!(
+            read("describe/Cargo.toml").contains("features = [\"declarations\"]"),
+            "{}",
+            read("describe/Cargo.toml")
+        );
+        assert!(
+            !read("describe/Cargo.toml").contains("\"svg\"")
+                && !read("test/Cargo.toml").contains("\"svg\"")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
