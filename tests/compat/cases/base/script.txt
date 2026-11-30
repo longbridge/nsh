@@ -203,6 +203,13 @@ prop id:save accessibilityState busy=true
 tap text:Saving…
 expect Saves: 2
 prop id:save accessibilityState {}
+# `expanded` and `hasPopup`: a menu's trigger whose popup the app shows
+# itself says it opens one and whether it is open, following a signal.
+prop id:actions accessibilityState expanded=false hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=true hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=false hasPopup=true
 covers [nsh/base] Button
 covers [props] hitSlop
 covers [props] role
@@ -214,6 +221,8 @@ covers [events] onPressUp
 covers [events] onPress
 covers [props] Button.selected
 covers [props] Button.busy
+covers [props] Button.expanded
+covers [props] Button.hasPopup
 covers [props] selectedStyle
 # base-link
 tap id:case-base-link
