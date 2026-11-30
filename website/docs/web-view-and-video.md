@@ -342,8 +342,15 @@ scripts can `fetch` them whatever the page's origin, and a Content-Security-Poli
 
 A scheme is a letter followed by letters, digits, `+`, `-` or `.`, and none of the web's or the system's (`http`,
 `https`, `file`, `data`, `blob`, `about`, ...). Several schemes are several calls. Like `incognito`, the schemes are
-read when the web view is made. iOS, macOS and Linux serve them (WebKit's `WKURLSchemeHandler` and
-`webkit_web_context_register_uri_scheme`).
+read when the web view is made. iOS, macOS, Linux and Windows serve them (WebKit's `WKURLSchemeHandler`,
+`webkit_web_context_register_uri_scheme` and WebView2's custom scheme registrations).
+
+On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's
+web views register theirs together, and a scheme that a web view made later brings fails, with a warning in the
+log. An app that serves several schemes gives them to the web views it shows first. A failed request answers HTTP
+404 there (the image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML
+without a base URL can load the scheme's images and style sheets but not `fetch` it, since WebView2 lets no request
+with an `Origin` header through from that page's opaque origin.
 
 ### Signed-in pages: request headers
 

@@ -5,9 +5,11 @@
 //! The page refers to them as to any subresource (`<img src="app-image:1">`,
 //! `fetch("app-image:1")`), and the platform's web engine loads them through
 //! its own scheme handler (WebKit's `WKURLSchemeHandler` on iOS and macOS,
-//! `webkit_web_context_register_uri_scheme` on Linux): the bytes reach the
-//! page's process as they are, without being encoded into a script or a
-//! `data:` URL and without waiting behind the page's scripts.
+//! `webkit_web_context_register_uri_scheme` on Linux, WebView2's custom
+//! scheme registrations and `WebResourceRequested` on Windows, which
+//! registers an app's schemes once, with its first web views): the bytes
+//! reach the page's process as they are, without being encoded into a
+//! script or a `data:` URL and without waiting behind the page's scripts.
 //!
 //! The platform calls the handler on its main thread, with a
 //! [`WebResourceRequest`] the app answers then or later, from any thread
@@ -109,10 +111,18 @@ impl WebResource {
     }
 
     /// The MIME type the platform answers with:
-    /// `application/octet-stream` when none is set.
+    /// `application/octet-stream` when none is set, or when it has control
+    /// characters, which no MIME type has and which would end the response's
+    /// header line.
     #[doc(hidden)]
     pub fn mime_type_or_default(&self) -> &str {
         if self.mime_type.is_empty() {
+            "application/octet-stream"
+        } else if self.mime_type.chars().any(char::is_control) {
+            log::warn!(
+                "web view: the MIME type {:?} has control characters; answering application/octet-stream",
+                self.mime_type
+            );
             "application/octet-stream"
         } else {
             &self.mime_type
@@ -283,6 +293,10 @@ mod tests {
         assert!(answers.lock().unwrap().is_empty());
         assert_eq!(
             WebResource::default().mime_type_or_default(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            WebResource::new("text/html\r\nSet-Cookie: a=b", vec![]).mime_type_or_default(),
             "application/octet-stream"
         );
     }

@@ -335,7 +335,14 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 
 scheme 以字母开头，后接字母、数字、`+`、`-` 或 `.`，且不能是 Web 或系统的 scheme（`http`、`https`、`file`、
 `data`、`blob`、`about` 等）。多个 scheme 就调用多次。与 `incognito` 一样，scheme 在创建网页视图时读取。iOS、
-macOS 和 Linux 提供它们（WebKit 的 `WKURLSchemeHandler` 和 `webkit_web_context_register_uri_scheme`）。
+macOS、Linux 和 Windows 提供它们（WebKit 的 `WKURLSchemeHandler`、`webkit_web_context_register_uri_scheme` 和
+WebView2 的自定义 scheme 注册）。
+
+在 Windows 上，WebView2 在应用最先创建网页视图时为应用的所有网页视图一次性注册 scheme：同一页面上的网页视图一起
+注册各自的 scheme，之后创建的网页视图带来的新 scheme 无法使用，日志中会有警告。提供多个 scheme 的应用应把它们交给
+最先显示的网页视图。在那里，失败的请求应答 HTTP 404（图片的 `error` 事件；`fetch` 得到一个 `ok` 为 false 的响应）；
+从 HTML 加载且没有 base URL 的页面可以加载该 scheme 的图片和样式表，但不能 `fetch` 它，因为 WebView2 不放行来自
+该页面不透明来源、带 `Origin` 头的请求。
 
 ### 已登录的页面：请求头
 

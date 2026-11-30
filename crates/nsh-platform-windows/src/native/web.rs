@@ -47,6 +47,9 @@
 //!   page's URL and origin are the base URL's and relative URLs resolve
 //!   against it, as with `loadHTMLString:baseURL:`. Without a base URL the
 //!   HTML is loaded with `NavigateToString`.
+//! - `url_scheme`: the URL schemes the app serves are registered on the
+//!   environment as it is made and answered per web view
+//!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
 //!   from scrolling (`overflow: hidden` on its root element) while scripts
@@ -168,7 +171,6 @@ use windows::{
                     POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
                 },
             },
-            Shell::SHCreateMemStream,
             WindowsAndMessaging::{HCURSOR, IsChild, SetCursor},
         },
     },
@@ -566,6 +568,8 @@ pub(crate) struct WebItem {
     html: RefCell<Option<(String, Arc<str>)>>,
     /// The document requests are watched (for `html`).
     serving: Cell<bool>,
+    /// Serves the URL schemes of its first props (`url_scheme`).
+    schemes: RefCell<Option<super::web_scheme::SchemeServer>>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -619,6 +623,7 @@ impl WebItem {
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
             serving: Cell::new(false),
+            schemes: RefCell::new(None),
             at: Cell::new(None),
             bounds: Cell::new(None),
             raster: Cell::new(0.0),
@@ -850,6 +855,11 @@ impl WebItem {
         }
         self.listen_downloads(&webview);
         self.listen(&webview);
+        if let (Some(props), Some(env)) = (self.props.borrow().as_ref(), self.env.borrow().as_ref())
+        {
+            *self.schemes.borrow_mut() =
+                super::web_scheme::serve(&webview, env, &props.url_schemes);
+        }
         self.listen_input(&composition, &controller);
         *self.composition.borrow_mut() = Some(composition);
         *self.controller.borrow_mut() = Some(controller);
@@ -1616,8 +1626,15 @@ impl WebItem {
 
     pub(crate) fn set(self: &Rc<Self>, surface: &Rc<Surface>, view: &NshView, p: &WebProps) {
         self.background.set(view.state().style.background_color);
-        *self.props.borrow_mut() = Some(p.clone());
-        // The core keeps `incognito` from changing once it is made.
+        let first = self.props.borrow_mut().replace(p.clone()).is_none();
+        if first && !p.url_schemes.is_empty() {
+            // Before any web view of this mount starts the environment,
+            // which registers the schemes once (`web_scheme`).
+            let folder = profile_folder(&surface.native.app_id.borrow());
+            super::web_scheme::want(&folder, &p.url_schemes);
+        }
+        // The core keeps `incognito` and the URL schemes from changing once
+        // it is made.
         if self.host.get().is_some() {
             self.start(surface);
         } else {
@@ -1806,14 +1823,12 @@ impl WebItem {
                 if !same_document(&take_pwstr(uri), &base) {
                     return Ok(());
                 }
-                let Some(stream) = SHCreateMemStream(Some(html.as_bytes())) else {
-                    return Ok(());
-                };
-                let response = env.CreateWebResourceResponse(
-                    &stream,
+                let response = super::web_scheme::response(
+                    &env,
+                    Some(html.as_bytes()),
                     200,
-                    w!("OK"),
-                    w!("Content-Type: text/html; charset=utf-8"),
+                    "OK",
+                    "Content-Type: text/html; charset=utf-8",
                 )?;
                 args.SetResponse(&response)?;
             }
@@ -2128,6 +2143,8 @@ impl WebItem {
         if self.focused.get() {
             self.focus_window();
         }
+        // Its requests under way are cancelled with the page.
+        self.schemes.borrow_mut().take();
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
@@ -2754,14 +2771,19 @@ fn start_environment(folder: &str) {
             }
             Ok(())
         }));
+    // The URL schemes are registered now, for the browser process.
+    let options = super::web_scheme::environment_options(folder);
     let folder = HSTRING::from(folder);
-    // SAFETY: valid strings; the handler is an owned COM object the loader
-    // keeps until it calls it.
+    // SAFETY: valid strings; the options and the handler are owned COM
+    // objects that live through the call, and the loader keeps the handler
+    // until it calls it.
     let result = unsafe {
         create_environment(
             PCWSTR::null(),
             PCWSTR(folder.as_ptr()),
-            std::ptr::null_mut(),
+            options
+                .as_ref()
+                .map_or(std::ptr::null_mut(), windows::core::Interface::as_raw),
             windows::core::Interface::as_raw(&handler),
         )
     };
