@@ -2,8 +2,9 @@
 //! into the editor's input inserts at the caret and reports the text; the
 //! keys of code editors move, select and edit; a controlled value replaces
 //! the text; the ref searches, replaces and folds; a read-only editor
-//! moves but never edits; a long text makes only the rows in view; and a
-//! decoration's label shows in place of its range until the caret comes.
+//! moves but never edits; a long text makes only the rows in view; a
+//! decoration's label shows in place of its range until the caret comes;
+//! and a block holds the app's content between two lines.
 
 use std::{
     collections::HashMap,
@@ -1233,6 +1234,229 @@ fn a_label_box_is_kept_only_for_the_same_label() {
     assert!(!app.shows("Tomorrow"));
     let now = app.screen().id(source).expect("the new label's box");
     assert_ne!(now, first);
+}
+
+/// A block stands between its line and the next, holding what
+/// `renderBlock` renders for it: the next line's row is lower by its
+/// height, a press on its content is the content's (the caret stays), and
+/// the caret moves down past it as past no row.
+#[test]
+fn a_block_holds_the_apps_content_between_two_lines() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn Blocked() -> impl IntoElement {
+        let pressed = signal(0u32);
+        let selections = signal(String::from("-"));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value("alpha\nbeta\ngamma")
+                        .line_height(px(20.0))
+                        .blocks(vec![EditorBlock::new("figure", 0, px(60.0))])
+                        .render_block(move |b: &EditorBlock| {
+                            view()
+                                .test_id("figure")
+                                .size_full()
+                                .on_press(move || pressed.update(|n| *n += 1))
+                                .child(text(format!("Figure {}", b.id)))
+                        })
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Pressed {}", pressed.get())))
+            .child(text(move || format!("Sel {}", selections.get())))
+    }
+
+    let mut app = start_component::<Blocked>("Figure figure");
+    let top = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap();
+        layout.expect(selector).bounds.origin.y.0
+    };
+    let alpha = top(&app, "text:alpha");
+    assert_eq!(top(&app, "id:figure") - alpha, 20.0);
+    assert_eq!(top(&app, "text:beta") - alpha, 80.0);
+    // The press goes to the block's content; the caret does not move.
+    app.press("id:figure").unwrap();
+    see(&mut app, "Pressed 1");
+    assert!(app.shows("Sel -"));
+    // Down from line 0 goes to line 1, past the block.
+    focus(&mut app);
+    keys(&mut app, &["right", "down"]);
+    see(&mut app, "Sel 1:1");
+}
+
+/// A block without `renderBlock` is blank room that takes no pointer: a
+/// press or a drag over it lands on the row of text beside it at the
+/// pointer's x (above a line: its first row; below: its last), as on GPUI
+/// Kit's spacers.
+#[test]
+fn a_press_or_drag_over_a_blank_block_lands_on_the_line_beside_it() {
+    use nsh_base::editor::EditorBlock;
+    use nsh_testing::DragOptions;
+
+    #[component]
+    fn Blank() -> impl IntoElement {
+        let selections = signal(String::from("-"));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value("alpha\nbeta\ngamma")
+                        .line_height(px(20.0))
+                        .blocks(vec![
+                            EditorBlock::below("gap", 0, px(60.0)),
+                            EditorBlock::above("lid", 2, px(40.0)),
+                        ])
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Sel {}", selections.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Blank>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let pointer = Arc::new(Mutex::new(HashMap::<NodeId, PointerEvents>::new()));
+    let into = pointer.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let MountItem::ViewProps { id, props } = item {
+                into.lock().unwrap().insert(*id, props.pointer_events);
+            }
+        }
+    });
+    see(&mut app, "Sel -");
+    let top = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap();
+        layout.expect(selector).bounds.origin.y.0
+    };
+    let alpha = top(&app, "text:alpha");
+    assert_eq!(top(&app, "text:beta") - alpha, 80.0);
+    assert_eq!(top(&app, "text:gamma") - alpha, 140.0);
+    // The blocks' views take no pointer, so it reaches the rows below.
+    let rooms: Vec<NodeId> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| {
+            let (y, h) = (n.bounds.origin.y.0 - alpha, n.bounds.size.height.0);
+            (y, h) == (20.0, 60.0) || (y, h) == (100.0, 40.0)
+        })
+        .map(|n| n.id)
+        .collect();
+    assert!(!rooms.is_empty());
+    let pointer = pointer.lock().unwrap().clone();
+    for id in rooms {
+        assert_eq!(pointer.get(&id), Some(&PointerEvents::None), "{id:?}");
+    }
+    // In the room below line 0 (20 to 80 under its top): on line 0, by x.
+    app.press_at("text:alpha", point(px(1.0), px(50.0)))
+        .unwrap();
+    see(&mut app, "Sel 0:0");
+    // Presses far enough apart not to count as a double press.
+    let apart = Duration::from_secs(1);
+    app.wait(apart).unwrap();
+    app.press_at("text:alpha", point(px(500.0), px(50.0)))
+        .unwrap();
+    see(&mut app, "Sel 0:5");
+    // In the room above line 2: on line 2.
+    app.wait(apart).unwrap();
+    app.press_at("text:gamma", point(px(500.0), px(-20.0)))
+        .unwrap();
+    see(&mut app, "Sel 2:5");
+    app.wait(apart).unwrap();
+    // A drag from line 2 up into the room below line 0 selects to line 0's
+    // end.
+    let gamma = app.screen().layout("text:gamma").unwrap();
+    let width = gamma.expect("text:gamma").bounds.size.width.0;
+    app.drag(
+        "text:gamma",
+        point(px(500.0 - width / 2.0), px(-100.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let sel = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Sel "))
+        .unwrap();
+    assert!(sel.starts_with("Sel 2:") && sel.ends_with("-0:5"), "{sel}");
+}
+
+/// A block the app moves to another line keeps its content (moved, not
+/// rendered again); a block the app changes otherwise is rendered again.
+#[test]
+fn a_moved_block_keeps_its_content() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn Moved() -> impl IntoElement {
+        let renders = signal(0u32);
+        let block = signal(EditorBlock::new("figure", 0, px(40.0)));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value("alpha\nbeta\ngamma")
+                        .line_height(px(20.0))
+                        .blocks(move || vec![block.get()])
+                        .render_block(move |b: &EditorBlock| {
+                            renders.update(|n| *n += 1);
+                            view()
+                                .test_id("figure")
+                                .size_full()
+                                .child(text(format!("Figure {}", b.id)))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("move")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || block.update(|b| b.line = 1)),
+            )
+            .child(
+                view()
+                    .test_id("grow")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || block.update(|b| b.height = px(60.0))),
+            )
+            .child(text(move || format!("Renders {}", renders.get())))
+            .child(text(move || format!("Line {}", block.get().line)))
+    }
+
+    let mut app = start_component::<Moved>("Figure figure");
+    let top = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap();
+        layout.expect(selector).bounds.origin.y.0
+    };
+    see(&mut app, "Renders 1");
+    let first = app.screen().id("id:figure").unwrap();
+    // Below line 1 now: moved, the same content.
+    app.press("id:move").unwrap();
+    see(&mut app, "Line 1");
+    assert_eq!(top(&app, "id:figure") - top(&app, "text:alpha"), 40.0);
+    assert!(app.shows("Renders 1"));
+    assert_eq!(app.screen().id("id:figure"), Ok(first));
+    // Taller: rendered again.
+    app.press("id:grow").unwrap();
+    see(&mut app, "Renders 2");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as
