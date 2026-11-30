@@ -118,14 +118,12 @@ pub(crate) fn focus(view: &NshView) {
 }
 
 /// `blur()` on a view that is not an input, when it has the focus.
-pub(crate) fn blur(view: &NshView) -> bool {
-    if !view.is_focus() {
-        return false;
-    }
-    if let Some(root) = view.root() {
+pub(crate) fn blur(view: &NshView) {
+    if view.is_focus()
+        && let Some(root) = view.root()
+    {
         root.set_focus(None::<&gtk::Widget>);
     }
-    true
 }
 
 /// Follows the focus of the surface's window, and takes the keys of a

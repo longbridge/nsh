@@ -13,6 +13,8 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod blur_focus;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -232,6 +234,8 @@ fn main() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
+            } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
+                blur_focus::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -350,6 +354,7 @@ fn main() {
                 input_restyle::run();
                 input_press::run();
                 removed_focus::run();
+                blur_focus::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
