@@ -13,7 +13,8 @@
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
-  `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
+  `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
@@ -44,6 +45,26 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
+  `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
+  default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
+  and lay out as before. Each engine starts the first line of every paragraph (the text's first line, and each line
+  after a newline) in from the paragraph's leading edge, and the line breaks with the width that leaves: CoreText's
+  `FirstLineHeadIndent` on macOS and iOS (whose suggested frame size counts it in), Pango's `pango_layout_set_indent`
+  (which ignores it for centered alignment, as Pango documents), Android's `LeadingMarginSpan.Standard` over each
+  paragraph's first line (an ordinary paragraph span, so `StaticLayout` breaks the first line at the remaining width
+  and `getLineWidth` counts the margin), and the line breakers the web and GPUI own (`wrap::Line::indent` and GPUI's
+  `Broken`/`Row`, whose `measure` adds the indent to the first line's width and whose `layout` places its runs,
+  backgrounds and attachments from it). DirectWrite has no first-line indent, so the Windows engine lays the text out
+  with a zero-height inline object (a U+FFFC margin) at the start of each non-empty paragraph: DirectWrite breaks,
+  justifies, orders and aligns around it, and the engine maps the offset it added back to the original text for
+  `measure`, `lines`, paragraph cuts, hit tests and selection, so nothing reports a synthetic character. The terminal
+  engine (`Cells`) has no fractional position: it starts a paragraph's first row the nearest whole Cell in and has no
+  margin to hang into, and the headless engine, whose model is one line, adds the indent to a paragraph's first line
+  in its size only. A negative value hangs the first line into the margin on macOS, iOS, the web and GPUI; Windows
+  (no inline object width to give), Android (`LeadingMarginSpan` has no negative margin), Linux
+  (Pango's negative indent hangs the lines after the first, which is not CSS's outdented first line)
+  and the terminal engines have no hanging indent, and clamp it to 0.
 - A text laid out gives Taffy its first line's baseline, below its top through its padding and border
   (`TextEngine::first_baseline`: every built-in engine, CoreText on macOS and iOS, Android, Pango, DirectWrite, GPUI,
   the web, Cells and the headless one; `measure_leaf`, cached per width in `TextContext::baseline`), so a flex row
