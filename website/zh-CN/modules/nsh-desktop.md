@@ -475,7 +475,7 @@ macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动，会�
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
-macOS 和 Windows 独立应用可以把系统退出请求纳入同一个确认流程：
+macOS、Windows 和 Linux 独立应用可以把系统退出请求纳入同一个确认流程：
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -497,7 +497,12 @@ Rust 宿主把这类清理放在 `on_app_quit` 中，而不是 `run_app` 返回�
 
 在 Windows 上，应用会立即答复系统，并在决定期间让会话保持打开。Windows 会把它列为阻止会话结束的应用，`quit()` 让应用退出后
 会话随即结束。`cancelQuitRequest()` 让应用继续运行，用户仍可在该界面直接结束会话，此时应用会像以往一样退出。安装程序关闭应用
-（Restart Manager）和强制关机始终直接退出，不会询问。Linux 保持默认行为。
+（Restart Manager）和强制关机始终直接退出，不会询问。
+
+在 Linux 上，只有会话结束前会先询问应用的会话管理器才会发出这个请求：GNOME 会话管理器，或 Flatpak、Snap 沙箱中的 XDG 桌面门户
+Inhibit。此时应用在决定期间持有注销抑制，会话管理器会把它列为阻止会话结束的应用。`quit()` 释放抑制并退出应用；
+`cancelQuitRequest()` 让应用继续运行，并保留抑制直到应用的某个窗口重新获得焦点，从而拒绝这次注销。没有会话管理器时（多数平铺
+合成器），会话结束前不会询问：应用和以前一样执行清理后退出，systemd 用 SIGTERM 结束它时也是如此。
 
 `mainWindowClose` 保留给嵌入宿主；窗口模型 v2 的独立应用没有可见主窗口，因此它不会触发。
 确认尚未答复时，重复的退出请求共用该确认。如果此时收到系统退出请求，同一个答复也会批准或取消系统请求。
