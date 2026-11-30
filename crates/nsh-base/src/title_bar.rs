@@ -6,10 +6,16 @@
 //! only steps aside on the pane at the window's edge.
 
 use nsh_core::{
-    element::desktop::current_window,
+    element::{LayoutCurve, LayoutTransition, desktop::current_window},
     geometry::{Edges, Points},
     prelude::*,
 };
+
+/// How the bar's content moves aside when the controls come into a bar
+/// that keeps its height (macOS's traffic lights in full screen, shown
+/// while the pointer is at the top of the screen), and back when they go:
+/// as long as the system takes to bring them in.
+const MAKE_ROOM: LayoutTransition = LayoutTransition::new(LayoutCurve::EaseOut, 180.0);
 
 /// The props of [`TitleBar`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -45,8 +51,10 @@ pub fn title_bar_insets(
 /// at least and lays its children out in a row; it adds padding at the
 /// left and right edges only where it overlaps the system's window
 /// controls, in the current window (`<Window>`), including after entering
-/// or leaving full screen (where there are none). Colors, borders, gaps and
-/// any further padding are the app's `class` and `style`.
+/// or leaving full screen. Controls that come and go in a bar that keeps
+/// its height (macOS's traffic lights in full screen) move its content
+/// aside and back, animated. Colors, borders, gaps and any further padding
+/// are the app's `class` and `style`.
 #[component]
 pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let me = element_ref();
@@ -65,6 +73,18 @@ pub fn TitleBar(props: TitleBarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     effect(move || {
         let _ = (nsh_core::prelude::window(), area.get());
         untracked(measure);
+    });
+    // The controls coming into or out of a bar of the same height move
+    // its content: in the commit that moves it.
+    let last = stored(untracked(|| area.get()));
+    effect(move || {
+        let now = area.get();
+        untracked(|| {
+            let before = last.replace(now);
+            if before != now && before.top == now.top && !reduce_motion() {
+                me.animate_layout(MAKE_ROOM);
+            }
+        });
     });
     let insets = computed(move || {
         let (left, width) = place.get();

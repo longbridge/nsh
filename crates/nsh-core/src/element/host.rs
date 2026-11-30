@@ -1708,12 +1708,13 @@ impl WebView {
     }
 
     /// Serves the page the URLs of `scheme` (`"app-image"` for
-    /// `<img src="app-image:1">`) from the app: `handler` answers each
+    /// `<img src="app-image://img/1">`, the form every platform passes on as
+    /// written) from the app: `handler` answers each
     /// request with bytes and a MIME type
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

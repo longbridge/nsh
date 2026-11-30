@@ -46,6 +46,8 @@
 mod video;
 #[cfg(feature = "webview")]
 mod web;
+#[cfg(feature = "webview")]
+mod web_scheme;
 
 use std::{
     cell::{Cell, RefCell},

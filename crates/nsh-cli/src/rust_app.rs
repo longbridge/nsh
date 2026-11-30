@@ -2968,6 +2968,27 @@ panic = \"abort\"
         format!("{:x}", hash.finalize())
     }
 
+    /// Whether one of the app's crates ships an SVG file under its
+    /// `assets/` directory, which `asset!`/`assets!` build only with
+    /// nsh-core's `svg` feature.
+    fn ships_svg(&self) -> bool {
+        fn has_svg(dir: &Path) -> bool {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return false;
+            };
+            entries.flatten().any(|e| {
+                let path = e.path();
+                if path.is_dir() {
+                    has_svg(&path)
+                } else {
+                    path.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("svg"))
+                }
+            })
+        }
+        self.crates.iter().any(|c| has_svg(&c.dir.join("assets")))
+    }
+
     /// Writes the crate `<ws>/describe`: the program that describes the
     /// app's UI sets (nsh-core `ui::description`), linking only its crates
     /// and what their registries need, so `nsh` learns of them without
@@ -2980,8 +3001,17 @@ panic = \"abort\"
                  [[bin]]\nname = {:?}\npath = \"main.rs\"\n\n[dependencies]\nnsh-core = {}\n{}\n{}\n",
                 self.bin("describe"),
                 self.bin("describe"),
-                // The sets' declarations make `.nsh/types`.
-                self.nsh.dep("nsh-core", ", features = [\"declarations\"]"),
+                // The sets' declarations make `.nsh/types`; an SVG asset of
+                // the app's crates (`assets!`) builds only with `svg`, which
+                // no runner's nsh-platform brings into this graph.
+                self.nsh.dep(
+                    "nsh-core",
+                    if self.ships_svg() {
+                        ", features = [\"declarations\", \"svg\"]"
+                    } else {
+                        ", features = [\"declarations\"]"
+                    }
+                ),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -7204,10 +7234,43 @@ panic = \"abort\"
             .map(|l| l.split(' ').next().unwrap())
             .collect();
         assert_eq!(nsh, ["nsh-core"], "{manifest}");
+        assert!(
+            manifest.contains("features = [\"declarations\"]"),
+            "{manifest}"
+        );
         assert!(manifest.contains("name = \"nsh-app-charts-aebab085-describe\""));
         // Named after its first crate and a digest of all of them: another
         // app's crates build apart.
         assert!(read("test/Cargo.toml").contains("name = \"nsh-app-charts-aebab085-test\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The describing program compiles the app's crates, whose `assets!`
+    /// fail without nsh-core's `svg` when they ship an SVG: it turns `svg`
+    /// on then, and only then.
+    #[test]
+    fn the_describe_program_has_svg_when_a_crate_ships_an_svg_asset() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-svg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("native/icons");
+        let app = app(&dir, &[("icons", crate_dir.clone())], None);
+        let describe = || {
+            app.write_workspace().unwrap();
+            std::fs::read_to_string(app.workspace.join("describe/Cargo.toml")).unwrap()
+        };
+        std::fs::create_dir_all(crate_dir.join("assets/icons")).unwrap();
+        std::fs::write(crate_dir.join("assets/logo.png"), b"").unwrap();
+        let manifest = describe();
+        assert!(
+            manifest.contains("features = [\"declarations\"]"),
+            "{manifest}"
+        );
+        std::fs::write(crate_dir.join("assets/icons/close.SVG"), b"<svg/>").unwrap();
+        let manifest = describe();
+        assert!(
+            manifest.contains("features = [\"declarations\", \"svg\"]"),
+            "{manifest}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

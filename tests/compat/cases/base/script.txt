@@ -772,7 +772,6 @@ covers [props] TextView.classes
 covers [props] TextView.styles
 covers [props] selectable
 covers [props] TextView.codeBlockScrollbar
-covers [props] TextView.codeBlockLanguageLabel
 covers [props] TextView.tableScrollbar
 covers [props] TextView.streamingCaret
 covers [props] TextView.renderCustom
