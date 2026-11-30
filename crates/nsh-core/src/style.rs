@@ -2172,20 +2172,105 @@ impl PropertyValue {
 impl Eq for PropertyValue {}
 
 impl std::hash::Hash for PropertyValue {
-    /// The variant and its plain payloads: values that compare equal hash
-    /// alike (list payloads are only compared).
+    /// The variant and its payload: values that compare equal hash alike,
+    /// and values that differ (a width's points, a padding's) hash apart,
+    /// as the styles of Rust elements key their lowered rules by their
+    /// declarations, which differ in little else. Floats hash as
+    /// `OrderedFloat`s (`f32`'s `==` has `0.0 == -0.0`), taffy's lengths by
+    /// the bits they compare by, lists by their length (their items are
+    /// only compared). Every variant is matched, so a new one says how it
+    /// hashes.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
+        use std::mem::discriminant;
+
+        use PropertyValue as V;
+        /// A taffy length as it compares: its tag and its value's bits.
+        fn raw(length: taffy::CompactLength) -> (usize, u32) {
+            (length.tag(), length.value().to_bits())
+        }
+        discriminant(self).hash(state);
         match self {
-            PropertyValue::Number(n) | PropertyValue::Ms(n) => n.hash(state),
-            PropertyValue::Points(p) => OrderedFloat(p.0).hash(state),
-            PropertyValue::OptPoints(p) => p.map(|p| OrderedFloat(p.0)).hash(state),
-            PropertyValue::Color(c) => c.hash(state),
-            PropertyValue::Bool(b) => b.hash(state),
-            PropertyValue::OptBool(b) => b.hash(state),
-            PropertyValue::FontWeight(w) => w.hash(state),
-            PropertyValue::Deferred(s, _) => s.hash(state),
-            _ => {}
+            V::Default | V::CurrentColor => {}
+            V::Display(d) => discriminant(d).hash(state),
+            V::BoxSizing(b) => discriminant(b).hash(state),
+            V::Position(p, a, b) => (discriminant(p), a, b).hash(state),
+            V::FlexDirection(d) => discriminant(d).hash(state),
+            V::FlexWrap(w) => discriminant(w).hash(state),
+            V::Flex(grow, shrink, basis) => (grow, shrink, raw(basis.into_raw())).hash(state),
+            V::Number(n) | V::Ms(n) => n.hash(state),
+            V::OptNumber(n) => n.hash(state),
+            V::Dimension(d) => raw(d.into_raw()).hash(state),
+            V::Lpa(l) => raw(l.into_raw()).hash(state),
+            V::Lp(l) => raw(l.into_raw()).hash(state),
+            V::OptLpa(l) => l.map(|l| raw(l.into_raw())).hash(state),
+            V::OptLp(l) => l.map(|l| raw(l.into_raw())).hash(state),
+            V::Points(p) => p.hash(state),
+            V::OptPoints(p) => p.hash(state),
+            V::AlignContent(a) => (discriminant(&a.keyword), discriminant(&a.safety)).hash(state),
+            V::AlignItems(a) => a
+                .map(|a| (discriminant(&a.keyword), discriminant(&a.safety)))
+                .hash(state),
+            V::VerticalAlign(v) => v.hash(state),
+            V::OptBool(b) => b.hash(state),
+            V::Bool(b) => b.hash(state),
+            V::Color(c) => c.hash(state),
+            V::Deferred(s, _) => s.hash(state),
+            V::BorderStyle(s, b) => (discriminant(s), b).hash(state),
+            V::ObjectFit(f) => f.as_ref().map(discriminant).hash(state),
+            V::ObjectPosition(p) => {
+                (p.x.from_end, p.x.offset, p.y.from_end, p.y.offset).hash(state)
+            }
+            V::Transform(steps) => steps.len().hash(state),
+            V::TransformOrigin(o) => (o.x, o.y, o.z).hash(state),
+            V::FontWeight(w) => w.hash(state),
+            V::LineHeight(l) => {
+                discriminant(l).hash(state);
+                if let LineHeight::Points(Points(v)) | LineHeight::Multiple(v) | LineHeight::Em(v) =
+                    l
+                {
+                    OrderedFloat(*v).hash(state);
+                }
+            }
+            V::FontFamily(f) => f.hash(state),
+            V::LetterSpacing(p, n) | V::FontSize(p, n) => (p, n).hash(state),
+            V::TextDecoration(d) => d.hash(state),
+            V::FontVariant(v) => v.hash(state),
+            V::TextShadow(s) => s
+                .map(|(s, b)| (s.color, s.offset_x, s.offset_y, s.radius, b))
+                .hash(state),
+            V::TextTransform(t) => t.hash(state),
+            V::TextAlign(a, b) => (a.as_ref().map(discriminant), b).hash(state),
+            V::Shadows(l) => l.len().hash(state),
+            V::Gradients(l) => l.len().hash(state),
+            V::ClipPath(c) => c.map(|c| (c.offsets, c.fractions, c.radii)).hash(state),
+            V::Filters(l) => l.len().hash(state),
+            V::GlassEffect(g) => discriminant(g).hash(state),
+            V::BlendMode(m) => discriminant(m).hash(state),
+            V::Cursor(c) => discriminant(c).hash(state),
+            V::TransitionProps(p) => p.0.hash(state),
+            V::Easing(e) => e.hash(state),
+            V::Spring(s) => [s.stiffness, s.damping, s.mass]
+                .map(OrderedFloat)
+                .hash(state),
+            V::Keyframes(k) => k.as_ref().map(discriminant).hash(state),
+            V::Iterations(n) | V::NumberOfLines(n) => n.hash(state),
+            V::Paint(p) => {
+                p.as_ref().map(discriminant).hash(state);
+                if let Some(SvgPaint::Color(c)) = p {
+                    c.hash(state);
+                }
+            }
+            V::Dashes(d) => d.as_deref().hash(state),
+            V::EnvLength(p, var) => (p, discriminant(var)).hash(state),
+            V::AlignVertical(p) => p.hash(state),
+            V::TextOverflow(m) => m.hash(state),
+            V::PointerEvents(p) => p.as_ref().map(discriminant).hash(state),
+            V::DecorationStyle(s) => s.hash(state),
+            V::GridTemplate(t) => t.0.0.len().hash(state),
+            V::GridTracks(l) => l.len().hash(state),
+            V::GridAutoFlow(f) => discriminant(f).hash(state),
+            V::GridLine(l) => (discriminant(&l.start), discriminant(&l.end)).hash(state),
+            V::GridPlacement(p) => discriminant(p).hash(state),
         }
     }
 }
