@@ -32715,6 +32715,95 @@ mod rust_windows {
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
     }
 
+    /// A dialog with a disabled button, an enabled one and a field.
+    #[derive(Clone, PartialEq, Props)]
+    struct FocusDialogProps {
+        #[prop(default)]
+        auto: bool,
+    }
+
+    #[component]
+    fn FocusDialog(props: FocusDialogProps) -> impl IntoElement {
+        let auto = props.auto;
+        view().child(view().on_press(|| {})).child(
+            modal()
+                .child(text("title"))
+                .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input().auto_focus(auto)),
+        )
+    }
+
+    fn open_focus_dialog(os: crate::platform::Os, auto: bool) -> (MountBatch, Option<NodeId>) {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&crate::element::Root::new::<FocusDialog>(move || {
+            FocusDialogProps { auto }
+        }));
+        let batch = c.commit().unwrap();
+        let ok = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == "ok" => Some(*id),
+            _ => None,
+        });
+        let button = ok.and_then(|ok| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == ok => Some(*parent),
+                _ => None,
+            })
+        });
+        (batch, button)
+    }
+
+    fn focus_commands(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_opening_focuses_its_first_enabled_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let (batch, button) = open_focus_dialog(os, false);
+            let button = button.expect("the ok button");
+            assert_eq!(focus_commands(&batch), [button], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
+        let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert!(
+            focus_commands(&batch).is_empty(),
+            "{:?}",
+            focus_commands(&batch)
+        );
+    }
+
+    #[test]
+    fn a_dialog_on_a_phone_moves_no_focus() {
+        for os in [crate::platform::Os::Ios, crate::platform::Os::Android] {
+            let (batch, _) = open_focus_dialog(os, false);
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
