@@ -1639,7 +1639,7 @@ final class ScrollBox extends FrameLayout implements Node {
         // above took never comes here, and leaves the time of an older one.
         if (action == MotionEvent.ACTION_DOWN) downTime = handled ? e.getDownTime() : -1;
         if (action == MotionEvent.ACTION_UP && tapMode == 2 && !dragging && !tapMoved
-                && !handlesTap(this, e.getX(), e.getY())) {
+                && !handlesTap(this, e.getDownTime(), e.getX(), e.getY())) {
             hideKeyboard();
         }
         if (!touching) {
@@ -1702,23 +1702,31 @@ final class ScrollBox extends FrameLayout implements Node {
         return false;
     }
 
-    /** Whether something under ({@code x}, {@code y}) of {@code group} handles taps. */
-    private static boolean handlesTap(ViewGroup group, float x, float y) {
-        View v = childAt(group, x, y);
-        if (v == null) return false;
-        if (v.isClickable() || v.isLongClickable() || v instanceof InputBox || v instanceof android.widget.SeekBar) return true;
-        return v instanceof ViewGroup && handlesTap((ViewGroup) v, localX(group, v, x), localY(group, v, y));
-    }
-
-    /** The topmost visible child of {@code group} under ({@code x}, {@code y}). */
-    private static View childAt(ViewGroup group, float x, float y) {
+    /**
+     * Whether the touch that went down at {@code downTime} went to something inside {@code group} that handles
+     * taps. NSH's views count only on the path of the touch's DOWN, so `pointerEvents`, hit slop, overflow, clip
+     * paths and views drawn over a control decide as they did for the DOWN (an icon drawn over its button with
+     * `pointerEvents` none lets the touch through to the button). Other views count where they are under
+     * ({@code x}, {@code y}) of {@code group}.
+     */
+    private static boolean handlesTap(ViewGroup group, long downTime, float x, float y) {
         for (int i = group.getChildCount() - 1; i >= 0; i--) {
             View c = group.getChildAt(i);
             if (c.getVisibility() != VISIBLE) continue;
             float lx = localX(group, c, x), ly = localY(group, c, y);
-            if (lx >= 0 && ly >= 0 && lx < c.getWidth() && ly < c.getHeight()) return c;
+            if (c instanceof Box) {
+                if (!((Box) c).took(downTime)) continue;
+            } else if (c instanceof ScrollBox) {
+                if (!((ScrollBox) c).took(downTime)) continue;
+            } else if (lx < 0 || ly < 0 || lx >= c.getWidth() || ly >= c.getHeight()) {
+                continue;
+            }
+            if (c.isClickable() || c.isLongClickable() || c instanceof InputBox || c instanceof android.widget.SeekBar) {
+                return true;
+            }
+            return c instanceof ViewGroup && handlesTap((ViewGroup) c, downTime, lx, ly);
         }
-        return null;
+        return false;
     }
 
     private static float localX(ViewGroup group, View child, float x) {
