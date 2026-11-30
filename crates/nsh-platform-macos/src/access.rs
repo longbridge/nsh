@@ -745,6 +745,10 @@ fn appears(old: Option<&Spec>, new: &Spec) -> bool {
 
 /// A view was created: it is no element until its props say so.
 pub(crate) fn created(view: &NshView) {
+    // Local prototype (#2066): skip the per-view setter (NSView's default is already false).
+    if std::env::var_os("NSH_PROTO_LEAN_CREATE").is_some() {
+        return;
+    }
     view.ns().setAccessibilityElement(false);
 }
 
