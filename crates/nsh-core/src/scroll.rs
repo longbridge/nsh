@@ -388,9 +388,11 @@ pub fn projected(offset: Points, velocity: f32, rate: f32) -> Points {
 }
 
 /// How far a sticky cell from `start` to `end` (where the next one pushes
-/// it out) moves at `offset`.
+/// it out, or its containing block's start for an end inset) moves at
+/// `offset`.
 pub fn sticky_shift(offset: Points, start: Points, end: Points) -> Points {
-    Points((offset.0 - start.0).clamp(0.0, (end.0 - start.0).max(0.0)))
+    let travel = end.0 - start.0;
+    Points((offset.0 - start.0).clamp(travel.min(0.0), travel.max(0.0)))
 }
 
 /// Cubic ease out of `t` (0 to 1).
@@ -2512,6 +2514,12 @@ mod tests {
         assert_eq!(sticky_shift(p(150.0), p(100.0), p(300.0)), p(50.0));
         assert_eq!(sticky_shift(p(500.0), p(100.0), p(300.0)), p(200.0));
         assert_eq!(sticky_shift(p(500.0), p(100.0), p(f32::INFINITY)), p(400.0));
+        // An end inset travels the other way: from the containing block's
+        // start, to the normal place.
+        assert_eq!(sticky_shift(p(0.0), p(300.0), p(100.0)), p(-200.0));
+        assert_eq!(sticky_shift(p(150.0), p(300.0), p(100.0)), p(-150.0));
+        assert_eq!(sticky_shift(p(300.0), p(300.0), p(100.0)), p(0.0));
+        assert_eq!(sticky_shift(p(500.0), p(300.0), p(100.0)), p(0.0));
     }
 
     #[test]

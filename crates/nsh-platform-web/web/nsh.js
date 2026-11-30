@@ -5097,7 +5097,7 @@ class Player {
 
   /** Places `cell`'s track along its range of travel and the cell in it:
    * it sticks the distance from its range's start to its frame's from the
-   * scroll view's start. */
+   * scroll view's start; with an end inset, from the viewport's end. */
   placeTrack(cell) {
     const f = cell._frame;
     const range = cell._range;
@@ -5111,18 +5111,50 @@ class Player {
     // the list starts at `origin`.
     const page = cell._track._page;
     const origin = page ? this.trackOrigin(cell._track, horizontal) : 0;
-    const content = list._content?.[horizontal ? 0 : 1] ?? 0;
-    const travel = page ? range[1] - range[0] : Math.min(range[1] - range[0], content - at - size);
-    const length = size + Math.max(0, travel);
     const t = cell._track.style;
+    const s = cell.style;
+    const travel = range[1] - range[0];
+    if (travel < 0) {
+      // `bottom` / `right`: the track reaches from the containing block's
+      // start to the cell's normal place, and the cell is held at the
+      // viewport's end less its inset while that place is past it.
+      const lead = -travel;
+      cell._trackLead ??= document.createElement("div");
+      if (cell._trackLead.parentNode !== cell._track) {
+        cell._track.insertBefore(cell._trackLead, cell);
+      }
+      cell._trackLead.style.width = `${horizontal ? lead : 0}px`;
+      cell._trackLead.style.height = `${horizontal ? 0 : lead}px`;
+      t.left = `${horizontal ? f[0] + travel : f[0]}px`;
+      t.top = `${horizontal ? f[1] : f[1] + travel}px`;
+      t.width = `${horizontal ? size - travel : 0}px`;
+      t.height = `${horizontal ? 0 : size - travel}px`;
+      const viewport = list._frame
+        ? list._frame[horizontal ? 2 : 3]
+        : horizontal
+          ? list.clientWidth
+          : list.clientHeight;
+      const inset = `${range[0] - (at + origin) - size + viewport}px`;
+      s.left = "auto";
+      s.top = "auto";
+      s.right = horizontal ? inset : "auto";
+      s.bottom = horizontal ? "auto" : inset;
+      s.width = `${f[2]}px`;
+      s.height = `${f[3]}px`;
+      return;
+    }
+    cell._trackLead?.remove();
+    const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+    const length = size + Math.max(0, page ? travel : Math.min(travel, content - at - size));
     t.left = `${f[0]}px`;
     t.top = `${f[1]}px`;
     t.width = `${horizontal ? length : 0}px`;
     t.height = `${horizontal ? 0 : length}px`;
-    const s = cell.style;
     const inset = `${at + origin - range[0] + (cell._stickyOffset ?? 0)}px`;
     s.left = horizontal ? inset : "auto";
     s.top = horizontal ? "auto" : inset;
+    if (s.right) s.right = "auto";
+    if (s.bottom) s.bottom = "auto";
     s.width = `${f[2]}px`;
     s.height = `${f[3]}px`;
   }
