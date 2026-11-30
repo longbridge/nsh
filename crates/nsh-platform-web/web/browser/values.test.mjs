@@ -78,6 +78,17 @@ test("exhausted generations are retired and disposal invalidates delayed work", 
 });
 
 
+test("ids past generation 2048 are released when Wasm passes them as negative i32", () => {
+  const values = new Values();
+  values.slots.push({ value: undefined, refs: 0, generation: 2048 });
+  values.freeSlots.push(4);
+  const id = values.put({});
+  assert.equal(id, ((2048 << 20) | 4) >>> 0);
+  values.release(id | 0);
+  assert.equal(values.retained, 0);
+  assert.equal(values.put({}), ((2049 << 20) | 4) >>> 0);
+});
+
 test("bytes and dates cross app realms without relying on instanceof", () => {
   const values = new Values();
   const memory = new WebAssembly.Memory({ initial: 1 });
