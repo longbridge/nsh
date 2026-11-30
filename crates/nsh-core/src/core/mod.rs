@@ -751,8 +751,9 @@ struct Node {
     /// In a terminal, its layout laid it out as its accessibility label in
     /// place of its content (`terminal_layout`'s icon controls): mounted as
     /// [`ViewStyle::shows_label`], so the platform draws the label exactly
-    /// where the layout gave it a row.
-    cell_label: bool,
+    /// where the layout gave it a row ([`ViewStyle::label_arrow_only`]
+    /// when it is a popup trigger's arrow alone).
+    cell_label: terminal_layout::Labelled,
     /// The multiline input a built-in bar is beside, at its frame and just
     /// above it (a bar of a scroll view draws above all of its children).
     beside: Key,
@@ -971,7 +972,8 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
-        style.shows_label = self.cell_label;
+        style.shows_label = self.cell_label != terminal_layout::Labelled::No;
+        style.label_arrow_only = self.cell_label == terminal_layout::Labelled::Arrow;
         if let Some(sides) = self.cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
@@ -1083,7 +1085,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
-            cell_label: false,
+            cell_label: terminal_layout::Labelled::No,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
@@ -4395,20 +4397,39 @@ impl<M: TextEngine> Core<M> {
         let control = self.is_control(key);
         // A control's label in columns (a wide character takes two): what it shows
         // when all its content is left out (an icon button).
+        let popup = control
+            && self.nodes[key as usize].props.as_ref().is_some_and(|p| {
+                p.accessibility.state.expanded.is_some() && p.accessibility.state.has_popup
+            });
         let (label, word) = control
             .then(|| self.nodes[key as usize].props.as_ref())
             .flatten()
             .map_or((0, 0), |p| {
-                // A popup's trigger (its `expanded` set) shows as one
-                // chevron, `▾` or `▴`, in place of its label.
-                if p.accessibility.state.expanded.is_some() {
-                    return (1, 1);
+                let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
+                let name = p
+                    .accessibility
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty());
+                match (p.accessibility.state.expanded, name) {
+                    // A disclosure shows whether it is open, `▸` or `▾`,
+                    // and a popup's trigger with no name which way it
+                    // opens, `▾` or `▴`, in place of its label.
+                    (Some(_), _) if !popup => (1, 1),
+                    (Some(_), None) => (1, 1),
+                    // Another popup's trigger shows its name, then the
+                    // arrow (`Merge options ▾`), or the arrow alone where
+                    // words beside it name it (`terminal_layout`'s
+                    // `arrow_only`).
+                    (Some(_), Some(l)) => {
+                        let first = l.split_whitespace().next().unwrap_or("");
+                        (cols(l).saturating_add(2), cols(first).saturating_add(2))
+                    }
+                    (None, l) => l.map_or((0, 0), |l| {
+                        (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
+                    }),
                 }
-                p.accessibility.label.as_deref().map_or((0, 0), |l| {
-                    let l = l.trim();
-                    let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
-                    (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
-                })
             });
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
@@ -4469,6 +4490,7 @@ impl<M: TextEngine> Core<M> {
             control,
             label,
             word,
+            popup,
             disclosure,
             marked,
             text: matches!(kind, Kind::Text | Kind::Input),

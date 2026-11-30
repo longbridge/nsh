@@ -1240,23 +1240,31 @@ impl Painter<'_> {
             if control && let Some(label) = &icon {
                 let (x, y) = (inner_visible.x, inner_visible.y);
                 let room = (inner.right - inner.left).max(0);
-                // An icon-only popup trigger (a split button's chevron, a
-                // menu's) shows which way its popup opens, set apart from
-                // a label beside it, and an icon-only disclosure whether
-                // it is open; its name stays its accessible name.
+                // An icon-only popup trigger shows its name and which way
+                // its popup opens (`More ▾`), or the arrow alone where the
+                // layout found words beside it that name it (a split
+                // button's main action, `ViewStyle::label_arrow_only`); an
+                // icon-only disclosure shows whether it is open. Its name
+                // stays its accessible name.
                 let state = view.props.accessibility.state;
-                let arrow = state.expanded.is_some();
-                let label = match (state.expanded, state.has_popup) {
-                    (Some(true), true) => "▴",
-                    (Some(false), true) | (Some(true), false) => "▾",
-                    (Some(false), false) => "▸",
-                    (None, _) => label.as_str(),
+                let arrow = match (state.expanded, state.has_popup) {
+                    (Some(true), true) => Some("▴"),
+                    (Some(false), true) | (Some(true), false) => Some("▾"),
+                    (Some(false), false) => Some("▸"),
+                    (None, _) => None,
                 };
+                let named = arrow.is_some() && state.has_popup && !view.style.label_arrow_only;
+                let label = match arrow {
+                    Some(arrow) if !named => arrow,
+                    _ => label.as_str(),
+                };
+                // The room of the name, before a trigger's ` ▾`.
+                let name_room = if named { (room - 2).max(0) } else { room };
                 // A label of a name and its detail (`Photo 1: Front`) too
                 // wide for its box (a thumbnail) shows its name.
                 let label = match label.split_once(": ") {
                     Some((name, _))
-                        if unicode_width::UnicodeWidthStr::width(label) > room as usize =>
+                        if unicode_width::UnicodeWidthStr::width(label) > name_room as usize =>
                     {
                         name
                     }
@@ -1266,7 +1274,7 @@ impl Painter<'_> {
                     // An arrow stands in the middle of its box: a trigger
                     // padded each side (a split button's) keeps it off
                     // the edge beside the main action.
-                    let x = if arrow {
+                    let x = if arrow.is_some() && !named {
                         let width = unicode_width::UnicodeWidthStr::width(label) as i32;
                         let shift = ((room - width) / 2).max(0);
                         x + shift.min(i32::from(inner_visible.width) - 1).max(0) as u16
@@ -1275,8 +1283,19 @@ impl Painter<'_> {
                     };
                     // A row short of room shrinks an icon button below its
                     // label: the label is cut on a character's edge (never
-                    // half of a wide one), its last Cell `…`.
-                    let cut = cut_label(label, room.max(0) as usize);
+                    // half of a wide one), its last Cell `…`. A trigger's
+                    // name is cut before its arrow, which stays.
+                    let cut = match arrow.filter(|_| named) {
+                        Some(arrow) => {
+                            let name = cut_label(label, name_room as usize);
+                            if name.is_empty() {
+                                arrow.into()
+                            } else {
+                                format!("{name} {arrow}").into()
+                            }
+                        }
+                        None => cut_label(label, room.max(0) as usize),
+                    };
                     let drawn = dialog::put(
                         self.buffer,
                         x,

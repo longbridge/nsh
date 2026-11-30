@@ -1095,6 +1095,63 @@ fn a_padded_popup_triggers_arrow_stands_in_its_middle() {
     );
 }
 
+/// A menu's trigger of icons only (a row of logos) beside an add button,
+/// a gap apart, in a row `width` wide.
+fn icon_menu_trigger(width: f32) -> impl IntoElement {
+    view()
+        .flex_1()
+        .child(
+            view()
+                .w(px(width))
+                .flex_row()
+                .gap(px(4.0))
+                .child(text("+"))
+                .child(
+                    view()
+                        .label("Plugins")
+                        .px(px(8.0))
+                        .accessibility_state(AccessibilityState {
+                            expanded: Some(false),
+                            has_popup: true,
+                            ..AccessibilityState::default()
+                        })
+                        .on_press(|_: &()| {})
+                        .child(
+                            canvas(Painter::new().fill_rect(0.0, 0.0, 16.0, 16.0))
+                                .w(px(16.0))
+                                .h(px(16.0)),
+                        ),
+                ),
+        )
+        .child(text("ready"))
+}
+
+#[component]
+fn WideIconMenuTrigger() -> impl IntoElement {
+    icon_menu_trigger(320.0)
+}
+
+#[component]
+fn NarrowIconMenuTrigger() -> impl IntoElement {
+    icon_menu_trigger(64.0)
+}
+
+#[test]
+fn an_icon_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+    for (app, expected) in [
+        (Root::new::<WideIconMenuTrigger>(|| ()), "Plugins ▾"),
+        // Short of room, its name is cut before the arrow.
+        (Root::new::<NarrowIconMenuTrigger>(|| ()), "… ▾"),
+    ] {
+        let (mut view, rx) = surface();
+        let mut terminal = Terminal::new(TestBackend::new(40, 3)).unwrap();
+        view.load(App::Rust(app)).unwrap();
+        draw_until(&mut view, &mut terminal, &rx, "ready");
+        let first = row(terminal.backend().buffer(), 0, 0..40);
+        assert!(first.contains(expected), "{expected}: {first:?}");
+    }
+}
+
 /// Rows parted by a line on their top, filled under the pointer (a
 /// list of links), in a card.
 #[component]
