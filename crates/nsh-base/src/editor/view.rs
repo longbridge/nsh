@@ -4,12 +4,15 @@
 //! search matches, selections, the rows of text, diagnostics' marks, the
 //! carets and the sink. Only the rows in view (and a few around them) are
 //! made, each a text whose spans are highlighted tokens (and, at the
-//! primary caret, what an input method is composing).
+//! primary caret, what an input method is composing). The app's blocks in
+//! view lie over the rows' box in the scroll view, beside it rather than in
+//! it, holding what `renderBlock` renders.
 //!
 //! The gutter and the rows' box are each two trees in the scroll views: one
 //! that takes the pointer (`Layer::Hit`) and, over it, one that shows
 //! (`Layer::Paint`). Both are the scroll views' content, so the platforms
-//! move the text and its backgrounds together in the frame they scroll.
+//! move the text, its backgrounds and the blocks together in the frame they
+//! scroll.
 
 use nsh_core::{
     element::{ContextMenuEvent, Cursor, EventKind, EventPayload, Style},
@@ -19,7 +22,9 @@ use nsh_core::{
 use super::{
     EditorDecoration, EditorDiagnosticSeverity, EditorPart, EditorProps,
     controller::Ed,
-    state::{GutterMark, GutterPlace, RowContent, RulerMark, SpanFont, SpanLabel, SpanTags},
+    state::{
+        GutterMark, GutterPlace, RowContent, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
+    },
 };
 use crate::{input, text_view::merge_styles, theme};
 
@@ -236,7 +241,10 @@ fn gutter(ed: Ed, pointer: GutterPointer) -> impl IntoElement {
                 let row = {
                     let st = press_ed.st.borrow();
                     let row = st.display.row_at_y(e.position.y);
-                    (e.position.y < st.display.rows_height()).then_some(row)
+                    // Beside a block the gutter is empty.
+                    let text = e.position.y < st.display.rows_height()
+                        && !st.display.in_block_room(e.position.y);
+                    text.then_some(row)
                 };
                 if let Some(row) = row {
                     press_ed.line_number_press(row);
@@ -751,7 +759,7 @@ fn grow_height(ed: &Ed) -> Option<Points> {
     let rows_h = {
         let st = ed.st.borrow();
         super::layout::grow_height(st.display.row_count(), min, max, |rows| {
-            st.display.row_top(rows)
+            st.display.slot_top(rows)
         })?
     };
     // What the content holds besides the rows (the parts' padding), as
@@ -843,6 +851,14 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
     let menu = ed.clone();
     let layout = ed.clone();
     let (hover, hover_end) = (ed.clone(), ed.clone());
+    let claim = ed.clone();
+    // A block's room belongs to its block, which lies over the rows' box: a
+    // press or a drag reaching the rows there (a block with no content, a
+    // platform passing an unhandled touch on) leaves the caret alone.
+    let room = {
+        let ed = ed.clone();
+        move |y: Points| ed.st.borrow().display.in_block_room(y)
+    };
     let el = view().relative().h(move || Length::from(height()));
     let el = match layer {
         Layer::Hit => el
@@ -863,37 +879,52 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
     // editor's text input, so the rows are no Tab stop of their own.
     let mut el = el
         .focusable(false)
-        .on(EventKind::PressDown, move |p: &EventPayload| {
-            if let (true, EventPayload::Press(e)) = (desktop, p) {
-                // A Mod-click on the definition link keeps the caret where
-                // it is.
-                if down.on_definition_link(e.position, e.modifiers, e.clicks) {
-                    down.focus();
-                } else {
-                    down.press(e.position, e.page_position, e.modifiers, e.clicks);
+        .on(EventKind::PressDown, {
+            let room = room.clone();
+            move |p: &EventPayload| {
+                if let (true, EventPayload::Press(e)) = (desktop, p) {
+                    if room(e.position.y) {
+                        return;
+                    }
+                    // A Mod-click on the definition link keeps the caret where
+                    // it is.
+                    if down.on_definition_link(e.position, e.modifiers, e.clicks) {
+                        down.focus();
+                    } else {
+                        down.press(e.position, e.page_position, e.modifiers, e.clicks);
+                    }
+                    down.text_press(e.position, e.page_position, e.modifiers, e.clicks);
+                    down.definition_press(e.position, e.modifiers, e.clicks);
                 }
-                down.text_press(e.position, e.page_position, e.modifiers, e.clicks);
-                down.definition_press(e.position, e.modifiers, e.clicks);
             }
         })
-        .on(EventKind::Press, move |p: &EventPayload| {
-            if desktop {
-                return;
+        .on(EventKind::Press, {
+            let room = room.clone();
+            move |p: &EventPayload| {
+                if desktop {
+                    return;
+                }
+                let EventPayload::Press(e) = p else { return };
+                if room(e.position.y) {
+                    return;
+                }
+                tap.tap(e.position, e.page_position, e.clicks);
+                tap.text_press(
+                    e.position,
+                    e.page_position,
+                    Default::default(),
+                    e.clicks.max(1),
+                );
             }
-            let EventPayload::Press(e) = p else { return };
-            tap.tap(e.position, e.page_position, e.clicks);
-            tap.text_press(
-                e.position,
-                e.page_position,
-                Default::default(),
-                e.clicks.max(1),
-            );
         })
         // A long press selects the word under the finger (touch screens;
         // the mouse drags instead).
         .when(!desktop, |v| {
+            let room = room.clone();
             v.on(EventKind::LongPress, move |p: &EventPayload| {
-                if let EventPayload::Press(e) = p {
+                if let EventPayload::Press(e) = p
+                    && !room(e.position.y)
+                {
                     long.long_press(e.position, e.page_position);
                 }
             })
@@ -903,7 +934,12 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         // The mouse selects as it drags (a finger scrolls): the rows take
         // its touches, which the scroll views around them keep off.
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
-            if desktop {
+            let in_room = claim
+                .st
+                .borrow()
+                .display
+                .in_block_room(request.event.location.y);
+            if desktop && !in_room {
                 request.claim();
             }
         }))
@@ -912,7 +948,9 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         .on_responder_release(move |_: &ResponderEvent| up.release())
         .on_responder_terminate(move |_: &ResponderEvent| end.release())
         .on_context_menu(move |e: &ContextMenuEvent| {
-            menu.context_menu(e.position, e.page_position)
+            if !room(e.position.y) {
+                menu.context_menu(e.position, e.page_position)
+            }
         });
     el = el.w(move || match width() {
         Some(w) => Length::from(w),
@@ -926,7 +964,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         let rows = el
             .child(active_lines(ed.clone()))
             .child(super::touch::handles(ed.clone()));
-        // The rows' box and the text over it, in a box of its size: where
+        // The rows' box and the blocks over it, in a box of its size: where
         // it is in the scroll view's content is this box's place.
         return view()
             .relative()
@@ -939,6 +977,7 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
                 layout.measure_place();
             })
             .child(rows)
+            .child(blocks(ed.clone()))
             .child(
                 view()
                     .absolute()
@@ -961,6 +1000,47 @@ fn rows_box(ed: Ed, layer: Layer) -> impl IntoElement {
         .child(carets(ed.clone()))
         .child(super::completion::marks(ed))
         .into_element()
+}
+
+/// The app's blocks beside the rows in view (`blocks`), each holding what
+/// `renderBlock` renders for it (nothing without it: blank room). In the
+/// scroll view, so a wheel or a finger over a block scrolls the text, and
+/// over the rows' box but not in it: its presses, drags and the pointer
+/// over it are its content's, never the rows' (the caret stays where it
+/// is). The layer itself takes no pointer.
+fn blocks(ed: Ed) -> impl IntoElement {
+    let props = ed.props;
+    let shown = computed(move || {
+        ed.text_rev.get();
+        let rows = ed.visible_rows();
+        ed.st.borrow().shown_blocks(rows)
+    });
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        .child(each(
+            shown,
+            |b: &ShownBlock| b.block.id.clone(),
+            move |b, _| {
+                let id = b.with_untracked(|b| b.block.id.clone());
+                // Rendered again only when the app changes the block, not
+                // as it moves.
+                let block = computed(move || b.with(|b| b.block.clone()));
+                view()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(move || Length::from(b.with(|b| b.top)))
+                    .h(move || Length::from(b.with(|b| b.height)))
+                    .overflow_hidden()
+                    .cursor(Cursor::Default)
+                    .child(dynamic(move || {
+                        let render = props.render_block.get()?;
+                        Some(render.render(id.clone(), block.get()).absolute().inset_0())
+                    }))
+            },
+        ))
 }
 
 /// A rectangle of the rows' box, absolutely placed.
@@ -1026,7 +1106,9 @@ fn indent_guides(ed: Ed) -> impl IntoElement {
                 .into_iter()
                 .map(|(x, rows)| {
                     let top = st.display.row_top(rows.start);
-                    (x, top, st.display.row_top(rows.end) - top)
+                    let last = rows.end - 1;
+                    let bottom = st.display.row_top(last) + st.display.row_height(last);
+                    (x, top, bottom - top)
                 })
                 .collect()
         };
@@ -1619,6 +1701,30 @@ fn sink(ed: Ed) -> impl IntoElement {
 /// The lines of `rulers`, the rows' box's height.
 fn rulers(ed: Ed) -> impl IntoElement {
     let props = ed.props;
+    // Down the rows' box, stopping at the blocks in view (the rulers are
+    // the text's): each piece's top and bottom (none: the box's). A memo,
+    // so that scrolling remakes the rulers only when the blocks in view
+    // change.
+    let pieces = {
+        let ed = ed.clone();
+        computed(move || {
+            ed.text_rev.get();
+            if !ed.st.borrow().display.has_blocks() {
+                return vec![(px(0.0), None)];
+            }
+            let rows = ed.visible_rows();
+            let mut pieces: Vec<(Points, Option<Points>)> = Vec::new();
+            let mut from = px(0.0);
+            for b in ed.st.borrow().display.blocks_in(rows) {
+                if b.top > from {
+                    pieces.push((from, Some(b.top)));
+                }
+                from = from.max(b.top + b.height);
+            }
+            pieces.push((from, None));
+            pieces
+        })
+    };
     dynamic(move || {
         let columns = props.rulers.get();
         if columns.is_empty() {
@@ -1626,20 +1732,23 @@ fn rulers(ed: Ed) -> impl IntoElement {
         }
         ed.text_rev.get();
         let xs = ed.st.borrow().ruler_xs(&columns);
+        let pieces = pieces.get();
         xs.into_iter()
-            .map(|x| {
-                part(
-                    view()
+            .flat_map(|x| {
+                pieces.iter().map(move |&(top, bottom)| {
+                    let el = view()
                         .absolute()
-                        .top_0()
-                        .bottom_0()
+                        .top(Length::from(top))
                         .left(Length::from(x))
                         .w(px(1.0))
                         .pointer_events(PointerEvents::None)
-                        .bg(move || theme().border),
-                    props,
-                    EditorPart::Ruler,
-                )
+                        .bg(move || theme().border);
+                    let el = match bottom {
+                        Some(bottom) => el.h(Length::from(bottom - top)),
+                        None => el.bottom_0(),
+                    };
+                    part(el, props, EditorPart::Ruler)
+                })
             })
             .collect::<Vec<_>>()
     })

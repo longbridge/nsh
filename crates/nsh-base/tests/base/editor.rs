@@ -2,8 +2,9 @@
 //! into the editor's input inserts at the caret and reports the text; the
 //! keys of code editors move, select and edit; a controlled value replaces
 //! the text; the ref searches, replaces and folds; a read-only editor
-//! moves but never edits; a long text makes only the rows in view; and a
-//! decoration's label shows in place of its range until the caret comes.
+//! moves but never edits; a long text makes only the rows in view; a
+//! decoration's label shows in place of its range until the caret comes;
+//! and a block holds the app's content between two lines.
 
 use std::{
     collections::HashMap,
@@ -1233,6 +1234,60 @@ fn a_label_box_is_kept_only_for_the_same_label() {
     assert!(!app.shows("Tomorrow"));
     let now = app.screen().id(source).expect("the new label's box");
     assert_ne!(now, first);
+}
+
+/// A block stands between its line and the next, holding what
+/// `renderBlock` renders for it: the next line's row is lower by its
+/// height, a press on its content is the content's (the caret stays), and
+/// the caret moves down past it as past no row.
+#[test]
+fn a_block_holds_the_apps_content_between_two_lines() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn Blocked() -> impl IntoElement {
+        let pressed = signal(0u32);
+        let selections = signal(String::from("-"));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value("alpha\nbeta\ngamma")
+                        .line_height(px(20.0))
+                        .blocks(vec![EditorBlock::new("figure", 0, px(60.0))])
+                        .render_block(move |b: &EditorBlock| {
+                            view()
+                                .test_id("figure")
+                                .size_full()
+                                .on_press(move || pressed.update(|n| *n += 1))
+                                .child(text(format!("Figure {}", b.id)))
+                        })
+                        .on_selection_change(move |all: &Vec<EditorSelection>| {
+                            selections.set(selections_text(all))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(text(move || format!("Pressed {}", pressed.get())))
+            .child(text(move || format!("Sel {}", selections.get())))
+    }
+
+    let mut app = start_component::<Blocked>("Figure figure");
+    let top = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap();
+        layout.expect(selector).bounds.origin.y.0
+    };
+    let alpha = top(&app, "text:alpha");
+    assert_eq!(top(&app, "id:figure") - alpha, 20.0);
+    assert_eq!(top(&app, "text:beta") - alpha, 80.0);
+    // The press goes to the block's content; the caret does not move.
+    app.press("id:figure").unwrap();
+    see(&mut app, "Pressed 1");
+    assert!(app.shows("Sel -"));
+    // Down from line 0 goes to line 1, past the block.
+    focus(&mut app);
+    keys(&mut app, &["right", "down"]);
+    see(&mut app, "Sel 1:1");
 }
 
 /// A text color as a Rust app types it (`StyleRefinement`), not as
