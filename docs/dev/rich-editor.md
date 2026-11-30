@@ -21,6 +21,7 @@ what is ported. A module ported from one names its source in its module doc; kee
 | `transform/` | `Step` (an object-safe trait: `ReplaceStep`, `ReplaceAroundStep`, `AddMarkStep` / `RemoveMarkStep`, `AddNodeMarkStep` / `RemoveNodeMarkStep`, `AttrStep`, `DocAttrStep`), `StepMap` / `Mapping`, `Transform` and the structure helpers (lift, wrap, split, join, `replace_step`'s fitter) |
 | `state/` | `EditorState`, `Transaction`, `Selection` (text, node, all, custom), plugins and decorations |
 | `commands/` | prosemirror-commands and prosemirror-schema-list: `Command`s over a state and an optional dispatch, `chain_commands`, `base_keymap` |
+| `search` | Find and replace, after prosemirror-search: a `SearchQuery` (text or regular expression, case, whole words), the matches in the textblocks, the current one, and replacements with groups (`$1`) as one change |
 | `extensions/` | optional behavior as plugins: `history`, `keymap`, `input_rules`, `markdown` (Markdown shortcuts as you type, Markdown paste and copy, mapped by `MarkdownNames`); `starter`, the optional starter schema (paragraphs, headings, quotes, code, lists, images, the common marks) with its keymap and input rules |
 | `tables/` | prosemirror-tables: `TableMap`, `CellSelection`, `fix_tables`, the `table_editing` plugin, the table commands and Tiptap's table node specs (see "Tables") |
 | `formats/` | `DocFormat`: `JsonFormat`, `PlainTextFormat`, `MarkdownFormat` (names mapped by `MarkdownNames`; GFM task items read as `taskList` / `taskItem`, a run of them splitting a bullet list, and write as `- [x]` / `- [ ]`; Markdown read to 64 levels of blocks and inline content, deeper content as its text, so a paste of thousands of nested quotes cannot run the stack out), the clipboard's `slice_to_text` / `slice_from_text` |
@@ -62,6 +63,21 @@ positions through each transaction's `mapping`.
 marks the next typed text gets, set by toggling a mark at a cursor and cleared when the selection moves), the plugins
 and their states, and a revision that counts applied transactions. `apply` returns a new state; the old one stays
 valid, which is what history, diffing and the view's updates rely on. States read from and write to JSON.
+
+## Find and replace
+
+Find and replace is the session's, not a plugin's, so every editor has it and the app reads its result without adding
+one. `EditorSession::set_search` takes a `SearchQuery` (the text or a regular expression, case sensitivity, whole
+words) and finds its matches in the textblocks' runs of text nodes, across the marks that split one text but never
+across an inline atom or a block. The session keeps the matches and the current one, refreshes them after every
+change and after the selection moves, and points the current match at the selection. `find_next` / `find_previous`
+select a match (wrapping around); `replace` replaces the current one and selects the next; `replace_all` replaces
+every one in one transaction, so one undo takes it back. Regular expressions expand `$1` and `${name}` in the
+replacement as editors do.
+
+The view draws the matches as inline decorations from the session: `search_match` for every match and
+`current_search_match` for the current one, in the theme's amber like `Editor`'s, each a part the app restyles. An
+empty regular expression match (`^`) is reported for replacement but draws nothing.
 
 ## Selections
 
@@ -155,8 +171,8 @@ follows `cx.node()` while `update` returns true; `editable_content_slot` puts th
 (`cx.take_content()`) inside it, measured in the block's box (a block moved by an edit before it carries it along)
 and again when its frame in its parent or the block's size changes; otherwise the node is an atom selected and moved
 over as a unit. The only looks of the view's own are the caret (2 points, the theme's `foreground`), the selection (the
-theme's selection color), the placeholder (`muted-foreground`) and the composition (underlined), each a part the app
-restyles.
+theme's selection color), the search's matches and current match (the theme's amber, as `Editor`'s), the placeholder
+(`muted-foreground`) and the composition (underlined), each a part the app restyles.
 
 Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view mounts only the top-level blocks within
 1.5 viewports of the visible part, in steps of 16, plus the ones the selection is in when they are near, between two

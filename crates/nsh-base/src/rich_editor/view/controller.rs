@@ -827,13 +827,17 @@ impl Rv {
         }
     }
 
-    /// The plugins' decorations of `state`: whether they changed.
+    /// The plugins' and the search's decorations of `state`: whether they
+    /// changed.
     fn sync_decorations(&self, state: &EditorState) -> bool {
         let mut all = Vec::new();
         for plugin in state.plugins() {
             if let Some(set) = plugin.decorations(state) {
                 all.extend(set.iter().cloned());
             }
+        }
+        if let Some(search) = self.session.search_decorations() {
+            all.extend(search);
         }
         let mut current = self.decorations.borrow_mut();
         if *current == all {

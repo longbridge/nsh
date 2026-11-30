@@ -24,7 +24,8 @@ use crate::rich_editor::{
     commands::{BoxCommand, helpers, tiptap::FOCUS_META},
     formats::{DomParser, slice_from_text},
     model::{Attrs, Slice},
-    state::{EditorState, StateError, Transaction, TransactionOrigin},
+    search::{Search, SearchQuery, SearchResult},
+    state::{Decoration, EditorState, StateError, TextSelection, Transaction, TransactionOrigin},
     transform::Mapping,
 };
 
@@ -291,6 +292,8 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
+    /// What the views highlight and replace (find and replace).
+    search: Mutex<Search>,
     next_id: AtomicU64,
     composing: AtomicBool,
     focused: AtomicBool,
@@ -331,6 +334,7 @@ impl EditorSession {
                 listeners: Vec::new(),
                 geometry: Vec::new(),
             }),
+            search: Mutex::default(),
             next_id: AtomicU64::new(1),
             composing: AtomicBool::new(false),
             focused: AtomicBool::new(false),
@@ -397,6 +401,15 @@ impl EditorSession {
     }
 
     fn after_change(&self, old: &EditorState, state: &EditorState, applied: &[Transaction]) {
+        {
+            let selection = state.selection();
+            let doc_changed = !old.doc().ptr_eq(state.doc());
+            self.0
+                .search
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update(state.doc(), doc_changed, selection.from(), selection.head());
+        }
         self.notify(state);
         self.emit_all(change_events(old, state, applied));
         let focus = applied
@@ -500,6 +513,180 @@ impl EditorSession {
     /// (Tiptap's `getAttributes`).
     pub fn get_attributes(&self, name: &str) -> Attrs {
         helpers::get_attributes(&self.state(), name)
+    }
+
+    /// Finds `query` in the document: every match the views highlight, and
+    /// which one the selection is on. An empty query finds nothing, and an
+    /// invalid regular expression is reported in [`SearchResult::error`].
+    pub fn set_search(&self, query: SearchQuery) -> SearchResult {
+        let state = self.state();
+        let selection = state.selection();
+        let result = self.0.search.lock().unwrap_or_else(|e| e.into_inner()).set(
+            query,
+            state.doc(),
+            selection.from(),
+            selection.head(),
+        );
+        self.notify(&state);
+        result
+    }
+
+    /// Stops the search: no match is highlighted.
+    pub fn clear_search(&self) {
+        if self
+            .0
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear()
+        {
+            let state = self.state();
+            self.notify(&state);
+        }
+    }
+
+    /// How many matches the search has, which one the selection is on and
+    /// why its regular expression is not valid.
+    pub fn search_result(&self) -> SearchResult {
+        self.0
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .result()
+    }
+
+    /// Selects the next match, wrapping around to the first after the last:
+    /// whether there is one.
+    pub fn find_next(&self) -> bool {
+        let state = self.state();
+        let index = self
+            .0
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .next(state.selection().head());
+        index.is_some_and(|index| self.select_search_match(&state, index))
+    }
+
+    /// Selects the previous match, wrapping around to the last before the
+    /// first: whether there is one.
+    pub fn find_previous(&self) -> bool {
+        let state = self.state();
+        let index = self
+            .0
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .previous(state.selection().from());
+        index.is_some_and(|index| self.select_search_match(&state, index))
+    }
+
+    /// Replaces the current match with `with` (a regular expression's
+    /// groups expand `$1`, `${name}`) and selects the next one: whether the
+    /// document changed.
+    pub fn replace(&self, with: &str) -> bool {
+        let state = self.state();
+        let Some((from, to, replacement)) = ({
+            let search = self.0.search.lock().unwrap_or_else(|e| e.into_inner());
+            search.current().and_then(|index| {
+                search
+                    .matches()
+                    .get(index)
+                    .map(|m| (m.from, m.to, search.replacement(index, with)))
+            })
+        }) else {
+            return false;
+        };
+        let Some(replacement) = replacement else {
+            return false;
+        };
+        let mut tr = state.tr();
+        tr.insert_text(&replacement, Some(from), Some(to));
+        tr.set_origin(TransactionOrigin::Api);
+        if let Err(e) = self.dispatch(tr) {
+            log::warn!("RichEditor: a replacement was refused: {e}");
+            return false;
+        }
+        // The next match, as an editor's replace selects it.
+        self.find_next();
+        true
+    }
+
+    /// Replaces every match with `with` as one change (one undo step): how
+    /// many replaced.
+    pub fn replace_all(&self, with: &str) -> usize {
+        let state = self.state();
+        let edits = self
+            .0
+            .search
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .edits(with);
+        if edits.is_empty() {
+            return 0;
+        }
+        let count = edits.len();
+        let mut tr = state.tr();
+        // From the end: a replacement before a match would move it.
+        for (range, text) in edits.iter().rev() {
+            tr.insert_text(text, Some(range.start), Some(range.end));
+        }
+        tr.set_origin(TransactionOrigin::Api);
+        if let Err(e) = self.dispatch(tr) {
+            log::warn!("RichEditor: a replacement of every match was refused: {e}");
+            return 0;
+        }
+        count
+    }
+
+    /// The view's decorations for the search's matches: an inline
+    /// decoration over each, marked in its spec as `match` or `current`.
+    pub(crate) fn search_decorations(&self) -> Option<Vec<Decoration>> {
+        let search = self.0.search.lock().unwrap_or_else(|e| e.into_inner());
+        if search.matches().is_empty() {
+            return None;
+        }
+        let mut decorations = Vec::new();
+        for (index, found) in search.matches().iter().enumerate() {
+            if found.from >= found.to {
+                continue;
+            }
+            let mut spec = std::collections::BTreeMap::new();
+            spec.insert(
+                "search".to_owned(),
+                json!(if search.current() == Some(index) {
+                    "current"
+                } else {
+                    "match"
+                }),
+            );
+            decorations.push(
+                Decoration::inline(found.from, found.to, std::collections::BTreeMap::new())
+                    .with_spec(spec),
+            );
+        }
+        (!decorations.is_empty()).then_some(decorations)
+    }
+
+    fn select_search_match(&self, state: &EditorState, index: usize) -> bool {
+        let range = {
+            let search = self.0.search.lock().unwrap_or_else(|e| e.into_inner());
+            search.matches().get(index).map(|m| (m.from, m.to))
+        };
+        let Some((from, to)) = range else {
+            return false;
+        };
+        let mut tr = state.tr();
+        tr.set_selection(TextSelection::create(state.doc(), from, Some(to)));
+        tr.set_add_to_history(false);
+        tr.set_origin(TransactionOrigin::Api);
+        match self.dispatch(tr) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("RichEditor: selecting a match was refused: {e}");
+                false
+            }
+        }
     }
 
     /// Calls `listener` with every event of `kind` from now on (after the

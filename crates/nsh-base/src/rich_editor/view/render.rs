@@ -51,6 +51,9 @@ const SINK_HEIGHT: f32 = 16.0;
 /// The gap cursor's width (prosemirror-gapcursor's).
 const GAP_WIDTH: f32 = 20.0;
 
+/// Search matches' background (amber), and the current match's.
+const MATCH: AdaptiveColor = AdaptiveColor::rgb(0xfbbf24, 0xd97706);
+
 /// `el` with part `part`'s classes and style.
 pub(crate) fn part<E: Element>(el: E, rv: &Rv, part: Part) -> E {
     let props = rv.props;
@@ -1135,6 +1138,9 @@ enum Piece {
         marks: Vec<Mark>,
         classes: Vec<String>,
         token: Option<Token>,
+        /// The search's match over this piece: `Some(false)` a match,
+        /// `Some(true)` the current one.
+        search: Option<bool>,
     },
     /// An inline leaf node at `offset` of the content, drawn as `text`
     /// where it has one ([`Rv::leaf_text`]).
@@ -1178,7 +1184,7 @@ fn inline_of(
     for (a, b, _) in tokens {
         cuts.extend([*a, *b]);
     }
-    let mut inline: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut inline: Vec<(usize, usize, Option<String>, Option<bool>)> = Vec::new();
     // A widget's class, or the composition's text.
     let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
     for d in decorations {
@@ -1188,7 +1194,12 @@ fn inline_of(
             {
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
-                inline.push((a, b, class_of(attrs)));
+                let search = d
+                    .spec
+                    .get("search")
+                    .and_then(Value::as_str)
+                    .map(|kind| kind == "current");
+                inline.push((a, b, class_of(attrs), search));
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
@@ -1267,9 +1278,14 @@ fn inline_of(
                     };
                     let classes = inline
                         .iter()
-                        .filter(|(a, b, _)| *a <= from && *b >= to)
-                        .filter_map(|(_, _, c)| c.clone())
+                        .filter(|(a, b, _, _)| *a <= from && *b >= to)
+                        .filter_map(|(_, _, c, _)| c.clone())
                         .collect();
+                    let search = inline
+                        .iter()
+                        .filter(|(a, b, _, _)| *a <= from && *b >= to)
+                        .filter_map(|(_, _, _, s)| *s)
+                        .max();
                     let token = tokens
                         .iter()
                         .find(|(a, b, _)| *a <= from && *b >= to)
@@ -1288,6 +1304,7 @@ fn inline_of(
                         marks: child.marks().to_vec(),
                         classes,
                         token,
+                        search,
                     });
                     from = to;
                 }
@@ -1620,6 +1637,7 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
                 marks,
                 classes,
                 token,
+                search,
             } => {
                 if let Some((mark, view)) = marks
                     .iter()
@@ -1649,27 +1667,42 @@ fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
                 if let Some(token) = token {
                     *span.style() = token.style();
                 }
-                span.app_class(move || {
-                    props.classes.with(|c| {
-                        let mut list: Vec<String> = marks
-                            .iter()
-                            .flat_map(|m| parts::mark_classes(c, m))
-                            .collect();
-                        list.extend(classes.iter().cloned());
-                        parts::join(list)
+                let span = span
+                    .app_class(move || {
+                        props.classes.with(|c| {
+                            let mut list: Vec<String> = marks
+                                .iter()
+                                .flat_map(|m| parts::mark_classes(c, m))
+                                .collect();
+                            list.extend(classes.iter().cloned());
+                            parts::join(list)
+                        })
                     })
-                })
-                .inline_style(move || {
-                    props.styles.with(|s| {
-                        let list: Vec<Style> = style_marks
-                            .iter()
-                            .flat_map(|m| parts::mark_styles(s, m))
-                            .collect();
-                        merge_styles(&list)
-                    })
-                })
-                .when_some(hint, |t, hint| t.child(hint))
-                .into_element()
+                    .inline_style(move || {
+                        props.styles.with(|s| {
+                            let list: Vec<Style> = style_marks
+                                .iter()
+                                .flat_map(|m| parts::mark_styles(s, m))
+                                .collect();
+                            merge_styles(&list)
+                        })
+                    });
+                let span = match search {
+                    Some(current) => {
+                        let background = move || MATCH.opacity(if current { 0.55 } else { 0.25 });
+                        if current {
+                            parts(
+                                span.bg(background),
+                                rv,
+                                &[Part::SearchMatch, Part::CurrentSearchMatch],
+                            )
+                        } else {
+                            part(span.bg(background), rv, Part::SearchMatch)
+                        }
+                    }
+                    None => span,
+                };
+                span.when_some(hint, |t, hint| t.child(hint)).into_element()
             }
             Piece::Leaf { node, offset, text } => {
                 leaves += 1;
@@ -2354,6 +2387,37 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    #[test]
+    fn search_decorations_mark_the_current_match() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}
+            ]}))
+            .unwrap();
+        let p = doc.child(0).clone();
+        let search = |kind: &str| {
+            let mut spec = std::collections::BTreeMap::new();
+            spec.insert("search".to_owned(), json!(kind));
+            spec
+        };
+        let decorations = vec![
+            Decoration::inline(1, 2, std::collections::BTreeMap::new()).with_spec(search("match")),
+            Decoration::inline(2, 6, std::collections::BTreeMap::new())
+                .with_spec(search("current")),
+        ];
+        let inline = inline_of(&p, 1, &decorations, None, &[], |_| None);
+        let pieces: Vec<_> = inline
+            .pieces
+            .iter()
+            .map(|p| match p {
+                Piece::Text { text, search, .. } => (text.as_str(), *search),
+                other => panic!("unexpected piece {other:?}"),
+            })
+            .collect();
+        assert_eq!(pieces, [("h", Some(false)), ("ello", Some(true))]);
     }
 
     #[test]

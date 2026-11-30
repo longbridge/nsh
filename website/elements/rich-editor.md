@@ -74,7 +74,8 @@ reading view that turns to editing when someone starts typing. Text the app inse
 ## Styling
 
 The editor draws the document with the app's look: `classes` and `styles` style its parts (`root`, `content`, `caret`,
-`selection`, `placeholder`, `composition`, `selectedNode`, `listMarker`, a task item's `taskCheckbox` and the
+`selection`, `searchMatch`, `currentSearchMatch`, `placeholder`, `composition`, `selectedNode`, `listMarker`, a task
+item's `taskCheckbox` and the
 `taskCheckmark` in it, the touch selection's handles
 `selectionHandle`, `selectionHandleStart`, `selectionHandleEnd`, and for tables `selectedCell`,
 `tableGrip`, `tableResizeHandle`, `tableDropIndicator`), its nodes by type (`nodes: { heading:
@@ -284,6 +285,35 @@ editor.run(chain([setBlockType("heading", { level: 1 }), toggleMark("bold")]));
 const canIndent = editor.can(sinkListItem("listItem"));
 ```
 
+## Find and replace
+
+Find and replace runs on the session, so every editor has it and the find bar is the app's. `setSearch({ query,
+caseSensitive?, wholeWord?, regex? })` finds the query and highlights every match; it returns `{ count, current,
+error }`, how many matches there are, which one the selection is on (from 0) and why a regular expression is not
+valid. `searchResult` reads the same answer again. `findNext` and `findPrevious` select the next and previous match,
+wrapping around; `replace(text)` replaces the current match and selects the next one, and `replaceAll(text)` replaces
+every match as one undoable change and returns `{ count }`. `clearSearch()` removes the highlights. A regular
+expression's replacement refers to its groups as `$1` and `${name}`.
+
+Matches are highlighted in the `searchMatch` part and the current one in `currentSearchMatch`, both restyled with
+`classes` and `styles`. A match stays in one textblock and crosses the marks that split a text, never an inline node
+without text.
+
+```tsx
+const query = signal("");
+const result = signal<RichEditorSearchResult>({ count: 0 });
+
+<View class="flex-row gap-2">
+  <Input value={query()} onChange={({ value }) => {
+    query.set(value);
+    result.set(editor.setSearch({ query: value }));
+  }} />
+  <Text>{result().error ?? `${result().current != null ? result().current! + 1 : 0} of ${result().count}`}</Text>
+  <Button onPress={() => editor.findNext()}><Text>Next</Text></Button>
+  <Button onPress={() => editor.findPrevious()}><Text>Previous</Text></Button>
+</View>
+```
+
 ## The session
 
 | Member | What it is |
@@ -296,6 +326,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `pasteHTML(html)`, `pasteText(text)` | Pastes HTML or plain text over the selection as a paste of it would go in; whether it pasted |
 | `getJSON()`, `getHTML()`, `getMarkdown()`, `getText()`, `textBetween(from?, to?, separator?)` | The document in a format |
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
+| `setSearch(search)`, `searchResult`, `clearSearch()` | Find and replace: the query, its answer and stopping it ([Find and replace](#find-and-replace)) |
+| `findNext()`, `findPrevious()`, `replace(text)`, `replaceAll(text)` | Move between matches and replace them |
 | `on(event, listener)` | Calls `listener` with the payload of every `event`, in JS's next turn: `revision` (`{ revision }`, after every change, from any source), `update`, `selectionUpdate`, `transaction`, `focus`, `blur`, `delete`. Returns a function that stops it; a listener added while a component renders stops with the component |
 | `focus()`, `blur()` | Moves the keyboard focus to or from the views showing the editor |
 

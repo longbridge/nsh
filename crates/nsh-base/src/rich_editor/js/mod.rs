@@ -49,6 +49,7 @@ use super::{
     extensions::{ExtensionManager, history, starter},
     formats::{DocFormat, MarkdownFormat, MarkdownNames, PlainTextFormat, doc_to_html},
     model::{Node, Schema, SchemaSpec},
+    search::{SearchQuery, SearchResult},
     state::{EditorState, EditorStateConfig, PluginKey, Selection, Transaction, TransactionOrigin},
     view::{
         EditorSession, NodeViews, SessionEvent, SessionEventKind, SessionJs, SubscriptionId,
@@ -343,6 +344,60 @@ pub(crate) struct RichHistoryOptions {
     pub(crate) new_group_delay: Option<f64>,
 }
 
+/// What to find: a `setSearch` query.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub(crate) struct RichEditorSearch {
+    /// The text to find, or a regular expression.
+    pub(crate) query: String,
+    /// Match case exactly (default false).
+    pub(crate) case_sensitive: Option<bool>,
+    /// Match whole words only (default false).
+    pub(crate) whole_word: Option<bool>,
+    /// Read `query` as a regular expression (default false).
+    pub(crate) regex: Option<bool>,
+}
+
+impl RichEditorSearch {
+    fn query(&self) -> SearchQuery {
+        SearchQuery::new(self.query.clone())
+            .case_sensitive(self.case_sensitive.unwrap_or(false))
+            .whole_word(self.whole_word.unwrap_or(false))
+            .regex(self.regex.unwrap_or(false))
+    }
+}
+
+/// What a search found: its match count, the match the selection is on
+/// (from 0) and why its regular expression is not valid.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct RichEditorSearchResult {
+    /// How many matches there are.
+    pub(crate) count: usize,
+    /// Which match the selection is on, from 0.
+    #[prop(skip_none)]
+    pub(crate) current: Option<usize>,
+    /// Why the regular expression is not valid.
+    #[prop(skip_none)]
+    pub(crate) error: Option<String>,
+}
+
+impl From<SearchResult> for RichEditorSearchResult {
+    fn from(result: SearchResult) -> Self {
+        Self {
+            count: result.count,
+            current: result.current,
+            error: result.error,
+        }
+    }
+}
+
+/// How many matches `replaceAll` replaced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+pub(crate) struct RichEditorReplaceAll {
+    /// How many matches were replaced.
+    pub(crate) count: usize,
+}
+
 /// What `markdown` does; every group is on unless turned off.
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
 #[prop(exact)]
@@ -592,6 +647,49 @@ impl RichEditorSession {
     /// (`{}` when there is none).
     pub(crate) fn get_attributes(&self, name: String) -> JsonValue {
         attrs_json(&self.session.get_attributes(&name))
+    }
+
+    /// Finds `search` in the document, highlighting every match: how many,
+    /// which one the selection is on (from 0) and why a regular expression
+    /// is not valid. An empty query finds nothing.
+    pub(crate) fn set_search(&self, search: RichEditorSearch) -> RichEditorSearchResult {
+        self.session.set_search(search.query()).into()
+    }
+
+    /// Stops the search: no match is highlighted.
+    pub(crate) fn clear_search(&self) {
+        self.session.clear_search();
+    }
+
+    /// What the search found: how many matches, which one the selection is
+    /// on and why its regular expression is not valid.
+    #[getter]
+    pub(crate) fn search_result(&self) -> RichEditorSearchResult {
+        self.session.search_result().into()
+    }
+
+    /// Selects the next match, wrapping around; whether there is one.
+    pub(crate) fn find_next(&self) -> bool {
+        self.session.find_next()
+    }
+
+    /// Selects the previous match, wrapping around; whether there is one.
+    pub(crate) fn find_previous(&self) -> bool {
+        self.session.find_previous()
+    }
+
+    /// Replaces the current match with `with` and selects the next one:
+    /// whether the document changed. A regular expression's replacement
+    /// expands its groups (`$1`, `${name}`).
+    pub(crate) fn replace(&self, with: String) -> bool {
+        self.session.replace(&with)
+    }
+
+    /// Replaces every match with `with` as one undoable change.
+    pub(crate) fn replace_all(&self, with: String) -> RichEditorReplaceAll {
+        RichEditorReplaceAll {
+            count: self.session.replace_all(&with),
+        }
     }
 
     /// The range `{ from, to }` of the text marked `name` around `pos`
@@ -1816,6 +1914,30 @@ mod tests {
             .collect();
         assert!(names.contains(&"getJSON"), "{names:?}");
         assert!(!names.contains(&"getJson"), "{names:?}");
+    }
+
+    /// Find and replace is named as `Editor`'s are, on the session:
+    /// `setSearch`, `findNext`, `findPrevious`, `replace`, `replaceAll`,
+    /// `clearSearch` and the `searchResult` getter.
+    #[test]
+    fn find_and_replace_is_named_as_the_editor_names_it() {
+        use nsh_core::element::Class;
+        let names: Vec<_> = RichEditorSession::DEF
+            .members
+            .iter()
+            .map(|m| m.name)
+            .collect();
+        for name in [
+            "setSearch",
+            "searchResult",
+            "findNext",
+            "findPrevious",
+            "replace",
+            "replaceAll",
+            "clearSearch",
+        ] {
+            assert!(names.contains(&name), "{name} missing from {names:?}");
+        }
     }
 
     /// HTML is a format of its own: `content` in `format: "html"` is read

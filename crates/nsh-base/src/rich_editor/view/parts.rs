@@ -38,6 +38,13 @@ pub struct RichEditorClasses {
     /// The background of selected text (the theme's selection color).
     #[prop(skip_none)]
     pub selection: Option<SharedString>,
+    /// The matches of the search (a translucent amber).
+    #[prop(skip_none)]
+    pub search_match: Option<SharedString>,
+    /// The match the selection is on, after `searchMatch` (a stronger
+    /// amber).
+    #[prop(skip_none)]
+    pub current_search_match: Option<SharedString>,
     /// The placeholder, a span after the empty textblock's (empty) text,
     /// in the block's typography (in the theme's `muted-foreground`).
     #[prop(skip_none)]
@@ -134,6 +141,12 @@ pub struct RichEditorStyles {
     /// The background of selected text.
     #[prop(skip_none)]
     pub selection: Option<PartStyle>,
+    /// The matches of the search.
+    #[prop(skip_none)]
+    pub search_match: Option<PartStyle>,
+    /// The match the selection is on, after `searchMatch`.
+    #[prop(skip_none)]
+    pub current_search_match: Option<PartStyle>,
     /// The placeholder.
     #[prop(skip_none)]
     pub placeholder: Option<PartStyle>,
@@ -229,6 +242,8 @@ pub(crate) enum Part {
     Content,
     Caret,
     Selection,
+    SearchMatch,
+    CurrentSearchMatch,
     Placeholder,
     Composition,
     SelectedNode,
@@ -254,6 +269,8 @@ impl RichEditorClasses {
             Part::Content => self.content.as_ref(),
             Part::Caret => self.caret.as_ref(),
             Part::Selection => self.selection.as_ref(),
+            Part::SearchMatch => self.search_match.as_ref(),
+            Part::CurrentSearchMatch => self.current_search_match.as_ref(),
             Part::Placeholder => self.placeholder.as_ref(),
             Part::Composition => self.composition.as_ref(),
             Part::SelectedNode => self.selected_node.as_ref(),
@@ -281,6 +298,8 @@ impl RichEditorStyles {
             Part::Content => &self.content,
             Part::Caret => &self.caret,
             Part::Selection => &self.selection,
+            Part::SearchMatch => &self.search_match,
+            Part::CurrentSearchMatch => &self.current_search_match,
             Part::Placeholder => &self.placeholder,
             Part::Composition => &self.composition,
             Part::SelectedNode => &self.selected_node,

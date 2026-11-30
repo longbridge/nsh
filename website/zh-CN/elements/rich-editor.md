@@ -54,7 +54,7 @@ mount(() => (
 
 ## 样式
 
-编辑器以应用的外观绘制文档：`classes` 和 `styles` 设置它的各个部件（`root`、`content`、`caret`、`selection`、`placeholder`、`composition`、`selectedNode`、`listMarker`、任务项的 `taskCheckbox` 及其中的 `taskCheckmark`、触摸选区的手柄 `selectionHandle`、`selectionHandleStart`、`selectionHandleEnd`，以及表格的 `selectedCell`、`tableGrip`、`tableResizeHandle`、`tableDropIndicator`），按类型设置节点（`nodes: { heading: "text-2xl font-bold", "heading[level=2]": "text-xl" }`），以及设置标记（`marks: { bold: "font-bold" }`）。节点规格把 `extra.listMarker` 设为 `"bullet"` 或 `"ordered"` 的列表（starter schema 的列表）中，每一项都在 `listMarker` 部件中显示标记：按层级显示 `•`、`◦`、`▪`，或从列表的 `start` 开始编号，放在列表项之前、列表的缩进中（如浏览器缩进 `ul`，在列表上设置 `pl-6`）。任务项的勾选框是应用自己的方框（`taskCheckbox`，其 `checked:` 类跟随任务项）。给 `taskCheckmark` 部件设置类或样式后，任务完成时方框中显示 `✓`（12 点、粗体，默认 `foreground` 颜色；描边方框上用 `text-primary`，实心方框上用 `text-primary-foreground`）；不设置时方框本身不绘制任何内容。
+编辑器以应用的外观绘制文档：`classes` 和 `styles` 设置它的各个部件（`root`、`content`、`caret`、`selection`、`searchMatch`、`currentSearchMatch`、`placeholder`、`composition`、`selectedNode`、`listMarker`、任务项的 `taskCheckbox` 及其中的 `taskCheckmark`、触摸选区的手柄 `selectionHandle`、`selectionHandleStart`、`selectionHandleEnd`，以及表格的 `selectedCell`、`tableGrip`、`tableResizeHandle`、`tableDropIndicator`），按类型设置节点（`nodes: { heading: "text-2xl font-bold", "heading[level=2]": "text-xl" }`），以及设置标记（`marks: { bold: "font-bold" }`）。节点规格把 `extra.listMarker` 设为 `"bullet"` 或 `"ordered"` 的列表（starter schema 的列表）中，每一项都在 `listMarker` 部件中显示标记：按层级显示 `•`、`◦`、`▪`，或从列表的 `start` 开始编号，放在列表项之前、列表的缩进中（如浏览器缩进 `ul`，在列表上设置 `pl-6`）。任务项的勾选框是应用自己的方框（`taskCheckbox`，其 `checked:` 类跟随任务项）。给 `taskCheckmark` 部件设置类或样式后，任务完成时方框中显示 `✓`（12 点、粗体，默认 `foreground` 颜色；描边方框上用 `text-primary`，实心方框上用 `text-primary-foreground`）；不设置时方框本身不绘制任何内容。
 
 ```tsx
 <RichEditor
@@ -204,6 +204,32 @@ editor.run(chain([setBlockType("heading", { level: 1 }), toggleMark("bold")]));
 const canIndent = editor.can(sinkListItem("listItem"));
 ```
 
+## 查找和替换
+
+查找和替换在会话上运行，因此每个编辑器都有它，查找栏由应用自己实现。`setSearch({ query, caseSensitive?,
+wholeWord?, regex? })` 查找查询内容并高亮每个匹配；它返回 `{ count, current, error }`，即匹配数量、选区所在的匹配
+（从 0 开始）以及正则表达式无效的原因。`searchResult` 再次读取这个结果。`findNext` 和 `findPrevious` 选中下一个和
+上一个匹配，并在两端循环；`replace(text)` 替换当前匹配并选中下一个，`replaceAll(text)` 把所有匹配作为一次可撤销的
+修改替换，并返回 `{ count }`。`clearSearch()` 去掉高亮。正则表达式的替换用 `$1` 和 `${name}` 引用分组。
+
+匹配在 `searchMatch` 部件中高亮，当前匹配在 `currentSearchMatch` 部件中，两者都可以用 `classes` 和 `styles`
+重新设置。一个匹配只在一个文本块内，可以跨越把文本拆开的标记，但不会跨越没有文字的行内节点。
+
+```tsx
+const query = signal("");
+const result = signal<RichEditorSearchResult>({ count: 0 });
+
+<View class="flex-row gap-2">
+  <Input value={query()} onChange={({ value }) => {
+    query.set(value);
+    result.set(editor.setSearch({ query: value }));
+  }} />
+  <Text>{result().error ?? `${result().current != null ? result().current! + 1 : 0} / ${result().count}`}</Text>
+  <Button onPress={() => editor.findNext()}><Text>下一个</Text></Button>
+  <Button onPress={() => editor.findPrevious()}><Text>上一个</Text></Button>
+</View>
+```
+
 ## 会话
 
 | 成员 | 含义 |
@@ -216,6 +242,8 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `pasteHTML(html)`、`pasteText(text)` | 像粘贴一样把 HTML 或纯文本放到选区处；返回是否粘贴了内容 |
 | `getJSON()`、`getHTML()`、`getMarkdown()`、`getText()`、`textBetween(from?, to?, separator?)` | 某种格式的文档 |
 | `dispatch(tr)` | 应用以 JSON 给出的事务（其步骤基于当前文档） |
+| `setSearch(search)`、`searchResult`、`clearSearch()` | 查找和替换：查询、结果和停止查找（[查找和替换](#查找和替换)） |
+| `findNext()`、`findPrevious()`、`replace(text)`、`replaceAll(text)` | 在匹配之间移动并替换它们 |
 | `on(event, listener)` | 每次发生 `event` 后，在 JS 的下一轮以它的数据调用 `listener`：`revision`（`{ revision }`，每次修改之后，无论来自何处）、`update`、`selectionUpdate`、`transaction`、`focus`、`blur`、`delete`。返回一个停止监听的函数；在组件渲染期间添加的监听器随组件一起停止 |
 | `focus()`、`blur()` | 把键盘焦点移到显示编辑器的视图，或从中移开 |
 
