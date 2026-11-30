@@ -4,6 +4,29 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 9 7950X, release, against
+`0a68d7456`): a Rust element's static styles lower once into the rules the core keeps by those styles
+(`Components::lowered`), but a style's hash took the value of only 9 of the 65 kinds (`PropertyValue::hash`): not
+lengths, font sizes, line heights or keywords. Elements whose styles differ only there, as a chart's bars or a table's
+measured columns do, all hashed alike, so each lookup compared the style with every one cached before it (up to
+4,096). Every kind now hashes its value: floats as `OrderedFloat`s, taffy's lengths by the bits they compare by, lists
+by their length. `bench_bars_of_their_own_widths` (`core/tests.rs`, the best of five mounts of `n` views each
+`w(px(1 + i))`, the first commit included):
+
+| Bars | Before | After |
+|---:|---:|---:|
+| 250 | 0.64 ms | 0.31 ms |
+| 1,000 | 6.5 ms | 1.4 ms |
+| 2,000 | 24.4 ms | 2.8 ms |
+| 4,000 | 96.3 ms | 5.8 ms |
+
+The table alone, 4,096 styles `w(px(i))` in an `FxHashMap` (the best of five): inserting them took 45.4 ms and now
+0.32 ms, looking each up 45.3 ms and now 0.04 ms; styles that differ in opacity, a value hashed before, take 0.33 /
+0.04 ms with both versions. `styles_that_differ_in_a_value_hash_apart` (`element/style.rs`) keeps lengths and
+keywords hashing apart. The counter control (eight presses of `+1`, fifteen alternating debug runs), whose TSX styles
+never reach the hash, keeps 9 commits, 148 ops, 128 mount items and 30 nodes; its summed commit times overlap (median
+1,806 / 1,892 µs, ranges 1,734–1,920 / 1,734–1,972 µs).
+
 Overlay watches compared in one pass (`core/overlay.rs`, 2026-11-29, Linux x86_64, Ryzen 9 7950X, against
 `7e3cf5479`): every commit tells which nodes start and stop listening for the overlays (`Core::rewatch`), and on a
 desktop that list holds the anchor of every hint in the view, one per link of a `TextView` or a `Link`. Each node of
