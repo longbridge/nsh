@@ -928,6 +928,7 @@ covers [props] Menu.backdropStyle
 covers [props] Menu.trigger
 covers [events] Menu.onOpenChange
 covers [props] MenuItem.closeOnSelect
+covers [props] MenuItem.destructive
 covers [events] MenuItem.onSelect
 covers [props] Submenu.trigger
 covers [props] Submenu.open
@@ -1132,6 +1133,11 @@ noprop id:plain accessibilityDescription
 # A plain item stays a menuitem with no checked state.
 prop id:plain role menuitem
 prop id:plain accessibilityState {}
+# `destructive`: its `data-destructive:` classes apply, a plain item's do
+# not; it stays a menuitem for screen readers.
+style id:delete backgroundColor #444444ff
+nostyle id:plain backgroundColor
+prop id:delete role menuitem
 # Choosing a radio closes the menu (`closeOnSelect` defaults to true).
 tap text:SizeItem
 expect Sort: size

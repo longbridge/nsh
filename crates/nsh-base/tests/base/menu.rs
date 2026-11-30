@@ -375,6 +375,69 @@ fn toggling_one_item_sends_only_what_it_shows() {
     );
 }
 
+/// The color an item's `data-destructive:` class gives it.
+const DESTRUCTIVE: u32 = 0x0101_01ff;
+
+/// An Edit menu: Rename, and Delete marked `destructive` while the app
+/// says so. Both items carry the same `data-destructive:` class; a third
+/// item, which keeps the menu open, turns Delete's flag off and on.
+#[component]
+fn EditMenu() -> impl IntoElement {
+    let destructive = signal(true);
+    let item = move |label: &'static str, test_id: &'static str, on: bool| {
+        menu_item()
+            .accessibility_label(label)
+            .destructive(move || on && destructive.get())
+            .app_class(Some(SharedString::from("data-destructive:bg-[#010101]")))
+            .child(view().test_id(test_id).child(text(label)))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("edit")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Edit")),
+                )
+                .child(item("Rename", "rename", false))
+                .child(item("Delete", "delete", true))
+                .child(
+                    menu_item()
+                        .accessibility_label("Toggle")
+                        .close_on_select(false)
+                        .on_select(move || destructive.set(!destructive.get_untracked()))
+                        .child(text("Toggle")),
+                ),
+        )
+        .child(text(move || format!("destructive:{}", destructive.get())))
+}
+
+#[test]
+fn a_destructive_item_takes_its_data_destructive_classes() {
+    let mut app = start_with(nsh_testing::windowed_root::<EditMenu>());
+    app.app.press("id:edit").unwrap();
+    app.app.wait_for("Delete").unwrap();
+    assert_eq!(app.background(app.around("delete")), Some(DESTRUCTIVE));
+    assert_ne!(
+        app.background(app.around("rename")),
+        Some(DESTRUCTIVE),
+        "a plain item has no data-destructive"
+    );
+    assert_eq!(
+        app.app.screen().count("role:menuitem"),
+        Ok(3),
+        "still a menu item to screen readers"
+    );
+    // The app turns the flag off: the item loses the class.
+    app.app.press("text:Toggle").unwrap();
+    app.app.wait_for("text:destructive:false").unwrap();
+    assert_ne!(app.background(app.around("delete")), Some(DESTRUCTIVE));
+}
+
 /// A File menu whose first item is disabled: New (disabled), Open, Save,
 /// Quit. The text says the item chosen last.
 #[component]
