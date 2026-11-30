@@ -3382,9 +3382,10 @@ mod tests {
             &buffer,
             &[(9, false, 10.0), (0, false, 0.0), (0, true, f32::NAN)],
         );
+        // Index, line, above: line 9 is the last line, 1.
         assert_eq!(
             block_lines(&map),
-            vec![(0, 0, false), (1, 0, true), (2, 1, false)]
+            vec![(0, 1, false), (1, 0, false), (2, 0, true)]
         );
         assert_eq!(placed(&map), vec![(0, 40.0, 10.0)]);
         assert_eq!(map.rows_height(), px(50.0));
