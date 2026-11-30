@@ -739,8 +739,8 @@ password required right after sleep) to run tests that way.
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;
   in-process fallback screenshots (`renderInContext:` and `cacheDisplayInRect:`) do not.
-- **Inputs**: content types / autofill, keyboard types, autocapitalization, letter spacing; input accessory views are
-  never shown (there is no software keyboard); `keyboardShouldPersistTaps` is ignored.
+- **Inputs**: content types / autofill, keyboard types, autocapitalization; input accessory views are never shown
+  (there is no software keyboard); `keyboardShouldPersistTaps` is ignored.
 - **Accessibility**: `accessibilityActions`.
 - **No desktop equivalent**: the status bar, haptics; the safe area and keyboard height are 0.
 - **Signing**: the development host and packaged apps are signed ad hoc unless given a signing identity: both
