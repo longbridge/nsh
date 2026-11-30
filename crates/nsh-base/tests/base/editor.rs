@@ -1290,6 +1290,69 @@ fn a_block_holds_the_apps_content_between_two_lines() {
     see(&mut app, "Sel 1:1");
 }
 
+/// A block the app moves to another line keeps its content (moved, not
+/// rendered again); a block the app changes otherwise is rendered again.
+#[test]
+fn a_moved_block_keeps_its_content() {
+    use nsh_base::editor::EditorBlock;
+
+    #[component]
+    fn Moved() -> impl IntoElement {
+        let renders = signal(0u32);
+        let block = signal(EditorBlock::new("figure", 0, px(40.0)));
+        view()
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(300.0)).child(
+                    editor()
+                        .default_value("alpha\nbeta\ngamma")
+                        .line_height(px(20.0))
+                        .blocks(move || vec![block.get()])
+                        .render_block(move |b: &EditorBlock| {
+                            renders.update(|n| *n += 1);
+                            view()
+                                .test_id("figure")
+                                .size_full()
+                                .child(text(format!("Figure {}", b.id)))
+                        })
+                        .size_full(),
+                ),
+            )
+            .child(
+                view()
+                    .test_id("move")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || block.update(|b| b.line = 1)),
+            )
+            .child(
+                view()
+                    .test_id("grow")
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .on_press(move || block.update(|b| b.height = px(60.0))),
+            )
+            .child(text(move || format!("Renders {}", renders.get())))
+            .child(text(move || format!("Line {}", block.get().line)))
+    }
+
+    let mut app = start_component::<Moved>("Figure figure");
+    let top = |app: &Headless, selector: &str| {
+        let layout = app.screen().layout(selector).unwrap();
+        layout.expect(selector).bounds.origin.y.0
+    };
+    see(&mut app, "Renders 1");
+    let first = app.screen().id("id:figure").unwrap();
+    // Below line 1 now: moved, the same content.
+    app.press("id:move").unwrap();
+    see(&mut app, "Line 1");
+    assert_eq!(top(&app, "id:figure") - top(&app, "text:alpha"), 40.0);
+    assert!(app.shows("Renders 1"));
+    assert_eq!(app.screen().id("id:figure"), Ok(first));
+    // Taller: rendered again.
+    app.press("id:grow").unwrap();
+    see(&mut app, "Renders 2");
+}
+
 /// A text color as a Rust app types it (`StyleRefinement`), not as
 /// declarations.
 fn typed_color(color: u32) -> nsh_core::element::Style {

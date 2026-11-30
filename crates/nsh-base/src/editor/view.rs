@@ -20,7 +20,7 @@ use nsh_core::{
 };
 
 use super::{
-    EditorDecoration, EditorDiagnosticSeverity, EditorPart, EditorProps,
+    EditorBlock, EditorDecoration, EditorDiagnosticSeverity, EditorPart, EditorProps,
     controller::Ed,
     state::{
         GutterMark, GutterPlace, RowContent, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
@@ -1025,8 +1025,13 @@ fn blocks(ed: Ed) -> impl IntoElement {
             move |b, _| {
                 let id = b.with_untracked(|b| b.block.id.clone());
                 // Rendered again only when the app changes the block, not
-                // as it moves.
-                let block = computed(move || b.with(|b| b.block.clone()));
+                // as it moves: its line left out (text typed above it).
+                let content = computed(move || {
+                    b.with(|b| EditorBlock {
+                        line: 0,
+                        ..b.block.clone()
+                    })
+                });
                 view()
                     .absolute()
                     .left_0()
@@ -1036,8 +1041,10 @@ fn blocks(ed: Ed) -> impl IntoElement {
                     .overflow_hidden()
                     .cursor(Cursor::Default)
                     .child(dynamic(move || {
+                        content.with(|_| ());
                         let render = props.render_block.get()?;
-                        Some(render.render(id.clone(), block.get()).absolute().inset_0())
+                        let block = b.with_untracked(|b| b.block.clone());
+                        Some(render.render(id.clone(), block).absolute().inset_0())
                     }))
             },
         ))
