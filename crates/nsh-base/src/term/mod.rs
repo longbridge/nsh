@@ -412,7 +412,7 @@ impl Term {
             for (keys, bytes) in keys::bindings(apple_keys()) {
                 let term = term.clone();
                 on_key_with(
-                    keys,
+                    &keys,
                     KeyOptions {
                         when: nsh_core::keymap::When::Always,
                         repeat: true,
