@@ -415,6 +415,7 @@ impl Mounter {
             }
             MountItem::Delete { id } => {
                 crate::file_drop::deleted(surface, *id);
+                crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
                     crate::access::deleted(&view);
                     crate::text_input::deleted(&view);

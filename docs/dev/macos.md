@@ -34,6 +34,8 @@ NSH_MASK_CORNERS_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- 
 NSH_NAVIGATION_UNMOUNT_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Nested hover/popover cursor tracking checks:
 NSH_HOVER_CURSOR_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
+# A deleted view is forgotten by hover and gesture tracking (tests/native/deleted_tracking.rs, needs dev):
+NSH_DELETED_TRACKING_CHECK_ONLY=1 cargo test -p nsh-platform-macos --features dev --test native -- --ignored
 # One app's tray removal leaves the tray another app took over (tests/native/tray_owner.rs):
 NSH_TRAY_OWNER_CHECK_ONLY=1 cargo test -p nsh-platform-macos --test native -- --ignored
 # Mounting rows that are not virtualized, measured alone (tests/native/mount.rs):
@@ -153,6 +155,8 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   a removal animation runs first): a deleted scroll view's refresh spinner stops turning, as the core never ends a
   deleted view's refresh, so its frame callback ends with the motion it has left and the view is freed
   (`release_later`) and the display link can rest (`tests/native/deleted_scroll.rs`, `NSH_DELETED_SCROLL_CHECK_ONLY=1`).
+  Its hover and gesture tracking ends with it too (`input::deleted`: the tables are keyed by node id, which the core never
+  updates after a delete; `tests/native/deleted_tracking.rs`, `NSH_DELETED_TRACKING_CHECK_ONLY=1` with `--features dev`).
 - **Web views and videos are views among the others**, so window composition needs no surfaces of its own (unlike
   Windows' child windows): a `WKWebView` is a layer-backed subview of its node's view, and the layer WebKit's process
   draws into is composited by Core Animation with the rest. What is above it in the view tree draws over it (later

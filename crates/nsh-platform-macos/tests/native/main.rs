@@ -20,6 +20,8 @@ mod canvas_tiles;
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod deleted_scroll;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod deleted_tracking;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
@@ -257,6 +259,11 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
+            } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("deleted_tracking needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -349,6 +356,8 @@ fn main() {
                 scaled_input::run();
                 zoom::run();
                 deleted_scroll::run();
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 scroll_indicator_layout::run();
