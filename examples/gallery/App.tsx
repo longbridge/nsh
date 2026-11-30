@@ -22,7 +22,7 @@ import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
-import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
+import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
 // Loaded once, ahead of the first press: a sound plays within a frame then.
 loadSounds({
@@ -389,9 +389,9 @@ function SidebarRow(props: { demo: DemoEntry; focused: boolean; onLayout: (bound
   );
 }
 
-/** Hides or shows the desktop layout's sidebar: the content pane takes its
- * place at once, the sidebar slides away over it (or in, the pane making
- * room first), so no gap shows while it moves. */
+/** Hides or shows the desktop layout's sidebar: the sidebar stays where it
+ * is and the content pane slides over it (or off it, uncovering it), so no
+ * gap shows while it moves. */
 const toggleSidebar = () => sidebarOpen.set(!untracked(sidebarOpen));
 
 /** The button that hides and shows the sidebar: at the sidebar's top row,
@@ -555,14 +555,64 @@ function DemoList() {
 }
 
 /** The desktop layout's sidebar: the window's controls and the toggle, the
- * search, the demos by group, the app and its appearance. Its place in the
- * row changes at once (0 pt collapsed); the panel slides natively, over the
- * content pane. */
+ * search, the demos by group, the app and its appearance. It stays put at
+ * the window's start; hidden, the content pane covers it (`ContentPane`),
+ * whose edge is the line between them. */
 function Sidebar() {
-  // Hidden, it is past the window's edge at its start: the left, or the
-  // right while the demos run right to left.
-  const away = (right: boolean) => (right ? SIDEBAR : -SIDEBAR);
-  const slide = createAnimatedValue(untracked(sidebarOpen) ? 0 : away(untracked(rtl)));
+  return (
+    <View
+      style={{
+        position: "absolute",
+        top: 0,
+        bottom: 0,
+        start: 0,
+        width: SIDEBAR,
+        backgroundColor: colors.sidebar,
+      }}
+    >
+      {/* The sidebar's part of the window's title bar: it steps aside of the window's controls only where it meets them (at the left, so right to left the sidebar is clear of them). */}
+      <WindowTitleBar>
+        <View
+          style={
+            terminal
+              ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: TERMINAL_COLUMN, marginBottom: TERMINAL_ROW }
+              : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 16, paddingEnd: 10 }
+          }
+        >
+          {!terminal && <Logo size={22} />}
+          {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
+          <View style={{ flex: 1 }} />
+          <SidebarToggle />
+        </View>
+      </WindowTitleBar>
+      <Search />
+      <DemoList />
+      <View
+        style={[
+          { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: colors.sidebarBorder },
+          // The rule takes a whole row in the terminal: the rest of it is padding.
+          terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 48, gap: 10, paddingStart: 16, paddingEnd: 10 },
+        ]}
+      >
+        {/* Where NSH lives, for screenshots of the gallery. */}
+        <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.muted }}>nsh.dev</Text>
+        <SettingsMenu />
+      </View>
+    </View>
+  );
+}
+
+/** The desktop layout's content pane, over the sidebar's side of the window.
+ * Hiding the sidebar, the pane takes the whole window at once, still where
+ * it was, and slides over the sidebar; showing it, the pane slides off the
+ * sidebar and takes its place beside it once it gets there. The sidebar
+ * never moves. */
+function ContentPane(props: { children: JSX.Element }) {
+  // How far the pane is from the window's start while it covers the
+  // sidebar's place: rightwards, or leftwards right to left.
+  const beside = (right: boolean) => (right ? -SIDEBAR : SIDEBAR);
+  paneDocked.set(untracked(sidebarOpen));
+  const slide = createAnimatedValue(0);
   let first = true;
   let wasRtl = untracked(rtl);
   effect(() => {
@@ -575,55 +625,33 @@ function Sidebar() {
     // The direction changes the side, at once: only showing and hiding slide.
     if (flipped !== wasRtl) {
       wasRtl = flipped;
-      slide.set(open ? 0 : away(flipped));
+      slide.stop();
+      slide.set(0);
+      paneDocked.set(open);
       return;
     }
-    Animated.timing(slide, { toValue: open ? 0 : away(flipped), duration: 220, easing: Easing.out(Easing.cubic) }).start();
+    const timing = { duration: 220, easing: Easing.out(Easing.cubic) };
+    if (!open) {
+      // Docked, the pane takes the whole window, moved off by the sidebar's
+      // width so it stays where it was, then slides over the sidebar.
+      if (untracked(paneDocked)) {
+        paneDocked.set(false);
+        slide.set(beside(flipped));
+      }
+      Animated.timing(slide, { ...timing, toValue: 0 }).start();
+      return;
+    }
+    Animated.timing(slide, { ...timing, toValue: beside(flipped) }).start(({ finished }) => {
+      if (!finished || !untracked(sidebarOpen)) return;
+      paneDocked.set(true);
+      slide.set(0);
+    });
   });
   return (
-    <View style={{ width: sidebarOpen() ? SIDEBAR : 0, flexShrink: 0, zIndex: 1 }}>
-      <View
-        style={{
-          position: "absolute",
-          top: 0,
-          bottom: 0,
-          start: 0,
-          width: SIDEBAR,
-          translate: [slide, 0],
-          backgroundColor: colors.sidebar,
-          borderEndWidth: 1,
-          borderEndColor: colors.sidebarBorder,
-        }}
-      >
-        {/* The sidebar's part of the window's title bar: it steps aside of the window's controls only where it meets them (at the left, so right to left the sidebar is clear of them). */}
-        <WindowTitleBar>
-          <View
-            style={
-              terminal
-                ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", paddingHorizontal: TERMINAL_COLUMN, marginBottom: TERMINAL_ROW }
-                : { flex: 1, height: 44, flexDirection: "row", alignItems: "center", paddingStart: 16, paddingEnd: 10 }
-            }
-          >
-            {!terminal && <Logo size={22} />}
-            {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
-            <View style={{ flex: 1 }} />
-            <SidebarToggle />
-          </View>
-        </WindowTitleBar>
-        <Search />
-        <DemoList />
-        <View
-          style={[
-            { flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: colors.sidebarBorder },
-            // The rule takes a whole row in the terminal: the rest of it is padding.
-            terminal ? { gap: TERMINAL_GAP, paddingTop: TERMINAL_ROW - 1, paddingHorizontal: TERMINAL_COLUMN } : { height: 48, gap: 10, paddingStart: 16, paddingEnd: 10 },
-          ]}
-        >
-          {/* Where NSH lives, for screenshots of the gallery. */}
-          <Text style={{ flex: 1, numberOfLines: 1, fontSize: 13, fontWeight: "500", color: colors.muted }}>nsh.dev</Text>
-          <SettingsMenu />
-        </View>
-      </View>
+    <View style={{ flex: 1, marginStart: paneDocked() ? SIDEBAR : 0, translate: [slide, 0], backgroundColor: colors.background }}>
+      {props.children}
+      {/* The line between the sidebar and the pane, just outside the pane's start: it moves with the pane, and off the window with it once the sidebar is covered. */}
+      <View style={{ position: "absolute", top: 0, bottom: 0, start: -1, width: 1, backgroundColor: colors.sidebarBorder }} />
     </View>
   );
 }
@@ -739,8 +767,10 @@ function DemoPane() {
               : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() ? 32 : 12, paddingEnd: 16 }
           }
         >
+          {/* While the sidebar is hidden, its top row's logo and toggle come here. */}
           <If when={!sidebarOpen()}>
-            <View style={{ marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
+              {!terminal && <Logo size={22} />}
               <SidebarToggle />
             </View>
           </If>
@@ -779,19 +809,21 @@ function Desktop() {
   const panes = (
     <View style={{ flex: 1, flexDirection: "row", backgroundColor: colors.background, direction: demoDirection() }}>
       <Sidebar />
-      <NavStack state={nav} style={{ flex: 1 }}>
-        {(route) => {
-          if (route.name !== "page") {
-            return (
-              <NavPage headerVisible={false}>
-                <DemoPane />
-              </NavPage>
-            );
-          }
-          const Page = route.page;
-          return <Page />;
-        }}
-      </NavStack>
+      <ContentPane>
+        <NavStack state={nav} style={{ flex: 1 }}>
+          {(route) => {
+            if (route.name !== "page") {
+              return (
+                <NavPage headerVisible={false}>
+                  <DemoPane />
+                </NavPage>
+              );
+            }
+            const Page = route.page;
+            return <Page />;
+          }}
+        </NavStack>
+      </ContentPane>
     </View>
   );
   if (!terminal) return panes;
