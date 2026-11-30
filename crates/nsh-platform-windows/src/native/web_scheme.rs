@@ -40,6 +40,9 @@
 //! document starts loading in it (`ContentLoading`: the old document is
 //! gone; only the requests made before its navigation started, so none of
 //! the new document's) and when it goes (dropping its [`SchemeServer`]).
+//! A request names no document, so one the old page makes while the
+//! navigation is under way is cancelled only with the next document or the
+//! web view, never with a new page's request by mistake.
 //!
 //! An answer is an HTTP 200 response with its `Content-Type`,
 //! `Content-Length` and `Access-Control-Allow-Origin: *` headers, whose
@@ -298,7 +301,11 @@ pub(super) fn serve(
     // The first request id after the last navigation started: the
     // requests before it are the old page's. Cancelling only those when the
     // new document loads keeps the new one's, should any come before
-    // WebView2 reports it.
+    // WebView2 reports it. A request carries no document of its own
+    // (`WebResourceRequested` names none), so one the old page makes while
+    // the navigation is under way is not told apart from the new page's:
+    // it stays until it is answered, the next document loads or the web
+    // view goes, rather than risk failing a request the new page needs.
     let started = Rc::new(Cell::new(0));
     let starting = NavigationStartingEventHandler::create(Box::new({
         let started = started.clone();
@@ -491,7 +498,9 @@ impl ISequentialStream_Impl for BytesStream_Impl {
         unsafe {
             std::ptr::copy_nonoverlapping(self.bytes[start..].as_ptr(), pv.cast(), count);
         }
-        *position = (start + count) as u64;
+        // Only what was read moves it: past the end it stays where a seek
+        // put it.
+        *position += count as u64;
         if !pcbread.is_null() {
             // SAFETY: the caller's out value, when it passes one.
             unsafe { *pcbread = count as u32 };
@@ -700,13 +709,16 @@ mod tests {
                 .ok()
                 .unwrap();
             assert_eq!((read, &buf[..5]), (5, &b"world"[..]));
-            // Past the end: nothing to read.
+            // Past the end: nothing to read, and the position stays where
+            // the seek put it.
             stream.Seek(100, STREAM_SEEK_SET, None).unwrap();
             assert_eq!(
                 stream.Read(buf.as_mut_ptr().cast(), 8, Some(&mut read)),
                 S_OK
             );
             assert_eq!(read, 0);
+            stream.Seek(-95, STREAM_SEEK_CUR, Some(&mut at)).unwrap();
+            assert_eq!(at, 5);
 
             let mut stat = STATSTG::default();
             stream
