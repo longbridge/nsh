@@ -50085,9 +50085,14 @@ mod terminal_layout {
         assert_eq!(frame_of(&batch, 15).map(|f| f.origin.x), Some(Points(16.0)));
     }
 
-    #[test]
-    fn a_popup_trigger_shown_as_its_chevron_is_one_column() {
-        let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
+    /// An icon-only popup trigger padded each side (`Merge options`), with
+    /// `beside` after it in its row, `gap` apart.
+    fn icon_popup_trigger(beside: Option<&str>, gap: f32) -> MountBatch {
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[("flexDirection", V::Str("row")), ("gap", V::Number(gap))],
+        );
         ops.extend(pressable(
             3,
             2,
@@ -50108,12 +50113,42 @@ mod terminal_layout {
             3,
             &[("width", V::Number(16.0)), ("height", V::Number(16.0))],
         ));
-        let batch = laid_out(ops);
-        // `▾` in place of its label, with its padding's column each side.
+        if let Some(beside) = beside {
+            ops.extend(text(5, 2, beside));
+        }
+        laid_out(ops)
+    }
+
+    #[test]
+    fn a_popup_trigger_flush_against_words_is_one_column_of_its_arrow() {
+        // A split button's other half: the words beside it say what it
+        // opens, so it shows `▾` in place of its label, with its padding's
+        // column each side.
+        let batch = icon_popup_trigger(Some("Merge"), 0.0);
         assert_eq!(
             frame_of(&batch, 3).map(|f| f.size.width),
             Some(Points(24.0))
         );
+        let style = view_style_of(&batch, 3).unwrap();
+        assert!(style.shows_label && style.label_arrow_only);
+    }
+
+    #[test]
+    fn a_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+        // Alone, or apart from the words in its row (a toolbar's), only
+        // its name says what it opens: `Merge options ▾`, 15 columns, and
+        // its padding's column each side.
+        for batch in [
+            icon_popup_trigger(None, 0.0),
+            icon_popup_trigger(Some("Merge"), 8.0),
+        ] {
+            assert_eq!(
+                frame_of(&batch, 3).map(|f| f.size.width),
+                Some(Points(17.0 * 8.0))
+            );
+            let style = view_style_of(&batch, 3).unwrap();
+            assert!(style.shows_label && !style.label_arrow_only);
+        }
     }
 
     #[test]
