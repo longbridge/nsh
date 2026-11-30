@@ -89,6 +89,9 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// `autoFocus` was asked for while the view had no window, where UIKit
+    /// answers `false` to `becomeFirstResponder`: taken once it is in one.
+    focus_when_shown: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -115,6 +118,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_when_shown: Cell::new(false),
         }
     }
 }
@@ -269,6 +273,13 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
         }
     }
 );
@@ -525,6 +536,13 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
         }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
+        }
     }
 );
 
@@ -756,6 +774,32 @@ fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
+/// `becomeFirstResponder` for a view that has no window yet, and that answer
+/// used to be dropped: an input mounted together with the container it arrives
+/// in (a field made with the panel it sits in) got no keyboard at all, and
+/// nothing tried again, since configuration runs once. What UIKit refuses is
+/// kept on the input and taken in `didMoveToWindow`.
+fn auto_focus_now(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    } else {
+        ivars.focus_when_shown.set(true);
+    }
+}
+
+/// Takes a focus UIKit refused while the input had no window, now that it has
+/// one (`didMoveToWindow`).
+fn take_owed_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.focus_when_shown.get() && view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    }
 }
 
 /// What a component's edit menu offers of `action`, while it has one open
@@ -1416,7 +1460,7 @@ impl Input {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            auto_focus_now(self.editor_view());
         }
     }
 
