@@ -349,13 +349,14 @@ Write the URLs as `scheme://host/path` (`app-image://img/42`): every platform ha
 wrote them. Windows reads a scheme's URLs as it reads `https` ones, so that pages can `fetch` them, and there
 `app-image:42` reaches the handler as `app-image://42/`, its first segment a host in lower case.
 
-On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's
-web views register theirs together, and a scheme that a web view made later brings fails, with a warning in the
-log. An app that serves several schemes gives them to the web views it shows first. A failed request answers HTTP
-404 there (the image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML
-without a base URL can load the scheme's images and style sheets but cannot `fetch` it or read it with
-`XMLHttpRequest`, since WebView2 lets no request with an `Origin` header through from that page's opaque origin; give
-such a page a base URL when its scripts read the scheme.
+On Windows, WebView2 registers schemes once for all of the app's web views, when the first ones are made: a page's web
+views register theirs together, and a scheme that a web view made later brings is not registered, with a warning in
+the log: pages still load its URLs as images, but cannot `fetch` them or read them with `XMLHttpRequest`. An app that
+serves several schemes gives them to the web views it shows first. A failed request answers HTTP 404 there (the
+image's `error` event; `fetch` resolves with a response that is not `ok`), and a page loaded from HTML without a base
+URL can load the scheme's images but cannot `fetch` it or read it with `XMLHttpRequest`, since WebView2 lets no
+request with an `Origin` header through from that page's opaque origin; give such a page a base URL when its scripts
+read the scheme.
 
 ### Signed-in pages: request headers
 

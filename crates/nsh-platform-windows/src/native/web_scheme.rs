@@ -12,13 +12,15 @@
 //! ([`fix`]). The views of one mount get their props before any of them
 //! starts the environment (they start on the next frame), so a page's web
 //! views register together. A scheme first asked for once the environment is
-//! made is not registered: a warning says so, and its URLs fail.
+//! made is not registered, and a warning says so: its web view's filter
+//! still gets the requests of images (tested on Windows 11, from `https`
+//! pages too, its URLs as written), but `fetch` and XHR never reach it.
 //!
 //! Each scheme is registered with an authority, as secure and with every
 //! origin allowed (`HasAuthorityComponent`, `TreatAsSecure`,
 //! `AllowedOrigins` `*`). Without an authority WebView2 gives the scheme's
 //! URLs an opaque origin and `TreatAsSecure` does nothing: pages can load
-//! them as images and style sheets but never `fetch` them, and `https`
+//! them as images but never `fetch` them, and `https`
 //! pages cannot read them at all (mixed content). With one, its URLs are
 //! read like `https` ones, from pages of any origin but an opaque one
 //! (HTML without a base URL), whose requests WebView2 never lets through.
@@ -144,7 +146,7 @@ pub(super) fn want(folder: &str, schemes: &[WebUrlScheme]) {
     for scheme in late {
         log::warn!(
             target: "js",
-            "web view: WebView2 registers the URL schemes of the web views made before its first page; `{scheme}:` came later, and its URLs fail"
+            "web view: WebView2 registers the URL schemes of the app's first web views; `{scheme}:` came later, so pages load its URLs only as images, not with fetch or XMLHttpRequest"
         );
     }
 }

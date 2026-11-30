@@ -483,8 +483,9 @@ measured and are not used: they bring back that latency (48 ms) for the same fra
   document's request: other requests (images, scripts, links) go to the network, and `http(s)` base URLs are the ones
   WebView2 lets the app answer. The URL schemes the app serves are registered once per browser process (WebView2
   requires every environment of a profile folder to have the same registrations): a scheme first asked for after the
-  app's first web view was made fails, with a warning; a failed request answers 404 rather than a network error; a
-  page with an opaque origin (HTML without a base URL) can load them as images and style sheets but not with `fetch`
+  app's first web view was made is not registered (with a warning): pages still load its URLs as images, but `fetch`
+  and XHR never reach the handler; a failed request answers 404 rather than a network error; a
+  page with an opaque origin (HTML without a base URL) can load them as images but not with `fetch`
   or XHR (WebView2 refuses such cross-origin requests); and since the schemes are registered with an authority,
   `scheme:name/rest` reaches the handler as `scheme://name/rest` (the first segment a host in lower case), so the
   portable form is `scheme://host/path`. A new window (`target="_blank"`, `window.open`) opens nothing, as on the other
