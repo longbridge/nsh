@@ -334,7 +334,10 @@ fn a_task_checkbox_toggles_checked() {
 
     // With one, a done item's box holds the mark, and an open one's none.
     let mut app = start_features_with(doc, true, Some("text-primary".into()));
-    assert!(!app.shows("\u{2713}"), "no mark while the item is open");
+    assert!(
+        !app.shows("\u{2713}"),
+        "no mark while the item is open"
+    );
     app.press("role:checkbox").unwrap();
     see_json(&mut app, "\"checked\":true");
     app.wait_for("text:\u{2713}").unwrap();
