@@ -156,35 +156,49 @@ export function dialogText(): TextStyle {
 }
 
 /**
- * A toast (`nsh/base`'s `Toast`'s `style`): a row 12 points apart on the
- * raised fill and finish with the border's edge. With a pointer, a card
- * of 10-point corners (`radius.inset`) and 12 by 14 points of padding; on
- * a touch screen, a banner across the width under the status bar, as the
- * system's are: the card's corners (`radius.card`), 14 by 16 points of
- * padding and a menu's soft shadow (`finish.menu`). Its title takes `toastTitle`, its description `toastText`.
+ * A toast (`nsh/base`'s `Toast`'s `style`): a row 12 points apart. With a
+ * pointer, a card of 10-point corners (`radius.inset`), 12 by 14 points
+ * of padding, on the raised fill and finish with the border's edge. On a
+ * touch screen, a capsule across the width above the bottom edge: fully
+ * round ends, 14 by 20 points of padding, the light glass of a bar
+ * (`finish.glass`, blurred behind) and a floating surface's soft shadow
+ * (`finish.menu`) to stand off the content it covers. Its title takes
+ * `toastTitle`, its description `toastText`.
  */
 export function toastLook(): ViewStyle {
+  if (pointer) {
+    return {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 12,
+      paddingVertical: 12,
+      paddingHorizontal: 14,
+      borderRadius: radius.inset,
+      borderCurve: "continuous",
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.raised,
+      ...finish.raised,
+    };
+  }
   return {
     flexDirection: "row",
     alignItems: "center",
     gap: 12,
-    paddingVertical: pointer ? 12 : 14,
-    paddingHorizontal: pointer ? 14 : 16,
-    borderRadius: pointer ? radius.inset : radius.card,
+    minHeight: 56,
+    paddingVertical: 14,
+    paddingHorizontal: 20,
+    borderRadius: 999,
     borderCurve: "continuous",
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.raised,
-    ...finish.raised,
-    // A banner floats over the page's content, so it casts a floating
-    // surface's soft shadow (a menu's) to stand off what it covers.
-    ...(pointer ? {} : { boxShadow: finish.menu.boxShadow }),
+    ...finish.glass,
+    boxShadow: `${finish.glass.boxShadow}, ${finish.menu.boxShadow}`,
   };
 }
 
-/** A toast's title: 14 points semibold with a pointer, 15 on a touch screen. */
+/** A toast's title: 14 points semibold with a pointer, 16 on a touch screen. */
 export function toastTitle(): TextStyle {
-  return { fontSize: pointer ? 14 : 15, fontWeight: "600", color: colors.text };
+  return { fontSize: pointer ? 14 : 16, fontWeight: "600", color: colors.text };
 }
 
 /** A toast's description: 13 points with a pointer, 14 on a touch screen, muted, its figures tabular. */
@@ -193,20 +207,24 @@ export function toastText(): TextStyle {
 }
 
 /** The size of a toast's action: 28 points tall with a pointer, 10 points
- * of padding at its sides; `small` on a touch screen (36, a hit slop
- * making 44), so the toast stays a compact row. */
-const toastAction: ButtonLookOptions = pointer ? { style: { paddingHorizontal: 10 } } : { size: "small" };
+ * of padding at its sides; on a touch screen `small` (36, a hit slop
+ * making 44) with no fill, so the capsule ends in its label alone. */
+const toastAction: ButtonLookOptions = pointer ? { style: { paddingHorizontal: 10 } } : { size: "small", style: { paddingHorizontal: 4 } };
 
 /** A toast's action (an Undo, a Retry), spread on a `Button` or a pressable
- * view: the main action's citrus button (`buttonLook("primary")`). Its
- * label takes `toastActionLabel`. */
+ * view: with a pointer the main action's citrus button
+ * (`buttonLook("primary")`); on a touch screen a bare label in the info
+ * tone at the capsule's end (`buttonLook("ghost")`). Its label takes
+ * `toastActionLabel`. */
 export function toastActionLook() {
-  return buttonLook("primary", toastAction);
+  return buttonLook(pointer ? "primary" : "ghost", toastAction);
 }
 
-/** The label of a `toastActionLook` (`buttonLabel("primary")`). */
+/** The label of a `toastActionLook`: the primary button's with a pointer,
+ * 16 points semibold in the info tone on a touch screen. */
 export function toastActionLabel(): TextStyle {
-  return buttonLabel("primary", toastAction);
+  if (pointer) return buttonLabel("primary", toastAction);
+  return { ...buttonLabel("ghost", toastAction), fontSize: 16, fontWeight: "600", color: colors.info };
 }
 
 /** A toast's close button (its cross): a circle 24 points across, bare

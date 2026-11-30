@@ -12,7 +12,7 @@ type Message = { id: number; from: string; subject: string };
  * its progress and becomes its result in place; an undo for what was just
  * done; a burst that stacks. With a pointer they come in from below in the
  * bottom right corner and a swipe right takes one away; on a touch screen
- * they drop in at the top, across the width, and a swipe up takes one
+ * they rise in above the bottom toolbar, across the width, and a swipe down takes one
  * away. They leave shrinking. A terminal shows one at a time on its bottom
  * row: a new one replaces the last, Escape or its × closes it.
  */
@@ -145,7 +145,7 @@ export function Toasts() {
               ? "Escape or its × closes the toast"
               : pointer
                 ? "The pointer on the stack spreads it and stops their time; swipe one away"
-                : "Touch the stack to spread it; swipe one up to dismiss it"
+                : "Touch the stack to spread it; swipe one down to dismiss it"
           }
         />
       </Card>
