@@ -432,7 +432,9 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dialog button { display: block; width: 100%; border: 0; border-top: 0.5px solid rgba(0,0,0,.2); background: none;
   font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #007aff; padding: 11px; cursor: default; }
 /* Dialogs on desktop browsers: the in-surface cards of the Linux and macOS backends. */
-.nsh-desktop .nsh-dialog-backdrop { background: rgba(0,0,0,.4); }
+/* A desktop alert sits over the window undimmed, as a macOS sheet does: its card's shadow sets it apart. */
+.nsh-desktop .nsh-dialog-backdrop { background: none; }
+.nsh-desktop .nsh-dialog-backdrop.nsh-sheet-backdrop { background: rgba(0,0,0,.4); }
 .nsh-desktop .nsh-dialog { width: min(340px, calc(100% - 64px)); border-radius: 12px; padding: 20px; text-align: left;
   background: #fff; color: #0a0a0a; border: 1px solid #e5e5e5; box-shadow: 0 10px 30px rgba(0,0,0,.25);
   font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }

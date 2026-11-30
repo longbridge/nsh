@@ -7,9 +7,10 @@
 //! windows: they stay with the surface when it is embedded in another
 //! GPUI app's window, never block the main loop (the engine and
 //! animations keep going), and look the same on every desktop. They follow
-//! the Windows backend's content dialogs: a rounded card over a dimmed
-//! backdrop, the text above a footer of buttons, the default action in the
-//! accent color; action sheets are cards at the bottom. The root keeps
+//! the Windows backend's content dialogs: a rounded card (the window behind
+//! an alert is not dimmed, as with a macOS sheet), the text above a footer
+//! of buttons, the default action in the accent color; action sheets are
+//! cards at the bottom over a dimmed backdrop. The root keeps
 //! them after its other hosted items ([`end_batch`]), so nothing mounted
 //! later covers them.
 //!
@@ -2679,7 +2680,11 @@ impl Hosted for DialogItem {
         let g = self.geometry(cx.window, size);
         let p = Palette::new(cx.dark);
         cx.push_opacity(opacity);
-        cx.fill_rect(rect(0.0, 0.0, size.0, size.1), [0.0; 4], p.scrim);
+        // An alert sits over the window undimmed, as a macOS sheet does:
+        // its card's shadow sets it apart. An action sheet dims it.
+        if self.sheet {
+            cx.fill_rect(rect(0.0, 0.0, size.0, size.1), [0.0; 4], p.scrim);
+        }
         for card in &g.cards {
             draw_shadow(cx, *card, RADIUS, 8.0, if cx.dark { 0.6 } else { 0.25 });
             fill_rounded(cx, *card, RADIUS, p.card);
