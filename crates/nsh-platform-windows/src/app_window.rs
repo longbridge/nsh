@@ -1104,7 +1104,7 @@ pub(crate) fn handle(
         WM_COMMAND | WM_DESTROY => Some(None),
         m if m >= WM_APP => {
             if m == crate::notifications::taskbar_button_created() {
-                crate::notifications::button_created(hwnd);
+                crate::notifications::reapply_badge(surface, hwnd);
             }
             Some(None)
         }

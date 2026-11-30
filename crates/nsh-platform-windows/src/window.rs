@@ -1385,7 +1385,7 @@ fn handle(
     // Registered, so not a constant to match on.
     if msg == crate::notifications::taskbar_button_created() {
         if data.top_level {
-            crate::notifications::button_created(hwnd);
+            crate::notifications::button_created(surface);
         }
         crate::shell::button_created(hwnd);
         return None;

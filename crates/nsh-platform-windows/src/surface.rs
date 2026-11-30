@@ -292,6 +292,8 @@ pub(crate) struct Surface {
     pub(crate) shortcuts: RefCell<Vec<ShortcutHandler>>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
+    /// The app's taskbar badge count, reapplied when its buttons are made anew.
+    pub(crate) notification_badge: Cell<u32>,
     /// The app's icon, an `.ico` file, for its own windows' title bars and
     /// taskbar buttons (a top-level app's [`AppOptions::icon`](crate::AppOptions::icon)).
     pub(crate) icon: RefCell<Option<std::path::PathBuf>>,
@@ -368,6 +370,7 @@ impl Surface {
             resize_late: Cell::new(false),
             shortcuts: RefCell::default(),
             windows: RefCell::default(),
+            notification_badge: Cell::new(0),
             icon: RefCell::default(),
             input_root: RefCell::default(),
             chrome: Default::default(),

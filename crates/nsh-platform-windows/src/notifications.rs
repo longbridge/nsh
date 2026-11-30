@@ -102,8 +102,6 @@ thread_local! {
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
     static PRESSES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// The count on the taskbar button, put back when the button is made anew.
-    static BADGE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Makes the process the app `id` ([`start`]) for an [`AppView`] that owns
@@ -158,9 +156,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
     });
     match command {
         NotificationCommand::SetBadge(count) => {
-            BADGE.set(*count);
+            surface.notification_badge.set(*count);
             for window in std::iter::once(root(surface)).chain(crate::app_window::hwnds(surface)) {
-                apply_badge(window);
+                apply_badge(window, *count);
             }
         }
         NotificationCommand::Permission { id, ask: _ } => {
@@ -207,10 +205,16 @@ pub(crate) fn taskbar_button_created() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) })
 }
 
-/// Puts the count back on the taskbar button just made.
-pub(crate) fn button_created(window: HWND) {
-    if BADGE.get() > 0 {
-        apply_badge(window);
+/// Puts the count back on the host's taskbar button just made.
+pub(crate) fn button_created(surface: &Surface) {
+    reapply_badge(surface, root(surface));
+}
+
+/// Restores the owning surface's badge on a newly made taskbar button.
+pub(crate) fn reapply_badge(surface: &Surface, window: HWND) {
+    let count = surface.notification_badge.get();
+    if count != 0 {
+        apply_badge(window, count);
     }
 }
 
@@ -561,18 +565,25 @@ fn root(surface: &Surface) -> HWND {
     unsafe { GetAncestor(surface.hwnd(), GA_ROOT) }
 }
 
-/// Shows [`BADGE`] on a window's taskbar button. If the button does not
-/// exist yet, [`button_created`] reapplies the badge when the shell makes it.
-fn apply_badge(window: HWND) {
+/// Shows the count on a window's taskbar button. If the button does not
+/// exist yet, [`reapply_badge`] restores the badge when the shell makes it.
+fn apply_badge(window: HWND, count: u32) {
     if window.is_invalid() {
         return;
     }
-    if let Err(err) = set_overlay(window, BADGE.get()) {
+    if let Err(err) = set_overlay(window, count) {
         log::debug!("notifications: no badge yet: {err}");
     }
 }
 
 fn set_overlay(window: HWND, count: u32) -> Result<()> {
+    // SAFETY: COM is initialized on the UI thread. Initialize the taskbar
+    // interface before allocating an icon so either failure returns safely.
+    let taskbar = unsafe {
+        let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+        taskbar.HrInit()?;
+        taskbar
+    };
     let label = badge_label(count);
     let icon = if count == 0 {
         HICON::default()
@@ -580,11 +591,9 @@ fn set_overlay(window: HWND, count: u32) -> Result<()> {
         badge_icon(&label, crate::window::dpi(window))?
     };
     let description = HSTRING::from(label.as_str());
-    // SAFETY: COM is initialized on the UI thread and the icon is valid; the
-    // taskbar copies it, so it is destroyed here.
+    // SAFETY: a valid icon (or null to clear). The taskbar copies the icon,
+    // so destroy it even if setting the overlay fails.
     unsafe {
-        let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
-        taskbar.HrInit()?;
         let set = taskbar.SetOverlayIcon(window, icon, &description);
         if !icon.is_invalid() {
             let _ = DestroyIcon(icon);
@@ -787,6 +796,21 @@ mod tests {
         assert_eq!(badge_label(7), "7");
         assert_eq!(badge_label(99), "99");
         assert_eq!(badge_label(100), "99+");
+    }
+
+    #[test]
+    fn setting_a_badge_leaves_other_surfaces_unchanged() {
+        let first = Surface::new(nsh_engine::Environment::default());
+        let second = Surface::new(nsh_engine::Environment::default());
+
+        command(&first, &NotificationCommand::SetBadge(2));
+        assert_eq!(first.notification_badge.get(), 2);
+        assert_eq!(second.notification_badge.get(), 0);
+
+        command(&second, &NotificationCommand::SetBadge(1));
+        command(&first, &NotificationCommand::SetBadge(0));
+        assert_eq!(first.notification_badge.get(), 0);
+        assert_eq!(second.notification_badge.get(), 1);
     }
 
     #[test]
