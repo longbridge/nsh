@@ -1445,7 +1445,18 @@ pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bo
         if s.props.window_control.is_some() && !s.props.accessibility.state.disabled {
             return true;
         }
-        if !s.events.contains(EventKind::Press) || s.props.accessibility.state.disabled {
+        if s.props.accessibility.state.disabled {
+            return false;
+        }
+        // An `activate` action takes the press, as it does on the other
+        // platforms.
+        let activate = s
+            .props
+            .accessibility
+            .actions
+            .iter()
+            .any(|action| &*action.name == "activate");
+        if !s.events.contains(EventKind::Press) && !activate {
             return false;
         }
     }
@@ -1456,11 +1467,15 @@ pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bo
 }
 
 /// `AXPress` from an accessibility client (VoiceOver's VO-Space, UI
-/// automation): presses a view [`takes_accessibility_press`] allows, as
-/// Return does when it has the keyboard focus. Returns whether it did.
+/// automation): performs a view's `activate` action, else presses a view
+/// [`takes_accessibility_press`] allows, as Return does when it has the
+/// keyboard focus. Returns whether it did.
 pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
     if !takes_accessibility_press(surface, view) {
         return false;
+    }
+    if crate::access::perform_named(view, "activate") {
+        return true;
     }
     // A view standing for a window button acts as that button.
     let control = view.state().props.window_control;
