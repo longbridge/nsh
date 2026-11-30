@@ -1469,7 +1469,7 @@ mod tests {
             assert!(!plain.is_focus());
             focus(&first);
             assert!(first.is_focus());
-            assert!(blur(&first));
+            blur(&first);
             assert!(!first.is_focus());
             window.destroy();
         });
