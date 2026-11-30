@@ -1850,4 +1850,29 @@ mod tests {
         c.caret_hidden = false;
         assert!(!is_sink(&c));
     }
+
+    /// An `autoFocus` asked for while the input had no window: UIKit answers
+    /// `false` to `becomeFirstResponder` for a view without one, and that
+    /// answer used to be dropped, since configuration runs once. The ask is
+    /// kept on the input and taken when it is in a window, which the keyboard
+    /// suite cannot show: a simulator with a hardware keyboard has UIKit take
+    /// the field itself.
+    #[test]
+    fn a_focus_asked_for_without_a_window_is_kept_until_the_view_has_one() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees it. (A `UIWindow` cannot be
+        // made here, and would check for the main thread.)
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let field = Field::new(mtm);
+
+        // No window holds it: the refusal is kept rather than dropped.
+        auto_focus_now(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+
+        // Still no window: the ask survives instead of being taken and lost.
+        take_owed_focus(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+    }
 }
