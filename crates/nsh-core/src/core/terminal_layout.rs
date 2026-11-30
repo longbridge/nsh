@@ -2241,13 +2241,19 @@ pub(crate) fn compute(
         }
     }
     tree.set_framed(outer_framed);
+    // From the padding box's origin to the children's ends, as Taffy's: a
+    // scroll container's trailing padding follows its content (CSS's
+    // scrollable overflow), which is what the core scrolls over.
+    let end = if role.scroll {
+        padding
+    } else {
+        Sides::default()
+    };
     let overflow = Rect {
         left: 0.0,
         top: 0.0,
-        // From the padding box's origin to the children's ends, as
-        // Taffy's (the core adds the trailing padding).
-        right: grid.x(padding.l + content.w),
-        bottom: grid.y(padding.t + content.h),
+        right: grid.x(padding.l + content.w + end.r),
+        bottom: grid.y(padding.t + content.h + end.b),
     };
     LayoutOutput::from_sizes(
         grid.size(size),
