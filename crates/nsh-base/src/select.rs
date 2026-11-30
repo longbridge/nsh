@@ -480,8 +480,10 @@ enum Opening {
 /// `clearButton`, each mark the middle of a slot three Cells wide that a
 /// press anywhere on takes ([`crate::terminal`]'s `trigger_marks` and
 /// `mark_slot`: muted, in the accent while focused, open or under the
-/// pointer). The app's `trigger` leaves those Cells free (three, six with
-/// the `×`). The list's rows are the items' titles from the
+/// pointer). The trigger is as wide as the select (the app's `trigger`
+/// too: a width the app gives the select reaches its band), and the app's
+/// `trigger` leaves those Cells free (three, six with the `×`). The list's
+/// rows are the items' titles from the
 /// row's start, with `✓` at the row's end while chosen, one full-width row
 /// each, which the terminal marks
 /// while highlighted (no `renderItem`, `renderGroup` or row classes there)
@@ -804,8 +806,13 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                 })
             };
             let chosen = computed(move || titles().is_some());
+            // The content takes the select's width, so the marks are at
+            // the end of a band as wide as the select, as on the desktops:
+            // the app's band across it (its holder a box of its own, a
+            // column the band stretches across), base's own text up to
+            // the marks' box.
             let content = match untracked(|| props.trigger.with(Option::is_some)) {
-                true => props.trigger.place(|t| t),
+                true => props.trigger.place(|t| t.flex_auto().min_w(px(0.0))),
                 false => text(move || {
                     titles()
                         .or_else(|| {
@@ -820,6 +827,8 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
                     move || !chosen.get(),
                     |s| s.text_color(tone_color(Tone::Muted)),
                 )
+                .flex_auto()
+                .min_w(px(0.0))
                 .into_element(),
             };
             // The marks over the band's end (`trigger_marks`): the clear
@@ -891,7 +900,6 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
         },
     );
     view()
-        .when(terminal, |v| v.flex_row())
         .child(trigger)
         .child(clear)
         .child(listbox::present(lb, anchor, width, parts, hooks))
