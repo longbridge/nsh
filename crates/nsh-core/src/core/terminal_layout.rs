@@ -101,7 +101,8 @@
 //!   are placed;
 //! - **scroll views** lay their content out unbounded along their axis;
 //! - **dividers** the user drags ([`Splitter`]: a `col-resize` or
-//!   `row-resize` cursor) are one Cell across their axis, never left out;
+//!   `row-resize` cursor) are one Cell across their axis, never left out,
+//!   and never shown as their accessibility label;
 //! - **screens and modals** fill what the core sizes them to, their
 //!   header's padding taken as given (the nearest row); a **native
 //!   component** takes its explicit size, where the platform draws a
@@ -839,7 +840,9 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
         boxes |= !tree.role(child).text && !bare(tree, child) && !hollow(tree, child);
     }
     let measures = count == 0 && tree.measures(node);
-    let labelled = role.label > 0 && icon_control(tree, node);
+    // A divider the user drags is its one Cell across, whatever it is
+    // named: its label would not fit in it.
+    let labelled = role.label > 0 && role.splitter == Splitter::No && icon_control(tree, node);
     let empty = !visible && !measures && !labelled;
     // An absolutely placed line of no width with a height (a chart's
     // anchor down the room around a tick): its height is the room its

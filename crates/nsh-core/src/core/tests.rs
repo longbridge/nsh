@@ -50524,6 +50524,70 @@ mod terminal_layout {
     }
 
     #[test]
+    fn a_labelled_resize_handle_is_a_divider_not_its_label() {
+        // A panel's resize handle pinned on its edge: an adjustable control
+        // with an accessibility label, holding only its grip (a small bar in
+        // an absolute strip). Its content is all left out, as an icon
+        // button's is, but it is a divider: one column, and the painter
+        // draws no label over it (one column would cut it to `…`).
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("width", V::Number(160.0)),
+                ("flexDirection", V::Str("row")),
+            ],
+        );
+        ops.extend(text(3, 2, "Sidebar"));
+        ops.extend(view(
+            5,
+            2,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("right", V::Number(-2.5)),
+                ("width", V::Number(6.0)),
+                ("cursor", V::Str("col-resize")),
+            ],
+        ));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Role(
+                crate::AccessibilityRole::Adjustable,
+            )),
+        });
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Label(Some("Resize the sidebar".into()))),
+        });
+        ops.extend(view(
+            6,
+            5,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("left", V::Number(1.5)),
+                ("width", V::Number(3.0)),
+                ("justifyContent", V::Str("center")),
+            ],
+        ));
+        ops.extend(view(
+            7,
+            6,
+            &[("width", V::Number(3.0)), ("height", V::Number(0.0))],
+        ));
+        let batch = laid_out(ops);
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.width), Some(Points(8.0)));
+        assert!(
+            view_style_of(&batch, 5).is_none_or(|s| !s.shows_label),
+            "{:?}",
+            view_style_of(&batch, 5)
+        );
+    }
+
+    #[test]
     fn a_flex_basis_is_a_panels_length_both_ways() {
         let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
         ops.extend(view(

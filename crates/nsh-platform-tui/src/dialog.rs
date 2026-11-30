@@ -390,10 +390,13 @@ impl Dialogs {
     }
 }
 
-/// Empties the Cells of `rect`: a popup's box over what is behind it.
+/// Empties the Cells of `rect`: a popup's box over what is behind it. A
+/// wide character behind its left edge that reaches into it is blanked,
+/// not left to cover its first Cell.
 pub(crate) fn clear(buffer: &mut Buffer, rect: Rect) {
     let rect = rect.intersection(buffer.area);
     for y in rect.y..rect.bottom() {
+        crate::render::blank_wide_glyph_before(buffer, rect.x, y);
         for x in rect.x..rect.right() {
             buffer[(x, y)].reset();
         }
@@ -692,5 +695,25 @@ mod tests {
         assert_eq!(cell.bg, ramp.unwrap().level(crate::palette::SELECT));
         assert!(cell.modifier.contains(Modifier::BOLD));
         assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_wide_character_cut_by_a_box_or_a_line_is_blanked_and_others_stay() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 2));
+        buffer.set_string(0, 0, "财报要点", ratatui_core::style::Style::default());
+        buffer.set_string(0, 1, "财报要点", ratatui_core::style::Style::default());
+        // A box from column 3, the second half of `报`: its first Cell is
+        // emptied, so `报` would cover it.
+        super::clear(&mut buffer, Rect::new(3, 0, 3, 1));
+        let row = |buffer: &Buffer, y: u16| -> Vec<String> {
+            (0..8).map(|x| buffer[(x, y)].symbol().to_owned()).collect()
+        };
+        assert_eq!(row(&buffer, 0), ["财", " ", " ", " ", " ", " ", "点", " "]);
+        // A line drawn over the second half of `要`, nothing over the
+        // others: only `要` goes.
+        buffer[(5, 1)].set_symbol("│");
+        crate::render::keep_wide_glyphs_whole(&mut buffer, Rect::new(0, 0, 8, 2));
+        assert_eq!(row(&buffer, 1), ["财", " ", "报", " ", " ", "│", "点", " "]);
+        assert_eq!(row(&buffer, 0), ["财", " ", " ", " ", " ", " ", "点", " "]);
     }
 }
