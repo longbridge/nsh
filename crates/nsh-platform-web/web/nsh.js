@@ -334,6 +334,10 @@ const KEYFRAMES = `
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
 .nsh-clip { overflow: clip; }
+/* \`hitSlop\`: a view takes presses this far around its bounds, as on the native backends. The browser hit-tests
+   the box around it as the view: outside its parent too, under the views drawn over it, and cut by an ancestor
+   that clips its overflow. */
+.nsh-slop::before { content: ""; position: absolute; inset: var(--nsh-slop); }
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
@@ -432,7 +436,9 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dialog button { display: block; width: 100%; border: 0; border-top: 0.5px solid rgba(0,0,0,.2); background: none;
   font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #007aff; padding: 11px; cursor: default; }
 /* Dialogs on desktop browsers: the in-surface cards of the Linux and macOS backends. */
-.nsh-desktop .nsh-dialog-backdrop { background: rgba(0,0,0,.4); }
+/* A desktop alert sits over the window undimmed, as a macOS sheet does: its card's shadow sets it apart. */
+.nsh-desktop .nsh-dialog-backdrop { background: none; }
+.nsh-desktop .nsh-dialog-backdrop.nsh-sheet-backdrop { background: rgba(0,0,0,.4); }
 .nsh-desktop .nsh-dialog { width: min(340px, calc(100% - 64px)); border-radius: 12px; padding: 20px; text-align: left;
   background: #fff; color: #0a0a0a; border: 1px solid #e5e5e5; box-shadow: 0 10px 30px rgba(0,0,0,.25);
   font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -3388,6 +3394,15 @@ class Player {
     el.classList.toggle("nsh-inert", pe === "none");
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
+    // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
+    const [top, right, bottom, left] = (props.hitSlop ?? [0, 0, 0, 0]).map((v) => Math.max(0, v));
+    const slop = top || right || bottom || left ? `${-top}px ${-right}px ${-bottom}px ${-left}px` : null;
+    if ((el._slop ?? null) !== slop) {
+      el._slop = slop;
+      el.classList.toggle("nsh-slop", !!slop);
+      if (slop) el.style.setProperty("--nsh-slop", slop);
+      else el.style.removeProperty("--nsh-slop");
+    }
     this.updateFocusable(el);
     this.updateTouchAction(el);
   }
@@ -11037,7 +11052,11 @@ class Player {
     } else if (p.press) {
       if (!cancelled) [p.x, p.y] = this.point(e, p.layer);
       const rect = p.press.getBoundingClientRect();
-      const inside = e.clientX >= rect.left - 8 && e.clientX <= rect.right + 8 && e.clientY >= rect.top - 8 && e.clientY <= rect.bottom + 8;
+      // A release counts 8 points past the view's hit slop, which a press may have gone down in.
+      const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
+      const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
+      const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
+      const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
       this.pressOut(p, inside && !cancelled);
     }
   }

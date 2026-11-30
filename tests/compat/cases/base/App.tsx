@@ -27,6 +27,7 @@ import BaseDockToolbar from "./base-dock-toolbar";
 import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
+import BaseEditorBlocks from "./base-editor-blocks";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseLink from "./base-link";
@@ -104,6 +105,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-split-view": BaseSplitView,
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
+  "base-editor-blocks": BaseEditorBlocks,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-link": BaseLink,

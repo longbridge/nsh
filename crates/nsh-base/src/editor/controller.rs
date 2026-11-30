@@ -392,6 +392,14 @@ impl Ed {
             ed.marks_rev.update(|r| *r += 1);
             ed.bump_text();
         });
+        let ed = self.clone();
+        effect(move || {
+            let items = ed.props.blocks.get();
+            // The rows below a block changed places.
+            if ed.st.borrow_mut().set_blocks(items) {
+                ed.bump_text();
+            }
+        });
     }
 
     /// Keeps `composing` up to date. Without a composition only its start
@@ -1643,14 +1651,15 @@ impl Ed {
         let (first, last) = if st.display.rows_height().0 <= 0.0 {
             (0, 0)
         } else {
-            // The row the bottom edge is in shows, unless it starts there;
-            // a bottom past the last row's ends with it.
+            // The row the bottom edge is in shows (with the blocks above
+            // it), unless its slot starts there; a bottom past the last
+            // row's ends with it.
             let bottom = Points(y + height);
             let last = if bottom >= st.display.rows_height() {
                 count
             } else {
                 let row = st.display.row_at_y(bottom);
-                row + usize::from(st.display.row_top(row) < bottom)
+                row + usize::from(st.display.slot_top(row) < bottom)
             };
             let first = match Points(y) >= st.display.rows_height() {
                 true => last,

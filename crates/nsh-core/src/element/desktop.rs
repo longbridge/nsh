@@ -68,8 +68,10 @@ use crate::{
 /// The current window's ([`current_window`]) custom title bar: its height
 /// (`top`) and the widths its native window controls occupy (`left` and
 /// `right`), in points (TS: `titleBar()`). Reading subscribes to changes,
-/// including entering and leaving full screen. These are zero with a
-/// system title bar and on platforms without desktop windows.
+/// including entering and leaving full screen. In macOS full screen the
+/// height stays and `left` is the traffic lights' width only while the
+/// system shows them (pointer at the top of the screen). These are zero
+/// with a system title bar and on platforms without desktop windows.
 pub fn title_bar() -> Edges<Points> {
     if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         return Edges::default();
@@ -1104,7 +1106,7 @@ pub fn set_quit_request_options(options: desktop::QuitRequestOptions) {
     super::desktop_command(DesktopCommand::SetQuitRequestOptions(options));
 }
 
-/// Cancels the pending quit request on standalone macOS and Windows apps
+/// Cancels the pending quit request on standalone macOS, Windows and Linux apps
 /// (TS: `Application.cancelQuitRequest`). For an intercepted system
 /// request, this cancels logout or shutdown too (on Windows, the user can
 /// still end the session anyway). Call [`quit`] to approve instead.
@@ -1159,7 +1161,7 @@ where
 /// the app decides: it asks the user, saves, or waits for work to finish,
 /// then calls [`quit`]. Without one they quit as before. The system ending
 /// the app (logging out, shutting down) runs [`on_app_quit`] without asking
-/// by default. On macOS and Windows, [`set_quit_request_options`] can
+/// by default. On macOS, Windows and Linux (with a session manager), [`set_quit_request_options`] can
 /// include system requests (and main-window closes on macOS); answer with
 /// [`quit`] or [`cancel_quit_request`]. Standalone apps on macOS, Windows and Linux;
 /// a view embedded in another app leaves the app's lifecycle to that app. On the web, the

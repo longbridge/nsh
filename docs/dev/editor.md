@@ -11,7 +11,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | File | What |
 |---|---|
 | `mod.rs` | The component: `EditorProps`, `EditorEvent`, `EditorContextMenuEvent`, `EditorCommand` (what `run` takes), `EditorApi` (the ref's methods) |
-| `data.rs` | The values the editor and the app pass each other: `EditorPosition` (line, UTF-16 column), `EditorRange`, `EditorSelection`, `EditorSearch`, `EditorSearchResult`, `EditorDiagnostic` / `EditorDiagnosticSeverity` / `EditorDiagnosticTag` / `EditorDiagnosticCodeDescription` / `EditorDiagnosticRelatedInformation` / `EditorLocation`, `EditorDecoration` |
+| `data.rs` | The values the editor and the app pass each other: `EditorPosition` (line, UTF-16 column), `EditorRange`, `EditorSelection`, `EditorSearch`, `EditorSearchResult`, `EditorDiagnostic` / `EditorDiagnosticSeverity` / `EditorDiagnosticTag` / `EditorDiagnosticCodeDescription` / `EditorDiagnosticRelatedInformation` / `EditorLocation`, `EditorDecoration`, `EditorBlock` / `EditorBlockPlacement` |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `EditorClasses`, `EditorStyles` (each a `PartStyle`, as `TextView`'s) and `EditorPart` |
 | `controller.rs` | `Ed`: the state, the revisions bindings subscribe to, and what props, keys, typing, presses, the clipboard and the ref do to them; scrolling the caret into view; scheduling the highlighter |
 | `state.rs` | `State`: what the editor holds between frames, outside the reactive graph (buffer, selections, display map, highlighter, marks, matches); what the view draws of each row (`row_content`, `gutter_row`, the rectangles of selections, matches, brackets, diagnostics, indent guides) |
@@ -28,7 +28,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `select.rs` | The selection history (`undoSelection`), expanding and shrinking selections, block selections, the scope of a search in the selection |
 | `keymap.rs` | The default key bindings as data, in `nsh`'s keystroke syntax, Apple's and the others' |
 | `language.rs` | `LanguageConfig`: per-language comments, brackets, auto-close pairs, word characters, indentation, tab size and the syntax hint; the lookup by name, alias, extension or file name |
-| `display.rs` | `DisplayMap`: tabs, measured widths, soft wrap, folds, labels and the decorations' fonts as display rows of their heights |
+| `display.rs` | `DisplayMap`: tabs, measured widths, soft wrap, folds, labels and the decorations' fonts as display rows of their heights, and the room of the app's blocks between them |
 | `line_break.rs` | Where soft-wrapped text may break, shared with `DiffView`'s soft wrap |
 | `fold.rs` | Where folds can start, by indentation |
 | `fold_set.rs` | Folds as sets of ranges: the app's `foldRanges` normalized and carried through edits, the folded set after an edit, levels, nesting, the outermost folds |
@@ -410,6 +410,25 @@ the same way, and the tokens give the app's highlighting the editor's palette in
 highlighter runs in the app (JS cannot be asked for tokens while a row draws), so its tokens arrive as data;
 `highlighting={false}` leaves them alone on the text.
 
+### Blocks
+
+`blocks` are room between two lines holding the app's content (`renderBlock`), as Monaco's view zones, CodeMirror's
+block widgets and Zed's blocks: an image under its Markdown source, a review's comment, a problem shown under its line.
+A block stands above its line's first row or below its last and is as tall as the app says (Monaco's `heightInPx`;
+the editor does not measure its content). It is not a row: the display map gives each row a slot, the room of the
+blocks beside it and its text, and everything placed by rows (carets, selections, presses, the gutter, guides) keeps
+asking for a row's text, while the scrolling, the rows' box, a page's move and `minRows` / `maxRows` count the slots. So the caret
+moves past a block as past no row, selections and copies leave it out, and the gutter beside it is empty. Blocks are
+anchored to their lines and carried through edits with the text, as decorations are, until the app sets new ones; a
+fold hides those of the lines it hides.
+
+The view makes the blocks of the rows it makes and no others. They lie in the scroll view, so a wheel or a finger over
+one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one with content is its
+content's and never moves the caret. Blank blocks (no `renderBlock`) take no pointer: a press or a drag reaches the
+rows and lands on the row whose slot holds it, at the pointer's x (above a line, its first row; below, its last), as on
+GPUI Kit's spacers. Their content is a renderer's, as a list's rows are: rendered when a block comes into view, again only
+when the app changes it, and never asked for while rows draw.
+
 ### Folds
 
 Folds are by indentation, as VS Code's indentation folding (`fold.rs`): a line followed by lines indented deeper
@@ -502,5 +521,6 @@ range's text.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
 - A label replaces a range on one line; nothing shows a box at a position without replacing text (an inlay hint).
+- A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
 - The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead
   of it (a scroll bar dragged across a long file) can show part of the text area empty until the rows come.

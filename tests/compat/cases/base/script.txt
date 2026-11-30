@@ -772,7 +772,6 @@ covers [props] TextView.classes
 covers [props] TextView.styles
 covers [props] selectable
 covers [props] TextView.codeBlockScrollbar
-covers [props] TextView.codeBlockLanguageLabel
 covers [props] TextView.tableScrollbar
 covers [props] TextView.streamingCaret
 covers [props] TextView.renderCustom
@@ -4485,6 +4484,24 @@ expect end
 tap id:measure
 expect Rows: 40 20 40
 covers [props] Editor.decorations
+
+# base-editor-blocks
+tap id:case-base-editor-blocks
+# Each block holds what `renderBlock` rendered for it.
+expect Block photo 60
+expect Block note 30
+# The content holds the three rows of 20 and the blocks' room.
+expect Content: 300x150
+# A press on a block's content is its own: the caret does not move.
+tap id:block-photo
+expect Pressed: 1
+expect Caret: none
+# The second line is below the block under the first, the third below
+# the block above it.
+tap id:measure
+expect Rows: 80 130
+covers [props] Editor.blocks
+covers [props] Editor.renderBlock
 
 # base-diff
 tap id:case-base-diff
