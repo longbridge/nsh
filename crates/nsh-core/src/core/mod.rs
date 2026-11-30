@@ -1652,7 +1652,7 @@ pub struct Core<M: TextEngine> {
     restoring_modal_focus: bool,
     /// Modals made in this commit: each gives the keyboard focus to its
     /// first control as it opens (`focus_opened_modals`).
-    modals_opened: Vec<Key>,
+    modals_opened: Vec<(Key, NodeId)>,
     /// The view in the `FOCUS_VISIBLE` state, by key and id
     /// (`classes::update_focus_visible`).
     focus_visible_on: Option<(Key, NodeId)>,
@@ -8170,8 +8170,11 @@ impl<M: TextEngine> Core<M> {
         if !self.has_window() {
             return;
         }
-        for modal in opened {
-            let node = &self.nodes[modal as usize];
+        for (modal, id) in opened {
+            // Opened and removed again in the same commit.
+            let Some(node) = self.nodes.get(modal as usize).filter(|n| n.id == id) else {
+                continue;
+            };
             if node.kind != Kind::Modal
                 || !node.created
                 || node.parent == NO_KEY
@@ -8481,7 +8484,7 @@ impl<M: TextEngine> Core<M> {
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
         if node.kind == Kind::Modal {
-            self.modals_opened.push(key);
+            self.modals_opened.push((key, node.id));
         }
         if node.kind == Kind::Text {
             self.measure_for_real(key);
