@@ -282,6 +282,9 @@ pub(crate) struct Surface {
     /// A top-level window that has not shown yet: its first show paints it
     /// before DWM composites it ([`crate::app::show_main`]).
     pub(crate) main_unshown: Cell<bool>,
+    /// The surface is the standalone app's ([`crate::app::run_app`]'s
+    /// view), not one embedded in another app, which keeps its lifecycle.
+    pub(crate) standalone: Cell<bool>,
     /// Called after the surface is resized (development overlays).
     pub(crate) on_resized: RefCell<Vec<ResizeHandler>>,
     /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
@@ -375,6 +378,7 @@ impl Surface {
             input_root: RefCell::default(),
             chrome: Default::default(),
             main_unshown: Cell::new(true),
+            standalone: Cell::new(false),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -560,6 +564,7 @@ impl Surface {
 
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
+        crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
