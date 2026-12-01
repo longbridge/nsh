@@ -339,6 +339,12 @@ final class Mounter {
     private Transition[] layoutAnimation;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /**
+     * The inputs whose value from JS the batch being applied dropped as stale:
+     * a selection JS set with it in the batch is stale too (its offsets are for
+     * the text JS had, not for what the user typed since).
+     */
+    private final java.util.HashSet<Integer> staleValues = new java.util.HashSet<>();
     /** Running frame / disappearance animations, by view. */
     private final SparseArray<Animator> layoutAnimators = new SparseArray<>();
     private InputBox focused;
@@ -720,10 +726,13 @@ final class Mounter {
                     break;
                 case INPUT: input(b, objects); break;
                 case INPUT_VALUE: {
-                    View v = views.get(b.getInt());
+                    int id = b.getInt();
+                    View v = views.get(id);
                     String text = (String) objects[b.getInt()];
                     int count = b.getInt();
-                    if (v instanceof InputBox) ((InputBox) v).setValue(text, count);
+                    if (v instanceof InputBox && ((InputBox) v).setValue(text, count)) {
+                        staleValues.add(id);
+                    }
                     break;
                 }
                 case INPUT_CONTENT: {
@@ -804,6 +813,7 @@ final class Mounter {
             layoutAnimation = null;
         }
         created.clear();
+        staleValues.clear();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
@@ -3034,7 +3044,7 @@ final class Mounter {
             case 15: clearJsResponder(); break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
-                if (v instanceof InputBox) ((InputBox) v).select(start, end);
+                if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
                 break;
             }
             case 49: {

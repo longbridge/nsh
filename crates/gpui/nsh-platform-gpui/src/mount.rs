@@ -49,6 +49,10 @@ pub(crate) struct Mounter {
     pub(crate) layout_animation: Option<LayoutAnimation>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 impl Mounter {
@@ -60,6 +64,7 @@ impl Mounter {
             root,
             layout_animation: None,
             rtl: false,
+            stale_values: Vec::new(),
         }
     }
 
@@ -81,6 +86,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
+        self.stale_values.clear();
         for view in crate::navigation::take_deferred(surface) {
             self.detach(surface, &view);
         }
@@ -359,8 +365,10 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                if let Some(view) = &self.get(*id)
+                    && crate::text_input::value(view, text, *count)
+                {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -443,7 +451,9 @@ impl Mounter {
                 _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }

@@ -2972,6 +2972,9 @@ pub enum Command {
     #[doc(hidden)]
     CancelPress,
     /// Select a range of an input (UTF-16 units; equal for a caret).
+    /// Platforms drop it when the same batch brought the input a value
+    /// they dropped as stale (`MountItem::InputValue`'s `count`): its
+    /// offsets are for the text JS had, not for what the user typed since.
     SetSelection {
         /// Start.
         start: u32,

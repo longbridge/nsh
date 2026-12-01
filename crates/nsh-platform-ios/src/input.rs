@@ -1508,16 +1508,19 @@ impl Input {
     }
 
     /// Sets the text from JS unless the user typed since JS saw `count`;
-    /// during a composition the value waits for it to end.
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
+    /// during a composition the value waits for it to end. True when it is
+    /// dropped as stale now: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
         // The marked text is read too: the callback reporting a composition
         // that just started may still be queued behind this batch.
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
             self.pending = Some((text.to_owned(), count));
-            return;
+            return false;
         }
         self.pending = None;
+        let stale = count != self.count;
         self.apply_value(text, count);
+        stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {

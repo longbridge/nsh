@@ -763,6 +763,10 @@ pub(crate) struct Mounter {
     layout_animation: Option<LayoutAnimation>,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs whose value from JS the current batch dropped as stale:
+    /// a selection JS set with it in the batch is stale too (its offsets
+    /// are for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
     /// Views fading out before their removal.
     disappearing: rustc_hash::FxHashSet<NodeId>,
     /// The scroll view edges views name (`ios={{ scrollEdgeElement }}`),
@@ -942,6 +946,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             created: Vec::new(),
+            stale_values: Vec::new(),
             disappearing: Default::default(),
             soft_edges: Vec::new(),
             frame_link: crate::animation::frame_link(&target_for_link),
@@ -1032,6 +1037,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.created.clear();
+        self.stale_values.clear();
         self.finish_navigation();
         self.apply_orientations();
         if backdrop_changed {
@@ -2140,12 +2146,15 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot_mut(id)
-                {
-                    input.set_value(&text, count);
+                let stale = match self.slot_mut(id) {
+                    Some(Slot {
+                        native: Native::Input(input),
+                        ..
+                    }) => input.set_value(&text, count),
+                    _ => false,
+                };
+                if stale {
+                    self.stale_values.push(id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -2273,6 +2282,10 @@ impl Mounter {
             if let Some(responder) = area {
                 responder.select_everything();
             }
+            return;
+        }
+        // A selection JS set with a value the input dropped as stale.
+        if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
             return;
         }
         let Some(s) = self.slot(id) else { return };
