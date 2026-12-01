@@ -918,6 +918,12 @@ pub(crate) fn tailwind_theme<I: HostInput>(input: &I, _: &mut HostCx) -> Option<
     Some(Prop::TailwindTheme(input.as_string()?.into()))
 }
 
+/// `snapToWindowMargin`: points, finite and not negative.
+pub(crate) fn snap_to_window_margin<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    let n = input.as_number()?;
+    (n.is_finite() && n >= 0.0).then(|| Prop::SnapToWindowMargin(Points(n as f32)))
+}
+
 /// `uiTheme`: JSON; nothing without it.
 pub(crate) fn ui_theme<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::UiTheme(input.as_string()?.into()))

@@ -162,6 +162,9 @@ pub(crate) enum Action {
         Option<bool>,
         AnswerSlot<Result<bool, crate::desktop::LaunchAtLoginError>>,
     ),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges ([`crate::element::set_snap_to_window_margin`]).
+    SnapToWindowMargin(crate::geometry::Points),
     /// The next link the system hands the app ([`crate::url_scheme`])
     /// resolves the slot, those that came before first; every slot waiting
     /// then gets it. The task that asks, if any, is the listener: one that

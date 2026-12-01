@@ -7282,6 +7282,7 @@ impl<M: TextEngine> Core<M> {
             Action::Audio(action) => self.audio_action(action),
             Action::Notification(action) => self.notification_action(action),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
+            Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
             Action::NextUrlSchemeOpen(task, answer) => {
                 let executor = &self.components.executor;
                 self.components

@@ -122,6 +122,9 @@ pub(super) struct OverlayState {
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
+    /// Its `margin` was set: it keeps that from the edges, else the app's
+    /// overlay margin ([`Core::set_snap_to_window_margin`]).
+    pub(super) margin_set: bool,
     /// A hint: the pointer rested on its anchor, and has not left or
     /// pressed it since.
     pub(super) hinted: bool,
@@ -214,6 +217,7 @@ impl<M: TextEngine> Core<M> {
                 placed: None,
                 native_anchor: None,
                 tab_after: None,
+                margin_set: false,
                 hinted: false,
                 waiting: None,
                 focus_on: false,
@@ -368,7 +372,7 @@ impl<M: TextEngine> Core<M> {
             .and_then(|r| r.overlay.as_deref())
     }
 
-    fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
+    pub(super) fn overlay_mut(&mut self, key: Key) -> Option<&mut OverlayState> {
         self.nodes[key as usize]
             .root
             .as_mut()
@@ -1570,8 +1574,12 @@ impl<M: TextEngine> Core<M> {
     /// a modal's root view keeps to its own insets; the platform's area
     /// leaves the keyboard out already.
     fn overlay_area(&self, key: Key, host: NodeId) -> Option<Bounds<Points>> {
-        let config = self.overlay(key)?.config;
-        let m = config.margin.0;
+        let state = self.overlay(key)?;
+        let m = if state.margin_set {
+            state.config.margin.0
+        } else {
+            self.snap_to_window_margin.0
+        };
         // Shown beyond the root view (the web's `overlays: "viewport"`):
         // the platform's area, its safe area already left out.
         if host == ROOT_ID
