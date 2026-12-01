@@ -2,7 +2,7 @@
 //! no look of their own. The group is one stop of the keyboard focus whose
 //! arrow keys move between its radios and check them (`roving.rs`).
 
-use nsh_core::{AccessibilityState, Checked, element::Style, prelude::*};
+use nsh_core::{AccessibilityState, Checked, element::Style, geometry::Axis, prelude::*};
 
 use crate::{
     roving::{Pattern, Roving, member},
@@ -118,6 +118,13 @@ pub fn Radio(props: RadioProps, cx: Scope<RadioEvent>) -> impl IntoElement {
 /// The props of [`RadioGroup`].
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct RadioGroupProps {
+    /// The direction its radios run, which picks the arrow keys that move
+    /// between them: `"horizontal"` Left and Right, `"vertical"` Up and
+    /// Down; the other pair is left to the page. Without one both pairs
+    /// move, as a group laid out either way, and screen readers hear no
+    /// orientation. It does not lay the group out: the app's `class` does
+    /// (`flex-row` for a row). Read when the group is made.
+    pub axis: Prop<Option<Axis>>,
     /// What screen readers call the set ("Plan", "Sort by"), said as they
     /// enter it; its radios stay elements of their own.
     pub accessibility_label: Prop<Option<SharedString>>,
@@ -135,15 +142,20 @@ pub struct RadioGroupProps {
 /// The keyboard, as WAI-ARIA's radio group pattern has it, where views
 /// that take presses are stops of the keyboard focus (macOS, the web): the
 /// group is one stop of Tab, at the checked radio (else the first that is
-/// not disabled); Down and Right move the focus to the next radio, Up and
-/// Left to the previous, around the ends and past disabled radios, and the
-/// radio the focus moves to asks to be checked (`onChange`); Space checks
-/// the focused radio.
+/// not disabled); with an `axis`, its arrows (Left and Right in a row, Up
+/// and Down in a column) move the focus to the previous and next radio, the
+/// other pair left to the page; without one both pairs move, as a group
+/// laid out either way; they move around the ends and past disabled radios,
+/// and the radio the focus moves to asks to be checked (`onChange`); Space
+/// checks the focused radio. Screen readers hear the orientation of an
+/// `axis`.
 #[component]
 pub fn RadioGroup(props: RadioGroupProps, _cx: Scope<NoEvent>) -> impl IntoElement {
-    provide_context(RadioGroupContext(Roving::new(Pattern::Radios)));
+    let axis = props.axis.get_untracked();
+    provide_context(RadioGroupContext(Roving::new(Pattern::Radios(axis))));
     view()
         .role(AccessibilityRole::Radiogroup)
         .optional_label(props.accessibility_label)
+        .accessibility_orientation(axis)
         .child(props.children)
 }
