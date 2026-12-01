@@ -193,6 +193,20 @@ nsh package --target android --run
 nsh package --target android --abi arm64-v8a
 ```
 
+### 应用体积
+
+APK 比同一个应用的桌面端下载包大，但代码本身并不更大：单个 ABI 的 `libnsh.so` 与 macOS 可执行文件大小相当。差别来自两点：
+
+- APK 为它的每个 ABI 各带一份 `libnsh.so`，默认是 `arm64-v8a` 和 `armeabi-v7a`，而一台手机只运行其中一份。
+- Android 直接从 APK 中运行原生库，所以 APK 不压缩地存放它们（`extractNativeLibs="false"`）；而 `.zip`、磁盘映像或安装程序会把可执行文件压缩到原大小的 40% 左右。
+
+以 NSH 0.7.2 的完整运行时为例，`arm64-v8a` 的库为 53 MB（压缩后 21 MB），`armeabi-v7a` 的为 36 MB：默认 APK 约带 89 MB 原生代码，而 macOS 应用的下载约 22 MB。要减小体积：
+
+- **Google Play：**上传 [App Bundle](#google-play-app-bundles)（`--format aab`）。每台手机只下载自己 ABI 的库，下载时经过压缩，安装后只有一份。
+- **其他渠道**（从你的网站下载、其他应用商店）：`--abi arm64-v8a` 不再支持 32 位手机，APK 小约 40%。要保留 32 位手机，可按 ABI 分别打包（先 `--abi arm64-v8a`，再 `--abi armeabi-v7a`，中间把 APK 改名），分别提供下载。
+
+压缩这些库能让 APK 变小，但安装后的应用会更大、启动更慢：Android 安装时要再解压出一份。
+
 ### 发布签名
 
 不传 `--keystore` 时，APK 使用标准的 debug 密钥（`~/.android/debug.keystore`，不存在时自动创建）签名，NSH

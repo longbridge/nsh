@@ -215,6 +215,29 @@ yourself, for example `--abi arm64-v8a` for 64-bit phones only, the smallest APK
 nsh package --target android --abi arm64-v8a
 ```
 
+### App size
+
+An APK is larger than the same app's desktop download, though its code is not: one ABI's `libnsh.so` is about as large
+as the macOS executable. Two things make the difference:
+
+- The APK has a `libnsh.so` for each of its ABIs, `arm64-v8a` and `armeabi-v7a` by default, and a phone runs one of
+  them.
+- Android runs native libraries straight from the APK, so the APK stores them uncompressed
+  (`extractNativeLibs="false"`), where a `.zip`, a disk image or an installer compresses the executable to about 40% of
+  its size.
+
+With NSH 0.7.2's complete runtime, `arm64-v8a`'s library is 53 MB (21 MB compressed) and `armeabi-v7a`'s 36 MB: a
+default APK carries about 89 MB of native code, where the macOS app downloads about 22 MB. To ship less:
+
+- **Google Play:** upload an [App Bundle](#google-play-app-bundles) (`--format aab`). Each phone downloads the library
+  of its own ABI only, compressed, and installs it once.
+- **Elsewhere** (a download from your site, other stores): `--abi arm64-v8a` leaves out 32-bit phones and about 40% of
+  the APK. To keep them, package once per ABI (`--abi arm64-v8a`, then `--abi armeabi-v7a`, renaming the APK in
+  between) and offer each.
+
+Compressing the libraries would make the APK smaller but the installed app larger and slower to start: Android would
+extract a second copy of them when installing it.
+
 ### Signing for release
 
 Without `--keystore`, the APK is signed with the standard debug key (`~/.android/debug.keystore`, created if missing),
