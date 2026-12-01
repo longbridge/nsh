@@ -152,6 +152,25 @@ needed: inserting a character before the tags moves every one of them along the 
 5,167 items and 1,814 nodes. `typing_before_inline_node_views_makes_none_again` counts the views a `NodeView` makes
 while typing before 40 tags (none).
 
+RichEditor edits walk only the blocks they change (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`a6bfa86fb` (#3826) and from the change, headless `nsh test examples/bench/RichEditor.tsx --trace` with its paragraph
+count set to 250, 1,000 and 4,000, eight presses of `id:edit`, the last four): every document change walked the whole
+block tree again, rebuilding each block's position, the position index and every textblock's entry, and the window
+looked up every top-level block's frame several times. The walk now covers the top-level blocks between the unchanged
+ones at the document's start and end; those after the change move by the size it added, in the position list (now a
+sorted vector) and their position, text and atom entries. A change with a table, or the first document, still walks
+everything. The window looks each frame up once and finds the selection's block by binary search.
+
+| Per edit (debug) | 250 before | 250 after | 1,000 before | 1,000 after | 4,000 before | 4,000 after |
+|---|---:|---:|---:|---:|---:|---:|
+| Timers and tasks | 387–545 µs | 120–140 µs | 1,779–2,344 µs | 226–329 µs | 3,995–5,641 µs | 499–694 µs |
+| List JS (commit) | 30–41 µs | 29–35 µs | 307–433 µs | 91–124 µs | 660–881 µs | 191–248 µs |
+
+Mount items stay at 3 per edit. What still grows with the document is cheap per block: finding the unchanged ends
+(pointer comparisons), moving the blocks after the edit (two hash updates each) and the window's one frame lookup per
+top-level block. `an_edit_walks_the_blocks_it_changed` counts the blocks an edit walks (at most 3 for typing, splitting
+and deleting in 250, 1,000 and 4,000 blocks) and checks the tree against a full walk after each edit.
+
 A long RichEditor document with tables (2026-11-21, Linux x86_64, Intel Core Ultra 7 270K Plus, debug, against
 `ca7b8fba3`): every block reports its frame in a layout event of its own, and each event went through all of the
 component's handlers to find the block's (a list of every node's), then ran the tables' controls again, one region
