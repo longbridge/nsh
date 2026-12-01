@@ -153,12 +153,12 @@ impl TextEngine for Fonts {
 static FILES: &[AssetFile] = &[
     AssetFile {
         uri: "asset:/@app/fonts/Script.ttf",
-        source: "/nowhere/fonts/Script.ttf",
+        source: Some("/nowhere/fonts/Script.ttf"),
         kind: AssetKind::Font,
     },
     AssetFile {
         uri: "asset:/@app/logo.png",
-        source: "/nowhere/logo.png",
+        source: Some("/nowhere/logo.png"),
         kind: AssetKind::Image,
     },
 ];

@@ -162,12 +162,21 @@ impl SetDescription {
             reexported_values: strings(values),
             reexported_types: strings(types),
             native_values: strings(registry.native_value_names()),
+            // A build that keeps no paths (a release one without
+            // `declarations`: the web runtime's compiler) describes no
+            // files; the programs `nsh` describes sets with keep them all.
             assets: registry
                 .scoped_asset_files()
-                .map(|(targets, file)| AssetDescription {
-                    path: file.path().to_owned(),
-                    source: file.source.to_owned(),
-                    targets: targets.to_vec(),
+                .filter_map(|(targets, file)| {
+                    let Some(source) = file.source else {
+                        log::debug!("{}: left out, this build keeps no path for it", file.uri);
+                        return None;
+                    };
+                    Some(AssetDescription {
+                        path: file.path().to_owned(),
+                        source: source.to_owned(),
+                        targets: targets.to_vec(),
+                    })
                 })
                 .collect(),
             undocumented: registry.undocumented(),
@@ -482,18 +491,46 @@ mod tests {
         assert_eq!(parsed, description);
     }
 
+    /// A build that keeps no paths (a release one without `declarations`)
+    /// describes no files rather than files without a source.
+    #[test]
+    fn files_without_a_path_are_left_out() {
+        use super::super::{AssetFile, AssetKind};
+        static FILES: &[AssetFile] = &[
+            AssetFile {
+                uri: "asset:/@app/a.png",
+                source: Some("/app/assets/a.png"),
+                kind: AssetKind::Image,
+            },
+            AssetFile {
+                uri: "asset:/@app/b.png",
+                source: None,
+                kind: AssetKind::Image,
+            },
+        ];
+        let mut registry = Registry::ui_set("test/paths");
+        registry.assets(FILES);
+        let set = SetDescription::of(&registry).unwrap();
+        let described: Vec<_> = set
+            .assets
+            .iter()
+            .map(|a| (a.path.as_str(), a.source.as_str()))
+            .collect();
+        assert_eq!(described, [("@app/a.png", "/app/assets/a.png")]);
+    }
+
     #[test]
     fn assets_for_scopes_files_to_targets() {
         use super::super::{AssetFile, AssetKind};
         use crate::platform::Os;
         static ALL: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/a.png",
-            source: "/app/assets/a.png",
+            source: Some("/app/assets/a.png"),
             kind: AssetKind::Image,
         }];
         static WEB: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/zh-CN.json",
-            source: "/app/assets/zh-CN.json",
+            source: Some("/app/assets/zh-CN.json"),
             kind: AssetKind::File,
         }];
         let mut registry = Registry::ui_set("test/assets");
