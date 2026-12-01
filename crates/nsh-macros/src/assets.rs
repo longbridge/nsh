@@ -436,8 +436,14 @@ fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> 
             Kind::Font => quote!(Font),
             Kind::File => quote!(File),
         };
+        // The path only where the build describes the set, never in an
+        // app's binary (`nsh_core::__asset_source!`).
         entries.push(quote! {
-            #ui::AssetFile { uri: #uri, source: #source, kind: #ui::AssetKind::#variant }
+            #ui::AssetFile {
+                uri: #uri,
+                source: ::nsh_core::__asset_source!(#source),
+                kind: #ui::AssetKind::#variant,
+            }
         });
     }
     let require_svg = found
@@ -613,7 +619,7 @@ mod tests {
             .map(|entry| {
                 let path = &entry[..entry.find('"').unwrap()];
                 let kind = entry.split("AssetKind::").nth(1).unwrap();
-                (path, &kind[..kind.find('}').unwrap()])
+                (path, &kind[..kind.find([',', '}']).unwrap()])
             })
             .collect();
         // The system's hidden file is left out.
@@ -626,12 +632,28 @@ mod tests {
                 ("logo@2x.png", "Image"),
             ]
         );
-        // Each one's source is the file on this system.
+        // Each one's source is the file on this system, in the builds that
+        // describe the crate's UI set only: an app's binary carries no path
+        // of the machine that built it.
         let source = dir.join("logo@2x.png");
         assert!(
-            files.contains(&format!("source:{:?}", source.to_str().unwrap()).replace(' ', "")),
+            files.contains(
+                &format!(
+                    "source:::nsh_core::__asset_source!({:?})",
+                    source.to_str().unwrap()
+                )
+                .replace(' ', "")
+            ),
             "{files}"
         );
+        let source = format!("{:?}", source.to_str().unwrap()).replace(' ', "");
+        for (at, _) in files.match_indices(&source) {
+            assert!(
+                files[..at].ends_with("__asset_source!(")
+                    || files[..at].ends_with("include_bytes!("),
+                "a path outside `__asset_source!` and `include_bytes!`: {files}"
+            );
+        }
         // Cargo builds the crate again when a shipped file changes.
         for name in [
             "bounce.gif",
