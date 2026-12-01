@@ -2957,6 +2957,7 @@
 							lastModified: Number.isNaN(number) ? Date.now() : number
 						}));
 						case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+						case 52: return this.put(this.rustSignal(this.get(a)));
 						case 43: return this.put(String(this.get(a)));
 						case 45: return Number(this.hasError);
 						case 46:
@@ -3063,6 +3064,14 @@
 			values?.accessors.set(values.accessorKey(handle[0], handle[1]), new WeakRef(read));
 			values?.reconcile();
 			return read;
+		};
+		if (values) values.rustSignal = (handle) => {
+			const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+			return [read, (value) => {
+				if (!live() || !values.accessors.get(key)?.deref()) return false;
+				call(102, handle, value);
+				return true;
+			}];
 		};
 		const signal = (value, options) => {
 			const handle = call(100, value, options?.equals);
