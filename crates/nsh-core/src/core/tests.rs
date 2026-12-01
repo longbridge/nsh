@@ -18213,6 +18213,34 @@ mod components {
     }
 
     #[test]
+    fn an_unknown_token_substitution_recovers_when_its_value_becomes_valid() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens.clone());
+        view_with_classes(&mut c, 2, "w-(--width)");
+        let batch = c.commit().unwrap();
+        let before = frame_of(&batch, 2).expect("the view is framed").size.width;
+        assert_ne!(before, px(4.0));
+        let key = c.key(2).unwrap();
+        assert_ne!(
+            c.nodes[key as usize].classes.as_ref().unwrap().deps() & crate::tailwind::deps::THEME,
+            0
+        );
+
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 2)
+                .expect("the valid token restyles the view")
+                .size
+                .width,
+            px(4.0)
+        );
+    }
+
+    #[test]
     fn the_apps_token_classes_on_a_component_follow_the_theme() {
         let mut c = core();
         let mut registry = Registry::new();
