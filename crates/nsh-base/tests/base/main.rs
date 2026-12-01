@@ -12,6 +12,7 @@ mod collapsible;
 mod color_picker;
 mod combobox;
 mod command;
+mod component_host;
 mod data_table;
 mod date_picker;
 mod dialog;

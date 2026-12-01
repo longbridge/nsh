@@ -57073,6 +57073,9 @@ mod download_decisions {
 #[path = "reconciliation_tests.rs"]
 mod reconciliation_cleanup;
 
+#[path = "component_host_tests.rs"]
+mod component_host;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
