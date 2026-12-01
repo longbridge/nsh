@@ -559,3 +559,38 @@ mod hit_slop {
         assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
     }
 }
+
+/// A named group the app describes by its help line.
+#[component]
+fn DescribedPlans() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            radio_group()
+                .accessibility_label("Plan")
+                .accessibility_described_by(help)
+                .child(radio().checked(true).child(text("Free")))
+                .child(radio().child(text("Plus"))),
+        )
+        .child(text("You can change plans later.").element_ref(&help))
+}
+
+#[test]
+fn a_groups_help_line_is_read_on_each_radio() {
+    let app = start::<DescribedPlans>();
+    let screen = app.screen();
+    let help = screen.id("text:You can change plans later.").unwrap();
+    for radio in ["role:radio[Free]", "role:radio[Plus]"] {
+        assert_eq!(screen.accessibility_described_by(radio), Ok(Some(help)));
+        assert_eq!(
+            screen.accessibility_description(radio),
+            Ok(Some("You can change plans later.".to_owned()))
+        );
+    }
+    // The radios take the focus, not the set (a group is no element of
+    // its own for VoiceOver on iOS), so it is not read twice.
+    assert_eq!(
+        screen.accessibility_described_by("role:radiogroup[Plan]"),
+        Ok(None)
+    );
+}

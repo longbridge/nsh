@@ -107,6 +107,7 @@ fn plans() -> impl IntoElement {
 |---|---|---|---|---|
 | `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | 无 | 单选框排列的方向，也决定在它们之间移动的方向键：`"horizontal"` 用 Left 和 Right，`"vertical"` 用 Up 和 Down；另一对方向键留给页面。不设置时两对键都能移动，屏幕阅读器也不报告方向。它不负责分组布局：布局由 `class` 决定（一行用 `flex-row`）。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 这组选项的名字（「套餐」「排序方式」），屏幕阅读器进入分组时会读出。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述这组选项的元素（错误或帮助文字），聚焦每个单选框时在它的名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 这一组单选框，以及应用放在它们之间的其他内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 分组的布局和外观：默认是一列，`flex-row` 排成一行。 |
 
@@ -175,7 +176,7 @@ fn plans() -> impl IntoElement {
 ## 无障碍
 
 - 单选框对屏幕阅读器而言是一个元素，角色是 `"radio"`，带有它的状态：是否勾选，以及勾选时为已选中。有的屏幕阅读器读前者，有的读后者（UI Automation 的单选框是可选中的项）。指示器和标签是它的部件；它的标签是子元素的文字，或 `accessibilityLabel`。
-- `RadioGroup` 的角色是 `"radiogroup"`：屏幕阅读器把其中的单选框当作一组播报，每个单选框仍然是独立的元素。它的 `accessibilityLabel` 是这组选项的名字；分组旁没有文字说明选的是什么时，都应给一个。设置了 `axis` 时，它就是屏幕阅读器读到的方向。
+- `RadioGroup` 的角色是 `"radiogroup"`：屏幕阅读器把其中的单选框当作一组播报，每个单选框仍然是独立的元素。它的 `accessibilityLabel` 是这组选项的名字；分组旁没有文字说明选的是什么时，都应给一个。设置了 `axis` 时，它就是屏幕阅读器读到的方向。它的 `accessibilityDescribedBy`（错误或帮助文字）在每个单选框上读出，因为获得焦点的是单选框，而不是整组。
 - `disabled` 按平台的方式报告（VoiceOver、TalkBack、UI Automation、浏览器的无障碍树）。
 - 在 macOS 和 Web 上，整个 `RadioGroup` 是键盘焦点的一站，方向键在它的单选框之间移动并勾选它们（见下文）。
 

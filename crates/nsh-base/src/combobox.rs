@@ -87,6 +87,10 @@ pub struct ComboboxProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Desktops: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -582,6 +586,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .disabled(props.disabled)
         .role(AccessibilityRole::Combobox)
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         // The input keeps the keyboard focus while the list is open: the
         // highlighted row is its active descendant.
         .accessibility_active_descendant(move || if open.get() { lb.active_row() } else { None })

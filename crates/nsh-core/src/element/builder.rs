@@ -1787,6 +1787,16 @@ pub trait Accessible: Element {
     ) -> Self {
         self.node()
             .bind_attr(target, |a, target: Option<super::ElementTarget>| {
+                // None leaves it unset rather than set to none: an element
+                // of the app's in a slot keeps the one the app names
+                // (`slots::merged`), and one named before goes back to none
+                // (`Attrs::changes`).
+                if target.is_none() {
+                    a.props.retain(|p| {
+                        !matches!(p, Prop::Accessibility(AccessibilityProp::DescribedBy(_)))
+                    });
+                    return;
+                }
                 super::host::set_in(
                     &mut a.props,
                     Prop::Accessibility(AccessibilityProp::DescribedBy(target)),

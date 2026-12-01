@@ -16988,6 +16988,64 @@ mod components {
         assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
     }
 
+    #[derive(Clone, Copy, PartialEq, Props)]
+    struct UndescribedTriggerProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Names no description for its trigger, as a select the app gives
+    /// none.
+    #[component]
+    fn UndescribedTrigger(props: UndescribedTriggerProps) -> impl IntoElement {
+        view().child(
+            props.trigger.place(|t| {
+                t.accessibility_described_by_target(None::<crate::element::ElementTarget>)
+            }),
+        )
+    }
+
+    /// A slot's component that names no description leaves the app's
+    /// element the one the app names (its error line).
+    #[test]
+    fn a_slots_element_keeps_the_description_the_app_names() {
+        let mut c = mount_host::<UndescribedTrigger>();
+        let mut ops = fill_trigger();
+        ops.extend([
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 10,
+                text: "Required".into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 8,
+                before: None,
+            },
+            Op::SetProp {
+                id: 6,
+                prop: Prop::Accessibility(crate::AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(8),
+                ))),
+            },
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        let trigger = props_of(&c, 6);
+        assert_eq!(trigger.accessibility.described_by, Some(8));
+        assert_eq!(
+            trigger.accessibility.description.as_deref(),
+            Some("Required")
+        );
+    }
+
     #[derive(Clone, PartialEq, Props)]
     struct AnchoredTriggerProps {
         trigger: crate::element::Prop<Option<Slot>>,
