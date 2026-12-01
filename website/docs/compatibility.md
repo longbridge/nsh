@@ -57,8 +57,8 @@ The rules that keep it:
 7. **Security is the one exception.** A capability that cannot be kept safe is closed, listed with its reason and
    named in the release notes.
 
-The promise starts at the first release recorded as compatible and holds for good, whatever the version number
-says. Between releases, an API that only `main` has may still change.
+The promise starts at 0.9.0, the first release recorded as compatible, and holds for good, whatever the version
+number says. 0.8.0 and earlier made no promises. Between releases, an API that only `main` has may still change.
 
 ## How it is enforced
 

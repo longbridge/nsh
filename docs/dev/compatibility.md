@@ -7,7 +7,8 @@ starting after an NSH update is a bug in NSH, never in the app.
 
 This page is the contract and how it is enforced. It holds from the first release recorded in
 `nsh-compat` ("Releasing") on, and for good, whatever the version number says; earlier versions made no promises.
-No release is recorded yet, 0.3.0 through 0.7.0 included: the first one recorded starts the contract.
+The first release recorded is 0.9.0 (`releases/v0.9.0/`): the contract holds from 0.9.0 on. 0.8.0 and earlier
+are not recorded and made no promises.
 
 ## What apps depend on
 
@@ -110,7 +111,7 @@ API. Its checks:
   error and does what its script says. This is what catches what names cannot: `nsh:rt`'s calling conventions,
   props and styles that still parse, behavior.
 
-Until a release is recorded the last two have nothing to check: nothing is frozen.
+The last two hold every recorded release, 0.9.0 the first.
 
 `cargo xtask compat` runs them all: it clones `nsh-compat` into `target/nsh-compat/nsh-compat` (or brings it up to
 date; one with changes of its own is used as it is), links this checkout as `target/nsh-compat/nsh`, builds `nsh` and
