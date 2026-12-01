@@ -1394,12 +1394,34 @@ fn standard_windows_menu(bar: &NSMenu) -> Option<Retained<NSMenu>> {
 
 /// Shows the standard menu bar ([`standard_menu`]) as the app's main menu:
 /// the standalone runner's, which [`relabel`] makes again.
+/// Until the core's labels arrive, the bundle's language labels it, so the
+/// first bar does not show in English before them (#3770).
 pub(crate) fn show_standard_menu(surface: &Surface) {
+    if *surface.chrome.labels.borrow() == MenuLabels::default() {
+        let localizations = objc2_foundation::NSBundle::mainBundle().preferredLocalizations();
+        let first = localizations.firstObject().map(|l| l.to_string());
+        if let Some(labels) = first.as_deref().and_then(first_labels) {
+            surface.chrome.labels.replace(labels);
+        }
+    }
     let menu = standard_menu(surface.mtm, &surface.chrome.labels.borrow());
     let app = NSApplication::sharedApplication(surface.mtm);
     app.setMainMenu(Some(&menu));
     app.setWindowsMenu(standard_windows_menu(&menu).as_deref());
     surface.chrome.standard_menu.replace(Some(menu));
+}
+
+/// The labels of the bundle's preferred localization (`zh-Hans`), shown
+/// before the core's; `None` for English, whose labels are the defaults.
+fn first_labels(localization: &str) -> Option<MenuLabels> {
+    let english = localization == "en"
+        || localization.starts_with("en-")
+        || localization.starts_with("en_")
+        || localization == "Base";
+    if english {
+        return None;
+    }
+    MenuLabels::__for_language(localization, true)
 }
 
 /// The core translated new labels ([`DesktopCommand::SetMenuLabels`]): this
@@ -1831,6 +1853,19 @@ pub(crate) fn window_changed(surface: &Surface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first bar takes the bundle's language, and English bundles keep
+    /// the default labels (#3770).
+    #[test]
+    fn the_first_bar_reads_the_bundle_language() {
+        let chinese = first_labels("zh-Hans").expect("Chinese labels");
+        assert_eq!(chinese.window_menu.as_deref(), Some("窗口"));
+        assert!(chinese.role(MenuRole::Copy).is_some());
+        assert_eq!(first_labels("en"), None);
+        assert_eq!(first_labels("en-GB"), None);
+        assert_eq!(first_labels("Base"), None);
+        assert_eq!(first_labels(""), None);
+    }
 
     /// Items with a role and no label of their own read the translated labels,
     /// as they are, and English for the roles it does not label, the app
