@@ -4754,9 +4754,7 @@ expect Keyed: row 0
 covers [props] DataTable.rowHeight
 covers [props] DataTable.headerHeight
 covers [props] DataTable.fontFamily
-covers [props] DataTable.rowSelectable
 covers [props] DataTable.rowHeader
-covers [props] DataTable.loopSelection
 covers [events] DataTable.onVisibleColumnsChange
 covers [events] DataTable.onColumnResize
 
