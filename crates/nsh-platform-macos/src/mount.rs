@@ -340,6 +340,7 @@ impl Mounter {
         match item {
             MountItem::Create { id, kind } => {
                 let view = NshView::new(surface.mtm, *id, *kind);
+                let tr = std::time::Instant::now();
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -358,6 +359,7 @@ impl Mounter {
                     }
                     _ => {}
                 }
+                crate::view::bench_cb::add_rest(tr.elapsed());
                 self.views.insert(*id, view);
             }
             MountItem::TrackStates { id, states } => {
@@ -525,6 +527,9 @@ impl Mounter {
             MountItem::ViewStyle { id, style } => {
                 let Some(view) = self.get(*id) else { return };
                 let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+                if !(view.leaf_eligible() && (view.is_leaf_layer() || !view.has_parent())) {
+                    view.ensure_layered();
+                }
                 if old.hidden != style.hidden {
                     // The focus inside goes to the root, as when a batch
                     // hides it otherwise, not to AppKit's next key view.

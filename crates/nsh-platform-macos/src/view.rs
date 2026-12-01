@@ -696,9 +696,12 @@ define_class!(
         // display of a view whose transform does not animate.
         #[unsafe(method(layout))]
         fn layout(&self) {
+            let t = std::time::Instant::now();
             // SAFETY: NSView's own layout.
             unsafe { msg_send![super(self), layout] }
+            let s = t.elapsed();
             NshView(self.retain()).set_layer_geometry();
+            bench_cb::add(0, s, t.elapsed());
         }
 
         #[unsafe(method(viewWillStartLiveResize))]
@@ -727,9 +730,12 @@ define_class!(
 
         #[unsafe(method(viewWillDraw))]
         fn view_will_draw(&self) {
+            let t = std::time::Instant::now();
             // SAFETY: NSView's own preparation (it displays the subviews).
             unsafe { msg_send![super(self), viewWillDraw] }
+            let s = t.elapsed();
             NshView(self.retain()).set_layer_geometry();
+            bench_cb::add(1, s, t.elapsed());
         }
 
         #[unsafe(method_id(hitTest:))]
@@ -1986,6 +1992,13 @@ pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
+/// Prototype switch (#2066): text views get their backing layer only when
+/// they are shown as views, not as leaf layers.
+fn lazy_text_layer() -> bool {
+    thread_local! { static ON: bool = std::env::var_os("NSH_PROTO_LAZY_TEXT").is_some(); }
+    ON.with(|v| *v)
+}
+
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
     view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::OnSetNeedsDisplay);
@@ -2053,8 +2066,13 @@ impl NshView {
             listed_by: RefCell::new(None),
         });
         // SAFETY: NSView's designated initializer.
+        let t = std::time::Instant::now();
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
-        setup(&obj);
+        let t1 = std::time::Instant::now();
+        if !(kind == ViewKind::Text && lazy_text_layer()) {
+            setup(&obj);
+        }
+        bench_cb::add_create(t1 - t, t1.elapsed());
         let view = NshView(obj);
         if kind == ViewKind::Scroll {
             view.ensure_container();
@@ -2589,6 +2607,7 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        self.ensure_layered();
         let Some(layer) = self
             .ivars()
             .content
@@ -3220,6 +3239,7 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        self.ensure_layered();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -3332,7 +3352,7 @@ impl NshView {
     /// only its layer is (#2066). Its own view still answers for it:
     /// picking, accessibility and selection reach it through its parent's
     /// leaves.
-    fn leaf_eligible(&self) -> bool {
+    pub(crate) fn leaf_eligible(&self) -> bool {
         if self.kind() != ViewKind::Text
             || self.has_leaves()
             || self.container().subviews().count() != 0
@@ -3357,6 +3377,14 @@ impl NshView {
                 std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.ns().isDescendantOf(ancestor)
             }
             None => self.ns().isDescendantOf(ancestor),
+        }
+    }
+
+    /// Prototype (#2066): gives a text view made without a backing layer
+    /// its layer before it is used as a view.
+    pub(crate) fn ensure_layered(&self) {
+        if !self.ns().wantsLayer() {
+            setup(self.ns());
         }
     }
 
@@ -3889,5 +3917,50 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.max((100.0, 100.0)), (100.0, 200.0));
+    }
+}
+
+/// Local bench only (#2066): calls and time of `layout` / `viewWillDraw`
+/// (super part, whole) since the last `take`.
+pub(crate) mod bench_cb {
+    use std::cell::Cell;
+    use std::time::Duration;
+    thread_local! { static C: Cell<[(u32, f64, f64); 2]> = const { Cell::new([(0, 0.0, 0.0); 2]) }; }
+    thread_local! { static K: Cell<(u32, f64, f64, f64)> = const { Cell::new((0, 0.0, 0.0, 0.0)) }; }
+    pub(crate) fn add_create(init: Duration, setup: Duration) {
+        K.with(|c| {
+            let mut v = c.get();
+            v.0 += 1;
+            v.1 += init.as_secs_f64() * 1000.0;
+            v.2 += setup.as_secs_f64() * 1000.0;
+            c.set(v);
+        });
+    }
+    pub(crate) fn add_rest(d: Duration) {
+        K.with(|c| {
+            let mut v = c.get();
+            v.3 += d.as_secs_f64() * 1000.0;
+            c.set(v);
+        });
+    }
+    pub(crate) fn take_create() -> String {
+        let v = K.with(|c| c.replace((0, 0.0, 0.0, 0.0)));
+        format!("new {} init {:.2} setup {:.2} rest {:.2}", v.0, v.1, v.2, v.3)
+    }
+    pub(crate) fn add(k: usize, sup: Duration, all: Duration) {
+        C.with(|c| {
+            let mut v = c.get();
+            v[k].0 += 1;
+            v[k].1 += sup.as_secs_f64() * 1000.0;
+            v[k].2 += all.as_secs_f64() * 1000.0;
+            c.set(v);
+        });
+    }
+    pub(crate) fn take() -> String {
+        let v = C.with(|c| c.replace([(0, 0.0, 0.0); 2]));
+        format!(
+            "layout {}/{:.2}/{:.2} willDraw {}/{:.2}/{:.2}",
+            v[0].0, v[0].1, v[0].2, v[1].0, v[1].1, v[1].2
+        )
     }
 }

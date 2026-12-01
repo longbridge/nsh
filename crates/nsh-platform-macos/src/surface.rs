@@ -834,13 +834,14 @@ impl Surface {
                     log::info!(target: "nsh::bench", "drain write_animations {:.2} revisit {:.2}", a.as_secs_f64() * 1000.0, (t.elapsed() - a).as_secs_f64() * 1000.0);
                 }
             }
+            let _ = crate::view::bench_cb::take();
             inner_end.set(Some(Instant::now()));
         });
         if let Some(e) = inner_end.get()
             && e.elapsed().as_secs_f64() > 0.002
             && std::env::var_os("NSH_BENCH_MOUNT").is_some()
         {
-            log::info!(target: "nsh::bench", "drain ca_commit {:.2}", e.elapsed().as_secs_f64() * 1000.0);
+            log::info!(target: "nsh::bench", "drain ca_commit {:.2} | {}", e.elapsed().as_secs_f64() * 1000.0, crate::view::bench_cb::take());
         }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.
@@ -1005,6 +1006,7 @@ impl Surface {
         let model_ms = tm.elapsed().as_secs_f64() * 1000.0;
         if bench {
             let flush_ms = 0.0;
+            log::info!(target: "nsh::bench", "create split {}", crate::view::bench_cb::take_create());
             log::info!(target: "nsh::bench", "after raster {raster_ms:.2} access {access_ms:.2} window {window_ms:.2} test_model {model_ms:.2}");
             let names = ["create", "insert", "text", "frame", "style", "other"];
             let parts: Vec<String> = names
