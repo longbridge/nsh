@@ -4028,6 +4028,26 @@ impl<M: TextEngine> Core<M> {
                 kept.push((id, command));
                 continue;
             }
+            if matches!(
+                command,
+                Command::Reload
+                    | Command::GoBack
+                    | Command::GoForward
+                    | Command::StopLoading
+                    | Command::InjectJavaScript(_)
+                    | Command::Evaluate { .. }
+                    | Command::CancelEvaluate { .. }
+                    | Command::PostMessage(_)
+                    | Command::SendInput(_)
+                    | Command::Load(_)
+                    | Command::WebViewRequest(_)
+            ) && self.web_view_rules_unavailable(key)
+            {
+                if let Command::Evaluate { request, .. } = command {
+                    self.reject_web_evaluation_without_content_rules(id, request);
+                }
+                continue;
+            }
             // `Image.getSize` / `prefetch` load what the check granted
             // (`Access::media_url`).
             if let Command::ImageInfo { id: request, uri } = &mut command {
@@ -4337,7 +4357,7 @@ impl<M: TextEngine> Core<M> {
         self.sync_grid_role(key);
         self.became(key);
         if kind == Kind::WebView && !self.components.environment.web_views {
-            self.web_view_unavailable(id);
+            self.web_view_unavailable(id, "web views are not available on this platform");
         }
         Ok(())
     }
@@ -4345,21 +4365,25 @@ impl<M: TextEngine> Core<M> {
     /// A web view on a platform that shows none fails at once (`onError`
     /// with `code` `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`). Always reported:
     /// the `onError` listener is set after the node is made.
-    fn web_view_unavailable(&mut self, id: NodeId) {
+    fn web_view_unavailable(&mut self, id: NodeId, message: &str) {
         self.events.push(crate::element::JsEvent::Event(
             id,
             EventKind::Error,
             EventPayload::Map(vec![
-                (
-                    "message",
-                    PayloadValue::Str("web views are not available on this platform".into()),
-                ),
+                ("message", PayloadValue::Str(message.into())),
                 (
                     "code",
                     PayloadValue::Str(crate::element::codes::UNAVAILABLE.into()),
                 ),
             ]),
         ));
+    }
+
+    fn web_view_rules_unavailable(&self, key: Key) -> bool {
+        matches!(
+            self.nodes[key as usize].control.as_deref(),
+            Some(NativeProps::WebView(props)) if props.block_network_loads
+        ) && !self.components.environment.web_view_content_rules
     }
 
     /// Whether node `key` is a control: a view with a control's
@@ -7259,14 +7283,15 @@ impl<M: TextEngine> Core<M> {
                     self.set_disabled(key, d);
                 }
                 let node = &mut self.nodes[key as usize];
-                // The platforms make a web view with its website data store
-                // and the URL schemes it serves, from its first props.
                 if node.created
                     && let Some(NativeProps::WebView(p)) = node.control.as_deref()
                 {
                     let changed = match &prop {
                         NativeProp::Incognito(on) => Some(("`incognito` is", *on != p.incognito)),
                         NativeProp::Zoomable(on) => Some(("`zoomable` is", *on != p.zoomable)),
+                        NativeProp::BlockNetworkLoads(on) => {
+                            Some(("`blockNetworkLoads` is", *on != p.block_network_loads))
+                        }
                         // A re-render builds new handlers: only a change
                         // of the schemes served is worth a warning.
                         NativeProp::UrlSchemes(schemes) => Some((
@@ -8565,9 +8590,16 @@ impl<M: TextEngine> Core<M> {
             node.attached.clear();
             flags |= dirty::TEXT_BUILD;
         }
+        let rules_unavailable = kind == Kind::WebView && self.web_view_rules_unavailable(key);
+        if rules_unavailable && self.components.environment.web_views {
+            self.web_view_unavailable(
+                id,
+                "web view content rules are not available on this platform",
+            );
+        }
         self.mount.push(MountItem::Create {
             id,
-            kind: if parent_list {
+            kind: if parent_list || rules_unavailable {
                 ViewKind::View
             } else {
                 kind.view_kind()
@@ -9071,6 +9103,7 @@ impl<M: TextEngine> Core<M> {
             let node = &self.nodes[key as usize];
             if flags & dirty::NATIVE != 0
                 && let Some(control) = &node.control
+                && !self.web_view_rules_unavailable(key)
             {
                 self.mount.push(MountItem::NativeProps {
                     id,
@@ -13156,6 +13189,7 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::BackForwardGestures(v)) => p.back_forward_gestures = v,
         (NativeProps::WebView(p), P::Incognito(v)) => p.incognito = v,
         (NativeProps::WebView(p), P::Zoomable(v)) => p.zoomable = v,
+        (NativeProps::WebView(p), P::BlockNetworkLoads(v)) => p.block_network_loads = v,
         (NativeProps::WebView(p), P::UrlSchemes(v)) => p.url_schemes = v,
         (NativeProps::WebView(p), P::DeferDownloads(v)) => p.defer_downloads = v,
         (NativeProps::Video(p), P::Source(v)) => {

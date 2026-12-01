@@ -62,6 +62,13 @@ of what is in scope: a host element's primitive is imported from its home (`impo
 in place, a component is imported (`import { Chart } from "app/native"`) or local; lowercase tags are errors
 (`native-pipeline.md`).
 
+## WebView content rules
+
+An opted-in `blockNetworkLoads` view keeps the setting for its lifetime. AppKit and UIKit advertise
+`Environment::web_view_content_rules`, turn on WebKit's Lockdown Mode and install WebKit content rules
+before the page can load. When the backend lacks that capability, the core mounts a plain view,
+reports the unavailable error, and withholds WebView props and commands.
+
 ## WebView downloads
 
 `nsh_core::webview::downloads` owns download sessions, exposed through `nsh_core::webview`. A Rust host registers

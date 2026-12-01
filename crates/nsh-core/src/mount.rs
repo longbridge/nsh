@@ -96,6 +96,9 @@ pub struct WebProps {
     /// The person can pinch to zoom the page, past its viewport's scale
     /// limits. Read when the platform makes the web view, as `incognito`.
     pub zoomable: bool,
+    /// WebKit blocks HTTP and HTTPS loads in this view. The platform installs
+    /// the content rules before loading any page. Read when the view is made.
+    pub block_network_loads: bool,
     /// The URL schemes the page loads from the app
     /// ([`crate::web_resource`]). Read when the platform makes the web
     /// view, as `incognito`.
@@ -123,6 +126,7 @@ impl Default for WebProps {
             back_forward_gestures: false,
             incognito: false,
             zoomable: false,
+            block_network_loads: false,
             url_schemes: Vec::new(),
             defer_downloads: false,
         }

@@ -11,6 +11,7 @@ import { WebView } from "nsh";
 
 function App() {
   const html = signal(false);
+  const error = signal("");
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <View testID="html" onPress={() => html.set(true)}>
@@ -32,6 +33,12 @@ function App() {
         ios={{ allowsBackForwardNavigationGestures: true }}
         style={{ width: 200, height: 120 }}
       />
+      <WebView
+        blockNetworkLoads
+        html="<p>Local page</p>"
+        onError={(event) => error.set(event.code ?? "Unknown error")}
+      />
+      <Text>{error()}</Text>
     </View>
   );
 }

@@ -1707,6 +1707,15 @@ impl WebView {
         self.set(Prop::Native(NativeProp::Zoomable(zoomable)))
     }
 
+    /// Blocks HTTP, HTTPS and WebSocket loads on macOS AppKit and iOS.
+    /// WebKit Lockdown Mode disables WebRTC, JavaScript JIT, WebAssembly and
+    /// WebGL in the view. If the platform cannot apply the policy, the view
+    /// stays blank and reports [`Self::on_unavailable`].
+    /// Defaults to false and is read when the web view is made.
+    pub fn block_network_loads(self, block: bool) -> Self {
+        self.set(Prop::Native(NativeProp::BlockNetworkLoads(block)))
+    }
+
     /// Serves the page the URLs of `scheme` (`"app-image"` for
     /// `<img src="app-image://img/1">`, the form every platform passes on as
     /// written) from the app: `handler` answers each

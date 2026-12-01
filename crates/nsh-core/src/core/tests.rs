@@ -15378,6 +15378,201 @@ fn web_view_incognito_is_read_when_it_is_made() {
 }
 
 #[test]
+fn web_view_network_blocking_is_read_when_it_is_made() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        web_view_content_rules: true,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::WebView,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::BlockNetworkLoads(true)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::Html(Some("<p>First page</p>".into()))),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    let props = |batch: MountBatch| {
+        batch
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::NativeProps {
+                    id: 2,
+                    props: crate::NativeProps::WebView(p),
+                } => Some(p),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let first = props(c.commit().unwrap());
+    assert!(first.block_network_loads);
+    assert!(
+        matches!(first.source, crate::WebSource::Html { html, .. } if &*html == "<p>First page</p>")
+    );
+
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::BlockNetworkLoads(false)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::Html(Some("<p>Next page</p>".into()))),
+            },
+        ],
+    );
+    let next = props(c.commit().unwrap());
+    assert!(next.block_network_loads);
+    assert!(
+        matches!(next.source, crate::WebSource::Html { html, .. } if &*html == "<p>Next page</p>")
+    );
+}
+
+#[test]
+fn web_view_without_requested_network_blocking_stays_blank() {
+    use crate::element::{Answer, codes};
+
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        web_evaluate: true,
+        ..Default::default()
+    });
+    for (id, block) in [(2, true), (4, false)] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id,
+                    tag: Tag::WebView,
+                },
+                Op::SetProp {
+                    id,
+                    prop: Prop::Native(NativeProp::BlockNetworkLoads(block)),
+                },
+                Op::SetProp {
+                    id,
+                    prop: Prop::Native(NativeProp::Html(Some("<p>Local page</p>".into()))),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                Op::Command {
+                    id,
+                    command: Command::Load(
+                        crate::WebLoad::new("https://example.test/", Vec::new()).unwrap(),
+                    ),
+                },
+                Op::Command {
+                    id,
+                    command: Command::InjectJavaScript("1".into()),
+                },
+            ],
+        );
+    }
+    let (answer, slot) = Answer::new();
+    c.start_web_evaluation(2, "1".into(), T, slot.clone());
+    let batch = c.commit().unwrap();
+    assert!(batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Create {
+            id: 2,
+            kind: ViewKind::View
+        }
+    )));
+    assert!(!batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Create {
+            id: 2,
+            kind: ViewKind::WebView
+        } | MountItem::NativeProps { id: 2, .. }
+            | MountItem::Command { id: 2, .. }
+    )));
+    assert!(batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Create {
+            id: 4,
+            kind: ViewKind::WebView
+        }
+    )));
+    assert!(matches!(
+        web_source(&batch, 4),
+        Some(crate::WebSource::Html { .. })
+    ));
+    assert!(batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Command {
+            id: 4,
+            command: Command::Load(_)
+        }
+    )));
+    assert_eq!(
+        slot.borrow_mut().value.take().unwrap().unwrap_err().code(),
+        Some(codes::UNAVAILABLE)
+    );
+    drop(answer);
+
+    let errors: Vec<_> = js_events(&mut c)
+        .into_iter()
+        .filter_map(|event| match event {
+            (id, EventKind::Error, EventPayload::Map(fields)) => Some((id, fields)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(&errors[..], [(2, fields)] if fields.iter().any(|(key, value)|
+            *key == "code" && *value == PayloadValue::Str(codes::UNAVAILABLE.into())
+        ))
+    );
+
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::BlockNetworkLoads(false)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Native(NativeProp::Html(Some("<p>Another page</p>".into()))),
+            },
+            Op::Command {
+                id: 2,
+                command: Command::Reload,
+            },
+        ],
+    );
+    assert!(
+        !c.commit()
+            .is_some_and(|batch| batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::NativeProps { id: 2, .. } | MountItem::Command { id: 2, .. }
+            )))
+    );
+    assert!(js_events(&mut c).is_empty());
+}
+
+#[test]
 fn web_view_zoomable_is_read_when_it_is_made() {
     let mut c = core();
     let web = |batch: &MountBatch| {

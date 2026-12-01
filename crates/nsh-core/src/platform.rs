@@ -589,6 +589,9 @@ pub struct Environment {
     /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`. A web engine that fails only
     /// when a web view starts reports that error itself.
     pub web_views: bool,
+    /// Whether the backend can install content rules before a web view loads.
+    /// The backend sets this when it starts. False by default.
+    pub web_view_content_rules: bool,
     /// The platform carries out a web view's requests
     /// ([`crate::Command::WebViewRequest`]: a pending download's
     /// destination or cancellation; the desktops); without it, they answer
@@ -691,6 +694,7 @@ impl Default for Environment {
             web_input: false,
             web_evaluate: false,
             web_views: true,
+            web_view_content_rules: false,
             webview_requests: false,
             shaders: true,
         }

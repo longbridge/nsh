@@ -14,7 +14,7 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::web_download;
+use nsh_platform_apple::{web_content_rules, web_download};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -439,17 +439,30 @@ fn js_string(s: &str) -> String {
 /// A web view: a `NshView` placed by the core, holding the WKWebView.
 pub(crate) struct WebHost {
     pub(crate) view: Retained<NshView>,
-    /// The WKWebView, made with the first props (`incognito` picks its
-    /// website data store).
+    content: Rc<RefCell<WebContent>>,
+}
+
+enum WebSetup {
+    New,
+    Compiling(Vec<WebAction>),
+    Complete,
+}
+
+enum WebAction {
+    Props(Box<WebProps>),
+    Command(nsh_core::Command),
+}
+
+struct WebContent {
+    view: Retained<NshView>,
+    setup: WebSetup,
     web: Option<Retained<AnyObject>>,
-    /// [`Self::make`] ran.
-    made: bool,
     handler: Retained<WebHandler>,
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// Serves the URL schemes of the first props while the web view is
     /// here.
     schemes: Option<nsh_platform_apple::web_scheme::SchemeServer>,
-    props: WebProps,
+    props: Option<WebProps>,
 }
 
 impl WebHost {
@@ -482,24 +495,99 @@ impl WebHost {
         let download = web_download::Transport::new(mtm, emit, allows);
         let handler = WebHandler::new(mtm, id, control, access, download, evaluations.clone());
         Self {
-            view,
-            web: None,
-            made: false,
-            handler,
-            evaluations,
-            schemes: None,
-            props: WebProps {
-                // Forces the first `configure` to load.
-                source: WebSource::Uri("".into()),
-                ..WebProps::default()
-            },
+            view: view.clone(),
+            content: Rc::new(RefCell::new(WebContent {
+                view,
+                setup: WebSetup::New,
+                web: None,
+                handler,
+                evaluations,
+                schemes: None,
+                props: None,
+            })),
         }
     }
 
-    /// Makes the WKWebView, keeping its website data in memory only (a
-    /// store of its own) when `incognito`, serving the app's URL schemes.
-    fn make(&mut self, p: &WebProps) {
-        self.made = true;
+    pub(crate) fn configure(&mut self, p: WebProps) {
+        let mut content = self.content.borrow_mut();
+        match &mut content.setup {
+            WebSetup::New => {}
+            WebSetup::Compiling(sent) => {
+                if let Some(WebAction::Props(latest)) = sent.last_mut() {
+                    **latest = p;
+                } else {
+                    sent.push(WebAction::Props(Box::new(p)));
+                }
+                return;
+            }
+            WebSetup::Complete => {
+                content.apply(p);
+                return;
+            }
+        }
+
+        let Some(config) = content.configuration(&p) else {
+            content.setup = WebSetup::Complete;
+            content.apply(p);
+            return;
+        };
+        if !p.block_network_loads {
+            content.setup = WebSetup::Complete;
+            content.make(&config);
+            content.apply(p);
+            return;
+        }
+
+        content.setup = WebSetup::Compiling(vec![WebAction::Props(Box::new(p))]);
+        drop(content);
+        let weak = Rc::downgrade(&self.content);
+        let ready_config = config.clone();
+        web_content_rules::install(&config, move |installed| {
+            let Some(content) = weak.upgrade() else {
+                return;
+            };
+            let mut content = content.borrow_mut();
+            let WebSetup::Compiling(sent) =
+                std::mem::replace(&mut content.setup, WebSetup::Complete)
+            else {
+                return;
+            };
+            if installed {
+                content.make(&ready_config);
+            } else {
+                content
+                    .handler
+                    .send(EventKind::Error, web_content_rules::unavailable());
+            }
+            for action in sent {
+                match action {
+                    WebAction::Props(p) => content.apply(*p),
+                    WebAction::Command(command) => content.command(&command),
+                }
+            }
+        });
+    }
+
+    pub(crate) fn command(&self, command: &nsh_core::Command) {
+        let mut content = self.content.borrow_mut();
+        if let WebSetup::Compiling(sent) = &mut content.setup {
+            sent.push(WebAction::Command(command.clone()));
+        } else {
+            content.command(command);
+        }
+    }
+
+    pub(crate) fn set_events(&self, events: EventMask) {
+        self.content.borrow().handler.set_events(events);
+    }
+
+    pub(crate) fn web_request(&self, request: &WebViewRequest) {
+        self.content.borrow().handler.web_request(request);
+    }
+}
+
+impl WebContent {
+    fn configuration(&mut self, p: &WebProps) -> Option<Retained<AnyObject>> {
         if !webkit() {
             // No WKWebView: the app hears it and shows what it has instead.
             self.handler.send(
@@ -515,12 +603,12 @@ impl WebHost {
                     ),
                 ]),
             );
-            return;
+            return None;
         }
         let handler = &self.handler;
         // SAFETY: WebKit's documented API, sent dynamically; the handler
         // is unregistered when the host is dropped.
-        let web = unsafe {
+        unsafe {
             let config: Retained<AnyObject> = msg_send![class(c"WKWebViewConfiguration"), new];
             // A phone's WKWebViewConfiguration answers `false` here, and a
             // page's `playsinline` does not help: the first frame of a video
@@ -554,8 +642,16 @@ impl WebHost {
                 nsh_platform_apple::web_scheme::serve(handler.mtm(), &config, &p.url_schemes);
             let content: Retained<AnyObject> = msg_send![&config, userContentController];
             let _: () = msg_send![&content, addScriptMessageHandler: &**handler, name: &*NSString::from_str("nsh")];
+            Some(config)
+        }
+    }
+
+    fn make(&mut self, config: &AnyObject) {
+        let handler = &self.handler;
+        // SAFETY: a WKWebView is a UIView. Its handlers are removed on drop.
+        let web = unsafe {
             let alloc: Allocated<AnyObject> = msg_send![class(c"WKWebView"), alloc];
-            let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: &*config];
+            let web: Option<Retained<AnyObject>> = msg_send![alloc, initWithFrame: CGRect::new(CGPoint::ZERO, CGSize::ZERO), configuration: config];
             let Some(web) = web else { return };
             let _: () = msg_send![&web, setNavigationDelegate: &**handler];
             let _: () = msg_send![&web, setUIDelegate: &**handler];
@@ -571,19 +667,14 @@ impl WebHost {
         self.web = Some(web);
     }
 
-    pub(crate) fn configure(&mut self, p: WebProps) {
+    fn apply(&mut self, p: WebProps) {
         self.handler.set_defer_downloads(p.defer_downloads);
         // Before the source loads: it applies to that navigation.
         self.handler.set_allow_origin(p.allow_origin.clone());
         self.handler
             .set_allow_navigation(p.allow_navigation.clone());
-        if !self.made {
-            // The core keeps `incognito` and the URL schemes from changing
-            // once it is made.
-            self.make(&p);
-        }
         let Some(web) = &self.web else {
-            self.props = p;
+            self.props = Some(p);
             return;
         };
         if !p.javascript_enabled {
@@ -591,13 +682,19 @@ impl WebHost {
         }
         // SAFETY: WebKit's documented API.
         unsafe {
-            let scripts_changed = p.injected_js != self.props.injected_js
-                || p.injected_js_before != self.props.injected_js_before
-                || self.props.source == WebSource::Uri("".into());
+            let scripts_changed = self.props.as_ref().is_none_or(|old| {
+                p.injected_js != old.injected_js || p.injected_js_before != old.injected_js_before
+            });
             if scripts_changed {
                 let config: Retained<AnyObject> = msg_send![web, configuration];
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
                 let _: () = msg_send![&content, removeAllUserScripts];
+                if p.block_network_loads && !web_content_rules::add_webrtc_guard(&content) {
+                    self.props = None;
+                    self.handler
+                        .send(EventKind::Error, web_content_rules::unavailable());
+                    return;
+                }
                 let add = |source: &str, at_end: bool| {
                     let alloc: Allocated<AnyObject> = msg_send![class(c"WKUserScript"), alloc];
                     let script: Retained<AnyObject> = msg_send![
@@ -625,7 +722,12 @@ impl WebHost {
             let prefs: Retained<AnyObject> = msg_send![&config, defaultWebpagePreferences];
             let _: () =
                 msg_send![&prefs, setAllowsContentJavaScript: Bool::new(p.javascript_enabled)];
-            if p.source != self.props.source || scripts_changed {
+            if scripts_changed
+                || self
+                    .props
+                    .as_ref()
+                    .is_some_and(|old| p.source != old.source)
+            {
                 if p.source != WebSource::None {
                     self.evaluations.navigated();
                 }
@@ -648,20 +750,20 @@ impl WebHost {
                 }
             }
         }
-        self.props = p;
+        self.props = Some(p);
     }
 
     /// `reload()`, `goBack()`, `goForward()`, `stopLoading()`,
     /// `injectJavaScript()`, `postMessage()` and `load()`.
-    pub(crate) fn command(&self, command: &nsh_core::Command) {
+    fn command(&self, command: &nsh_core::Command) {
         if let nsh_core::Command::WebViewRequest(request) = command {
             self.handler.web_request(request);
             return;
         }
         match command {
             nsh_core::Command::Evaluate { request, script } => {
-                self.evaluations
-                    .start(*request, script, self.props.javascript_enabled);
+                let scripts_enabled = self.props.as_ref().is_none_or(|p| p.javascript_enabled);
+                self.evaluations.start(*request, script, scripts_enabled);
                 return;
             }
             nsh_core::Command::CancelEvaluate { request } => {
@@ -724,19 +826,9 @@ impl WebHost {
             }
         }
     }
-    /// The events the app listens to changed: downloads are held for the
-    /// core while it listens for either download event.
-    pub(crate) fn set_events(&self, events: EventMask) {
-        self.handler.set_events(events);
-    }
-
-    /// Carries out a web view request the core asked this view for.
-    pub(crate) fn web_request(&self, request: &WebViewRequest) {
-        self.handler.web_request(request);
-    }
 }
 
-impl Drop for WebHost {
+impl Drop for WebContent {
     fn drop(&mut self) {
         // A transfer still writing keeps the transport (and its events)
         // alive until WebKit confirms it stopped, so the core can clean its

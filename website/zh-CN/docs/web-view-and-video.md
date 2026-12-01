@@ -71,7 +71,7 @@ pub fn App() -> impl IntoElement {
 
 ### 属性
 
-在 Rust 中，每个属性是一个蛇形命名的构建方法（`injected_java_script`、`java_script_enabled`、`scrollable`、`user_agent`、`incognito`；`injectedJavaScriptBeforeContentLoaded` 对应 `injected_java_script_before_content`，iOS 的 `allowsBackForwardNavigationGestures` 对应 `back_forward_gestures`），每个事件是一个 `on_…` 方法（`on_navigation_state_change`），其监听函数收到 `WebNavigation`（`url`、`title`、`loading`、`can_go_back`、`can_go_forward`），`on_error` 和 `on_message` 收到 `&str`。Rust 还可以用 `url_scheme` 向页面提供应用自己的资源（[见下文](#应用提供的资源)）。
+在 Rust 中，每个属性是一个蛇形命名的构建方法（`injected_java_script`、`java_script_enabled`、`scrollable`、`user_agent`、`incognito`、`block_network_loads`；`injectedJavaScriptBeforeContentLoaded` 对应 `injected_java_script_before_content`，iOS 的 `allowsBackForwardNavigationGestures` 对应 `back_forward_gestures`），每个事件是一个 `on_…` 方法（`on_navigation_state_change`），其监听函数收到 `WebNavigation`（`url`、`title`、`loading`、`can_go_back`、`can_go_forward`），`on_error` 和 `on_message` 收到 `&str`。Rust 还可以用 `url_scheme` 向页面提供应用自己的资源（[见下文](#应用提供的资源)）。
 
 | 属性 | 类型 | 默认值 | 说明 |
 |---|---|---|---|
@@ -87,6 +87,7 @@ pub fn App() -> impl IntoElement {
 | `userAgent` | `string` | | 浏览器的 user agent 字符串。 |
 | `incognito` | `boolean` | `false` | 页面的网站数据只与网页视图同存亡，各平台的做法见[下文](#网站数据)。在网页视图创建时读取。 |
 | `zoomable` | `boolean` | `false` | 用户可以双指缩放页面，也可以超出页面 viewport 的缩放限制：Android 上是内置缩放（不显示缩放按钮），iOS 上忽略 viewport 的缩放限制，macOS 上是放大。关闭时保持各平台自己的行为（Android 和 macOS 不缩放，iOS 在 viewport 允许的范围内缩放，Windows 可以缩放）。在网页视图创建时读取。 |
+| `blockNetworkLoads` | `boolean` | `false` | 使用 WebKit 内容规则拦截 HTTP、HTTPS 和 WebSocket 加载，并在锁定模式下运行，不提供 WebRTC。在网页视图创建时读取。[拦截网络加载](#拦截网络加载)。 |
 | `ios={{ allowsBackForwardNavigationGestures }}` | `boolean` | | iOS：滑动在页面历史中前进后退。 |
 | `desktop={{ allowsBackForwardNavigationGestures }}` | `boolean` | | macOS：双指在触控板上轻扫，在页面历史中前进后退；Windows：在触摸屏上轻扫；Linux：在触控板上轻扫。 |
 
@@ -96,7 +97,7 @@ pub fn App() -> impl IntoElement {
 |---|---|---|
 | `onLoadStart` | `WebViewNavigation` | 页面开始加载。 |
 | `onLoad` | `WebViewNavigation` | 页面加载完成。 |
-| `onError` | `{ message, code? }` | 加载失败、平台无法显示网页视图（`code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`），或页面的进程结束（`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`）；均见下文。 |
+| `onError` | `{ message, code? }` | 加载失败、平台无法显示网页视图或安装所需的内容规则（`code` 为 `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`），或页面的进程结束（`code` 为 `"ERR_NSH_WEBVIEW_TERMINATED"`）；均见下文。 |
 | `onNavigationStateChange` | `WebViewNavigation` | URL、标题、加载状态或历史改变。 |
 | `onMessage` | `{ data: string }` | 页面发来消息（见下文）。 |
 
@@ -425,6 +426,21 @@ use nsh_core::prelude::*;
 let input = signal(false);
 spawn(async move { input.set(web_input_available().await) });
 ```
+
+### 拦截网络加载
+
+创建用于显示本地 HTML 的 AppKit 或 UIKit 网页视图时，设置 `blockNetworkLoads`。
+Native Shell 会在加载页面前安装 WebKit 内容规则，拦截 HTTP 和 HTTPS 文档、资源、WebSocket 连接以及这些地址的 DNS 预解析和预连接。
+网页视图还会运行在 WebKit 的锁定模式下：每个 frame 都没有 WebRTC，页面无法解析 STUN 或 TURN 服务器的域名。锁定模式同时会关闭 JavaScript 的 JIT 编译、WebAssembly、WebGL 和其他部分网页 API。
+
+```tsx
+<WebView html="<p>本地内容</p>" blockNetworkLoads />
+```
+
+Rust 中使用 `.block_network_loads(true)`。要更改设置，请创建新的网页视图。
+如果平台不支持内容规则或锁定模式，或 WebKit 安装失败，网页视图会保持空白，并以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` 调用 `onError`。
+
+请单独配置 JavaScript 和页面的内容安全策略。
 
 ### 网站数据
 

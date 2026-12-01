@@ -62,7 +62,7 @@ use nsh_core::{
     webview::{WebViewOperation, WebViewRequest},
 };
 use nsh_engine::{Access, App, EngineControl, Policy};
-use nsh_platform_apple::web_download;
+use nsh_platform_apple::{web_content_rules, web_download};
 use objc2::{
     DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -512,6 +512,13 @@ fn web_step(surface: &Rc<Surface>, view: &NshView) -> bool {
             }
             web.configure(first);
             return web.config.is_some();
+        }
+        if let Some(rules) = &web.network_rules {
+            match rules.get() {
+                NetworkRules::Compiling => return true,
+                NetworkRules::Failed => return false,
+                NetworkRules::Installed => {}
+            }
         }
         if web.web.is_none() {
             web.build();
@@ -2359,6 +2366,13 @@ fn js_string(s: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetworkRules {
+    Compiling,
+    Installed,
+    Failed,
+}
+
 /// A web view: the `WKWebView` (when WebKit loads) filling its node's view,
 /// made with its first props (`incognito` picks its website data store).
 struct WebHost {
@@ -2367,6 +2381,7 @@ struct WebHost {
     web: Option<Retained<AnyObject>>,
     /// The `WKWebViewConfiguration` it is made with ([`Self::configure`]).
     config: Option<Retained<AnyObject>>,
+    network_rules: Option<Rc<Cell<NetworkRules>>>,
     handler: Retained<WebHandler>,
     /// Serves the URL schemes of the first props while the web view is
     /// here.
@@ -2429,6 +2444,7 @@ impl WebHost {
             holder: objc2::rc::Weak::new(&**view),
             web: None,
             config: None,
+            network_rules: None,
             handler,
             schemes: None,
             props: None,
@@ -2447,7 +2463,11 @@ impl WebHost {
     /// else its first props configure applies to a made web view: the
     /// message handler here, scripts and preferences in [`Self::set`].
     fn adopt(&mut self, p: &WebProps) -> bool {
-        if self.config.is_some() || p.incognito || !p.url_schemes.is_empty() {
+        if self.config.is_some()
+            || p.incognito
+            || p.block_network_loads
+            || !p.url_schemes.is_empty()
+        {
             return false;
         }
         let Some(view) = self.holder.load().and_then(|v| NshView::from_ns(&v)) else {
@@ -2487,7 +2507,15 @@ impl WebHost {
     /// pool and default website data store, which the configuration
     /// reaches for here so that their cost is not the `WKWebView`'s frame.
     fn configure(&mut self, p: &WebProps) {
-        if self.config.is_some() || !webkit() {
+        if self.config.is_some() || self.network_rules.is_some() {
+            return;
+        }
+        if !webkit() {
+            if p.block_network_loads {
+                self.network_rules = Some(Rc::new(Cell::new(NetworkRules::Failed)));
+                self.handler
+                    .emit(EventKind::Error, web_content_rules::unavailable);
+            }
             return;
         }
         let handler = &self.handler;
@@ -2524,6 +2552,29 @@ impl WebHost {
                 Some(config)
             })()
         };
+        if p.block_network_loads {
+            let status = Rc::new(Cell::new(NetworkRules::Compiling));
+            self.network_rules = Some(status.clone());
+            if let Some(config) = &config {
+                let weak = Rc::downgrade(&status);
+                let handler = objc2::rc::Weak::new(&*self.handler);
+                web_content_rules::install(config, move |installed| {
+                    let Some(status) = weak.upgrade() else { return };
+                    if installed {
+                        status.set(NetworkRules::Installed);
+                    } else {
+                        status.set(NetworkRules::Failed);
+                        if let Some(handler) = handler.load() {
+                            handler.emit(EventKind::Error, web_content_rules::unavailable);
+                        }
+                    }
+                });
+            } else {
+                status.set(NetworkRules::Failed);
+                self.handler
+                    .emit(EventKind::Error, web_content_rules::unavailable);
+            }
+        }
         self.config = config;
     }
 
@@ -2539,6 +2590,13 @@ impl WebHost {
     /// Makes the `WKWebView` with its configuration, if it has one, and
     /// hosts it in its node's view.
     fn build(&mut self) {
+        if self
+            .network_rules
+            .as_ref()
+            .is_some_and(|status| status.get() != NetworkRules::Installed)
+        {
+            return;
+        }
         let Some(view) = self.holder.load().and_then(|v| NshView::from_ns(&v)) else {
             return;
         };
@@ -2586,8 +2644,6 @@ impl WebHost {
         self.handler
             .set_allow_navigation(p.allow_navigation.clone());
         if self.props.is_none() && self.web.is_none() {
-            // The core keeps `incognito` and the URL schemes from changing
-            // once it is made.
             self.make(p);
         }
         let Some(web) = &self.web else { return };
@@ -2606,6 +2662,11 @@ impl WebHost {
             if scripts_changed {
                 let content: Retained<AnyObject> = msg_send![&config, userContentController];
                 let _: () = msg_send![&content, removeAllUserScripts];
+                if p.block_network_loads && !web_content_rules::add_webrtc_guard(&content) {
+                    self.handler
+                        .emit(EventKind::Error, web_content_rules::unavailable);
+                    return;
+                }
                 let add = |source: &str, at_end: bool| {
                     let Some(cls) = class(c"WKUserScript") else {
                         return;

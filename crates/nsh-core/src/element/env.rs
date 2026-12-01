@@ -116,6 +116,9 @@ pub struct Environment {
     /// The platform shows web views
     /// ([`crate::platform::Environment::web_views`]).
     pub web_views: bool,
+    /// Whether the platform can install content rules before a web view loads
+    /// ([`crate::platform::Environment::web_view_content_rules`]).
+    pub web_view_content_rules: bool,
     /// The platform carries out web view requests
     /// ([`crate::platform::Environment::webview_requests`]).
     pub webview_requests: bool,
@@ -176,6 +179,7 @@ impl Default for Environment {
             web_input: false,
             web_evaluate: false,
             web_views: true,
+            web_view_content_rules: false,
             webview_requests: false,
             shaders: true,
         }

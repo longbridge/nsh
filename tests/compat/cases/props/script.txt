@@ -227,6 +227,8 @@ covers [props] scrollable
 covers [props] incognito
 covers [props] zoomable
 covers [props] allowOrigin
+expect ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
+covers [props] blockNetworkLoads
 covers [props] ios.allowsBackForwardNavigationGestures
 # props-scroll-behavior
 tap id:case-props-scroll-behavior

@@ -76,7 +76,7 @@ In Rust, `web_view(url)` shows a page and `web_view_html(html, base_url)` shows 
 
 ### Props
 
-In Rust each prop is a builder method in snake case (`injected_java_script`, `java_script_enabled`, `scrollable`, `user_agent`, `incognito`; `injected_java_script_before_content` for `injectedJavaScriptBeforeContentLoaded`, `back_forward_gestures` for iOS's `allowsBackForwardNavigationGestures`) and each event an `on_…` method (`on_navigation_state_change`) whose listener gets a `WebNavigation` (`url`, `title`, `loading`, `can_go_back`, `can_go_forward`) or, for `on_error` and `on_message`, a `&str`. Rust also serves the page resources of the app's own with `url_scheme` ([below](#resources-the-app-serves)).
+In Rust each prop is a builder method in snake case (`injected_java_script`, `java_script_enabled`, `scrollable`, `user_agent`, `incognito`, `block_network_loads`; `injected_java_script_before_content` for `injectedJavaScriptBeforeContentLoaded`, `back_forward_gestures` for iOS's `allowsBackForwardNavigationGestures`) and each event an `on_…` method (`on_navigation_state_change`) whose listener gets a `WebNavigation` (`url`, `title`, `loading`, `can_go_back`, `can_go_forward`) or, for `on_error` and `on_message`, a `&str`. Rust also serves the page resources of the app's own with `url_scheme` ([below](#resources-the-app-serves)).
 
 | Prop | Type | Default | Description |
 |---|---|---|---|
@@ -92,6 +92,7 @@ In Rust each prop is a builder method in snake case (`injected_java_script`, `ja
 | `userAgent` | `string` | | The browser's user agent string. |
 | `incognito` | `boolean` | `false` | The pages' website data lives only as long as the web view, as each platform keeps it ([below](#website-data)). Read when the web view is made. |
 | `zoomable` | `boolean` | `false` | The person can pinch to zoom the page, also past its viewport's scale limits: built-in zoom without on-screen buttons on Android, the viewport's limits ignored on iOS, magnification on macOS. Off keeps each platform's own behavior (Android and macOS do not zoom, iOS zooms as far as the viewport allows, Windows zooms). Read when the web view is made. |
+| `blockNetworkLoads` | `boolean` | `false` | Block HTTP, HTTPS and WebSocket loads with WebKit content rules and run in Lockdown Mode, without WebRTC. Read when the web view is made. [Blocking network loads](#blocking-network-loads). |
 | `ios={{ allowsBackForwardNavigationGestures }}` | `boolean` | | iOS: swipe back and forward through the page history. |
 | `desktop={{ allowsBackForwardNavigationGestures }}` | `boolean` | | macOS: swipe with two fingers on the trackpad to go back and forward; Windows: swipe on a touchscreen; Linux: swipe on the touchpad. |
 
@@ -101,7 +102,7 @@ Events:
 |---|---|---|
 | `onLoadStart` | `WebViewNavigation` | A page started loading. |
 | `onLoad` | `WebViewNavigation` | A page finished loading. |
-| `onError` | `{ message, code? }` | Loading failed, the platform shows no web view (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); both below. |
+| `onError` | `{ message, code? }` | Loading failed, the platform cannot show the web view or install its requested content rules (`code` `"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM"`), or the page's process ended (`code` `"ERR_NSH_WEBVIEW_TERMINATED"`); both below. |
 | `onNavigationStateChange` | `WebViewNavigation` | The URL, title, loading state or history changed. |
 | `onMessage` | `{ data: string }` | The page posted a message (below). |
 
@@ -434,6 +435,25 @@ use nsh_core::prelude::*;
 let input = signal(false);
 spawn(async move { input.set(web_input_available().await) });
 ```
+
+### Blocking network loads
+
+Set `blockNetworkLoads` when you create an AppKit or UIKit web view for local HTML. Native Shell installs
+WebKit content rules before loading a page. The rules block HTTP and HTTPS documents and resources,
+WebSocket connections, and WebKit's DNS prefetch and preconnect hints for those URLs. The view also runs
+in WebKit's Lockdown Mode, which removes WebRTC from every frame, so a page can't resolve STUN or TURN
+server names. Lockdown Mode also turns off JavaScript JIT compilation, WebAssembly, WebGL and some other
+web APIs.
+
+```tsx
+<WebView html="<p>Local content</p>" blockNetworkLoads />
+```
+
+The Rust builder is `.block_network_loads(true)`. Create a new web view to change the setting. If the
+platform lacks content rules or Lockdown Mode, or WebKit cannot install them, the web view stays blank
+and calls `onError` with code `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+
+Configure JavaScript and the page's Content Security Policy separately.
 
 ### Website data
 

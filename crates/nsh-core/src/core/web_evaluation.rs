@@ -150,21 +150,9 @@ impl<M: crate::TextEngine> Core<M> {
         }) else {
             return;
         };
-        if !self
-            .components
-            .web_evaluations
-            .pending
-            .get(&request)
-            .is_some_and(|p| p.node == node)
-        {
+        let Some(pending) = self.take_web_evaluation(node, request) else {
             return;
-        }
-        let pending = self
-            .components
-            .web_evaluations
-            .pending
-            .remove(&request)
-            .expect("checked request");
+        };
         let result = fields
             .iter()
             .find_map(|(key, value)| match value {
@@ -178,6 +166,31 @@ impl<M: crate::TextEngine> Core<M> {
                 ))
             });
         pending.answer.borrow_mut().deliver(result);
+    }
+
+    pub(super) fn reject_web_evaluation_without_content_rules(
+        &mut self,
+        node: NodeId,
+        request: u32,
+    ) {
+        if let Some(pending) = self.take_web_evaluation(node, request) {
+            pending
+                .answer
+                .borrow_mut()
+                .deliver(Err(web_evaluation::error(
+                    codes::UNAVAILABLE,
+                    "web view content rules are not available on this platform",
+                )));
+        }
+    }
+
+    fn take_web_evaluation(&mut self, node: NodeId, request: u32) -> Option<Pending> {
+        let pending = &mut self.components.web_evaluations.pending;
+        if pending.get(&request).is_some_and(|p| p.node == node) {
+            pending.remove(&request)
+        } else {
+            None
+        }
     }
 
     pub(super) fn timeout_web_evaluation(&mut self, request: u32) {

@@ -4214,6 +4214,14 @@ pub enum NativeProp {
     /// when the web view is made, as `incognito`.
     #[prop(js = "zoomable", on = WEBVIEW, shared)]
     Zoomable(bool),
+    /// `blockNetworkLoads` (web views, default false): block HTTP, HTTPS
+    /// and WebSocket loads on macOS AppKit and iOS. WebKit Lockdown Mode
+    /// disables WebRTC, JavaScript JIT, WebAssembly and WebGL in the view.
+    /// Read when the web view is made, as `incognito`. If the platform
+    /// cannot apply the policy, the view stays blank and emits
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM`.
+    #[prop(js = "blockNetworkLoads", on = WEBVIEW)]
+    BlockNetworkLoads(bool),
     /// The URL schemes a web view serves from the app (Rust's
     /// `WebView::url_scheme`). Read when the web view is made, as
     /// `incognito`.
