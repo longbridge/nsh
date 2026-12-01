@@ -46,6 +46,7 @@ mod updater;
 mod web;
 mod windows;
 mod windows_link;
+mod xar;
 
 use std::{
     net::Ipv4Addr,
@@ -608,6 +609,11 @@ enum PublishStore {
     /// processing, give it to TestFlight groups, prepare the App Store
     /// version and listing, and submit it for review with `--submit`.
     Ios(publish_ios::Args),
+    /// Upload a Mac App Store package (`nsh package --target macos --format
+    /// pkg`) to App Store Connect, wait for processing, give it to
+    /// TestFlight groups, prepare the App Store version and listing, and
+    /// submit it for review with `--submit`.
+    Macos(publish_ios::Args),
     /// Report where a store has the app's newest release. Exits 0 live,
     /// 10 pending (processing or in review), 11 draft, 12 action needed.
     Status {
@@ -634,6 +640,8 @@ enum PublishStore {
 enum StatusStore {
     /// App Store Connect.
     Ios(publish_ios::StatusArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::StatusArgs),
     /// Every Google Play track's releases, status and rollout.
     Android {
         #[command(flatten)]
@@ -662,6 +670,8 @@ enum StatusStore {
 enum DoctorStore {
     /// App Store Connect.
     Ios(publish_ios::DoctorArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::DoctorArgs),
     /// Google Play.
     Android {
         #[command(flatten)]
@@ -718,9 +728,16 @@ struct PackageArgs {
     sign: Option<String>,
     /// Provisioning profile for devices (`.mobileprovision`). Repeat it to
     /// give each app extension (`nsh.json` `ios.extensions`) its own: every
-    /// bundle takes the profile for its identifier.
+    /// bundle takes the profile for its identifier. macOS: the app's
+    /// profile (`.provisionprofile`), embedded and granting the
+    /// entitlements only a profile can, such as a Mac App Store profile for
+    /// `--format pkg`.
     #[arg(long)]
     profile: Vec<PathBuf>,
+    /// macOS `--format pkg`: the identity that signs the installer package,
+    /// e.g. "3rd Party Mac Developer Installer: …".
+    #[arg(long)]
+    installer_sign: Option<String>,
     /// Android release keystore (default: the debug key).
     #[arg(long, requires = "key_alias")]
     keystore: Option<PathBuf>,
@@ -739,7 +756,9 @@ struct PackageArgs {
     /// AppImage (`appimage`), a Flatpak (`flatpak`), a Debian package
     /// (`deb`) or an RPM package (`rpm`); on Windows also an
     /// MSIX package (`msix`, the Microsoft Store), signed with `--sign
-    /// <cert.pfx>` when given.
+    /// <cert.pfx>` when given; on macOS also an installer package for the
+    /// Mac App Store (`pkg`), which needs `--sign`, `--profile` and
+    /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
@@ -918,11 +937,18 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     } = command
     {
         return match store {
-            PublishStore::Ios(args) => publish_ios::publish(&args),
+            PublishStore::Ios(args) => publish_ios::publish(&args, publish_ios::Platform::Ios),
+            PublishStore::Macos(args) => publish_ios::publish(&args, publish_ios::Platform::Macos),
             PublishStore::Status {
                 store: StatusStore::Ios(args),
             } => {
-                let code = publish_ios::print_status(&args)?;
+                let code = publish_ios::print_status(&args, publish_ios::Platform::Ios)?;
+                std::process::exit(code)
+            }
+            PublishStore::Status {
+                store: StatusStore::Macos(args),
+            } => {
+                let code = publish_ios::print_status(&args, publish_ios::Platform::Macos)?;
                 std::process::exit(code)
             }
             PublishStore::Status {
@@ -930,7 +956,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             } => play::print_status(&app, json),
             PublishStore::Doctor {
                 store: DoctorStore::Ios(args),
-            } => publish_ios::doctor(&args),
+            } => publish_ios::doctor(&args, publish_ios::Platform::Ios),
+            PublishStore::Doctor {
+                store: DoctorStore::Macos(args),
+            } => publish_ios::doctor(&args, publish_ios::Platform::Macos),
             PublishStore::Doctor {
                 store: DoctorStore::Android { app, store },
             } => play::doctor(&app, store.as_deref()),
@@ -1274,6 +1303,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 icon,
                 sign,
                 profile,
+                installer_sign,
                 keystore,
                 key_alias,
                 keystore_password,
@@ -1298,6 +1328,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 config,
                 sign: sign.as_deref(),
                 profiles: &profile,
+                installer_sign: installer_sign.as_deref(),
                 keystore: keystore.as_deref().map(|k| {
                     (
                         k,
