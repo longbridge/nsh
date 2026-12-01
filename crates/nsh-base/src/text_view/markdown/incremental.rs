@@ -195,6 +195,8 @@ struct Prefix {
     whole: bool,
     /// What a read of the whole text kept for an edit of a part of it.
     edit: Option<Edit>,
+    /// Complete GFM rows at the start of the open block.
+    table: Option<TablePrefix>,
 }
 
 impl Incremental {
@@ -308,6 +310,89 @@ fn incremental(parser: &Parser) -> bool {
 
 fn same(a: &Parser, b: &Parser) -> bool {
     a.options == b.options && a.extensions == b.extensions && a.plugins == b.plugins
+}
+
+/// The canonical source and parsed cells through the last complete row. The
+/// normal streaming repair and TeX rewrite still run before this comparison:
+/// a repair reaching back into an earlier row invalidates the cached prefix.
+struct TablePrefix {
+    source: String,
+    header_end: usize,
+    rows: Vec<Vec<crate::text_view::TableCell>>,
+}
+
+impl TablePrefix {
+    fn from_read(source: &str, table: &crate::text_view::Table) -> Option<Self> {
+        let source = source.trim_start_matches('\n');
+        let mut lines = source.split_inclusive('\n');
+        let head = lines.next()?;
+        let rule = lines.next()?;
+        // Only an actual, unindented top-level GFM grid, with an explicit
+        // pipe at each row. Other Markdown (and embedded HTML) stays on the
+        // normal parser. Never elide source that can affect whole-tree math
+        // or the converter's private character offsets.
+        if !head.starts_with('|')
+            || !rule.ends_with('\n')
+            || !rule.contains('-')
+            || !rule
+                .trim()
+                .bytes()
+                .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+            || !Self::local(source)
+            || !lines.clone().all(|line| line.starts_with('|'))
+            || lines.clone().count() != table.rows.len()
+        {
+            return None;
+        }
+        let count = lines.filter(|line| line.ends_with('\n')).count();
+        if count == 0 {
+            return None;
+        }
+        Some(Self {
+            source: source[..=source.rfind('\n')?].to_owned(),
+            header_end: head.len() + rule.len(),
+            rows: table.rows[..count].to_vec(),
+        })
+    }
+
+    fn local(text: &str) -> bool {
+        !text.contains(['$', super::cjk::MARK, super::autolink::END])
+    }
+
+    fn append(
+        &mut self,
+        parser: &Parser,
+        conversion: ConversionId,
+        source: &str,
+    ) -> Option<crate::text_view::Table> {
+        let suffix = source.trim_start_matches('\n').strip_prefix(&self.source)?;
+        if !Self::local(suffix) || !suffix.lines().all(|line| line.starts_with('|')) {
+            return None;
+        }
+        // The GFM parser still decides the inline content, escaped pipes and
+        // short/long rows. Give it the same header and just the mutable tail.
+        let fragment = [&self.source[..self.header_end], suffix].concat();
+        let tree = tree(parser, &fragment, true);
+        let [Node::Table(grid)] = tree.root.children()?.as_slice() else {
+            return None;
+        };
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = &fragment;
+        let Block::Table(mut table) = converter.table(grid) else {
+            return None;
+        };
+        if table.rows.len() != suffix.lines().count() {
+            return None;
+        }
+        let tail = std::mem::replace(&mut table.rows, self.rows.clone());
+        if let Some(end) = suffix.rfind('\n') {
+            let complete = suffix[..=end].lines().count();
+            self.rows.extend_from_slice(&tail[..complete]);
+            self.source.push_str(&suffix[..=end]);
+        }
+        table.rows.extend(tail);
+        Some(table)
+    }
 }
 
 /// What a read of a text gives besides the blocks before the boundary.
@@ -443,6 +528,17 @@ impl Prefix {
             *self = Self::default();
             return self.settle(parser, conversion, text, whole, open);
         }
+        let mut cached_table = self.table.take();
+        if let Some(cache) = &mut cached_table
+            && let Some(table) = cache.append(parser, conversion, &source)
+        {
+            self.table = cached_table;
+            return Some(Read::Open(if open {
+                vec![Block::Table(table)]
+            } else {
+                Vec::new()
+            }));
+        }
         let mut tree = tree(parser, &source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
         if let Some((last, before)) = nodes.split_last() {
@@ -527,6 +623,12 @@ impl Prefix {
             converter.slugger.mark();
             converter.blocks_into(&nodes[count..], &mut after);
             converter.slugger.rewind();
+        }
+        if parser.options.streaming
+            && parser.plugins.is_empty()
+            && let [Block::Table(table)] = after.as_slice()
+        {
+            self.table = TablePrefix::from_read(&source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
@@ -1146,6 +1248,43 @@ mod tests {
             streaming,
             ..MarkdownOptions::default()
         })
+    }
+
+    #[test]
+    fn table_row_appends_match_fresh_parses() {
+        let p = parser(true);
+        for intro in ["", "Earlier **paragraph**.\n\n", "[doc]: /resolved\n\n"] {
+            let mut read = Incremental::default();
+            let mut text = format!("{intro}| Name | Detail |\n| :--- | ---: |\n| A | 123 |\n");
+            for part in [
+                "| 中",
+                "文 | **宽",
+                "度** |\n",
+                "| [链接](https://example.org) | `a\\|b` |\n",
+                "| [doc] | $$$ |\n",
+                "| incomplete",
+                " |\n",
+                "\n[doc]: /new\n",
+                "\n# Next",
+            ] {
+                let got = read.parse(&p, &shared(&text)).document();
+                assert_eq!(got, parse_whole(&p, &text), "{text}");
+                if intro.is_empty() && text.ends_with("| A | 123 |\n") {
+                    assert!(read.prefix.table.is_some());
+                }
+                text.push_str(part);
+            }
+            assert_eq!(
+                read.parse(&p, &shared(&text)).document(),
+                parse_whole(&p, &text)
+            );
+            for replacement in ["| H |\n|---|\n| different |", "plain text"] {
+                assert_eq!(
+                    read.parse(&p, &shared(replacement)).document(),
+                    parse_whole(&p, replacement)
+                );
+            }
+        }
     }
 
     /// A plugin that shows what it is given. Paragraphs, headings, code,

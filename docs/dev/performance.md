@@ -635,6 +635,20 @@ commits with the same ops, mount items and nodes in each (56 down to 1 items, 37
 most), and every mount item of every step is the same; the presses' commits average
 1796 → 1101 µs.
 
+Streaming GFM table rows in OpenBitFun FlowChat (M4 Max, 60 Hz macOS window, 1440 × 900).
+The same release build of the 0.7.2 host ran the shared UI with a mock backend before and after the
+row cache. The transcript starts with two columns, then receives 110 rows at 45 ms intervals with
+stream smoothing enabled. Ranges are the final four one-second FPS samples during delivery.
+
+| Initial rows | FPS before | FPS after | Mean core time per commit before | After |
+|---|---:|---:|---:|---:|
+| 400 | 45–57 | 59–60 | 7.67–9.02 ms | 1.55–2.28 ms |
+| 800 | 22–26 | 59 | 21.56–22.00 ms | 2.61–2.76 ms |
+
+A separate `nsh test --target macos --release --trace --fps` run of the 800-row case recorded a
+median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
+contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
