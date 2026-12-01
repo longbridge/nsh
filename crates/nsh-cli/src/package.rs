@@ -1580,7 +1580,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         if options.target != PackageTarget::Macos {
             bail!("--format pkg only applies to --target macos");
         }
-        check_mac_app_store(&options)?;
+        check_mac_app_store_options(&options)?;
         if options.config.updater.is_some() {
             ui::note(
                 "the Mac App Store updates the app itself: the package leaves out nsh.json updater",
@@ -1622,6 +1622,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             crate::module_meta::Platform::Android => {}
         }
     }
+    // After the merge: a crate may declare the sandbox or the category.
+    if options.format == crate::android::Format::Pkg {
+        check_mac_app_store_app(&options)?;
+    }
     let config = &options.config;
     let (name, id) = release_name_and_id(&entry, config)?;
     let links = config.app_links();
@@ -1641,6 +1645,10 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         ui::warn(
             "nsh.json links: Linux and Windows open web links in the browser, so the links are left out",
         );
+    }
+    // The profile is checked before the long build, not after it.
+    if options.target == PackageTarget::Macos {
+        macos_signing(&options, config, &id)?;
     }
     let executable = executable_name(&name);
 
@@ -1878,7 +1886,13 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             let profiles = options
                 .profiles
                 .iter()
-                .map(|path| Profile::read(path))
+                .map(|path| {
+                    let profile = Profile::read(path)?;
+                    if !profile.is_ios() {
+                        bail!("the provisioning profile {} is not for iOS", path.display());
+                    }
+                    Ok(profile)
+                })
                 .collect::<anyhow::Result<Vec<_>>>()?;
             // The app's signature seals its extensions': they are signed
             // first.
@@ -2426,29 +2440,9 @@ fn package_macos(
     plist::Value::Dictionary(plist)
         .to_file_xml(contents.join("Info.plist"))
         .context("write Info.plist")?;
-    let mut entitlements = config.macos.entitlements()?;
-    config.web_media_entitlements(&mut entitlements);
     let identity = options.sign.unwrap_or("-");
     let store = options.format == crate::android::Format::Pkg;
-    let profile = options
-        .profiles
-        .first()
-        .map(|path| Profile::read(path))
-        .transpose()?;
-    if let Some(profile) = &profile {
-        if !profile.is_macos() {
-            bail!(
-                "the provisioning profile {} is not for macOS",
-                profile.path.display()
-            );
-        }
-        if store && !profile.store {
-            bail!(
-                "the provisioning profile {} is not a Mac App Store profile: create one of the Mac App Store Connect type for {id}",
-                profile.path.display()
-            );
-        }
-    }
+    let (profile, entitlements) = macos_signing(options, config, id)?;
     for key in entitlements.keys() {
         if profile.is_none() && crate::apple::needs_profile(key) {
             if identity == "-" {
@@ -2472,7 +2466,12 @@ fn package_macos(
         // Embedded before signing: the signature seals it.
         fs::copy(&profile.path, contents.join("embedded.provisionprofile"))
             .with_context(|| format!("copy {}", profile.path.display()))?;
-        entitlements = profile.macos_entitlements(id, entitlements)?;
+    }
+    if store {
+        // App Store Connect refuses a package with a file still marked as
+        // downloaded (ITMS-91109), as a profile or an asset from a browser
+        // is: copies keep their extended attributes.
+        clear_extended_attributes(&app)?;
     }
     let mut entitlements_path = None;
     if !entitlements.is_empty() {
@@ -2515,12 +2514,55 @@ fn package_macos(
     Ok(())
 }
 
-/// What a Mac App Store package (`--format pkg`) needs before it is built:
-/// the signing identities and the profile, and an app the store takes
-/// (sandboxed, with a category). Checked first, so a long build does not
-/// end in an error the command line could have reported.
-fn check_mac_app_store(options: &PackageOptions<'_>) -> anyhow::Result<()> {
-    if options.sign.is_none() {
+/// The macOS app's provisioning profile (`--profile`), read and checked,
+/// and the entitlements the app is signed with: its own (`nsh.json`
+/// `macos.entitlements`), under the profile its identity and the
+/// entitlements only a profile grants, checked against it.
+fn macos_signing(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    id: &str,
+) -> anyhow::Result<(Option<Profile>, plist::Dictionary)> {
+    let mut entitlements = config.macos.entitlements()?;
+    config.web_media_entitlements(&mut entitlements);
+    let Some(path) = options.profiles.first() else {
+        return Ok((None, entitlements));
+    };
+    let profile = Profile::read(path)?;
+    if !profile.is_macos() {
+        bail!(
+            "the provisioning profile {} is not for macOS",
+            profile.path.display()
+        );
+    }
+    if options.format == crate::android::Format::Pkg && !profile.store {
+        bail!(
+            "the provisioning profile {} is not a Mac App Store profile: create one of the Mac App Store Connect type for {id}",
+            profile.path.display()
+        );
+    }
+    let entitlements = profile.macos_entitlements(id, entitlements)?;
+    Ok((Some(profile), entitlements))
+}
+
+/// Removes the extended attributes of `app` and everything in it.
+fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
+    let status = Command::new("xattr")
+        .arg("-cr")
+        .arg(app)
+        .status()
+        .context("run xattr")?;
+    if !status.success() {
+        bail!("cannot clear the extended attributes of {}", app.display());
+    }
+    Ok(())
+}
+
+/// What the command line of a Mac App Store package (`--format pkg`) needs:
+/// the signing identities and the profile. Checked first, so a long build
+/// does not end in an error the command line could have reported.
+fn check_mac_app_store_options(options: &PackageOptions<'_>) -> anyhow::Result<()> {
+    if options.sign.is_none_or(|sign| sign == "-") {
         bail!(
             "--format pkg signs the app for the Mac App Store: add --sign \"Apple Distribution: …\""
         );
@@ -2538,7 +2580,33 @@ fn check_mac_app_store(options: &PackageOptions<'_>) -> anyhow::Result<()> {
     if options.run {
         bail!("--run launches the packaged directory: drop --format pkg");
     }
+    Ok(())
+}
+
+/// What the app of a Mac App Store package needs: what the store takes
+/// ([`mac_app_store_app`]), an icon and no app extensions yet. Checked
+/// before the build, once the app's crates have added what they declare.
+fn check_mac_app_store_app(options: &PackageOptions<'_>) -> anyhow::Result<()> {
+    mac_app_store_app(&options.config)?;
     let macos = &options.config.macos;
+    if options.config.icon(PackageTarget::Macos).is_none() {
+        bail!(
+            "the Mac App Store needs the app's icon: set nsh.json icon or pass --icon <square PNG, 1024×1024>"
+        );
+    }
+    if !macos.extensions.is_empty() {
+        bail!(
+            "--format pkg does not sign macos.extensions with their own provisioning profiles yet: package the app without them"
+        );
+    }
+    Ok(())
+}
+
+/// Whether the Mac App Store takes the app `config` describes: sandboxed
+/// and with a category, which its crates may declare as well
+/// (`[package.metadata.nsh.macos]`, merged into `config` when packaging).
+pub(crate) fn mac_app_store_app(config: &AppConfig) -> anyhow::Result<()> {
+    let macos = &config.macos;
     if macos.entitlements.get("com.apple.security.app-sandbox")
         != Some(&serde_json::Value::Bool(true))
     {
@@ -2549,16 +2617,6 @@ fn check_mac_app_store(options: &PackageOptions<'_>) -> anyhow::Result<()> {
     if !macos.info_plist.contains_key("LSApplicationCategoryType") {
         bail!(
             "the Mac App Store needs the app's category: set nsh.json macos.infoPlist.LSApplicationCategoryType (e.g. \"public.app-category.productivity\")"
-        );
-    }
-    if options.config.icon(PackageTarget::Macos).is_none() {
-        bail!(
-            "the Mac App Store needs the app's icon: set nsh.json icon or pass --icon <square PNG, 1024×1024>"
-        );
-    }
-    if !macos.extensions.is_empty() {
-        bail!(
-            "--format pkg does not sign macos.extensions with their own provisioning profiles yet: package the app without them"
         );
     }
     Ok(())
@@ -3801,20 +3859,29 @@ mod tests {
             error(options(store_config(), dist, &profile, None)).contains("add --installer-sign")
         );
         assert!(
-            error(options(AppConfig::default(), dist, &profile, installer))
+            error(options(store_config(), Some("-"), &profile, installer)).contains("add --sign")
+        );
+        // What the app needs is checked once its crates have added theirs.
+        let app_error = |options: PackageOptions<'_>| {
+            check_mac_app_store_app(&options).unwrap_err().to_string()
+        };
+        assert!(
+            app_error(options(AppConfig::default(), dist, &profile, installer))
                 .contains("only takes sandboxed apps")
         );
         let mut uncategorized = store_config();
         uncategorized.macos.info_plist.clear();
         assert!(
-            error(options(uncategorized, dist, &profile, installer))
+            app_error(options(uncategorized, dist, &profile, installer))
                 .contains("LSApplicationCategoryType")
         );
         let mut iconless = store_config();
         iconless.icon = None;
         assert!(
-            error(options(iconless, dist, &profile, installer)).contains("needs the app's icon")
+            app_error(options(iconless, dist, &profile, installer))
+                .contains("needs the app's icon")
         );
+        check_mac_app_store_app(&options(store_config(), dist, &profile, installer)).unwrap();
         let mut linux = options(store_config(), None, &[], installer);
         linux.target = PackageTarget::Linux;
         assert_eq!(error(linux), "--format pkg only applies to --target macos");

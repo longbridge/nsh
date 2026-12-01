@@ -88,7 +88,8 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--build <n>` | Build number. |
 | `--icon <png>` | App icon: a square PNG, ideally 1024×1024. |
 | `--sign <identity>` | iOS and macOS: the code signing identity (for iOS devices, or macOS packages with Hardened Runtime and a secure timestamp). |
-| `--profile <file>` | iOS: the provisioning profile for devices (`.mobileprovision`). Repeat it to give each [app extension](#app-extensions) its own. |
+| `--profile <file>` | iOS: the provisioning profile for devices (`.mobileprovision`). Repeat it to give each [app extension](#app-extensions) its own. macOS: the app's profile (`.provisionprofile`), embedded and granting the entitlements only a profile can; a Mac App Store profile for `--format pkg`. |
+| `--installer-sign <identity>` | macOS `--format pkg`: the identity that signs the installer package (`3rd Party Mac Developer Installer: …`), see [The Mac App Store](#the-mac-app-store). |
 | `--keystore <file>` | Android: a release keystore (default: the debug key). |
 | `--key-alias <alias>` | Android: the key alias in the keystore. |
 | `--keystore-password <password>` | Android: the keystore password; also read from `NSH_KEYSTORE_PASSWORD`. |
@@ -1404,14 +1405,14 @@ points the CLI at another directory laid out like the distribution's `runtime/` 
 ## Publish
 
 `nsh package` stops at the installable file. Releasing it on a store is covered in [Publishing](./publish.md):
-[App Store](./publish.md#publish-to-the-app-store), [Google Play](./publish.md#publish-to-google-play),
-[Flathub](./publish.md#publish-to-flathub) and [Microsoft Store](./publish.md#publish-to-the-microsoft-store). Apps
+[App Store](./publish.md#publish-to-the-app-store), [Mac App Store](./publish.md#publish-to-the-mac-app-store),
+[Google Play](./publish.md#publish-to-google-play), [Flathub](./publish.md#publish-to-flathub) and [Microsoft Store](./publish.md#publish-to-the-microsoft-store). Apps
 outside a store are distributed as described above: [macOS](#sign-notarize-and-distribute),
 [Windows](#sign-and-distribute), [Linux](#distribute) and [Web](#host-the-site).
 
 ## See also
 
-- [Publishing](./publish.md): releasing on the App Store, Google Play, Flathub and the Microsoft Store
+- [Publishing](./publish.md): releasing on the App Store, the Mac App Store, Google Play, Flathub and the Microsoft Store
 - [CLI](./cli.md): every command
 - [App Updates](./app-updates.md): packaged apps that update themselves
 - [OTA Updates](./ota-updates.md): new TSX for packaged apps, iOS and Android included, without a new build

@@ -13,10 +13,12 @@ use anyhow::{Context, bail};
 
 use crate::ui;
 
-/// A provisioning profile (`.mobileprovision`), read.
+/// A provisioning profile (iOS `.mobileprovision`, macOS
+/// `.provisionprofile`), read.
 #[derive(Debug)]
 pub(crate) struct Profile {
-    /// The file, which a bundle carries as `embedded.mobileprovision`.
+    /// The file, which a bundle carries as `embedded.mobileprovision` (iOS)
+    /// or `Contents/embedded.provisionprofile` (macOS).
     pub(crate) path: PathBuf,
     /// Its `application-identifier` (`TEAMID.com.example.app`, or a
     /// wildcard such as `TEAMID.*`).
@@ -92,6 +94,11 @@ impl Profile {
     /// Whether it is for macOS (`Platform` lists `OSX`).
     pub(crate) fn is_macos(&self) -> bool {
         self.platforms.iter().any(|p| p == "OSX")
+    }
+
+    /// Whether it is for iOS (`Platform` lists `iOS`).
+    pub(crate) fn is_ios(&self) -> bool {
+        self.platforms.iter().any(|p| p == "iOS")
     }
 
     /// The profile of `profiles` for bundle id `id`: the one whose
@@ -287,6 +294,7 @@ mod tests {
     fn macos_apps_are_signed_with_their_own_entitlements_and_the_profiles_identity() {
         let profile = macos_profile();
         assert!(profile.is_macos());
+        assert!(!profile.is_ios());
         let mut requested = plist::Dictionary::new();
         requested.insert("com.apple.security.app-sandbox".into(), true.into());
         requested.insert(

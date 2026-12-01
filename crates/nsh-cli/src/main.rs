@@ -937,18 +937,18 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     } = command
     {
         return match store {
-            PublishStore::Ios(args) => publish_ios::publish(&args, publish_ios::Platform::Ios),
-            PublishStore::Macos(args) => publish_ios::publish(&args, publish_ios::Platform::Macos),
+            PublishStore::Ios(args) => publish_ios::publish(&args, apple::ApplePlatform::Ios),
+            PublishStore::Macos(args) => publish_ios::publish(&args, apple::ApplePlatform::Macos),
             PublishStore::Status {
                 store: StatusStore::Ios(args),
             } => {
-                let code = publish_ios::print_status(&args, publish_ios::Platform::Ios)?;
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Ios)?;
                 std::process::exit(code)
             }
             PublishStore::Status {
                 store: StatusStore::Macos(args),
             } => {
-                let code = publish_ios::print_status(&args, publish_ios::Platform::Macos)?;
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Macos)?;
                 std::process::exit(code)
             }
             PublishStore::Status {
@@ -956,10 +956,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             } => play::print_status(&app, json),
             PublishStore::Doctor {
                 store: DoctorStore::Ios(args),
-            } => publish_ios::doctor(&args, publish_ios::Platform::Ios),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Ios),
             PublishStore::Doctor {
                 store: DoctorStore::Macos(args),
-            } => publish_ios::doctor(&args, publish_ios::Platform::Macos),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Macos),
             PublishStore::Doctor {
                 store: DoctorStore::Android { app, store },
             } => play::doctor(&app, store.as_deref()),
@@ -1487,6 +1487,67 @@ mod command_tests {
     use clap::Parser as _;
 
     use super::{Cli, Command, run::Target};
+
+    #[test]
+    fn publish_macos_and_the_mac_app_store_package_parse() {
+        let cli = Cli::try_parse_from(["nsh", "publish", "macos", "App.pkg", "--submit"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Macos(_)),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "status", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Status {
+                    store: super::StatusStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "doctor", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Doctor {
+                    store: super::DoctorStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        // An entry directory named `macos` is told apart by its path.
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "publish",
+            "./macos",
+            "--key",
+            "key.secret",
+            "--cert",
+            "key.cert",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Publish { store: None, .. }));
+        assert!(
+            Cli::try_parse_from([
+                "nsh",
+                "package",
+                "--target",
+                "macos",
+                "--format",
+                "pkg",
+                "--sign",
+                "Apple Distribution: Example",
+                "--profile",
+                "App.provisionprofile",
+                "--installer-sign",
+                "3rd Party Mac Developer Installer: Example",
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn publish_ios_and_package_signing_have_separate_arguments() {

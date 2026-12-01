@@ -76,7 +76,8 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--build <n>` | 构建号。 |
 | `--icon <png>` | 应用图标：一张正方形 PNG，最好是 1024×1024。 |
 | `--sign <identity>` | iOS 和 macOS：代码签名身份（用于 iOS 真机，或启用 Hardened Runtime 和安全时间戳的 macOS 包）。 |
-| `--profile <file>` | iOS：用于真机的描述文件（`.mobileprovision`）。可以重复传入，给每个[应用扩展](#应用扩展)各传一个。 |
+| `--profile <file>` | iOS：用于真机的描述文件（`.mobileprovision`）。可以重复传入，给每个[应用扩展](#应用扩展)各传一个。macOS：应用的描述文件（`.provisionprofile`），会被嵌入，并授予只有描述文件才能授予的 entitlements；`--format pkg` 需要 Mac App Store 描述文件。 |
+| `--installer-sign <identity>` | macOS `--format pkg`：为安装包签名的身份（`3rd Party Mac Developer Installer: …`），见 [Mac App Store](#the-mac-app-store)。 |
 | `--keystore <file>` | Android：release keystore（默认使用 debug 密钥）。 |
 | `--key-alias <alias>` | Android：keystore 中的密钥别名。 |
 | `--keystore-password <password>` | Android：keystore 密码；也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
@@ -1186,11 +1187,11 @@ Rust 应用构建自己的 runner。对 TSX 应用，`nsh package` 会在 CLI �
 
 ## 发布
 
-`nsh package` 只负责生成可安装的文件。发布到商店见[发布](./publish.md)：[App Store](./publish.md#publish-to-the-app-store)、[Google Play](./publish.md#publish-to-google-play)、[Flathub](./publish.md#publish-to-flathub) 和 [Microsoft Store](./publish.md#publish-to-the-microsoft-store)。不经商店分发的应用按上文处理：[macOS](#sign-notarize-and-distribute)、[Windows](#sign-and-distribute)、[Linux](#distribute) 和 [Web](#host-the-site)。
+`nsh package` 只负责生成可安装的文件。发布到商店见[发布](./publish.md)：[App Store](./publish.md#publish-to-the-app-store)、[Mac App Store](./publish.md#publish-to-the-mac-app-store)、[Google Play](./publish.md#publish-to-google-play)、[Flathub](./publish.md#publish-to-flathub) 和 [Microsoft Store](./publish.md#publish-to-the-microsoft-store)。不经商店分发的应用按上文处理：[macOS](#sign-notarize-and-distribute)、[Windows](#sign-and-distribute)、[Linux](#distribute) 和 [Web](#host-the-site)。
 
 ## 另请参阅
 
-- [发布](./publish.md)：发布到 App Store、Google Play、Flathub 和 Microsoft Store
+- [发布](./publish.md)：发布到 App Store、Mac App Store、Google Play、Flathub 和 Microsoft Store
 - [CLI](./cli.md)：所有命令
 - [应用更新](./app-updates.md)：自我更新的打包应用
 - [OTA 更新](./ota-updates.md)：无需新构建，为打包应用（包括 iOS 和 Android）下发新的 TSX

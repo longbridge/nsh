@@ -317,7 +317,9 @@ What the command does:
    `store.ios.usesNonExemptEncryption`, and gives the build to the TestFlight groups in `store.ios.betaGroups` (or
    `--beta-group`).
 6. Creates or reuses the App Store version named by the IPA's version, attaches the build, sets the release mode and
-   writes the [store listing](#store-listing) and screenshots. It submits for App Review **only** with `--submit`.
+   writes the [store listing](#store-listing) and screenshots. App Store Connect keeps one editable version per
+   platform: when another one is still being prepared (a new app's record comes with "1.0"), it takes the IPA's
+   version instead, and `nsh publish` says so. It submits for App Review **only** with `--submit`.
 
 | Flag | Meaning |
 |---|---|
@@ -407,9 +409,8 @@ nsh publish macos .nsh/out/Notes.pkg
 ```
 
 The package's version and build come from its `Distribution` file, which `productbuild` writes from the app's
-`Info.plist`; each upload needs a new `build`. A new app's record comes with an editable version "1.0": `nsh publish`
-gives it the package's version rather than creating another. `nsh publish status macos` reports the newest version
-and build.
+`Info.plist`; each upload needs a new `build`. As on iOS, a version still being prepared, such as the "1.0" a new
+app's record comes with, takes the package's version. `nsh publish status macos` reports the newest version and build.
 
 ### What App Store Connect alone sets
 

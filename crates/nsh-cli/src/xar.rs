@@ -88,38 +88,28 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
         {
             Event::Start(e) => {
                 let tag = e.name().as_ref().to_owned();
+                encoding(&e, &path, current.as_mut())?;
                 if tag == "file" && path.len() == 2 {
                     current = Some((String::new(), Entry::default()));
                 }
                 path.push(tag);
                 text.clear();
             }
-            Event::Empty(e) => {
-                // `<encoding style="…"/>` inside the top-level file's data.
-                if e.name().as_ref() == "encoding"
-                    && path.len() == 4
-                    && let Some((_, entry)) = current.as_mut()
-                    && let Some(style) = e.try_get_attribute("style")?
-                {
-                    let style = style.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
-                    entry.compressed = match style.as_ref() {
-                        "application/x-gzip" => true,
-                        "application/octet-stream" => false,
-                        other => bail!("unsupported xar encoding {other}"),
-                    };
-                }
-            }
+            Event::Empty(e) => encoding(&e, &path, current.as_mut())?,
             Event::Text(t) => text.push_str(&t.xml10_content()),
             Event::End(_) => {
                 let tag = path.pop().unwrap_or_default();
                 let depth = path.len();
                 if let Some((file_name, entry)) = current.as_mut() {
                     let value = || text.trim().parse::<u64>();
+                    // The file's own name and its `<data>`'s fields, not an
+                    // extended attribute's (`<ea>`), which has the same.
+                    let in_data = depth == 4 && path[3] == "data";
                     match (depth, tag.as_str()) {
                         (3, "name") => *file_name = text.trim().to_owned(),
-                        (4, "offset") => entry.offset = value()?,
-                        (4, "length") => entry.length = value()?,
-                        (4, "size") => entry.size = value()?,
+                        (4, "offset") if in_data => entry.offset = value()?,
+                        (4, "length") if in_data => entry.length = value()?,
+                        (4, "size") if in_data => entry.size = value()?,
                         _ => {}
                     }
                 }
@@ -139,6 +129,28 @@ fn find(toc: &str, name: &str) -> anyhow::Result<Option<Entry>> {
     Ok(found)
 }
 
+/// Reads `<encoding style="…">` of the top-level file's `<data>` (open
+/// elements `path`) into the entry being read.
+fn encoding(
+    element: &quick_xml::events::BytesStart<'_>,
+    path: &[String],
+    current: Option<&mut (String, Entry)>,
+) -> anyhow::Result<()> {
+    if element.name().as_ref() != "encoding" || path.len() != 4 || path[3] != "data" {
+        return Ok(());
+    }
+    let (Some((_, entry)), Some(style)) = (current, element.try_get_attribute("style")?) else {
+        return Ok(());
+    };
+    let style = style.normalized_value(quick_xml::XmlVersion::Implicit1_0)?;
+    entry.compressed = match style.as_ref() {
+        "application/x-gzip" => true,
+        "application/octet-stream" => false,
+        other => bail!("unsupported xar encoding {other}"),
+    };
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Write};
@@ -154,7 +166,8 @@ mod tests {
     }
 
     /// A xar archive as `productbuild` lays one out: a package directory
-    /// with a nested file of the same name, then `Distribution`.
+    /// with a nested file of the same name, then `Distribution`, with an
+    /// extended attribute before its data.
     fn archive(distribution: &[u8]) -> Vec<u8> {
         let nested = b"nested";
         let stored = zlib(distribution);
@@ -165,9 +178,12 @@ mod tests {
  <file id="2"><name>Distribution</name><type>file</type><data>
   <encoding style="application/octet-stream"/><size>6</size><offset>20</offset><length>6</length></data></file>
 </file>
-<file id="3"><name>Distribution</name><type>file</type><data>
+<file id="3"><name>Distribution</name><type>file</type>
+<ea id="0"><name>com.apple.quarantine</name><offset>9999</offset><size>1</size><length>1</length>
+ <encoding style="application/octet-stream"/></ea>
+<data>
  <archived-checksum style="sha1">00</archived-checksum>
- <encoding style="application/x-gzip"/><size>{}</size><offset>26</offset><length>{}</length></data></file>
+ <encoding style="application/x-gzip"></encoding><size>{}</size><offset>26</offset><length>{}</length></data></file>
 </toc></xar>"#,
             distribution.len(),
             stored.len()

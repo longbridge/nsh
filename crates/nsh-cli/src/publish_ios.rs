@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use sha2::Digest;
 
 use crate::{
+    apple::ApplePlatform,
     play::{Http, Request, Transport},
     store::{ReleaseMode, StoreConfig, StoreState, query_value},
     ui,
@@ -81,43 +82,29 @@ impl Credentials {
     }
 }
 
-/// The App Store platform a package is delivered to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Platform {
-    Ios,
-    Macos,
-}
-
-impl Platform {
+/// What App Store Connect calls and takes on each Apple platform.
+impl ApplePlatform {
     /// App Store Connect's name (`platform` attributes and filters).
     fn asc(self) -> &'static str {
         match self {
-            Platform::Ios => "IOS",
-            Platform::Macos => "MAC_OS",
-        }
-    }
-
-    /// Its name in `nsh publish <platform>` and in `nsh.json` `store`.
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Platform::Ios => "ios",
-            Platform::Macos => "macos",
+            ApplePlatform::Ios => "IOS",
+            ApplePlatform::Macos => "MAC_OS",
         }
     }
 
     /// What its packages are called in messages.
     fn package(self) -> &'static str {
         match self {
-            Platform::Ios => "IPA",
-            Platform::Macos => "package",
+            ApplePlatform::Ios => "IPA",
+            ApplePlatform::Macos => "package",
         }
     }
 
     /// The uniform type of its packages, which the upload declares.
     fn uti(self) -> &'static str {
         match self {
-            Platform::Ios => "com.apple.ipa",
-            Platform::Macos => "com.apple.pkg",
+            ApplePlatform::Ios => "com.apple.ipa",
+            ApplePlatform::Macos => "com.apple.pkg",
         }
     }
 
@@ -126,10 +113,10 @@ impl Platform {
     /// platform are taken as they are.
     fn display_type(self, class: &str) -> Option<&str> {
         match (self, class) {
-            (Platform::Ios, "phone") => Some("APP_IPHONE_67"),
-            (Platform::Ios, "tablet") => Some("APP_IPAD_PRO_3GEN_129"),
-            (Platform::Macos, "desktop" | "APP_DESKTOP") => Some("APP_DESKTOP"),
-            (Platform::Ios, other) if other.starts_with("APP_") && other != "APP_DESKTOP" => {
+            (ApplePlatform::Ios, "phone") => Some("APP_IPHONE_67"),
+            (ApplePlatform::Ios, "tablet") => Some("APP_IPAD_PRO_3GEN_129"),
+            (ApplePlatform::Macos, "desktop" | "APP_DESKTOP") => Some("APP_DESKTOP"),
+            (ApplePlatform::Ios, other) if other.starts_with("APP_") && other != "APP_DESKTOP" => {
                 Some(other)
             }
             _ => None,
@@ -139,17 +126,17 @@ impl Platform {
 
 /// What an uploaded package is: the app it holds and its version.
 pub(crate) struct Package {
-    platform: Platform,
+    platform: ApplePlatform,
     bundle_id: String,
     version: String,
     build: String,
 }
 
 impl Package {
-    fn read(platform: Platform, file: &mut File) -> anyhow::Result<Self> {
+    fn read(platform: ApplePlatform, file: &mut File) -> anyhow::Result<Self> {
         match platform {
-            Platform::Ios => Self::read_ipa(file),
-            Platform::Macos => Self::read_pkg(file),
+            ApplePlatform::Ios => Self::read_ipa(file),
+            ApplePlatform::Macos => Self::read_pkg(file),
         }
     }
 
@@ -195,7 +182,7 @@ impl Package {
             "IPA must target iOS devices"
         );
         Ok(Self {
-            platform: Platform::Ios,
+            platform: ApplePlatform::Ios,
             bundle_id: text("CFBundleIdentifier")?,
             version: text("CFBundleShortVersionString")?,
             build: text("CFBundleVersion")?,
@@ -218,7 +205,7 @@ impl Package {
         );
         let (bundle_id, version, build) = bundles.into_iter().next().expect("one bundle");
         Ok(Self {
-            platform: Platform::Macos,
+            platform: ApplePlatform::Macos,
             bundle_id,
             version,
             build,
@@ -438,6 +425,30 @@ impl<'a> Asc<'a> {
             .cloned()
             .unwrap_or_default())
     }
+
+    /// Every item of the collection at `path`, page after page: 200 a page,
+    /// the most App Store Connect returns, then its `links.next`.
+    fn list_all(&mut self, path: &str) -> anyhow::Result<Vec<Value>> {
+        let separator = if path.contains('?') { '&' } else { '?' };
+        let mut next = Some(format!("{path}{separator}limit=200"));
+        let mut items = Vec::new();
+        while let Some(path) = next.take() {
+            let page = self.get(&path)?;
+            items.extend(page["data"].as_array().cloned().unwrap_or_default());
+            if let Some(url) = page["links"]["next"].as_str() {
+                // The token goes to App Store Connect's API only.
+                let rest = url
+                    .strip_prefix(&format!("{API}/"))
+                    .context("App Store Connect's next page is outside its API")?;
+                ensure!(
+                    rest != path,
+                    "App Store Connect's next page is the same page"
+                );
+                next = Some(rest.to_owned());
+            }
+        }
+        Ok(items)
+    }
 }
 
 fn resource_id(response: &Value) -> anyhow::Result<&str> {
@@ -487,7 +498,7 @@ pub(crate) struct Account {
 impl Account {
     /// `--app-id` / `NSH_APP_STORE_APP_ID`, else `nsh.json`
     /// `store.<platform>.appId`.
-    fn app_id(&self, platform: Platform) -> anyhow::Result<String> {
+    fn app_id(&self, platform: ApplePlatform) -> anyhow::Result<String> {
         let key = platform.key();
         let id = match &self.app_id {
             Some(id) => id.clone(),
@@ -556,7 +567,7 @@ fn default_key(key_id: &str) -> Option<PathBuf> {
 
 /// What to do once the upload is processed.
 pub(crate) struct Plan<'a> {
-    pub platform: Platform,
+    pub platform: ApplePlatform,
     pub app_id: &'a str,
     pub store: &'a StoreConfig,
     pub beta_groups: Vec<String>,
@@ -708,7 +719,7 @@ fn prepare_version(
         ReleaseMode::Manual => "MANUAL",
         ReleaseMode::Auto | ReleaseMode::Phased => "AFTER_APPROVAL",
     };
-    let versions = asc.list(&format!(
+    let versions = asc.list_all(&format!(
         "apps/{}/appStoreVersions?filter[platform]={}",
         plan.app_id,
         plan.platform.asc()
@@ -735,7 +746,13 @@ fn prepare_version(
             );
             let id = id_of(found)?.to_owned();
             let mut attributes = json!({"releaseType":release_type});
-            if found["attributes"]["versionString"].as_str() != Some(version) {
+            if let Some(other) = found["attributes"]["versionString"]
+                .as_str()
+                .filter(|other| *other != version)
+            {
+                ui::note(format!(
+                    "App Store version {other} ({state}) becomes {version}: App Store Connect keeps one editable version per platform"
+                ));
                 attributes["versionString"] = json!(version);
             }
             asc.call(
@@ -805,6 +822,11 @@ fn write_listing(
     let locales = &plan.store.locales;
     if locales.is_empty() {
         return Ok(());
+    }
+    if !released_before && locales.values().any(|l| l.release_notes.is_some()) {
+        ui::note(
+            "the release notes are left out of the app's first version: App Store Connect takes them from the next one on",
+        );
     }
     let existing = asc.list(&format!(
         "appStoreVersions/{version_id}/appStoreVersionLocalizations"
@@ -1017,7 +1039,12 @@ fn write_screenshots(
 }
 
 /// Submits the version for App Review, reusing a submission not yet sent.
-fn submit(asc: &mut Asc, platform: Platform, app_id: &str, version_id: &str) -> anyhow::Result<()> {
+fn submit(
+    asc: &mut Asc,
+    platform: ApplePlatform,
+    app_id: &str,
+    version_id: &str,
+) -> anyhow::Result<()> {
     let open = asc.list(&format!(
         "reviewSubmissions?filter[app]={app_id}&filter[platform]={}&filter[state]=READY_FOR_REVIEW",
         platform.asc()
@@ -1085,7 +1112,11 @@ fn classify(app_store_state: &str) -> StoreState {
 }
 
 /// The newest App Store version and build.
-pub(crate) fn status(asc: &mut Asc, platform: Platform, app_id: &str) -> anyhow::Result<Status> {
+pub(crate) fn status(
+    asc: &mut Asc,
+    platform: ApplePlatform,
+    app_id: &str,
+) -> anyhow::Result<Status> {
     let version = asc
         .list(&format!(
             "apps/{app_id}/appStoreVersions?filter[platform]={}&limit=1",
@@ -1185,7 +1216,7 @@ fn client_agent() -> Http {
 }
 
 /// `nsh publish ios|macos`.
-pub(crate) fn publish(args: &Args, platform: Platform) -> anyhow::Result<()> {
+pub(crate) fn publish(args: &Args, platform: ApplePlatform) -> anyhow::Result<()> {
     let key = platform.key();
     let kind = platform.package();
     ensure!(cfg!(target_os = "macos"), "nsh publish {key} runs on macOS");
@@ -1300,7 +1331,7 @@ pub(crate) fn publish(args: &Args, platform: Platform) -> anyhow::Result<()> {
 
 /// `nsh publish status ios|macos`: exits 0 live, 10 pending, 11 draft, 12
 /// action needed.
-pub(crate) fn print_status(args: &StatusArgs, platform: Platform) -> anyhow::Result<i32> {
+pub(crate) fn print_status(args: &StatusArgs, platform: ApplePlatform) -> anyhow::Result<i32> {
     let app_id = args.account.app_id(platform)?;
     let credentials = args.account.credentials()?;
     let mut transport = client_agent();
@@ -1327,7 +1358,7 @@ pub(crate) fn print_status(args: &StatusArgs, platform: Platform) -> anyhow::Res
 
 /// `nsh publish doctor ios|macos`: read-only checks of credentials and
 /// config.
-pub(crate) fn doctor(args: &DoctorArgs, platform: Platform) -> anyhow::Result<()> {
+pub(crate) fn doctor(args: &DoctorArgs, platform: ApplePlatform) -> anyhow::Result<()> {
     let mut check = crate::store::Check::new();
     let account = &args.account;
     check.report("app ID", account.app_id(platform));
@@ -1379,23 +1410,14 @@ pub(crate) fn doctor(args: &DoctorArgs, platform: Platform) -> anyhow::Result<()
             )),
         );
     }
-    if platform == Platform::Macos
+    if platform == ApplePlatform::Macos
         && let Ok(config) = &config
     {
+        // From nsh.json only: what the app's crates declare is merged in
+        // when packaging, which checks it again.
         check.report(
             "Mac App Store package",
-            if config
-                .macos
-                .entitlements
-                .get("com.apple.security.app-sandbox")
-                == Some(&serde_json::Value::Bool(true))
-            {
-                Ok("sandboxed".into())
-            } else {
-                Err(anyhow::anyhow!(
-                    "set \"com.apple.security.app-sandbox\": true in nsh.json macos.entitlements"
-                ))
-            },
+            crate::package::mac_app_store_app(config).map(|()| "sandboxed, with a category".into()),
         );
     }
     if !args.offline
@@ -1510,17 +1532,23 @@ mod tests {
             entry: dir.clone(),
         };
         std::fs::write(dir.join("nsh.json"), r#"{"id":"com.example.app"}"#).unwrap();
-        assert!(account(None).app_id(Platform::Ios).is_err());
+        assert!(account(None).app_id(ApplePlatform::Ios).is_err());
         std::fs::write(
             dir.join("nsh.json"),
             r#"{"id":"com.example.app","store":{"ios":{"appId":"6835723652"}}}"#,
         )
         .unwrap();
-        assert_eq!(account(None).app_id(Platform::Ios).unwrap(), "6835723652");
-        assert_eq!(account(Some("42")).app_id(Platform::Ios).unwrap(), "42");
+        assert_eq!(
+            account(None).app_id(ApplePlatform::Ios).unwrap(),
+            "6835723652"
+        );
+        assert_eq!(
+            account(Some("42")).app_id(ApplePlatform::Ios).unwrap(),
+            "42"
+        );
         assert!(
             account(Some("com.example.app"))
-                .app_id(Platform::Ios)
+                .app_id(ApplePlatform::Ios)
                 .is_err()
         );
         std::fs::write(
@@ -1528,8 +1556,8 @@ mod tests {
             r#"{"id":"com.example.app","store":{"ios":{"appId":"1"},"macos":{"appId":"2"}}}"#,
         )
         .unwrap();
-        assert_eq!(account(None).app_id(Platform::Ios).unwrap(), "1");
-        assert_eq!(account(None).app_id(Platform::Macos).unwrap(), "2");
+        assert_eq!(account(None).app_id(ApplePlatform::Ios).unwrap(), "1");
+        assert_eq!(account(None).app_id(ApplePlatform::Macos).unwrap(), "2");
         std::fs::remove_dir_all(dir).unwrap();
     }
     use crate::play::Response;
@@ -1595,7 +1623,7 @@ mod tests {
 
     fn ipa() -> Package {
         Package {
-            platform: Platform::Ios,
+            platform: ApplePlatform::Ios,
             bundle_id: "com.example.app".into(),
             version: "1.2.0".into(),
             build: "42".into(),
@@ -1604,7 +1632,7 @@ mod tests {
 
     fn plan<'a>(store: &'a StoreConfig) -> Plan<'a> {
         Plan {
-            platform: Platform::Ios,
+            platform: ApplePlatform::Ios,
             app_id: "123",
             store,
             beta_groups: vec!["QA".into()],
@@ -1690,7 +1718,7 @@ mod tests {
                 "PATCH builds/b1",
                 "GET betaGroups?filter[app]=123&filter[name]=QA",
                 "POST builds/b1/relationships/betaGroups",
-                "GET apps/123/appStoreVersions?filter[platform]=IOS",
+                "GET apps/123/appStoreVersions?filter[platform]=IOS&limit=200",
                 "POST appStoreVersions",
                 "GET appStoreVersions/v1/appStoreVersionPhasedRelease",
                 "POST appStoreVersionPhasedReleases",
@@ -1796,11 +1824,11 @@ mod tests {
             clock: || 1_700_000_000,
         };
         let mut plan = plan(&store);
-        plan.platform = Platform::Macos;
+        plan.platform = ApplePlatform::Macos;
         plan.beta_groups.clear();
         plan.release = ReleaseMode::Manual;
         let pkg = Package {
-            platform: Platform::Macos,
+            platform: ApplePlatform::Macos,
             ..ipa()
         };
         deliver(&mut asc, &plan, &pkg).unwrap();
@@ -1808,7 +1836,7 @@ mod tests {
             fake.calls(),
             [
                 "GET builds?filter[app]=123&filter[version]=42&filter[preReleaseVersion.version]=1.2.0&filter[preReleaseVersion.platform]=MAC_OS&limit=1",
-                "GET apps/123/appStoreVersions?filter[platform]=MAC_OS",
+                "GET apps/123/appStoreVersions?filter[platform]=MAC_OS&limit=200",
                 "PATCH appStoreVersions/v1",
                 "PATCH appStoreVersions/v1/relationships/build",
                 "GET appStoreVersions/v1/appStoreVersionPhasedRelease",
@@ -1840,25 +1868,32 @@ mod tests {
             "MAC_OS"
         );
         assert_eq!(
-            file_request("u", "Silkboard.pkg", 1, Platform::Macos.uti())["data"]["attributes"]["uti"],
+            file_request("u", "Silkboard.pkg", 1, ApplePlatform::Macos.uti())["data"]["attributes"]
+                ["uti"],
             "com.apple.pkg"
         );
     }
 
     #[test]
     fn screenshots_go_to_their_platforms_display_types() {
-        assert_eq!(Platform::Macos.display_type("desktop"), Some("APP_DESKTOP"));
         assert_eq!(
-            Platform::Macos.display_type("APP_DESKTOP"),
+            ApplePlatform::Macos.display_type("desktop"),
             Some("APP_DESKTOP")
         );
-        assert_eq!(Platform::Macos.display_type("phone"), None);
-        assert_eq!(Platform::Macos.display_type("APP_IPHONE_67"), None);
-        assert_eq!(Platform::Ios.display_type("phone"), Some("APP_IPHONE_67"));
-        assert_eq!(Platform::Ios.display_type("desktop"), None);
-        assert_eq!(Platform::Ios.display_type("APP_DESKTOP"), None);
         assert_eq!(
-            Platform::Ios.display_type("APP_IPHONE_65"),
+            ApplePlatform::Macos.display_type("APP_DESKTOP"),
+            Some("APP_DESKTOP")
+        );
+        assert_eq!(ApplePlatform::Macos.display_type("phone"), None);
+        assert_eq!(ApplePlatform::Macos.display_type("APP_IPHONE_67"), None);
+        assert_eq!(
+            ApplePlatform::Ios.display_type("phone"),
+            Some("APP_IPHONE_67")
+        );
+        assert_eq!(ApplePlatform::Ios.display_type("desktop"), None);
+        assert_eq!(ApplePlatform::Ios.display_type("APP_DESKTOP"), None);
+        assert_eq!(
+            ApplePlatform::Ios.display_type("APP_IPHONE_65"),
             Some("APP_IPHONE_65")
         );
     }
@@ -2039,7 +2074,7 @@ mod tests {
                 credentials: &credentials,
                 clock: || 0,
             };
-            let status = status(&mut asc, Platform::Ios, "123").unwrap();
+            let status = status(&mut asc, ApplePlatform::Ios, "123").unwrap();
             assert_eq!(status.state, expected, "{version_state} {build_state}");
             assert_eq!(status.version.as_deref(), Some("1.2.0"));
             assert_eq!(status.build.as_deref(), Some("42"));
@@ -2054,6 +2089,48 @@ mod tests {
             .map(StoreState::exit_code),
             [0, 10, 11, 12]
         );
+    }
+
+    #[test]
+    fn lists_follow_the_next_page_within_the_api_only() {
+        let credentials = credentials();
+        let mut fake = Fake::new(vec![
+            (
+                200,
+                json!({"data":[{"id":"1"}],
+                    "links":{"next":format!("{API}/apps/9/appStoreVersions?cursor=AB&limit=200")}}),
+            ),
+            (200, json!({"data":[{"id":"2"}], "links":{}})),
+        ]);
+        let mut asc = Asc {
+            transport: &mut fake,
+            credentials: &credentials,
+            clock: || 0,
+        };
+        let items = asc
+            .list_all("apps/9/appStoreVersions?filter[platform]=IOS")
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            fake.calls(),
+            [
+                "GET apps/9/appStoreVersions?filter[platform]=IOS&limit=200",
+                "GET apps/9/appStoreVersions?cursor=AB&limit=200",
+            ]
+        );
+
+        let mut fake = Fake::new(vec![(
+            200,
+            json!({"data":[], "links":{"next":"https://example.com/v1/apps"}}),
+        )]);
+        let mut asc = Asc {
+            transport: &mut fake,
+            credentials: &credentials,
+            clock: || 0,
+        };
+        let error = asc.list_all("apps").unwrap_err().to_string();
+        assert!(error.contains("outside its API"), "{error}");
+        assert_eq!(fake.requests.len(), 1);
     }
 
     #[test]
@@ -2131,7 +2208,7 @@ mod tests {
     #[test]
     fn requests_link_the_app_upload_and_ipa_and_commit_md5() {
         let ipa = Package {
-            platform: Platform::Ios,
+            platform: ApplePlatform::Ios,
             bundle_id: "com.example.app".into(),
             version: "1.2.3".into(),
             build: "42".into(),
@@ -2144,7 +2221,7 @@ mod tests {
             }})
         );
         assert_eq!(
-            file_request("upload-1", "My App.ipa", 128, Platform::Ios.uti()),
+            file_request("upload-1", "My App.ipa", 128, ApplePlatform::Ios.uti()),
             json!({"data":{
                 "type":"buildUploadFiles", "attributes":{"assetType":"ASSET", "fileName":"My App.ipa", "fileSize":128, "uti":"com.apple.ipa"},
                 "relationships":{"buildUpload":{"data":{"type":"buildUploads", "id":"upload-1"}}}
