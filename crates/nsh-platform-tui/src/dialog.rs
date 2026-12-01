@@ -16,7 +16,7 @@
 //! dismissed.
 
 use nsh_core::{
-    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, ROOT_ID,
+    Dialog, DialogButtonStyle, EventKind, EventPayload, PayloadValue, ROOT_ID,
     keymap::{Key, Modifiers},
 };
 use ratatui_core::{
@@ -71,7 +71,7 @@ pub(crate) enum Outcome {
 
 /// A shown dialog and where its parts were last drawn.
 pub(crate) struct SystemDialog {
-    dialog: AlertDialogRequest,
+    dialog: Dialog,
     /// The buttons' indices in the order they are shown.
     order: Vec<usize>,
     /// The focused entry of `order`.
@@ -83,7 +83,7 @@ pub(crate) struct SystemDialog {
 }
 
 impl SystemDialog {
-    pub(crate) fn new(dialog: AlertDialogRequest) -> Self {
+    pub(crate) fn new(dialog: Dialog) -> Self {
         let buttons = &dialog.buttons;
         let cancel = buttons
             .iter()
@@ -342,7 +342,7 @@ pub(crate) struct Dialogs {
 }
 
 impl Dialogs {
-    pub(crate) fn show(&mut self, dialog: AlertDialogRequest) {
+    pub(crate) fn show(&mut self, dialog: Dialog) {
         self.shown.push(SystemDialog::new(dialog));
     }
 
@@ -536,7 +536,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle, keymap::Modifiers};
+    use nsh_core::{Dialog, DialogButton, DialogButtonStyle, keymap::Modifiers};
     use ratatui_core::{
         buffer::Buffer,
         layout::{Position, Rect},
@@ -545,12 +545,12 @@ mod tests {
 
     use super::{Answer, Dialogs, Outcome, wrap};
 
-    fn dialog(sheet: bool) -> AlertDialogRequest {
+    fn dialog(sheet: bool) -> Dialog {
         let button = |text: &str, style| DialogButton {
             text: text.into(),
             style,
         };
-        AlertDialogRequest {
+        Dialog {
             id: 7,
             title: Some("Delete file".into()),
             message: Some("This cannot be undone.".into()),

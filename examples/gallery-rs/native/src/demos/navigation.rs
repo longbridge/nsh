@@ -6,7 +6,7 @@
 use nsh_base::{alert_dialog, dialog, input, nav_page};
 use nsh_core::{
     ModalPresentation,
-    element::{AnyElement, NavPage, Os},
+    element::{AnyElement, Os, Screen},
     prelude::*,
 };
 
@@ -96,7 +96,7 @@ struct Likes(u32);
 #[derive(Default, Clone)]
 struct Draft(String);
 
-fn large_title() -> NavPage {
+fn large_title() -> Screen {
     let rows = (1..=20).map(|i| {
         view()
             .h(px(48.0))
@@ -130,7 +130,7 @@ fn large_title() -> NavPage {
         ))
 }
 
-fn transparent() -> NavPage {
+fn transparent() -> Screen {
     with_header(
         nav_page()
             .title("Transparent")
@@ -187,7 +187,7 @@ fn transparent() -> NavPage {
     )
 }
 
-fn custom_header() -> NavPage {
+fn custom_header() -> Screen {
     let likes = global::<Likes>();
     let count = move || likes.with(|l| l.0);
     let close = || {
@@ -266,7 +266,7 @@ fn custom_header() -> NavPage {
     ))
 }
 
-fn locked() -> NavPage {
+fn locked() -> Screen {
     titled("No swipe back").pop_on_swipe(false).child(page(
         hint(
             "The back gesture is off on this screen: no swipe on iOS, no predictive animation \
@@ -352,7 +352,7 @@ fn DraftCard() -> impl IntoElement {
         )
 }
 
-fn unsaved() -> NavPage {
+fn unsaved() -> Screen {
     let draft = global::<Draft>();
     titled("Unsaved changes")
         .pop_on_back(move || draft.with(|d| d.0.is_empty()))
@@ -386,13 +386,13 @@ fn unsaved() -> NavPage {
         ))
 }
 
-fn faded() -> NavPage {
+fn faded() -> Screen {
     titled("Fade")
         .animation(ScreenAnimation::Fade)
         .child(page("This screen faded in, and fades out.", []))
 }
 
-fn instant() -> NavPage {
+fn instant() -> Screen {
     titled("No animation")
         .animation(ScreenAnimation::None)
         .child(page(
@@ -401,7 +401,7 @@ fn instant() -> NavPage {
         ))
 }
 
-fn headerless() -> NavPage {
+fn headerless() -> Screen {
     nav_page().header_visible(false).child(
         view().p_safe_area().flex_1().bg(colors::BACKGROUND).child(
             view()
@@ -433,7 +433,7 @@ fn headerless() -> NavPage {
 }
 
 /// Level `depth` of a deep stack.
-fn deep(depth: usize) -> impl Fn() -> NavPage {
+fn deep(depth: usize) -> impl Fn() -> Screen {
     move || {
         let deeper = move |_: &()| nav::push(format!("deep-{}", depth + 1), deep(depth + 1));
         let levels = (1..=depth).map(|level| {
@@ -642,7 +642,7 @@ pub(crate) fn Navigation() -> impl IntoElement {
             });
         }
     });
-    type Make = fn() -> NavPage;
+    type Make = fn() -> Screen;
     let screens: [(&str, IconName, &str, &str, Make); 8] = [
         (
             "large-title",

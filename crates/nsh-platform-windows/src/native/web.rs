@@ -107,7 +107,6 @@ use nsh_core::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     DownloadStartingEventHandler, FocusChangedEventHandler,
@@ -147,8 +146,8 @@ use webview2_com::{
     },
     MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, ProcessFailedEventHandler, StateChangedEventHandler,
-    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    PermissionRequestedEventHandler, StateChangedEventHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -595,8 +594,6 @@ pub(crate) struct WebItem {
     active_downloads: RefCell<HashMap<String, Rc<DownloadWatch>>>,
     /// This runtime reports downloads (`DownloadStarting`).
     downloads_supported: Cell<bool>,
-    /// The page's `evaluate` requests.
-    evaluations: Rc<super::web_evaluation::Evaluations>,
 }
 
 impl WebItem {
@@ -638,16 +635,6 @@ impl WebItem {
             downloads: RefCell::default(),
             active_downloads: RefCell::default(),
             downloads_supported: Cell::new(false),
-            evaluations: super::web_evaluation::Evaluations::new({
-                // The core waits for every reply, listened for or not.
-                let surface = Rc::downgrade(surface);
-                let id = view.id();
-                Box::new(move |kind, payload| {
-                    if let Some(surface) = surface.upgrade() {
-                        surface.event(id, kind, payload);
-                    }
-                })
-            }),
         });
         *item.me.borrow_mut() = Rc::downgrade(&item);
         item
@@ -876,7 +863,6 @@ impl WebItem {
         self.listen_input(&composition, &controller);
         *self.composition.borrow_mut() = Some(composition);
         *self.controller.borrow_mut() = Some(controller);
-        self.evaluations.set_web(Some(webview.clone()));
         *self.webview.borrow_mut() = Some(webview);
         self.paint_background();
         self.apply_color_scheme();
@@ -925,7 +911,6 @@ impl WebItem {
                 item.navigation_refused(&url);
                 return Ok(());
             }
-            item.evaluations.navigated();
             let mut state = navigation(&sender, true);
             state.url = url;
             item.emitter.emit(EventKind::LoadStart, || state.payload());
@@ -1009,13 +994,6 @@ impl WebItem {
             unsafe { args.SetState(state) }
         }));
         let weak = Rc::downgrade(self);
-        let failed = ProcessFailedEventHandler::create(Box::new(move |_, _| {
-            if let Some(item) = weak.upgrade() {
-                item.evaluations.process_terminated();
-            }
-            Ok(())
-        }));
-        let weak = Rc::downgrade(self);
         let popup = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             // A new window (`target="_blank"`, `window.open`) opens nothing,
@@ -1047,7 +1025,6 @@ impl WebItem {
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
-            let _ = webview.add_ProcessFailed(&failed, &mut token);
         }
     }
 
@@ -1876,9 +1853,6 @@ impl WebItem {
         }
         if self.closed.get() || self.closing.get() {
             // The page is going: nothing may run on it.
-            if let Command::Evaluate { request, .. } = command {
-                self.evaluations.abort(*request, "the web view went away");
-            }
             return;
         }
         if self.downloads_unavailable() && inert_refuses(command) {
@@ -1888,32 +1862,9 @@ impl WebItem {
         let Some(webview) = self.webview.borrow().clone() else {
             if !self.failed.get() {
                 self.queued.borrow_mut().push(command.clone());
-            } else if let Command::Evaluate { request, .. } = command {
-                self.evaluations
-                    .abort(*request, "the web view is not available");
             }
             return;
         };
-        match command {
-            Command::Evaluate { request, script } => {
-                let scripts = self
-                    .applied
-                    .borrow()
-                    .as_ref()
-                    .is_none_or(|p| p.javascript_enabled);
-                self.evaluations.start(*request, script, scripts);
-                return;
-            }
-            Command::CancelEvaluate { request } => {
-                self.evaluations.cancel(*request);
-                return;
-            }
-            Command::SendInput(input) => {
-                self.send_input(&webview, input);
-                return;
-            }
-            _ => {}
-        }
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
         // SAFETY: WebView2 calls on the live web view, on its thread.
         let _ = unsafe {
@@ -2187,7 +2138,6 @@ impl WebItem {
         if self.closed.replace(true) {
             return;
         }
-        self.evaluations.dispose();
         self.active_downloads.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
         if self.focused.get() {
@@ -2317,89 +2267,6 @@ impl WebItem {
             composition
                 .SendPointerInput(COREWEBVIEW2_POINTER_EVENT_KIND(kind), &p)
                 .is_ok()
-        }
-    }
-
-    /// `sendInput()`: a click as the user's mouse gives it, keys and text
-    /// through the browser's own key path ([`super::web_input`]).
-    fn send_input(&self, webview: &ICoreWebView2, input: &nsh_core::WebInput) {
-        use super::web_input::{KeyEvent, named, typing};
-        let keys = |events: Vec<KeyEvent>| {
-            for event in events {
-                for kind in ["keyDown", "keyUp"] {
-                    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
-                        |result, _| {
-                            if let Err(err) = result {
-                                log::debug!("web view: input not sent: {err}");
-                            }
-                            Ok(())
-                        },
-                    ));
-                    // SAFETY: a WebView2 call on the live web view, on its
-                    // thread; the protocol handles its messages in order.
-                    let _ = unsafe {
-                        webview.CallDevToolsProtocolMethod(
-                            w!("Input.dispatchKeyEvent"),
-                            &HSTRING::from(event.params(kind)),
-                            &done,
-                        )
-                    };
-                }
-            }
-        };
-        match input {
-            nsh_core::WebInput::Click { x, y } => {
-                let Some(composition) = self.composition.borrow().clone() else {
-                    return;
-                };
-                // CSS pixels are points at the page's zoom, in the window's
-                // pixels.
-                let mut zoom = 1.0f64;
-                if let Some(controller) = self.controller.borrow().as_ref() {
-                    // SAFETY: a WebView2 call on the live controller.
-                    let _ = unsafe { controller.ZoomFactor(&mut zoom) };
-                }
-                let s = f64::from(self.scale()) * zoom;
-                let point = POINT {
-                    x: (f64::from(x.0) * s).round() as i32,
-                    y: (f64::from(y.0) * s).round() as i32,
-                };
-                // A click gives the page the keyboard focus, as the user's.
-                if !self.focused.get() {
-                    self.take_focus();
-                }
-                for (kind, keys) in [
-                    (COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, 0),
-                    (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, 0x1),
-                    (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, 0),
-                ] {
-                    // SAFETY: a WebView2 call on the live controller.
-                    let sent = unsafe {
-                        composition.SendMouseInput(
-                            kind,
-                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(keys),
-                            0,
-                            point,
-                        )
-                    };
-                    if let Err(err) = sent {
-                        log::debug!("web view: input not sent: {err}");
-                    }
-                }
-            }
-            nsh_core::WebInput::Text(text) => {
-                if !self.focused.get() {
-                    self.take_focus();
-                }
-                keys(text.chars().map(typing).collect());
-            }
-            nsh_core::WebInput::Key(key) => {
-                if !self.focused.get() {
-                    self.take_focus();
-                }
-                keys(named(*key).into_iter().collect());
-            }
-            _ => {}
         }
     }
 

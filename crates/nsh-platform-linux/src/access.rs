@@ -1328,7 +1328,7 @@ mod tests {
         crate::system::command(
             surface,
             nsh_core::ROOT_ID,
-            &nsh_core::Command::Dialog(Box::new(nsh_core::AlertDialogRequest {
+            &nsh_core::Command::Dialog(Box::new(nsh_core::Dialog {
                 id: 1,
                 title: Some("Confirm".into()),
                 message: None,

@@ -13,9 +13,9 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
-    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
-    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, Bounds, Command, Dialog, EventKind, EventMask,
+    GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch, MountItem,
+    NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -175,7 +175,7 @@ pub struct Screen {
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
-    dialogs: Vec<AlertDialogRequest>,
+    dialogs: Vec<Dialog>,
     answered: usize,
     /// The dialogs the app closed itself (`DialogCloser::close`), by id.
     closed_dialogs: HashSet<u32>,
@@ -1974,7 +1974,7 @@ impl Screen {
     }
 
     /// The dialogs shown so far, in order (`AlertDialog.show`, action sheets).
-    pub fn dialogs(&self) -> &[AlertDialogRequest] {
+    pub fn dialogs(&self) -> &[Dialog] {
         &self.dialogs
     }
 
@@ -1991,7 +1991,7 @@ impl Screen {
     }
 
     /// The oldest dialog neither answered nor closed yet.
-    pub(crate) fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
+    pub(crate) fn pending_dialog(&self) -> Option<&Dialog> {
         self.pending_dialog_at().map(|at| &self.dialogs[at])
     }
 

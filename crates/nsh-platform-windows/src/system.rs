@@ -80,7 +80,7 @@ use std::{
 };
 
 use nsh_core::{
-    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    Bounds, Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
     geometry::px,
     platform::{Appearance, clipboard},
@@ -2093,7 +2093,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertDialogRequest) {
+pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &Dialog) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];

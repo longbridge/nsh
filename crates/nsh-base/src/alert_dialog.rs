@@ -2,7 +2,7 @@
 //! AlertDialog, a list dialog on Android), optionally with a text field.
 
 use nsh_core::{
-    element::{AlertDialogRequest, DialogButton, DialogButtonStyle, DialogInput},
+    element::{Dialog, DialogButton, DialogButtonStyle, DialogInput},
     prelude::*,
 };
 
@@ -265,7 +265,7 @@ impl AlertDialogOptions {
             Ok({
                 let cancelable = self.close_on_escape.unwrap_or(sheet)
                     || self.close_on_backdrop_press.unwrap_or(sheet);
-                nsh_core::element::dialog(AlertDialogRequest {
+                nsh_core::element::dialog(Dialog {
                     id: 0,
                     title: self.title.as_ref().map(|t| t.to_string()),
                     message: self.description.as_ref().map(|m| m.to_string()),

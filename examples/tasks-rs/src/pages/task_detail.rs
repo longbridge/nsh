@@ -2,11 +2,11 @@
 //! cannot be undone.
 
 use nsh_base::{alert_dialog, button, nav_page, switch, theme};
-use nsh_core::{element::NavPage, prelude::*};
+use nsh_core::{element::Screen, prelude::*};
 
 use crate::{components::header, nav, store};
 
-pub(crate) fn task_detail(id: u32) -> NavPage {
+pub(crate) fn task_detail(id: u32) -> Screen {
     // A closure, so the task is read where it is used and follows the store.
     let task = move || store::task_by_id(id);
     nav_page().title("Task").header(header("Task")).child(

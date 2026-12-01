@@ -80,8 +80,8 @@ use std::{
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
-    AlertDialogRequest, Bounds, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
-    PayloadValue, Points, ROOT_ID,
+    Bounds, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    Points, ROOT_ID,
     geometry::{Point, Size, px},
     platform::clipboard,
 };
@@ -1250,7 +1250,7 @@ pub(crate) fn blocks_activation(view: &NshView) -> bool {
 /// dimmed backdrop). Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
     let backdrop = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .css_classes(["nsh-dialog-backdrop"])

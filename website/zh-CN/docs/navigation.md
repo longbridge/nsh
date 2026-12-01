@@ -115,7 +115,7 @@ fn header(routes: Signal<Vec<Route>>, title: &'static str) -> impl IntoElement {
         .child(text(title).text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD))
 }
 
-fn inbox(routes: Signal<Vec<Route>>) -> NavPage {
+fn inbox(routes: Signal<Vec<Route>>) -> Screen {
     nav_page()
         .title("Inbox")
         .header(header(routes, "Inbox"))
@@ -128,7 +128,7 @@ fn inbox(routes: Signal<Vec<Route>>) -> NavPage {
         })))
 }
 
-fn message(routes: Signal<Vec<Route>>, id: u32) -> NavPage {
+fn message(routes: Signal<Vec<Route>>, id: u32) -> Screen {
     nav_page()
         .title(format!("Message {id}"))
         .header(header(routes, "Message"))
@@ -196,7 +196,7 @@ use nsh_core::prelude::*;
 #[derive(Clone)]
 pub struct Route {
     pub key: SharedString,
-    pub page: Rc<dyn Fn() -> NavPage>,
+    pub page: Rc<dyn Fn() -> Screen>,
 }
 
 impl PartialEq for Route {
@@ -384,7 +384,7 @@ function Compose() {
 ```
 
 ```rust tabs
-fn compose(routes: Signal<Vec<Route>>) -> NavPage {
+fn compose(routes: Signal<Vec<Route>>) -> Screen {
     let draft = signal(String::new());
     let cancel = move || {
         text("Cancel")
@@ -495,7 +495,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<Route>>) -> NavPage {
+fn edit_note(routes: Signal<Vec<Route>>) -> Screen {
     let draft = signal(String::new());
     let confirm = move || {
         spawn(async move {

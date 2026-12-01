@@ -27,7 +27,7 @@ use std::rc::Rc;
 
 use nsh_base::nav_page;
 use nsh_core::{
-    element::{AnyElement, NavPage},
+    element::{AnyElement, Screen},
     prelude::*,
 };
 
@@ -294,7 +294,7 @@ fn demo_row(demo: &'static Demo, first: bool) -> AnyElement {
 }
 
 /// The index: the demos by group; a tap pushes one.
-pub(crate) fn index() -> NavPage {
+pub(crate) fn index() -> Screen {
     let groups: Vec<AnyElement> = GROUPS
         .iter()
         .enumerate()

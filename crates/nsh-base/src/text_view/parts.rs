@@ -51,17 +51,6 @@ macro_rules! parts {
                     $( TextViewPart::$variant => self.$field.as_ref().map(|s| &s.0), )*
                 }
             }
-
-            /// A pending list run can stand in for its paragraphs only when no
-            /// part style hides content or changes what selection copies.
-            pub(crate) fn changes_copy(&self) -> bool {
-                use nsh_core::{StyleDecl, StyleKey};
-                [$( self.$field.as_ref(), )*].into_iter().flatten().any(|style|
-                    style.0.decls().iter().any(|decl| matches!(decl,
-                        StyleDecl::Set(StyleKey::UserSelect | StyleKey::Display | StyleKey::Visibility, _)
-                    ))
-                )
-            }
         }
     };
 }

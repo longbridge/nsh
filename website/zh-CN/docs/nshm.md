@@ -177,14 +177,6 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
 
-### Camera
-
-`Camera` 用系统相机拍一张照片：iOS 全屏显示系统相机，Android 启动相机应用。
-
-```sh
-nsh add nsh-extra --features camera
-```
-
 ```tsx
 import { Camera } from "nsh-extra";
 

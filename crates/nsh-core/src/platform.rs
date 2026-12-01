@@ -576,8 +576,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
-    /// command does nothing.
+    /// ([`crate::Command::SendInput`], macOS); without it, the command
+    /// does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.

@@ -57,14 +57,6 @@ colored with the theme's tokens; the app restyles each part over it.
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
   selections, copies and `selectedText` aligned with `Document::plain_text()`.
-- **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
-  view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
-  the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
-  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
-  is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
-  First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
-  made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
-  the ordinary list. Terminal and streaming views use the ordinary list too.
 - **Tables** (`Cx::table`) lay out as gpui-kit's: columns fit their content when there is room, shrink (their cells
   wrapping) down to a floor per column when the view is narrower, and below the floors the table scrolls horizontally
   (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). The cells are one CSS grid, so columns line up across rows: each column is a `minmax(<floor>,
@@ -334,11 +326,9 @@ text, with the same document. It is narrow on purpose. `]:` is all over code and
 `[12:00]: build started`, a list of sources under a paragraph's first line), and taking any `]:` for a definition
 reads every such reply whole on each update.
 
-A growing top-level GFM table with explicit leading pipes has a second boundary at the last complete row.
-The parser compares the repaired source through that row and reads the header and remaining lines with the
-normal GFM parser. Definitions, plugins and whole-tree math use the general path. Regular grids keep the
-mounted cells of preceding rows and their column width floors. Editing the widest row can shrink the grid.
-Lists and code blocks still use the outer boundary after the last paragraph.
+A reply that ends in one large block (a long table, list or code block) has that block after the boundary, so it
+is the part parsed again on each update: the blocks before it are still kept. So is a reply with no paragraph for a
+long stretch (lists, quotes or code one after another): the boundary stays after its last paragraph.
 
 A long text given at once (a file opened, a reply shown whole) is read the same way, a part at a time
 (`parse_long`), because one parse of a whole text grows faster than the text does. The document is the one a single
@@ -401,8 +391,8 @@ module, which has everything.
   parses the blocks since the last paragraph, not the text before them (about 0.04 ms for a typical reply, at 20 KB
   as at 40 KB), and compares the kept blocks by pointer. What still grows with the document is the pass over its
   blocks: a pointer copied and compared per block in the document's and the rows' memos, then `Each`'s own pass over
-  its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks).
-  Eligible streaming tables also reuse parsed and mounted rows. Replaced text,
+  its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks). And the last
+  block itself: a reply ending in a 400-row table parses and shows that table again on each update. Replaced text,
   definitions, containers and MDX are parsed whole on each change; with plugins each change reads the text from its
   start, in parts when it is long. Baselines: `performance.md` "`TextView` streaming".
 - A long text given at once is read in parts ("Reading only what can change"), with plugins too: 1.9 MB of short

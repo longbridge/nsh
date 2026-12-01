@@ -3,11 +3,9 @@
 //! digits; grouping; sign display; standard, scientific, engineering and
 //! compact notation) and `Intl.DateTimeFormat` (the date and time fields,
 //! `dateStyle` / `timeStyle`, 12- and 24-hour cycles; local time, UTC, a
-//! fixed offset or a named zone the app ships), `Intl.ListFormat` (a
+//! fixed offset or a named zone the app ships) and `Intl.ListFormat` (a
 //! list joined with the language's conjunction, disjunction or unit
-//! separator) and `Intl.RelativeTimeFormat` (a count in a unit as
-//! "3 minutes ago" or "in 2 days", in the language's CLDR patterns), with
-//! `format`, `formatToParts` and `resolvedOptions`;
+//! separator), with `format`, `formatToParts` and `resolvedOptions`;
 //! and the locale-aware `toLocaleString` of numbers, BigInts and dates.
 //! QuickJS has no `Intl`; this one formats natively, in Rust.
 //!
@@ -39,8 +37,8 @@
 //! named zones the app ships. TypeScript declares all of it in its
 //! ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
 //!
-//! Not there: `Collator`, `PluralRules`, `DisplayNames`, `Segmenter`,
-//! `Intl.Locale`; named time
+//! Not there: `Collator`, `PluralRules`, `RelativeTimeFormat`,
+//! `DisplayNames`, `Segmenter`, `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
 //! calendars other than the Gregorian, non-Latin digits, `currencySign:
@@ -51,7 +49,6 @@ mod date;
 mod list;
 mod locale;
 mod number;
-mod relative;
 mod zone;
 
 use std::ffi::c_int;
@@ -720,123 +717,6 @@ native!(
                 Style::Narrow => "narrow",
             })?,
         )?;
-        Ok(o)
-    }
-);
-
-// --- RelativeTimeFormat ----------------------------------------------------
-
-fn relative_time_format(cx: Ctx, options: Raw) -> R<relative::Format> {
-    use relative::{Format, Numeric, Style};
-    let o = self::options(cx, options)?;
-    let style = match string_option(cx, &o, "style", &["long", "short", "narrow"])? {
-        Some("short") => Style::Short,
-        Some("narrow") => Style::Narrow,
-        _ => Style::Long,
-    };
-    let numeric = match string_option(cx, &o, "numeric", &["always", "auto"])? {
-        Some("auto") => Numeric::Auto,
-        _ => Numeric::Always,
-    };
-    Ok(Format { style, numeric })
-}
-
-/// The finite number a relative time counts.
-fn relative_time_value(cx: Ctx, value: Raw) -> R<f64> {
-    let value = js::to_number(cx, value)?;
-    if !value.is_finite() {
-        return Err(js::range_error(cx, "Value must be finite"));
-    }
-    Ok(value)
-}
-
-fn relative_time_unit(cx: Ctx, unit: Raw) -> R<relative::Unit> {
-    let unit = js::to_string(cx, unit)?;
-    relative::Unit::parse(&unit).ok_or_else(|| {
-        js::range_error(
-            cx,
-            &format!("Invalid unit argument for Intl.RelativeTimeFormat() '{unit}'"),
-        )
-    })
-}
-
-struct RelativeTimeFormat {
-    locale: Locale,
-    format: relative::Format,
-    /// `format`, bound to the object (made on first read).
-    bound: Option<V>,
-}
-
-trace!(RelativeTimeFormat { bound });
-
-impl Object for RelativeTimeFormat {}
-
-fn format_relative(cx: Ctx, this: Raw, value: Raw, unit: Raw) -> R<(Vec<Part>, &'static str)> {
-    let (locale, format) = {
-        let rtf = data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?;
-        (rtf.locale.clone(), rtf.format)
-    };
-    let value = relative_time_value(cx, value)?;
-    let unit = relative_time_unit(cx, unit)?;
-    Ok((relative::format(value, unit, &format, &locale), unit.name()))
-}
-
-fn relative_parts_array(cx: Ctx, parts: &[Part], unit: &str) -> R<V> {
-    let mut items = Vec::with_capacity(parts.len());
-    for part in parts {
-        let o = js::new_object(cx)?;
-        js::define(cx, o.raw(), "type", js::string(cx, part.kind)?, true)?;
-        js::define(cx, o.raw(), "value", js::string(cx, &part.value)?, true)?;
-        if part.kind != "literal" {
-            js::define(cx, o.raw(), "unit", js::string(cx, unit)?, true)?;
-        }
-        items.push(o);
-    }
-    js::new_array(cx, items)
-}
-
-native!(
-    fn relative_time_format_constructor(cx, this, args) {
-        let locale = resolve(cx, args.get(0))?;
-        let format = relative_time_format(cx, args.get(1))?;
-        instance(cx, this, Class::RelativeTimeFormat, RelativeTimeFormat { locale, format, bound: None })
-    }
-);
-
-native!(
-    fn relative_time_format_format(cx, this, args) {
-        if let Some(bound) = &data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?.bound {
-            return Ok(bound.clone_ref());
-        }
-        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
-            let (parts, _) = format_relative(cx, captures[0].raw(), args.get(0), args.get(1))?;
-            js::string(cx, &join(&parts))
-        })?;
-        data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?.bound = Some(f.clone_ref());
-        Ok(f)
-    }
-);
-
-native!(
-    fn relative_time_format_to_parts(cx, this, args) {
-        let (parts, unit) = format_relative(cx, this, args.get(0), args.get(1))?;
-        relative_parts_array(cx, &parts, unit)
-    }
-);
-
-native!(
-    fn relative_time_format_resolved_options(cx, this, args) {
-        let (locale, format) = {
-            let rtf = data::<RelativeTimeFormat>(cx, this, "RelativeTimeFormat")?;
-            (rtf.locale.clone(), rtf.format)
-        };
-        let o = js::new_object(cx)?;
-        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
-        let text = |s: &str| js::string(cx, s);
-        set("locale", text(locale.tag.as_str())?)?;
-        set("style", text(format.style.name())?)?;
-        set("numeric", text(format.numeric.name())?)?;
-        set("numberingSystem", text("latn")?)?;
         Ok(o)
     }
 );
@@ -1546,7 +1426,6 @@ pub(crate) fn namespace(cx: Ctx) -> R<V> {
         ("NumberFormat", Class::NumberFormat),
         ("DateTimeFormat", Class::DateTimeFormat),
         ("ListFormat", Class::ListFormat),
-        ("RelativeTimeFormat", Class::RelativeTimeFormat),
     ] {
         let ctor = super::constructor(cx, class)?;
         js::define(cx, global.raw(), name, ctor, false)?;
@@ -1622,29 +1501,6 @@ pub(crate) const SPECS: &[Spec] = &[
             ),
         ],
         accessors: &[(c"format", list_format_format, None)],
-        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
-        constants: &[],
-        global: false,
-        ts: super::ClassTs::NONE,
-    },
-    Spec {
-        class: Class::RelativeTimeFormat,
-        name: c"RelativeTimeFormat",
-        parent: None,
-        constructor: Some((relative_time_format_constructor, 0)),
-        methods: &[
-            (
-                Key::Name(c"formatToParts"),
-                relative_time_format_to_parts,
-                2,
-            ),
-            (
-                Key::Name(c"resolvedOptions"),
-                relative_time_format_resolved_options,
-                0,
-            ),
-        ],
-        accessors: &[(c"format", relative_time_format_format, None)],
         statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
         constants: &[],
         global: false,

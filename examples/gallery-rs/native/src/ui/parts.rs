@@ -5,7 +5,7 @@
 
 use nsh_base::nav_page;
 use nsh_core::{
-    element::{AnyElement, NavPage, Os, StyleRefinement},
+    element::{AnyElement, Os, Screen, StyleRefinement},
     prelude::*,
 };
 
@@ -58,7 +58,7 @@ macro_rules! content {
 /// The gallery's header colors on a screen (TS `{...header}`): the page's
 /// background, the text color for the title, the accent for the back
 /// button, following the appearance.
-pub(crate) fn header(screen: NavPage) -> NavPage {
+pub(crate) fn header(screen: Screen) -> Screen {
     screen.header_style_with(|s| {
         s.bg(colors::BACKGROUND)
             .text_color(colors::TEXT)
@@ -75,7 +75,7 @@ pub(crate) fn draws_header() -> bool {
 /// A pushed screen with the gallery's header: `title` in the system's
 /// header on phones, a [`PageHeader`] with a back button where the app
 /// draws it.
-pub(crate) fn titled(title: impl Into<SharedString>) -> NavPage {
+pub(crate) fn titled(title: impl Into<SharedString>) -> Screen {
     let title = title.into();
     with_header(header(nav_page().title(title.clone())), || {
         PageHeader::new(title)
@@ -84,7 +84,7 @@ pub(crate) fn titled(title: impl Into<SharedString>) -> NavPage {
 
 /// `screen` with the header `make` makes where the app draws headers
 /// ([`draws_header`]); the system's header elsewhere.
-pub(crate) fn with_header(screen: NavPage, make: impl FnOnce() -> PageHeader) -> NavPage {
+pub(crate) fn with_header(screen: Screen, make: impl FnOnce() -> PageHeader) -> Screen {
     if draws_header() {
         screen.header(make())
     } else {

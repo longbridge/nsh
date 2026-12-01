@@ -296,9 +296,6 @@ stays as written. Once the reply ends (`streaming` off), the text is read as wri
 blocks that are complete are read once and keep their views, and each update reads and makes again only the block
 being written, so a long reply stays cheap to update.
 
-When a reply appends rows to a regular Markdown table, the default graphical view keeps the
-completed cells mounted. Column widths adjust as the current row grows or is edited.
-
 `streamingCaret` follows the end of the document: inline at the end of the last text, wherever the last block ends (a
 paragraph, a list item, a code block, a table's last cell), else on a line of its own after the last block (a rule,
 content of a render function). Remove it when the reply is done.

@@ -83,7 +83,7 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
     Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
@@ -2836,7 +2836,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];

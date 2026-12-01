@@ -526,9 +526,6 @@ impl Mounter {
             | Command::GoForward
             | Command::StopLoading
             | Command::InjectJavaScript(_)
-            | Command::Evaluate { .. }
-            | Command::CancelEvaluate { .. }
-            | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)

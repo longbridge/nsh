@@ -6,7 +6,7 @@
 use std::time::Duration;
 
 use nsh_core::{
-    AlertDialogRequest, ResolvedTextStyle,
+    Dialog, ResolvedTextStyle,
     element::ClipboardItem,
     geometry::{Point, Points, Size},
     platform::{ColorScheme, Lifecycle},
@@ -145,7 +145,7 @@ pub(crate) trait Driver: Send {
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
+    fn pending_dialog(&mut self) -> Option<Dialog>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
     /// The oldest pick (`Picker.pickImages`, `Picker.pickFiles`) not answered yet; a real
     /// platform shows its picker and has none to answer.
@@ -192,7 +192,7 @@ pub(crate) trait Driver: Send {
         &mut self,
         selector: Option<&str>,
     ) -> Result<Option<nsh_dev::protocol::AccessibilityNode>, String>;
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String>;
+    fn dialogs(&mut self) -> Result<Vec<Dialog>, String>;
     /// The open context menu's actions, `None` when none is open.
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String>;
     fn clipboard(&mut self) -> Result<Option<String>, String>;
@@ -373,7 +373,7 @@ impl Driver for Headless {
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
         Headless::set_system_time(self, at)
     }
-    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
+    fn pending_dialog(&mut self) -> Option<Dialog> {
         Headless::pending_dialog(self).cloned()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -454,7 +454,7 @@ impl Driver for Headless {
             .accessibility(selector)?
             .map(crate::screen::protocol_accessibility))
     }
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
+    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
         self.catch_up();
         Ok(self.screen().dialogs().to_vec())
     }
@@ -862,7 +862,7 @@ impl Driver for Remote {
         };
         self.clock("setSystemTime", ClockChange::SetSystemTime { unix_ms })
     }
-    fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
+    fn pending_dialog(&mut self) -> Option<Dialog> {
         self.query(TestStep::PendingDialog).ok().flatten()
     }
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String> {
@@ -949,7 +949,7 @@ impl Driver for Remote {
             ..ResolvedTextStyle::default()
         })
     }
-    fn dialogs(&mut self) -> Result<Vec<AlertDialogRequest>, String> {
+    fn dialogs(&mut self) -> Result<Vec<Dialog>, String> {
         self.query(TestStep::Dialogs)
     }
     fn menu(&mut self) -> Result<Option<Vec<crate::menu::Entry>>, String> {

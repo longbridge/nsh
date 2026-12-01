@@ -186,35 +186,23 @@ host_element! {
     /// made by `nsh_base::nav_stack`:
     /// UINavigationController on iOS (swipe back, native header), a stack
     /// with a toolbar and predictive back on Android. Its children are its
-    /// [`NavPage`]s, bottom to top.
-    NavStack
+    /// [`Screen`]s, bottom to top.
+    Stack
 }
 
 host_element! {
-    /// One page of a [`NavStack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
+    /// One page of a [`Stack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
     /// made by `nsh_base::nav_page`: its header options and its content (its
     /// children).
-    NavPage
+    Screen
 }
 
 host_element! {
     /// A dialog (`<modal>`, TS: `Dialog` of `nsh/base`), made by
     /// `nsh_base::dialog`: presented while it is in the view, over everything
     /// else; its children are its content.
-    Dialog
+    Modal
 }
-
-/// The old name of [`NavStack`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
-pub type Stack = NavStack;
-
-/// The old name of [`NavPage`].
-#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
-pub type Screen = NavPage;
-
-/// The old name of [`Dialog`].
-#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
-pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -274,9 +262,9 @@ impl ParentElement for Overlay {}
 impl ParentElement for ShaderView {}
 impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
-impl ParentElement for NavStack {}
-impl ParentElement for NavPage {}
-impl ParentElement for Dialog {}
+impl ParentElement for Stack {}
+impl ParentElement for Screen {}
+impl ParentElement for Modal {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
 /// checks the same): elsewhere the bar keeps no content and takes no room.
@@ -329,8 +317,8 @@ pub fn scroll() -> Scroll {
 ///
 /// The core's part of `nsh_base::nav_stack`, which apps use.
 #[doc(hidden)]
-pub fn stack() -> NavStack {
-    NavStack(ElNode::new(Tag::Stack))
+pub fn stack() -> Stack {
+    Stack(ElNode::new(Tag::Stack))
 }
 
 /// A screen of a [`stack`]. What it shows reads its insets below the
@@ -338,11 +326,11 @@ pub fn stack() -> NavStack {
 ///
 /// The core's part of `nsh_base::nav_page`, which apps use.
 #[doc(hidden)]
-pub fn screen() -> NavPage {
+pub fn screen() -> Screen {
     let mut node = ElNode::new(Tag::Screen);
     // Its insets come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    NavPage(node)
+    Screen(node)
 }
 
 /// A modal presenting its children. Put it in the view to present it (in
@@ -350,11 +338,11 @@ pub fn screen() -> NavPage {
 ///
 /// The core's part of `nsh_base::dialog`, which apps use.
 #[doc(hidden)]
-pub fn modal() -> Dialog {
+pub fn modal() -> Modal {
     let mut node = ElNode::new(Tag::Modal);
     // Its insets (`Scope::insets` inside it) come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Dialog(node)
+    Modal(node)
 }
 
 /// A bar shown over the keyboard of the inputs whose
@@ -1007,7 +995,7 @@ impl Scroll {
 
 impl super::Scrollable for Scroll {}
 
-impl NavPage {
+impl Screen {
     fn header_item(mut self, slot: HeaderSlot, key: &'static str, item: impl IntoElement) -> Self {
         let mut node = ElNode::new(Tag::HeaderItem);
         node.key = Some(key.into());
@@ -1461,7 +1449,7 @@ impl Overlay {
     }
 }
 
-impl Dialog {
+impl Modal {
     /// How it comes in (default: slides up).
     pub fn animation(self, animation: impl IntoReactive<ModalAnimation>) -> Self {
         self.bind_prop(animation, |animation: ModalAnimation| {
@@ -1607,7 +1595,7 @@ impl Dialog {
     }
 }
 
-/// An orientation of the screen ([`Dialog::supported_orientations`]).
+/// An orientation of the screen ([`Modal::supported_orientations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     /// Upright.
