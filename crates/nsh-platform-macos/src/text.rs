@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Rasters, State as RasterState, prerender};
+pub(crate) use raster::{Pending, Rasters, State as RasterState, paint_plan, plan, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
@@ -1889,6 +1889,27 @@ pub(crate) fn show_raster(view: &crate::view::NshView, layer: &objc2_quartz_core
     }
     drawn.cut.set(cut(drawn.content, layer.bounds().size));
     true
+}
+
+/// Prototype (#2066): gives the views their texts' rasters painted while
+/// the batch was applied, before the batch's views draw.
+pub(crate) fn attach_rasters(
+    mut rasters: Rasters,
+    get: impl Fn(nsh_core::NodeId) -> Option<crate::view::NshView>,
+) -> (usize, usize) {
+    let mut n = (0, 0);
+    for (id, raster) in rasters.drain() {
+        n.0 += 1;
+        let Some(view) = get(id) else { continue };
+        let state = view.state();
+        let Some(drawn) = &state.text else { continue };
+        if raster.shows(&drawn.text, &drawn.layout) {
+            let old = drawn.raster.take();
+            drawn.raster.set(Some(old.unwrap_or(raster)));
+            n.1 += 1;
+        }
+    }
+    n
 }
 
 /// Drops the picture of `view`'s text painted off the main thread: it is

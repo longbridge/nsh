@@ -54,6 +54,8 @@ pub(crate) struct Mounter {
     /// The pictures of the batch's texts the engine thread painted
     /// ([`crate::text::prerender`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
+    /// Prototype (#2066): the batch's rasters, painted while it applies.
+    pub(crate) pending: Option<crate::text::Pending>,
     /// The inputs whose value from JS this batch dropped as stale: a
     /// selection JS set with it in the batch is stale too (its offsets are
     /// for the text JS had, not for what the user typed since).
@@ -82,6 +84,7 @@ impl Mounter {
             drawn: RefCell::default(),
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
+            pending: None,
             stale_values: Vec::new(),
         }
     }
@@ -336,6 +339,15 @@ impl Mounter {
         crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
+        if let Some(pending) = self.pending.take() {
+            let t = std::time::Instant::now();
+            let rasters = pending.wait();
+            let waited = t.elapsed();
+            let n = crate::text::attach_rasters(rasters, |id| self.get(id).cloned());
+            if std::env::var_os("NSH_BENCH_MOUNT").is_some() {
+                log::info!(target: "nsh::bench", "raster wait {:.2} attach {:.2} rasters {}/{}", waited.as_secs_f64() * 1000.0, (t.elapsed() - waited).as_secs_f64() * 1000.0, n.0, n.1);
+            }
+        }
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();

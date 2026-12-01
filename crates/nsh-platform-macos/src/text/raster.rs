@@ -129,6 +129,44 @@ pub(crate) struct State {
 /// same view size are skipped so partial color redraws keep their backing
 /// store.
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    paint_plan(plan(batch, scale, state))
+}
+
+/// Prototype (#2066): the texts of a batch to paint, owned, so the batch
+/// can go to the main thread before they are painted.
+pub(crate) struct Plan {
+    jobs: Vec<Job>,
+    scale: CGFloat,
+}
+
+/// Prototype (#2066): rasters painted while the main thread applies the
+/// batch they belong to.
+#[derive(Clone, Default)]
+pub(crate) struct Pending(Arc<(std::sync::Mutex<Option<Rasters>>, std::sync::Condvar)>);
+
+impl Pending {
+    pub(crate) fn fulfill(&self, rasters: Rasters) {
+        *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(rasters);
+        self.0.1.notify_all();
+    }
+    pub(crate) fn wait(&self) -> Rasters {
+        let mut g = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = g.take() {
+                return r;
+            }
+            g = self.0.1.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Rasters {
+    pub(crate) fn drain(&mut self) -> impl Iterator<Item = (NodeId, Raster)> + '_ {
+        self.0.drain()
+    }
+}
+
+pub(crate) fn plan(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Plan {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (i, item) in batch.items.iter().enumerate() {
@@ -154,9 +192,9 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
         }
     }
     if !(scale.is_finite() && scale > 0.0) {
-        return Rasters::default();
+        return Plan { jobs: Vec::new(), scale };
     }
-    let mut jobs: Vec<Job<'_>> = texts
+    let jobs: Vec<Job> = texts
         .into_iter()
         .filter_map(|(id, i)| {
             let MountItem::Text {
@@ -180,19 +218,30 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
             }
             Some(Job {
                 id,
-                text,
-                layout,
+                text: text.clone(),
+                layout: layout.clone(),
                 content: *content,
                 size: CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat),
             })
         })
         .collect();
+    Plan { jobs, scale }
+}
+
+pub(crate) fn paint_plan(plan: Plan) -> Rasters {
+    let Plan { mut jobs, scale } = plan;
     if jobs.is_empty() {
         return Rasters::default();
     }
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS)
+        .min(
+            std::env::var("NSH_PROTO_RASTER_THREADS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(usize::MAX),
+        )
         .min(jobs.len().div_ceil(PER_THREAD))
         .max(1);
     let mut rasters = FxHashMap::default();
@@ -239,16 +288,16 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
 }
 
 /// A text of a batch to paint.
-struct Job<'a> {
+struct Job {
     id: NodeId,
-    text: &'a Arc<AttributedText>,
-    layout: &'a TextLayout,
+    text: Arc<AttributedText>,
+    layout: TextLayout,
     content: nsh_core::Bounds<Points>,
     /// Its view's size (points).
     size: CGSize,
 }
 
-impl Job<'_> {
+impl Job {
     /// Its picture at `scale`, or `None` when the main thread is to draw
     /// it (nothing to show, too large, not CoreText's, or no surface).
     fn paint(&self, scale: CGFloat) -> Option<Raster> {
@@ -274,7 +323,7 @@ impl Job<'_> {
                 return None;
             }
             let painted = paint_into(&surface, (w, h), scale, |cx| {
-                super::paint(cx, self.text, laid, self.content, None, None);
+                super::paint(cx, &self.text, laid, self.content, None, None);
             });
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
             painted?;

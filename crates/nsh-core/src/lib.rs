@@ -9,6 +9,8 @@
 //! on the engine thread, between the JS host and the platform backend.
 
 mod byte_size;
+#[doc(hidden)]
+pub mod bench_timers;
 pub use byte_size::ByteSize;
 pub mod access;
 pub mod animation;

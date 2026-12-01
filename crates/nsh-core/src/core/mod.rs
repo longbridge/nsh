@@ -3770,6 +3770,7 @@ impl<M: TextEngine> Core<M> {
     /// One round of a commit: views, layout, lists, commands, into the
     /// mount items.
     fn commit_round(&mut self) {
+        let _round = crate::bench_timers::timer(crate::bench_timers::ROUND);
         // Pointers components pass on, onto the layout they were over.
         if !self.components.hovers.is_empty() {
             self.pass_hovers();
@@ -3779,7 +3780,10 @@ impl<M: TextEngine> Core<M> {
             self.sync_scrollbars();
         }
         // The views' patches and the views to make first.
-        self.render_components();
+        {
+            let _t = crate::bench_timers::timer(crate::bench_timers::RENDER);
+            self.render_components();
+        }
         // The children that moved, the app's and those the components just
         // placed, styled at their places before anything reads their styles
         // (`position: fixed`, the color they pass on).
@@ -3831,8 +3835,12 @@ impl<M: TextEngine> Core<M> {
         if !self.relators.is_empty() {
             self.sync_relations();
         }
-        self.flush_dirty();
+        {
+            let _t = crate::bench_timers::timer(crate::bench_timers::DIRTY);
+            self.flush_dirty();
+        }
         let relayout = self.needs_layout;
+        let layout_t = crate::bench_timers::timer(crate::bench_timers::LAYOUT);
         if relayout {
             self.needs_layout = false;
             let settling = std::mem::take(&mut self.resize_settling);
@@ -3867,6 +3875,7 @@ impl<M: TextEngine> Core<M> {
             }
             self.keep_resize_anchors(anchors);
         }
+        drop(layout_t);
         // Placeholders sized again are laid out again, in another round,
         // before culling looks at them.
         let sized = relayout && !self.placeholders.is_empty() && self.size_placeholders();
@@ -3905,7 +3914,10 @@ impl<M: TextEngine> Core<M> {
         if !self.fitted_pending.is_empty() {
             self.send_fitted();
         }
-        self.flush_text();
+        {
+            let _t = crate::bench_timers::timer(crate::bench_timers::FLUSH_TEXT);
+            self.flush_text();
+        }
         // What this turn's status bar settings add up to, once.
         self.sync_status_bars();
         if let Some(config) = self.components.status_bars.take_changed() {
@@ -10871,7 +10883,10 @@ impl<M: TextEngine> Core<M> {
                 }
                 let text = Arc::new(fitted(engine, &cx.text, &cx.alignments, size, min));
                 let prepared = engine.prepare_aligned(&text, &cx.alignments);
-                let text_layout = engine.layout(&prepared, size);
+                let text_layout = {
+                    let _t = crate::bench_timers::timer(crate::bench_timers::TEXT_LAYOUT);
+                    engine.layout(&prepared, size)
+                };
                 cx.laid_out = Some(LaidText {
                     content,
                     layout: text_layout.clone(),
@@ -12692,6 +12707,7 @@ fn measure_leaf<M: TextEngine>(
     style: &taffy::Style,
     aligned: layout_tree::Aligned,
 ) -> taffy::LayoutOutput {
+    let _t = crate::bench_timers::timer(crate::bench_timers::MEASURE);
     let mut output = measure_leaf_size(engine, cache, input, cx.as_deref_mut(), style);
     // Taffy asks for baselines by laying the items out (its baseline pass),
     // so measuring alone typesets nothing more.

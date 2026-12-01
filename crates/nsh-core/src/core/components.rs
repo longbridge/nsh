@@ -2863,18 +2863,19 @@ impl<M: TextEngine> Core<M> {
         let _entered = self.components.runtime.enter();
         // Views' patches, then the marked components, until none is left (a
         // patch may mark a component, a view made queues patches).
+        use crate::bench_timers as bt;
         loop {
-            let changed = self.drain_views();
-            let rendered = self.render_dirty();
+            let changed = { let _t = bt::timer(bt::R_DRAIN); self.drain_views() };
+            let rendered = { let _t = bt::timer(bt::R_DIRTY); self.render_dirty() };
             let failed = self.report_failures();
             let woke = self.wake_waiting();
             let called = self.run_parked_methods();
-            if !changed && !rendered && !failed && !woke && !called && !self.run_after_render() {
+            if !changed && !rendered && !failed && !woke && !called && !{ let _t = bt::timer(bt::R_AFTER); self.run_after_render() } {
                 break;
             }
         }
-        self.flush_renders();
-        self.end_retags();
+        { let _t = bt::timer(bt::R_FLUSH); self.flush_renders(); }
+        { let _t = bt::timer(bt::R_RETAGS); self.end_retags(); }
     }
 
     /// Runs what waited for the commit's views ([`crate::element::after_render`]);

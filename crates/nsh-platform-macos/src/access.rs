@@ -101,7 +101,8 @@ pub(crate) fn frame(view: &NSView) -> Option<NSRect> {
         .filter(|v| {
             v.is_leaf_layer()
                 && (v.kind() == nsh_core::ViewKind::View
-                    || v.parent_view().is_some_and(|p| p.is_leaf_layer()))
+                    || v.parent_view().is_some_and(|p| p.is_leaf_layer())
+                    || v.ns().layer().is_none())
         })
         .and_then(|v| v.shown_layer());
     if let Some(layer) = shown {

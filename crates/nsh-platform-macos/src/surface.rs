@@ -66,7 +66,7 @@ enum Message {
     /// A batch, when the engine handed it over (while a performance
     /// monitor measures), and the pictures of its texts the engine thread
     /// painted ([`crate::text::prerender`]).
-    Batch(MountBatch, Option<Instant>, crate::text::Rasters),
+    Batch(MountBatch, Option<Instant>, crate::text::Rasters, Option<crate::text::Pending>),
     Error(String),
     Frame,
     HotUpdateFailed,
@@ -150,6 +150,21 @@ impl MountSink for Sink {
         // The texts are painted here, off the main thread, which then only
         // shows them: Core Animation would draw each in its commit.
         let scale = f64::from_bits(self.raster_scale.load(Ordering::Relaxed));
+        thread_local! { static ASYNC: bool = std::env::var_os("NSH_PROTO_ASYNC_RASTER").is_some(); }
+        if ASYNC.with(|a| *a) {
+            let plan = {
+                let mut state = self
+                    .raster_state
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                crate::text::plan(&batch, scale, &mut state)
+            };
+            let pending = crate::text::Pending::default();
+            let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
+            self.send(Message::Batch(batch, sent, crate::text::Rasters::default(), Some(pending.clone())));
+            pending.fulfill(crate::text::paint_plan(plan));
+            return;
+        }
         let rasters = {
             let mut state = self
                 .raster_state
@@ -158,7 +173,7 @@ impl MountSink for Sink {
             crate::text::prerender(&batch, scale, &mut state)
         };
         let sent = self.perf.load(Ordering::Relaxed).then(Instant::now);
-        self.send(Message::Batch(batch, sent, rasters));
+        self.send(Message::Batch(batch, sent, rasters, None));
     }
 
     fn report_error(&self, message: &str) {
@@ -840,7 +855,7 @@ impl Surface {
             && e.elapsed().as_secs_f64() > 0.002
             && std::env::var_os("NSH_BENCH_MOUNT").is_some()
         {
-            log::info!(target: "nsh::bench", "drain ca_commit {:.2}", e.elapsed().as_secs_f64() * 1000.0);
+            log::info!(target: "nsh::bench", "drain ca_commit {:.2} wall_end_us {}", e.elapsed().as_secs_f64() * 1000.0, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros()));
         }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.
@@ -860,11 +875,12 @@ impl Surface {
     /// batch (applied).
     fn handle(self: &Rc<Self>, message: Message, monitor: Option<&PerfMonitor>) -> bool {
         match message {
-            Message::Batch(batch, sent, rasters) => {
+            Message::Batch(batch, sent, rasters, pending) => {
                 if let (Some(monitor), Some(sent)) = (monitor, sent) {
                     monitor.record_latency(sent.elapsed());
                 }
                 self.mounter.borrow_mut().rasters = rasters;
+                self.mounter.borrow_mut().pending = pending;
                 self.apply(&batch);
                 return true;
             }

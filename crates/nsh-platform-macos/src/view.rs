@@ -2022,6 +2022,13 @@ thread_local! {
     pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
 }
 
+/// Prototype switch (#2066): text views get their backing layer only when
+/// they are shown as views, not as leaf layers.
+fn lazy_text_layer() -> bool {
+    thread_local! { static ON: bool = std::env::var_os("NSH_PROTO_LAZY_TEXT").is_some(); }
+    ON.with(|v| *v)
+}
+
 /// Makes `view` layer-backed with the policies every view of ours uses.
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
@@ -2094,7 +2101,9 @@ impl NshView {
         });
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
-        setup(&obj);
+        if !(kind == ViewKind::Text && lazy_text_layer()) {
+            setup(&obj);
+        }
         let view = NshView(obj);
         if kind == ViewKind::Scroll {
             view.ensure_container();
@@ -2637,6 +2646,7 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        self.ensure_layered();
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves.
@@ -3347,6 +3357,7 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        self.ensure_layered();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -3674,6 +3685,14 @@ impl NshView {
                 std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.is_within(ancestor)
             }
             None => self.ns().isDescendantOf(ancestor),
+        }
+    }
+
+    /// Prototype (#2066): gives a text view made without a backing layer
+    /// its layer before it is used as a view.
+    pub(crate) fn ensure_layered(&self) {
+        if !self.ns().wantsLayer() {
+            setup(self.ns());
         }
     }
 

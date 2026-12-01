@@ -3188,17 +3188,23 @@ impl<M: TextEngine + 'static> Driver<M> {
         // What JS timers and Rust component tasks took; a Rust component
         // renders in the commit.
         let tasks = turn_start.map(|s| s.elapsed());
+        let fonts_t = Instant::now();
         state.load_fonts(script, assets.as_deref(), &**sink);
+        let fonts_us = fonts_t.elapsed().as_micros();
+        let commit_t = Instant::now();
         let batch = state.commit(script);
+        let commit_us = commit_t.elapsed().as_micros();
+        let submit_t = Instant::now();
         if !self.quitting
             && state.submit_mount(&**sink, batch)
             && let (Some(start), Some(tasks)) = (turn_start, tasks)
         {
             log::info!(
                 target: "nsh::perf",
-                "turn: {}µs (timers and tasks {}µs)",
+                "turn: {}µs (timers and tasks {}µs) fonts {fonts_us}µs commit {commit_us}µs submit {}µs",
                 start.elapsed().as_micros(),
                 tasks.as_micros(),
+                submit_t.elapsed().as_micros(),
             );
         }
         state.run_on_main_thread(&**sink);
@@ -4140,6 +4146,7 @@ impl<M: TextEngine> State<M> {
             op_count += self.ops.len();
             // A stop drops the rest of the ops, releasing what they hold
             // for Rust classes.
+            let ops_t = nsh_core::bench_timers::timer(nsh_core::bench_timers::OPS_APPLY);
             let mut ops = self.ops.drain(..);
             while let Some(op) = ops.next() {
                 match self.core.apply(op) {
@@ -4164,8 +4171,12 @@ impl<M: TextEngine> State<M> {
                 }
             }
             drop(ops);
+            drop(ops_t);
             release_spare_ops(&mut self.ops);
-            if let Some(batch) = self.core.commit() {
+            let core_t = nsh_core::bench_timers::timer(nsh_core::bench_timers::CORE_COMMIT);
+            let committed = self.core.commit();
+            drop(core_t);
+            if let Some(batch) = committed {
                 commits += 1;
                 match &mut merged {
                     Some(m) => extend_frame(&mut m.items, batch.items),
@@ -4234,11 +4245,12 @@ impl<M: TextEngine> State<M> {
         if self.trace && (op_count > 0 || merged.is_some()) {
             log::info!(
                 target: "nsh::perf",
-                "commit: {op_count} ops, {}µs (list js {}µs), {} mount items, {} nodes",
+                "commit: {op_count} ops, {}µs (list js {}µs), {} mount items, {} nodes | {}",
                 start.elapsed().as_micros(),
                 js.as_micros(),
                 merged.as_ref().map_or(0, |b| b.items.len()),
                 self.core.node_count(),
+                nsh_core::bench_timers::take(),
             );
         }
         merged
@@ -4481,7 +4493,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.reopened();
             }
             if state.trace {
-                log::info!(target: "nsh::perf", "event {event:?} on view {id}");
+                log::info!(target: "nsh::perf", "event {event:?} on view {id} wall_us {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros()));
             }
             // Mouse moves wait for the frame, the latest per view; any other
             // event comes after the moves before it (a view hears where the
