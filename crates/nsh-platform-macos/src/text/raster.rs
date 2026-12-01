@@ -518,10 +518,10 @@ mod tests {
         CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
         CGBitmapContextGetWidth, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_io_surface::IOSurfaceLockOptions;
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, State, prerender};
+    use super::{super::CoreTextEngine, POOL, State, prerender};
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
