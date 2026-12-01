@@ -406,6 +406,14 @@ impl Hud {
             if std::env::var_os("NSH_BENCH_VIEWS").is_some() {
                 let (views, layers) = bench_count_views(self.panel.mtm());
                 line.push_str(&format!(" views {views} layers {layers}"));
+                if crate::view::proto_flat() {
+                    let (flat, lost) = crate::view::FLAT_COUNT.with(|c| c.get());
+                    line.push_str(&format!(" flat {flat} flat_lost {lost}"));
+                    let why2 = crate::view::FLAT_WHY2.with(|c| c.get());
+                    line.push_str(&format!(" not veto/kids/parent/decor/events {why2:?}"));
+                    let why = crate::view::FLAT_WHY.with(|c| c.get());
+                    line.push_str(&format!(" why decor/events/props/tracked/opacity {why:?}"));
+                }
             }
             log::info!(target: nsh_engine::perf::LOG_TARGET, "{}", line);
         }
@@ -811,7 +819,10 @@ fn bench_count_views(mtm: MainThreadMarker) -> (usize, usize) {
         1 + v.subviews().iter().map(|c| views(&c)).sum::<usize>()
     }
     let mut n = (0, 0);
-    for w in objc2_app_kit::NSApplication::sharedApplication(mtm).windows().iter() {
+    for w in objc2_app_kit::NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+    {
         if let Some(c) = w.contentView() {
             n.0 += views(&c);
             if let Some(l) = c.layer() {

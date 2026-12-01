@@ -54,6 +54,11 @@ pub(crate) struct Mounter {
     /// The pictures of the batch's texts the engine thread painted
     /// ([`crate::text::prerender`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
+    /// Prototype (#2066, `NSH_PROTO_FLAT`): per view of the batch, the
+    /// index of its last `ViewStyle` and whether a later item needs it as
+    /// an `NSView` (listener, props, tracked states).
+    ahead: FxHashMap<NodeId, (Option<usize>, bool)>,
+    ahead_items: (*const MountItem, usize),
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -78,6 +83,8 @@ impl Mounter {
             drawn: RefCell::default(),
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
+            ahead: FxHashMap::default(),
+            ahead_items: (std::ptr::null(), 0),
         }
     }
 
@@ -303,6 +310,42 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        self.ahead.clear();
+        self.ahead_items = (items.as_ptr(), items.len());
+        if crate::view::proto_flat() {
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    MountItem::ViewStyle { id, .. } => {
+                        self.ahead.entry(*id).or_default().0 = Some(i)
+                    }
+                    MountItem::Events { id, events } if *events != Default::default() => {
+                        crate::view::FLAT_WHY.with(|w| {
+                            let mut v = w.get();
+                            v[0] += 1;
+                            w.set(v);
+                        });
+                        self.ahead.entry(*id).or_default().1 = true
+                    }
+                    MountItem::ViewProps { id, props } if **props != Default::default() => {
+                        crate::view::FLAT_WHY.with(|w| {
+                            let mut v = w.get();
+                            v[1] += 1;
+                            w.set(v);
+                        });
+                        self.ahead.entry(*id).or_default().1 = true
+                    }
+                    MountItem::TrackStates { id, states } if *states != 0 => {
+                        crate::view::FLAT_WHY.with(|w| {
+                            let mut v = w.get();
+                            v[2] += 1;
+                            w.set(v);
+                        });
+                        self.ahead.entry(*id).or_default().1 = true
+                    }
+                    _ => {}
+                }
+            }
+        }
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -311,9 +354,46 @@ impl Mounter {
             }));
     }
 
+    /// Prototype (#2066): whether the rest of the batch gives `view` what
+    /// needs an `NSView`.
+    fn flat_vetoed(&self, view: &NshView) -> bool {
+        let Some(&(style, veto)) = self.ahead.get(&view.id()) else {
+            return false;
+        };
+        if veto {
+            crate::view::FLAT_WHY.with(|w| {
+                let mut v = w.get();
+                v[4] += 1;
+                w.set(v);
+            });
+            return true;
+        }
+        let Some(i) = style.filter(|i| *i < self.ahead_items.1) else {
+            return false;
+        };
+        // SAFETY: the batch's items, alive while it is applied.
+        let item = unsafe { &*self.ahead_items.0.add(i) };
+        let MountItem::ViewStyle { style, .. } = item else {
+            return false;
+        };
+        let old = std::mem::replace(&mut view.state_mut().style, style.clone());
+        let bare = crate::decor::bare(&view.state());
+        view.state_mut().style = old;
+        if !bare {
+            crate::view::FLAT_WHY.with(|w| {
+                let mut v = w.get();
+                v[3] += 1;
+                w.set(v);
+            });
+        }
+        !bare
+    }
+
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        self.ahead.clear();
+        self.ahead_items = (std::ptr::null(), 0);
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
@@ -396,6 +476,9 @@ impl Mounter {
                 }
                 if child.has_parent() {
                     child.unparent();
+                }
+                if crate::view::proto_flat() {
+                    child.set_flat_veto(self.flat_vetoed(child));
                 }
                 child.insert_before(parent, before);
                 crate::transition::inserted(surface, child, self.layout_animation.as_ref());

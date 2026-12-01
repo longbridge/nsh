@@ -494,6 +494,15 @@ pub(crate) struct Ivars {
     /// compacted.
     listed_in: Cell<usize>,
     listed_by: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
+    /// Prototype (#2066, `NSH_PROTO_FLAT`): a layout-only view kept out of
+    /// the AppKit hierarchy; its children are hosted by its nearest real
+    /// ancestor, offset by its origin.
+    flat: Cell<bool>,
+    /// A flat view's children (hosted elsewhere).
+    flat_kids: RefCell<Vec<Retained<ViewObj>>>,
+    /// The flat view this child belongs to (its host is `parent`).
+    flat_parent: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
+    flat_veto: Cell<bool>,
 }
 
 define_class!(
@@ -1999,6 +2008,19 @@ fn lazy_text_layer() -> bool {
     ON.with(|v| *v)
 }
 
+/// Prototype switch (#2066): layout-only views are not in the AppKit
+/// hierarchy ([`Ivars::flat`]).
+pub(crate) fn proto_flat() -> bool {
+    thread_local! { static ON: bool = std::env::var_os("NSH_PROTO_FLAT").is_some(); }
+    ON.with(|v| *v)
+}
+
+thread_local! {
+    pub(crate) static FLAT_COUNT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    pub(crate) static FLAT_WHY: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+    pub(crate) static FLAT_WHY2: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+}
+
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
     view.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::OnSetNeedsDisplay);
@@ -2064,6 +2086,10 @@ impl NshView {
             leaves_unordered: Cell::new(false),
             listed_in: Cell::new(0),
             listed_by: RefCell::new(None),
+            flat: Cell::new(false),
+            flat_kids: RefCell::new(Vec::new()),
+            flat_parent: RefCell::new(None),
+            flat_veto: Cell::new(false),
         });
         // SAFETY: NSView's designated initializer.
         let t = std::time::Instant::now();
@@ -2974,13 +3000,194 @@ impl NshView {
         if let Some(w) = mirror {
             x = w - x - f.size.width.0;
         }
-        let y = f.origin.y.0 + s.shift.1;
+        let mut y = f.origin.y.0 + s.shift.1;
+        drop(s);
+        // Hosted for a flat parent: offset by the flat ancestors' origins.
+        let mut up = self.flat_parent();
+        while let Some(p) = up {
+            let s = p.state();
+            x += s.frame.origin.x.0 + s.shift.0;
+            y += s.frame.origin.y.0 + s.shift.1;
+            drop(s);
+            up = p.flat_parent();
+        }
         ns_rect(x, y, f.size.width.0, f.size.height.0)
+    }
+
+    fn flat_parent(&self) -> Option<NshView> {
+        self.ivars()
+            .flat_parent
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.load())
+            .map(NshView)
+    }
+
+    /// Prototype: a flat view that got what needs an `NSView` (a
+    /// decoration, a listener, props) becomes a view again, and takes its
+    /// children back from its host.
+    pub(crate) fn note_flat_lost(&self) {
+        if !self.is_flat() {
+            return;
+        }
+        let lost = {
+            let s = self.state();
+            !crate::decor::bare(&s)
+                || s.events != Default::default()
+                || *s.props != Default::default()
+                || s.tracked != 0
+                || s.opacity() < 1.0
+                || s.scroll.is_some()
+        };
+        if !lost {
+            return;
+        }
+        {
+            let s = self.state();
+            let r = [
+                !crate::decor::bare(&s),
+                s.events != Default::default(),
+                *s.props != Default::default(),
+                s.tracked != 0,
+                s.opacity() < 1.0,
+            ];
+            drop(s);
+            FLAT_WHY.with(|w| {
+                let mut w = w.get();
+                for (i, b) in r.iter().enumerate() {
+                    if *b {
+                        w[i] += 1;
+                    }
+                }
+                FLAT_WHY.with(|x| x.set(w));
+            });
+        }
+        FLAT_COUNT.with(|c| {
+            let (a, b) = c.get();
+            c.set((a, b + 1));
+        });
+        let kids = std::mem::take(&mut *self.ivars().flat_kids.borrow_mut());
+        for kid in &kids {
+            let kid = NshView(kid.clone());
+            kid.ivars().flat_parent.borrow_mut().take();
+            kid.unparent();
+        }
+        let host = self.parent_view();
+        let fp = self
+            .ivars()
+            .flat_parent
+            .borrow_mut()
+            .take()
+            .and_then(|p| p.load())
+            .map(NshView);
+        self.ivars().flat.set(false);
+        self.ivars().parent.borrow_mut().take();
+        self.ivars().parent_id.set(None);
+        if let Some(fp) = &fp {
+            fp.ivars()
+                .flat_kids
+                .borrow_mut()
+                .retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        }
+        match fp.or(host) {
+            Some(p) => self.insert_before(&p, None),
+            None => return,
+        }
+        for kid in kids {
+            NshView(kid).insert_before(self, None);
+        }
+    }
+
+    pub(crate) fn is_flat(&self) -> bool {
+        self.ivars().flat.get()
+    }
+
+    /// A plain `View` nothing needs as an `NSView`: no decoration,
+    /// listener, props, tracked states, hosted views or children yet.
+    pub(crate) fn set_flat_veto(&self, veto: bool) {
+        self.ivars().flat_veto.set(veto);
+    }
+
+    fn flat_eligible(&self) -> bool {
+        if self.ivars().flat_veto.get()
+            || self.kind() != ViewKind::View
+            || self.has_leaves()
+            || !self.ivars().flat_kids.borrow().is_empty()
+            || self.container().subviews().count() != 0
+        {
+            return false;
+        }
+        let s = self.state();
+        crate::decor::bare(&s)
+            && s.events == Default::default()
+            && *s.props == Default::default()
+            && s.tracked == 0
+            && s.natives.is_empty()
+            && s.input_count == 0
+            && s.opacity() >= 1.0
+            && s.scroll.is_none()
+    }
+
+    /// Prototype (#2066): inserts it as a flat view, or hosts it for its
+    /// flat parent. Whether it did.
+    fn insert_flat(&self, parent: &NshView) -> bool {
+        if parent.is_flat() {
+            // Its host is the flat parent's host (its `parent`).
+            let Some(host) = parent.parent_view() else {
+                return false;
+            };
+            parent.ivars().flat_kids.borrow_mut().push(self.0.clone());
+            *self.ivars().flat_parent.borrow_mut() =
+                Some(objc2::rc::Weak::from_retained(&parent.0));
+            self.insert_before(&host, None);
+            return true;
+        }
+        if self.kind() == ViewKind::View {
+            let r = [
+                self.ivars().flat_veto.get(),
+                self.has_leaves() || self.container().subviews().count() != 0,
+                parent.is_leaf_layer() || parent.kind() != ViewKind::View,
+                !crate::decor::bare(&self.state()),
+                self.state().events != Default::default(),
+            ];
+            FLAT_WHY2.with(|w| {
+                let mut v = w.get();
+                for (i, b) in r.iter().enumerate() {
+                    if *b {
+                        v[i] += 1;
+                    }
+                }
+                w.set(v);
+            });
+        }
+        if parent.is_leaf_layer() || parent.kind() != ViewKind::View || !self.flat_eligible() {
+            return false;
+        }
+        self.ivars().flat.set(true);
+        *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
+        self.ivars().parent_id.set(Some(parent.id()));
+        FLAT_COUNT.with(|c| {
+            let (a, b) = c.get();
+            c.set((a + 1, b));
+        });
+        // Its children, if it is back after leaving.
+        let kids = self.ivars().flat_kids.borrow().clone();
+        for kid in kids {
+            NshView(kid).insert_before(parent, None);
+        }
+        true
     }
 
     /// Places the view at its frame (with its parent's mirroring and its
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
+        if self.is_flat() {
+            let kids = self.ivars().flat_kids.borrow().clone();
+            for kid in kids {
+                NshView(kid).place();
+            }
+            return;
+        }
         let rect = self.placed_rect();
         let root = {
             let s = self.state();
@@ -3189,6 +3396,9 @@ impl NshView {
     /// children without one; hosted native views stay above:
     /// [`first_foreign`]).
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
+        if proto_flat() && self.insert_flat(parent) {
+            return;
+        }
         // A leaf has no children: one getting a child becomes a view.
         if parent.is_leaf_layer()
             && let Some(grand) = parent.parent_view()
@@ -3476,6 +3686,7 @@ impl NshView {
     /// Makes it (and its sibling leaves) views again once something needs
     /// it to be one: a listener, props or tracked states.
     pub(crate) fn settle_leaf(&self) {
+        self.note_flat_lost();
         if self.is_leaf_layer()
             && !self.leaf_eligible()
             && let Some(parent) = self.parent_view()
@@ -3486,6 +3697,32 @@ impl NshView {
 
     /// Takes it out of its parent.
     pub(crate) fn unparent(&self) {
+        if let Some(fp) = self
+            .ivars()
+            .flat_parent
+            .borrow_mut()
+            .take()
+            .and_then(|p| p.load())
+        {
+            fp.ivars()
+                .flat_kids
+                .borrow_mut()
+                .retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        }
+        if self.ivars().flat.replace(false) {
+            self.ivars().parent.borrow_mut().take();
+            self.ivars().parent_id.set(None);
+            // Its children leave its host with it (kept, to come back).
+            let kids = self.ivars().flat_kids.borrow().clone();
+            for kid in &kids {
+                let kid = NshView(kid.clone());
+                let keep = kid.ivars().flat_parent.borrow().clone();
+                kid.unparent();
+                *kid.ivars().flat_parent.borrow_mut() = keep;
+            }
+            *self.ivars().flat_kids.borrow_mut() = kids;
+            return;
+        }
         if self.ivars().leaf_of.replace(0) != 0 {
             let parent = self.ivars().parent.borrow_mut().take();
             self.ivars().parent_id.set(None);
@@ -3945,7 +4182,10 @@ pub(crate) mod bench_cb {
     }
     pub(crate) fn take_create() -> String {
         let v = K.with(|c| c.replace((0, 0.0, 0.0, 0.0)));
-        format!("new {} init {:.2} setup {:.2} rest {:.2}", v.0, v.1, v.2, v.3)
+        format!(
+            "new {} init {:.2} setup {:.2} rest {:.2}",
+            v.0, v.1, v.2, v.3
+        )
     }
     pub(crate) fn add(k: usize, sup: Duration, all: Duration) {
         C.with(|c| {
