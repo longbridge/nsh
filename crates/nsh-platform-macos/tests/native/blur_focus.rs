@@ -2,14 +2,17 @@
 //! keyboard focus only: a field editing elsewhere (a dialog's field that
 //! took the focus as it opened) keeps editing, whether the blurred view had
 //! the focus before or never had it. `dismiss_keyboard()` still ends any
-//! editing. Read from a real `AppView` in a window.
+//! editing. A click outside the field ends its editing: on blank space,
+//! on a view that takes presses (which still hears the press) and on a
+//! `focusable` view (which takes the focus). Read from a real `AppView` in a
+//! window.
 //!
 //! `NSH_BLUR_FOCUS_CHECK_ONLY=1` runs this check alone.
 
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU8, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,10 +23,10 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEventMask, NSTextField, NSView,
-        NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventMask,
+        NSEventModifierFlags, NSEventType, NSTextField, NSView, NSWindow, NSWindowStyleMask,
     },
-    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize},
+    objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSProcessInfo, NSRect, NSSize},
 };
 
 /// What the page does next: 1 focuses the stop, 2 the field, 3 blurs the
@@ -31,6 +34,8 @@ use nsh_platform_macos::{
 static ACTION: AtomicU8 = AtomicU8::new(0);
 /// Focus and blur events, in order, as `focus field` / `blur stop`.
 static EVENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Presses the row heard.
+static ROW_PRESSES: AtomicUsize = AtomicUsize::new(0);
 
 fn note(event: &str) {
     EVENTS.lock().unwrap().push(event.into());
@@ -77,6 +82,53 @@ fn Page() -> impl IntoElement {
                 .on_focus(|| note("focus field"))
                 .on_blur(|| note("blur field")),
         )
+        .child(
+            view()
+                .test_id("row")
+                .w(px(120.0))
+                .h(px(32.0))
+                .on_press(|| {
+                    ROW_PRESSES.fetch_add(1, Ordering::SeqCst);
+                })
+                .child(text("Row")),
+        )
+}
+
+fn mouse_event(
+    kind: NSEventType,
+    point: NSPoint,
+    window: isize,
+    timestamp: f64,
+) -> Retained<NSEvent> {
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        point,
+        NSEventModifierFlags::empty(),
+        timestamp,
+        window,
+        None,
+        0,
+        1,
+        1.0,
+    )
+    .unwrap()
+}
+
+/// Clicks `view` at its local point (`x`, `y`) as the mouse does, through
+/// the application's queue (`currentEvent` is the press, as for a real one).
+fn click(app: &NSApplication, window: &NSWindow, view: &NSView, x: f64, y: f64) {
+    let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    let number = window.windowNumber();
+    let ts = NSProcessInfo::processInfo().systemUptime();
+    app.postEvent_atStart(
+        &mouse_event(NSEventType::LeftMouseDown, point, number, ts),
+        false,
+    );
+    app.postEvent_atStart(
+        &mouse_event(NSEventType::LeftMouseUp, point, number, ts + 0.02),
+        false,
+    );
+    pump(app, 100);
 }
 
 fn find(view: &NSView, id: &str) -> Option<Retained<NSView>> {
@@ -219,7 +271,61 @@ pub(super) fn run() {
     until(&app, "blurring the stop left it focused", || {
         !focused_in(&window, &stop)
     });
+
+    // A click on blank space ends the field's editing.
+    act(&app, 2);
+    until(&app, "the field took no focus", || {
+        focused_in(&window, &field)
+    });
+    click(&app, &window, &root, 380.0, 10.0);
+    until(
+        &app,
+        "a click on blank space left the field editing",
+        || !focused_in(&window, &field),
+    );
+    until(&app, "the field heard no blur", || {
+        events().last().is_some_and(|e| e == "blur field")
+    });
+
+    // A click on a view that takes presses ends it too, and the view
+    // hears its press.
+    let row = find(&root, "row").unwrap();
+    act(&app, 2);
+    until(&app, "the field took no focus", || {
+        focused_in(&window, &field)
+    });
+    click(&app, &window, &row, 10.0, 10.0);
+    until(&app, "a click on a row left the field editing", || {
+        !focused_in(&window, &field)
+    });
+    until(&app, "the row heard no press", || {
+        ROW_PRESSES.load(Ordering::SeqCst) == 1
+    });
+
+    // A click on a `focusable` view gives it the focus from the field.
+    act(&app, 2);
+    until(&app, "the field took no focus", || {
+        focused_in(&window, &field)
+    });
+    click(&app, &window, &stop, 10.0, 10.0);
+    until(&app, "a click on the stop left the field editing", || {
+        focused_in(&window, &stop)
+    });
+
+    // A click on the field keeps it editing.
+    act(&app, 2);
+    until(&app, "the field took no focus", || {
+        focused_in(&window, &field)
+    });
+    click(&app, &window, &field, 20.0, 10.0);
+    assert!(
+        focused_in(&window, &field),
+        "a click on the field ended its editing: {:?}",
+        events()
+    );
     surface.stop();
     window.close();
-    println!("blur_focus: a view's blur leaves another field editing; dismiss_keyboard ends it");
+    println!(
+        "blur_focus: a view's blur leaves another field editing; dismiss_keyboard and a click outside end it"
+    );
 }

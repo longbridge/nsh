@@ -1272,6 +1272,34 @@ test("a touch whose press focused a field leaves the focus there", () => {
   delete globalThis.window;
 });
 
+test("a click outside a field ends its editing, unless in an input or a focusable={false} view", () => {
+  const { player } = fakePlayer();
+  player.editable = () => false;
+  globalThis.window = { focus() {} };
+  // Whether a left click on a view in `chain` (innermost first) blurs a
+  // focused field.
+  const blurs = (chain) => {
+    let blurred = false;
+    const field = { classList: { contains: (c) => c === "nsh-field" }, blur: () => (blurred = true) };
+    const target = {};
+    globalThis.document = { activeElement: field, hasFocus: () => true };
+    player.lastPointer = "mouse";
+    player.pressFocus = null;
+    player.viewOf = (el) => (el === target ? chain[0] : el === field ? { _kind: "input" } : null);
+    player.ancestors = () => chain;
+    player.mouseDown({ target, button: 0, preventDefault() {} });
+    return blurred;
+  };
+  try {
+    assert.equal(blurs([{ _props: {} }, { _props: {} }]), true, "a row");
+    assert.equal(blurs([{ _props: {} }, { _kind: "input", _props: {} }]), false, "the input's own view");
+    assert.equal(blurs([{ _props: {} }, { _props: { focusable: false } }]), false, "a completion list");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
   const { player } = fakePlayer();
   Object.assign(player, {

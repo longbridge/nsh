@@ -4629,7 +4629,7 @@ fn commit_marked(view: &NSTextView) {
 
 /// Ends editing and gives the keyboard focus to the root `window` shows.
 /// The window takes it first: the root refuses it while a field edits
-/// during a click (a click elsewhere leaves the focus in the field).
+/// during a click (`input::down` decides where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     window.makeFirstResponder(None);
     window.makeFirstResponder(Some(crate::input::root_in(surface, window).ns()));

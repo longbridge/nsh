@@ -113,6 +113,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .test_id(id)
             .w(px(20.0))
             .h(px(20.0))
+            .focusable(false)
             .on_press(move || api(&*f))
     };
     let el = editor()
