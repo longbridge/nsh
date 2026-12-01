@@ -308,6 +308,20 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        // The cells of the batch (#2066): their role comes after their
+        // `Insert`, as the mount is bottom-up.
+        crate::view::CELL_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                if let MountItem::ViewProps { id, props } = item {
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                        ids.insert(*id);
+                    } else {
+                        ids.remove(id);
+                    }
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -319,6 +333,7 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();

@@ -3940,6 +3940,7 @@ version = "0.7.2"
 dependencies = [
  "log",
  "nsh-base",
+ "nsh-core",
  "nsh-engine",
  "nsh-platform-apple",
  "nsh-platform-macos",

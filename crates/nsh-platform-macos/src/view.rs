@@ -473,6 +473,9 @@ pub(crate) struct Ivars {
     ns_hidden: Cell<bool>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
+    /// Its layer shows its shift, its `NSView` frame not yet
+    /// ([`NshView::shift_layer`]).
+    layer_shifted: Cell<bool>,
     /// The address of the parent whose [`Ivars::leaves`] holds this view as
     /// a leaf layer (0: not a leaf layer).
     leaf_of: Cell<usize>,
@@ -494,6 +497,15 @@ pub(crate) struct Ivars {
     /// compacted.
     listed_in: Cell<usize>,
     listed_by: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
+    /// A table cell's layer in its row's, or a view's in a cell's, while
+    /// it is a leaf (#2066): it stands for the view, which is in no
+    /// hierarchy, holds its leaves and clips them when the view clips.
+    /// Kept once made, in its own view's layer while it is a view.
+    cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// Its children in their order, once a cell leaf went into it: its
+    /// layer's sublayers do not keep it among child views, which AppKit
+    /// restacks (none until then, as for most views).
+    kids_order: RefCell<Vec<Retained<ViewObj>>>,
 }
 
 define_class!(
@@ -1985,6 +1997,12 @@ pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
     unsafe { view.superview() }
 }
 
+thread_local! {
+    /// The views the batch being applied gives the `Cell` role: their props
+    /// arrive after their `Insert`, as the mount is bottom-up (#2066).
+    pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+}
+
 /// Makes `view` layer-backed with the policies every view of ours uses.
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
@@ -2045,12 +2063,15 @@ impl NshView {
             parent_id: Cell::new(None),
             ns_hidden: Cell::new(false),
             ns_frame: Cell::new(NSRect::ZERO),
+            layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
             leaves: RefCell::new(Vec::new()),
             gone_leaves: Cell::new(0),
             leaves_unordered: Cell::new(false),
             listed_in: Cell::new(0),
             listed_by: RefCell::new(None),
+            cell_box: RefCell::new(None),
+            kids_order: RefCell::new(Vec::new()),
         });
         // SAFETY: NSView's designated initializer.
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
@@ -2251,6 +2272,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
+        crate::scroll::place_shifted(self);
     }
 
     /// Something it draws changed: content (text, canvas) is drawn again
@@ -2563,8 +2585,11 @@ impl NshView {
 
     /// The layer its position, transform, opacity and visibility go on:
     /// a leaf's content layer, or its view's layer.
-    fn shown_layer(&self) -> Option<Retained<CALayer>> {
+    pub(crate) fn shown_layer(&self) -> Option<Retained<CALayer>> {
         if self.is_leaf_layer() {
+            if let Some(b) = &*self.ivars().cell_box.borrow() {
+                return Some(b.clone());
+            }
             return self
                 .ivars()
                 .content
@@ -2578,6 +2603,9 @@ impl NshView {
     /// Its content layer, made (empty, at its size) if it has none: what
     /// shows it as a leaf.
     fn leaf_content_layer(&self) -> Retained<CALayer> {
+        if self.kind() == ViewKind::View {
+            return self.cell_box_layer();
+        }
         if let Some((layer, _)) = &*self.ivars().content.borrow() {
             return layer.clone();
         }
@@ -2590,6 +2618,20 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        if let Some(b) = self.ivars().cell_box.borrow().clone() {
+            // Back in its own view's layer, at its origin, still holding
+            // its leaves.
+            b.removeFromSuperlayer();
+            b.setTransform(IDENTITY);
+            b.setOpacity(1.0);
+            b.setHidden(false);
+            b.setZPosition(0.0);
+            b.setPosition(CGPoint::new(0.0, 0.0));
+            if let Some(host) = self.ns().layer() {
+                host.addSublayer(&b);
+            }
+            return;
+        }
         let Some(layer) = self
             .ivars()
             .content
@@ -2964,6 +3006,7 @@ impl NshView {
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
         let rect = self.placed_rect();
+        self.ivars().layer_shifted.set(false);
         let root = {
             let s = self.state();
             s.id == ROOT_ID && self.ivars().surface.borrow().strong_count() > 0
@@ -2996,6 +3039,33 @@ impl NshView {
             }
         }
         self.set_layer_geometry();
+    }
+
+    /// Shows its shift (a sticky cell's) by its layer's position alone,
+    /// leaving its `NSView` frame as it was: [`NshView::place`] writes that
+    /// later, when its scroll view commits its offset to its bounds
+    /// ([`crate::scroll::place_shifted`]). A frame change makes AppKit walk
+    /// the window's views at the next commit; a layer's position does not.
+    pub(crate) fn shift_layer(&self) {
+        self.ivars().layer_shifted.set(true);
+        crate::sight::moved();
+        let Some(layer) = self.shown_layer() else {
+            return;
+        };
+        let origin = self.placed_rect().origin;
+        if layer.position() != origin {
+            layer.setPosition(origin);
+        }
+    }
+
+    /// Where its layer is: its frame's origin, or with
+    /// [`NshView::shift_layer`] the origin its shift puts it at.
+    fn layer_origin(&self) -> NSPoint {
+        if self.ivars().layer_shifted.get() {
+            self.placed_rect().origin
+        } else {
+            self.ns().frame().origin
+        }
     }
 
     /// Updates its content layers when the view's box changed size.
@@ -3051,6 +3121,18 @@ impl NshView {
     /// layer-backed view's anchor, position and transform when it moves the
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            let size = self.ns().frame().size;
+            if b.bounds().size != size {
+                b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
+            }
+            if let Ok(s) = self.0.ivars().state.try_borrow() {
+                let clips = s.clips();
+                if b.masksToBounds() != clips {
+                    b.setMasksToBounds(clips);
+                }
+            }
+        }
         let Some(layer) = self.shown_layer() else {
             return;
         };
@@ -3075,7 +3157,7 @@ impl NshView {
         if layer.anchorPoint() != anchor {
             layer.setAnchorPoint(anchor);
         }
-        let origin = self.ns().frame().origin;
+        let origin = self.layer_origin();
         if layer.position() != origin {
             layer.setPosition(origin);
         }
@@ -3142,6 +3224,9 @@ impl NshView {
 
     /// Its child views, bottom to top: its leaves, when it has them.
     pub(crate) fn child_views(&self) -> Vec<NshView> {
+        if let Some(all) = self.mixed_children() {
+            return all;
+        }
         let leaves = self.leaf_children();
         if !leaves.is_empty() {
             return leaves;
@@ -3171,17 +3256,39 @@ impl NshView {
     /// children without one; hosted native views stay above:
     /// [`first_foreign`]).
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
-        // A leaf has no children: one getting a child becomes a view.
-        if parent.is_leaf_layer()
+        if parent.kind() == ViewKind::View {
+            self.note_order(parent, before);
+        }
+        // A view in a cell leaf goes in its box as a leaf too: its text, or
+        // a plain view holding what the app draws in it. Anything else
+        // makes that cell a view, and only it (#2066).
+        let in_cell = parent.is_cell_leaf();
+        if in_cell
+            && match self.kind() {
+                ViewKind::Text => self.leaf_eligible(),
+                ViewKind::View => self.box_ok(false),
+                _ => false,
+            }
+        {
+            return self.insert_leaf(parent, before);
+        }
+        if in_cell {
+            parent.materialize_cell();
+        } else if parent.is_leaf_layer()
             && let Some(grand) = parent.parent_view()
         {
+            // A leaf has no children: one getting a child becomes a view.
             grand.materialize_leaves();
         }
-        if self.leaf_eligible() && parent.takes_leaves() {
+        let cell = self.kind() == ViewKind::View;
+        if self.leaf_eligible() && (parent.takes_leaves() || (cell && parent.takes_cell_leaves())) {
             return self.insert_leaf(parent, before);
         }
         // Children are all leaves or all views: the others become views.
-        parent.materialize_leaves();
+        // Cell leaves stay among views, which they do not overlap.
+        if !parent.only_cell_leaves() {
+            parent.materialize_leaves();
+        }
         self.insert_view(parent, before);
     }
 
@@ -3250,7 +3357,7 @@ impl NshView {
     /// a view's layer out of a view-backed layer that has no such subview,
     /// but leaves a layer of no view alone.
     fn insert_leaf(&self, parent: &NshView, before: Option<&NshView>) {
-        let Some(parent_layer) = parent.container().layer() else {
+        let Some(parent_layer) = parent.leaf_host_layer() else {
             return self.insert_view(parent, before);
         };
         let layer = self.leaf_content_layer();
@@ -3312,20 +3419,207 @@ impl NshView {
         }
     }
 
+    /// Makes this cell leaf a child view of its row, in its place among its
+    /// siblings (#2066); for a view in a cell leaf, that cell.
+    fn materialize_cell(&self) {
+        // The cell itself, when this is a view in one: a view in its box
+        // cannot be a child view of a view in no hierarchy.
+        if let Some(p) = self
+            .parent_view()
+            .filter(|p| self.is_leaf_layer() && p.is_leaf_layer())
+        {
+            p.materialize_cell();
+            p.materialize_leaves();
+            return;
+        }
+        let Some(parent) = self.parent_view() else {
+            return;
+        };
+        let at = parent
+            .ivars()
+            .kids_order
+            .borrow()
+            .iter()
+            .position(|k| std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        self.unparent();
+        self.insert_view(&parent, None);
+        if let Some(at) = at {
+            let mut order = parent.ivars().kids_order.borrow_mut();
+            let at = at.min(order.len());
+            order.insert(at, self.0.clone());
+        }
+    }
+
+    /// Whether a cell leaf can go in it among child views (a row, #2066):
+    /// a plain view with no hosted native views, whose leaves are cells.
+    fn takes_cell_leaves(&self) -> bool {
+        !self.is_leaf_layer()
+            && self.kind() == ViewKind::View
+            && self.state().natives.is_empty()
+            && self.only_cell_leaves()
+    }
+
+    /// Whether its leaves (if any) are all cells (#2066).
+    fn only_cell_leaves(&self) -> bool {
+        self.ivars()
+            .leaves
+            .borrow()
+            .iter()
+            .all(|l| l.ivars().cell_box.borrow().is_some() || l.ivars().leaf_of.get() == 0)
+    }
+
+    /// Whether it is a leaf with a box ([`Ivars::cell_box`]).
+    fn is_cell_leaf(&self) -> bool {
+        self.is_leaf_layer() && self.ivars().cell_box.borrow().is_some()
+    }
+
+    /// Keeps its place in `parent`'s [`Ivars::kids_order`] (inserted below
+    /// `before`): from the first cell leaf that goes into `parent`, with
+    /// the children it had then in their order (all views, or all leaves).
+    fn note_order(&self, parent: &NshView, before: Option<&NshView>) {
+        if parent.ivars().kids_order.borrow().is_empty() {
+            if !(self.kind() == ViewKind::View && self.leaf_eligible()) {
+                return;
+            }
+            let kids: Vec<Retained<ViewObj>> =
+                parent.child_views().into_iter().map(|k| k.0).collect();
+            *parent.ivars().kids_order.borrow_mut() = kids;
+        }
+        let mut order = parent.ivars().kids_order.borrow_mut();
+        order.retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        let at = before
+            .and_then(|b| {
+                order
+                    .iter()
+                    .position(|k| std::ptr::eq::<ViewObj>(&**k, &*b.0))
+            })
+            .unwrap_or(order.len());
+        order.insert(at, self.0.clone());
+    }
+
+    /// Takes `child` out of its [`Ivars::kids_order`].
+    fn forget_order(&self, child: &NshView) {
+        let mut order = self.ivars().kids_order.borrow_mut();
+        if !order.is_empty() {
+            order.retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*child.0));
+        }
+    }
+
+    /// Its children in their order ([`Ivars::kids_order`]), when it has
+    /// both leaves and child views (cell leaves in a row, #2066).
+    pub(crate) fn mixed_children(&self) -> Option<Vec<NshView>> {
+        if self.ivars().kids_order.borrow().is_empty()
+            || !self.has_leaves()
+            || self.container().subviews().count() == 0
+        {
+            return None;
+        }
+        let this = Retained::as_ptr(&self.0);
+        let out: Vec<NshView> = self
+            .ivars()
+            .kids_order
+            .borrow()
+            .iter()
+            .map(|k| NshView(k.clone()))
+            .filter(|k| {
+                k.ivars()
+                    .parent
+                    .borrow()
+                    .as_ref()
+                    .and_then(|p| p.load())
+                    .is_some_and(|p| std::ptr::eq(Retained::as_ptr(&p), this))
+            })
+            .collect();
+        Some(out)
+    }
+
     /// Whether its children can be leaves: a plain view with no child views
     /// and no hosted native views (which stack above children).
     fn takes_leaves(&self) -> bool {
         // Plain views only: scroll views, stacks and the like order or
         // measure their children's views (sticky cells, screens).
-        !self.is_leaf_layer()
+        (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
             && self.kind() == ViewKind::View
             && self.state().natives.is_empty()
-            && (self.has_leaves()
+            // Cell leaves may be among child views ([`Ivars::kids_order`]).
+            && ((self.has_leaves() && self.ivars().kids_order.borrow().is_empty())
                 || !self
                     .container()
                     .subviews()
                     .iter()
                     .any(|v| NshView::from_ns(&v).is_some()))
+    }
+
+    /// Its box ([`Ivars::cell_box`]), made at its size if it has none,
+    /// with the leaves it holds moved into it from its view's layer.
+    fn cell_box_layer(&self) -> Retained<CALayer> {
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            return b.clone();
+        }
+        let b = CALayer::new();
+        b.setAnchorPoint(CGPoint::new(0.0, 0.0));
+        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
+        b.setMasksToBounds(self.state().clips());
+        for leaf in self.leaf_children() {
+            if let Some(l) = leaf.shown_layer() {
+                b.addSublayer(&l);
+            }
+        }
+        *self.ivars().cell_box.borrow_mut() = Some(b.clone());
+        b
+    }
+
+    /// The layer its leaves' layers are in: its cell box, or its
+    /// container's layer.
+    fn leaf_host_layer(&self) -> Option<Retained<CALayer>> {
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            return Some(b.clone());
+        }
+        self.container().layer()
+    }
+
+    /// A table cell (`role(Cell)`, also when the batch gives it the role
+    /// later) whose only decoration is a rectangular clip, with no
+    /// listener, props but accessibility and `testID`, or hosted views
+    /// (#2066): nothing needs its `NSView` in the hierarchy. Its own view
+    /// still answers accessibility for it; its leaves are in its box. A
+    /// plain view in a cell leaf (what the app's render puts in it) is one
+    /// the same way.
+    fn cell_leaf_eligible(&self) -> bool {
+        let in_box = self.parent_view().is_some_and(|p| p.is_cell_leaf());
+        self.box_ok(!(in_box && self.is_leaf_layer()))
+    }
+
+    /// [`Self::cell_leaf_eligible`], with or without the `Cell` role.
+    fn box_ok(&self, need_cell: bool) -> bool {
+        if self.kind() != ViewKind::View || self.container().subviews().count() != 0 {
+            return false;
+        }
+        let s = self.state();
+        if need_cell {
+            let role = s.props.accessibility.role;
+            let cell = role == nsh_core::AccessibilityRole::Cell
+                || (role == nsh_core::AccessibilityRole::default()
+                    && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
+            if !cell {
+                return false;
+            }
+        }
+        // Accessibility and `testID` only: its own view answers for it.
+        let props_ok = *s.props == Default::default() || {
+            let mut props = (*s.props).clone();
+            props.accessibility = Default::default();
+            props.test_id = None;
+            props == Default::default()
+        };
+        props_ok
+            && crate::decor::bare_but_clip(&s)
+            && s.events == Default::default()
+            && s.tracked == 0
+            && s.natives.is_empty()
+            && s.input_count == 0
+            && s.scroll.is_none()
+            && s.opacity() >= 1.0
     }
 
     /// A text with no listener, props, tracked states, hosted views or
@@ -3334,6 +3628,9 @@ impl NshView {
     /// picking, accessibility and selection reach it through its parent's
     /// leaves.
     fn leaf_eligible(&self) -> bool {
+        if self.kind() == ViewKind::View {
+            return self.cell_leaf_eligible();
+        }
         if self.kind() != ViewKind::Text
             || self.has_leaves()
             || self.container().subviews().count() != 0
@@ -3355,7 +3652,7 @@ impl NshView {
     pub(crate) fn is_within(&self, ancestor: &NSView) -> bool {
         match self.parent_view().filter(|_| self.is_leaf_layer()) {
             Some(parent) => {
-                std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.ns().isDescendantOf(ancestor)
+                std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.is_within(ancestor)
             }
             None => self.ns().isDescendantOf(ancestor),
         }
@@ -3399,7 +3696,7 @@ impl NshView {
         if !self.ivars().leaves_unordered.replace(false) {
             return;
         }
-        let Some(host) = self.container().layer() else {
+        let Some(host) = self.leaf_host_layer() else {
             return;
         };
         // SAFETY: a main-thread read of the host's sublayers.
@@ -3453,12 +3750,22 @@ impl NshView {
             && !self.leaf_eligible()
             && let Some(parent) = self.parent_view()
         {
+            // A cell, or a view in one, becomes a view alone (#2066).
+            if self.kind() == ViewKind::View {
+                return self.materialize_cell();
+            }
+            if parent.is_cell_leaf() {
+                parent.materialize_cell();
+            }
             parent.materialize_leaves();
         }
     }
 
     /// Takes it out of its parent.
     pub(crate) fn unparent(&self) {
+        if let Some(p) = self.parent_view() {
+            p.forget_order(self);
+        }
         if self.ivars().leaf_of.replace(0) != 0 {
             let parent = self.ivars().parent.borrow_mut().take();
             self.ivars().parent_id.set(None);
@@ -3698,7 +4005,10 @@ impl NshView {
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
     /// [`Ivars::ns_frame`] for child views and from AppKit for top-level views.
     pub(crate) fn sight_frame(&self) -> crate::sight::Span {
-        let rect = if self.ivars().parent_id.get().is_some() {
+        let rect = if self.ivars().layer_shifted.get() {
+            // Shown where its layer is (`shift_layer`).
+            self.placed_rect()
+        } else if self.ivars().parent_id.get().is_some() {
             self.ivars().ns_frame.get()
         } else {
             self.ns().frame()
