@@ -141,7 +141,7 @@ impl Parsed {
     }
 
     /// The document, its blocks moved out where nothing else shares them.
-    fn into_document(self) -> Document {
+    pub(in crate::text_view) fn into_document(self) -> Document {
         Document {
             blocks: self
                 .blocks
@@ -162,10 +162,11 @@ impl From<Document> for Parsed {
     }
 }
 
-/// What a `TextView` keeps of the Markdown it read, to read only the end of
-/// a text that grew (the module's documentation).
+/// Parse history for one Markdown document. Keep it between calls to
+/// [`Parser::markdown_incremental`].
 #[derive(Default)]
-pub(crate) struct Incremental {
+#[non_exhaustive]
+pub struct Incremental {
     /// The parser the text was read with; `None` before the first text.
     parser: Option<Parser>,
     /// The text read last, its line endings `\n`: the string the view was
@@ -1146,6 +1147,63 @@ mod tests {
             streaming,
             ..MarkdownOptions::default()
         })
+    }
+
+    #[test]
+    fn state_reuses_settled_blocks_and_returns_an_owned_document() {
+        let parser = parser(true);
+        let mut state = Incremental::default();
+        let first = "See https://example.org.\n\nA settled paragraph.\n\nLast paragraph\ngrowing";
+        let mut document = parser.markdown_incremental(&shared(first), &mut state);
+        assert_eq!(document, parser.markdown(first));
+        assert_eq!(state.boundary(), first.find("Last paragraph").unwrap());
+        let stable = state.prefix.blocks[0].clone();
+        let Block::Paragraph { content } = &mut document.blocks[0] else {
+            panic!("expected the settled paragraph");
+        };
+        content.clear();
+
+        let next = shared(&format!("{first}!"));
+        assert_eq!(
+            parser.markdown_incremental(&next, &mut state),
+            parser.markdown(&next)
+        );
+        assert!(Rc::ptr_eq(&state.prefix.blocks[0].0, &stable.0));
+
+        let without_links = Parser::new().options(MarkdownOptions {
+            links: false,
+            ..parser.options
+        });
+        let changed = without_links.markdown_incremental(&next, &mut state);
+        assert_eq!(changed, without_links.markdown(&next));
+        assert_ne!(changed.blocks[0], *stable);
+    }
+
+    #[test]
+    fn state_tracks_references_footnotes_rewrites_and_plugin_context() {
+        let mut state = Incremental::default();
+        let parser = parser(true);
+        let plugin = parser.clone().plugin(Where);
+        for (parser, source) in [
+            (&parser, "[guide][r] and [^n].\n\nNext\nline"),
+            (
+                &parser,
+                "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /one\n\n[^n]: Note",
+            ),
+            (
+                &parser,
+                "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /two\n\n[^n]: Edit",
+            ),
+            (&parser, "[guide][r]"),
+            (&plugin, "One.\n\nTwo\nlines"),
+            (&plugin, "One.\n\nTwo\nlines now."),
+            (&parser, ""),
+        ] {
+            assert_eq!(
+                parser.markdown_incremental(&shared(source), &mut state),
+                parser.markdown(source)
+            );
+        }
     }
 
     /// A plugin that shows what it is given. Paragraphs, headings, code,

@@ -696,6 +696,9 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
 
 Rust 视图从 `nsh-base` crate 使用同一个组件，上面的示例都有对应的 Rust 标签页。有三样是 Rust 专有的：应用自己的高亮器、按部件给出的类型化样式和 Markdown 插件，都通过 `provide_context` 交给一个视图下面的每个 `TextView`。文档类型位于 `nsh_base::text_view` 下，那里的 `Parser` 还能带插件读取文档（`Parser::new().plugin(..).markdown(source)`）。
 
+处理流式回复时，为每条回复保留一个同模块的 `Incremental::default()`。每次更新都把截至当前的完整
+`SharedString` 传给 `parser.markdown_incremental(&source, &mut state)`。解析器会尽可能复用已稳定的块，返回的 `Document` 可以在展示前独立编辑。
+
 <a id="syntax-highlighting"></a>
 
 ### 语法高亮

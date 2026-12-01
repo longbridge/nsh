@@ -266,6 +266,10 @@ and the blocks before it are the ones made earlier. With or without `options.str
 `Parser::markdown` makes of the whole text, which stays the reference (the module's tests read every prefix of their
 documents both ways, in steps of several sizes, and random documents).
 
+Rust callers can keep a `text_view::Incremental` per document and pass the full current
+`SharedString` to `parser.markdown_incremental(&source, &mut state)` on each update. The method returns an owned
+`Document`, moving unshared blocks and copying blocks the cache still holds.
+
 The boundary moves to the start of a line when all of these hold:
 
 - the line before it is blank, and the scans that read lines with a state of their own are there in the state they
