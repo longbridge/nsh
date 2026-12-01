@@ -66,6 +66,8 @@ import BaseCombobox from "./base-combobox";
 import BaseCalendar from "./base-calendar";
 import BaseCommand from "./base-command";
 import BaseDatePicker from "./base-date-picker";
+import BaseTimeFieldParts from "./base-time-field-parts";
+import BaseCalendarYears from "./base-calendar-years";
 import BaseEmojiPicker from "./base-emoji-picker";
 import BaseScrollbar from "./base-scrollbar";
 import BaseSelect from "./base-select";
@@ -159,6 +161,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-calendar": BaseCalendar,
   "base-command": BaseCommand,
   "base-date-picker": BaseDatePicker,
+  "base-time-field-parts": BaseTimeFieldParts,
+  "base-calendar-years": BaseCalendarYears,
   "base-emoji-picker": BaseEmojiPicker,
   "base-scrollbar": BaseScrollbar,
   "base-select": BaseSelect,
