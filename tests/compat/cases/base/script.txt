@@ -5161,6 +5161,39 @@ covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
 
+# base-terminal-props
+tap id:case-base-terminal-props
+# What the keyboard composes reaches the program as it changes.
+event label:"Live shell" onCompositionChange composing=true text=h
+event label:"Live shell" onChange text=h
+expect Live [h]
+# A program's bell is reported.
+tap id:term-fill
+expect Bells 1
+# Two lines scrolled off the top are kept: the screen's 6 rows and 2.
+tap id:term-read
+expect Kept 8 l3
+covers [props] Terminal.sendComposing
+covers [events] Terminal.onBell
+covers [props] Terminal.scrollback
+
+# base-diff-props
+tap id:case-base-diff-props
+expect Stats +1 -1 1
+# Classic signs, in the app's class and style; no line numbers.
+expect +
+style text:+ color #00ff00ff
+style text:− opacity 0.5
+absent 2
+# The added line's row in the app's row height.
+frame id:diff-line:new:2 0 0 22 30
+covers [events] DiffView.onStatsChange
+covers [props] DiffView.indicators
+covers [props] DiffView.classes
+covers [props] DiffView.styles
+covers [props] DiffView.lineNumbers
+covers [props] DiffView.lineHeight
+
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
 tap id:case-base-rich-editor-content-size
