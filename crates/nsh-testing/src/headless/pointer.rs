@@ -297,6 +297,9 @@ impl Headless {
             }
             let started = if self.screen.js_block() {
                 None
+            } else if finger.gate.is_none() {
+                let candidates = self.yielding_scrolls(&finger.candidates, tx, ty);
+                input::startable(&candidates, None, tx, ty).cloned()
             } else {
                 input::startable(&finger.candidates, finger.gate.as_ref(), tx, ty).cloned()
             };
@@ -451,6 +454,42 @@ impl Headless {
         let translation = point(finger.at.x - finger.start.x, finger.at.y - finger.start.y);
         let payload = self.pan_payload(view, translation, finger);
         self.send(view, EventKind::PanEnd, payload);
+    }
+
+    /// The `candidates` without the scroll views that cannot move by a
+    /// drag of `(tx, ty)` (at their top for a drag down, at their end for a
+    /// drag up) while a pan around them takes it, as Android's views hand a
+    /// drag on: at its top a sheet's list leaves a drag down to the sheet.
+    /// A list that pulls to refresh keeps its drag down.
+    fn yielding_scrolls(
+        &self,
+        candidates: &[(NodeId, Candidate)],
+        tx: Points,
+        ty: Points,
+    ) -> Vec<(NodeId, Candidate)> {
+        let mut kept = Vec::with_capacity(candidates.len());
+        for (i, &(view, candidate)) in candidates.iter().enumerate() {
+            if let Candidate::Scroll { horizontal } = candidate
+                && candidate.accepts(tx, ty)
+                && candidates[i + 1..]
+                    .iter()
+                    .any(|(_, c)| matches!(c, Candidate::Pan { .. }) && c.accepts(tx, ty))
+            {
+                let toward_start = if horizontal { tx } else { ty } > Points::ZERO;
+                let offset = self.scroll_offset(view);
+                let pulls = !horizontal && self.screen.hears(view, EventKind::Refresh);
+                let stuck = if toward_start {
+                    offset <= Points::ZERO && !pulls
+                } else {
+                    offset >= self.screen.scroll_end(view)
+                };
+                if stuck {
+                    continue;
+                }
+            }
+            kept.push((view, candidate));
+        }
+        kept
     }
 
     fn scroll_horizontal(&self, view: NodeId) -> bool {
