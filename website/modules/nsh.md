@@ -327,6 +327,14 @@ brand("#e11d48");
 setTheme(null); // the app's theme again
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+Sets how far overlays stay from the window's edges: menus and their submenus, popovers, tooltips, hover cards and popups are placed, flipped and shrunk inside the window's safe area minus this margin, so none touches the edge. The default is 8 points; `0` lets them reach the edges. An overlay's own `margin` prop wins. Rust: `set_snap_to_window_margin(px(points))`.
+
 ## appInfo
 
 ```ts
