@@ -181,9 +181,11 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
             // Completed with the standard Edit menu and Quit item.
-            *c.menu.borrow_mut() = menu
-                .as_ref()
-                .map(|items| nsh_core::desktop::menu_bar(items, false, &Default::default()).into());
+            *c.menu.borrow_mut() = menu.as_ref().map(|items| {
+                let mut bar = nsh_core::desktop::menu_bar(items, false);
+                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                bar.into()
+            });
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }

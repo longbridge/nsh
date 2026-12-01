@@ -229,10 +229,9 @@ impl Headless {
                 // standard ones, roles with their platform shortcuts.
                 let mac = self.environment.os == Os::MacOs;
                 let bar = self.screen.app_menu().map(|items| {
-                    with_role_shortcuts(
-                        nsh_core::desktop::menu_bar(items, mac, &Default::default()),
-                        mac,
-                    )
+                    let mut bar = nsh_core::desktop::menu_bar(items, mac);
+                    nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                    with_role_shortcuts(bar, mac)
                 });
                 if self.environment.desktop()
                     && let Ok(pressed) = Shortcut::parse(keys, apple)

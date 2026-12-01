@@ -1704,7 +1704,9 @@ fn menu_bar(
 ) {
     // The app's menu, completed with the standard app, Edit and Window
     // menus the app left out.
-    let items = &nsh_core::desktop::menu_bar(items, true, &surface.chrome.labels.borrow());
+    let mut menus = nsh_core::desktop::menu_bar(items, true);
+    surface.chrome.labels.borrow().title_menus(&mut menus);
+    let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
     let window_menu = MenuItem::window_menu(items);

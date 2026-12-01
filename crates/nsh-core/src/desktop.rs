@@ -858,6 +858,33 @@ impl MenuLabels {
         crate::platform::Locale::parse(identifier).map(|locale| Self::for_locale(locale, mac))
     }
 
+    /// Titles the menus of `bar` ([`menu_bar`]) that have none: the
+    /// standard Edit and Window menus, in these labels' language.
+    #[doc(hidden)]
+    pub fn title_menus(&self, bar: &mut [MenuItem]) {
+        for item in bar {
+            if let MenuItem::Submenu { label, items, .. } = item
+                && label.is_empty()
+            {
+                let window = items.iter().any(|item| {
+                    matches!(
+                        item,
+                        MenuItem::Action(MenuAction {
+                            role: Some(MenuRole::Minimize | MenuRole::Zoom | MenuRole::Close),
+                            ..
+                        })
+                    )
+                });
+                *label = if window {
+                    self.window_menu.as_deref().unwrap_or("Window")
+                } else {
+                    self.edit_menu.as_deref().unwrap_or("Edit")
+                }
+                .to_owned();
+            }
+        }
+    }
+
     /// NSH's translated label of `role`, when available.
     pub fn role(&self, role: MenuRole) -> Option<&str> {
         self.roles.get(&role).map(String::as_str)
@@ -1156,9 +1183,11 @@ impl MenuItem {
 ///   and the menu bar lists them.
 ///
 /// An empty menu stays empty. The added items are roles (id 0): the
-/// platform labels them ([`MenuLabels`]) and carries them out.
+/// platform labels them and carries them out. The added Edit and Window
+/// menus have no title: the platform gives them theirs in the app's
+/// language ([`MenuLabels::title_menus`]).
 #[doc(hidden)]
-pub fn menu_bar(items: &[MenuItem], mac: bool, labels: &MenuLabels) -> Vec<MenuItem> {
+pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
     use MenuRole as R;
     const APP: &[MenuRole] = &[R::About, R::Hide, R::HideOthers, R::ShowAll, R::Quit];
     const EDIT: &[MenuRole] = &[R::Undo, R::Redo, R::Cut, R::Copy, R::Paste, R::SelectAll];
@@ -1279,7 +1308,9 @@ pub fn menu_bar(items: &[MenuItem], mac: bool, labels: &MenuLabels) -> Vec<MenuI
         } else {
             out.len()
         };
-        let edit = labels.edit_menu.as_deref().unwrap_or("Edit");
+        // Titled by the platform in the app's language
+        // ([`MenuLabels::title_menus`]).
+        let edit = "";
         out.insert(
             at,
             menu(
@@ -1297,7 +1328,7 @@ pub fn menu_bar(items: &[MenuItem], mac: bool, labels: &MenuLabels) -> Vec<MenuI
         );
     }
     if mac && MenuItem::window_menu(&out).is_none() {
-        let window = labels.window_menu.as_deref().unwrap_or("Window");
+        let window = "";
         out.push(menu(
             window,
             &[
@@ -1521,6 +1552,11 @@ mod tests {
             .collect()
     }
 
+    fn titled(mut bar: Vec<super::MenuItem>, labels: &super::MenuLabels) -> Vec<super::MenuItem> {
+        labels.title_menus(&mut bar);
+        bar
+    }
+
     fn file_menu() -> Vec<super::MenuItem> {
         use super::{MenuAction, MenuItem, MenuRole, When};
         let action = |label: &str, role| {
@@ -1554,7 +1590,10 @@ mod tests {
     #[test]
     fn macos_completes_the_menu_with_the_app_edit_and_window_menus() {
         use super::{MenuLabels, MenuRole as R};
-        let out = outline(&super::menu_bar(&file_menu(), true, &MenuLabels::default()));
+        let out = outline(&titled(
+            super::menu_bar(&file_menu(), true),
+            &MenuLabels::default(),
+        ));
         let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(titles, ["App", "File", "Edit", "Window"]);
         assert!(out[0].1.contains(&Some(R::Quit)));
@@ -1563,8 +1602,8 @@ mod tests {
         assert!(out[2].1.contains(&Some(R::Copy)));
         assert!(out[3].1.contains(&Some(R::Minimize)));
         // Complete already: nothing more.
-        let done = super::menu_bar(&file_menu(), true, &MenuLabels::default());
-        assert_eq!(super::menu_bar(&done, true, &MenuLabels::default()), done);
+        let done = titled(super::menu_bar(&file_menu(), true), &MenuLabels::default());
+        assert_eq!(super::menu_bar(&done, true), done);
     }
 
     #[test]
@@ -1574,7 +1613,7 @@ mod tests {
             edit_menu: Some("编辑".into()),
             ..MenuLabels::default()
         };
-        let out = outline(&super::menu_bar(&file_menu(), false, &labels));
+        let out = outline(&titled(super::menu_bar(&file_menu(), false), &labels));
         let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(titles, ["File", "编辑"]);
         // The app's own Exit stays, once.
@@ -1583,9 +1622,9 @@ mod tests {
         if let MenuItem::Submenu { items, .. } = &mut bare[0] {
             items.truncate(1);
         }
-        let out = outline(&super::menu_bar(&bare, false, &labels));
+        let out = outline(&titled(super::menu_bar(&bare, false), &labels));
         assert_eq!(out[0].1.last(), Some(&Some(R::Quit)));
-        assert!(super::menu_bar(&[], false, &labels).is_empty());
+        assert!(super::menu_bar(&[], false).is_empty());
     }
 
     #[test]
