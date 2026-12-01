@@ -1575,8 +1575,12 @@ impl<M: TextEngine> Core<M> {
     /// leaves the keyboard out already.
     fn overlay_area(&self, key: Key, host: NodeId) -> Option<Bounds<Points>> {
         let state = self.overlay(key)?;
+        // In a terminal the Cell of the frame around the box keeps it off
+        // the edge already: the app's margin would add a blank column.
         let m = if state.margin_set {
             state.config.margin.0
+        } else if self.layout.grid().is_some() {
+            0.0
         } else {
             self.snap_to_window_margin.0
         };
