@@ -13,6 +13,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
 import android.text.TextDirectionHeuristic;
@@ -345,6 +346,8 @@ final class TextLayouts {
         final int maxLines;
         final TextUtils.TruncateAt ellipsize;
         final float density;
+        /** How far each paragraph's first line starts in, in pixels. */
+        final float indent;
         /** Natural width (px), computed once. */
         private int desired = -1;
         /** Recent layouts by width: measuring and the final layout reuse them. */
@@ -359,7 +362,7 @@ final class TextLayouts {
 
         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
-                 TextDirectionHeuristic direction) {
+                 float indent, TextDirectionHeuristic direction) {
             this.direction = direction;
             this.text = text;
             this.paint = paint;
@@ -369,6 +372,7 @@ final class TextLayouts {
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
             this.density = density;
+            this.indent = indent;
         }
 
         int desired() {
@@ -384,7 +388,8 @@ final class TextLayouts {
                 // sides and trims the halves at line edges: a negative
                 // spacing (`tracking-tight`) makes a line wider than its sum
                 // of advances, and text laid out at that sum wraps.
-                desired = (int) Math.ceil(w + negativeSpacing());
+                // The first line's margin has to fit beside the text too.
+                desired = (int) Math.ceil(w + negativeSpacing() + (text.length() > 0 ? indent : 0));
             }
             return desired;
         }
@@ -506,8 +511,8 @@ final class TextLayouts {
     }
 
     static Object prepare(String text, int[] ints, float[] floats, String[] families, int align,
-                          int maxLines, int ellipsize, float density, int shadowColor, float shadowDx,
-                          float shadowDy, float shadowRadius, float[] attachments) {
+                          int maxLines, int ellipsize, float density, float indent, int shadowColor,
+                          float shadowDx, float shadowDy, float shadowRadius, float[] attachments) {
         SpannableString s = new SpannableString(text);
         TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         paint.density = density;
@@ -609,6 +614,21 @@ final class TextLayouts {
                 start = end + 1;
             }
         }
+        // CSS `text-indent`: a leading margin on the first line of each
+        // paragraph only, from its leading edge, which line breaking takes
+        // the width of too.
+        int margin = Math.round(Math.max(0.0f, indent) * density);
+        if (margin > 0) {
+            int start = 0;
+            while (start < text.length()) {
+                int end = text.indexOf('\n', start);
+                int spanEnd = Math.min((end < 0 ? text.length() : end) + 1, text.length());
+                s.setSpan(new LeadingMarginSpan.Standard(margin, 0), start, spanEnd,
+                        Spanned.SPAN_PARAGRAPH);
+                if (end < 0) break;
+                start = end + 1;
+            }
+        }
         TextUtils.TruncateAt truncate;
         switch (ellipsize) {
             case 1: truncate = TextUtils.TruncateAt.START; break;
@@ -635,7 +655,7 @@ final class TextLayouts {
             measured = PrecomputedText.create(s, params);
         }
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
-                truncate, density, direction);
+                truncate, density, Math.max(0.0f, indent) * density, direction);
         if (owner != null) owner.prepared = prepared;
         return prepared;
     }
