@@ -332,9 +332,11 @@ pub(super) enum Follow {
 const PIN_SLACK: f32 = 2.0;
 
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
-/// from `start` it moves with the scroll offset, as far as `end` (by
-/// `clamp(offset - start, 0, end - start)` from where the cell is laid out;
-/// without a sticky offset, `start` is that position).
+/// from `start` it moves with the scroll offset, as far as `end`. From where
+/// the cell is laid out it moves `offset - start`, clamped between 0 and
+/// `end - start`; a `bottom` / `right` inset's range runs backwards, so it
+/// is clamped between `end - start` and 0. Without a sticky offset, `start`
+/// is that position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct StickyRange {
     pub(super) cell: u32,

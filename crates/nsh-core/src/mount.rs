@@ -398,20 +398,22 @@ fn nearest(points: &[f32], to: f32) -> Option<f32> {
         .min_by(|a, b| (a - to).abs().total_cmp(&(b - to).abs()))
 }
 
-/// A list cell that sticks to the start of the viewport (or the list's
-/// sticky offset from it): at scroll offset `offset` (along the main axis)
-/// it shows `clamp(offset - start, 0, end - start)` past where it is laid
-/// out.
+/// A sticky cell that sticks to the start of the viewport (or the list's
+/// sticky offset from it), or, when `end` is before `start`, to its end less
+/// the inset: at scroll offset `offset` (along the main axis) it shows
+/// `offset - start` past where it is laid out, clamped between 0 and
+/// `end - start`, or between `end - start` and 0.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[non_exhaustive]
 pub struct StickyCell {
     /// The cell.
     pub cell: NodeId,
     /// The scroll offset from which it moves with the scroll: its position
-    /// in the content less the list's sticky offset.
+    /// in the content less the list's sticky offset, or its position plus
+    /// its size and inset less the viewport for an end inset.
     pub start: Points,
     /// The scroll offset at which the next sticky cell pushes it out (may be
-    /// infinite).
+    /// infinite), or where its containing block starts for an end inset.
     pub end: Points,
     /// An animated value added to the scroll offset: it sticks that much
     /// further from the viewport's start (below a header that moves), at
