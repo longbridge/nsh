@@ -1,9 +1,9 @@
 //! Navigation and dialogs in Rust: the builders of TSX's `NavStack`,
 //! `NavPage` and `Dialog` of `nsh/base`, so both faces import them from the
 //! same layer. The elements are the core's host elements ([`NavStack`],
-//! [`NavPage`], [`Modal`]); these are where apps make them.
+//! [`NavPage`], [`Dialog`]); these are where apps make them.
 
-use nsh_core::element::{AccessibilityRole, Accessible, Modal, NavPage, NavStack};
+use nsh_core::element::{AccessibilityRole, Accessible, Dialog, NavPage, NavStack};
 
 /// A native navigation stack (TSX: `NavStack`): its children are its
 /// [`nav_page`]s, bottom to top. Put a page in to push it, leave it out to
@@ -35,6 +35,6 @@ pub fn nav_page() -> NavPage {
 /// Screen readers hear it as a dialog ([`AccessibilityRole::Dialog`];
 /// `role` makes it an [`AccessibilityRole::AlertDialog`]) named by its
 /// `label`, its title, as the focus enters it.
-pub fn dialog() -> Modal {
+pub fn dialog() -> Dialog {
     nsh_core::element::modal().role(AccessibilityRole::Dialog)
 }

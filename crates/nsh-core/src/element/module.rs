@@ -19,7 +19,7 @@ use super::{
     js::{JsHost, JsRaw},
     task::{self, Action},
 };
-use crate::{Command, Dialog, LayoutAnimation, ROOT_ID, StatusBarSetting};
+use crate::{AlertDialogRequest, Command, LayoutAnimation, ROOT_ID, StatusBarSetting};
 
 /// A JS object of functions (`#[module]` implements it).
 pub trait Module {
@@ -315,7 +315,7 @@ pub struct ModuleCx {
 
 impl ModuleCx {
     /// Shows `dialog`; await the answer in an `async` function.
-    pub fn dialog(&mut self, dialog: Dialog) -> DialogAnswer {
+    pub fn dialog(&mut self, dialog: AlertDialogRequest) -> DialogAnswer {
         let (answer, slot) = DialogAnswer::new();
         self.actions.push(Action::Dialog(dialog, slot));
         answer

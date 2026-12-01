@@ -2986,7 +2986,7 @@ pub enum Command {
     SetStatusBar(StatusBarSetting),
     /// Show an alert or action sheet (on the root); the answer comes back
     /// as [`EventKind::Dialog`].
-    Dialog(Box<Dialog>),
+    Dialog(Box<AlertDialogRequest>),
     /// Close the dialog [`Command::Dialog`] showed with this id (on the
     /// root), as if dismissed, without reporting an answer: the app no
     /// longer wants one, and the core has already answered it.
@@ -3486,7 +3486,7 @@ pub struct DialogButton {
 
 /// An alert, or with `sheet` an action sheet.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Dialog {
+pub struct AlertDialogRequest {
     /// Echoed in the answer.
     pub id: u32,
     /// Title.

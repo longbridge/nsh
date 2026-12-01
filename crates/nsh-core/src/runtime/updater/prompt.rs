@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{AppUpdate, UpdateProgress, native};
 use crate::{
     element::{JsError, JsObject, System},
-    ops::{Dialog, DialogButton, DialogButtonStyle},
+    ops::{AlertDialogRequest, DialogButton, DialogButtonStyle},
 };
 
 /// Options of `promptForUpdate` ([`prompt_for_update`]).
@@ -316,7 +316,7 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
 
 /// An alert with an OK button.
 async fn alert(title: String, message: String) {
-    let _ = crate::element::dialog(Dialog {
+    let _ = crate::element::dialog(AlertDialogRequest {
         id: 0,
         title: Some(title),
         message: Some(message),
@@ -358,7 +358,7 @@ async fn ask_in_alert(prompt: UpdatePrompt) {
         text: text.into(),
         style,
     };
-    let answer = crate::element::dialog(Dialog {
+    let answer = crate::element::dialog(AlertDialogRequest {
         id: 0,
         title: Some(format!(
             "A new version of {} is available!",

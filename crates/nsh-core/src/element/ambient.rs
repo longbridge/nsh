@@ -29,7 +29,7 @@ use super::{
     },
 };
 use crate::{
-    Command, Dialog, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
+    AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
@@ -681,7 +681,7 @@ pub(crate) fn insets_of(host: NodeId) -> EdgeInsets {
 ///
 /// The core's part of `nsh_base::alert_dialog`, which apps use.
 #[doc(hidden)]
-pub fn dialog(dialog: Dialog) -> DialogAnswer {
+pub fn dialog(dialog: AlertDialogRequest) -> DialogAnswer {
     let (answer, slot) = DialogAnswer::new();
     act(Action::Dialog(dialog, slot));
     answer

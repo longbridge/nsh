@@ -201,7 +201,7 @@ host_element! {
     /// A dialog (`<modal>`, TS: `Dialog` of `nsh/base`), made by
     /// `nsh_base::dialog`: presented while it is in the view, over everything
     /// else; its children are its content.
-    Modal
+    Dialog
 }
 
 /// The old name of [`NavStack`].
@@ -211,6 +211,10 @@ pub type Stack = NavStack;
 /// The old name of [`NavPage`].
 #[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
 pub type Screen = NavPage;
+
+/// The old name of [`Dialog`].
+#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
+pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -272,7 +276,7 @@ impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
 impl ParentElement for NavStack {}
 impl ParentElement for NavPage {}
-impl ParentElement for Modal {}
+impl ParentElement for Dialog {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
 /// checks the same): elsewhere the bar keeps no content and takes no room.
@@ -346,11 +350,11 @@ pub fn screen() -> NavPage {
 ///
 /// The core's part of `nsh_base::dialog`, which apps use.
 #[doc(hidden)]
-pub fn modal() -> Modal {
+pub fn modal() -> Dialog {
     let mut node = ElNode::new(Tag::Modal);
     // Its insets (`Scope::insets` inside it) come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Modal(node)
+    Dialog(node)
 }
 
 /// A bar shown over the keyboard of the inputs whose
@@ -1457,7 +1461,7 @@ impl Overlay {
     }
 }
 
-impl Modal {
+impl Dialog {
     /// How it comes in (default: slides up).
     pub fn animation(self, animation: impl IntoReactive<ModalAnimation>) -> Self {
         self.bind_prop(animation, |animation: ModalAnimation| {
@@ -1603,7 +1607,7 @@ impl Modal {
     }
 }
 
-/// An orientation of the screen ([`Modal::supported_orientations`]).
+/// An orientation of the screen ([`Dialog::supported_orientations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     /// Upright.

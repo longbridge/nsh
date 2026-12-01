@@ -980,7 +980,7 @@ fn alert_dialogs_resolve_with_the_action_chosen() {
         });
         dialog.expect("a dialog")
     };
-    let answer = |dialog: &nsh_core::Dialog, index: f64| {
+    let answer = |dialog: &nsh_core::AlertDialogRequest, index: f64| {
         engine.control().dispatch_event(
             ROOT_ID,
             EventKind::Dialog,

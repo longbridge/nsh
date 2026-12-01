@@ -8,6 +8,7 @@ pub use crate::element::{
     AccessibilityState,
     Accessible,
     AdaptiveColor,
+    AlertDialogRequest,
     Align,
     Animated,
     AnimatedNode,
@@ -123,7 +124,6 @@ pub use crate::element::{
     Measurement,
     Method,
     Methods,
-    Modal,
     ModalAnimation,
     ModalPresentation,
     ModuleCx,
@@ -270,7 +270,7 @@ pub use crate::element::{
     load_sound,
 };
 #[allow(deprecated)]
-pub use crate::element::{Screen, Stack};
+pub use crate::element::{Modal, Screen, Stack};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).
