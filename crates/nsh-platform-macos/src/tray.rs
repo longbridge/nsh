@@ -200,6 +200,20 @@ fn set_title(button: &NSStatusBarButton, title: &[TrayTitleRun], position: TrayT
         button.setImagePosition(NSCellImagePosition::ImageOnly);
         return;
     }
+    // The image's side is the other one: `ImageRight` puts the title left.
+    let image_position = match position {
+        TrayTitlePlacement::Right => NSCellImagePosition::ImageLeft,
+        TrayTitlePlacement::Left => NSCellImagePosition::ImageRight,
+    };
+    // Without a color of its own the title is a plain one: AppKit draws it
+    // as other status items' titles, dimmed with them when the menu bar is
+    // inactive, which a title with an explicit foreground color is not
+    // (#3803).
+    if let Some(plain) = plain_title(title) {
+        button.setTitle(&NSString::from_str(&plain));
+        button.setImagePosition(image_position);
+        return;
+    }
     let whole: String = title.iter().map(|run| run.text.as_str()).collect();
     let text = NSMutableAttributedString::from_nsstring(&NSString::from_str(&whole));
     let units = |s: &str| s.encode_utf16().count();
@@ -239,11 +253,15 @@ fn set_title(button: &NSStatusBarButton, title: &[TrayTitleRun], position: TrayT
         at += len;
     }
     button.setAttributedTitle(&text);
-    // The image's side is the other one: `ImageRight` puts the title left.
-    button.setImagePosition(match position {
-        TrayTitlePlacement::Right => NSCellImagePosition::ImageLeft,
-        TrayTitlePlacement::Left => NSCellImagePosition::ImageRight,
-    });
+    button.setImagePosition(image_position);
+}
+
+/// The title's text when no run has a color, to be set as a plain title.
+fn plain_title(title: &[TrayTitleRun]) -> Option<String> {
+    title
+        .iter()
+        .all(|run| run.color.is_none())
+        .then(|| title.iter().map(|run| run.text.as_str()).collect())
 }
 
 /// Gives the item `icon` once it has loaded (now when it is in memory), or
@@ -351,4 +369,25 @@ pub(crate) fn release(key: u64) {
             .flatten()
     });
     drop(item);
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::color::rgb;
+
+    use super::*;
+
+    /// A title without colors is set as a plain title, which AppKit dims
+    /// with the menu bar; one colored run keeps the attributed title
+    /// (#3803).
+    #[test]
+    fn a_title_without_colors_is_plain() {
+        let plain = [TrayTitleRun::new("3"), TrayTitleRun::new(" new")];
+        assert_eq!(plain_title(&plain).as_deref(), Some("3 new"));
+        let colored = [
+            TrayTitleRun::new("3").color(rgb(0xff3b30)),
+            TrayTitleRun::new(" new"),
+        ];
+        assert_eq!(plain_title(&colored), None);
+    }
 }

@@ -144,6 +144,13 @@ timestamp (`codesign --options runtime --timestamp`), ready to notarize and dist
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
 [Packaging: macOS](./packaging.md#macos).
 
+A TSX app's executable has only the parts of `nsh/base` the app imports. On Apple silicon, `nsh package` links nsh's
+release runner again from its prebuilt objects (`runtime/macos/nsh-macos-app.link/`) and leaves out the other parts.
+This needs neither Rust nor Xcode: the linker is the `macos-linker` [component](./installation.md#components), which
+the first package downloads, and the system libraries are linked against stubs in the same folder. If the link fails,
+the app gets the prebuilt runner, with every part. Universal and Intel (`--arch x86_64`) packages always get the
+prebuilt runner.
+
 The app logs its warnings, its errors and its `console.log` and `console.info` lines to the unified log, with its id
 as the subsystem: Console shows them, and so does `log stream --predicate 'subsystem == "com.example.notes"'`. Its
 standard error gets them too: the terminal it was started from (`.nsh/out/<Name>.app/Contents/MacOS/<Name>`) or a file
