@@ -217,3 +217,7 @@ pub use crate::{
     text::CoreTextEngine,
     view::AppView,
 };
+
+// CI probe (T-J0262): a compile error only this target builds. Not to merge.
+#[cfg(target_os = "ios")]
+const _CI_PROBE: u32 = "not a number";

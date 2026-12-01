@@ -42,4 +42,6 @@ final class Focusable {
         if (prop == 1) return true;
         return prop == -1 && !nativeFocus && !touchMode;
     }
+    // CI probe (T-J0262): a Java compile error. Not to merge.
+    static int ciProbe() { return "not a number"; }
 }

@@ -188,3 +188,7 @@ macro_rules! main {
         }
     };
 }
+
+// CI probe (T-J0262): a compile error only this target builds. Not to merge.
+#[cfg(target_os = "android")]
+const _CI_PROBE: u32 = "not a number";
