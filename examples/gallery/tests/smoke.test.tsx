@@ -23,3 +23,13 @@ test("the keymap hears undo, redo and select all", async () => {
   await app.waitFor("text:/log: .*mod\\+a/");
   expect(app.texts()).toContain("log: mod+z mod+shift+z mod+a");
 });
+
+test("a press outside the input takes the keys from it", async () => {
+  const app = await open("./fixtures/smoke-press-blur.tsx", desktop);
+  await app.type("id:field", "a");
+  await app.press("id:row");
+  await app.waitFor("text:/rows: 1/");
+  await app.keyboard.press("k");
+  await app.waitFor("text:/shortcut: 1/");
+  expect(app.value("id:field")).toBe("a");
+});
