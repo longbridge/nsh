@@ -473,6 +473,9 @@ pub(crate) struct Ivars {
     ns_hidden: Cell<bool>,
     /// The last frame written to this `NSView` by [`NshView::place`].
     ns_frame: Cell<NSRect>,
+    /// Its layer shows its shift, its `NSView` frame not yet
+    /// ([`NshView::shift_layer`]).
+    layer_shifted: Cell<bool>,
     /// The address of the parent whose [`Ivars::leaves`] holds this view as
     /// a leaf layer (0: not a leaf layer).
     leaf_of: Cell<usize>,
@@ -2045,6 +2048,7 @@ impl NshView {
             parent_id: Cell::new(None),
             ns_hidden: Cell::new(false),
             ns_frame: Cell::new(NSRect::ZERO),
+            layer_shifted: Cell::new(false),
             leaf_of: Cell::new(0),
             leaves: RefCell::new(Vec::new()),
             gone_leaves: Cell::new(0),
@@ -2251,6 +2255,7 @@ impl NshView {
         if let Some(layer) = c.layer() {
             layer.setSublayerTransform(IDENTITY);
         }
+        crate::scroll::place_shifted(self);
     }
 
     /// Something it draws changed: content (text, canvas) is drawn again
@@ -2964,6 +2969,7 @@ impl NshView {
     /// shift) and sets its layer's transform, opacity and visibility.
     pub(crate) fn place(&self) {
         let rect = self.placed_rect();
+        self.ivars().layer_shifted.set(false);
         let root = {
             let s = self.state();
             s.id == ROOT_ID && self.ivars().surface.borrow().strong_count() > 0
@@ -2996,6 +3002,33 @@ impl NshView {
             }
         }
         self.set_layer_geometry();
+    }
+
+    /// Shows its shift (a sticky cell's) by its layer's position alone,
+    /// leaving its `NSView` frame as it was: [`NshView::place`] writes that
+    /// later, when its scroll view commits its offset to its bounds
+    /// ([`crate::scroll::place_shifted`]). A frame change makes AppKit walk
+    /// the window's views at the next commit; a layer's position does not.
+    pub(crate) fn shift_layer(&self) {
+        self.ivars().layer_shifted.set(true);
+        crate::sight::moved();
+        let Some(layer) = self.shown_layer() else {
+            return;
+        };
+        let origin = self.placed_rect().origin;
+        if layer.position() != origin {
+            layer.setPosition(origin);
+        }
+    }
+
+    /// Where its layer is: its frame's origin, or with
+    /// [`NshView::shift_layer`] the origin its shift puts it at.
+    fn layer_origin(&self) -> NSPoint {
+        if self.ivars().layer_shifted.get() {
+            self.placed_rect().origin
+        } else {
+            self.ns().frame().origin
+        }
     }
 
     /// Updates its content layers when the view's box changed size.
@@ -3075,7 +3108,7 @@ impl NshView {
         if layer.anchorPoint() != anchor {
             layer.setAnchorPoint(anchor);
         }
-        let origin = self.ns().frame().origin;
+        let origin = self.layer_origin();
         if layer.position() != origin {
             layer.setPosition(origin);
         }
@@ -3698,7 +3731,10 @@ impl NshView {
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
     /// [`Ivars::ns_frame`] for child views and from AppKit for top-level views.
     pub(crate) fn sight_frame(&self) -> crate::sight::Span {
-        let rect = if self.ivars().parent_id.get().is_some() {
+        let rect = if self.ivars().layer_shifted.get() {
+            // Shown where its layer is (`shift_layer`).
+            self.placed_rect()
+        } else if self.ivars().parent_id.get().is_some() {
             self.ivars().ns_frame.get()
         } else {
             self.ns().frame()
