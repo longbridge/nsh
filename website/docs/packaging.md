@@ -1394,7 +1394,7 @@ logcat on Android, the debugger's output on Windows, standard error on Linux and
 
 ## Finding the runtime
 
-A Rust app builds its own runners. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
+A Rust app builds its own runners, and so does a TSX app's package when Cargo is on the machine: they build in the generated workspace's `runner` profile, `release` with fat LTO over one codegen unit, so linking one again after a change takes minutes rather than seconds, for a smaller executable. For TSX apps, `nsh package` looks for the prebuilt runtime next to the CLI (`bin/../runtime` in the distribution). In a checkout of
 NSH it uses `target/<triple>/<profile>` and `target/android/<profile>`, with the CLI's own profile (a debug CLI uses
 debug runtimes): build them with `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim` (or `aarch64-apple-ios`
 for devices) and `cargo xtask android` (add `--release` for a release CLI); `nsh-macos-app` (on macOS), `nsh-linux-app` (on Linux) and `nsh-windows-app` (on Windows) are built for this
