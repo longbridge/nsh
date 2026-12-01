@@ -1178,6 +1178,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         if ui::stop_requested() {
             return Ok(());
         }
+        // A restart follows a change to the app's Rust, its `Cargo.toml`
+        // among what a session watches: what its crates declare is read
+        // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
+        module_meta::clear_cache();
         match app.describe() {
             Ok(sets) => set_app_sets(sets),
             // Its build failed and waited for the next change already.

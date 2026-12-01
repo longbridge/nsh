@@ -62,7 +62,11 @@ use anyhow::{Context as _, bail};
 use nsh_core::element::description::{Description, SetDescription};
 use sha2::{Digest as _, Sha256};
 
-use crate::{apple::AppleMinimums, runtime::Platform, ui};
+use crate::{
+    apple::{AppleMinimums, ApplePlatform},
+    runtime::Platform,
+    ui,
+};
 
 /// The function `#[native_module]` makes at the root of the app's crate
 /// (`nsh-macros` `native_module.rs`): the crate's UI set.
@@ -2495,6 +2499,31 @@ fn write(path: &Path, contents: &str) -> anyhow::Result<()> {
     fs::write(path, contents).with_context(|| format!("write {}", path.display()))
 }
 
+/// Writes the `build.rs` of the generated package at `dir`: the crates'
+/// linker arguments (`[package.metadata.nsh.ios.linkerArgs]`), each one a
+/// `cargo:rustc-link-arg-bins` of the binary the package links.
+///
+/// A build script is the only way to add an argument to the link of a binary
+/// from outside its own package: Cargo keeps a dependency's
+/// `rustc-link-arg` for that dependency's targets, and `target.<triple>`'s
+/// `rustflags` would replace the app's own `build.rustflags` and give every
+/// crate of the graph a new fingerprint.
+fn write_link_args(dir: &Path, args: &[String]) -> anyhow::Result<()> {
+    let mut script = String::from(
+        "//! The linker arguments the app's crates declare (`[package.metadata.nsh.ios.linkerArgs]`),\n\
+         //! which the binary this package links takes (`cargo:rustc-link-arg-bins`).\n\
+         fn main() {\n    println!(\"cargo:rerun-if-changed=build.rs\");\n",
+    );
+    if !args.is_empty() {
+        script.push_str(&format!(
+            "    let arguments: &[&str] = &{args:?};\n    for argument in arguments {{\n        \
+             println!(\"cargo:rustc-link-arg-bins={{argument}}\");\n    }}\n"
+        ));
+    }
+    script.push_str("}\n");
+    write(&dir.join("build.rs"), &script)
+}
+
 impl RustApp {
     /// Its binaries' names, after the app ([`bin_name`]), so they do not
     /// clash with the app's own binaries in its `target`.
@@ -3273,7 +3302,13 @@ panic = \"abort\"
                 self.app_sets(&cfg),
                 self.root_fn(&cfg, root),
             ),
-        )
+        )?;
+        // The app's crates' linker arguments, written again before each
+        // build ([`RustApp::build_with`]).
+        if dir == "rust-ios" {
+            write_link_args(&ws.join(dir), &[])?;
+        }
+        Ok(())
     }
 
     /// The Rust app's web runtime's library name ([`Self::web_lib`]).
@@ -3813,7 +3848,13 @@ opt-level = \"s\"
                  fn main(){exit} {{\n    #[cfg({os})]\n    {platform}::set_ui_sets({sets});{set_components}{set_root}\n    {lib}::main()\n}}\n{}{components_fn}{root_fn}{hack_use}",
                 self.app_sets(&cfg)
             ),
-        )
+        )?;
+        // The app's crates' linker arguments, written again before each
+        // build ([`RustApp::build_with`]).
+        if dir.starts_with("ios") {
+            write_link_args(&ws.join(dir), &[])?;
+        }
+        Ok(())
     }
 
     /// The target directory: `CARGO_TARGET_DIR` when it is set, as for any
@@ -3851,6 +3892,16 @@ opt-level = \"s\"
         self.build_with(Command::new(cargo()), &build)
     }
 
+    /// The directory of the generated `package` of `workspace` that links the
+    /// app's iOS binary, when it is one: the development host, the release
+    /// runner, or a Rust app's runner.
+    fn ios_link_args_dir(&self, workspace: &Path, package: &str) -> Option<PathBuf> {
+        ["ios-host", "ios-app", "rust-ios"]
+            .into_iter()
+            .find(|dir| self.bin(dir) == package)
+            .map(|dir| workspace.join(dir))
+    }
+
     fn build_with(&self, mut cmd: Command, build: &Build<'_>) -> anyhow::Result<PathBuf> {
         let Build {
             workspace,
@@ -3866,6 +3917,18 @@ opt-level = \"s\"
         set_deployment_target(&mut cmd, triple, &self.minimums, |name| {
             env::var_os(name).is_some()
         });
+        // The crates declare what their frameworks' linkers need (`-ObjC` for
+        // a static framework's categories): the generated package that links
+        // the app's iOS binary takes them through its `build.rs`, which no
+        // other package's or platform's build reads.
+        if let Some(triple) = triple
+            && ApplePlatform::of_triple(Some(triple)) == Some(ApplePlatform::Ios)
+            && let Some(dir) = self.ios_link_args_dir(workspace, package)
+        {
+            let args =
+                crate::module_meta::ios_linker_args(&self.workspace.join("Cargo.toml"), triple)?;
+            write_link_args(&dir, &args)?;
+        }
         cmd.arg("build")
             .arg("--manifest-path")
             .arg(workspace.join("Cargo.toml"))
@@ -5155,6 +5218,68 @@ mod tests {
         .unwrap();
         assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The generated package that links the app's iOS binary takes the
+    /// crates' linker arguments from its `build.rs`, one line each.
+    #[test]
+    fn the_link_arguments_build_script_keeps_each_argument() {
+        let dir = std::env::temp_dir().join(format!("nsh-link-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::write_link_args(
+            &dir,
+            &[
+                "-force_load".to_owned(),
+                "libA.a".to_owned(),
+                "-Wl,-rpath,/usr/lib/swift".to_owned(),
+            ],
+        )
+        .unwrap();
+        let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
+        assert!(
+            script.contains(
+                r#"let arguments: &[&str] = &["-force_load", "libA.a", "-Wl,-rpath,/usr/lib/swift"];"#
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("println!(\"cargo:rustc-link-arg-bins={argument}\");"),
+            "{script}"
+        );
+        // An empty list still writes the script: a package that linked
+        // arguments before must not keep them.
+        super::write_link_args(&dir, &[]).unwrap();
+        let script = std::fs::read_to_string(dir.join("build.rs")).unwrap();
+        assert!(!script.contains("let arguments"), "{script}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The generated packages that link the app's iOS binary take the
+    /// crates' linker arguments through their `build.rs`, which
+    /// [`RustApp::build_with`] writes again before each build.
+    #[test]
+    fn the_ios_packages_have_a_link_arguments_build_script() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-link-args-packages-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"app_native\"\nversion = \"0.0.0\"\n",
+        )
+        .unwrap();
+        let app = app(&dir, &[("app_native", native)], None);
+        app.write_workspace().unwrap();
+        let ws = dir.join(".nsh/rust");
+        for what in ["ios-host", "ios-app"] {
+            let package = app.bin(what);
+            let dir = app.ios_link_args_dir(&ws, &package).unwrap();
+            assert!(dir.join("build.rs").is_file(), "{}", dir.display());
+        }
+        // A binary of another platform links no iOS arguments.
+        assert!(app.ios_link_args_dir(&ws, &app.bin("linux-host")).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What `nsh.json`'s `"watch"` names is out of the watcher's events.
