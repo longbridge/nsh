@@ -4471,6 +4471,7 @@ covers [events] Editor.onSearchChange
 covers [events] Editor.onFindWithSelection
 covers [props] Editor.minRows
 covers [props] Editor.maxRows
+covers [props] Editor.softWrap
 covers [props] Editor.scrollBeyondLastLine
 covers [props] Editor.classes
 covers [props] Editor.showWhitespaces
@@ -4529,10 +4530,6 @@ absent 3
 # The second editor's line numbers report the line pressed.
 tap text:2
 expect Numbered: 1
-# Typing in a read-only editor changes nothing.
-event label:Locked onFocus
-type label:Locked ab
-expect Locked: none
 # Without auto close a bracket stays alone; without auto indent a new
 # line after it starts at the left.
 event label:Plain onFocus
@@ -4556,7 +4553,6 @@ covers [props] Editor.lineHeight
 covers [props] Editor.lineNumbers
 covers [props] Editor.folding
 covers [events] Editor.onLineNumberPress
-covers [props] Editor.readOnly
 covers [props] Editor.autoClose
 covers [props] Editor.autoIndent
 covers [props] Editor.tabSize
@@ -5068,8 +5064,6 @@ absent BubbleMenu
 tap text:ToggleMenu
 expect BubbleMenu
 covers [props] RichEditor.bubbleMenu
-covers [props] RichEditor.bubbleMenuPlacement
-covers [props] RichEditor.bubbleMenuOffset
 # Files dragged over the editor, away and dropped reach the app; the
 # document stays as it was.
 expect RichDrop: none

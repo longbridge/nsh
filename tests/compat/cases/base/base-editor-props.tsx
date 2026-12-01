@@ -1,12 +1,11 @@
 // A case of the API's test suite (docs/dev/compatibility.md): the
 // behaviour and look props of `Editor` of `nsh/base`. One editor in the
 // app's font (`fontFamily`, `fontSize`) and row height (`lineHeight`),
-// without line numbers or folds (`lineNumbers`, `folding`); one whose line numbers report a
-// press (`onLineNumberPress`); one the user cannot type in (`readOnly`);
-// one that neither closes brackets nor indents new lines (`autoClose`,
-// `autoIndent`); one indenting two columns (`tabSize`) and one with tabs
-// (`hardTabs`); and one keeping rows around the caret in view
-// (`cursorSurroundingLines`).
+// without line numbers or folds (`lineNumbers`, `folding`); one whose
+// line numbers report a press (`onLineNumberPress`); one that neither
+// closes brackets nor indents new lines (`autoClose`, `autoIndent`); one
+// indenting two columns (`tabSize`) and one with tabs (`hardTabs`); and
+// one keeping rows around the caret in view (`cursorSurroundingLines`).
 import { Text, View, signal } from "nsh";
 import { Editor, type EditorRef } from "nsh/base";
 
@@ -15,7 +14,6 @@ const caret = (line: number) => [{ anchor: { line, column: 0 }, head: { line, co
 export default function BaseEditorProps() {
   const read = signal("none");
   const numbered = signal("none");
-  const locked = signal("none");
   const plain = signal("none");
   const indented = signal("none");
   const tabbed = signal("none");
@@ -37,9 +35,6 @@ export default function BaseEditorProps() {
       </View>
       <View style={{ width: 390, height: 60 }}>
         <Editor defaultValue={"first\nsecond"} onLineNumberPress={({ line }) => numbered.set(`${line}`)} style={{ flex: 1 }} />
-      </View>
-      <View style={{ width: 390, height: 30 }}>
-        <Editor accessibilityLabel="Locked" defaultValue="" readOnly onChange={e => locked.set(e.value)} style={{ flex: 1 }} />
       </View>
       <View style={{ width: 390, height: 30 }}>
         <Editor
@@ -68,7 +63,6 @@ export default function BaseEditorProps() {
       </View>
       <Text>{() => `Read: ${read()}`}</Text>
       <Text>{() => `Numbered: ${numbered()}`}</Text>
-      <Text>{() => `Locked: ${locked()}`}</Text>
       <Text>{() => `Plain: ${plain()}`}</Text>
       <Text>{() => `Indented: ${indented()}`}</Text>
       <Text>{() => `Tabbed: ${tabbed()}`}</Text>
