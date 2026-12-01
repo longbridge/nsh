@@ -1,13 +1,13 @@
 ---
-title: AI Chat Preview (MCP)
-description: Connect Claude or ChatGPT to the Native Shell MCP server at https://mcp.nsh.dev, describe a UI in the chat, and use it as a live NSH preview, then download the project.
+title: NSH MCP Server
+description: The Native Shell MCP server at https://mcp.nsh.dev gives Claude, ChatGPT and coding agents the NSH docs of a release and renders the UI they write as a live, interactive NSH app in the chat, ready to download as an nsh project.
 order: 59.5
 group: tools
 ---
 
-# AI Chat Preview (MCP)
+# NSH MCP Server
 
-NSH Preview, the Native Shell MCP server, lets you build NSH UI from an AI chat. You describe a screen in Claude or ChatGPT. The model writes it as NSH TSX, and the chat shows it running on NSH's web runtime. You can tap through it, switch to a phone size or dark mode, send errors back to the model, and download the project to keep working on it with `nsh`.
+The NSH MCP server (NSH Preview) connects AI models to Native Shell. It gives the model the NSH documentation of one release, so the code it writes matches the APIs that release has. In Claude or ChatGPT, it also runs that code: you describe a screen, the model writes it as NSH TSX, and the chat shows a live NSH app you can tap through, switch to a phone size or dark mode, and send errors from back to the model. The result downloads as an `nsh init` project that runs on every NSH target.
 
 The server address is:
 
@@ -19,7 +19,7 @@ Open that address in a browser for the same connection steps, with copy buttons.
 
 MCP (Model Context Protocol) is the standard way chat apps and coding agents connect to outside tools. The live preview uses MCP Apps, the MCP extension that lets a tool result show an interactive page in the chat. The server needs no account, key or sign-in.
 
-The server is for trying out UI in a chat. To build an app in your own project, use the `nsh` CLI and the NSH skills instead ([Develop locally](#develop-locally)).
+Coding agents such as Claude Code and Codex use the same server for the docs, and pair it with the `nsh` CLI and the NSH skills in your project ([Develop locally](#develop-locally)).
 
 ## Connect a client
 
@@ -172,7 +172,7 @@ Some chats block downloads from the preview. In that case, the preview says so a
 
 ## Develop locally
 
-NSH Preview is for trying out UI in a chat. For an app you keep developing, work in a project on your machine with the `nsh` CLI. Coding agents such as Claude Code and Codex use the same CLI:
+A design that starts in a chat continues in a project on your machine. There, you and coding agents such as Claude Code and Codex work with the `nsh` CLI:
 
 ```sh
 curl -fsSL https://nsh.dev/install.sh | sh     # Windows: irm https://nsh.dev/install.ps1 | iex
@@ -182,7 +182,7 @@ cd my-app
 nsh run
 ```
 
-The CLI gives you and your agent what a chat preview can't:
+In a project, the CLI adds:
 
 - **Type checking** against the declarations generated for your NSH release (`.nsh/types`).
 - **Every target**: `nsh run --target ios`, `android`, `macos`, `windows`, `linux` or `web`.
