@@ -289,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -730,6 +733,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -1675,8 +1679,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {

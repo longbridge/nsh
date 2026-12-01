@@ -170,7 +170,7 @@ pub use crate::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, ResolvedTextStyle,
         SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextLayout, TextLine,
-        TextLink, TextPosition, TextSpan, font_data, font_family, keep_font,
+        TextLink, TextOptions, TextPosition, TextSpan, font_data, font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,
