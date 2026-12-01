@@ -175,7 +175,7 @@ pub(crate) struct Chrome {
     /// The application menu as the app set it.
     app_menu: RefCell<Option<Arc<[MenuItem]>>>,
     /// The application menu shown: the app's, completed with the standard
-    /// menus ([`MenuItem::with_standard_menus`]) in the current labels.
+    /// menus ([`nsh_core::desktop::menu_bar`]) in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
@@ -2338,7 +2338,7 @@ fn complete_menu(surface: &Surface) {
         .app_menu
         .borrow()
         .as_ref()
-        .map(|items| MenuItem::with_standard_menus(items, false, &c.labels.borrow()).into());
+        .map(|items| nsh_core::desktop::menu_bar(items, false, &c.labels.borrow()).into());
     *c.menu.borrow_mut() = shown;
 }
 

@@ -403,9 +403,13 @@ function SidebarToggle() {
 /** The sidebar's search: filters the demos by name or group as you type
  * (Ctrl+K / Cmd+K focuses it, Enter opens the demo named or else the first
  * found, Escape clears it). */
+let searchInput: InputRef | undefined;
+/** Focuses the sidebar's search (Ctrl+K / Cmd+K, File › Search Demos). */
+const focusSearch = () => searchInput?.focus();
+
 function Search() {
   let input: InputRef | undefined;
-  keymap.bind("mod+k", () => input?.focus());
+  keymap.bind("mod+k", focusSearch);
   // The terminal's field is a lone input; elsewhere the input sits in the field's well beside the icon (below).
   const look = terminal
     ? field()
@@ -416,7 +420,7 @@ function Search() {
       };
   const box = (
     <Input
-      ref={(node) => (input = node)}
+      ref={(node) => (input = searchInput = node)}
       {...look}
       value={query()}
       onChange={({ value }) => query.set(value)}
@@ -924,28 +928,29 @@ function rememberDemo() {
 const SIDEBAR_OPEN = "sidebarOpen";
 
 /**
- * The gallery's Quit on the desktop: its own item in the application menu
- * with the quit key, which asks first, as an app with unsaved work does;
- * then `Application.quit()`. However the app quits (this item, the Dock's
- * Quit, the last window closing), `Application.on("quit")` saves whether
- * the sidebar was open, read again at the next launch.
+ * The gallery's application menu on the desktop: only its own commands.
+ * NSH adds the platform's standard menus around them (the app menu, Edit
+ * and Window on macOS; Edit and Exit on Windows and Linux), so the bar
+ * follows each platform's conventions from this one list.
+ *
+ * Quitting asks first, as an app with unsaved work does: the Quit item,
+ * the quit key and the Dock's Quit reach `quitRequest`, which confirms and
+ * then calls `Application.quit()`. However the app quits,
+ * `Application.on("quit")` saves whether the sidebar was open, read again
+ * at the next launch.
  */
-function quitWithConfirmation() {
+function applicationMenu() {
   if (!desktopWindows) return;
-  const mac = platform.os === "macos";
-  const quitItem = { label: mac ? "Quit NSH Gallery" : "Exit", shortcut: "mod+q", onSelect: () => void confirmQuit() };
-  AppMenu.setApplicationMenu([
-    mac && {
-      label: "NSH Gallery",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { role: "showAll" }, { type: "separator" }, quitItem],
-    },
-    !mac && { label: "File", submenu: [quitItem] },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }, { role: "selectAll" }],
-    },
-    { label: "Window", submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "toggleFullScreen" }, { type: "separator" }, { role: "close" }] },
-  ]);
+  effect(() => {
+    AppMenu.setApplicationMenu([
+      { label: "File", submenu: [{ label: "Search Demos…", shortcut: "mod+k", onSelect: focusSearch }] },
+      {
+        label: "View",
+        submenu: [{ label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar }, { type: "separator" }, { role: "toggleFullScreen" }],
+      },
+    ]);
+  });
+  Application.on("quitRequest", () => void confirmQuit());
   Storage.getItem(SIDEBAR_OPEN).then((open) => {
     if (open != null) sidebarOpen.set(open === "true");
   });
@@ -969,6 +974,7 @@ async function confirmQuit() {
       closeOnEscape: true,
     });
     if (action === "quit") Application.quit();
+    else Application.cancelQuitRequest();
   } finally {
     confirming = false;
   }
@@ -976,7 +982,7 @@ async function confirmQuit() {
 
 function App() {
   rememberDemo();
-  quitWithConfirmation();
+  applicationMenu();
   // Every scroll view and list draws the gallery's bar.
   Scrollbar.setTheme(scrollbarTheme);
   return (
