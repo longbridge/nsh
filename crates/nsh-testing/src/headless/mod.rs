@@ -4456,6 +4456,100 @@ mod tests {
         }
     }
 
+    /// A page whose button opens a dialog with a tooltip on its first
+    /// control, its close button. The dialog closes on Escape itself
+    /// (`by_app` false) or by the app's Escape binding (`by_app`).
+    fn dialog_with_tooltip_button(by_app: bool) -> impl IntoElement {
+        let open = signal(false);
+        if by_app {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| open.set(false),
+            );
+        }
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(!by_app)
+                        .on_close(move || open.set(false))
+                        .child(
+                            view()
+                                .test_id("close")
+                                .on_press(move || open.set(false))
+                                .tooltip(nsh_base::tooltip().child(text("Close tip")))
+                                .child(text("Close")),
+                        )
+                })
+            }))
+    }
+
+    #[component]
+    fn DialogClosingOnEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(false)
+    }
+
+    #[component]
+    fn DialogClosedByAppEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(true)
+    }
+
+    /// Opens the dialog from the keyboard, then one Escape closes it.
+    fn escape_closes_dialog_with_tooltip(config: impl Fn() -> EngineConfig) {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = config();
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Opened from the keyboard: the dialog's close button takes
+            // the focus as it opens, and its tooltip stays hidden.
+            app.press_key("tab").unwrap();
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            let crate::screen::Pick::One(close) =
+                app.screen().view(&Selector::parse("id:close").unwrap())
+            else {
+                panic!("one close button");
+            };
+            assert_eq!(app.screen().key_focus(), Some(close), "{os:?}");
+            assert!(
+                app.wait_for_within("Close tip", Duration::from_millis(300))
+                    .is_err(),
+                "{os:?}: the tooltip shows for the focus the dialog gave"
+            );
+            // The first Escape closes the dialog: no tooltip takes it.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosingOnEscape>())
+        });
+    }
+
+    #[test]
+    fn the_apps_escape_binding_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosedByAppEscape>())
+        });
+    }
+
     /// A stack whose first page has a button with a tooltip that pushes
     /// the next page, which has a button of its own; it counts the pages,
     /// the presses of the first page's button and the buttons' blurs.

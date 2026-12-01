@@ -494,7 +494,11 @@ impl<M: TextEngine> Core<M> {
         if focused {
             self.focus = (key != self.root).then_some((key, id));
             self.focus_visible = self.focus_shows(key);
-            self.focus_by_keyboard = self.keyboard_moves_focus() && !self.restoring_modal_focus;
+            // The focus a dialog gave its first control as it opened: no
+            // hint for it (`Core::modal_focus_given`).
+            let given_by_modal = self.modal_focus_given.take() == Some(id);
+            self.focus_by_keyboard =
+                self.keyboard_moves_focus() && !self.restoring_modal_focus && !given_by_modal;
             // A popup a pointer opened gave it back (`pointer_focus_back`):
             // still the pointer's, whatever closed the popup.
             let given_back = self.pointer_focus_back.take() == Some(id);
@@ -519,6 +523,7 @@ impl<M: TextEngine> Core<M> {
     /// the focus, never the hint of the view it is on.
     pub fn set_input_modality(&mut self, modality: InputModality) {
         self.restoring_modal_focus = false;
+        self.modal_focus_given = None;
         self.modality = Some(modality);
         if modality == InputModality::Keyboard && self.focus.is_some() && !self.focus_visible {
             self.focus_visible = true;
