@@ -61,11 +61,12 @@ shader = ["dep:naga"]
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
 # The text of declarations (documentation and TypeScript of the specs),
-# which only `.nsh/types` needs, and where the files of `assets!()` are on
-# the machine that built them (`AssetFile::source`), which only `nsh`
-# serving and copying them needs: `nsh`, the program describing an app's UI
-# sets and the headless runner turn it on; apps and the web runtime go
-# without (`element::DECLARATIONS`).
+# which only `.nsh/types` needs, and in release builds where the files of
+# `assets!()` are on the machine that built them (`AssetFile::source`,
+# which development builds keep anyway), which `nsh` serving and copying
+# them needs: `nsh`, the program describing an app's UI sets and the
+# headless runner turn it on; apps and the web runtime go without
+# (`element::DECLARATIONS`).
 declarations = []
 # The native WebSocket client (`websocket` on native hosts: tokio-tungstenite
 # over rustls, with the platform's trust store). Without it `connect` rejects

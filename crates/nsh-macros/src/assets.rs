@@ -436,8 +436,9 @@ fn assets_in(dir: &Path, package: &str, span: Span) -> syn::Result<TokenStream> 
             Kind::Font => quote!(Font),
             Kind::File => quote!(File),
         };
-        // The path only where the build describes the set, never in an
-        // app's binary (`nsh_core::__asset_source!`).
+        // The path in development builds and where the build describes
+        // the set, never in a packaged app's binary
+        // (`nsh_core::__asset_source!`).
         entries.push(quote! {
             #ui::AssetFile {
                 uri: #uri,
@@ -632,9 +633,9 @@ mod tests {
                 ("logo@2x.png", "Image"),
             ]
         );
-        // Each one's source is the file on this system, in the builds that
-        // describe the crate's UI set only: an app's binary carries no path
-        // of the machine that built it.
+        // Each one's source is the file on this system, except in a release
+        // build without nsh-core's `declarations`: a packaged app's binary
+        // carries no path of the machine that built it.
         let source = dir.join("logo@2x.png");
         assert!(
             files.contains(

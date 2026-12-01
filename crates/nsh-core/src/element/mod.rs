@@ -85,8 +85,8 @@ pub(crate) use events::download_target;
 /// turn on). Apps and the WebAssembly runtime, which write no declarations,
 /// go without ([`decl!`](crate::decl)): building the text took a native app
 /// about a megabyte at startup. The specs keep their shape (names, kinds,
-/// whether a method returns). The same builds alone keep where the files
-/// of `assets!()` were built ([`AssetFile::source`]).
+/// whether a method returns). Of release builds, the same alone keep where
+/// the files of `assets!()` were built ([`AssetFile::source`]).
 pub const DECLARATIONS: bool = cfg!(any(test, feature = "declarations"));
 
 /// Declaration text: `$text` where the build carries it

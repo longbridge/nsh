@@ -65,24 +65,25 @@ pub enum AssetKind {
 pub struct AssetFile {
     /// `asset:/@<package>/<path>`.
     pub uri: &'static str,
-    /// The file where the crate was built (what `nsh` serves and copies),
-    /// in the builds that describe UI sets (feature `declarations`: `nsh`,
-    /// the program describing an app's UI sets, the headless runner).
-    /// Empty elsewhere: an app's binary carries no path of the machine
-    /// that built it ([`__asset_source!`](crate::__asset_source)).
+    /// The file where the crate was built (what `nsh` serves and copies, and
+    /// what a development build may read). Empty in a release build
+    /// without the `declarations` feature, as a packaged app is: its binary
+    /// carries no path of the machine that built it
+    /// ([`__asset_source!`](crate::__asset_source)).
     pub source: &'static str,
     /// What it is.
     pub kind: AssetKind,
 }
 
-/// Expanded by `assets!` for each file's [`AssetFile::source`]: the path
-/// where the build carries declarations ([`super::DECLARATIONS`]), as the
-/// toolchain's own programs do, `""` elsewhere. Chosen by `cfg`, so an
-/// app's binary never has the path, which `--remap-path-prefix` does not
-/// reach in a literal.
+/// Expanded by `assets!` for each file's [`AssetFile::source`]: the path in
+/// development builds (`debug_assertions`) and where the build carries
+/// declarations ([`super::DECLARATIONS`]), as the toolchain's own programs
+/// do; `""` in other release builds, which packages ship. Chosen by `cfg`,
+/// so a packaged app's binary never has the path, which
+/// `--remap-path-prefix` does not reach in a literal.
 #[doc(hidden)]
 #[macro_export]
-#[cfg(any(test, feature = "declarations"))]
+#[cfg(any(test, debug_assertions, feature = "declarations"))]
 macro_rules! __asset_source {
     ($path:literal) => {
         $path
@@ -90,7 +91,7 @@ macro_rules! __asset_source {
 }
 #[doc(hidden)]
 #[macro_export]
-#[cfg(not(any(test, feature = "declarations")))]
+#[cfg(not(any(test, debug_assertions, feature = "declarations")))]
 macro_rules! __asset_source {
     ($path:literal) => {
         ""
