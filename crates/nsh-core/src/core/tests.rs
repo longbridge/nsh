@@ -38191,6 +38191,17 @@ fn give_tooltip(c: &mut Core<FakeEngine>, id: NodeId, content: NodeId, says: &st
     );
 }
 
+/// A core on `os`'s desktop.
+fn core_on(os: crate::platform::Os) -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    c
+}
+
 /// Whether the `tooltip` of element `id` is shown: its hint overlay is
 /// in a root view.
 fn tooltip_shown(c: &Core<FakeEngine>, id: NodeId) -> bool {
@@ -38206,7 +38217,7 @@ fn modal_focus_restoration_does_not_show_a_tooltip_until_new_user_input() {
     use StyleValue::Number;
 
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
-    let mut c = core();
+    let mut c = core_on(crate::platform::Os::Windows);
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     give_tooltip(&mut c, 2, 4, "Choose gateway");
@@ -38260,7 +38271,7 @@ fn a_tooltip_shows_for_the_focus_the_keyboard_moved_only() {
     use StyleValue::Number;
 
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
-    let mut c = core();
+    let mut c = core_on(crate::platform::Os::Windows);
     // A trigger with a tooltip (2), and a view with none (8).
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
@@ -38384,23 +38395,51 @@ fn a_click_into_a_field_shows_its_focus_but_leaves_its_tooltip_to_the_pointer() 
 }
 
 #[test]
-fn a_tooltip_shows_for_a_focus_before_any_input() {
+fn a_focus_before_any_input_shows_its_ring_but_no_tooltip() {
     use crate::tailwind::state::FOCUSED;
-    // The app's first focus (an `autoFocus`) comes after no press: it
-    // shows the hint, as it shows `focus-visible:`.
-    let mut c = core();
-    add(
-        &mut c,
-        2,
-        Tag::View,
-        ROOT_ID,
-        &[("height", StyleValue::Number(40.0))],
-    );
-    give_tooltip(&mut c, 2, 4, "Saves it");
-    c.commit();
-    c.set_states(2, FOCUSED);
-    c.commit();
-    assert!(tooltip_shown(&c, 2));
+    // The app's first focus (an `autoFocus` at launch) comes after no
+    // input: it shows `focus-visible:`, as a browser's `autofocus` does,
+    // but no hint, as WinUI shows none for a focus the user did not move.
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        let mut c = core_on(os);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            ROOT_ID,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        give_tooltip(&mut c, 2, 4, "Saves it");
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        assert!(!tooltip_shown(&c, 2), "{os:?}");
+    }
+}
+
+#[test]
+fn the_keyboard_focus_shows_no_tooltip_on_macos_and_ios() {
+    use StyleValue::Number;
+
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    // AppKit's and UIKit's tooltips show only for the pointer: Tab onto
+    // a trigger shows its ring, never its tooltip.
+    for os in [crate::platform::Os::MacOs, crate::platform::Os::Ios] {
+        let mut c = core_on(os);
+        add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+        add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+        give_tooltip(&mut c, 2, 4, "Saves it");
+        c.commit();
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(8, FOCUSED);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.set_states(8, 0);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        assert!(!tooltip_shown(&c, 2), "{os:?}: the keyboard's focus showed it");
+    }
 }
 
 /// Gives element `id` a `tooltip` that is hint overlay `overlay` itself (as
@@ -38726,6 +38765,12 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = toolbar_core(&[2, 8, 26]);
+    // Windows: its tooltips follow the keyboard's focus too.
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
     give_tooltip(&mut c, 2, 4, "Move");
     give_tooltip(&mut c, 8, 10, "Pen");
     c.commit();
