@@ -963,6 +963,15 @@ impl Hosted for ComponentItem {
         }
     }
 
+    fn placed_in(&self, owner: HWND, rect: Option<RECT>) {
+        // Ignore a late `placed(None)` from an old window after another window
+        // has already adopted this native child HWND.
+        if rect.is_none() && self.parent.get().is_some_and(|p| p != owner) {
+            return;
+        }
+        self.placed(rect);
+    }
+
     fn placed(&self, rect: Option<RECT>) {
         let (Some(hwnd), Some(surface)) = (self.window.get(), self.surface.upgrade()) else {
             return;

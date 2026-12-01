@@ -46,9 +46,9 @@ struct Cache {
 }
 
 /// Most pixel bytes kept.
-pub(crate) const MAX_BYTES: usize = 96 << 20;
+pub(crate) const MAX_BYTES: usize = 24 << 20;
 /// What eviction brings the cache down to.
-const LOW_BYTES: usize = 64 << 20;
+const LOW_BYTES: usize = 16 << 20;
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache {
@@ -162,7 +162,8 @@ pub(crate) fn reset_limits() {
     LIMITS.with(|limits| limits.set((MAX_BYTES, LOW_BYTES)));
 }
 
-#[cfg(test)]
+/// Drops every cached decoration bitmap (e.g. when trimming resources while
+/// all windows are hidden or minimized).
 pub(crate) fn clear() {
     CACHE.with(|cell| {
         *cell.borrow_mut() = Cache {

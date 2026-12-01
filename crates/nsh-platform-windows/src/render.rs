@@ -39,6 +39,7 @@ use nsh_core::{
     BlendMode, Bounds, Color, Points, ViewKind,
     geometry::{Point, Size},
 };
+use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
         Foundation::{D2DERR_RECREATE_TARGET, RECT},
@@ -107,18 +108,22 @@ pub(crate) const INFINITE: D2D_RECT_F = D2D_RECT_F {
 /// again: [`DrawCx::flatten`]).
 enum Pushed {
     /// A layer: its opacity, mask, content bounds and options, with the
-    /// transform it was pushed with.
+    /// transform it was pushed with and precomputed world-space mask bounds
+    /// so [`DrawCx::clip_bounds`] never calls COM `GetBounds` per child view.
     Layer {
         transform: Matrix3x2,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        world_bounds: Option<D2D_RECT_F>,
         bounds: D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
     },
-    /// An axis-aligned clip, with the transform it was pushed with.
+    /// An axis-aligned clip, with the transform it was pushed with and its
+    /// precomputed world-space bounds.
     Clip {
         transform: Matrix3x2,
         rect: D2D_RECT_F,
+        world_bounds: D2D_RECT_F,
     },
 }
 
@@ -317,18 +322,11 @@ impl<'a> DrawCx<'a> {
         let mut r = self.clip_base.unwrap_or(INFINITE);
         for p in self.pushed.iter().skip(self.clip_skip) {
             let b = match p {
-                Pushed::Clip { transform, rect } => crate::compose::map_bounds(transform, rect),
+                Pushed::Clip { world_bounds, .. } => *world_bounds,
                 Pushed::Layer {
-                    transform,
-                    mask: Some(mask),
+                    world_bounds: Some(b),
                     ..
-                } => {
-                    // SAFETY: a COM call on a live geometry.
-                    match unsafe { mask.GetBounds(Some(transform)) } {
-                        Ok(b) => b,
-                        Err(_) => continue,
-                    }
-                }
+                } => *b,
                 Pushed::Layer { .. } => continue,
             };
             r = crate::compose::intersect(r, b);
@@ -547,10 +545,16 @@ impl<'a> DrawCx<'a> {
             D2D1_LAYER_OPTIONS1_NONE
         };
         self.push_layer_raw(opacity, mask.as_ref(), &bounds, options);
+        let transform = self.dc_transform();
+        let world_bounds = mask.as_ref().and_then(|m| {
+            // SAFETY: a COM call on a live geometry, computed once per push.
+            unsafe { m.GetBounds(Some(&transform)) }.ok()
+        });
         self.pushed.push(Pushed::Layer {
-            transform: self.dc_transform(),
+            transform,
             opacity,
             mask,
+            world_bounds,
             bounds,
             options,
         });
@@ -611,12 +615,15 @@ impl<'a> DrawCx<'a> {
                     mask,
                     bounds,
                     options,
+                    ..
                 } => {
                     // SAFETY: a COM call on the live context.
                     unsafe { self.dc.SetTransform(transform) };
                     self.push_layer_raw(*opacity, mask.as_ref(), bounds, *options);
                 }
-                Pushed::Clip { transform, rect } => {
+                Pushed::Clip {
+                    transform, rect, ..
+                } => {
                     // SAFETY: COM calls on the live context; popped by
                     // `pop`.
                     unsafe {
@@ -646,9 +653,12 @@ impl<'a> DrawCx<'a> {
                 self.dc
                     .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED)
             };
+            let transform = self.dc_transform();
+            let world_bounds = crate::compose::map_bounds(&transform, &rect);
             self.pushed.push(Pushed::Clip {
-                transform: self.dc_transform(),
+                transform,
                 rect,
+                world_bounds,
             });
         } else if let Some(g) = self.rounded_geometry(crate::geom::rect(x, y, w, h), [0.0; 4]) {
             self.push_clip_geometry(&g, rect_f(x, y, w, h));
@@ -724,6 +734,88 @@ impl<'a> DrawCx<'a> {
     }
 }
 
+/// Maximum cached rounded-rectangle geometries per UI thread.
+const MAX_GEOMETRY_CACHE: usize = 512;
+
+struct GeometryCache {
+    generation: u64,
+    map: FxHashMap<[u32; 8], ID2D1Geometry>,
+}
+
+thread_local! {
+    static ROUNDED_GEOMETRIES: RefCell<GeometryCache> = RefCell::new(GeometryCache {
+        generation: 0,
+        map: FxHashMap::default(),
+    });
+    /// Nesting depth of active onscreen draws on this UI thread so synchronous
+    /// native-component callbacks cannot mutate view trees or re-enter the
+    /// shared Direct2D device context from another window mid-frame.
+    static ACTIVE_DRAWS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// True while an onscreen frame is actively drawing on this UI thread.
+pub(crate) fn is_drawing() -> bool {
+    ACTIVE_DRAWS.with(|c| c.get() > 0)
+}
+
+struct DrawGuard;
+
+impl DrawGuard {
+    fn enter() -> Self {
+        ACTIVE_DRAWS.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+impl Drop for DrawGuard {
+    fn drop(&mut self) {
+        ACTIVE_DRAWS.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+/// Unsets the Direct2D device context's target on every exit path (including
+/// early draw errors) so back buffers are never retained after a failed draw.
+struct TargetGuard<'a>(&'a ID2D1DeviceContext);
+
+impl Drop for TargetGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unsets the target previously bound on this live context.
+        unsafe { self.0.SetTarget(None) };
+    }
+}
+
+/// Drops all cached rounded-rectangle geometries (on device loss or trim).
+pub(crate) fn clear_geometry_cache() {
+    ROUNDED_GEOMETRIES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.map.clear();
+        cache.map.shrink_to_fit();
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn rounded_geometry_cache_len() -> usize {
+    ROUNDED_GEOMETRIES.with(|cell| cell.borrow().map.len())
+}
+
+#[cfg(test)]
+pub(crate) fn draw_into_for_test(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    scale: f32,
+) -> windows::core::Result<()> {
+    draw_into(surface, gfx, target, scale, false, None, None, None).map(|_| ())
+}
+
+fn norm_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
 /// The rounded rectangle `rect` with corner radii clockwise from the top
 /// left (fitted to the box as CSS fits them, [`crate::geom::fit_radii`]), as
 /// a geometry.
@@ -743,53 +835,87 @@ pub(crate) fn rounded_geometry(
         },
     } = rect;
     let r = crate::geom::fit_radii(w, h, radii);
-    if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
+    let key = [
+        norm_bits(x),
+        norm_bits(y),
+        norm_bits(w),
+        norm_bits(h),
+        norm_bits(r[0]),
+        norm_bits(r[1]),
+        norm_bits(r[2]),
+        norm_bits(r[3]),
+    ];
+    let generation = crate::gfx::generation();
+    if let Some(cached) = ROUNDED_GEOMETRIES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != generation {
+            cache.map.clear();
+            cache.generation = generation;
+        }
+        cache.map.get(&key).cloned()
+    }) {
+        return Some(cached);
+    }
+    let geometry: ID2D1Geometry = if r[0] == r[1] && r[1] == r[2] && r[2] == r[3] {
         let rr = D2D1_ROUNDED_RECT {
             rect: rect_f(x, y, w, h),
             radiusX: r[0],
             radiusY: r[0],
         };
         // SAFETY: COM calls on the live factory.
-        return unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
+        unsafe { gfx.factory.CreateRoundedRectangleGeometry(&rr) }
             .ok()
-            .and_then(|g| g.cast().ok());
-    }
-    // SAFETY: COM calls on live objects; the sink is closed before use.
-    unsafe {
-        let path = gfx.factory.CreatePathGeometry().ok()?;
-        let sink = path.Open().ok()?;
-        let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
-        let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
-            point: to,
-            size: D2D_SIZE_F {
-                width: radius,
-                height: radius,
-            },
-            rotationAngle: 0.0,
-            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-            arcSize: D2D1_ARC_SIZE_SMALL,
-        };
-        sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
-        sink.AddLine(p(x + w - r[1], y));
-        if r[1] > 0.0 {
-            sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
+            .and_then(|g| g.cast().ok())?
+    } else {
+        // SAFETY: COM calls on live objects; the sink is closed before use.
+        unsafe {
+            let path = gfx.factory.CreatePathGeometry().ok()?;
+            let sink = path.Open().ok()?;
+            let p = |px: f32, py: f32| windows_numerics::Vector2 { X: px, Y: py };
+            let arc = |to: windows_numerics::Vector2, radius: f32| D2D1_ARC_SEGMENT {
+                point: to,
+                size: D2D_SIZE_F {
+                    width: radius,
+                    height: radius,
+                },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            };
+            sink.BeginFigure(p(x + r[0], y), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(p(x + w - r[1], y));
+            if r[1] > 0.0 {
+                sink.AddArc(&arc(p(x + w, y + r[1]), r[1]));
+            }
+            sink.AddLine(p(x + w, y + h - r[2]));
+            if r[2] > 0.0 {
+                sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
+            }
+            sink.AddLine(p(x + r[3], y + h));
+            if r[3] > 0.0 {
+                sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
+            }
+            sink.AddLine(p(x, y + r[0]));
+            if r[0] > 0.0 {
+                sink.AddArc(&arc(p(x + r[0], y), r[0]));
+            }
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close().ok()?;
+            path.cast().ok()?
         }
-        sink.AddLine(p(x + w, y + h - r[2]));
-        if r[2] > 0.0 {
-            sink.AddArc(&arc(p(x + w - r[2], y + h), r[2]));
+    };
+    ROUNDED_GEOMETRIES.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.generation != generation {
+            cache.map.clear();
+            cache.generation = generation;
         }
-        sink.AddLine(p(x + r[3], y + h));
-        if r[3] > 0.0 {
-            sink.AddArc(&arc(p(x, y + h - r[3]), r[3]));
+        if cache.map.len() >= MAX_GEOMETRY_CACHE {
+            cache.map.clear();
         }
-        sink.AddLine(p(x, y + r[0]));
-        if r[0] > 0.0 {
-            sink.AddArc(&arc(p(x + r[0], y), r[0]));
-        }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close().ok()?;
-        path.cast().ok()
-    }
+        cache.map.insert(key, geometry.clone());
+    });
+    Some(geometry)
 }
 
 /// Draws `view` and its subtree; `parent` is the world transform of the
@@ -848,7 +974,7 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place
     // is left out whole; otherwise only the children are drawn, each
     // culled the same way, so a long list in a box that does not clip
     // draws only its rows in sight.
-    if cx.window.is_some() && painted.is_none() && state.natives.is_empty() {
+    if cx.window.is_some() && painted.is_none() && !state.has_unclipped_natives() {
         if state.clips()
             || crate::shader::effect(&state)
             || view.with_children(<[NshView]>::is_empty)
@@ -869,7 +995,7 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place
     // it (it clips, or has no children) draws nothing there.
     if let Some(damage) = &cx.damage
         && !damage.iter().any(|d| intersects(&own, d))
-        && state.natives.is_empty()
+        && !state.has_unclipped_natives()
         && (state.clips() || view.with_children(<[NshView]>::is_empty))
     {
         return;
@@ -945,7 +1071,7 @@ fn own_paint_needed(cx: &DrawCx<'_>, own: &D2D_RECT_F, state: &ViewState, layere
         return true;
     };
     damage.iter().any(|d| intersects(own, d))
-        || !state.natives.is_empty()
+        || state.has_unclipped_natives()
         || layered
         || state.shader.is_some()
 }
@@ -1056,8 +1182,15 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
     if state.clips() {
         return Some(area);
     }
-    if !state.natives.is_empty() {
+    if state.has_unclipped_natives() {
         return None;
+    }
+    for native in &state.natives {
+        let r = native.rect;
+        area = crate::view::union(
+            &area,
+            &rect_f(r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0),
+        );
     }
     view.with_children(|children| {
         for child in children {
@@ -1502,6 +1635,7 @@ impl Readback {
 /// it yet (`SwapChain::ready`), the surface stays invalid and `WM_NSH_PAINT`
 /// comes when it has.
 pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
+    let _draw = DrawGuard::enter();
     // Shader views that came into sight render for the frames after it.
     crate::shader::reveal();
     let Ok(gfx) = gfx::get() else { return false };
@@ -1617,7 +1751,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
                 return false;
             }
             let shown = std::time::Instant::now();
-            if let Err(err) = chain.present(changed) {
+            if let Err(err) = chain.present(redraw.as_deref(), changed) {
                 log::warn!("present failed: {err}");
                 drop(swap);
                 device_lost(surface);
@@ -1862,6 +1996,17 @@ pub(crate) struct Drawn {
     backdrops: Vec<Placement>,
 }
 
+/// Result of drawing an app window frame ([`window_frame`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameResult {
+    /// Presented (or nothing needed presenting).
+    Done,
+    /// Swap chain had no room yet; `WM_NSH_PAINT` will arrive when ready.
+    Deferred,
+    /// Partial frame failed with a non-device-loss error; schedule a full retry.
+    RetryFull,
+}
+
 /// A window of the app's own as its frame draws it
 /// ([`crate::app_window`]).
 pub(crate) struct WindowFrame<'a> {
@@ -1875,7 +2020,7 @@ pub(crate) struct WindowFrame<'a> {
     /// its own swap chain).
     pub(crate) composition: Option<&'a Composition>,
     /// Its swap chain, and the scale of the chain's target.
-    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) swap: &'a RefCell<Option<gfx::SwapChain>>,
     pub(crate) target_scale: &'a std::cell::Cell<f32>,
     /// Its client area in pixels, and its pixels per point.
     pub(crate) size: (u32, u32),
@@ -1890,10 +2035,10 @@ pub(crate) struct WindowFrame<'a> {
 /// Draws what changed in a window of the app's own, then presents it: its web
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
-///
-/// Returns true when the frame is deferred, as the main window's
-/// ([`frame`]).
-pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> bool {
+pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> FrameResult {
+    let _draw = DrawGuard::enter();
+    // Shader views that came into sight render for the frames after it.
+    crate::shader::reveal();
     let WindowFrame {
         root,
         hwnd,
@@ -1907,24 +2052,27 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         composed,
         damage,
     } = frame;
-    let Ok(gfx) = gfx::get() else { return false };
+    let Ok(gfx) = gfx::get() else {
+        return FrameResult::Done;
+    };
     if size.0 == 0 || size.1 == 0 {
-        return false;
+        return FrameResult::Done;
     }
-    if swap.as_ref().is_some_and(|s| s.stale()) {
-        *swap = None;
+    let mut swap_guard = swap.borrow_mut();
+    if swap_guard.as_ref().is_some_and(|s| s.stale()) {
+        *swap_guard = None;
     }
-    if swap.is_none() {
+    if swap_guard.is_none() {
         match gfx::SwapChain::new(&gfx, hwnd, size, base) {
-            Ok(s) => *swap = Some(s),
+            Ok(s) => *swap_guard = Some(s),
             Err(err) => {
                 log::error!("cannot create a window's swap chain: {err}");
-                return false;
+                return FrameResult::Done;
             }
         }
     }
-    let Some(chain) = swap.as_mut() else {
-        return false;
+    let Some(chain) = swap_guard.as_mut() else {
+        return FrameResult::Done;
     };
     let resized = chain.size != (size.0.max(1), size.1.max(1));
     // Wait for the previous frame before replacing its buffers. If the
@@ -1935,12 +2083,12 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         chain.ready()
     };
     if !ready {
-        return true;
+        return FrameResult::Deferred;
     }
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize a window's swap chain: {err}");
-        *swap = None;
-        return false;
+        *swap_guard = None;
+        return FrameResult::Done;
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
         chain.drop_target();
@@ -1949,21 +2097,24 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get a window's back buffer: {err}");
-            return false;
+            return FrameResult::Done;
         }
     };
     // What changed, in pixels (`None`: everything), as the main window's
     // ([`frame`]): a window with web views or backdrops draws whole.
     let backdrops = base.is_some_and(Composition::has_backdrops);
     let changed = damage
-        .take()
+        .take_for(root)
         .filter(|_| !resized && composition.is_none() && !backdrops)
         .map(|rects| merged(pixel_rects(&rects, scale, size)));
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
-        return false;
+        return FrameResult::Done;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
-    let redraw = chain.to_draw(changed.as_deref()).map(merged);
+    let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
+        let readers = crate::shader::backdrop_areas_in(surface, root);
+        with_backdrops(merged(rects), &pixel_rects(&readers, scale, size))
+    });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let window = Some((root, size));
     let fps = surface.fps();
@@ -1985,16 +2136,18 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                 && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
-                *swap = None;
+                *swap_guard = None;
+                drop(swap_guard);
                 device_lost(surface);
-                return false;
+                return FrameResult::Done;
             }
             let shown = std::time::Instant::now();
-            if let Err(err) = chain.present(changed) {
+            if let Err(err) = chain.present(redraw.as_deref(), changed) {
                 log::warn!("present failed: {err}");
-                *swap = None;
+                *swap_guard = None;
+                drop(swap_guard);
                 device_lost(surface);
-                return false;
+                return FrameResult::Done;
             }
             if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
@@ -2003,23 +2156,30 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                     drawn_share(redraw.as_deref(), size),
                 );
             }
-            crate::surface::items_placed(placed, drawn.items, redraw.as_deref());
+            // Drop swap-chain borrow BEFORE calling native placement callbacks
+            // (`SetWindowPos`), which may synchronously re-enter `WM_SIZE`.
+            drop(swap_guard);
+            crate::surface::items_placed(hwnd, placed, drawn.items, redraw.as_deref());
             crate::surface::composed_placed(composed, composition, drawn.composed, &drawn.layers);
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
+            FrameResult::Done
         }
         Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
-            *swap = None;
+            *swap_guard = None;
+            drop(swap_guard);
             device_lost(surface);
+            FrameResult::Done
         }
         Err(err) => {
             log::error!("drawing a window failed: {err}");
+            drop(swap_guard);
             // The back buffer holds what is not known: drawn whole next.
             damage.whole();
+            FrameResult::RetryFull
         }
     }
-    false
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
@@ -2053,7 +2213,8 @@ pub(crate) fn draw_into(
         None => surface.hwnd(),
     };
     // SAFETY: COM calls on the live context and target; `EndDraw` always
-    // follows `BeginDraw`.
+    // follows `BeginDraw`, and `_target` ensures `SetTarget(None)` on every
+    // exit path (including early errors).
     let opaque_target = unsafe {
         dc.SetTarget(target);
         dc.SetDpi(96.0 * scale, 96.0 * scale);
@@ -2065,6 +2226,7 @@ pub(crate) fn draw_into(
         }
         target.GetPixelFormat().alphaMode == D2D1_ALPHA_MODE_IGNORE
     };
+    let _target = TargetGuard(dc);
     let mut cx = match DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()) {
         Ok(cx) => cx,
         Err(err) => {
@@ -2153,12 +2315,11 @@ pub(crate) fn draw_into(
         None => (Vec::new(), None),
     };
     drop(cx);
-    // SAFETY: closes the last `BeginDraw` (above, or a layer's); the target
-    // is unset so that the swap chains can be resized later.
+    // SAFETY: closes the last `BeginDraw` (above, or a layer's); `_target`
+    // unsets the target immediately after so swap chains can resize/release.
     let result = unsafe { dc.EndDraw(None, None) };
     crate::shader::signal_drawn(gfx);
-    // SAFETY: as above.
-    unsafe { dc.SetTarget(None) };
+    drop(_target);
     if let Some(err) = error {
         return Err(err);
     }
@@ -4073,5 +4234,71 @@ mod tests {
             read_opaque(&gfx, &whole, size),
             read_opaque(&gfx, &partial, size)
         );
+    }
+
+    #[test]
+    fn rounded_geometry_cache_reuses_and_clears_on_trim() {
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        clear_geometry_cache();
+        let box_rect = rect(0.0, 0.0, 120.0, 40.0);
+        let a = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        let b = rounded_geometry(&gfx, box_rect, [8.0; 4]).unwrap();
+        assert_eq!(a.as_raw(), b.as_raw());
+        assert_eq!(rounded_geometry_cache_len(), 1);
+        let c = rounded_geometry(&gfx, box_rect, [8.0, 4.0, 8.0, 4.0]).unwrap();
+        assert_ne!(a.as_raw(), c.as_raw());
+        assert_eq!(rounded_geometry_cache_len(), 2);
+        gfx::trim();
+        assert_eq!(rounded_geometry_cache_len(), 0);
+    }
+
+    #[test]
+    fn offscreen_clipped_input_is_culled_without_drawing() {
+        use std::cell::Cell;
+
+        struct CountingHosted {
+            draws: Rc<Cell<u32>>,
+        }
+        impl Hosted for CountingHosted {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {
+                self.draws.set(self.draws.get() + 1);
+            }
+            fn clips_to_bounds(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((200, 100), 1.0);
+        let offscreen = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(0.0, 500.0, 160.0, 32.0),
+        );
+        let draws = Rc::new(Cell::new(0));
+        offscreen.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(CountingHosted {
+                draws: draws.clone(),
+            }),
+            rect: rect(0.0, 0.0, 160.0, 32.0),
+        });
+        let target = target_bitmap(&gfx.dc, (200, 100), 1.0).unwrap();
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(
+            draws.get(),
+            0,
+            "offscreen clipped hosted item must be culled"
+        );
+
+        // Moving it into the viewport draws it once.
+        offscreen.state_mut().frame.origin.y = Points(20.0);
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(draws.get(), 1);
     }
 }

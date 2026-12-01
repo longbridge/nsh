@@ -180,6 +180,31 @@ pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
     Some(input.text())
 }
 
+/// Inputs that invalidate a cached RichEdit command-list recording.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnKey {
+    gfx_gen: u64,
+    font_gen: u64,
+    params_gen: u64,
+    /// Pointer identity of the monitor's DirectWrite `IDWriteRenderingParams`
+    /// so moving a window across equal-DPI monitors with different ClearType
+    /// calibration re-records with the destination monitor's parameters.
+    text_params_ptr: usize,
+    scale_bits: u32,
+    size_px: (i32, i32),
+    use_gdi: bool,
+    secure: bool,
+    /// Tracked while focused so an outer scroll re-runs RichEdit at the new
+    /// client origin and keeps caret / IME positions exact.
+    focused_origin: Option<(i32, i32)>,
+}
+
+/// A cached RichEdit recording and the key it was recorded for.
+struct CachedDrawn {
+    key: DrawnKey,
+    list: ID2D1CommandList,
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]),
 /// and the RichEdit control it hosts.
 pub(crate) struct InputState {
@@ -197,6 +222,9 @@ pub(crate) struct InputState {
     /// True while RichEdit runs in GDI mode (`TXTBIT_D2DDWRITE` cleared) so it
     /// can render an app-registered memory font loaded via `AddFontMemResourceEx`.
     use_gdi: Cell<bool>,
+    /// A deferred D2D↔GDI backend switch requested while an IME composition was
+    /// active, applied once composition ends even if `font_generation` did not change.
+    pending_gdi: Cell<Option<bool>>,
     config: RefCell<InputConfig>,
     /// A configuration was applied (auto focus happens on the first).
     configured: Cell<bool>,
@@ -248,13 +276,20 @@ pub(crate) struct InputState {
     /// The text's format (the placeholder's and the line's height), made
     /// from the config's font at the recorded custom-font generation.
     format: RefCell<Option<(u64, IDWriteTextFormat)>>,
+    /// Cached single-line font height (points) at the recorded font generation.
+    line_height: Cell<Option<(u64, f32)>>,
     /// The custom-font generation last applied to RichEdit's character format.
     font_generation: Cell<u64>,
-    /// The placeholder, laid out.
-    placeholder: RefCell<Option<IDWriteTextLayout>>,
-    /// What RichEdit drew last (in the content box's points), shown again
-    /// when it cannot draw.
-    drawn: RefCell<Option<ID2D1CommandList>>,
+    /// The placeholder, laid out, with its measured height (points).
+    placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
+    /// What RichEdit drew last (in the content box's points), reused across
+    /// unchanged frames and shown again when it cannot draw.
+    drawn: RefCell<Option<CachedDrawn>>,
+    /// Bounded retry count when `record()` fails outside an IME composition.
+    record_retries: Cell<u8>,
+    /// Number of times `record()` re-recorded RichEdit into a command list.
+    #[cfg(test)]
+    record_count: Cell<u32>,
 }
 
 /// Creates and configures a windowless RichEdit control with `bits`.
@@ -338,6 +373,7 @@ impl InputState {
                 me: weak.clone(),
                 editor: RefCell::new(editor),
                 use_gdi: Cell::new(false),
+                pending_gdi: Cell::new(None),
                 config: RefCell::default(),
                 configured: Cell::new(false),
                 content: Cell::new(None),
@@ -360,9 +396,13 @@ impl InputState {
                 dragging: Cell::new(false),
                 select_on_up: Cell::new(false),
                 format: RefCell::new(None),
+                line_height: Cell::new(None),
                 font_generation: Cell::new(crate::text::font_generation()),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
+                record_retries: Cell::new(0),
+                #[cfg(test)]
+                record_count: Cell::new(0),
             }
         })
     }
@@ -621,18 +661,28 @@ impl InputState {
         }
     }
 
-    /// The height of one line of the font (points).
+    /// The height of one line of the font (points), cached per font generation.
     fn line_height(&self) -> f32 {
-        self.make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
+        let generation = crate::text::font_generation();
+        if let Some((saved, height)) = self.line_height.get()
+            && saved == generation
+        {
+            return height;
+        }
+        let height = self
+            .make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
             .map_or(self.config.borrow().style.font_size.0 * 1.3, |l| {
                 metrics(&l).height
-            })
+            });
+        self.line_height.set(Some((generation, height)));
+        height
     }
 
-    /// The placeholder, laid out (trimmed with an ellipsis on one line).
-    fn placeholder_layout(&self) -> Option<IDWriteTextLayout> {
-        if let Some(l) = &*self.placeholder.borrow() {
-            return Some(l.clone());
+    /// The placeholder, laid out (trimmed with an ellipsis on one line),
+    /// paired with its measured height (points).
+    fn placeholder_layout(&self) -> Option<(IDWriteTextLayout, f32)> {
+        if let Some((l, h)) = &*self.placeholder.borrow() {
+            return Some((l.clone(), *h));
         }
         let (text, align, multiline) = {
             let c = self.config.borrow();
@@ -658,8 +708,9 @@ impl InputState {
                 }
             }
         }
-        *self.placeholder.borrow_mut() = Some(layout.clone());
-        Some(layout)
+        let height = metrics(&layout).height;
+        *self.placeholder.borrow_mut() = Some((layout.clone(), height));
+        Some((layout, height))
     }
 
     /// One line is centered vertically in the content box: how far down
@@ -703,10 +754,15 @@ impl InputState {
         let Some(surface) = Surface::by_key(self.surface) else {
             return;
         };
-        let s = surface.scale();
+        let shown = crate::app_window::hwnd_showing(&surface, view);
+        let s = if shown.is_invalid() {
+            surface.scale()
+        } else {
+            crate::window::dpi(shown) as f32 / 96.0
+        };
         let content = content_rect(view, self);
         let origin = view
-            .to_root()
+            .to_window()
             .and_then(|m| m.map(content.origin.x.0, content.origin.y.0))
             .map_or((0, 0), |(x, y)| {
                 ((x * s).round() as i32, (y * s).round() as i32)
@@ -714,21 +770,19 @@ impl InputState {
         self.set_size((content.size.width.0, content.size.height.0));
         let scale_changed = self.scale.replace(s) != s;
         self.origin.set(origin);
-        let shown = crate::app_window::hwnd_showing(&surface, view);
         self.with_editor(|e| e.show_in(shown));
         if scale_changed {
             self.apply_formats();
         }
-        self.update_client();
+        self.with_editor(|e| {
+            let _drawing = e.drawing();
+            self.update_client_on(e);
+        });
     }
 
     /// Tells RichEdit its client rectangle if it changed, and whether the
     /// text wraps, which changes as the field becomes narrow or stops
     /// being narrow.
-    fn update_client(&self) {
-        self.with_editor(|e| self.update_client_on(e));
-    }
-
     fn update_client_on(&self, e: &Editor) {
         let client = self.client();
         let old = e.props().client;
@@ -757,23 +811,43 @@ impl InputState {
     /// app-registered custom fonts. RichEdit commits to its rendering backend
     /// at `CreateTextServices` time, so changing the mode recreates the
     /// control while preserving its text, selection, scroll position and focus.
+    /// Defers while an IME composition is active so preedit state is never
+    /// discarded mid-composition, and populates the replacement before swapping
+    /// `self.editor` so a read/write error never discards existing user text.
     fn ensure_editor_mode(&self, use_gdi: bool) {
         if self.use_gdi.get() == use_gdi {
+            self.pending_gdi.set(None);
+            return;
+        }
+        if self.composing.get().is_some() {
+            self.pending_gdi.set(Some(use_gdi));
             return;
         }
         let Some(surface) = Surface::by_key(self.surface) else {
             return;
         };
-        let text = self.text();
         let state = self.with_editor(|e| {
+            let units = e.try_text_units()?;
             let mut scroll = windows::Win32::Foundation::POINT::default();
             e.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-            (e.selection(), scroll)
+            Some((units, e.selection(), scroll))
         });
-        let Some((sel, scroll_pos)) = state else {
+        let Some(state) = state else {
             self.use_gdi.set(use_gdi);
+            self.pending_gdi.set(None);
             return;
         };
+        let Some((mut units, sel, scroll_pos)) = state else {
+            // `TxGetText` failed: keep the live editor intact rather than
+            // replacing it with an empty control.
+            return;
+        };
+        for u in &mut units {
+            if *u == u16::from(b'\r') {
+                *u = u16::from(b'\n');
+            }
+        }
+        let text = String::from_utf16_lossy(&units);
         let shown_in = self.view.upgrade().map_or(surface.hwnd(), |v| {
             crate::app_window::hwnd_showing(&surface, &v)
         });
@@ -794,31 +868,35 @@ impl InputState {
             return;
         };
         new_editor.show_in(shown_in);
+        if !text.is_empty() {
+            self.programmatic.set(true);
+            let ok = new_editor.try_set_text(&text);
+            self.programmatic.set(false);
+            if !ok {
+                return;
+            }
+        }
+        let mut range = windows::Win32::UI::Controls::RichEdit::CHARRANGE {
+            cpMin: sel.0.min(i32::MAX as u32) as i32,
+            cpMax: sel.1.min(i32::MAX as u32) as i32,
+        };
+        new_editor.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+        if scroll_pos.x != 0 || scroll_pos.y != 0 {
+            let mut pt = scroll_pos;
+            new_editor.send(EM_SETSCROLLPOS, 0, &mut pt as *mut _ as isize);
+        }
+        if self.focused.get() && self.active.get() {
+            new_editor.set_focus(true);
+        }
+        new_editor.take_notes();
         self.use_gdi.set(use_gdi);
+        self.pending_gdi.set(None);
         self.composing.set(None);
-        // Drop the previous editor before activating the replacement so its
-        // timers and host state are cleaned up first.
+        self.record_retries.set(0);
+        self.drawn.borrow_mut().take();
+        // Swap only after the replacement is fully populated so any failure
+        // above keeps the previous editor and its user text intact.
         *self.editor.borrow_mut() = Some(new_editor);
-        self.with_editor(|e| {
-            if !text.is_empty() {
-                self.programmatic.set(true);
-                e.set_text(&text);
-                self.programmatic.set(false);
-            }
-            let mut range = windows::Win32::UI::Controls::RichEdit::CHARRANGE {
-                cpMin: sel.0.min(i32::MAX as u32) as i32,
-                cpMax: sel.1.min(i32::MAX as u32) as i32,
-            };
-            e.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
-            if scroll_pos.x != 0 || scroll_pos.y != 0 {
-                let mut pt = scroll_pos;
-                e.send(EM_SETSCROLLPOS, 0, &mut pt as *mut _ as isize);
-            }
-            if self.focused.get() && self.active.get() {
-                e.set_focus(true);
-            }
-            e.take_notes();
-        });
     }
 
     fn resolve_font(&self) -> (u64, crate::text::ResolvedFamily) {
@@ -917,7 +995,9 @@ impl InputState {
                 | TXTBIT_MAXLENGTHCHANGE
                 | TXTBIT_SCROLLBARCHANGE,
         );
-        self.font_generation.set(generation);
+        if self.use_gdi.get() == resolved.gdi_custom {
+            self.font_generation.set(generation);
+        }
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
@@ -1018,10 +1098,9 @@ impl InputState {
     /// composition) RichEdit draws nothing: the last drawing stays, or the
     /// field would flash empty for a frame. Recorded with a context of
     /// its own, then drawn in the window's pass.
-    fn record(&self, cx: &DrawCx<'_>, e: &Editor) {
+    fn record(&self, cx: &DrawCx<'_>, e: &Editor, bounds: RECT, key: DrawnKey) {
         let (ox, oy) = self.origin.get();
         let s = cx.scale.max(0.01);
-        let bounds = self.client();
         if self.use_gdi.get() {
             let bw = (bounds.right - bounds.left).max(0) as u32;
             let bh = (bounds.bottom - bounds.top).max(0) as u32;
@@ -1079,7 +1158,10 @@ impl InputState {
             })
             .flatten();
             if let Some(list) = list {
-                self.drawn.replace(Some(list));
+                self.drawn.replace(Some(CachedDrawn { key, list }));
+                e.clear_visual_dirty();
+                #[cfg(test)]
+                self.record_count.set(self.record_count.get() + 1);
             }
             return;
         }
@@ -1115,21 +1197,35 @@ impl InputState {
         })
         .flatten();
         if let Some(list) = list {
-            self.drawn.replace(Some(list));
+            self.drawn.replace(Some(CachedDrawn { key, list }));
+            e.clear_visual_dirty();
+            #[cfg(test)]
+            self.record_count.set(self.record_count.get() + 1);
         }
     }
 }
 
 impl Hosted for InputState {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
-        // The views around may have moved the field since it last followed
-        // its view (laid out again: a composer growing upwards, a list
-        // scrolled): RichEdit's client rectangle goes where the field is
-        // drawn now, so that what the input method asks between frames
-        // (where to open its candidates) and the next press find the text
-        // where it shows.
-        if let Some(view) = self.view.upgrade() {
-            self.follow(&view);
+        // Compute updated origin and host window before borrowing the editor,
+        // deferring RichEdit's `update_client_on` until inside `e.drawing()`
+        // so `OnTxPropertyBitsChange(TXTBIT_CLIENTRECTCHANGE)` does not fire
+        // `TxInvalidateRect` -> `view.changed()` and trigger a duplicate paint
+        // on every scroll frame.
+        let mut shown = None;
+        if let Some(view) = self.view.upgrade()
+            && let Some(surface) = Surface::by_key(self.surface)
+        {
+            let s = cx.scale;
+            let content = content_rect(&view, self);
+            let origin = view
+                .to_window()
+                .and_then(|m| m.map(content.origin.x.0, content.origin.y.0))
+                .map_or((0, 0), |(x, y)| {
+                    ((x * s).round() as i32, (y * s).round() as i32)
+                });
+            self.origin.set(origin);
+            shown = Some(crate::app_window::hwnd_showing(&surface, &view));
         }
         self.set_size(size);
         let fonts_changed = self.font_generation.get() != crate::text::font_generation();
@@ -1137,6 +1233,7 @@ impl Hosted for InputState {
         let resolved = if fonts_changed || scale_changed {
             if fonts_changed {
                 self.format.borrow_mut().take();
+                self.line_height.set(None);
                 self.placeholder.borrow_mut().take();
             }
             let (generation, resolved) = self.resolve_font();
@@ -1148,15 +1245,63 @@ impl Hosted for InputState {
         let editor = self.editor.borrow();
         let Some(e) = editor.as_ref() else { return };
         // Inside the window's paint: what RichEdit invalidates while it
-        // is told its size and drawn is drawn now (asking for another
-        // paint here would be lost).
+        // is told its size/origin and drawn is drawn now (asking for another
+        // paint here would schedule a duplicate frame).
         let _drawing = e.drawing();
+        if let Some(shown) = shown {
+            e.show_in(shown);
+        }
         if let Some((generation, resolved)) = resolved {
             self.scale.set(cx.scale);
             self.apply_formats_to(e, &resolved, generation);
         }
         self.update_client_on(e);
-        self.record(cx, e);
+        let bounds = self.client();
+        let secure = self.config.borrow().secure;
+        let key = DrawnKey {
+            gfx_gen: crate::gfx::generation(),
+            font_gen: self.font_generation.get(),
+            params_gen: crate::text::rendering_params_generation(),
+            text_params_ptr: cx.text_params.as_ref().map_or(0, |p| p.as_raw() as usize),
+            scale_bits: cx.scale.to_bits(),
+            size_px: (
+                (bounds.right - bounds.left).max(0),
+                (bounds.bottom - bounds.top).max(0),
+            ),
+            use_gdi: self.use_gdi.get(),
+            secure,
+            focused_origin: self.focused.get().then(|| self.origin.get()),
+        };
+        // Never retain a recording across a graphics-device loss, security-mode
+        // transition, or backend switch even if re-recording fails below.
+        {
+            let mut drawn = self.drawn.borrow_mut();
+            if drawn.as_ref().is_some_and(|d| {
+                d.key.gfx_gen != key.gfx_gen
+                    || d.key.secure != key.secure
+                    || d.key.use_gdi != key.use_gdi
+            }) {
+                *drawn = None;
+            }
+        }
+        let needs_record =
+            e.is_visual_dirty() || self.drawn.borrow().as_ref().is_none_or(|d| d.key != key);
+        if needs_record {
+            self.record(cx, e, bounds, key);
+            if self.drawn.borrow().as_ref().is_some_and(|d| d.key == key) && !e.is_visual_dirty() {
+                self.record_retries.set(0);
+            } else if self.composing.get().is_none()
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+                && self.record_retries.get() < 2
+                && let Some(view) = self.view.upgrade()
+            {
+                self.record_retries.set(self.record_retries.get() + 1);
+                view.changed();
+            }
+        } else {
+            self.record_retries.set(0);
+        }
         let (w, h) = size;
         let multiline = self.multiline();
         if multiline {
@@ -1171,16 +1316,16 @@ impl Hosted for InputState {
         self.report_scroll_on(e);
         let config = self.config.borrow();
         let color = self.anim_color.get().unwrap_or(config.style.color);
-        let empty = e.text_units().is_empty();
+        let empty = e.is_empty();
 
-        if empty && let Some(placeholder) = self.placeholder_layout() {
+        if empty && let Some((placeholder, placeholder_height)) = self.placeholder_layout() {
             let tint = config
                 .placeholder_color
                 .unwrap_or_else(|| color.with_alpha(0.5));
             let y = if multiline {
                 0.0
             } else {
-                (h - metrics(&placeholder).height) / 2.0
+                (h - placeholder_height) / 2.0
             };
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
@@ -1213,7 +1358,7 @@ impl Hosted for InputState {
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.DrawImage(
-                    drawn,
+                    &drawn.list,
                     None,
                     None,
                     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -1267,6 +1412,10 @@ impl Hosted for InputState {
 
     fn cursor(&self, _x: f32, _y: f32) -> Option<crate::input::Cursor> {
         Some(crate::input::Cursor::Text)
+    }
+
+    fn clips_to_bounds(&self) -> bool {
+        true
     }
 }
 
@@ -1599,6 +1748,7 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
     {
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         input.focused.set(true);
+        input.record_retries.set(0);
         input.active.set(window_active(surface));
         input.follow(view);
         update_ime(surface);
@@ -1665,6 +1815,17 @@ fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {
     }
 }
 
+/// Keeps the focused field's RichEdit / IME geometry aligned when an ancestor
+/// scroll view moves, even if the field has scrolled out of the viewport and
+/// its `draw()` is culled.
+pub(crate) fn focused_scrolled(surface: &Surface) {
+    if let Some(view) = focused(surface)
+        && let Some(input) = input_of(&view)
+    {
+        input.follow(&view);
+    }
+}
+
 /// IME messages, which RichEdit handles for the focused field (it draws
 /// the composition in place and places the candidates at its caret);
 /// `None` for default handling.
@@ -1684,7 +1845,7 @@ pub(crate) fn ime(
     } else {
         lparam
     };
-    if msg == WM_IME_STARTCOMPOSITION {
+    if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
         input.follow(&view);
     }
     let (result, handled) = input.send(msg, wparam.0, lparam.0);
@@ -1694,6 +1855,14 @@ pub(crate) fn ime(
     ) {
         input.wake_caret();
         process(surface, &view, &input);
+        if msg == WM_IME_ENDCOMPOSITION
+            && input.composing.get().is_none()
+            && (input.pending_gdi.take().is_some()
+                || input.font_generation.get() != crate::text::font_generation())
+        {
+            input.apply_formats();
+            view.changed();
+        }
     }
     if handled {
         Some(result)
@@ -1839,8 +2008,15 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
         if let Some((text, count)) = pending {
             set_value(view, input, &text, count);
         }
+        if input.pending_gdi.take().is_some()
+            || input.font_generation.get() != crate::text::font_generation()
+        {
+            input.apply_formats();
+        }
     }
+    input.record_retries.set(0);
     if notes.changed || notes.composition_end {
+        input.with_editor(Editor::invalidate_empty);
         input.follow_limit();
     }
     input.keep_left();
@@ -1927,18 +2103,24 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = input_of(view) else {
         return;
     };
-    let (font_changed, editable_changed) = {
+    let (font_changed, editable_changed, secure_changed) = {
         let old = input.config.borrow();
         (
             old.style != config.style
                 || old.multiline != config.multiline
                 || input.font_generation.get() != crate::text::font_generation(),
             old.editable != config.editable || old.secure != config.secure,
+            old.secure != config.secure,
         )
     };
     if font_changed {
         input.format.borrow_mut().take();
+        input.line_height.set(None);
     }
+    if secure_changed {
+        input.drawn.borrow_mut().take();
+    }
+    input.record_retries.set(0);
     input.placeholder.borrow_mut().take();
     *input.config.borrow_mut() = config.clone();
     if input.scale.get() == 0.0 {
@@ -2033,6 +2215,7 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     if input.editor.borrow().is_none() {
         return;
     }
+    input.record_retries.set(0);
     input.programmatic.set(true);
     // The app's value is never cut to `maxLength`, as on every platform.
     uncut(input, || {
@@ -2323,6 +2506,7 @@ pub(crate) fn wheel(view: &NshView, dy: f32) -> bool {
     }
     let mut at = windows::Win32::Foundation::POINT { x: 0, y };
     input.send(EM_SETSCROLLPOS, 0, &mut at as *mut _ as isize);
+    input.with_editor(Editor::mark_visual_dirty);
     view.changed();
     input.report_scroll();
     if input.focused.get()
@@ -2369,6 +2553,7 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
         y: (y.0 * s).round().max(0.0) as i32,
     };
     input.send(EM_SETSCROLLPOS, 0, &mut at as *mut _ as isize);
+    input.with_editor(Editor::mark_visual_dirty);
     view.changed();
     input.report_scroll();
     if input.focused.get()
@@ -2725,6 +2910,12 @@ pub(crate) fn paste_focused(
     Ok(())
 }
 
+/// Re-evaluates whether the caret blink timer should run (called when a
+/// surface hides, minimizes, or returns on screen).
+pub(crate) fn update_blink() {
+    blink::update();
+}
+
 // --- The caret's blinking ----------------------------------------------------
 
 /// The caret blinks on one thread timer for all surfaces (a `TIMERPROC`,
@@ -2751,9 +2942,11 @@ mod blink {
     fn carets() -> Vec<NshView> {
         FOCUS.with(|f| {
             f.borrow()
-                .values()
-                .filter(|f| !f.inactive)
-                .filter_map(|f| f.view.clone())
+                .iter()
+                .filter(|(key, f)| {
+                    !f.inactive && Surface::by_key(**key).is_some_and(|s| s.composing())
+                })
+                .filter_map(|(_, f)| f.view.clone())
                 .collect()
         })
     }
@@ -4313,5 +4506,96 @@ mod tests {
         assert_eq!(input.selection(), (1, 1));
         // The focus map outlives the test: it must not hold the view.
         blur_all(&surface);
+    }
+
+    #[test]
+    fn input_clips_to_bounds_and_avoids_rerecord_on_scroll_and_blink() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) = make_input_with_family(&surface, 301, "Segoe UI", "Hello world");
+        assert!(input.clips_to_bounds());
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+        assert!(
+            crate::render::drawn_area(&view).is_some(),
+            "clipped input must participate in partial-damage tracking"
+        );
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+        let draw_once = || {
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        };
+        draw_once();
+        assert_eq!(input.record_count.get(), 1);
+
+        // Moving the view's origin (as happens on every parent scroll frame)
+        // must reuse the cached command list without re-recording RichEdit.
+        view.state_mut().frame.origin.y = Points(64.0);
+        draw_once();
+        assert_eq!(
+            input.record_count.get(),
+            1,
+            "unfocused origin shift must not re-record RichEdit"
+        );
+
+        // Caret blink toggle does not dirty RichEdit's text command list
+        // (even while focused).
+        input.focused.set(true);
+        draw_once();
+        let after_focus = input.record_count.get();
+        input.caret_on.set(false);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus);
+        input.caret_on.set(true);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus);
+        input.focused.set(false);
+
+        // A root-level transform is reflected in `follow()` / `draw()` window
+        // origins via `to_window()` so caret and IME coordinates stay aligned.
+        surface
+            .root
+            .state_mut()
+            .style
+            .transform
+            .push(nsh_core::TransformKind::TranslateX, 25.0);
+        input.follow(&view);
+        assert_eq!(
+            input.origin.get(),
+            (35, 64),
+            "follow() must include root transform via to_window()"
+        );
+        surface.root.state_mut().style.transform = Default::default();
+        input.follow(&view);
+
+        // Editing the text marks RichEdit dirty and re-records once.
+        value(&view, "Updated text", 2);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 1);
+
+        // Resizing changes DrawnKey::size_px and re-records once.
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(260.0), Points(100.0))),
+        );
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 2);
+
+        // Switching to secure mode immediately drops any cached plaintext
+        // recording so a failed re-record can never replay plaintext.
+        let mut secure_cfg = input.config.borrow().clone();
+        secure_cfg.secure = true;
+        config(&surface, &view, &secure_cfg);
+        assert!(
+            input.drawn.borrow().is_none(),
+            "switching to secure mode must immediately drop cached plaintext"
+        );
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 3);
     }
 }

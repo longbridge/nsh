@@ -755,7 +755,12 @@ fn tick(view: &NshView) {
 
 /// One frame of the ticker: renders, collects; whether to tick again.
 fn frame(surface: &Rc<Surface>, view: &NshView) -> bool {
-    if !in_sight(view) {
+    let has_deadline = view
+        .state()
+        .shader
+        .as_ref()
+        .is_some_and(|s| s.until.is_some());
+    if !in_sight_on(surface, view) && !has_deadline {
         let mut state = view.state_mut();
         let Some(shader) = state.shader.as_mut() else {
             return false;
@@ -819,6 +824,21 @@ fn in_sight(view: &NshView) -> bool {
     true
 }
 
+/// Whether `view` may show in `surface`: attached with visible ancestors, and
+/// its owning native window (if any) is currently visible, unminimized,
+/// uncloaked, and on a seen display.
+fn in_sight_on(surface: &Surface, view: &NshView) -> bool {
+    if !in_sight(view) {
+        return false;
+    }
+    if surface.testing() {
+        return true;
+    }
+    let hwnd = crate::app_window::hwnd_showing(surface, view);
+    let seen = cfg!(test) || crate::presence::screen_seen();
+    hwnd.is_invalid() || (crate::system::window_shown(hwnd) && seen)
+}
+
 /// Starts the shader views that came into sight (before every frame of a
 /// window is drawn), and sends those whose shared texture could not be
 /// opened back to reading their frames back.
@@ -845,13 +865,16 @@ pub(crate) fn reveal() {
     let shown: Vec<NshView> = HIDDEN.with(|h| {
         let mut shown = Vec::new();
         h.borrow_mut().retain(|(surface, id)| {
-            let Some(view) = surface.upgrade().and_then(|s| s.view(*id)) else {
+            let Some(surface) = surface.upgrade() else {
+                return false;
+            };
+            let Some(view) = surface.view(*id) else {
                 return false;
             };
             if !view.state().shader.as_ref().is_some_and(|s| s.hidden) {
                 return false;
             }
-            if !in_sight(&view) {
+            if !in_sight_on(&surface, &view) {
                 return true;
             }
             shown.push(view);
@@ -1059,7 +1082,15 @@ fn give(view: &NshView, input: ShaderInput, pixels: &Pixels) {
 /// this frame's, never its own output of an earlier frame that the rest
 /// of the back buffer still holds. Views that no longer read it leave
 /// the surface's list.
+/// Where every view in `surface`'s main window whose shader reads what is
+/// behind it draws, in DIPs.
 pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
+    backdrop_areas_in(surface, &surface.root)
+}
+
+/// Where every view under `root` whose shader reads what is behind it draws,
+/// in DIPs. Views that no longer read it leave the surface's list.
+pub(crate) fn backdrop_areas_in(surface: &Surface, root: &NshView) -> Vec<D2D_RECT_F> {
     let mut areas = Vec::new();
     surface.backdrop_readers.borrow_mut().retain(|&id| {
         let Some(view) = surface.view(id) else {
@@ -1070,7 +1101,10 @@ pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
             .shader
             .as_ref()
             .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
-        if reads && let Some(area) = backdrop_area(&view) {
+        if reads
+            && crate::input::holds(root, &view)
+            && let Some(area) = backdrop_area(&view)
+        {
             areas.push(area);
         }
         reads
@@ -1589,7 +1623,7 @@ mod tests {
         let paints = |layer: Option<Arc<ShaderLayer>>| {
             let _ = surface.take_damage();
             apply(&surface, &[MountItem::Shader { id: 2, layer }]);
-            view.is_queued()
+            view.is_queued_in(surface.root.id())
         };
         assert!(!paints(fill(0.5, 0.0)), "new uniforms");
         let other = Shader::compile(

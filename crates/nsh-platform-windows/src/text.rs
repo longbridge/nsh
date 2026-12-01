@@ -1061,15 +1061,28 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
     buf.truncate(count as usize);
 }
 
+/// Transient DirectWrite resources for measuring and laying out a
+/// [`Prepared`] text: built lazily on first `measure` / `layout` and released
+/// once `layout` finishes recording glyph runs into [`WinLayout`].
+struct DWriteState {
+    layout: IDWriteTextLayout,
+    format: IDWriteTextFormat,
+    placeholders: Vec<IDWriteInlineObject>,
+    /// The width of an ellipsis at the end of a paragraph (0: none).
+    ellipsis_width: f32,
+}
+
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
-    /// The layout every measurement re-breaks (engine thread only).
-    layout: Option<IDWriteTextLayout>,
-    /// Its format (cut layouts of `head` / `middle` ellipses).
-    format: Option<IDWriteTextFormat>,
-    /// The attachments' inline objects, in order.
-    placeholders: Vec<IDWriteInlineObject>,
+    rtl: bool,
+    paragraphs: bool,
+    ellipsis: bool,
+    /// Lazily created DirectWrite layout/format (engine thread only), dropped
+    /// at the end of [`DWriteTextEngine::layout`] so resting and
+    /// `display: none` text nodes do not retain heavyweight DirectWrite COM
+    /// objects.
+    dwrite: RefCell<Option<DWriteState>>,
     spans: Vec<SpanBox>,
     /// The line box empty text falls back to: the root font's natural box,
     /// or its strut box with a fixed `lineHeight`.
@@ -1083,14 +1096,20 @@ pub struct Prepared {
     max_lines: u32,
     /// `head` / `middle` ellipses are made by cutting the text (one line).
     cut: bool,
-    /// The content, for cut layouts.
-    attributed: Option<Box<AttributedText>>,
+    /// The content, kept to build DirectWrite state lazily on demand (and
+    /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
+    attributed: Box<AttributedText>,
     /// Line metrics of the last configuration (a reused buffer).
     lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
     /// The base style's size (lines without runs).
     base_size: f32,
-    /// The width of an ellipsis at the end of a paragraph (0: none).
-    ellipsis_width: f32,
+}
+
+#[cfg(test)]
+impl Prepared {
+    fn has_dwrite(&self) -> bool {
+        self.dwrite.borrow().is_some()
+    }
 }
 
 /// What resolves a family: `(fontFamily, weight, italic)`.
@@ -1437,10 +1456,54 @@ impl DWriteTextEngine {
         }
     }
 
-    /// Sets `p`'s layout up for `width` (`None`: unbounded) and returns
+    /// Builds `p`'s DirectWrite layout and format on demand if not currently
+    /// resident; false when DirectWrite cannot create them.
+    fn ensure_dwrite(&self, p: &Prepared) -> bool {
+        if p.dwrite.borrow().is_some() {
+            return true;
+        }
+        let t = &p.attributed;
+        let Some(format) = self.format(t, p.rtl) else {
+            return false;
+        };
+        let placeholders: Vec<IDWriteInlineObject> = t
+            .attachments
+            .iter()
+            .map(|a| {
+                Placeholder {
+                    width: a.width.0,
+                    height: a.height.0,
+                }
+                .into()
+            })
+            .collect();
+        let len = p.text.len() as u32;
+        let Some(layout) = self.build(&p.text, &format, t, &[(0, len, 0)], None, &placeholders)
+        else {
+            return false;
+        };
+        let ellipsis_width = if p.ellipsis && p.paragraphs {
+            self.ellipsis_width(&format)
+        } else {
+            0.0
+        };
+        *p.dwrite.borrow_mut() = Some(DWriteState {
+            layout,
+            format,
+            placeholders,
+            ellipsis_width,
+        });
+        true
+    }
+
+    /// Sets `layout` up for `width` (`None`: unbounded) and returns
     /// how many of its lines show; their metrics are in `p.lines`.
-    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
-        let Some(layout) = &p.layout else { return 0 };
+    fn configure_layout(
+        &self,
+        p: &Prepared,
+        layout: &IDWriteTextLayout,
+        width: Option<f32>,
+    ) -> usize {
         let mut lines = p.lines.borrow_mut();
         // SAFETY: COM calls on the engine thread's layout.
         unsafe {
@@ -1455,6 +1518,18 @@ impl DWriteTextEngine {
             0 => lines.len(),
             n => lines.len().min(n as usize),
         }
+    }
+
+    #[cfg(test)]
+    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
+        if !self.ensure_dwrite(p) {
+            return 0;
+        }
+        let dwrite = p.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
+            return 0;
+        };
+        self.configure_layout(p, &dw.layout, width)
     }
 
     /// The width of an ellipsis in `format`'s font.
@@ -1476,9 +1551,9 @@ impl DWriteTextEngine {
     /// True when the last of `shown` configured lines of `p` ends a
     /// paragraph that lines after it continue: it gets an ellipsis of its
     /// own ([`DWriteTextEngine::paragraph_cut`]).
-    fn ends_paragraph(p: &Prepared, shown: usize) -> bool {
+    fn ends_paragraph(p: &Prepared, ellipsis_width: f32, shown: usize) -> bool {
         let lines = p.lines.borrow();
-        p.ellipsis_width > 0.0
+        ellipsis_width > 0.0
             && lines.len() > shown
             && shown > 0
             && lines[shown - 1].newlineLength > 0
@@ -1533,8 +1608,7 @@ impl DWriteTextEngine {
 
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
-    fn lines_width(p: &Prepared, shown: usize, extra: f32) -> f32 {
-        let Some(layout) = &p.layout else { return 0.0 };
+    fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
         let lines = p.lines.borrow();
         let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut width = 0.0f32;
@@ -1701,9 +1775,15 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s text up to `end` (the end of the paragraph its
     /// last shown line ends) with an ellipsis, `shown` lines high.
-    fn paragraph_cut(&self, p: &Prepared, end: u32, width: f32, shown: usize) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
+    fn paragraph_cut(
+        &self,
+        p: &Prepared,
+        format: &IDWriteTextFormat,
+        end: u32,
+        width: f32,
+        shown: usize,
+    ) -> Option<Cut> {
+        let t = &p.attributed;
         let mut text = p.text.get(..end as usize)?.to_vec();
         text.push(0x2026);
         let pieces = vec![(0, end, 0)];
@@ -1738,9 +1818,8 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s single line with its middle or head cut out for
     /// an ellipsis, as wide as fits in `width`; the pieces it is made of.
-    fn cut(&self, p: &Prepared, width: f32) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
+    fn cut(&self, p: &Prepared, format: &IDWriteTextFormat, width: f32) -> Option<Cut> {
+        let t = &p.attributed;
         let head = t.ellipsize == EllipsizeMode::Head;
         // Character boundaries (UTF-16).
         let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
@@ -1831,6 +1910,232 @@ impl DWriteTextEngine {
         }
         make(lo).map(|(cut, _)| cut)
     }
+
+    fn layout_inner(&self, p: &Prepared, size: Size<Points>, release: bool) -> TextLayout {
+        if !self.ensure_dwrite(p) {
+            return TextLayout(Arc::new(WinLayout::default()));
+        }
+        let out = {
+            let dwrite = p.dwrite.borrow();
+            let Some(dw) = dwrite.as_ref() else {
+                return TextLayout(Arc::new(WinLayout::default()));
+            };
+            let layout = &dw.layout;
+            let shown = self.configure_layout(p, layout, Some(size.width.0));
+            let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
+            let cut = if p.cut {
+                metrics
+                    .first()
+                    .is_some_and(|l| l.isTrimmed.as_bool())
+                    .then(|| self.cut(p, &dw.format, size.width.0))
+                    .flatten()
+            } else if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                // DirectWrite (as Pango) only trims a line its paragraph goes
+                // on past: one that ends a paragraph gets the ellipsis instead
+                // of the line break.
+                let end = metrics.iter().map(|l| l.length).sum::<u32>()
+                    - metrics.last().map_or(0, |l| l.newlineLength);
+                self.paragraph_cut(p, &dw.format, end, size.width.0, shown)
+            } else {
+                None
+            };
+            let (drawn, recording, pieces, text) = match &cut {
+                Some(c) => (
+                    &c.layout,
+                    Self::record(&c.layout, &c.placeholders),
+                    Some(&c.pieces[..]),
+                    &c.text[..],
+                ),
+                None => (
+                    layout,
+                    Self::record(layout, &dw.placeholders),
+                    None,
+                    &p.text[..],
+                ),
+            };
+            // Where each line's trailing whitespace and line break start, in
+            // the drawn layout's text (a cut one has its own).
+            let mut ends = Vec::new();
+            line_metrics(drawn, &mut ends);
+            let mut at = 0;
+            let ends: Vec<(u32, u32)> = ends
+                .iter()
+                .map(|l| {
+                    at += l.length;
+                    (at - l.trailingWhitespaceLength, at - l.newlineLength)
+                })
+                .collect();
+            // The lines stacked from their spans.
+            let mut tops = Vec::with_capacity(shown);
+            let mut y = 0.0;
+            let mut start = 0;
+            for l in &metrics {
+                let (a, d) = Self::line_box(p, start, start + l.length);
+                // A line ends before its line break, as Pango's.
+                tops.push((start, start + l.length - l.newlineLength, y, a, d));
+                y += a + d;
+                start += l.length;
+            }
+            let line_of = |dwrite_baseline: f32| {
+                ((dwrite_baseline - PITCH_BASELINE) / PITCH)
+                    .round()
+                    .max(0.0) as usize
+            };
+            // Runs by line, with the extent of their glyphs that are not
+            // trailing whitespace.
+            let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
+            for mut raw in recording.runs {
+                let line = line_of(raw.y);
+                let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
+                    continue;
+                };
+                let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
+                if !raw.sign {
+                    // Line breaks have glyphs too, at the end in text order.
+                    let keep = raw
+                        .indices
+                        .iter()
+                        .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
+                        .map_or(0, |k| k + 1);
+                    if keep == 0 {
+                        continue;
+                    }
+                    raw.glyphs.truncate(keep);
+                    raw.advances.truncate(keep);
+                    raw.offsets.truncate(keep);
+                    raw.indices.truncate(keep);
+                }
+                let font = self.font_info(&raw.face, raw.size);
+                let layers = if font.color {
+                    self.color_layers(&raw)
+                } else {
+                    None
+                };
+                let ink = {
+                    let rtl = raw.bidi % 2 == 1;
+                    let mut pen = 0.0;
+                    let mut ink: Option<(f32, f32)> = None;
+                    for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
+                        let x = if rtl { raw.x - pen - w } else { raw.x + pen };
+                        pen += w;
+                        if raw.sign || i < blank {
+                            ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
+                        }
+                    }
+                    ink
+                };
+                let indices: Box<[u32]> = match pieces {
+                    Some(pieces) => raw.indices.iter().map(|&i| from_cut(pieces, i)).collect(),
+                    None => raw.indices.into(),
+                };
+                runs.push((
+                    line,
+                    Run {
+                        font,
+                        x: raw.x,
+                        baseline: top + ascent,
+                        bidi: raw.bidi,
+                        glyphs: raw.glyphs.into(),
+                        advances: raw.advances.into(),
+                        offsets: raw.offsets.into(),
+                        indices,
+                        layers,
+                        sign: raw.sign,
+                    },
+                    ink,
+                ));
+            }
+            runs.sort_by_key(|(line, _, _)| *line);
+            let mut out = WinLayout {
+                attachments: vec![None; p.attachments.len()],
+                ..WinLayout::default()
+            };
+            let mut objects = vec![None; p.attachments.len()];
+            for &(n, x, oy) in &recording.objects {
+                let Some(a) = p.attachments.get(n) else {
+                    continue;
+                };
+                // The placeholder stands on DirectWrite's baseline (its
+                // `GetMetrics`); the lines are stacked from their boxes.
+                let line = line_of(oy + a.height);
+                if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
+                    out.attachments[n] = Some((x, top + ascent - a.top));
+                    out.inline.push(Inline {
+                        index: a.index,
+                        x,
+                        width: a.width,
+                    });
+                    objects[n] = Some((line, x));
+                }
+            }
+            let mut runs = runs.into_iter().peekable();
+            for (k, &(start, end, top, ascent, descent)) in tops.iter().enumerate() {
+                let first = out.runs.len();
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                let mut em = 0.0f32;
+                let mut cap_x = None;
+                while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
+                    if let Some((a, b)) = ink {
+                        left = left.min(a);
+                        right = right.max(b);
+                    }
+                    if run.font.size > em {
+                        em = run.font.size;
+                        cap_x = Some(run.font.cap_x);
+                    }
+                    out.runs.push(run);
+                }
+                for (i, o) in objects.iter().enumerate() {
+                    if let Some((line, x)) = o
+                        && *line == k
+                    {
+                        let w = p.attachments.get(i).map_or(0.0, |a| a.width);
+                        left = left.min(*x);
+                        right = right.max(*x + w);
+                    }
+                }
+                if left > right {
+                    let (mut px, mut py) = (0.0, 0.0);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    // SAFETY: a COM call with local out values.
+                    let _ = unsafe {
+                        layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
+                    };
+                    (left, right) = (px, px);
+                }
+                let (cap_height, x_height) =
+                    cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
+                out.lines.push(Line {
+                    info: TextLine {
+                        text: String::new(),
+                        start,
+                        end,
+                        x: Points(left),
+                        y: Points(top),
+                        width: Points(right - left),
+                        height: Points(ascent + descent),
+                        ascender: Points(ascent),
+                        descender: Points(descent),
+                        cap_height: Points(cap_height),
+                        x_height: Points(x_height),
+                    },
+                    runs: first..out.runs.len(),
+                });
+            }
+            out
+        };
+        if release {
+            // Glyph runs and line metrics have been recorded into `WinLayout`;
+            // release the DirectWrite COM objects so resting text nodes do not
+            // hold native shaping state in memory.
+            *p.dwrite.borrow_mut() = None;
+            let mut lines = p.lines.borrow_mut();
+            lines.clear();
+            lines.shrink_to_fit();
+        }
+        TextLayout(Arc::new(out))
+    }
 }
 
 impl Default for DWriteTextEngine {
@@ -1890,37 +2195,18 @@ impl TextEngine for DWriteTextEngine {
             }
         };
         let strut = (root_strut.line_height.0 > 0.0).then_some(base);
-        let placeholders: Vec<IDWriteInlineObject> = t
-            .attachments
-            .iter()
-            .map(|a| {
-                Placeholder {
-                    width: a.width.0,
-                    height: a.height.0,
-                }
-                .into()
-            })
-            .collect();
-        let format = self.format(t, rtl);
-        let len = text.len() as u32;
-        let layout = format
-            .as_ref()
-            .and_then(|f| self.build(&text, f, t, &[(0, len, 0)], None, &placeholders));
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
         let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
             && t.max_lines > 0
             && (t.max_lines == 1 || t.no_wrap)
             && !paragraphs;
-        let ellipsis_width = match &format {
-            Some(f) if ellipsis && paragraphs => self.ellipsis_width(f),
-            _ => 0.0,
-        };
         Prepared {
             text,
-            layout,
-            format,
-            placeholders,
+            rtl,
+            paragraphs,
+            ellipsis,
+            dwrite: RefCell::new(None),
             spans,
             base,
             strut,
@@ -1956,19 +2242,23 @@ impl TextEngine for DWriteTextEngine {
             no_wrap: t.no_wrap,
             max_lines: t.max_lines,
             cut,
-            attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
+            attributed: Box::new(t.clone()),
             lines: RefCell::default(),
             base_size: root_strut.font_size.0,
-            ellipsis_width,
         }
     }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
-        let shown = self.configure(p, max_width);
-        let Some(layout) = &p.layout else {
+        if !self.ensure_dwrite(p) {
+            return Size::new(px(0.0), px(0.0));
+        }
+        let dwrite = p.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
             return Size::new(px(0.0), px(0.0));
         };
+        let layout = &dw.layout;
+        let shown = self.configure_layout(p, layout, max_width);
         let mut height = 0.0;
         let mut start = 0;
         let total = {
@@ -1981,12 +2271,12 @@ impl TextEngine for DWriteTextEngine {
             lines.len()
         };
         let mut width = if shown < total {
-            let extra = if Self::ends_paragraph(p, shown) {
-                p.ellipsis_width
+            let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                dw.ellipsis_width
             } else {
                 0.0
             };
-            Self::lines_width(p, shown, extra)
+            Self::lines_width(p, layout, shown, extra)
         } else {
             let mut m = DWRITE_TEXT_METRICS::default();
             // SAFETY: a COM call with a local out value.
@@ -2005,219 +2295,16 @@ impl TextEngine for DWriteTextEngine {
         // Typeset at the size it measures `width` wide, as the text is laid
         // out: the baseline of its first line (a run's is the same `top +
         // ascent`; the line, as a line of only a break or an attachment has
-        // no runs).
-        let layout = self.layout(p, self.measure(p, Some(width)));
+        // no runs). Keep DirectWrite state alive for the subsequent `layout`.
+        let measured = self.measure(p, Some(width));
+        let layout = self.layout_inner(p, measured, false);
         let layout = layout.downcast::<WinLayout>()?;
         let first = &layout.lines.first()?.info;
         Some(first.y + first.ascender)
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
-        let shown = self.configure(p, Some(size.width.0));
-        let Some(layout) = &p.layout else {
-            return TextLayout(Arc::new(WinLayout::default()));
-        };
-        let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
-        let cut = if p.cut {
-            metrics
-                .first()
-                .is_some_and(|l| l.isTrimmed.as_bool())
-                .then(|| self.cut(p, size.width.0))
-                .flatten()
-        } else if Self::ends_paragraph(p, shown) {
-            // DirectWrite (as Pango) only trims a line its paragraph goes
-            // on past: one that ends a paragraph gets the ellipsis instead
-            // of the line break.
-            let end = metrics.iter().map(|l| l.length).sum::<u32>()
-                - metrics.last().map_or(0, |l| l.newlineLength);
-            self.paragraph_cut(p, end, size.width.0, shown)
-        } else {
-            None
-        };
-        let (drawn, recording, pieces, text) = match &cut {
-            Some(c) => (
-                &c.layout,
-                Self::record(&c.layout, &c.placeholders),
-                Some(&c.pieces[..]),
-                &c.text[..],
-            ),
-            None => (
-                layout,
-                Self::record(layout, &p.placeholders),
-                None,
-                &p.text[..],
-            ),
-        };
-        // Where each line's trailing whitespace and line break start, in
-        // the drawn layout's text (a cut one has its own).
-        let mut ends = Vec::new();
-        line_metrics(drawn, &mut ends);
-        let mut at = 0;
-        let ends: Vec<(u32, u32)> = ends
-            .iter()
-            .map(|l| {
-                at += l.length;
-                (at - l.trailingWhitespaceLength, at - l.newlineLength)
-            })
-            .collect();
-        // The lines stacked from their spans.
-        let mut tops = Vec::with_capacity(shown);
-        let mut y = 0.0;
-        let mut start = 0;
-        for l in &metrics {
-            let (a, d) = Self::line_box(p, start, start + l.length);
-            // A line ends before its line break, as Pango's.
-            tops.push((start, start + l.length - l.newlineLength, y, a, d));
-            y += a + d;
-            start += l.length;
-        }
-        let line_of = |dwrite_baseline: f32| {
-            ((dwrite_baseline - PITCH_BASELINE) / PITCH)
-                .round()
-                .max(0.0) as usize
-        };
-        // Runs by line, with the extent of their glyphs that are not
-        // trailing whitespace.
-        let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
-        for mut raw in recording.runs {
-            let line = line_of(raw.y);
-            let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
-                continue;
-            };
-            let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
-            if !raw.sign {
-                // Line breaks have glyphs too, at the end in text order.
-                let keep = raw
-                    .indices
-                    .iter()
-                    .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
-                    .map_or(0, |k| k + 1);
-                if keep == 0 {
-                    continue;
-                }
-                raw.glyphs.truncate(keep);
-                raw.advances.truncate(keep);
-                raw.offsets.truncate(keep);
-                raw.indices.truncate(keep);
-            }
-            let font = self.font_info(&raw.face, raw.size);
-            let layers = if font.color {
-                self.color_layers(&raw)
-            } else {
-                None
-            };
-            let ink = {
-                let rtl = raw.bidi % 2 == 1;
-                let mut pen = 0.0;
-                let mut ink: Option<(f32, f32)> = None;
-                for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
-                    let x = if rtl { raw.x - pen - w } else { raw.x + pen };
-                    pen += w;
-                    if raw.sign || i < blank {
-                        ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
-                    }
-                }
-                ink
-            };
-            let indices: Box<[u32]> = match pieces {
-                Some(pieces) => raw.indices.iter().map(|&i| from_cut(pieces, i)).collect(),
-                None => raw.indices.into(),
-            };
-            runs.push((
-                line,
-                Run {
-                    font,
-                    x: raw.x,
-                    baseline: top + ascent,
-                    bidi: raw.bidi,
-                    glyphs: raw.glyphs.into(),
-                    advances: raw.advances.into(),
-                    offsets: raw.offsets.into(),
-                    indices,
-                    layers,
-                    sign: raw.sign,
-                },
-                ink,
-            ));
-        }
-        runs.sort_by_key(|(line, _, _)| *line);
-        let mut out = WinLayout {
-            attachments: vec![None; p.attachments.len()],
-            ..WinLayout::default()
-        };
-        let mut objects = vec![None; p.attachments.len()];
-        for &(n, x, oy) in &recording.objects {
-            let Some(a) = p.attachments.get(n) else {
-                continue;
-            };
-            // The placeholder stands on DirectWrite's baseline (its
-            // `GetMetrics`); the lines are stacked from their boxes.
-            let line = line_of(oy + a.height);
-            if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
-                out.attachments[n] = Some((x, top + ascent - a.top));
-                out.inline.push(Inline {
-                    index: a.index,
-                    x,
-                    width: a.width,
-                });
-                objects[n] = Some((line, x));
-            }
-        }
-        let mut runs = runs.into_iter().peekable();
-        for (k, &(start, end, top, ascent, descent)) in tops.iter().enumerate() {
-            let first = out.runs.len();
-            let mut left = f32::INFINITY;
-            let mut right = f32::NEG_INFINITY;
-            let mut em = 0.0f32;
-            let mut cap_x = None;
-            while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
-                if let Some((a, b)) = ink {
-                    left = left.min(a);
-                    right = right.max(b);
-                }
-                if run.font.size > em {
-                    em = run.font.size;
-                    cap_x = Some(run.font.cap_x);
-                }
-                out.runs.push(run);
-            }
-            for (i, o) in objects.iter().enumerate() {
-                if let Some((line, x)) = o
-                    && *line == k
-                {
-                    let w = p.attachments.get(i).map_or(0.0, |a| a.width);
-                    left = left.min(*x);
-                    right = right.max(*x + w);
-                }
-            }
-            if left > right {
-                let (mut px, mut py) = (0.0, 0.0);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                // SAFETY: a COM call with local out values.
-                let _ =
-                    unsafe { layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m) };
-                (left, right) = (px, px);
-            }
-            let (cap_height, x_height) =
-                cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
-            out.lines.push(Line {
-                info: TextLine {
-                    text: String::new(),
-                    start,
-                    end,
-                    x: Points(left),
-                    y: Points(top),
-                    width: Points(right - left),
-                    height: Points(ascent + descent),
-                    ascender: Points(ascent),
-                    descender: Points(descent),
-                    cap_height: Points(cap_height),
-                    x_height: Points(x_height),
-                },
-                runs: first..out.runs.len(),
-            });
-        }
-        TextLayout(Arc::new(out))
+        self.layout_inner(p, size, true)
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
@@ -4812,5 +4899,41 @@ mod tests {
             assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
             assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
         }
+    }
+
+    #[test]
+    fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
+        let engine = engine();
+        let t = text(&[(
+            "Lazy DirectWrite state should not sit on resting text nodes",
+            plain(14.0),
+        )]);
+        let prepared = engine.prepare(&t);
+        assert!(
+            !prepared.has_dwrite(),
+            "prepare must not eagerly allocate DirectWrite layout"
+        );
+        let size = engine.measure(&prepared, Some(px(160.0)));
+        assert!(
+            prepared.has_dwrite(),
+            "measure populates DirectWrite state for subsequent baseline/layout"
+        );
+        assert!(engine.first_baseline(&prepared, size.width).is_some());
+        assert!(
+            prepared.has_dwrite(),
+            "first_baseline keeps DirectWrite state alive for layout"
+        );
+        let first = engine.layout(&prepared, size);
+        assert!(
+            !prepared.has_dwrite(),
+            "layout must release DirectWrite COM state once glyph runs are recorded"
+        );
+        assert!(prepared.lines.borrow().capacity() == 0);
+        // Re-measuring and laying out at a new width rebuilds cleanly and releases again.
+        let wider = engine.measure(&prepared, Some(px(320.0)));
+        assert!(prepared.has_dwrite());
+        let second = engine.layout(&prepared, wider);
+        assert!(!prepared.has_dwrite());
+        assert!(engine.lines(&first).len() >= engine.lines(&second).len());
     }
 }

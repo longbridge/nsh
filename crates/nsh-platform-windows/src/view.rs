@@ -92,6 +92,17 @@ pub(crate) trait Hosted {
         let _ = rect;
     }
 
+    /// As [`Hosted::placed`], qualified by the window `owner` whose frame
+    /// issued the placement update so a late `None` from an old window cannot
+    /// hide a native child already adopted by a new window.
+    fn placed_in(
+        &self,
+        _owner: windows::Win32::Foundation::HWND,
+        rect: Option<windows::Win32::Foundation::RECT>,
+    ) {
+        self.placed(rect);
+    }
+
     /// True for an item whose content the system composes itself (a web
     /// view's page): the frame's drawing splits there, and what is drawn
     /// after it goes on a layer above it ([`crate::compose`]).
@@ -124,6 +135,14 @@ pub(crate) trait Hosted {
     /// scroll views around it get it).
     fn wheel(&self, x: f32, y: f32, event: &crate::input::WheelEvent) -> bool {
         let _ = (x, y, event);
+        false
+    }
+
+    /// True when the item paints exclusively within its hosted rectangle (and
+    /// owns no child HWND or composed visual that needs placement updates
+    /// while out of sight): off-screen culling, partial-damage skipping, and
+    /// [`crate::render::drawn_area`] can treat it like ordinary view content.
+    fn clips_to_bounds(&self) -> bool {
         false
     }
 }
@@ -225,6 +244,12 @@ impl ViewState {
     pub(crate) fn opacity(&self) -> f32 {
         let live = self.live.as_ref().map_or(1.0, |l| l.opacity());
         self.anim.opacity.unwrap_or(self.style.opacity) * self.fade * live
+    }
+
+    /// True when any hosted item on this view may paint outside its hosted
+    /// rectangle or requires placement updates even when clipped/off-screen.
+    pub(crate) fn has_unclipped_natives(&self) -> bool {
+        self.natives.iter().any(|n| !n.item.clips_to_bounds())
     }
 
     /// Its borders, with an animated color.
@@ -356,8 +381,9 @@ impl ViewState {
 /// Called with the view of the tree that changed: the root's surface draws
 /// it again ([`crate::surface::Surface::invalidate_view`]). With a
 /// rectangle, only that part of it changed, in its own coordinates (a
-/// canvas's animated values): the surface draws only there.
-pub(crate) type Invalidate = Rc<dyn Fn(&NshView, Option<Bounds<Points>>)>;
+/// canvas's animated values): the surface draws only there. `None` asks to
+/// redraw the whole window.
+pub(crate) type Invalidate = Rc<dyn Fn(Option<&NshView>, Option<Bounds<Points>>)>;
 
 /// A rectangle in the window's DIPs (points).
 pub(crate) type WindowRect = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -368,8 +394,8 @@ struct Node {
     children: RefCell<Vec<NshView>>,
     /// Set on a surface's root only.
     invalidate: RefCell<Option<Invalidate>>,
-    /// It is on its surface's list of changed views.
-    queued: Cell<bool>,
+    /// The window root id whose dirty queue currently holds this view, if any.
+    queued_in: Cell<Option<NodeId>>,
     /// Where the window's last frame painted it (not its children), clipped
     /// to what was visible: the area to draw again when it changes.
     painted: Cell<Option<WindowRect>>,
@@ -456,7 +482,7 @@ impl NshView {
             parent: RefCell::new(Weak::new()),
             children: RefCell::new(Vec::new()),
             invalidate: RefCell::new(None),
-            queued: Cell::new(false),
+            queued_in: Cell::new(None),
             painted: Cell::new(None),
             painted_below: Cell::new(false),
             changes: Cell::new(0),
@@ -525,12 +551,13 @@ impl NshView {
                 None => break,
             }
         }
-        if self.0.queued.get() {
+        let root_id = node.state.borrow().id;
+        if self.0.queued_in.get() == Some(root_id) {
             return;
         }
         let invalidate = node.invalidate.borrow().clone();
         if let Some(f) = invalidate {
-            f(self, rect);
+            f(Some(self), rect);
         }
     }
 
@@ -550,12 +577,13 @@ impl NshView {
                 None => break,
             }
         }
-        if self.0.queued.get() {
+        let root_id = node.state.borrow().id;
+        if self.0.queued_in.get() == Some(root_id) {
             return;
         }
         let invalidate = node.invalidate.borrow().clone();
         if let Some(f) = invalidate {
-            f(self, None);
+            f(Some(self), None);
         }
     }
 
@@ -565,16 +593,24 @@ impl NshView {
         self.0.changes.get()
     }
 
-    /// Whether it is on its surface's list of changed views; set by the
-    /// surface, which clears it when it draws.
-    pub(crate) fn set_queued(&self, queued: bool) {
-        self.0.queued.set(queued);
+    /// Records which window root's dirty queue holds this view (`None`: none).
+    pub(crate) fn set_queued_in(&self, root: Option<NodeId>) {
+        self.0.queued_in.set(root);
     }
 
-    /// Whether it is on its surface's list of changed views
-    /// ([`Self::set_queued`]): a full redraw of it is coming.
-    pub(crate) fn is_queued(&self) -> bool {
-        self.0.queued.get()
+    /// The window root id whose dirty queue holds this view, if any.
+    pub(crate) fn queued_in(&self) -> Option<NodeId> {
+        self.0.queued_in.get()
+    }
+
+    /// Whether it is queued on `root_id`'s list of changed views.
+    pub(crate) fn is_queued_in(&self, root_id: NodeId) -> bool {
+        self.0.queued_in.get() == Some(root_id)
+    }
+
+    /// The node id of the attached window root holding this view, if any.
+    pub(crate) fn attached_root_id(&self) -> Option<NodeId> {
+        self.attached_root_node().map(|n| n.state.borrow().id)
     }
 
     /// Records where the window's frame painted it.
@@ -692,10 +728,68 @@ impl NshView {
         }
     }
 
+    /// The attached root node of this view, if its tree is rooted on a window.
+    fn attached_root_node(&self) -> Option<Rc<Node>> {
+        let mut node = self.0.clone();
+        loop {
+            let parent = node.parent.borrow().upgrade();
+            match parent {
+                Some(p) => node = p,
+                None => {
+                    let attached = node.invalidate.borrow().is_some();
+                    return attached.then_some(node);
+                }
+            }
+        }
+    }
+
     /// Inserts this view into `parent`, below `before` (on top when `None`
     /// or not a child of `parent`). Detaches it from its old parent first.
     pub(crate) fn insert_before(&self, parent: &NshView, before: Option<&NshView>) {
-        self.unparent();
+        let old_root = self.attached_root_node();
+        let new_root = parent.attached_root_node();
+        let new_root_id = new_root.as_ref().map(|n| n.state.borrow().id);
+        let direct_cross_root = match (&old_root, &new_root) {
+            (Some(old), Some(new)) => !Rc::ptr_eq(old, new),
+            _ => false,
+        };
+        // Also detect separate `Remove(A)` -> `Insert(B)` moves where `self`
+        // was detached from root A (still queued in A) and is now inserted
+        // into a different root B.
+        let deferred_cross_root = !direct_cross_root
+            && new_root_id.is_some()
+            && self
+                .0
+                .queued_in
+                .get()
+                .is_some_and(|prev| Some(prev) != new_root_id);
+        if direct_cross_root {
+            // Stamp the entire former ancestor chain so any shader effect
+            // picturing its children in the old window sees the removal, then
+            // invalidate the old root whole (clearing its queue).
+            let stamp = next_change_stamp();
+            let mut ancestor = self.0.clone();
+            loop {
+                ancestor.changes.set(stamp);
+                let next = ancestor.parent.borrow().upgrade();
+                match next {
+                    Some(p) => ancestor = p,
+                    None => break,
+                }
+            }
+            if let Some(old) = &old_root
+                && let Some(f) = old.invalidate.borrow().clone()
+            {
+                f(None, None);
+            }
+            let prev_parent = self.0.parent.replace(Weak::new()).upgrade();
+            if let Some(prev_parent) = prev_parent {
+                prev_parent.children.borrow_mut().retain(|c| c != self);
+            }
+            self.0.queued_in.set(None);
+        } else {
+            self.unparent();
+        }
         *self.0.parent.borrow_mut() = Rc::downgrade(&parent.0);
         let mut children = parent.0.children.borrow_mut();
         let at = before
@@ -707,8 +801,26 @@ impl NshView {
         if self.0.painted_below.get() {
             parent.mark_painted_below();
         }
-        // Where it draws now (its parent draws nothing new of its own).
-        self.changed();
+        if direct_cross_root || deferred_cross_root {
+            if let Some(new) = &new_root {
+                let stamp = next_change_stamp();
+                let mut node = self.0.clone();
+                loop {
+                    node.changes.set(stamp);
+                    let parent = node.parent.borrow().upgrade();
+                    match parent {
+                        Some(p) => node = p,
+                        None => break,
+                    }
+                }
+                if let Some(f) = new.invalidate.borrow().clone() {
+                    f(None, None);
+                }
+            }
+        } else {
+            // Where it draws now (its parent draws nothing new of its own).
+            self.changed();
+        }
     }
 
     /// Takes this view out of its parent.
@@ -763,6 +875,33 @@ impl NshView {
             let Some(parent) = parent else {
                 drop(s);
                 return self.attached_root(&view).then_some(m);
+            };
+            let local = parent.state().child_matrix(&s);
+            drop(s);
+            m = Mat4::mul(&m, &local);
+            view = parent;
+        }
+    }
+
+    /// The transform from this view's coordinates to its owning window's
+    /// client DIPs, including the root view's own transform (matching
+    /// [`crate::render::draw_view`]), or `None` when not attached.
+    pub(crate) fn to_window(&self) -> Option<Mat4> {
+        let mut m = Mat4::new();
+        let mut view = self.clone();
+        loop {
+            let parent = view.parent_view();
+            let s = view.state();
+            let Some(parent) = parent else {
+                let root_t = s.transform();
+                drop(s);
+                if !self.attached_root(&view) {
+                    return None;
+                }
+                return Some(match root_t {
+                    Some(t) => Mat4::mul(&m, &t),
+                    None => m,
+                });
             };
             let local = parent.state().child_matrix(&s);
             drop(s);

@@ -914,6 +914,22 @@ pub(crate) fn invalidate(hwnd: HWND) {
     }
 }
 
+/// True when `hwnd` is visible and neither it nor its root window is minimized.
+pub(crate) fn is_paintable(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain window state queries on a handle.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let check = if root.is_invalid() { hwnd } else { root };
+        !IsIconic(check).as_bool()
+    }
+}
+
 /// A UI thread that runs closures posted from other threads: its
 /// message-only dispatcher window. Capture it on the UI thread where the
 /// work starts and carry it to wherever the work finishes.
@@ -1448,14 +1464,18 @@ fn handle(
             // the same frame again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             return Some(LRESULT(0));
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: paired Begin / EndPaint on this window.
             unsafe { BeginPaint(hwnd, &mut ps) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             // SAFETY: as above.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             // Handled: `DefWindowProcW` would validate the window again and
@@ -1465,17 +1485,27 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            let paintable = !minimized && is_paintable(hwnd);
             // Filled first: the frame below waits for the layout, and DWM
             // shows the window's redirection surface past the last frame
             // meanwhile, black unless filled (DWM never shows a window swap
             // chain's own background color).
-            fill_background(surface, hwnd);
+            if paintable {
+                fill_background(surface, hwnd);
+            }
             sync_size(surface, hwnd);
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
-            // Drawn now, so that the window never shows stretched or
-            // stale pixels while it is resized.
-            surface.paint();
+            if minimized {
+                surface.release_surface();
+                surface.visibility_changed();
+            } else if paintable {
+                // Drawn now, so that the window never shows stretched or
+                // stale pixels while it is resized.
+                surface.paint();
+                surface.visibility_changed();
+            }
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
@@ -1716,10 +1746,12 @@ fn handle(
             }
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
-        // Shown, hidden, minimized or restored (before default handling
-        // sends `WM_SIZE`).
-        WM_WINDOWPOSCHANGED if data.top_level => {
-            crate::window_state::report_main(surface);
+        // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
+        // have been committed, before default handling sends `WM_SIZE`).
+        WM_WINDOWPOSCHANGED => {
+            if data.top_level {
+                crate::window_state::report_main(surface);
+            }
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
         }
@@ -2497,6 +2529,12 @@ impl Ticker {
     #[cfg(test)]
     pub(crate) fn pending_for_test(&self) -> bool {
         self.shared.pending.load(Ordering::Acquire)
+    }
+
+    /// Whether the ticker is currently active (not paused), for tests.
+    #[cfg(test)]
+    pub(crate) fn running_for_test(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
     }
 
     /// No frames are wanted until [`Ticker::resume`].

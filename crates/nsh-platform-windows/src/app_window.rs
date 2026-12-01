@@ -73,6 +73,10 @@ const SHOW_WAIT_MS: u32 = 500;
 const STATE_TIMER: usize = 2;
 /// How long a window must stay put before its new bounds are reported.
 const STATE_WAIT_MS: u32 = 150;
+/// Bounded backoff timer for transient non-device-loss draw failures.
+const RETRY_TIMER: usize = 3;
+/// Maximum consecutive retries after non-device-loss draw failures.
+const MAX_DRAW_RETRIES: u8 = 3;
 
 /// A window of the app's own.
 pub(crate) struct AppWindow {
@@ -104,6 +108,19 @@ pub(crate) struct AppWindow {
     prepared_size: Cell<Option<(u32, u32)>>,
     /// A `WM_PAINT` is asked for.
     invalid: Cell<bool>,
+    /// A frame is being drawn ([`paint`]).
+    painting: Cell<bool>,
+    /// A paint was requested while a frame was drawn: posted as `WM_NSH_PAINT`
+    /// once the current frame finishes.
+    repaint: Cell<bool>,
+    /// A surface release was requested while `painting` was active and must
+    /// run transactionally once the frame finishes.
+    pending_release: Cell<bool>,
+    /// A resize arrived synchronously while a draw was active on this thread
+    /// and must be applied once the outer draw exits.
+    pending_resize: Cell<bool>,
+    /// Consecutive transient draw failures awaiting bounded retry.
+    draw_retries: Cell<u8>,
     /// What changed since its last frame: the next frame draws only that.
     damage: crate::surface::Damage,
     /// It was sized and placed as the app opened it ([`place`]): until
@@ -151,6 +168,96 @@ pub(crate) fn hwnd_of(surface: &Surface, id: NodeId) -> Option<HWND> {
 /// Every native window the app currently has open on `surface`.
 pub(crate) fn hwnds(surface: &Surface) -> Vec<HWND> {
     surface.windows.borrow().iter().map(|w| w.hwnd).collect()
+}
+
+/// True when any app window of `surface` is currently visible and unminimized.
+pub(crate) fn any_paintable(surface: &Surface) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.iter().any(|w| crate::window::is_paintable(w.hwnd)))
+}
+
+/// True when any app window of `surface` is currently mid-frame.
+pub(crate) fn any_painting(surface: &Surface) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.iter().any(|w| w.painting.get()))
+}
+
+/// Releases swap chains of opened app windows that are currently hidden or
+/// minimized, and schedules a repaint for opened paintable windows whose swap
+/// chain was dropped while hidden.
+pub(crate) fn sync_visibility(surface: &Surface) {
+    let Ok(windows) = surface.windows.try_borrow() else {
+        return;
+    };
+    let mut to_release = Vec::new();
+    let mut to_invalidate = Vec::new();
+    for w in windows.iter() {
+        if !w.opened.get() {
+            continue;
+        }
+        let paintable = crate::window::is_paintable(w.hwnd);
+        let may_have_swap = w.painting.get() || w.swap.try_borrow().map_or(true, |s| s.is_some());
+        if !paintable && may_have_swap {
+            to_release.push(w.clone());
+        } else if paintable && !may_have_swap {
+            to_invalidate.push(w.clone());
+        }
+    }
+    drop(windows);
+    for window in to_release {
+        release_surface(&window);
+    }
+    for window in to_invalidate {
+        invalidate(&window);
+    }
+}
+
+/// Drops `window`'s swap chain and detaches its composition surfaces while it
+/// is hidden or minimized. Defers transactionally when a frame currently owns
+/// the swap chain.
+fn release_surface(window: &AppWindow) {
+    if window.painting.get() {
+        window.pending_release.set(true);
+        return;
+    }
+    let Ok(mut swap) = window.swap.try_borrow_mut() else {
+        window.pending_release.set(true);
+        return;
+    };
+    swap.take();
+    drop(swap);
+    if let Some(c) = window.composition.as_ref() {
+        c.release_surfaces();
+    }
+    if let Some(web) = window.web.borrow().upgrade() {
+        web.release_surfaces();
+    }
+    window.damage.whole();
+    window.invalid.set(false);
+    window.repaint.set(false);
+    window.draw_retries.set(0);
+    // SAFETY: clears any pending draw-retry timer on this live window.
+    let _ = unsafe { KillTimer(Some(window.hwnd), RETRY_TIMER) };
+}
+
+/// Applies resizes that arrived synchronously while a draw was active on this
+/// UI thread.
+pub(crate) fn flush_pending_resizes(surface: &Rc<Surface>) {
+    let pending: Vec<Rc<AppWindow>> = match surface.windows.try_borrow() {
+        Ok(windows) => windows
+            .iter()
+            .filter(|w| w.pending_resize.replace(false))
+            .cloned()
+            .collect(),
+        Err(_) => return,
+    };
+    for window in pending {
+        resized(surface, &window);
+    }
 }
 
 /// The app window with the keyboard focus (the host is not one): what test
@@ -323,6 +430,10 @@ pub(crate) fn command(
                 release_owner(surface, &window);
                 // SAFETY: a plain call on the window, alive while listed.
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                if window.opened.get() {
+                    release_surface(&window);
+                }
+                surface.visibility_changed();
             }
             WindowRequest::Show | WindowRequest::Focus => {
                 window.closed.set(false);
@@ -413,7 +524,12 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         scale: Cell::new(1.0),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
-        damage: Default::default(),
+        painting: Cell::new(false),
+        repaint: Cell::new(false),
+        pending_release: Cell::new(false),
+        pending_resize: Cell::new(false),
+        draw_retries: Cell::new(0),
+        damage: crate::surface::Damage::new_full(id),
         positioned: Cell::new(false),
         reported: Cell::new(None),
         opened: Cell::new(false),
@@ -424,11 +540,11 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     let weak = Rc::downgrade(&window);
     view.set_invalidate(Rc::new(move |view, rect| {
         if let Some(window) = weak.upgrade() {
-            match rect {
-                Some(rect) => window.damage.view_rect(view, rect),
-                None => window.damage.view(view),
+            match (view, rect) {
+                (Some(view), Some(rect)) => invalidate_view_rect(&window, view, rect),
+                (Some(view), None) => invalidate_view(&window, view),
+                (None, _) => invalidate(&window),
             }
-            request_paint(&window);
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
@@ -595,6 +711,18 @@ fn invalidate(window: &AppWindow) {
     request_paint(window);
 }
 
+/// Asks for `view` and its subtree in `window` to be drawn again.
+fn invalidate_view(window: &AppWindow, view: &NshView) {
+    window.damage.view(view);
+    request_paint(window);
+}
+
+/// Asks for `rect` of `view` in `window` to be drawn again.
+fn invalidate_view_rect(window: &AppWindow, view: &NshView, rect: Bounds<Points>) {
+    window.damage.view_rect(view, rect);
+    request_paint(window);
+}
+
 /// Asks for `area` (DIPs) of the window of the app's own `hwnd` to be drawn
 /// again: what is drawn there besides its views (its caption buttons).
 /// False when `hwnd` is not one.
@@ -616,6 +744,13 @@ pub(crate) fn invalidate_area(
 
 /// Asks for a `WM_PAINT` of `window`, which draws what changed.
 fn request_paint(window: &AppWindow) {
+    if window.painting.get() {
+        window.repaint.set(true);
+        return;
+    }
+    if !crate::window::is_paintable(window.hwnd) {
+        return;
+    }
     if !window.invalid.replace(true) {
         crate::window::invalidate(window.hwnd);
     }
@@ -702,6 +837,12 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
     if !window.positioned.get() {
         return;
     }
+    // Never mutate the view tree or drain batches synchronously while a draw
+    // holds view-tree borrows on this thread; defer until the frame exits.
+    if crate::render::is_drawing() {
+        window.pending_resize.set(true);
+        return;
+    }
     let scale = crate::window::dpi(window.hwnd) as f32 / 96.0;
     window.pixels.set(pixels);
     window.scale.set(scale);
@@ -733,6 +874,9 @@ fn resize_to(surface: &Rc<Surface>, window: &AppWindow, pixels: (u32, u32)) {
 
 /// Prepare the newly exposed pixels before the window bounds grow.
 pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
+    if crate::render::is_drawing() {
+        return;
+    }
     let Some(window) = get(surface, id) else {
         return;
     };
@@ -764,18 +908,42 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
 
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
+    if window.painting.get() {
+        window.damage.whole();
+        window.repaint.set(true);
+        return;
+    }
+    // Serialize onscreen frames across all windows on the UI thread so another
+    // window's synchronous callback cannot interrupt the shared Direct2D
+    // context mid-draw.
+    if crate::render::is_drawing() {
+        window.damage.whole();
+        if crate::window::is_paintable(window.hwnd) && !window.invalid.replace(true) {
+            // SAFETY: a plain call on a live window of this thread.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(window.hwnd),
+                    crate::window::WM_NSH_PAINT,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        }
+        return;
+    }
     window.invalid.set(false);
+    window.painting.set(true);
     let web = window.web.borrow().upgrade();
     // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
     // `invalid` stays set (no second `WM_PAINT` meanwhile).
-    let deferred = crate::render::window_frame(
+    let outcome = crate::render::window_frame(
         surface,
         crate::render::WindowFrame {
             root: &window.view,
             hwnd: window.hwnd,
             base: window.composition.as_deref(),
             composition: web.as_deref(),
-            swap: &mut window.swap.borrow_mut(),
+            swap: &window.swap,
             target_scale: &window.target_scale,
             size: window.pixels.get(),
             scale: window.scale.get(),
@@ -784,8 +952,58 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
             damage: &window.damage,
         },
     );
-    if deferred {
-        window.invalid.set(true);
+    window.painting.set(false);
+    surface.flush_after_draw();
+    if window.pending_release.replace(false) && !crate::window::is_paintable(window.hwnd) {
+        release_surface(window);
+        surface.visibility_changed();
+        return;
+    }
+    match outcome {
+        crate::render::FrameResult::Deferred => {
+            window.invalid.set(true);
+        }
+        crate::render::FrameResult::RetryFull => {
+            window.repaint.set(false);
+            if crate::window::is_paintable(window.hwnd) {
+                let attempt = window.draw_retries.get();
+                if attempt < MAX_DRAW_RETRIES {
+                    window.draw_retries.set(attempt + 1);
+                    if attempt == 0 {
+                        window.invalid.set(true);
+                        // SAFETY: a plain call on a live window of this thread.
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(window.hwnd),
+                                crate::window::WM_NSH_PAINT,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    } else {
+                        // Bounded backoff for repeated transient errors.
+                        let delay = 50 * u32::from(attempt);
+                        // SAFETY: a timer on a live window of this thread.
+                        unsafe { SetTimer(Some(window.hwnd), RETRY_TIMER, delay, None) };
+                    }
+                }
+            }
+        }
+        crate::render::FrameResult::Done => {
+            window.draw_retries.set(0);
+            if window.repaint.replace(false) && crate::window::is_paintable(window.hwnd) {
+                window.invalid.set(true);
+                // SAFETY: a plain call on a live window of this thread.
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(window.hwnd),
+                        crate::window::WM_NSH_PAINT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                };
+            }
+        }
     }
 }
 
@@ -982,7 +1200,9 @@ pub(crate) fn handle(
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: paired Begin / EndPaint on this window.
             unsafe { BeginPaint(hwnd, &mut ps) };
-            if let Some(window) = &window {
+            if let Some(window) = &window
+                && crate::window::is_paintable(hwnd)
+            {
                 paint(surface, window);
             }
             // SAFETY: as above.
@@ -994,7 +1214,9 @@ pub(crate) fn handle(
             // again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
-            if let Some(window) = &window {
+            if let Some(window) = &window
+                && crate::window::is_paintable(hwnd)
+            {
                 paint(surface, window);
             }
             Some(Some(LRESULT(0)))
@@ -1016,19 +1238,31 @@ pub(crate) fn handle(
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if let Some(window) = &window {
+                let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+                let paintable = !minimized && crate::window::is_paintable(hwnd);
                 let pixels = client_pixels(hwnd);
-                if window.prepared_size.take() == Some(pixels)
+                if paintable
+                    && window.prepared_size.take() == Some(pixels)
                     && window.scale.get() == crate::window::dpi(hwnd) as f32 / 96.0
                 {
+                    surface.visibility_changed();
                     return Some(Some(LRESULT(0)));
                 }
                 // What DWM shows past the last frame meanwhile, as the main
                 // window's.
-                fill_background(surface, id, hwnd);
+                if paintable {
+                    fill_background(surface, id, hwnd);
+                }
                 resize_to(surface, window, pixels);
-                // Drawn now, so that it never shows stretched or stale
-                // pixels while it is resized.
-                paint(surface, window);
+                if minimized {
+                    release_surface(window);
+                    surface.visibility_changed();
+                } else if paintable {
+                    // Drawn now, so that it never shows stretched or stale
+                    // pixels while it is resized.
+                    paint(surface, window);
+                    surface.visibility_changed();
+                }
             }
             Some(Some(LRESULT(0)))
         }
@@ -1075,6 +1309,11 @@ pub(crate) fn handle(
                 match wparam.0 {
                     SHOW_TIMER => first_show(surface, window),
                     STATE_TIMER => report_now(surface, window),
+                    RETRY_TIMER => {
+                        // SAFETY: clears this one-shot backoff timer.
+                        let _ = unsafe { KillTimer(Some(window.hwnd), RETRY_TIMER) };
+                        invalidate(window);
+                    }
                     _ => return Some(None),
                 }
             }
@@ -1192,7 +1431,7 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     crate::native::window_closing(surface, window.hwnd);
     window.placed.borrow_mut().clear();
     window.composed.borrow_mut().clear();
-    window.swap.borrow_mut().take();
+    release_surface(window);
     crate::file_drop::window_closing(surface, window.hwnd);
     crate::box_none::forget(window.hwnd);
     // SAFETY: plain calls on a window of this thread, if it is still there
@@ -1253,7 +1492,12 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
-            damage: Default::default(),
+            painting: Cell::new(false),
+            repaint: Cell::new(false),
+            pending_release: Cell::new(false),
+            pending_resize: Cell::new(false),
+            draw_retries: Cell::new(0),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             opened: Cell::new(false),
@@ -1336,7 +1580,12 @@ mod tests {
                 scale: Cell::new(1.0),
                 prepared_size: Cell::new(None),
                 invalid: Cell::new(false),
-                damage: Default::default(),
+                painting: Cell::new(false),
+                repaint: Cell::new(false),
+                pending_release: Cell::new(false),
+                pending_resize: Cell::new(false),
+                draw_retries: Cell::new(0),
+                damage: crate::surface::Damage::new_full(id),
                 positioned: Cell::new(true),
                 reported: Cell::new(None),
                 opened: Cell::new(false),
@@ -1557,7 +1806,12 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
-            damage: Default::default(),
+            painting: Cell::new(false),
+            repaint: Cell::new(false),
+            pending_release: Cell::new(false),
+            pending_resize: Cell::new(false),
+            draw_retries: Cell::new(0),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             opened: Cell::new(false),
@@ -1610,7 +1864,12 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
-            damage: Default::default(),
+            painting: Cell::new(false),
+            repaint: Cell::new(false),
+            pending_release: Cell::new(false),
+            pending_resize: Cell::new(false),
+            draw_retries: Cell::new(0),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             opened: Cell::new(false),

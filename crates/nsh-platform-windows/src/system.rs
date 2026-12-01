@@ -379,6 +379,25 @@ pub(crate) fn lifecycle_changed(surface: &Surface) {
     let mut env: Environment = surface.environment.get();
     env.lifecycle = lifecycle(surface, env.lifecycle);
     surface.set_environment(env);
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        surface.visibility_changed();
+    }
+}
+
+/// Whether any window of `surface` is currently shown on screen (visible, not
+/// minimized, not cloaked on another virtual desktop) and the session/display
+/// can be seen.
+pub(crate) fn is_shown(surface: &Surface) -> bool {
+    let hwnd = surface.hwnd();
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let shown = window_shown(hwnd)
+        || crate::app_window::hwnds(surface)
+            .into_iter()
+            .any(window_shown);
+    let seen = surface.testing() || cfg!(test) || crate::presence::screen_seen();
+    shown && seen
 }
 
 /// The system woke from sleep: `surface` counts it (`wakeCount()`).
@@ -411,12 +430,18 @@ fn lifecycle(surface: &Surface, current: Lifecycle) -> Lifecycle {
     })
 }
 
-/// Whether `window` is on screen: visible, not minimized, and not cloaked
-/// by the shell (on another virtual desktop).
-fn window_shown(window: HWND) -> bool {
+/// Whether `window` is on screen: visible (including embedded child visibility),
+/// its top-level root neither minimized nor cloaked by the shell (on another
+/// virtual desktop).
+pub(crate) fn window_shown(window: HWND) -> bool {
     // SAFETY: plain calls on a window handle.
-    (unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() })
-        && !crate::presence::cloaked(window)
+    unsafe {
+        if !IsWindowVisible(window).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(window, GA_ROOT);
+        !IsIconic(root).as_bool() && !crate::presence::cloaked(root)
+    }
 }
 
 /// The app's state with its window `shown` (not minimized, hidden or on

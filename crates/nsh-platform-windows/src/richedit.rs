@@ -47,7 +47,7 @@ use windows::{
             Controls::RichEdit::{
                 CHARFORMAT2W, CHARFORMATW, CHARRANGE, EM_EXGETSEL, EM_GETSCROLLPOS,
                 EM_SETSCROLLPOS, ITextServices2, PARAFORMAT, PARAFORMAT2, TXTBACK_TRANSPARENT,
-                TXTBACKSTYLE, TXTBIT_RICHTEXT, TXTVIEW_ACTIVE,
+                TXTBACKSTYLE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_RICHTEXT, TXTVIEW_ACTIVE,
             },
             Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
             WindowsAndMessaging::{HCURSOR, KillTimer, SetTimer, WM_TIMER},
@@ -220,6 +220,11 @@ struct Host {
     /// paint would be lost (`EndPaint` validates the window) and would
     /// leave the surface waiting for a paint that never comes.
     drawing: Cell<bool>,
+    /// True when the control's rendered pixels (text, selection, formatting,
+    /// scroll, size, or focus) may have changed since the last recording.
+    visual_dirty: Cell<bool>,
+    /// Cached `text_units().is_empty()`, cleared when text may have changed.
+    text_empty: Cell<Option<bool>>,
     /// Asks the field to draw again.
     invalidate: Box<dyn Fn()>,
     /// Called after a timer's message, which may have changed the
@@ -270,6 +275,8 @@ impl Editor {
             notes: Cell::new(Notes::default()),
             services: Cell::new(std::ptr::null_mut()),
             drawing: Cell::new(false),
+            visual_dirty: Cell::new(true),
+            text_empty: Cell::new(Some(true)),
             invalidate,
             after_timer,
         }));
@@ -337,9 +344,47 @@ impl Editor {
         };
         let mask = changes | (old ^ new);
         if mask != 0 {
+            if (mask & !TXTBIT_CLIENTRECTCHANGE) != 0 {
+                self.host().visual_dirty.set(true);
+            }
             // SAFETY: a plain call; the services read the props again.
             let _ = unsafe { self.services.OnTxPropertyBitsChange(mask, new | changes) };
         }
+    }
+
+    /// True when the control's rendered content needs re-recording.
+    pub(crate) fn is_visual_dirty(&self) -> bool {
+        self.host().visual_dirty.get()
+    }
+
+    /// Marks the control's rendered content dirty so the next draw re-records it.
+    pub(crate) fn mark_visual_dirty(&self) {
+        self.host().visual_dirty.set(true);
+    }
+
+    /// Clears the visual-dirty flag after a successful recording.
+    pub(crate) fn clear_visual_dirty(&self) {
+        self.host().visual_dirty.set(false);
+    }
+
+    /// Marks the cached emptiness unknown (e.g. after editing notifications).
+    pub(crate) fn invalidate_empty(&self) {
+        self.host().text_empty.set(None);
+    }
+
+    /// Whether the control currently holds no text (cached across frames).
+    /// Returns `false` without caching when RichEdit cannot answer so a failed
+    /// COM query never causes a non-empty field to display its placeholder.
+    pub(crate) fn is_empty(&self) -> bool {
+        if let Some(empty) = self.host().text_empty.get() {
+            return empty;
+        }
+        let Some(units) = try_text_of(&self.services, self.host().props.borrow().bits) else {
+            return false;
+        };
+        let empty = units.is_empty();
+        self.host().text_empty.set(Some(empty));
+        empty
     }
 
     /// Sends the services a message: its result, and whether they handled
@@ -397,16 +442,34 @@ impl Editor {
         self.host().caret.get()
     }
 
+    /// The text (plain, lines broken by `\r`, as the services keep it), or
+    /// `None` if `TxGetText` fails.
+    pub(crate) fn try_text_units(&self) -> Option<Vec<u16>> {
+        try_text_of(&self.services, self.host().props.borrow().bits)
+    }
+
     /// The text (plain, lines broken by `\r`, as the services keep it).
     pub(crate) fn text_units(&self) -> Vec<u16> {
-        text_of(&self.services, self.host().props.borrow().bits)
+        self.try_text_units().unwrap_or_default()
+    }
+
+    /// Replaces the text (no undo, no notification but `EN_CHANGE`), returning
+    /// `true` iff `TxSetText` succeeded.
+    pub(crate) fn try_set_text(&self, text: &str) -> bool {
+        self.host().visual_dirty.set(true);
+        self.host().text_empty.set(None);
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated string that outlives the call.
+        let ok = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) }.is_ok();
+        if ok {
+            self.host().text_empty.set(Some(text.is_empty()));
+        }
+        ok
     }
 
     /// Replaces the text (no undo, no notification but `EN_CHANGE`).
     pub(crate) fn set_text(&self, text: &str) {
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        // SAFETY: a NUL-terminated string that outlives the call.
-        let _ = unsafe { self.services.TxSetText(PCWSTR(wide.as_ptr())) };
+        let _ = self.try_set_text(text);
     }
 
     /// The selection, in UTF-16 units (start ≤ end), within the text: rich
@@ -640,6 +703,7 @@ impl Editor {
     /// The services gained or lost the focus (UI activation and the
     /// focus message, as a window would get them).
     pub(crate) fn set_focus(&self, focused: bool) {
+        self.host().visual_dirty.set(true);
         // SAFETY: plain calls.
         unsafe {
             if focused {
@@ -888,6 +952,7 @@ unsafe extern "system" fn tx_set_scroll_pos(this: This, _: i32, _: i32, _: BOOL)
     // The text scrolled: drawn again (and the field reports it).
     // SAFETY: a live host.
     let host = unsafe { host(this) };
+    host.visual_dirty.set(true);
     if !host.drawing.get() {
         (host.invalidate)();
     }
@@ -898,6 +963,7 @@ unsafe extern "system" fn tx_invalidate_rect(this: This, _: *const RECT, _: BOOL
     // SAFETY: a live host.
     let host = unsafe { host(this) };
     if !host.drawing.get() {
+        host.visual_dirty.set(true);
         (host.invalidate)();
     }
 }
@@ -906,6 +972,7 @@ unsafe extern "system" fn tx_view_change(this: This, _: BOOL) {
     // SAFETY: a live host.
     let host = unsafe { host(this) };
     if !host.drawing.get() {
+        host.visual_dirty.set(true);
         (host.invalidate)();
     }
 }
@@ -927,7 +994,9 @@ unsafe extern "system" fn tx_show_caret(this: This, show: BOOL) -> BOOL {
     if c.shown != show.as_bool() {
         c.shown = show.as_bool();
         host.caret.set(c);
-        (host.invalidate)();
+        if !host.drawing.get() {
+            (host.invalidate)();
+        }
     }
     BOOL(1)
 }
@@ -940,7 +1009,9 @@ unsafe extern "system" fn tx_set_caret_pos(this: This, x: i32, y: i32) -> BOOL {
         c.x = x;
         c.y = y;
         host.caret.set(c);
-        (host.invalidate)();
+        if !host.drawing.get() {
+            (host.invalidate)();
+        }
     }
     BOOL(1)
 }
@@ -1042,7 +1113,11 @@ unsafe extern "system" fn tx_scroll_window_ex(
     _: u32,
 ) {
     // SAFETY: a live host.
-    unsafe { (host(this).invalidate)() }
+    let host = unsafe { host(this) };
+    host.visual_dirty.set(true);
+    if !host.drawing.get() {
+        (host.invalidate)();
+    }
 }
 
 unsafe extern "system" fn tx_set_capture(_: This, _: BOOL) {
@@ -1129,16 +1204,20 @@ unsafe extern "system" fn tx_get_back_style(_: This, style: *mut TXTBACKSTYLE) -
 
 /// The text of `services`, whose host's property bits are `bits`: rich
 /// text always ends with a paragraph mark of its own, which is not the
-/// field's text and is left out.
-fn text_of(services: &ITextServices2, bits: u32) -> Vec<u16> {
+/// field's text and is left out. Returns `None` when `TxGetText` fails.
+fn try_text_of(services: &ITextServices2, bits: u32) -> Option<Vec<u16>> {
     let mut bstr = windows::core::BSTR::new();
     // SAFETY: an out BSTR we own.
-    let _ = unsafe { services.TxGetText(&mut bstr) };
+    unsafe { services.TxGetText(&mut bstr) }.ok()?;
     let mut units = bstr.to_vec();
     if bits & TXTBIT_RICHTEXT != 0 && units.last() == Some(&u16::from(b'\r')) {
         units.pop();
     }
-    units
+    Some(units)
+}
+
+fn text_of(services: &ITextServices2, bits: u32) -> Vec<u16> {
+    try_text_of(services, bits).unwrap_or_default()
 }
 
 unsafe extern "system" fn tx_get_max_length(this: This, out: *mut u32) -> HRESULT {
@@ -1189,9 +1268,18 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
     let host = unsafe { host(this) };
     let mut notes = host.notes.get();
     match code {
-        EN_CHANGE => notes.changed = true,
-        EN_SELCHANGE => notes.selection = true,
+        EN_CHANGE => {
+            notes.changed = true;
+            host.visual_dirty.set(true);
+            host.text_empty.set(None);
+        }
+        EN_SELCHANGE => {
+            notes.selection = true;
+            host.visual_dirty.set(true);
+        }
         EN_STARTCOMPOSITION => {
+            host.visual_dirty.set(true);
+            host.text_empty.set(None);
             let services = host.services.get();
             if !services.is_null() {
                 // SAFETY: queries the services answer from a notification
@@ -1213,6 +1301,8 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
             }
         }
         EN_ENDCOMPOSITION => {
+            host.visual_dirty.set(true);
+            host.text_empty.set(None);
             // A composition that started since the field last looked ended
             // unseen: its commit stays in the text as a plain edit.
             if notes.composition_start.take().is_none() {

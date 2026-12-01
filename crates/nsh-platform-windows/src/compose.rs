@@ -457,6 +457,31 @@ impl Composition {
             let _ = unsafe { layer.visual.SetContent(None) };
         }
     }
+
+    /// Detaches the base swap chain and drops layer swap chains (e.g. while a
+    /// window is hidden or minimized) so DWM and DXGI release their back
+    /// buffers until the window paints again.
+    pub(crate) fn release_surfaces(&self) {
+        let mut changed = false;
+        if let Some(base) = self.base.borrow().as_ref() {
+            // SAFETY: a plain call on a live visual.
+            let _ = unsafe { base.SetContent(None) };
+            changed = true;
+        }
+        for layer in self.layers.borrow_mut().iter_mut() {
+            let had_target = layer.target.take().is_some();
+            let had_swap = layer.swap.take().is_some();
+            if had_target || had_swap {
+                // SAFETY: a plain call on a live visual.
+                let _ = unsafe { layer.visual.SetContent(None) };
+                changed = true;
+            }
+        }
+        if changed {
+            // SAFETY: a plain call on the live device.
+            let _ = unsafe { self.device.Commit() };
+        }
+    }
 }
 
 /// A swap chain for composition of `size` pixels, premultiplied, made with
@@ -780,5 +805,39 @@ mod tests {
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));
+    }
+
+    #[test]
+    fn release_surfaces_drops_both_layer_target_and_swap_and_restores() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let (app, c) = see_through();
+        let target = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
+        drop(target);
+        {
+            let layers = c.layers.borrow();
+            assert_eq!(layers.len(), 1);
+            assert!(layers[0].target.is_some());
+            assert!(layers[0].swap.is_some());
+        }
+        // Single release must drop BOTH target and swap (no short-circuiting
+        // `||`) so the next `layer_target` creates a fresh swap chain and
+        // reattaches it via `SetContent`.
+        c.release_surfaces();
+        {
+            let layers = c.layers.borrow();
+            assert!(layers[0].target.is_none());
+            assert!(layers[0].swap.is_none());
+        }
+        let restored = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
+        drop(restored);
+        {
+            let layers = c.layers.borrow();
+            assert!(layers[0].target.is_some());
+            assert!(layers[0].swap.is_some());
+        }
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }
