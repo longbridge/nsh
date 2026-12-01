@@ -43835,6 +43835,216 @@ fn sticky_views_in_a_horizontal_scroll_view_stick_at_their_left() {
     assert_eq!(sticky_of(&batch, 2), Some(vec![(4, 50.0, 1050.0)]));
 }
 
+/// How far a sticky range from `start` to `end` moves at `offset`.
+fn sticky_shift_at(start: f32, end: f32, offset: f32) -> f32 {
+    crate::scroll::sticky_shift(Points(offset), Points(start), Points(end)).0
+}
+
+/// A 400 pt scroll view: a 100 pt header, 1000 pt of content, and a 40 pt
+/// footer at 1100 whose style is `footer`.
+fn scroll_with_footer(c: &mut Core<FakeEngine>, footer: &[(&str, StyleValue<'_>)]) -> MountBatch {
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 100.0, &[]));
+    ops.extend(child_view(4, 2, 1000.0, &[]));
+    ops.extend(child_view(5, 2, 40.0, footer));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(c, ops);
+    c.commit().unwrap()
+}
+
+#[test]
+fn a_bottom_sticky_footer_stays_at_the_viewport_bottom() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    );
+    // Its place at 1100 is below the viewport: it is held at 360 (the
+    // viewport's end less its height), never before its containing block's
+    // start at 0.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 740.0, -360.0)]));
+    assert_eq!(1100.0 + sticky_shift_at(740.0, -360.0, 0.0), 360.0);
+    assert_eq!(1100.0 + sticky_shift_at(740.0, -360.0, 300.0), 660.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_stays_at_its_place_once_scrolled_to() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    );
+    // Scrolled to its place, and past it, it stays where it is laid out.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 740.0, -360.0)]));
+    assert_eq!(sticky_shift_at(740.0, -360.0, 740.0), 0.0);
+    assert_eq!(sticky_shift_at(740.0, -360.0, 900.0), 0.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_keeps_its_inset_from_the_viewport_bottom() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(12.0)),
+        ],
+    );
+    // The same, 12 pt above the viewport's end: 348 for a 40 pt footer.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 752.0, -348.0)]));
+    assert_eq!(1100.0 + sticky_shift_at(752.0, -348.0, 0.0), 348.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_never_leaves_its_parent() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 500.0, &[]));
+    // A 2000 pt parent at 500, its footer at 1060.
+    ops.extend(child_view(4, 2, 2000.0, &[]));
+    ops.extend(child_view(6, 4, 560.0, &[]));
+    ops.extend(child_view(
+        5,
+        4,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(7, 4, 1400.0, &[]));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // Held at the viewport's bottom, 360, it would be above its parent at
+    // 500: it stops at the parent's start.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 700.0, 140.0)]));
+    assert_eq!(1060.0 + sticky_shift_at(700.0, 140.0, 0.0), 500.0);
+}
+
+#[test]
+fn a_right_sticky_column_stays_at_the_viewport_right() {
+    let mut c = core();
+    let ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(true),
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("width", StyleValue::Number(50.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", StyleValue::Number(700.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(
+            5,
+            &[
+                ("width", StyleValue::Number(30.0)),
+                ("position", StyleValue::Str("sticky")),
+                ("right", StyleValue::Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 5,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // At 750 in a 320 pt viewport, it is held at 290 (the viewport's end
+    // less its width), never before its containing block's start at 0.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 460.0, -290.0)]));
+    assert_eq!(750.0 + sticky_shift_at(460.0, -290.0, 0.0), 290.0);
+}
+
+#[test]
+fn top_wins_over_bottom_on_a_sticky_view() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 100.0, &[]));
+    ops.extend(child_view(
+        4,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(10.0)),
+            ("bottom", StyleValue::Number(20.0)),
+        ],
+    ));
+    ops.extend(child_view(5, 2, 2000.0, &[]));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The top inset's range, as without the bottom inset.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(4, 90.0, 2090.0)]));
+}
+
 /// The animated offsets of the sticky cells sent to view `id` in `batch`.
 fn sticky_offsets_of(batch: &MountBatch, id: NodeId) -> Option<Vec<(NodeId, Option<u32>)>> {
     batch.items.iter().rev().find_map(|i| match i {

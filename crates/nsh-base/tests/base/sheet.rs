@@ -274,6 +274,104 @@ fn a_sheet_goes_once_its_motion_ends_on_a_manual_clock() {
         .unwrap();
 }
 
+/// When [`ClosingScreen`]'s sheet closes, after it opened with the app.
+const CLOSE_AT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A sheet open from the start that closes by itself at [`CLOSE_AT`]: its
+/// close needs no step, which would run its motion to the end at once.
+#[component]
+fn ClosingScreen() -> impl IntoElement {
+    let open = signal(true);
+    set_timeout(CLOSE_AT, move || open.set(false));
+    view().child(
+        sheet()
+            .open(move || Some(open.get()))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// A [`ClosingScreen`] on a manual clock, its sheet in, and the app's time
+/// when it closes.
+fn closing_app() -> (Headless, std::time::Duration) {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        clock: nsh_engine::Clock::manual(std::time::SystemTime::now()),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ClosingScreen>())
+    })
+    .unwrap();
+    let opened = app.clock().now();
+    app.first_render().unwrap();
+    assert!(app.shows("Sheet body"), "the sheet is in");
+    let elapsed = app.clock().now() - opened;
+    assert!(
+        elapsed < CLOSE_AT,
+        "it came in before it closes: {elapsed:?}"
+    );
+    (app, CLOSE_AT - elapsed)
+}
+
+/// Moves the engine's manual clock by `by` (its timers run) and applies
+/// its batches, taking no display frame: the native animations do not
+/// move, as on a platform that has not run its next frame yet.
+fn engine_time(app: &mut Headless, by: std::time::Duration) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.engine().control().advance_clock(by, move || {
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the engine moves its clock");
+    while app.next_batch(std::time::Duration::ZERO).is_some() {}
+}
+
+#[test]
+fn a_sheet_stays_until_its_slide_out_ends_when_the_platform_starts_it_late() {
+    use std::time::Duration;
+
+    const FRAME: Duration = Duration::from_micros(16_667);
+    // How long the slide-out takes, and how much later than the batch
+    // asking for it the platform's first frame of it comes.
+    const OUT: Duration = Duration::from_millis(200);
+    const LATE: Duration = Duration::from_millis(50);
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    assert!(app.shows("Sheet body"), "it slides out");
+    engine_time(&mut app, LATE);
+    // The platform's frames from here: the motion starts on the first.
+    let mut ran = Duration::ZERO;
+    app.catch_up();
+    while ran + FRAME < OUT {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+        ran += FRAME;
+        assert!(
+            app.shows("Sheet body"),
+            "still sliding out {ran:?} into its motion, {:?} after it was asked for",
+            ran + LATE
+        );
+    }
+    // Its end, reported on the frame that reaches it, takes it away.
+    for _ in 0..3 {
+        engine_time(&mut app, FRAME);
+        app.catch_up();
+    }
+    engine_time(&mut app, Duration::ZERO);
+    assert!(!app.shows("Sheet body"), "gone once its slide-out ended");
+}
+
+#[test]
+fn a_sheet_goes_even_when_the_platform_reports_no_end_for_its_slide_out() {
+    use std::time::Duration;
+
+    let (mut app, until_close) = closing_app();
+    engine_time(&mut app, until_close);
+    // No display frame ever comes: its motion neither runs nor ends.
+    engine_time(&mut app, Duration::from_millis(1000));
+    assert!(app.shows("Sheet body"), "waits for its end a while");
+    engine_time(&mut app, Duration::from_millis(1100));
+    assert!(!app.shows("Sheet body"), "and goes without one at last");
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct GrowingProps {
     swipe: bool,

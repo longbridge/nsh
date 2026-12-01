@@ -290,7 +290,8 @@ final class ScrollBox extends FrameLayout implements Node {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
             float extra = mounter.stickyOffset(stickyCells[i]);
-            float t = Math.max(0, Math.min(offset + extra - stickyStart[i], stickyEnd[i] - stickyStart[i]));
+            float travel = stickyEnd[i] - stickyStart[i];
+            float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
             if (horizontal) v.setTranslationX(t); else v.setTranslationY(t);
         }
     }

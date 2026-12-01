@@ -5616,7 +5616,18 @@ fn popups_report_their_open_change_first(environment: Environment) {
             heard.push(format!("{name} {life}"));
             let wanted = format!("Heard: {}", heard.join(", "));
             press(view);
-            let batches = until(&rx, |b| shows(b, &wanted));
+            // No platform here reports a sheet's motion end, so on touch
+            // screens its lifecycle follows the 2 s fallback cap: wait past
+            // it rather than for 500 ms of quiet.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut batches = vec![];
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                let done = shows(&batch, &wanted);
+                batches.push(batch);
+                if done {
+                    break;
+                }
+            }
             assert!(
                 batches.iter().any(|b| shows(b, &wanted)),
                 "{wanted}: {:?}",

@@ -115,7 +115,7 @@ Arbitrary CSS properties (`[mask-type:luminance]`) are not supported.
 | `hidden` | `display: "none"` |
 | `relative`, `absolute` | `position` |
 | `static` | `position: "static"`: in the flow, its insets ignored ; absolute descendants use their nearest positioned ancestor |
-| `sticky` | `position: "sticky"`: in the flow, it sticks `top` (`left` in a horizontal scroll view) within the scroll view around it while its parent is in view |
+| `sticky` | `position: "sticky"`: in the flow, it sticks `top` (`left` in a horizontal scroll view) within the scroll view around it while its parent is in view, or `bottom` (`right`) at the viewport's end while its normal place is past it |
 | `fixed` | `position: "fixed"`: an element laid out in its root view's box (the window or its modal) above that root view's children, in place while what is around it scrolls |
 | `inset-<n>`, `inset-x-<n>`, `inset-y-<n>` | `top` / `right` / `bottom` / `left` |
 | `top-<n>`, `right-<n>`, `bottom-<n>`, `left-<n>` | the matching offset |

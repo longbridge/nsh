@@ -850,6 +850,14 @@ impl MenuLabels {
         }
     }
 
+    /// The labels for a platform's language identifier (`zh-Hans`), which a
+    /// backend shows before the core sends the app's own
+    /// ([`DesktopCommand::SetMenuLabels`]). Engine plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __for_language(identifier: &str, mac: bool) -> Option<Self> {
+        crate::platform::Locale::parse(identifier).map(|locale| Self::for_locale(locale, mac))
+    }
+
     /// NSH's translated label of `role`, when available.
     pub fn role(&self, role: MenuRole) -> Option<&str> {
         self.roles.get(&role).map(String::as_str)

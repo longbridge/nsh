@@ -41,7 +41,8 @@ name: Release
 # (`nsh component`). x86_64 Windows' archive also holds the release
 # runner's link kit, and its linker is the component
 # `nsh-windows-linker.tar.gz`; Apple silicon's likewise, with
-# `nsh-macos-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
+# `nsh-macos-linker.tar.gz`, and x86_64 Linux's with
+# `nsh-linux-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
 # `nsh-embed-android.zip`. Publishing the draft runs `packages.yml` (Homebrew).
 
 on:

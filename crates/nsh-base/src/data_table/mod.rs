@@ -1,6 +1,6 @@
 //! `DataTable`: a table of rows and columns (`nsh/base`) that scrolls both
 //! ways over any number of either, selecting rows, columns or cells, with
-//! columns that resize, move, sort and stay fixed. `docs/dev/data-table.md`
+//! columns that hide, resize, move, sort and stay fixed. `docs/dev/data-table.md`
 //! has the design.
 
 mod axis;
@@ -151,6 +151,12 @@ pub struct DataTableColumn {
     /// select.
     #[prop(skip_none)]
     pub selectable: Option<bool>,
+    /// It is not shown (default false): no title, cells or width, and no
+    /// part in selection. Its `key`, width and place stay, so showing it
+    /// again restores them. Group `span`s count the columns shown, so hide
+    /// a column from its group's span too.
+    #[prop(default)]
+    pub hidden: bool,
     /// Classes of its cells, after the `cell` part's (paddings and
     /// alignment of one column, for instance).
     #[prop(skip_none)]
@@ -424,10 +430,10 @@ pub struct DataTableDump {
 /// app keeps a selection of several rows, cells or columns itself
 /// (`selectOnModifierPress`, `onRowPress`, `onColumnPress`, `cellClasses`).
 /// Columns resize, move, stay fixed at the left and sort (the app sorts:
-/// `sort`, `onSortChange`), titles can sit under group
-/// labels, and a cell or a title can be drawn by the app (`renderCell`,
-/// `renderHeaderCell`). The table supplies layout and alignment; the app
-/// styles its parts (`classes`, `styles`).
+/// `sort`, `onSortChange`), a column can be hidden (`hidden`) and titles can
+/// sit under group labels, and a cell or a title can be drawn by the app
+/// (`renderCell`, `renderHeaderCell`). The table supplies layout and
+/// alignment; the app styles its parts (`classes`, `styles`).
 #[derive(Clone, Copy, PartialEq, Props)]
 #[props(generic)]
 pub struct DataTableProps {

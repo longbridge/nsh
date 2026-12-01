@@ -94,6 +94,13 @@ pub(crate) const COMPONENTS: &[Component] = &[
         hosts: Some(&["macos-arm64"]),
     },
     Component {
+        name: "linux-linker",
+        what: "linker of the Linux runner (`nsh package --target linux`)",
+        paths: &["runtime/linux/nsh-linux-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["linux-x86_64"]),
+    },
+    Component {
         name: "gpui",
         what: "GPUI development host (`--target gpui`)",
         paths: &["runtime/gpui"],

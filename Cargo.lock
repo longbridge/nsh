@@ -3917,6 +3917,7 @@ version = "0.7.2"
 dependencies = [
  "log",
  "nsh-base",
+ "nsh-core",
  "nsh-engine",
  "nsh-platform-linux",
  "serde_json",

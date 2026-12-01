@@ -37,6 +37,8 @@ struct HarnessProps {
     annotations: Vec<DiffAnnotation>,
     /// The view's `softWrap`.
     soft_wrap: bool,
+    /// The view's `ignoreWhitespace`.
+    ignore_whitespace: bool,
     /// Use the app-provided file header.
     custom_header: bool,
     /// Draw each change's actions as `Act <index>`.
@@ -51,6 +53,7 @@ fn texts(old: &str, new: &str) -> HarnessProps {
         layout: DiffLayout::Split,
         annotations: Vec::new(),
         soft_wrap: false,
+        ignore_whitespace: false,
         custom_header: false,
         hunk_actions: false,
     }
@@ -131,6 +134,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = diff_view()
         .layout(props.layout)
         .soft_wrap(props.soft_wrap)
+        .ignore_whitespace(props.ignore_whitespace)
         .on_change(move |c: &DiffChange| {
             old.set(c.old_value.clone());
             new.set(c.new_value.clone());
@@ -451,6 +455,49 @@ fn the_ref_gives_the_hunks_and_stats() {
     app.press("id:read").unwrap();
     see(&mut app, "Stats 1 2 2");
     see(&mut app, "Hunks 2,1>2,1 14,1>14,0");
+}
+
+#[test]
+fn whitespace_only_changes_are_changes_by_default() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(texts(old, new));
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 2 2 1");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_whitespace_only_changes_unchanged() {
+    let old = "fn main() {\n  let a = 1;\n}\n";
+    let new = "fn main()   {\n\tlet a = 1;\n}\n";
+    let mut app = start(HarnessProps {
+        ignore_whitespace: true,
+        ..texts(old, new)
+    });
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
+}
+
+#[test]
+fn ignoring_whitespace_leaves_a_patch_s_whitespace_only_change_unchanged() {
+    let patch = "\
+--- a/main.rs
++++ b/main.rs
+@@ -1,2 +1,2 @@ fn main
+-fn main() {
++fn main()     {
+ }
+";
+    let mut app = start(HarnessProps {
+        patch: Some(patch.into()),
+        ignore_whitespace: true,
+        ..texts("", "")
+    });
+    // The hunk keeps its header and its lines, as context.
+    see(&mut app, "fn main");
+    see(&mut app, "fn main()     {");
+    app.press("id:read").unwrap();
+    see(&mut app, "Stats 0 0 0");
 }
 
 #[test]
