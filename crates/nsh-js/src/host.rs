@@ -2829,6 +2829,72 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.ListFormat` joins a list by its count with the language's
+    /// conjunction, disjunction or unit pattern, and reports the type and
+    /// style it resolved.
+    #[test]
+    fn formats_lists() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "ja", "tr"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = (options) => new Intl.ListFormat("en", options);
+            report(JSON.stringify(en().format([])));
+            report(en().format(["apples"]));
+            report(en().format(["apples", "oranges"]));
+            report(en().format(["apples", "oranges", "pears"]));
+            report([
+              en({{ type: "conjunction", style: "long" }}),
+              en({{ type: "conjunction", style: "short" }}),
+              en({{ type: "conjunction", style: "narrow" }}),
+              en({{ type: "disjunction", style: "long" }}),
+              en({{ type: "disjunction", style: "short" }}),
+              en({{ type: "disjunction", style: "narrow" }}),
+              en({{ type: "unit", style: "long" }}),
+              en({{ type: "unit", style: "short" }}),
+              en({{ type: "unit", style: "narrow" }}),
+            ].map((f, i) => f.format(i < 6 ? ["apples", "oranges", "pears"] : ["10", "m", "s"])).join(" | "));
+            report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
+            try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ type: "and" }}); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            report(JSON.stringify(new Intl.ListFormat("tr", {{ type: "disjunction", style: "short" }}).resolvedOptions()));
+            report(new Intl.ListFormat("xx").resolvedOptions().locale);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#""""#,
+                "apples",
+                "apples and oranges",
+                "apples, oranges, and pears",
+                "apples, oranges, and pears | apples, oranges, & pears | apples, oranges, pears | apples, oranges, or pears | apples, oranges, or pears | apples, oranges, or pears | 10, m, s | 10, m, s | 10 m s",
+                "Ali, Ayşe ve Mehmet",
+                "Ali, Ayşe und Mehmet",
+                "Ali、Ayşe、Mehmet",
+                r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
+                r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                r#"{"locale":"tr","type":"disjunction","style":"short"}"#,
+                "en-US",
+            ]
+        );
+    }
+
     /// A named zone the app ships (nsh.json `timeZones`, packed into the
     /// bundle's `i18n` by `nsh-i18n`) formats at its offset at each
     /// instant: across daylight saving time in New York, at half an hour
