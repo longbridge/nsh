@@ -8,7 +8,9 @@
 //! where the line start and end rules forbid it (closing punctuation never
 //! starts a line, opening punctuation never ends one: [`wrap`]); a word
 //! longer than the line breaks between characters. That is a subset of
-//! UAX #14, enough for app text.
+//! UAX #14, enough for app text. After line breaking, each line's pieces
+//! take their UAX #9 visual positions; the runs and caret offsets stay in
+//! logical order.
 
 use std::{
     cell::RefCell,
@@ -30,6 +32,7 @@ use self::{
 };
 use crate::ffi;
 
+mod bidi;
 mod css;
 pub(crate) use css::family_list;
 mod hit;
@@ -571,9 +574,20 @@ struct Part {
     kind: AtomKind,
     /// Offset of its first character (not meaningful for the ellipsis).
     start: u32,
+    /// Its slot in the layout's attachments.
+    attachment: Option<usize>,
     /// The `…` of a truncated last line, which is drawn but belongs to no
     /// offset.
     ellipsis: bool,
+}
+
+/// A logical part, or a slice of one at a bidi boundary, placed visually.
+struct PositionedPart {
+    part: Part,
+    x: f32,
+    level: unicode_bidi::Level,
+    /// Logical piece and byte inside it, for restoring DOM and hit order.
+    order: (usize, usize),
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
@@ -1383,6 +1397,7 @@ impl TextEngine for WebTextEngine {
                     width: a.width,
                     kind: a.kind,
                     start: a.start,
+                    attachment: None,
                     ellipsis: false,
                 })
                 .collect();
@@ -1444,26 +1459,64 @@ impl TextEngine for WebTextEngine {
                         if let Some((trimmed, w)) = found {
                             piece.text = trimmed.into();
                             piece.width = w;
-                            width += w;
                             pieces.push(piece);
                             break;
                         }
                     }
                 }
                 // Trailing spaces before the ellipsis go.
-                while let Some(space) = pieces.pop_if(|p| p.kind == AtomKind::Space) {
-                    width -= space.width;
-                }
+                while pieces.pop_if(|p| p.kind == AtomKind::Space).is_some() {}
                 pieces.push(Part {
                     text: "…".into(),
                     style,
                     width: ellipsis,
                     kind: AtomKind::Text,
                     start: 0,
+                    attachment: None,
                     ellipsis: true,
                 });
-                width += ellipsis;
             }
+            for part in &mut pieces {
+                if matches!(part.kind, AtomKind::Attachment(..)) {
+                    part.attachment = Some(attachment_index);
+                    attachment_index += 1;
+                }
+            }
+            let slices = bidi::visual_slices(&pieces, prepared.rtl);
+            let mut visual = Vec::with_capacity(slices.len());
+            for slice in slices {
+                let source = &pieces[slice.piece];
+                let attachment = matches!(source.kind, AtomKind::Attachment(..));
+                let text = if attachment {
+                    Rc::clone(&source.text)
+                } else {
+                    Rc::from(&source.text[slice.bytes.clone()])
+                };
+                let width = if attachment
+                    || (slice.bytes.start == 0 && slice.bytes.end == source.text.len())
+                {
+                    source.width
+                } else {
+                    self.run_width(&styles[source.style as usize], &text)
+                };
+                let start =
+                    source.start + source.text[..slice.bytes.start].encode_utf16().count() as u32;
+                visual.push(PositionedPart {
+                    part: Part {
+                        text,
+                        style: source.style,
+                        width,
+                        kind: source.kind,
+                        start,
+                        attachment: source.attachment,
+                        ellipsis: source.ellipsis,
+                    },
+                    x: 0.0,
+                    level: slice.level,
+                    order: (slice.piece, slice.bytes.start),
+                });
+            }
+            let width: f32 = visual.iter().map(|p| p.part.width).sum();
             let free = (available - width).max(0.0);
             let align = match prepared.align {
                 TextAlign::Auto | TextAlign::Justify if prepared.rtl => TextAlign::Right,
@@ -1477,33 +1530,45 @@ impl TextEngine for WebTextEngine {
             };
             let x0 = x;
             let baseline = y + line.above;
-            // Neighbouring pieces of one style draw as one run.
-            let mut merge = false;
             line_pieces.clear();
-            let mut hit_parts: Vec<HitPart> = Vec::with_capacity(pieces.len());
-            for part in pieces {
-                let Part {
-                    text,
-                    style,
-                    width: w,
-                    kind,
-                    start,
-                    ellipsis,
-                } = part;
-                let s = &styles[style as usize];
-                let attachment = matches!(kind, AtomKind::Attachment(..));
+            for positioned in &mut visual {
+                positioned.x = x;
+                let part = &positioned.part;
+                let s = &styles[part.style as usize];
+                let attachment = matches!(part.kind, AtomKind::Attachment(..));
                 line_pieces.push(nsh_core::LinePiece {
                     x: Points(x),
-                    width: Points(w),
+                    width: Points(part.width),
                     background: s.style.background,
                     ascent: Points(if attachment { 0.0 } else { s.ascent }),
                     descent: Points(if attachment { 0.0 } else { s.descent }),
                 });
-                if let AtomKind::Attachment(_, top, ..) = kind {
-                    if let Some(slot) = attachments.get_mut(attachment_index) {
-                        *slot = Some((x, baseline - top));
-                    }
-                    attachment_index += 1;
+                if let AtomKind::Attachment(_, top, ..) = part.kind
+                    && let Some(slot) = part.attachment.and_then(|i| attachments.get_mut(i))
+                {
+                    *slot = Some((x, baseline - top));
+                }
+                x += part.width;
+            }
+            // Runs and hit parts stay in logical order for the DOM, copying
+            // and caret offsets; their x positions are the visual ones above.
+            let mut logical: Vec<_> = visual.iter().collect();
+            logical.sort_by_key(|p| p.order);
+            // Neighbouring pieces of one style and bidi level draw as one run.
+            let mut merge = false;
+            let mut merge_level = None;
+            let mut hit_parts: Vec<HitPart> = Vec::with_capacity(visual.len());
+            for positioned in logical {
+                let part = &positioned.part;
+                let x = positioned.x;
+                let (text, style, w, start, ellipsis) = (
+                    &part.text,
+                    part.style,
+                    part.width,
+                    part.start,
+                    part.ellipsis,
+                );
+                if let AtomKind::Attachment(..) = part.kind {
                     hit_parts.push(HitPart {
                         x,
                         width: w,
@@ -1511,17 +1576,20 @@ impl TextEngine for WebTextEngine {
                         start,
                         text: None,
                     });
-                    x += w;
                     merge = false;
+                    merge_level = None;
                     continue;
                 }
                 let s = &styles[style as usize];
                 let len = text.len();
                 let index = runs.len();
                 let (run, byte) = match runs.last_mut() {
-                    Some(r) if merge && r.style == style => {
+                    Some(r)
+                        if merge && r.style == style && merge_level == Some(positioned.level) =>
+                    {
                         let byte = r.text.len();
-                        r.text.push_str(&text);
+                        r.x = r.x.min(x);
+                        r.text.push_str(text);
                         r.ellipsis |= ellipsis;
                         (index.saturating_sub(1), byte)
                     }
@@ -1549,6 +1617,7 @@ impl TextEngine for WebTextEngine {
                         && previous.byte + previous.len == byte
                     {
                         previous.len += len;
+                        last.x = last.x.min(x);
                         last.width += w;
                     } else {
                         hit_parts.push(HitPart {
@@ -1561,7 +1630,7 @@ impl TextEngine for WebTextEngine {
                     }
                 }
                 merge = true;
-                x += w;
+                merge_level = Some(positioned.level);
             }
             let range = (Points(x0), Points(x0 + width));
             nsh_core::BackgroundBox::join(line_pieces.drain(..), range, |b| {

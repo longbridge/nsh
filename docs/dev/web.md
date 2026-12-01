@@ -646,13 +646,15 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (canvas `measureText`
-through imports, cached), and runs are drawn at the positions computed here so the baseline lands where layout put
-it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
+Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser (canvas
+`measureText` through imports, cached). Each line's pieces then take their Unicode bidi (UAX #9) visual positions;
+runs and hit parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs'
+visual positions. Runs are drawn at those positions so the baseline lands where layout put it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
 font's advances depend on the ratio; the caches are cleared when the ratio changes. Text with numeric variants (`tabular-nums`, ...) and color emoji are measured against what the DOM draws, since
 canvas measures them differently. The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with
 CJK punctuation's line start and end rules) depend on nothing of the browser and are tested on the host
-(`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
+(`tests/text`); the layout, per-line bidi order and hit positions have host tests with stubbed measurements in
+`tests/text_engine`, and `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
 

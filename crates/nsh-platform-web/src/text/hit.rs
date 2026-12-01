@@ -149,12 +149,21 @@ pub(crate) fn hit_test<'a>(
         .first()
         .zip(stops.last())
         .is_some_and(|(first, last)| {
-            last.offset < l.end
-                && if first.x <= last.x {
-                    x >= last.x
+            last.offset < l.end && {
+                let left = stops
+                    .iter()
+                    .map(|s| s.x.min(s.trailing))
+                    .fold(f32::INFINITY, f32::min);
+                let right = stops
+                    .iter()
+                    .map(|s| s.x.max(s.trailing))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                if first.x <= last.x {
+                    x >= right
                 } else {
-                    x <= last.x
+                    x <= left
                 }
+            }
         });
     let (offset, affinity) = if past_end {
         (l.end, Affinity::Downstream)

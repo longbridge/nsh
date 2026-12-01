@@ -42,19 +42,21 @@ mod ffi {
         REGISTERED.with(|r| r.borrow_mut().push((family.to_owned(), weight, max_weight)));
     }
     pub(crate) fn text_cluster_boxes(
-        _: &str,
+        font: &str,
         _: &str,
         _: f32,
         _: &str,
         ranges: &[[u32; 2]],
         out: &mut [[f32; 2]],
     ) {
+        let width = 8.0 + (font.len() % 3) as f32;
         for (r, o) in ranges.iter().zip(out) {
-            *o = [r[0] as f32 * 8.0, r[1] as f32 * 8.0];
+            *o = [r[0] as f32 * width, r[1] as f32 * width];
         }
     }
 }
 
+mod bidi;
 mod clamp;
 mod edits;
 mod line_box;
