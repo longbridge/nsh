@@ -25,8 +25,8 @@ Coding agents such as Claude Code and Codex use the same server for the docs, an
 
 | Client | How you add it | Shows the live preview |
 |---|---|---|
-| [Claude](#claude-web-and-desktop) (web and desktop) | Custom connector | Yes |
 | [ChatGPT](#chatgpt) (web) | App in developer mode | Yes |
+| [Claude](#claude-web-and-desktop) (web and desktop) | Custom connector | Not yet: the docs, and the preview's controls without the running app |
 | [Claude Code](#claude-code) | `claude mcp add` | No: the docs and text results |
 | [Codex](#codex) | `codex mcp add` | No: the docs and text results |
 | [Other clients](#other-clients) (Cursor, VS Code, …) | JSON config | Only if the client renders MCP Apps |
@@ -34,6 +34,8 @@ Coding agents such as Claude Code and Codex use the same server for the docs, an
 Claude and ChatGPT connect from their own servers, so they need the public HTTPS address above. They can't reach `localhost`.
 
 ### Claude (web and desktop)
+
+Claude doesn't run the live preview yet. The preview runs the app in a frame from `https://mcp-preview.nsh.dev`, and Claude doesn't allow frames from other addresses inside an app, whatever the app declares ([anthropics/claude-ai-mcp#40](https://github.com/anthropics/claude-ai-mcp/issues/40)). The preview shows its controls and says the app can't run here. The model still reads the docs and writes the project, which you can download and run with `nsh run` ([Keep working on it](#keep-working-on-it)). Once Claude allows these frames, the preview works there with no change on your side. Until then, use [ChatGPT](#chatgpt) for the live preview.
 
 1. Open **Customize → Connectors** in Claude (`claude.ai/customize/connectors`).
 2. Click **Add custom connector**. Enter `NSH Preview` as the name and `https://mcp.nsh.dev` as the server URL.
@@ -262,7 +264,7 @@ A UI that never yields, such as a `while (true)` loop, can freeze the preview un
 | Problem | What to do |
 |---|---|
 | The model answers without a preview | Check that the NSH Preview connector or app is turned on in this chat. A client without MCP Apps support shows only the text result. |
-| "The preview runner did not load from https://mcp-preview.nsh.dev" | The chat blocked the preview's frame. Reload the chat. If it keeps happening, the chat doesn't allow embedded frames for this app. |
+| "This chat doesn't allow the preview's frame from https://mcp-preview.nsh.dev" | The chat doesn't allow frames from other addresses inside an app. Claude doesn't yet ([Claude](#claude-web-and-desktop)). Use ChatGPT for the live preview, or download the project and run it with `nsh run`. |
 | "runtimeVersion … is not available; this server runs NSH …" | The model named another NSH release. The model sees this error in the tool result and usually resubmits with the server's release by itself. |
 | Download does nothing | The chat blocks downloads. Copy the files from **Source**. |
 | Runtime error lines don't match the code | Runtime errors point at the compiled code, so a line can be a few lines off from the TSX. Compile errors point at the TSX. |
