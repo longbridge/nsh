@@ -65,7 +65,7 @@ view()
 
 Give every icon-only control a label: a screen reader cannot read a glyph or an image. Keep labels short and do not include the role ("Play", not "Play button"): the role is announced on its own.
 
-A component (`<Switch>`, `switch()`) takes these on its own element, with no view around it. In TSX they are its props, as `tooltip` is; in Rust its element has `.test_id(..)`, `.accessibility_description(..)`, `.accessibility_value(..)`, `.accessibility_actions(..)` with `.on_accessibility_action(..)`, `.accessibility_active_descendant(..)` and `.accessibility_controls(..)`, and also `.tooltip(..)` and `.focusable(..)`. They go on the element the component draws as its root, over what the component says of it; actions add to the component's own.
+A component (`<Switch>`, `switch()`) takes these on its own element, with no view around it. In TSX they are its props, as `tooltip` is; in Rust its element has `.test_id(..)`, `.accessibility_label(..)`, `.accessibility_description(..)`, `.accessibility_value(..)`, `.accessibility_actions(..)` with `.on_accessibility_action(..)`, `.accessibility_active_descendant(..)` and `.accessibility_controls(..)`, and also `.tooltip(..)` and `.focusable(..)`. They go on the element the component draws as its root, over what the component says of it; actions add to the component's own.
 
 ### Roles
 

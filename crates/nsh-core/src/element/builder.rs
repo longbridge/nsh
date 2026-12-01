@@ -3200,7 +3200,7 @@ impl IntoElement for Children {
 /// assistive technologies what the component says (its events and props):
 /// it is not [`Interactive`] or [`Accessible`]. The few host attributes it
 /// takes besides ([`Self::tooltip`], [`Self::focusable`], the
-/// accessibility description, value, actions, active descendant and
+/// accessibility label, description, value, actions, active descendant and
 /// controlled element) go on that root's node as its test id does, over
 /// the root's own; given along a chain of components whose views' roots
 /// are components, the outer wins (accessibility actions add up: one
@@ -3381,6 +3381,13 @@ impl<C: Component> ComponentElement<C> {
     /// takes presses to the pointer.
     pub fn focusable(mut self, focusable: impl IntoReactive<bool>) -> Self {
         give_host(&mut self.node, |n| n.focusable(focusable));
+        self
+    }
+
+    /// What screen readers say of its root, as [`Accessible::label`] says
+    /// of a view (TS: `accessibilityLabel` given the component).
+    pub fn accessibility_label(mut self, label: impl IntoReactive<SharedString>) -> Self {
+        give_host(&mut self.node, |n| n.label(label));
         self
     }
 
@@ -3642,6 +3649,15 @@ pub trait ComponentBuilder: Element {
     /// takes presses to the pointer, over what the component says.
     fn focusable(mut self, focusable: impl IntoReactive<bool>) -> Self {
         give_host(self.node(), |n| n.focusable(focusable));
+        self
+    }
+
+    /// What screen readers say of its root, as [`Accessible::label`] says
+    /// of a view (TS: `accessibilityLabel` given the component), over the
+    /// root's own. A component's own `accessibility_label` prop comes
+    /// before it.
+    fn accessibility_label(mut self, label: impl IntoReactive<SharedString>) -> Self {
+        give_host(self.node(), |n| n.label(label));
         self
     }
 

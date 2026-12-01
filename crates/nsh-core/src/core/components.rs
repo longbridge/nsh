@@ -297,8 +297,8 @@ pub(super) struct Instance {
 /// Adds the host attributes of a nested component's root that `given` (a
 /// component element's attributes) sets to `host`, over the ones of the
 /// same kind there: its test id, tooltip, focus stop and the screen
-/// readers' description, value, actions (added up), active descendant
-/// and controlled element ([`crate::element::ComponentElement`]).
+/// readers' label, description, value, actions (added up), active
+/// descendant and controlled element ([`crate::element::ComponentElement`]).
 pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
     use crate::AccessibilityProp as A;
     for prop in &given.props {
@@ -311,6 +311,9 @@ pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
         ) {
             give_host(host, prop.clone());
         }
+    }
+    if let Some(label) = &given.label {
+        give_host(host, Prop::Accessibility(A::Label(Some(label.to_arc()))));
     }
     if let Some(rare) = &given.rare {
         if let Some(description) = &rare.description {
@@ -354,6 +357,9 @@ pub(super) fn with_host(mut attrs: Attrs, host: &[Prop]) -> Attrs {
     use crate::AccessibilityProp as A;
     for prop in host {
         match prop {
+            Prop::Accessibility(A::Label(label)) => {
+                attrs.label = label.clone().map(SharedString::from);
+            }
             Prop::Accessibility(A::Description(description)) => {
                 attrs.rare_mut().description = description.clone().map(SharedString::from);
             }

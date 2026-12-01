@@ -65,7 +65,7 @@ view()
 
 给每个只有图标的控件加上标签：屏幕阅读器无法朗读一个符号或一张图片。标签保持简短，不要包含角色（写 "Play"，不要写 "Play button"）：角色会单独播报。
 
-组件（`<Switch>`、`switch()`）直接在自己的元素上接受这些属性，不用在外面再包一层视图。TSX 里它们是组件的 props，`tooltip` 也一样；Rust 里它的元素有 `.test_id(..)`、`.accessibility_description(..)`、`.accessibility_value(..)`、`.accessibility_actions(..)` 配 `.on_accessibility_action(..)`、`.accessibility_active_descendant(..)` 和 `.accessibility_controls(..)`，还有 `.tooltip(..)` 与 `.focusable(..)`。它们落在组件作为根画出的那个元素上，覆盖组件自己给的值；动作则加在组件自己的动作之后。
+组件（`<Switch>`、`switch()`）直接在自己的元素上接受这些属性，不用在外面再包一层视图。TSX 里它们是组件的 props，`tooltip` 也一样；Rust 里它的元素有 `.test_id(..)`、`.accessibility_label(..)`、`.accessibility_description(..)`、`.accessibility_value(..)`、`.accessibility_actions(..)` 配 `.on_accessibility_action(..)`、`.accessibility_active_descendant(..)` 和 `.accessibility_controls(..)`，还有 `.tooltip(..)` 与 `.focusable(..)`。它们落在组件作为根画出的那个元素上，覆盖组件自己给的值；动作则加在组件自己的动作之后。
 
 ### 角色
 

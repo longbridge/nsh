@@ -253,3 +253,31 @@ fn a_tooltip_given_a_component_shows_on_its_root() {
         "the tooltip's nodes are released"
     );
 }
+
+/// [`Acts`] given what screen readers call it.
+#[component]
+fn Names() -> impl IntoElement {
+    view().child(acts().accessibility_label("Error. Try again later"))
+}
+
+#[test]
+fn a_label_given_a_component_names_its_root() {
+    let mut c = core();
+    c.mount_root(&Root::new::<Names>(|| ()));
+    c.commit().unwrap();
+    // The root's own node (its own description), named as given.
+    let root = labeled(&c, "Error. Try again later");
+    assert_eq!(
+        props_of(&c, root).accessibility.description.as_deref(),
+        Some("own")
+    );
+    assert!(
+        !c.nodes
+            .iter()
+            .any(|(_, n)| n
+                .props
+                .as_deref()
+                .is_some_and(|p| p.accessibility.label.as_deref() == Some("acts"))),
+        "the root's own label gives way"
+    );
+}
