@@ -108,6 +108,8 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
+#[allow(deprecated)]
+pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
 pub(crate) use self::{
@@ -170,11 +172,11 @@ pub use self::{
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{
-        CanvasArg, CanvasPaint, CanvasView, GpuView, Input, InputAccessoryView, IntoUniform, Modal,
-        NativeView, Orientation, Overlay, Painter, Screen, Scroll, ShaderView, Stack, Svg, Uniform,
-        Video, WebView, canvas, gpu_view, input, input_accessory_view, native, overlay,
-        screen_effect, screen_transition, scroll, shader, shader_effect, shader_transition, svg,
-        video, web_view, web_view_html,
+        CanvasArg, CanvasPaint, CanvasView, Dialog, GpuView, Input, InputAccessoryView,
+        IntoUniform, NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll,
+        ShaderView, Svg, Uniform, Video, WebView, canvas, gpu_view, input, input_accessory_view,
+        native, overlay, screen_effect, screen_transition, scroll, shader, shader_effect,
+        shader_transition, svg, video, web_view, web_view_html,
     },
     js::{JsClass, JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsRaw},
     json_host::from_json,
@@ -223,8 +225,8 @@ pub use crate::geometry::{
     relative, rems, size,
 };
 pub use crate::{
-    AccessibilityRole, AccessibilityState, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent,
-    BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor, Dialog,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase,
+    BackProgressEvent, BackdropMaterial, BlendMode, BoxShadow, ColorStop, ContextMenuEvent, Cursor,
     DialogButton, DialogButtonStyle, DialogInput, EdgeInsets, EllipsizeMode, EventKind,
     EventPayload, FpsMode, Haptic, HapticImpact, HapticNotification, HeaderSystemItem,
     HeaderTitleAlign, KeyCapture, KeyEvent, KeyboardAppearance, KeyboardDismissMode, KeyboardTaps,

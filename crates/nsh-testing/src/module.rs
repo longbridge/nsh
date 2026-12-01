@@ -1523,8 +1523,8 @@ impl WaitOptions {
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
