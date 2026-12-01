@@ -373,7 +373,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   it once it is ordered in and no transition animates (`window_state::shown`): the first `show()` / `focus()`, a link
   (`application:openURLs:`) or the Dock's reopen (`window::main_shown`); a window ordered in elsewhere (an embedding
   app's own) enters it on the notification of its order-in (`NSWindowDidChangeOcclusionStateNotification`).
-  `defaultVisible` is parsed but has no effect: the host never shows, and an app that starts without a window opens
+  `defaultVisible` is ignored with a build warning: the host never shows, and an app that starts without a window opens
   none. An error reports through the app; a reload leaves the open windows as they are.
   The standalone event loop follows the app's last-window policy: with the platform default macOS keeps running with
   no windows; `windowWillClose:` closes only that NSWindow. `set_ui_sets`
