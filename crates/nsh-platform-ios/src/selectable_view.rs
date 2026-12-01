@@ -60,7 +60,8 @@ use objc2_ui_kit::{
     UIGestureRecognizer, UIGestureRecognizerDelegate, UIGestureRecognizerState,
     UIImpactFeedbackGenerator, UIImpactFeedbackStyle, UILongPressGestureRecognizer, UIMenu,
     UIMenuElement, UIPanGestureRecognizer, UIPress, UIPressesEvent, UIResponder, UIScrollView,
-    UISelectionFeedbackGenerator, UITapGestureRecognizer, UITouch, UITraitEnvironment, UIView,
+    UISelectionFeedbackGenerator, UITapGestureRecognizer, UITextField, UITextView, UITouch,
+    UITraitEnvironment, UIView,
 };
 
 use crate::{native_view::NshView, text_view::TextView};
@@ -743,6 +744,22 @@ define_class!(
     }
 );
 
+/// Whether the view under `at` (in `area`'s coordinates) is a text input,
+/// or inside one, below `area`: it selects its own text.
+fn over_input(area: &UIView, at: CGPoint) -> bool {
+    let mut view = area.hitTest_withEvent(at, None);
+    while let Some(v) = view {
+        if std::ptr::eq::<UIView>(&*v, area) {
+            return false;
+        }
+        if v.isKindOfClass(UITextField::class()) || v.isKindOfClass(UITextView::class()) {
+            return true;
+        }
+        view = v.superview();
+    }
+    false
+}
+
 /// Whether `recognizer` is a scroll view's drag.
 fn is_scroll_pan(recognizer: &UIGestureRecognizer) -> bool {
     recognizer.isKindOfClass(UIPanGestureRecognizer::class())
@@ -1062,19 +1079,33 @@ impl AreaResponder {
         if is_tap {
             return !empty;
         }
-        // A long press or a pointer press begins on a text (a pointer press
-        // anywhere while something is selected, which it clears).
         let at = recognizer.locationInView(Some(&area));
+        if over_input(&area, at) {
+            // A press on an input is the input's, to place its caret and
+            // take the focus: a pointer press there only clears the area's
+            // selection, as a click in a field of a native window does
+            // (#3776, #3777).
+            if self.is_pointer(recognizer) && !empty {
+                self.clear_selection();
+            }
+            return false;
+        }
+        // A long press or a pointer press begins on a text (a pointer press
+        // anywhere while something is selected, which it clears). Only the
+        // part of a text that shows counts: a scroll view may clip it out
+        // of sight, under another view of the area (#3776).
         self.refresh_texts();
         let over_text = {
             let texts = self.ivars().texts.borrow();
-            texts.entries.iter().any(|e| {
+            let point = CGRect::new(at, CGSize::ZERO);
+            texts.entries.iter().enumerate().any(|(i, e)| {
                 let f = e.frame;
                 let slop = 4.0;
                 at.x >= f.origin.x.0 as CGFloat - slop
                     && at.y >= f.origin.y.0 as CGFloat - slop
                     && at.x <= (f.origin.x.0 + f.size.width.0) as CGFloat + slop
                     && at.y <= (f.origin.y.0 + f.size.height.0) as CGFloat + slop
+                    && texts.shows(i, point)
             })
         };
         over_text || (self.is_pointer(recognizer) && !empty)
