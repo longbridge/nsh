@@ -917,6 +917,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) target: PackageTarget,
     pub(crate) out: &'a Path,
     pub(crate) config: AppConfig,
+    /// `--id`, which takes precedence over the ID in `nsh.json`.
+    pub(crate) id: Option<&'a str>,
     /// Code signing identity (iOS device builds and macOS packages).
     pub(crate) sign: Option<&'a str>,
     /// Provisioning profiles (device builds): the app's, and one for each of
@@ -1453,6 +1455,22 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
     (name, id)
 }
 
+/// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
+pub(crate) fn configured_id(
+    config_id: Option<&str>,
+    target: Option<nsh_core::platform::Os>,
+    cli_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if target != Some(nsh_core::platform::Os::Android) {
+        return Ok(cli_id.or(config_id).map(str::to_owned));
+    }
+    if let Some(id) = cli_id {
+        android::check_application_id(id, "--id")?;
+        return Ok(Some(id.to_owned()));
+    }
+    config_id.map(android::derive_application_id).transpose()
+}
+
 /// The app's id (`nsh.json` `"id"`, else made up from its name as
 /// [`name_and_id`] does): it travels with the bundle (`app.json`, the dev
 /// server's messages) and names where the app keeps its data.
@@ -1619,6 +1637,13 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             bail!("a macOS package takes one --profile, the app's");
         }
     }
+    // The bundle's appInfo(), updater metadata and platform package all
+    // use the identity selected for this build.
+    options.config.id = configured_id(
+        options.config.id.as_deref(),
+        options.target.asset_target(),
+        options.id,
+    )?;
     let entry = dunce::canonicalize(options.entry)?;
     // What the app's crates and nshm declare for the package (an
     // `Info.plist` key, a manifest entry), under what `nsh.json` sets.
@@ -3818,6 +3843,7 @@ mod tests {
                 target,
                 out: Path::new(".nsh/out"),
                 config: AppConfig::default(),
+                id: None,
                 sign: None,
                 profiles: &[],
                 installer_sign: None,
@@ -3859,6 +3885,7 @@ mod tests {
             target: PackageTarget::Macos,
             out: Path::new(".nsh/out"),
             config,
+            id: None,
             sign,
             profiles,
             installer_sign,
@@ -3948,6 +3975,7 @@ mod tests {
             target,
             out: Path::new(".nsh/out"),
             config: AppConfig::default(),
+            id: None,
             sign: None,
             profiles: &[],
             installer_sign: None,
@@ -4083,6 +4111,91 @@ mod tests {
             36
         );
         assert!(target(serde_json::json!({ "android": { "targetSdk": 21 } })).is_err());
+    }
+
+    #[test]
+    fn only_android_derives_an_application_id_and_the_flag_wins() {
+        let id = Some("com.my-app.1x");
+        for target in <PackageTarget as clap::ValueEnum>::value_variants() {
+            let expected = if *target == PackageTarget::Android {
+                "com.my_app.a1x"
+            } else {
+                "com.my-app.1x"
+            };
+            assert_eq!(
+                configured_id(id, target.asset_target(), None)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                configured_id(id, target.asset_target(), Some("com.acme.Flag_2"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.Flag_2"),
+            );
+        }
+    }
+
+    #[test]
+    fn android_ids_map_hyphens_and_prefix_every_digit_leading_segment() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, expected) in [
+            (
+                "io.github.duskriver.nsh-music",
+                "io.github.duskriver.nsh_music",
+            ),
+            ("1x.my-app.20-beta.3", "a1x.my_app.a20_beta.a3"),
+            ("com.acme.App_2", "com.acme.App_2"),
+        ] {
+            assert_eq!(
+                configured_id(Some(id), target, None).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(configured_id(None, target, None).unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_android_ids_are_rejected_with_their_source() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, derived) in [
+            ("", ""),
+            ("app", "app"),
+            (".app", ".app"),
+            ("com.", "com."),
+            ("com..app", "com..app"),
+            ("com._app", "com._app"),
+            ("com.-app", "com._app"),
+            ("com.é", "com.é"),
+            ("com.app ", "com.app "),
+            ("com.app\n", "com.app\n"),
+            ("com.app/other", "com.app/other"),
+        ] {
+            let error = configured_id(Some(id), target, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("nsh.json id {id:?}")), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "{derived:?} is not a valid Android application ID"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                configured_id(Some(id), target, Some("com.acme.flag"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.flag"),
+            );
+        }
+        let error = configured_id(Some("com.acme.app"), target, Some("com.my-app.1x"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("--id: \"com.my-app.1x\" is not a valid Android application ID"),
+            "{error}"
+        );
     }
 
     /// `ios.privacyManifest` is read with the rest of `nsh.json`; what is

@@ -98,7 +98,12 @@ fn start(
     options: &HostOptions,
     release: bool,
 ) -> Result<WebHost, String> {
-    let server = Arc::new(crate::test_host::serve(entry, options, release)?);
+    let server = Arc::new(crate::test_host::serve(
+        entry,
+        options,
+        release,
+        crate::run::Target::Web,
+    )?);
     let (page, files) =
         crate::web::with_page_host(host.clone(), entry).map_err(|e| format!("{e:#}"))?;
     server.serve_web(page, files);
