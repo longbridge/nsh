@@ -63,7 +63,8 @@ AppKit alike. On a Mac mini (Apple silicon) with nothing else running, the count
 The same benchmarks from `examples/bench`, run on two machines, release builds:
 
 - **macOS**: a Mac mini (Apple silicon), the nightly of 2026-12-01. Its screen was locked, so the display ran at about
-  41 Hz.
+  41 Hz. The `MarkdownDefinitions` replacement and the `data-table` window were measured again on the same machine
+  with a release build of `main` at `c1e362b`, after the changes that sped them up.
 - **Linux**: a desktop (x86_64, 24 threads, Hyprland on Wayland) with a 4K display at 60 Hz.
 
 ### Headless
@@ -82,7 +83,7 @@ A *commit* applies one JS turn's changes. A *mount item* is one change sent to t
 | `RichEditorNodeViews`, 300 inline node views | One edit | 1.2 ms (2,104 mount items) | 2.4–5.3 ms |
 | `RichEditorLongDocument`, 5,000 lines | First commit | 15.5 ms | 27.3 ms |
 | `MarkdownDefinitions`, a 40 KB document | First commit | 26.7 ms | 41.9 ms |
-| | One replacement | 6.7–8.5 ms | 9.0–11.3 ms |
+| | One replacement | 0.55–1.4 ms | 9.0–11.3 ms |
 | `TextViewStream` | First commit | 8.4 ms | 18.0 ms |
 | | One streamed chunk | 0.16–0.29 ms | 0.18–0.94 ms |
 | `link-hints`, 2,000 links (21,008 nodes) | First commit | 40.0 ms | 82.1 ms |
@@ -92,6 +93,12 @@ A *commit* applies one JS turn's changes. A *mount item* is one change sent to t
 | | One scroll step | 0.02–0.15 ms | 0.03–0.34 ms |
 
 </div>
+
+One replacement in `MarkdownDefinitions` now reads only the blocks around the change and the document's definitions
+([#3833](https://github.com/longbridge/nsh/pull/3833)). On macOS it went from 6.7–8.5 ms to 0.55–1.4 ms; the first
+of six replacements takes 5.0–5.8 ms (26–32 ms before). The Linux figure is from before that change. The `RichEditor`
+rows are from before an edit walks only the changed blocks
+([#3826](https://github.com/longbridge/nsh/pull/3826), in review); they will be measured again when it lands.
 
 First commits take 50–110% longer on the Linux machine. Its x86_64 cores are slower than Apple silicon on one thread,
 and this code is the same on both. Single steps such as a tap or an edit are on par or faster on Linux.
@@ -120,12 +127,16 @@ sees; that is in [Startup, memory and CPU](#startup-memory-and-cpu-against-a-nat
 
 | Measurement | macOS | Linux |
 |---|---|---|
-| Frame p95 | 6.0–6.5 ms | 2.0–2.6 ms |
-| Frames over 8.3 ms | one, in the first second | none |
-| CPU | 40–50% | 13–18% |
+| Frame p95 | 3.6–3.9 ms | 2.0–2.6 ms |
+| Frames over 8.3 ms | one, in the first second, in two of three runs | none |
+| CPU | 26–30% | 13–18% |
 | Commits per scroll wheel event | 2 | 2 |
 
 </div>
+
+On macOS, text painted off the main thread now reuses surfaces of the same size instead of creating one for every
+recycled cell ([#3829](https://github.com/longbridge/nsh/pull/3829)). With the nightly before it, frame p95 was
+5.8–6.5 ms and CPU 40–50%.
 
 Over two minutes of scrolling up and down on macOS, the process grows from 65 MB to about 90 MB in the first 45
 seconds as it fills its glyph, text and layer caches. Over the next 75 seconds it adds 1.7 MB. The JS heap stays at
@@ -136,7 +147,9 @@ Reproduce:
 ```sh
 echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
 echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+echo 'await app.wait(100); for (let i = 0; i < 6; i++) await app.press("id:replace"); await app.wait(100);' | nsh test examples/bench/MarkdownDefinitions.tsx --trace
 nsh test examples/bench/data-table/scroll.test.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --target macos --fps -v
 python3 examples/bench/jank/jank.py
 ```
 
