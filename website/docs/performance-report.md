@@ -64,7 +64,8 @@ The same benchmarks from `examples/bench`, run on two machines, release builds:
 
 - **macOS**: a Mac mini (Apple silicon), the nightly of 2026-12-01. Its screen was locked, so the display ran at about
   41 Hz. The `MarkdownDefinitions` replacement and the `data-table` window were measured again on the same machine
-  with a release build of `main` at `c1e362b`, after the changes that sped them up.
+  with a release build of `main` at `c1e362b`, after the changes that sped them up, and the three `RichEditor`
+  benchmarks with a release build of `main` at `2cbd555`.
 - **Linux**: a desktop (x86_64, 24 threads, Hyprland on Wayland) with a 4K display at 60 Hz.
 
 ### Headless
@@ -78,10 +79,10 @@ A *commit* applies one JS turn's changes. A *mount item* is one change sent to t
 |---|---|---|---|
 | Counter (`examples/counter`) | First commit | 0.23 ms (50 mount items) | 0.13 ms |
 | | One tap | 0.10–0.16 ms | 0.01–0.07 ms |
-| `RichEditor`, 1,000 paragraphs | First commit | 6.8 ms (1,658 mount items) | 10.4 ms |
-| | One edit, whole turn | 0.86–0.93 ms | 0.29–0.64 ms |
-| `RichEditorNodeViews`, 300 inline node views | One edit | 1.2 ms (2,104 mount items) | 2.4–5.3 ms |
-| `RichEditorLongDocument`, 5,000 lines | First commit | 15.5 ms | 27.3 ms |
+| `RichEditor`, 1,000 paragraphs | First commit | 2.5–3.9 ms (1,658 mount items) | 10.4 ms |
+| | One edit, whole turn | 0.39–0.65 ms | 0.29–0.64 ms |
+| `RichEditorNodeViews`, 300 inline node views | One edit, whole turn | 1.3–2.4 ms (305 mount items) | 2.4–5.3 ms |
+| `RichEditorLongDocument`, 5,000 lines | First commit | 11.8–12.0 ms | 27.3 ms |
 | `MarkdownDefinitions`, a 40 KB document | First commit | 26.7 ms | 41.9 ms |
 | | One replacement | 0.55–1.4 ms | 9.0–11.3 ms |
 | `TextViewStream` | First commit | 8.4 ms | 18.0 ms |
@@ -96,9 +97,14 @@ A *commit* applies one JS turn's changes. A *mount item* is one change sent to t
 
 One replacement in `MarkdownDefinitions` now reads only the blocks around the change and the document's definitions
 ([#3833](https://github.com/longbridge/nsh/pull/3833)). On macOS it went from 6.7–8.5 ms to 0.55–1.4 ms; the first
-of six replacements takes 5.0–5.8 ms (26–32 ms before). The Linux figure is from before that change. The `RichEditor`
-rows are from before an edit walks only the changed blocks
-([#3826](https://github.com/longbridge/nsh/pull/3826), in review); they will be measured again when it lands.
+of six replacements takes 5.0–5.8 ms (26–32 ms before). The Linux figure is from before that change.
+
+An edit in `RichEditor` now walks only the top-level blocks it changed, and an edit before inline node views keeps
+those views instead of making them again ([#3826](https://github.com/longbridge/nsh/pull/3826)). Against `c1e362b`,
+on the same machine, the last four of eight edits: `RichEditor` went from 0.71–0.92 ms to 0.39–0.65 ms a turn;
+`RichEditorNodeViews` from 2,105 mount items and 1.8–2.5 ms a turn to 305 items and 1.3–2.4 ms (the commit alone
+from 1.3–1.9 ms to 0.69–1.1 ms). First commits went from 4.6–4.7 ms to 2.5–3.9 ms for `RichEditor` and from
+17.1–17.6 ms to 11.8–12.0 ms for `RichEditorLongDocument`. The Linux figures for these rows are from before it.
 
 First commits take 50–110% longer on the Linux machine. Its x86_64 cores are slower than Apple silicon on one thread,
 and this code is the same on both. Single steps such as a tap or an edit are on par or faster on Linux.
@@ -147,6 +153,8 @@ Reproduce:
 ```sh
 echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
 echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditorNodeViews.tsx --trace
+nsh test examples/bench/RichEditorLongDocument.tsx --trace
 echo 'await app.wait(100); for (let i = 0; i < 6; i++) await app.press("id:replace"); await app.wait(100);' | nsh test examples/bench/MarkdownDefinitions.tsx --trace
 nsh test examples/bench/data-table/scroll.test.tsx --trace
 nsh test examples/bench/data-table/scroll.test.tsx --target macos --fps -v
