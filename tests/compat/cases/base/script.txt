@@ -2791,6 +2791,35 @@ covers [props] value
 covers [events] Calendar.onChangeStart
 covers [events] onChange
 
+# base-plot-paint
+tap id:case-base-plot-paint
+# The line's own rows at its own fields, a step after each point.
+drawing id:paint-line moveTo 0 80
+drawing id:paint-line lineTo 100 80
+drawing id:paint-line lineTo 100 20
+# Its rows' category through the plot's colorScale.
+drawing id:paint-line strokeStyle #ff0000ff
+# The area: straight from its first row to its second, down to the axis.
+drawing id:paint-area lineTo 100 20
+drawing id:paint-area fillStyle #ff0000ff
+# The arc between its angles (from 12 o'clock) and radii, about the
+# plot's middle.
+drawing id:paint-arc arc 50 50 40 -1.571 0
+drawing id:paint-arc arc 50 50 10 0 -1.571 true
+covers [props] Line.data
+covers [props] Line.x
+covers [props] Line.y
+covers [props] Line.curve
+covers [props] Line.color
+covers [props] Area.data
+covers [props] Area.x
+covers [props] Area.y1
+covers [props] Area.curve
+covers [props] Area.color
+covers [props] Arc.startAngle
+covers [props] Arc.endAngle
+covers [props] Arc.innerRadius
+covers [props] Arc.outerRadius
 # base-select
 tap id:case-base-select
 # Open at first (`defaultOpen`); Escape or back closes it.
