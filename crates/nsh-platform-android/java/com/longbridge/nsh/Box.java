@@ -869,8 +869,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         return super.dispatchTouchEvent(e);
     }
 
-    // While a DOWN is dispatched to the children: the topmost child at its point when that child is a box that takes
-    // touches (pointerEvents auto or box-only), which the children under it leave it to.
+    // While a DOWN is dispatched to the children: the topmost child at its point that takes touches there
+    // ({@link #coverAt}), which the children under it leave it to.
     private View downCover;
 
     /** Whether {@code v} is under the sibling box that the DOWN being dispatched landed on. */
@@ -883,9 +883,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     /**
      * The topmost child at ({@code x}, {@code y}) of this view, in the order ViewGroup offers a touch to its
-     * children (by Z, then the later one), when it is a box that takes touches. The children that take no touches
-     * there (pointerEvents none or box-none) are skipped, as the touch goes on through them; null when the topmost
-     * other child is not a box.
+     * children (by Z, then the later one), when it or a view inside it takes touches there
+     * ({@link TouchTracker#deepest}): a box, text, image, scroll or stack view. The children that take none there
+     * (pointerEvents none, box-none with nothing under the point, a transparent view as UIKit's hit test skips) are
+     * passed over, as the touch goes on through them; null when the topmost other child is no NSH view.
      */
     private View coverAt(float x, float y) {
         int count = getChildCount();
@@ -904,10 +905,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
             Decor clipped = Decor.of(c);
             if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
-            if (!(c instanceof Box)) return null;
-            Box b = (Box) c;
-            if (b.contentWrapper) return null;
-            if (b.pointerEvents == 1 || b.pointerEvents == 2) continue;
+            if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
+            if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
             return c;
         }
         return null;

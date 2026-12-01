@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.View;
 import android.widget.FrameLayout;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -15,8 +16,9 @@ import java.util.function.BooleanSupplier;
 
 /**
  * A touch on a box that takes touches (pointerEvents auto) stays with it and its ancestors, as UIKit's hit test gives
- * it to the topmost view: a sibling box under it never gets it (a dialog's backdrop under a press on the popup's
- * text, #3866). Through a box that takes none (none, box-none) it goes on to what is under it.
+ * it to the topmost view: a sibling under it never gets it (a dialog's backdrop under a press on the popup's
+ * text, #3866), nor under a text, an image or a stack view. Through a view that takes none there (none, box-none
+ * away from its children, transparent) it goes on to what is under it.
  */
 public final class TouchRoutingRegression extends Instrumentation {
     private static final int AUTO = 0, NONE = 1, BOX_NONE = 2;
@@ -50,7 +52,21 @@ public final class TouchRoutingRegression extends Instrumentation {
             expect("through a popup with pointerEvents none, the backdrop gets it", "backdrop");
             tap(BOX_NONE, false, 150 * dp, 150 * dp);
             expect("through a box-none popup's own area, the backdrop gets it", "backdrop");
-            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, none, box-none)\n");
+            tap(BOX_NONE, false, 50 * dp, 50 * dp);
+            expect("a press on the label of a box-none popup goes to the dialog, not the backdrop", "dialog");
+            onMain(() -> host.popup.setAlpha(0));
+            tap(AUTO, false, 150 * dp, 150 * dp);
+            expect("through a transparent popup, the backdrop gets it", "backdrop");
+            onMain(() -> host.popup.setAlpha(1));
+            String[] kinds = {"text", "image", "stack view"};
+            for (int i = 0; i < kinds.length; i++) {
+                int[] center = center(host.covers[i]);
+                tap(AUTO, false, center[0], center[1]);
+                expect("a press on a " + kinds[i] + " over the backdrop goes to the dialog, not the backdrop", "dialog");
+                tap(AUTO, false, center[0], center[1] - host.covers[i].getHeight());
+                expect("a press just above the " + kinds[i] + " goes to the backdrop", "backdrop");
+            }
+            result.putString("stream", "TouchRoutingRegression: PASS (covered siblings, text, image, stack, none, box-none, transparent)\n");
         } catch (Throwable error) {
             result.putString("stream", "TouchRoutingRegression: FAIL " + android.util.Log.getStackTraceString(error));
             status = Activity.RESULT_CANCELED;
@@ -77,6 +93,18 @@ public final class TouchRoutingRegression extends Instrumentation {
             e.recycle();
         }
         waitForIdleSync();
+    }
+
+    /** The center of {@code v}, in the dialog. */
+    private int[] center(View v) {
+        int[] at = new int[2], dialog = new int[2];
+        onMain(() -> {
+            v.getLocationOnScreen(at);
+            host.dialog.getLocationOnScreen(dialog);
+            at[0] += v.getWidth() / 2 - dialog[0];
+            at[1] += v.getHeight() / 2 - dialog[1];
+        });
+        return at;
     }
 
     private void expect(String what, String taker) {
@@ -134,6 +162,7 @@ public final class TouchRoutingRegression extends Instrumentation {
         final StringBuilder taken = new StringBuilder();
         NshView owner;
         Recording dialog, backdrop, popup, label;
+        View[] covers;
 
         @Override public void onCreate(Bundle state) {
             super.onCreate(state);
@@ -158,6 +187,16 @@ public final class TouchRoutingRegression extends Instrumentation {
             f.right = 100 * dp;
             f.bottom = 100 * dp;
             popup.addView(label);
+            // A text, an image and a stack view over the backdrop, below the popup, each taking no touches.
+            covers = new View[] {new TextBox(this, mounter, 6), new ImageBox(this, 7, null, null), new StackBox(this, mounter, 8)};
+            for (int i = 0; i < covers.length; i++) {
+                f = Box.frame(covers[i]);
+                f.left = 250 * dp;
+                f.top = (250 + 80 * i) * dp;
+                f.right = 350 * dp;
+                f.bottom = (290 + 80 * i) * dp;
+                dialog.addView(covers[i]);
+            }
             setContentView(root);
         }
 
