@@ -58,13 +58,13 @@ pub(crate) fn package(
     {
         let gates =
             crate::native_features::part_gates(Some(uses), &config.features, Default::default());
-        if let Err(e) = crate::runner_link::ensure_linker(&kit) {
+        if let Err(e) = crate::runner_link::ensure_linker(crate::runner_link::Os::Windows, &kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
         let linked = options.out.join("nsh-windows-app.linked.exe");
         let step = ui::Step::start("linking the runner with the parts the app imports");
-        match crate::runner_link::link(&kit, &gates, &linked) {
+        match crate::runner_link::link(crate::runner_link::Os::Windows, &kit, &gates, &linked) {
             Ok(left_out) => {
                 step.done(format!(
                     "linked the runner without {} parts",
