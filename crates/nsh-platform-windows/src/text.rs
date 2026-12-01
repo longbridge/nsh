@@ -26,12 +26,14 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ffi::c_void,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -1226,9 +1228,18 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
     buf.truncate(count as usize);
 }
 
+/// Maximum number of recently width-reflowed text nodes allowed to keep their
+/// DirectWrite shaping state resident across live-resize / split-view drag
+/// frames. Static initial layouts and same-width re-layouts release
+/// immediately; hot entries also expire after [`HOT_REFLOW_TTL`] of quiet.
+const MAX_HOT_REFLOW: usize = 128;
+const HOT_REFLOW_TTL: Duration = Duration::from_secs(2);
+
 /// Transient DirectWrite resources for measuring and laying out a
-/// [`Prepared`] text: built lazily on first `measure` / `layout` and released
-/// once `layout` finishes recording glyph runs into [`WinLayout`].
+/// [`Prepared`] text: built lazily on first `measure` / `layout`, released
+/// once static `layout` finishes recording glyph runs into [`WinLayout`], and
+/// retained in the engine's bounded [`HotReflowCache`] while the node is
+/// actively reflowing across width changes.
 struct DWriteState {
     layout: IDWriteTextLayout,
     format: IDWriteTextFormat,
@@ -1236,6 +1247,138 @@ struct DWriteState {
     indents: Vec<(u32, IDWriteInlineObject)>,
     /// The width of an ellipsis at the end of a paragraph (0: none).
     ellipsis_width: f32,
+}
+
+/// Engine-thread-only transient shaping state shared weakly with
+/// [`HotReflowCache`] so LRU eviction or idle expiry can release COM layouts
+/// and line-metrics capacity without holding strong references to [`Prepared`].
+struct PreparedTransient {
+    dwrite: RefCell<Option<DWriteState>>,
+    /// Line metrics of the last configuration (a reused buffer).
+    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    /// Latest sequence token registered in [`HotReflowCache`], or `0` when
+    /// not tracked there.
+    hot_seq: Cell<u64>,
+}
+
+impl PreparedTransient {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            dwrite: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
+            hot_seq: Cell::new(0),
+        })
+    }
+
+    fn release(&self) {
+        *self.dwrite.borrow_mut() = None;
+        let mut lines = self.lines.borrow_mut();
+        lines.clear();
+        lines.shrink_to_fit();
+        self.hot_seq.set(0);
+    }
+}
+
+struct HotReflowEntry {
+    seq: u64,
+    touched_at: Instant,
+    slot: Weak<PreparedTransient>,
+}
+
+/// Bounded LRU + idle-TTL cache of recently width-reflowed [`Prepared`] nodes
+/// so live window resize / split-view drag reuses `IDWriteTextLayout` without
+/// paying per-frame COM reconstruction while resting text keeps zero layouts.
+#[derive(Default)]
+struct HotReflowCache {
+    next_seq: u64,
+    ring: VecDeque<HotReflowEntry>,
+}
+
+impl HotReflowCache {
+    fn touch(&mut self, slot: &Rc<PreparedTransient>, now: Instant) {
+        self.sweep_expired(now);
+        let current = slot.hot_seq.get();
+        if current != 0
+            && let Some(back) = self.ring.back_mut()
+            && back.seq == current
+        {
+            back.touched_at = now;
+            return;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        let seq = self.next_seq;
+        slot.hot_seq.set(seq);
+        self.ring.push_back(HotReflowEntry {
+            seq,
+            touched_at: now,
+            slot: Rc::downgrade(slot),
+        });
+        if self.ring.len() > MAX_HOT_REFLOW {
+            self.compact();
+            while self.ring.len() > MAX_HOT_REFLOW {
+                if let Some(entry) = self.ring.pop_front()
+                    && let Some(old) = entry.slot.upgrade()
+                    && old.hot_seq.get() == entry.seq
+                {
+                    old.release();
+                }
+            }
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        while let Some(front) = self.ring.front() {
+            match front.slot.upgrade() {
+                None => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if slot.hot_seq.get() != front.seq => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if now.saturating_duration_since(front.touched_at) >= HOT_REFLOW_TTL => {
+                    self.ring.pop_front();
+                    slot.release();
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        self.ring.retain(|entry| {
+            entry
+                .slot
+                .upgrade()
+                .is_some_and(|slot| slot.hot_seq.get() == entry.seq)
+        });
+    }
+
+    fn clear(&mut self) {
+        while let Some(entry) = self.ring.pop_front() {
+            if let Some(slot) = entry.slot.upgrade()
+                && slot.hot_seq.get() == entry.seq
+            {
+                slot.release();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReleasePolicy {
+    /// Keep DirectWrite state resident without updating reflow width history
+    /// (used by `first_baseline` so the following `layout` reuses it).
+    Keep,
+    /// Release immediately on initial layout or same-width re-layout; keep in
+    /// the bounded [`HotReflowCache`] on width-changing reflows.
+    Adaptive,
+}
+
+fn width_bits(w: f32) -> u32 {
+    if w == 0.0 { 0 } else { w.to_bits() }
 }
 
 /// What [`DWriteTextEngine::prepare`] makes.
@@ -1247,11 +1390,17 @@ pub struct Prepared {
     rtl: bool,
     paragraphs: bool,
     ellipsis: bool,
-    /// Lazily created DirectWrite layout/format (engine thread only), dropped
-    /// at the end of [`DWriteTextEngine::layout`] so resting and
-    /// `display: none` text nodes do not retain heavyweight DirectWrite COM
-    /// objects.
-    dwrite: RefCell<Option<DWriteState>>,
+    /// Lazily created DirectWrite layout/format and line-metrics buffer
+    /// (engine thread only).
+    transient: Rc<PreparedTransient>,
+    /// Most recent `max_width` constraint passed to [`TextEngine::measure`]
+    /// prior to [`TextEngine::layout`].
+    pending_measure_width: Cell<Option<u32>>,
+    /// `(layout_width_bits, measure_width_bits)` of the most recent
+    /// [`TextEngine::layout`] call, used to distinguish static / same-width
+    /// layouts from active width reflows (even when a short line's measured
+    /// intrinsic width stays constant while the container width changes).
+    last_layout_key: Cell<Option<(u32, Option<u32>)>>,
     spans: Vec<SpanBox>,
     /// The line box empty text falls back to: the root font's natural box,
     /// or its strut box with a fixed `lineHeight`.
@@ -1268,8 +1417,6 @@ pub struct Prepared {
     /// The content, kept to build DirectWrite state lazily on demand (and
     /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
     attributed: Box<AttributedText>,
-    /// Line metrics of the last configuration (a reused buffer).
-    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
     /// The base style's size (lines without runs).
     base_size: f32,
 }
@@ -1291,7 +1438,12 @@ impl Prepared {
 
     #[cfg(test)]
     fn has_dwrite(&self) -> bool {
-        self.dwrite.borrow().is_some()
+        self.transient.dwrite.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    fn lines_capacity(&self) -> usize {
+        self.transient.lines.borrow().capacity()
     }
 }
 
@@ -1312,6 +1464,8 @@ pub struct DWriteTextEngine {
     typographies: RefCell<FxHashMap<u8, IDWriteTypography>>,
     /// The registered fonts as of [`FONT_GENERATION`].
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
+    /// Bounded LRU/TTL retention set for nodes currently reflowing width.
+    hot_reflow: RefCell<HotReflowCache>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1384,7 +1538,19 @@ impl DWriteTextEngine {
             fonts: RefCell::default(),
             typographies: RefCell::default(),
             custom: RefCell::new((u64::MAX, None)),
+            hot_reflow: RefCell::default(),
         }
+    }
+
+    fn sweep_hot_reflow(&self) {
+        if !self.hot_reflow.borrow().ring.is_empty() {
+            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    fn sweep_hot_reflow_at(&self, now: Instant) {
+        self.hot_reflow.borrow_mut().sweep_expired(now);
     }
 
     /// The height of a line in `style` when it sets no line height, as this
@@ -1403,6 +1569,7 @@ impl DWriteTextEngine {
             *custom = (generation, custom_collection());
             // Families resolve differently now (one may have been missing).
             self.faces.borrow_mut().clear();
+            self.hot_reflow.borrow_mut().clear();
         }
         custom.1.clone()
     }
@@ -1651,7 +1818,7 @@ impl DWriteTextEngine {
     /// Builds `p`'s DirectWrite layout and format on demand if not currently
     /// resident; false when DirectWrite cannot create them.
     fn ensure_dwrite(&self, p: &Prepared) -> bool {
-        if p.dwrite.borrow().is_some() {
+        if p.transient.dwrite.borrow().is_some() {
             return true;
         }
         let t = &p.attributed;
@@ -1688,7 +1855,7 @@ impl DWriteTextEngine {
         } else {
             0.0
         };
-        *p.dwrite.borrow_mut() = Some(DWriteState {
+        *p.transient.dwrite.borrow_mut() = Some(DWriteState {
             layout,
             format,
             placeholders,
@@ -1699,14 +1866,14 @@ impl DWriteTextEngine {
     }
 
     /// Sets `layout` up for `width` (`None`: unbounded) and returns
-    /// how many of its lines show; their metrics are in `p.lines`.
+    /// how many of its lines show; their metrics are in `p.transient.lines`.
     fn configure_layout(
         &self,
         p: &Prepared,
         layout: &IDWriteTextLayout,
         width: Option<f32>,
     ) -> usize {
-        let mut lines = p.lines.borrow_mut();
+        let mut lines = p.transient.lines.borrow_mut();
         // SAFETY: COM calls on the engine thread's layout.
         unsafe {
             let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
@@ -1727,7 +1894,7 @@ impl DWriteTextEngine {
         if !self.ensure_dwrite(p) {
             return 0;
         }
-        let dwrite = p.dwrite.borrow();
+        let dwrite = p.transient.dwrite.borrow();
         let Some(dw) = dwrite.as_ref() else {
             return 0;
         };
@@ -1754,7 +1921,7 @@ impl DWriteTextEngine {
     /// paragraph that lines after it continue: it gets an ellipsis of its
     /// own ([`DWriteTextEngine::paragraph_cut`]).
     fn ends_paragraph(p: &Prepared, ellipsis_width: f32, shown: usize) -> bool {
-        let lines = p.lines.borrow();
+        let lines = p.transient.lines.borrow();
         ellipsis_width > 0.0
             && lines.len() > shown
             && shown > 0
@@ -1811,7 +1978,7 @@ impl DWriteTextEngine {
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
     fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
-        let lines = p.lines.borrow();
+        let lines = p.transient.lines.borrow();
         let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut width = 0.0f32;
         let mut start = 0;
@@ -2167,18 +2334,18 @@ impl DWriteTextEngine {
         make(lo).map(|(cut, _)| cut)
     }
 
-    fn layout_inner(&self, p: &Prepared, size: Size<Points>, release: bool) -> TextLayout {
+    fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
         if !self.ensure_dwrite(p) {
             return TextLayout(Arc::new(WinLayout::default()));
         }
         let out = {
-            let dwrite = p.dwrite.borrow();
+            let dwrite = p.transient.dwrite.borrow();
             let Some(dw) = dwrite.as_ref() else {
                 return TextLayout(Arc::new(WinLayout::default()));
             };
             let layout = &dw.layout;
             let shown = self.configure_layout(p, layout, Some(size.width.0));
-            let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
+            let metrics: Vec<DWRITE_LINE_METRICS> = p.transient.lines.borrow()[..shown].to_vec();
             let cut = if p.cut {
                 metrics
                     .first()
@@ -2397,14 +2564,28 @@ impl DWriteTextEngine {
             }
             out
         };
-        if release {
-            // Glyph runs and line metrics have been recorded into `WinLayout`;
-            // release the DirectWrite COM objects so resting text nodes do not
-            // hold native shaping state in memory.
-            *p.dwrite.borrow_mut() = None;
-            let mut lines = p.lines.borrow_mut();
-            lines.clear();
-            lines.shrink_to_fit();
+        match policy {
+            ReleasePolicy::Keep => {}
+            ReleasePolicy::Adaptive => {
+                let key = (width_bits(size.width.0), p.pending_measure_width.get());
+                let prev = p.last_layout_key.replace(Some(key));
+                if prev.is_some_and(|old| old != key) {
+                    // Either the laid-out width or the container's measure
+                    // constraint changed since the previous layout (live window
+                    // resize or split-view drag): retain DirectWrite state in
+                    // the bounded hot-reflow cache so subsequent drag frames
+                    // reuse the COM layout without rebuilding it.
+                    self.hot_reflow
+                        .borrow_mut()
+                        .touch(&p.transient, Instant::now());
+                } else {
+                    // Initial static layout or same-width re-layout: glyph runs
+                    // and line metrics are now in `WinLayout`, so drop COM
+                    // state immediately and sweep any idle hot-reflow entries.
+                    p.transient.release();
+                    self.sweep_hot_reflow();
+                }
+            }
         }
         TextLayout(Arc::new(out))
     }
@@ -2475,13 +2656,16 @@ impl DWriteTextEngine {
             && t.max_lines > 0
             && (t.max_lines == 1 || t.no_wrap)
             && !paragraphs;
+        self.sweep_hot_reflow();
         Prepared {
             text,
             indented,
             rtl,
             paragraphs,
             ellipsis,
-            dwrite: RefCell::new(None),
+            transient: PreparedTransient::new(),
+            pending_measure_width: Cell::new(None),
+            last_layout_key: Cell::new(None),
             spans,
             base,
             strut,
@@ -2518,7 +2702,6 @@ impl DWriteTextEngine {
             max_lines: t.max_lines,
             cut,
             attributed: Box::new(t.clone()),
-            lines: RefCell::default(),
             base_size: root_strut.font_size.0,
         }
     }
@@ -2555,10 +2738,11 @@ impl TextEngine for DWriteTextEngine {
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
+        p.pending_measure_width.set(max_width.map(width_bits));
         if !self.ensure_dwrite(p) {
             return Size::new(px(0.0), px(0.0));
         }
-        let dwrite = p.dwrite.borrow();
+        let dwrite = p.transient.dwrite.borrow();
         let Some(dw) = dwrite.as_ref() else {
             return Size::new(px(0.0), px(0.0));
         };
@@ -2567,7 +2751,7 @@ impl TextEngine for DWriteTextEngine {
         let mut height = 0.0;
         let mut start = 0;
         let total = {
-            let lines = p.lines.borrow();
+            let lines = p.transient.lines.borrow();
             for l in &lines[..shown] {
                 let end = start + l.length;
                 let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
@@ -2603,14 +2787,14 @@ impl TextEngine for DWriteTextEngine {
         // ascent`; the line, as a line of only a break or an attachment has
         // no runs). Keep DirectWrite state alive for the subsequent `layout`.
         let measured = self.measure(p, Some(width));
-        let layout = self.layout_inner(p, measured, false);
+        let layout = self.layout_inner(p, measured, ReleasePolicy::Keep);
         let layout = layout.downcast::<WinLayout>()?;
         let first = &layout.lines.first()?.info;
         Some(first.y + first.ascender)
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
-        self.layout_inner(p, size, true)
+        self.layout_inner(p, size, ReleasePolicy::Adaptive)
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
@@ -5366,15 +5550,55 @@ mod tests {
         let first = engine.layout(&prepared, size);
         assert!(
             !prepared.has_dwrite(),
-            "layout must release DirectWrite COM state once glyph runs are recorded"
+            "initial static layout must release DirectWrite COM state once glyph runs are recorded"
         );
-        assert_eq!(prepared.lines.borrow().capacity(), 0);
-        // Re-measuring and laying out at a new width rebuilds cleanly and releases again.
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Width-changing reflow retains DirectWrite state in the hot-reflow
+        // cache so live resize frames avoid rebuilding COM layouts.
         let wider = engine.measure(&prepared, Some(px(320.0)));
         assert!(prepared.has_dwrite());
         let second = engine.layout(&prepared, wider);
-        assert!(!prepared.has_dwrite());
+        assert!(
+            prepared.has_dwrite(),
+            "width-changing reflow keeps DirectWrite state resident for consecutive resize frames"
+        );
         assert!(engine.lines(&first).len() >= engine.lines(&second).len());
+
+        // Re-laying out at the same width (resting) releases immediately.
+        let _ = engine.layout(&prepared, wider);
+        assert!(
+            !prepared.has_dwrite(),
+            "same-width re-layout must release DirectWrite state"
+        );
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Short single-line text whose measured intrinsic width stays constant
+        // while container `max_width` changes across live-resize steps must
+        // still stay cached in the hot-reflow set.
+        let short = engine.prepare(&text(&[("Status OK", plain(14.0))]));
+        let s0 = engine.measure(&short, Some(px(240.0)));
+        let _ = engine.layout(&short, s0);
+        assert!(
+            !short.has_dwrite(),
+            "initial layout of short label releases"
+        );
+        let s1 = engine.measure(&short, Some(px(320.0)));
+        assert_eq!(s0.width, s1.width);
+        let _ = engine.layout(&short, s1);
+        assert!(
+            short.has_dwrite(),
+            "changing measure max_width keeps short label cached during live resize"
+        );
+        let s2 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s2);
+        assert!(short.has_dwrite());
+        let s3 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s3);
+        assert!(
+            !short.has_dwrite(),
+            "repeating the same measure and layout widths releases again"
+        );
 
         // Indented paragraphs (`textIndent`) also defer COM inline objects and release them.
         let mut options = nsh_core::TextOptions::default();
@@ -5397,14 +5621,63 @@ mod tests {
         assert!(laid_lines[0].x.0 >= 23.0);
     }
 
+    #[test]
+    fn hot_reflow_cache_bounds_capacity_and_expires_after_idle() {
+        let engine = engine();
+        let style = plain(14.0);
+        let total = MAX_HOT_REFLOW + 24;
+        let nodes: Vec<Prepared> = (0..total)
+            .map(|i| {
+                let s = format!("Node #{i:03} — Live resize bounded DirectWrite retention test");
+                engine.prepare(&text(&[(&s, style)]))
+            })
+            .collect();
+
+        // Initial static layout leaves zero DirectWrite layouts resident.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(180.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(nodes.iter().filter(|p| p.has_dwrite()).count(), 0);
+
+        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent nodes.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            MAX_HOT_REFLOW,
+            "hot-reflow cache must strictly cap resident DirectWrite layouts at MAX_HOT_REFLOW"
+        );
+        assert!(
+            nodes[..24].iter().all(|p| !p.has_dwrite()),
+            "oldest evicted nodes must have released DirectWrite state"
+        );
+        assert!(
+            nodes[24..].iter().all(|p| p.has_dwrite()),
+            "most recently reflowed nodes stay resident during live resize"
+        );
+
+        // Once quiet past `HOT_REFLOW_TTL`, sweeping releases all remaining layouts.
+        engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            0,
+            "idle expiry must drop hot-reflow layouts back to zero"
+        );
+        assert!(nodes.iter().all(|p| p.lines_capacity() == 0));
+    }
+
     /// Microbenchmark measuring repeated text reflow (`measure` + `layout`
-    /// across cycling widths on mixed CJK/ASCII strings) comparing lazy-build +
-    /// release-after-layout (`release = true`) against retaining DirectWrite
-    /// COM state (`release = false`), plus resting node footprint.
+    /// across cycling widths on mixed CJK/ASCII strings) comparing the
+    /// adaptive lazy-release + hot-reflow policy (`ReleasePolicy::Adaptive`)
+    /// against always retaining DirectWrite COM state (`ReleasePolicy::Keep`),
+    /// plus resting node footprint.
     #[test]
     #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_text_reflow_lazy_release_vs_retained -- --ignored --nocapture"]
     fn bench_text_reflow_lazy_release_vs_retained() {
-        use std::{hint::black_box, time::Instant};
+        use std::hint::black_box;
 
         let engine = engine();
         let style = plain(14.0);
@@ -5417,7 +5690,7 @@ mod tests {
         let long_t = text(&[(
             "1. Overview: desktop forms and scrollable lists often mount hundreds of static text labels whose DirectWrite layouts are only needed during measure and layout.\n\
              2. Scope: cover single-line labels, wrapped multi-line fields, multi-paragraph notes with mixed CJK/ASCII runs, and tail-ellipsized summaries.\n\
-             3. Trade-off: compare repeated container reflow latency when releasing COM layouts after shaping versus keeping them resident.",
+             3. Trade-off: compare repeated container reflow latency when releasing COM layouts at rest while keeping hot-reflow nodes cached versus retaining every layout forever.",
             style,
         )]);
         let mut ellipsized_t = medium_t.clone();
@@ -5443,7 +5716,7 @@ mod tests {
             let w0 = engine.measure(&p_rel, Some(px(widths[0])));
             black_box(engine.layout(&p_rel, w0));
             let w0k = engine.measure(&p_keep, Some(px(widths[0])));
-            black_box(engine.layout_inner(&p_keep, w0k, false));
+            black_box(engine.layout_inner(&p_keep, w0k, ReleasePolicy::Keep));
 
             let mut rel_measure_ns = 0u128;
             let mut rel_layout_ns = 0u128;
@@ -5468,7 +5741,7 @@ mod tests {
                 let measured = engine.measure(&p_keep, Some(w));
                 keep_measure_ns += tm.elapsed().as_nanos();
                 let tl = Instant::now();
-                black_box(engine.layout_inner(&p_keep, measured, false));
+                black_box(engine.layout_inner(&p_keep, measured, ReleasePolicy::Keep));
                 keep_layout_ns += tl.elapsed().as_nanos();
             }
             let keep_total = t_keep.elapsed();
@@ -5481,7 +5754,7 @@ mod tests {
             let keep_l_us = keep_layout_ns as f64 / 1e3 / REFLOWS as f64;
 
             eprintln!(
-                "  {name:26} | release=true : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | release=false: {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | overhead={:+.1} us ({:.2}x)",
+                "  {name:26} | adaptive     : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | always_keep  : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | overhead={:+.1} us ({:.2}x)",
                 rel_us,
                 rel_m_us,
                 rel_l_us,
@@ -5491,8 +5764,10 @@ mod tests {
                 rel_us - keep_us,
                 rel_us / keep_us.max(0.001),
             );
-            assert!(!p_rel.has_dwrite());
-            assert_eq!(p_rel.lines.borrow().capacity(), 0);
+            assert!(p_rel.has_dwrite(), "hot reflow keeps layout resident");
+            engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+            assert!(!p_rel.has_dwrite(), "idle sweep drops layout back to 0");
+            assert_eq!(p_rel.lines_capacity(), 0);
             assert!(p_keep.has_dwrite());
         }
 
@@ -5518,20 +5793,20 @@ mod tests {
         let resident_rel = prepared_rel.iter().filter(|p| p.has_dwrite()).count();
         let lines_bytes_rel: usize = prepared_rel
             .iter()
-            .map(|p| p.lines.borrow().capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
             .sum();
 
         let prepared_keep: Vec<Prepared> = samples.iter().map(|s| engine.prepare(s)).collect();
         let t_lay_keep = Instant::now();
         for p in &prepared_keep {
             let m = engine.measure(p, Some(px(260.0)));
-            black_box(engine.layout_inner(p, m, false));
+            black_box(engine.layout_inner(p, m, ReleasePolicy::Keep));
         }
         let lay_keep_ms = t_lay_keep.elapsed().as_secs_f64() * 1e3;
         let resident_keep = prepared_keep.iter().filter(|p| p.has_dwrite()).count();
         let lines_bytes_keep: usize = prepared_keep
             .iter()
-            .map(|p| p.lines.borrow().capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
             .sum();
 
         eprintln!("\n=== Resting Static Text Nodes ({NODES} distinct cells) ===");
@@ -5539,10 +5814,10 @@ mod tests {
             "  prepare_only (display:none): {prep_ms:.2} ms | resident_dwrite={resident_after_prepare}/{NODES}"
         );
         eprintln!(
-            "  initial_layout release=true : {lay_rel_ms:.2} ms | resident_dwrite={resident_rel}/{NODES} | lines_vec_bytes={lines_bytes_rel}"
+            "  initial_layout adaptive    : {lay_rel_ms:.2} ms | resident_dwrite={resident_rel}/{NODES} | lines_vec_bytes={lines_bytes_rel}"
         );
         eprintln!(
-            "  initial_layout release=false: {lay_keep_ms:.2} ms | resident_dwrite={resident_keep}/{NODES} | lines_vec_bytes={lines_bytes_keep}"
+            "  initial_layout always_keep : {lay_keep_ms:.2} ms | resident_dwrite={resident_keep}/{NODES} | lines_vec_bytes={lines_bytes_keep}"
         );
         assert_eq!(resident_after_prepare, 0);
         assert_eq!(resident_rel, 0);
