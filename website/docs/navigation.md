@@ -255,7 +255,8 @@ In Rust, each prop below is a method of `nav_page()` in snake case: `.title(..)`
 | `ios={{ headerLeftSystemItem }}` | same as `headerRightSystemItem` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
 | `ios={{ headerRightSymbol }}` | `string` | | iOS: UIKit's own bar button showing the SF Symbol of that name (`"slider.horizontal.3"`) in place of `headerRight`'s views; a press on it is a press on the first pressable view of `headerRight`, and VoiceOver reads that view's label. `headerRightSystemItem` wins over it; a name SF Symbols does not have shows `headerRight` as it is. Android shows `headerRight` as it is. |
 | `ios={{ headerLeftSymbol }}` | `string` | | iOS: the same, at the start of the header, pressing `headerLeft`. |
-| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label), with optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
+| `ios={{ headerRightItems }}` | `HeaderItem[]` | | iOS: several UIKit bar buttons at the end of the header (first at the trailing edge). Each item shows exactly one of `systemItem`, `symbol` or `label` (the button's title when it has neither system item nor symbol; otherwise VoiceOver's label); a `symbol` item can add a `title`, shown after the symbol in the same button (VoiceOver reads it unless `label` is set). Items take an optional `key` (to keep the `UIBarButtonItem` across updates; also its accessibility identifier, which tests press it by: `id:<key>`), `disabled`, `onPress` (when it has no menu), and `menu` (`nsh/desktop`'s [`MenuItem`](../modules/nsh-desktop.md#menu-items) items: `onSelect`, `destructive`, `inline`, `symbol`). A non-empty list wins over `headerRightSystemItem` / `headerRightSymbol` and leaves `headerRight`'s views out of the iOS bar (they stay the fallback on Android, the desktops and the web). An empty list is unset. |
+| `ios={{ headerLeftItems }}` | `HeaderItem[]` | | iOS: the same, at the start of the header (first at the leading edge, after the back button when one shows); a non-empty list wins over `headerLeftSystemItem` / `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS bar. |
 | `headerTitle` | `JSX.Element` | | iOS and Android: views replacing the title. |
 | `headerLargeTitle` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls. |
 | `headerBackTitle` | `string` | | The label of the back button that leads back to this page (iOS; Android's up arrow says it to screen readers). |
@@ -324,6 +325,22 @@ nav_page()
 ```
 
 `headerRight` stays the fallback for Android, the desktops and the web. A non-empty `headerRightItems` wins over `headerRightSystemItem` and `headerRightSymbol`.
+
+`headerLeftItems` does the same at the start of the header, with `headerLeft` as the fallback. A button can show a symbol with a title next to it, as a menu button followed by an upgrade button:
+
+```tsx
+<NavPage
+  headerLeft={<Text onPress={openMenu}>Menu</Text>}
+  ios={{
+    headerLeftItems: [
+      { key: "menu", symbol: "line.3.horizontal", label: "Menu", onPress: openMenu },
+      { key: "upgrade", symbol: "sparkles", title: "Upgrade", onPress: upgrade },
+    ],
+  }}
+/>
+```
+
+In Rust: `.header_left_items(vec![HeaderItem::symbol("line.3.horizontal").label("Menu").on_press(open_menu), HeaderItem::symbol_title("sparkles", "Upgrade").on_press(upgrade)])`.
 
 Header items are ordinary views, so they can be pressable and reactive:
 
