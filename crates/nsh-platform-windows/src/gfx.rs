@@ -99,6 +99,7 @@ pub(crate) fn get() -> Result<std::rc::Rc<Gfx>> {
 pub(crate) fn lost() {
     log::warn!("the graphics device was lost; recreating it");
     crate::text::invalidate_rendering_params();
+    crate::render::clear_geometry_cache();
     GFX.with(|g| g.borrow_mut().take());
     GENERATION.with(|g| g.set(g.get() + 1));
 }
