@@ -630,3 +630,33 @@ fn a_numeric_code_shows_the_number_pad_and_an_alphanumeric_one_the_keyboard() {
     assert_eq!(keyboards::<Uncontrolled>(), [KeyboardType::Number]);
     assert_eq!(keyboards::<Alphanumeric>(), [KeyboardType::Default]);
 }
+
+/// A code field the app describes by its help line.
+#[component]
+fn DescribedCode() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            otp_input()
+                .test_id("code")
+                .accessibility_label("Code")
+                .accessibility_described_by(help),
+        )
+        .child(text("Sent by text message.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_field() {
+    let app = start::<DescribedCode>();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("label:Code"),
+        Ok(Some(screen.id("text:Sent by text message.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("label:Code"),
+        Ok(Some("Sent by text message.".to_owned()))
+    );
+    // The field under the cells takes the focus, not the cells' row.
+    assert_eq!(screen.accessibility_described_by("id:code"), Ok(None));
+}

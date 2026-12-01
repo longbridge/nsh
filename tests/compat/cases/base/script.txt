@@ -5254,3 +5254,22 @@ prop id:focus-switch focusable false
 prop id:steps accessibilityValue text=Step 2 of 5
 tap id:unstep
 prop id:steps accessibilityValue min=0 max=100 now=40
+
+# base-field-described-by
+tap id:case-base-field-described-by
+# The help line is read after each control's name, on the element that
+# takes the focus: the switch, each radio of the group, both thumbs, the
+# triggers and the fields' inputs.
+prop label:Alerts accessibilityDescription Required for checkout.
+prop id:free accessibilityDescription Required for checkout.
+prop id:plus accessibilityDescription Required for checkout.
+prop label:Low accessibilityDescription Required for checkout.
+prop label:High accessibilityDescription Required for checkout.
+prop label:Food accessibilityDescription Required for checkout.
+prop label:Amount accessibilityDescription Required for checkout.
+prop label:Code accessibilityDescription Required for checkout.
+prop label:Tags accessibilityDescription Required for checkout.
+prop label:Deadline accessibilityDescription Required for checkout.
+prop label:Start accessibilityDescription Required for checkout.
+prop label:Color accessibilityDescription Required for checkout.
+covers [props] accessibilityDescribedBy

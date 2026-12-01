@@ -361,6 +361,10 @@ pub struct DatePickerProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes it for screen readers (its error
+    /// or help line), read on the trigger after its name each time it is
+    /// focused, as a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// How screen readers hear the value (`chrono`'s format, default
     /// `"%Y/%m/%d"` and the time at `timePrecision`: `gpui-component`'s
     /// `date_format`).
@@ -787,6 +791,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         hour_cycle: props.hour_cycle,
         disabled: props.disabled,
         accessibility_label: props.time_accessibility_label,
+        accessibility_described_by: Prop::bind(|| None),
         segment_class: props.segment_class,
         segment_style: props.segment_style,
         separator_class: props.separator_class,
@@ -945,6 +950,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             t.element_ref(&anchor)
                 .role(AccessibilityRole::Combobox)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 .disabled(props.disabled)
                 .focusable(move || !props.disabled.get())
                 .accessibility_state(move || AccessibilityState {

@@ -1794,3 +1794,74 @@ fn the_pointer_moving_the_highlight_draws_nothing() {
     assert_eq!((few.made, few.deleted, few.renders), (0, 0, 0));
     assert!(few.items <= MOVE_ITEMS, "{} mount items", few.items);
 }
+
+/// A select the app describes by its help line until it presses "Drop
+/// help", and one whose own trigger names its help line itself.
+#[component]
+fn DescribedSelects() -> impl IntoElement {
+    let food_help = element_ref();
+    let drink_help = element_ref();
+    let named = signal(true);
+    let trigger = |words: &'static str| view().w(px(160.0)).h(px(30.0)).child(text(words));
+    view()
+        .child(
+            select()
+                .test_id("food")
+                .items(vec![SelectItem::new("apple", "Apple")])
+                .accessibility_label("Food")
+                .accessibility_described_by(Prop::bind(move || match named.get() {
+                    true => food_help.into(),
+                    false => None,
+                }))
+                .trigger(trigger("Pick food")),
+        )
+        .child(text("Served at noon.").element_ref(&food_help))
+        .child(
+            select()
+                .items(vec![SelectItem::new("tea", "Tea")])
+                .accessibility_label("Drink")
+                .trigger(trigger("Pick a drink").accessibility_described_by(Some(drink_help))),
+        )
+        .child(text("Served hot.").element_ref(&drink_help))
+        .child(
+            view()
+                .on_press(move |_: &()| named.set(false))
+                .child(text("Drop help")),
+        )
+}
+
+#[test]
+fn its_help_line_is_read_on_the_trigger_and_an_app_triggers_own_stays() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedSelects>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(Some(screen.id("text:Served at noon.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(Some("Served at noon.".to_owned()))
+    );
+    // The trigger takes the focus: the select around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:food"), Ok(None));
+    // A select that names none leaves the app's trigger its own.
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Drink]"),
+        Ok(Some(screen.id("text:Served hot.").unwrap()))
+    );
+    app.press("text:Drop help").unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(None)
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(None)
+    );
+}
