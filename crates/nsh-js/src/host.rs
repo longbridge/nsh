@@ -2895,6 +2895,226 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A host with the language data of `languages`, registered as the
+    /// bundle's `i18n` registers it (`nsh-i18n`).
+    fn host_with_languages(languages: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let mut data = serde_json::Map::new();
+        for lang in languages {
+            let value = nsh_i18n::language_data(lang).unwrap();
+            data.insert((*lang).into(), serde_json::from_str(value).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), data));
+        host
+    }
+
+    /// `Intl.RelativeTimeFormat` writes past and future counts for every
+    /// unit, with the unit's plural.
+    #[test]
+    fn relative_times_format_past_and_future_for_every_unit() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en");
+            const cases = [
+              ["second", -3, 2], ["minute", -3, 2], ["hour", -3, 2],
+              ["day", -3, 2], ["week", -3, 2], ["month", -3, 2],
+              ["quarter", -3, 2], ["year", -3, 2],
+            ];
+            for (const [unit, past, future] of cases) {{
+              report(f.format(past, unit) + " / " + f.format(future, unit));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "3 seconds ago / in 2 seconds",
+                "3 minutes ago / in 2 minutes",
+                "3 hours ago / in 2 hours",
+                "3 days ago / in 2 days",
+                "3 weeks ago / in 2 weeks",
+                "3 months ago / in 2 months",
+                "3 quarters ago / in 2 quarters",
+                "3 years ago / in 2 years",
+            ]
+        );
+    }
+
+    /// `numeric: "auto"` writes the named times a language has, and the
+    /// count where it has none.
+    #[test]
+    fn relative_times_auto_uses_the_named_times() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(f.format(-1, "day"));
+            report(f.format(1, "day"));
+            report(f.format(0, "day"));
+            report(f.format(-0, "day"));
+            report(f.format(0, "second"));
+            report(f.format(0, "minute"));
+            report(f.format(-1, "minute"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "yesterday",
+                "tomorrow",
+                "today",
+                "today",
+                "now",
+                "this minute",
+                "1 minute ago",
+            ]
+        );
+    }
+
+    /// Each `style` writes its own pattern.
+    #[test]
+    fn relative_times_write_every_style() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            for (const style of ["long", "short", "narrow"]) {{
+              const f = new Intl.RelativeTimeFormat("en", {{ style }});
+              report(style + ": " + f.format(-3, "second") + " / " + f.format(2, "day"));
+            }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "long: 3 seconds ago / in 2 days",
+                "short: 3 sec. ago / in 2 days",
+                "narrow: 3s ago / in 2d",
+            ]
+        );
+    }
+
+    /// The shipped languages write their own patterns and plural forms.
+    #[test]
+    fn relative_times_use_other_languages() {
+        let host = host_with_languages(&["de", "ja", "pl", "ru", "tr"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = (locale, options) => new Intl.RelativeTimeFormat(locale, options);
+            report(f("tr").format(-5, "minute"));
+            report(f("de").format(-3, "day"));
+            report(f("de", {{ numeric: "auto" }}).format(2, "day"));
+            report(f("ru").format(-1, "minute"));
+            report(f("ru").format(-2, "minute"));
+            report(f("ru").format(-5, "minute"));
+            report(f("pl").format(-5, "minute"));
+            report(f("ja").format(-2, "week"));
+            report(f("ja", {{ numeric: "auto" }}).format(0, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "5 dakika önce",
+                "vor 3 Tagen",
+                "übermorgen",
+                "1 минуту назад",
+                "2 минуты назад",
+                "5 минут назад",
+                "5 minut temu",
+                "2 週間前",
+                "今日",
+            ]
+        );
+    }
+
+    /// `formatToParts` gives the number and literal parts in order, the
+    /// number parts naming their unit; `resolvedOptions` reports the
+    /// style, numeric and numbering system.
+    #[test]
+    fn relative_times_report_their_parts_and_options() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            report(JSON.stringify(en.formatToParts(-1000, "day")));
+            report(JSON.stringify(en.formatToParts(-1, "day")));
+            const auto = new Intl.RelativeTimeFormat("en", {{ numeric: "auto" }});
+            report(JSON.stringify(auto.formatToParts(-1, "day")));
+            const options = new Intl.RelativeTimeFormat("en", {{ style: "short", numeric: "auto" }}).resolvedOptions();
+            report([options.locale, options.style, options.numeric, options.numberingSystem].join());
+            report(en.format(-0, "day") + " / " + en.format(0, "day") + " / " + en.format(1.5, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"group","value":",","unit":"day"},{"type":"integer","value":"000","unit":"day"},{"type":"literal","value":" days ago"}]"#,
+                r#"[{"type":"integer","value":"1","unit":"day"},{"type":"literal","value":" day ago"}]"#,
+                r#"[{"type":"literal","value":"yesterday"}]"#,
+                "en,short,auto,latn",
+                "0 days ago / in 0 days / in 1.5 days",
+            ]
+        );
+    }
+
+    /// An invalid value, unit, style or numeric option throws, and
+    /// `format` needs a `RelativeTimeFormat`.
+    #[test]
+    fn relative_times_reject_invalid_arguments() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = new Intl.RelativeTimeFormat("en");
+            try {{ en.format(NaN, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(Infinity, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(undefined, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "fortnight"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(-1, "DAY"); }} catch (e) {{ report(e.name); }}
+            try {{ en.format(1n, "day"); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            try {{ new Intl.RelativeTimeFormat("en", {{ numeric: "sometimes" }}); }} catch (e) {{ report(e.name); }}
+            try {{ Intl.RelativeTimeFormat("en"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                "TypeError",
+            ]
+        );
+    }
+
+    /// A locale without data resolves to English, as the other formats do.
+    #[test]
+    fn relative_times_fall_back_to_english() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const f = new Intl.RelativeTimeFormat("xx");
+            report(f.resolvedOptions().locale);
+            report(f.format(2, "day"));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["en-US", "in 2 days"]);
+    }
+
     /// A named zone the app ships (nsh.json `timeZones`, packed into the
     /// bundle's `i18n` by `nsh-i18n`) formats at its offset at each
     /// instant: across daylight saving time in New York, at half an hour
