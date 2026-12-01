@@ -602,6 +602,12 @@ it near the bottom of the window):
 - Accepting replaces the item's `range` (else the query) with its `insertText` (else its label), as one step undo
   takes back, at the caret and at every other caret with the same text before it, and reports
   `onCompletionAccept({ item })`.
+- An item of kind `"snippet"` inserts an LSP snippet at the primary caret: `$n` and `${n}` are empty placeholders,
+  `${n:default}` a placeholder with text, `${n|one,two|}` a choice (the first text), `${VAR:default}` a variable (`$VAR` and
+  `${VAR}` insert nothing), `$0` the final stop, and `\$`, `\}` and `\\` escapes. A nested placeholder inserts its
+  default text. The first placeholder is selected, Tab and Shift+Tab walk the stops, and placeholders with the same
+  number are selected and edited together. `$0` (else the snippet's end) is last; Escape or an edit outside the
+  placeholders ends the walk. Only `"snippet"` items are expanded; another item inserts its text as it is.
 - The list closes as the caret leaves the word, on a space or other punctuation, when the editor loses the focus and
   when the caret scrolls out of view.
 
