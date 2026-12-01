@@ -1145,8 +1145,16 @@ fn LeafBox() -> impl IntoElement {
             .w(move || Length::from(px(size().0)))
             .h(move || Length::from(px(size().1)))
     };
+    // Its parent has a listener too: a plain one would be a layer node
+    // (#2066), with no view of its own in the hierarchy to find.
     view()
-        .child(view().test_id("leaf-box").items_start().child(label()))
+        .child(
+            view()
+                .test_id("leaf-box")
+                .items_start()
+                .on_press(|| {})
+                .child(label()),
+        )
         .child(
             view()
                 .test_id("view-box")
@@ -1224,6 +1232,64 @@ fn leaf_keeps_picture(mtm: MainThreadMarker) {
     println!("mount: leaf picture: ok ({ink:?})");
 }
 
+/// A pill (a background, a radius, a border) holding a text in a plain
+/// view, and the same pill with a listener.
+#[component]
+fn Pills() -> impl IntoElement {
+    let pill = || {
+        view()
+            .p(px(4.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(0x2266cc))
+            .bg(rgb(0xd1fadf))
+            .child(text("Running"))
+    };
+    view()
+        .child(view().test_id("pill-node").on_press(|| {}).child(pill()))
+        .child(
+            view()
+                .test_id("pill-view")
+                .on_press(|| {})
+                .child(pill().on_press(|| {})),
+        )
+}
+
+/// A plain view whose only decoration is a background, a border and a
+/// radius is a layer node (#2066): no view in the hierarchy, its box in its
+/// parent's layer draws them, and it draws as the same view with one.
+fn decorated_node(mtm: MainThreadMarker) {
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<Pills>().into());
+    let root = shown.view();
+    until("the pills' drawing", Duration::from_secs(5), || {
+        ["pill-node", "pill-view"]
+            .iter()
+            .all(|id| find(&root, id).is_some_and(|v| ink_box(&v).is_some()))
+    });
+    settle(0.1);
+    let node = find(&root, "pill-node").expect("the node's parent");
+    let view = find(&root, "pill-view").expect("the view's parent");
+    assert!(
+        holder(&node).subviews().is_empty(),
+        "the pill is a layer node, with no view in the hierarchy"
+    );
+    assert!(
+        !holder(&view).subviews().is_empty(),
+        "the pill with a listener is a view"
+    );
+    let boxes = leaf_layer_list(&node);
+    let b = boxes.first().expect("the pill's box");
+    assert!(
+        b.backgroundColor().is_some(),
+        "its box draws its background"
+    );
+    assert_eq!(b.cornerRadius(), 8.0, "its box draws its radius");
+    assert_eq!(b.borderWidth(), 1.0, "its box draws its border");
+    assert_eq!(ink_box(&node), ink_box(&view), "the node draws as the view");
+    println!("mount: decorated node: ok");
+}
+
 /// The benchmark alone, in a process nothing else ran in: as the former
 /// `tests/mount.rs` ran it with `NSH_MOUNT_BENCH_ONLY`.
 pub(super) fn bench_alone() {
@@ -1240,6 +1306,7 @@ pub(super) fn run() {
     deleted_subtree(mtm);
     leaf_order(mtm);
     leaf_keeps_picture(mtm);
+    decorated_node(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);
     }

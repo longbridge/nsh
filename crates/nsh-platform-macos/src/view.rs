@@ -2017,9 +2017,23 @@ pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
 }
 
 thread_local! {
-    /// The views the batch being applied gives the `Cell` role: their props
-    /// arrive after their `Insert`, as the mount is bottom-up (#2066).
-    pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+    /// The views the batch being applied gives a listener, props, tracked
+    /// states or a style that keep them from being layer nodes
+    /// ([`NshView::box_ok`]): those arrive after their `Insert`, as the
+    /// mount is bottom-up, and a node made then would turn back into a
+    /// view right away (#2066).
+    pub(crate) static NOT_BOX: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+}
+
+/// Whether `props` leave a view a layer node: accessibility and `testID`
+/// only, which its own view answers for (#2066).
+pub(crate) fn box_props(props: &nsh_core::ViewProps) -> bool {
+    *props == Default::default() || {
+        let mut props = props.clone();
+        props.accessibility = Default::default();
+        props.test_id = None;
+        props == Default::default()
+    }
 }
 
 /// Makes `view` layer-backed with the policies every view of ours uses.
@@ -2639,8 +2653,9 @@ impl NshView {
     fn unleaf_content_layer(&self) {
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
-            // its leaves.
+            // its leaves; its view's layer draws its decoration again.
             b.removeFromSuperlayer();
+            crate::decor::undecorate_box(&b);
             b.setTransform(IDENTITY);
             b.setOpacity(1.0);
             b.setHidden(false);
@@ -2649,6 +2664,7 @@ impl NshView {
             if let Some(host) = self.ns().layer() {
                 host.addSublayer(&b);
             }
+            crate::decor::redecorate(self);
             return;
         }
         let Some(layer) = self
@@ -3146,9 +3162,14 @@ impl NshView {
                 b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
             }
             if let Ok(s) = self.0.ivars().state.try_borrow() {
-                let clips = s.clips();
-                if b.masksToBounds() != clips {
-                    b.setMasksToBounds(clips);
+                if self.is_leaf_layer() {
+                    // A layer node's box draws its decoration (#2066).
+                    crate::decor::decorate_box(b, &s, size);
+                } else {
+                    let clips = s.clips();
+                    if b.masksToBounds() != clips {
+                        b.setMasksToBounds(clips);
+                    }
                 }
             }
         }
@@ -3285,7 +3306,7 @@ impl NshView {
         if in_cell
             && match self.kind() {
                 ViewKind::Text => self.leaf_eligible(),
-                ViewKind::View => self.box_ok(false),
+                ViewKind::View => self.box_ok(),
                 _ => false,
             }
         {
@@ -3487,9 +3508,19 @@ impl NshView {
             .all(|l| l.ivars().cell_box.borrow().is_some() || l.ivars().leaf_of.get() == 0)
     }
 
-    /// Whether it is a leaf with a box ([`Ivars::cell_box`]).
-    fn is_cell_leaf(&self) -> bool {
+    /// Whether it is a leaf with a box ([`Ivars::cell_box`]): a layer node.
+    pub(crate) fn is_cell_leaf(&self) -> bool {
         self.is_leaf_layer() && self.ivars().cell_box.borrow().is_some()
+    }
+
+    /// Draws its decoration on its box while it is a layer node (#2066).
+    pub(crate) fn decorate_box(&self) {
+        let Some(b) = self.ivars().cell_box.borrow().clone() else {
+            return;
+        };
+        if let Ok(s) = self.0.ivars().state.try_borrow() {
+            crate::surface::quiet(|| crate::decor::decorate_box(&b, &s, b.bounds().size));
+        }
     }
 
     /// Keeps its place in `parent`'s [`Ivars::kids_order`] (inserted below
@@ -3597,48 +3628,35 @@ impl NshView {
         self.container().layer()
     }
 
-    /// A table cell (`role(Cell)`, also when the batch gives it the role
-    /// later) whose only decoration is a rectangular clip, with no
-    /// listener, props but accessibility and `testID`, or hosted views
-    /// (#2066): nothing needs its `NSView` in the hierarchy. Its own view
-    /// still answers accessibility for it; its leaves are in its box. A
-    /// plain view in a cell leaf (what the app's render puts in it) is one
-    /// the same way.
+    /// A layer node: a plain view whose decoration its box draws itself
+    /// ([`crate::decor::box_draws`]: a background, a uniform border, one
+    /// radius, a clip, its opacity), with no listener, props but
+    /// accessibility and `testID`, tracked states, hosted views, inputs,
+    /// scrolling or child views (#2066): nothing needs its `NSView` in the
+    /// hierarchy. Its box ([`Ivars::cell_box`]) is in its nearest view's
+    /// layer tree, at any depth, and holds its own leaves. Its own view
+    /// still answers accessibility for it; picking and selection go to
+    /// its nearest view.
     fn cell_leaf_eligible(&self) -> bool {
-        let in_box = self.parent_view().is_some_and(|p| p.is_cell_leaf());
-        self.box_ok(!(in_box && self.is_leaf_layer()))
+        self.box_ok()
     }
 
-    /// [`Self::cell_leaf_eligible`], with or without the `Cell` role.
-    fn box_ok(&self, need_cell: bool) -> bool {
+    /// [`Self::cell_leaf_eligible`].
+    fn box_ok(&self) -> bool {
         if self.kind() != ViewKind::View || self.container().subviews().count() != 0 {
             return false;
         }
-        let s = self.state();
-        if need_cell {
-            let role = s.props.accessibility.role;
-            let cell = role == nsh_core::AccessibilityRole::Cell
-                || (role == nsh_core::AccessibilityRole::default()
-                    && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
-            if !cell {
-                return false;
-            }
+        if NOT_BOX.with_borrow(|ids| ids.contains(&self.id())) {
+            return false;
         }
-        // Accessibility and `testID` only: its own view answers for it.
-        let props_ok = *s.props == Default::default() || {
-            let mut props = (*s.props).clone();
-            props.accessibility = Default::default();
-            props.test_id = None;
-            props == Default::default()
-        };
-        props_ok
-            && crate::decor::bare_but_clip(&s)
+        let s = self.state();
+        box_props(&s.props)
+            && crate::decor::box_draws(&s)
             && s.events == Default::default()
             && s.tracked == 0
             && s.natives.is_empty()
             && s.input_count == 0
             && s.scroll.is_none()
-            && s.opacity() >= 1.0
     }
 
     /// A text with no listener, props, tracked states, hosted views or

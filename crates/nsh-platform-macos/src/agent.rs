@@ -323,17 +323,21 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
 /// its middle.
 fn mapped(view: &crate::view::NshView, rect: NSRect) -> Option<Bounds<Points>> {
     crate::scroll::commit_ancestors(view);
-    // A leaf (#2066) is in no window: measure it in its parent's container.
-    let plain = match view.parent_view().filter(|_| view.is_leaf_layer()) {
-        Some(parent) => {
-            let o = view.ns().frame().origin;
-            let at = NSRect::new(
-                NSPoint::new(o.x + rect.origin.x, o.y + rect.origin.y),
-                rect.size,
-            );
-            in_window(&parent.container(), at)?
+    // A leaf (#2066) is in no window: measure it in its nearest view's
+    // container, through the layer nodes it may be in, at any depth.
+    let plain = if view.is_leaf_layer() {
+        let (mut leaf, mut at) = (view.clone(), rect);
+        loop {
+            let parent = leaf.parent_view()?;
+            let o = leaf.ns().frame().origin;
+            at.origin = NSPoint::new(o.x + at.origin.x, o.y + at.origin.y);
+            if !parent.is_leaf_layer() {
+                break in_window(&parent.container(), at)?;
+            }
+            leaf = parent;
         }
-        None => in_window(view.ns(), rect)?,
+    } else {
+        in_window(view.ns(), rect)?
     };
     let (x0, y0) = (rect.origin.x as f32, rect.origin.y as f32);
     let (w, h) = (rect.size.width as f32, rect.size.height as f32);

@@ -793,6 +793,10 @@ pub(crate) fn hide_children(view: &NshView, hidden: bool) {
 /// Applies a view's decoration (background, corners, borders, shadows,
 /// clipping, effects) to its layers. Cheap when nothing changed.
 pub(crate) fn apply(view: &NshView) {
+    if view.is_cell_leaf() {
+        // A layer node's box draws it ([`decorate_box`]).
+        return view.decorate_box();
+    }
     let Some(layer) = view.ns().layer() else {
         return;
     };
@@ -872,19 +876,27 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && s.gpu.is_none()
 }
 
-/// [`bare`] but for a clip to its rectangle (no radii), which a cell
-/// leaf's box does itself (#2066).
-pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
-    let style = &s.style;
-    let rect = {
-        let r = style.radii();
-        r.top_left.0 <= 0.0
-            && r.top_right.0 <= 0.0
-            && r.bottom_left.0 <= 0.0
-            && r.bottom_right.0 <= 0.0
-    };
-    rect && s.background().is_transparent()
-        && !s.borders().is_visible()
+/// Whether a layer node's box ([`crate::view`], #2066) draws all of `s`'s
+/// decoration itself, as a plain `CALayer` does: a background, the same
+/// solid border on every side, one corner radius and a clip to them. No
+/// outline, shadow, filter or other effect, and nothing that animates it
+/// through the view's own layer (transitions, keyframes, a shader).
+pub(crate) fn box_draws(s: &ViewState) -> bool {
+    style_box_draws(&s.style)
+        && s.anim.background.is_none()
+        && s.anim.border_color.is_none()
+        && s.live.is_none()
+        && s.shader.is_none()
+        && s.gpu.is_none()
+}
+
+/// The part of [`box_draws`] its style decides.
+pub(crate) fn style_box_draws(style: &ViewStyle) -> bool {
+    let borders = &style.borders;
+    let border = !borders.is_visible()
+        || (borders.style == BorderStyle::Solid && borders.uniform().is_some());
+    shared(&style.radii()).is_some()
+        && border
         && style.outline.width.0 <= 0.0
         && style.effects.is_none()
         && style.glass_effect == Default::default()
@@ -892,10 +904,62 @@ pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
         && style.tint_color.is_none()
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
-        && s.anim.background.is_none()
-        && s.anim.border_color.is_none()
-        && s.shader.is_none()
-        && s.gpu.is_none()
+        && style.transition.is_none()
+        && style.animation.is_none()
+}
+
+/// Draws `s`'s decoration ([`box_draws`]) on a layer node's box of `size`
+/// (#2066), writing only what changed: each write is a property Core
+/// Animation records and commits.
+pub(crate) fn decorate_box(layer: &CALayer, s: &ViewState, size: CGSize) {
+    let background = cg_color(s.background());
+    let (bg_now, border_now) = (layer.backgroundColor(), layer.borderColor());
+    if bg_now.as_deref() != background.as_deref() {
+        layer.setBackgroundColor(background.as_deref());
+    }
+    let (width, color) = s
+        .borders()
+        .uniform()
+        .filter(|(w, c)| w.0 > 0.0 && !c.is_transparent())
+        .map_or((0.0, None), |(w, c)| (w.0 as CGFloat, cg_color(c)));
+    if layer.borderWidth() != width {
+        layer.setBorderWidth(width);
+    }
+    if border_now.as_deref() != color.as_deref() {
+        layer.setBorderColor(color.as_deref());
+    }
+    // A radius past half the shorter side is as round as it gets (CSS);
+    // Core Animation draws a larger one wrong.
+    let r = shared(&s.style.radii()).unwrap_or(0.0) as CGFloat;
+    let r = r.min(size.width.min(size.height) / 2.0).max(0.0);
+    if layer.cornerRadius() != r {
+        set_corners(layer, r, s.style.continuous_corners);
+    }
+    let clips = s.clips();
+    if layer.masksToBounds() != clips {
+        layer.setMasksToBounds(clips);
+    }
+}
+
+/// Takes what [`decorate_box`] drew off a box that holds a view's children
+/// in its own layer again, which draws its decoration.
+pub(crate) fn undecorate_box(layer: &CALayer) {
+    layer.setBackgroundColor(None);
+    layer.setBorderWidth(0.0);
+    layer.setBorderColor(None);
+    layer.setCornerRadius(0.0);
+}
+
+/// Applies `view`'s decoration to its own layers anew: once a layer node
+/// is a view again, whatever they held while it was one (#2066).
+pub(crate) fn redecorate(view: &NshView) {
+    if let Some(mut s) = view.try_state_mut() {
+        s.decor.shape = None;
+        s.decor.colors = None;
+    } else {
+        return;
+    }
+    apply(view);
 }
 
 /// What shapes `s`'s layers.
