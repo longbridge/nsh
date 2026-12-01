@@ -43491,6 +43491,70 @@ fn a_view_moved_without_a_bound_is_made_with_its_parent() {
 }
 
 #[test]
+fn what_a_sticky_view_holds_is_made_wherever_it_sticks() {
+    // A sticky view shows away from its frame, as far as its scroll view
+    // scrolls: what it holds is made with it, and stays while it sticks.
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // A header sticking to the top, 3000 of content, a bar sticking to the
+    // bottom (its frame at 3040, far below the viewport and its overscan),
+    // then 3000 more. Each holds a view.
+    ops.extend(child_view(
+        3,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(4, 3, 20.0, &[]));
+    ops.extend(child_view(5, 2, 3000.0, &[]));
+    ops.extend(child_view(
+        6,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(7, 6, 20.0, &[]));
+    ops.extend(child_view(8, 2, 3000.0, &[]));
+    apply(&mut c, ops);
+    // The bar sticks at the bottom of the viewport: its content is made.
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&6) && made.contains(&7), "{made:?}");
+    // Scrolled past the bar, far below the header's frame: the header
+    // sticks at the top, its content is not given up.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(5000.0)), 0);
+    let batch = c.commit().unwrap();
+    let deleted: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Delete { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !deleted.contains(&3) && !deleted.contains(&4),
+        "{deleted:?}"
+    );
+}
+
+#[test]
 fn a_fading_view_is_culled_as_a_still_one() {
     // An animated opacity moves nothing.
     let mut c = core();
@@ -60041,4 +60105,154 @@ fn overlays_keep_the_snap_margin_from_the_window_unless_they_set_one() {
     assert_eq!(place(None, None), Some(8.0));
     assert_eq!(place(None, Some(12.0)), Some(12.0));
     assert_eq!(place(Some(0.0), Some(12.0)), Some(0.0));
+}
+
+/// A clipping parent (`overflow-hidden`, 200×100) holding a focusable view
+/// with `classes`, placed by the parent's `padding`.
+fn focus_ring_in_clip(classes: &str, padding: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(padding)),
+            ("overflow", StyleValue::Str("hidden")),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, classes),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c
+}
+
+#[test]
+fn a_focus_outline_a_clipping_parent_would_cut_is_drawn_inside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2 focus:outline-offset-1", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.width, px(2.0));
+    assert_eq!(style.outline.offset, px(-2.0));
+    // Without the focus there is no ring to move.
+    c.set_states(3, 0);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert!(!style.outline.is_visible());
+}
+
+#[test]
+fn a_focus_outline_with_room_stays_outside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-20 h-10 focus:outline-2 focus:outline-offset-1", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(1.0));
+}
+
+#[test]
+fn a_focus_outline_moves_inside_once_its_room_is_gone() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // The parent loses its padding: the field now touches the clip.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+                ("overflow", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}
+
+#[test]
+fn a_focus_ring_shadow_a_clipping_parent_would_cut_is_inset() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 shadow-md focus:ring-2", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    let shadows = &style.effects.as_ref().unwrap().box_shadows;
+    let rings: Vec<_> = shadows
+        .iter()
+        .filter(|s| s.spread == px(2.0) && s.blur == px(0.0))
+        .collect();
+    assert_eq!(rings.len(), 1);
+    assert!(rings[0].inset);
+    // The blurred drop shadow is not a ring and stays outside.
+    assert!(shadows.iter().any(|s| s.blur.0 > 0.0 && !s.inset));
+}
+
+#[test]
+fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(4.0)),
+        ],
+    );
+    // A field at the top of the content, with room, and one far below
+    // the viewport: scrolled out of sight, not clipped for good.
+    for id in [3, 4] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                class_op(id, "w-full h-40 focus:outline-2"),
+                Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit().unwrap();
+    c.set_states(4, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // Without the padding the ring passes the content's edges.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
 }

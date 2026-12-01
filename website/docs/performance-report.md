@@ -1,6 +1,6 @@
 ---
 title: Performance report
-description: Measured numbers of NSH apps - commit and frame costs from NSH's baselines, and the gallery's frame rate, CPU and memory page by page on Linux, macOS, Windows and iOS - with how to reproduce them.
+description: Measured numbers of NSH apps - commit and frame costs from NSH's baselines, start time, memory and size against a native AppKit window, engine benchmarks on macOS and Linux, and the gallery's frame rate, CPU and memory page by page on Linux, macOS, Windows and iOS - with how to reproduce them.
 order: 62.5
 group: tools
 ---
@@ -22,6 +22,123 @@ From NSH's own baselines (Apple silicon unless noted):
 | Scrolling the photo list, Android emulator (arm64, release) | Rebinding one row ~0.3–0.4 ms (JS ~60 µs) |
 | Engine startup (release) | ~75–155 µs; the global APIs (`fetch`, `URL`, ...) cost nothing until first used, then ~90 µs |
 | Hot reload | ~120 ms from saving a file to the new version running; applying the update 0.2–0.5 ms |
+
+## Startup, memory and CPU against a native window
+
+How close an NSH app comes to a window written directly in AppKit. Measured on a MacBook Air (Apple M3, 8 cores,
+24 GB) with the nightly runtime of 2026-12-01. `examples/counter` is built with `nsh build --release` and loaded by
+the prebuilt runtime. The reference is a counter window written in Swift with AppKit alone.
+
+*Window on screen* is the time from starting the process to its first window on screen, with the files in the disk
+cache. *Footprint* is the memory macOS charges the process (what Activity Monitor shows).
+
+<div class="data-table">
+
+| Measurement | NSH counter, full runtime | NSH counter, runtime with only `js` and `svg` | AppKit window, for reference |
+|---|---|---|---|
+| Window on screen | 180–193 ms | 178–217 ms | 181–205 ms |
+| First start after download | — | ~1.0 s | ~0.6 s |
+| Footprint at rest | 23–24 MB | 22–23 MB | 19–20 MB |
+| Resident (RSS) at rest | 104–110 MB | 98–99 MB | 85–89 MB |
+| CPU at rest | 0–0.8% | 0% | — |
+| Executable, stripped | 54.6 MB | 25.4 MB | 0.06 MB |
+
+</div>
+
+A release build ran in the background during these readings. It adds about 20–50 ms to every start time, for NSH and
+AppKit alike. On a Mac mini (Apple silicon) with nothing else running, the counter is on screen in 125–136 ms.
+
+- **Start**: an NSH app starts as fast as an AppKit window. About 100 ms goes to AppKit itself: `NSApplication`,
+  the menus and the window. NSH's own work takes about 5 ms of it: evaluating the app's bytecode (~0.5 ms) and the
+  first commit (~1 ms headless), the rest laying out text and creating views.
+- **First start after download**: macOS checks a new executable and reads it from disk the first time it runs.
+  A larger executable takes longer, so this time follows the size.
+- **Memory**: an NSH app at rest holds 4–5 MB more than the AppKit window.
+- **CPU**: an app at rest draws no frame and runs no JS.
+- **Size**: the full runtime carries every module, for apps that run without packaging. `nsh package` builds only the
+  modules an app uses, so a packaged app is smaller ([App size](#app-size-1)).
+
+## Engine benchmarks on macOS and Linux
+
+The same benchmarks from `examples/bench`, run on two machines, release builds:
+
+- **macOS**: a Mac mini (Apple silicon), the nightly of 2026-12-01. Its screen was locked, so the display ran at about
+  41 Hz.
+- **Linux**: a desktop (x86_64, 24 threads, Hyprland on Wayland) with a 4K display at 60 Hz.
+
+### Headless
+
+`nsh test --trace` without a window measures the engine, the reactive graph and layout, the code all platforms share.
+A *commit* applies one JS turn's changes. A *mount item* is one change sent to the platform's views.
+
+<div class="data-table">
+
+| Benchmark | Measurement | macOS | Linux |
+|---|---|---|---|
+| Counter (`examples/counter`) | First commit | 0.23 ms (50 mount items) | 0.13 ms |
+| | One tap | 0.10–0.16 ms | 0.01–0.07 ms |
+| `RichEditor`, 1,000 paragraphs | First commit | 6.8 ms (1,658 mount items) | 10.4 ms |
+| | One edit, whole turn | 0.86–0.93 ms | 0.29–0.64 ms |
+| `RichEditorNodeViews`, 300 inline node views | One edit | 1.2 ms (2,104 mount items) | 2.4–5.3 ms |
+| `RichEditorLongDocument`, 5,000 lines | First commit | 15.5 ms | 27.3 ms |
+| `MarkdownDefinitions`, a 40 KB document | First commit | 26.7 ms | 41.9 ms |
+| | One replacement | 6.7–8.5 ms | 9.0–11.3 ms |
+| `TextViewStream` | First commit | 8.4 ms | 18.0 ms |
+| | One streamed chunk | 0.16–0.29 ms | 0.18–0.94 ms |
+| `link-hints`, 2,000 links (21,008 nodes) | First commit | 40.0 ms | 82.1 ms |
+| | One update | 0.43–0.52 ms | 0.49–0.54 ms |
+| `Inputs`, a `Select` of 10,000 items | One keystroke in its search | 0.31–0.69 ms | 0.56–0.87 ms |
+| `data-table`, 100,000 rows × 20 columns | First commit | 4.2 ms | 8.5 ms |
+| | One scroll step | 0.02–0.15 ms | 0.03–0.34 ms |
+
+</div>
+
+First commits take 50–110% longer on the Linux machine. Its x86_64 cores are slower than Apple silicon on one thread,
+and this code is the same on both. Single steps such as a tap or an edit are on par or faster on Linux.
+
+### In a window
+
+`examples/bench/jank/jank.py` starts a real window, animates and scrolls it, and reads every frame. Three runs each:
+
+<div class="data-table">
+
+| Scenario | macOS | Linux |
+|---|---|---|
+| Animation, frame p95 / max | 0.52 / 0.61 ms | 1.54 / 1.89 ms |
+| Scrolling a 10,000-row `List`, frame p95 / max | 2.16 / 3.50 ms | 2.11 / 2.83 ms |
+| Test start to first screen | 586 ms | 559 ms |
+
+</div>
+
+*Test start to first screen* includes starting the test host and packaging the app. It is not the start time a user
+sees; that is in [Startup, memory and CPU](#startup-memory-and-cpu-against-a-native-window).
+
+`examples/bench/data-table` scrolled in a window (`nsh test --target macos --fps`, `--target linux`), 100,000 rows of
+20 columns:
+
+<div class="data-table">
+
+| Measurement | macOS | Linux |
+|---|---|---|
+| Frame p95 | 6.0–6.5 ms | 2.0–2.6 ms |
+| Frames over 8.3 ms | one, in the first second | none |
+| CPU | 40–50% | 13–18% |
+| Commits per scroll wheel event | 2 | 2 |
+
+</div>
+
+Over two minutes of scrolling up and down on macOS, the process grows from 65 MB to about 90 MB in the first 45
+seconds as it fills its glyph, text and layer caches. Over the next 75 seconds it adds 1.7 MB. The JS heap stays at
+0.6 MB and the table keeps 1,014 nodes the whole time.
+
+Reproduce:
+
+```sh
+echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --trace
+python3 examples/bench/jank/jank.py
+```
 
 ## Linux (GTK 4)
 

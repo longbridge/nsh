@@ -840,7 +840,8 @@ tuning:
 - **One popup surface.** Popover, menu, select, combobox and date picker share one style: the popover background, a
   ring-and-shadow edge, the theme radius. A new anchored surface reuses it.
 - **Focus ring outside the border.** The ring is drawn outside the control (its radius the control's plus the ring
-  width), so translucent backgrounds stay intact; leave it room where an ancestor clips.
+  width), so translucent backgrounds stay intact; leave it room where an ancestor clips (NSH draws a ring that
+  would be cut inside the control, a fallback that reads weaker).
 - **Inputs and lists share padding.** Text inputs, selects and the lists they open use the same horizontal padding
   per size, so text in a field and in its dropdown starts on one line.
 

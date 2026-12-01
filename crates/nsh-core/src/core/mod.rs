@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod focus_ring;
 mod follow;
 mod layout_scope;
 mod layout_tree;
@@ -753,6 +754,9 @@ struct Node {
     /// the platform draws one exactly where the layout reserved it. `None`
     /// off a terminal: the border as styled.
     cell_border: Option<u8>,
+    /// Its focus ring was last mounted inside its border box, as an
+    /// ancestor would clip it outside (`focus_ring.rs`).
+    ring_inside: bool,
     /// In a terminal, its layout laid it out as its accessibility label in
     /// place of its content (`terminal_layout`'s icon controls): mounted as
     /// [`ViewStyle::shows_label`], so the platform draws the label exactly
@@ -1090,6 +1094,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
+            ring_inside: false,
             cell_label: terminal_layout::Labelled::No,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
@@ -11158,6 +11163,7 @@ impl<M: TextEngine> Core<M> {
             self.set_frame(key, frame);
         }
         self.sync_cell_style(key, layout, &unrounded);
+        self.sync_focus_ring(key);
         let kind = self.nodes[key as usize].kind;
         if kind == Kind::Input {
             let content = content_box(&l);
