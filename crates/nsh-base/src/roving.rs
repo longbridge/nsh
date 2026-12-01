@@ -51,10 +51,11 @@ pub(crate) enum Pattern {
     Tabs(Option<Axis>),
     /// A radio group: Up / Left the previous radio, Down / Right the next.
     Radios,
-    /// A toggle group on its own: the keys of a tab list (its axis is the
-    /// app's layout, so both pairs move; Home and End the first and last
-    /// toggle).
-    Toggles,
+    /// A toggle group on its own: with an axis, its arrows along it (Left /
+    /// Right in a row, Up / Down in a column) the previous and next toggle,
+    /// the other pair left to the page; without one both pairs move, whatever
+    /// the app's layout. Home the first, End the last.
+    Toggles(Option<Axis>),
     /// A toolbar along its axis: Left / Right (a row) or Up / Down (a
     /// column) the previous and next item, Home and End the first and
     /// last; the other pair is left to the items (a menu's trigger opens
@@ -227,9 +228,13 @@ impl Roving {
         }));
         let focused = computed(move || focus.get().is_some());
         let keys = match pattern {
-            Pattern::Tabs(Some(Axis::Horizontal)) | Pattern::Toolbar(Axis::Horizontal) => ROW_KEYS,
-            Pattern::Tabs(Some(Axis::Vertical)) | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
-            Pattern::Tabs(None) | Pattern::Toggles => TAB_KEYS,
+            Pattern::Tabs(Some(Axis::Horizontal))
+            | Pattern::Toggles(Some(Axis::Horizontal))
+            | Pattern::Toolbar(Axis::Horizontal) => ROW_KEYS,
+            Pattern::Tabs(Some(Axis::Vertical))
+            | Pattern::Toggles(Some(Axis::Vertical))
+            | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
+            Pattern::Tabs(None) | Pattern::Toggles(None) => TAB_KEYS,
             Pattern::Radios => RADIO_KEYS,
         };
         let moved = group.clone();
