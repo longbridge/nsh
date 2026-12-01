@@ -442,6 +442,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
+            self.end_snippet();
             self.bump_text();
             self.bump_selection();
             self.schedule_highlight();
@@ -598,6 +599,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
+                self.snippet_edited(&changes);
             }
         }
         self.restart_blink();
@@ -814,6 +816,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
+            self.snippet_edited(&changes);
             self.restart_blink();
         }
     }

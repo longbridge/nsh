@@ -35,6 +35,7 @@ mod movement;
 mod parts;
 mod search;
 mod select;
+mod snippet;
 pub(crate) mod state;
 mod touch;
 mod types;

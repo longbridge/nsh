@@ -16,7 +16,8 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `controller.rs` | `Ed`: the state, the revisions bindings subscribe to, and what props, keys, typing, presses, the clipboard and the ref do to them; scrolling the caret into view; scheduling the highlighter |
 | `state.rs` | `State`: what the editor holds between frames, outside the reactive graph (buffer, selections, display map, highlighter, marks, matches); what the view draws of each row (`row_content`, `gutter_row`, the rectangles of selections, matches, brackets, diagnostics, indent guides) |
 | `view.rs` | The view: the scroll views, the gutter, the rows' box and its layers, the sink |
-| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, inline completion, and the list's overlay and ghost text |
+| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, snippet placeholders, inline completion, and the list's overlay and ghost text |
+| `snippet.rs` | LSP snippet syntax for completion items: the inserted text, its placeholders and the tab stops they make |
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
@@ -225,7 +226,12 @@ case first); the matched characters of the label are the `completionMatch` part.
 it and a press accepts it (on the desktops at the press down, before anything could take the focus; on touch screens
 at the tap). Accepting replaces the item's `range` (default from the query's start to the caret) with
 `insertText ?? label` as one undo step, at the primary caret and at every other caret preceded by the same text (as VS
-Code does; the others stay), without asking again, then reports `onCompletionAccept`; snippets go in as plain text.
+Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
+inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
+variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice and a variable insert their default
+text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
+the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
+Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the
