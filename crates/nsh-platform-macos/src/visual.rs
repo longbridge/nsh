@@ -1,6 +1,6 @@
 //! Effects beyond classic view styles, as Core Animation layers of a view:
 //! layered and inset box shadows, gradient backgrounds, outlines, a
-//! brightness veil, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
+//! brightness color matrix, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
 //! blurring what the window shows behind the view: Core Animation's
 //! `backgroundFilters` do nothing in AppKit windows): its material from
 //! `macos={{ backdrop }}`, or core's popover material; or, for
@@ -59,9 +59,8 @@ const SHADOW_Z: CGFloat = -2048.0;
 const GRADIENT_Z: CGFloat = -1024.0 + 0.25;
 /// Inset shadows sit above backgrounds, below borders.
 const INSET_Z: CGFloat = -1024.0 + 0.5;
-/// Outlines and the brightness veil are above everything.
+/// Outlines are above everything.
 const OUTLINE_Z: CGFloat = 2048.0;
-const VEIL_Z: CGFloat = 2049.0;
 
 /// `mixBlendMode` as a Core Animation compositing filter name: `None` for
 /// `normal`, which clears any filter.
@@ -111,7 +110,8 @@ pub(crate) struct Visual {
     insets: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
-    veil: Option<Retained<CALayer>>,
+    /// The `brightness()` the layer's filter last drew; `None` at 1.
+    brightness: Option<f32>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
@@ -561,7 +561,7 @@ impl Visual {
             insets,
             gradients,
             outline,
-            veil,
+            brightness,
             backdrop,
             mask_image,
             clip,
@@ -570,7 +570,7 @@ impl Visual {
             && insets.is_none()
             && gradients.is_empty()
             && outline.is_none()
-            && veil.is_none()
+            && brightness.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
@@ -634,7 +634,16 @@ impl Visual {
                 })
                 .product::<f32>()
         });
-        self.set_veil(layer, brightness, local, radii);
+        // AppKit applies a layer's Core Image filters only when its view
+        // asks it to; a view that never had brightness keeps the default.
+        if brightness != 1.0 && self.brightness.is_none() {
+            view.ns().setLayerUsesCoreImageFilters(true);
+        }
+        let had_brightness = self.brightness.is_some();
+        self.set_brightness(layer, brightness);
+        if brightness == 1.0 && had_brightness {
+            view.ns().setLayerUsesCoreImageFilters(false);
+        }
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
                 .iter()
@@ -987,35 +996,58 @@ impl Visual {
         });
     }
 
-    /// `brightness()` below 1: a black veil over the view (exact for opaque
-    /// content). Above 1, a white veil takes `1 - 1 / brightness`, the
-    /// reciprocal of what the same amount below 1 takes: CSS multiplies the
-    /// view's colors, which a compositor veil only approximates (and Core
-    /// Image, which `blur` does not load at launch, could do exactly).
-    fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
+    /// `brightness()` as CSS multiplies it: a Core Image color matrix on the
+    /// view's layer scales each color channel by `brightness` and leaves alpha
+    /// alone. Black stays black at any factor, unlike a veil, which lifts it
+    /// to grey above 1 and lowers contrast.
+    fn set_brightness(&mut self, layer: &CALayer, brightness: f32) {
         if brightness == 1.0 {
-            if let Some(v) = self.veil.take() {
-                v.removeFromSuperlayer();
+            if self.brightness.take().is_some() {
+                // SAFETY: clearing the Core Image filters this set.
+                unsafe { layer.setFilters(None) };
             }
             return;
         }
-        let (color, opacity) = if brightness > 1.0 {
-            (Color::rgba(255, 255, 255, 255), 1.0 - 1.0 / brightness)
-        } else {
-            (Color::BLACK, 1.0 - brightness.max(0.0))
+        if self.brightness == Some(brightness) {
+            return;
+        }
+        let Some(filter) = Self::brightness_filter(brightness) else {
+            // Core Image is not loaded: draw as at 1 rather than a veil.
+            log::error!("brightness({brightness}) needs Core Image, which is unavailable");
+            return;
         };
-        let v = self.veil.get_or_insert_with(|| {
-            let v = CALayer::new();
-            v.setZPosition(VEIL_Z);
-            layer.addSublayer(&v);
-            v
-        });
-        v.setFrame(local);
-        v.setBackgroundColor(cg_color(color).as_deref());
-        v.setOpacity(opacity.clamp(0.0, 1.0));
-        let mask = mask_layer(v);
-        mask.setFrame(local);
-        mask.setPath(Some(&rounded(local, radii)));
+        // SAFETY: the array holds the Core Image filter the layer draws with.
+        unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&[filter]))) };
+        self.brightness = Some(brightness);
+    }
+
+    /// The `CIColorMatrix` scaling RGB by `brightness` (`CIColorControls`
+    /// adds a bias instead, leaving black grey as a veil does).
+    fn brightness_filter(brightness: f32) -> Option<Retained<AnyObject>> {
+        let filter_class = AnyClass::get(c"CIFilter")?;
+        let vector_class = AnyClass::get(c"CIVector")?;
+        // SAFETY: Core Image's class methods and key-value setters; the
+        // filter and the vectors are the objects they return.
+        unsafe {
+            let filter: Option<Retained<AnyObject>> =
+                msg_send![filter_class, filterWithName: ns_string!("CIColorMatrix")];
+            let filter = filter?;
+            let vector = |x: f64, y: f64, z: f64, w: f64| -> Retained<AnyObject> {
+                msg_send![vector_class, vectorWithX: x, Y: y, Z: z, W: w]
+            };
+            let scale = brightness as f64;
+            let zero = vector(0.0, 0.0, 0.0, 0.0);
+            let alpha = vector(0.0, 0.0, 0.0, 1.0);
+            let set = |value: &AnyObject, key: &NSString| {
+                let _: () = msg_send![&*filter, setValue: value, forKey: key];
+            };
+            set(&vector(scale, 0.0, 0.0, 0.0), ns_string!("inputRVector"));
+            set(&vector(0.0, scale, 0.0, 0.0), ns_string!("inputGVector"));
+            set(&vector(0.0, 0.0, scale, 0.0), ns_string!("inputBVector"));
+            set(&alpha, ns_string!("inputAVector"));
+            set(&zero, ns_string!("inputBiasVector"));
+            Some(filter)
+        }
     }
 
     /// Draws what the view asked behind it below everything the view draws
@@ -1543,40 +1575,75 @@ mod tests {
         );
     }
 
-    /// `brightness()` is a veil: black below 1, white above it (at the
-    /// reciprocal of the darkening below 1 would take), and none at exactly
-    /// 1. The layer carries the color and opacity without a window.
+    /// `brightness()` is a Core Image color matrix: every RGB channel is
+    /// scaled, alpha is untouched (so black stays black), and exactly 1
+    /// leaves no filter. A view crossing 1 replaces the filter or removes
+    /// it. The layer carries it without a window.
     #[test]
-    fn a_brightness_veil_darkens_below_one_and_lightens_above_it() {
-        use objc2_core_graphics::CGColor;
-
+    fn brightness_is_a_core_image_color_matrix() {
         let layer = CALayer::new();
-        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 32.0));
-        let radii = CornerRadii::all(px(8.0));
         let mut visual = Visual::default();
-        fn veil(visual: &Visual) -> &CALayer {
-            visual.veil.as_deref().expect("a veil")
-        }
-        let color = |layer: &CALayer| layer.backgroundColor().expect("a color");
 
-        visual.set_veil(&layer, 0.5, local, radii);
-        let black = color(veil(&visual));
-        assert!(CGColor::equal_to_color(
-            Some(&black),
-            cg_color(Color::BLACK).as_deref()
-        ));
-        assert!((veil(&visual).opacity() - 0.5).abs() < 1e-6);
+        let matrix = |layer: &CALayer| {
+            let filters = layer.filters().expect("a filter");
+            assert_eq!(filters.count(), 1);
+            let filter = filters.objectAtIndex(0);
+            // SAFETY: the filter in the layer's array is a CIFilter.
+            let name: Retained<NSString> = unsafe { msg_send![&*filter, name] };
+            assert_eq!(name.to_string(), "CIColorMatrix");
+            let row = |key: &NSString| -> [f64; 4] {
+                // SAFETY: CIFilter's value for the vector keys is a CIVector.
+                let v: Retained<AnyObject> = unsafe { msg_send![&*filter, valueForKey: key] };
+                unsafe {
+                    [
+                        msg_send![&*v, X],
+                        msg_send![&*v, Y],
+                        msg_send![&*v, Z],
+                        msg_send![&*v, W],
+                    ]
+                }
+            };
+            [
+                row(ns_string!("inputRVector")),
+                row(ns_string!("inputGVector")),
+                row(ns_string!("inputBVector")),
+                row(ns_string!("inputAVector")),
+                row(ns_string!("inputBiasVector")),
+            ]
+        };
+        let scaled = |s: f64| {
+            [
+                [s, 0.0, 0.0, 0.0],
+                [0.0, s, 0.0, 0.0],
+                [0.0, 0.0, s, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+                [0.0; 4],
+            ]
+        };
 
-        visual.set_veil(&layer, 1.25, local, radii);
-        let white = color(veil(&visual));
-        assert!(CGColor::equal_to_color(
-            Some(&white),
-            cg_color(Color::rgba(255, 255, 255, 255)).as_deref()
-        ));
-        assert!((veil(&visual).opacity() - 0.2).abs() < 1e-6);
+        visual.set_brightness(&layer, 0.5);
+        assert_eq!(matrix(&layer), scaled(0.5));
+        assert_eq!(visual.brightness, Some(0.5));
 
-        visual.set_veil(&layer, 1.0, local, radii);
-        assert!(visual.veil.is_none(), "exactly 1 leaves no veil");
+        visual.set_brightness(&layer, 1.0);
+        assert!(layer.filters().is_none(), "exactly 1 leaves no filter");
+        assert_eq!(visual.brightness, None);
+
+        visual.set_brightness(&layer, 2.0);
+        assert_eq!(matrix(&layer), scaled(2.0));
+        assert_eq!(visual.brightness, Some(2.0));
+        // What the matrix does to two colors CSS's brightness(2) multiplies:
+        // black stays black, and 50% grey clips to white.
+        let m = matrix(&layer);
+        let output = |c: f64| (m[0][0] * c + m[4][0]).clamp(0.0, 1.0);
+        assert_eq!(output(0.0), 0.0, "black stays black");
+        assert_eq!(output(0.5), 1.0, "50% grey clips to white");
+
+        // Across 1 again: the filter is replaced, then removed.
+        visual.set_brightness(&layer, 0.75);
+        assert_eq!(matrix(&layer), scaled(0.75));
+        visual.set_brightness(&layer, 1.0);
+        assert!(layer.filters().is_none());
     }
 
     /// `macos={{ backdrop }}` wins over glass and the blur; glass wins over
