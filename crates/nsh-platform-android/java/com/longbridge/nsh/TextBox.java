@@ -25,6 +25,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
@@ -595,6 +597,15 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.contentWidth = width;
         this.contentHeight = height;
         invalidate();
+    }
+
+    /** Whether {@link #onDraw}'s text clip rect intersects {@code [rx0, ry0, rx1, ry1]} in local coords. */
+    boolean textIntersects(float rx0, float ry0, float rx1, float ry1) {
+        if (layout == null) return false;
+        float x0 = contentX, y0 = contentY;
+        float x1 = x0 + Math.max(contentWidth, layout.getWidth());
+        float y1 = y0 + contentHeight;
+        return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
     @Override

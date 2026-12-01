@@ -18,6 +18,36 @@ struct FakeEngine {
     colors_at_draw: bool,
 }
 
+/// A text engine that records the options its text blocks ask for
+/// ([`crate::TextOptions`]).
+#[derive(Clone, Default)]
+struct IndentEngine {
+    indent: std::rc::Rc<std::cell::Cell<Option<Option<Points>>>>,
+}
+
+impl TextEngine for IndentEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn prepare_with(
+        &self,
+        _: &AttributedText,
+        _: &crate::AttachmentAlignments,
+        options: &crate::TextOptions,
+    ) {
+        self.indent.set(Some(options.indent));
+    }
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 20.0)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+}
+
 /// [`FakeEngine`]'s layout: the characters laid out and where its
 /// attachments go.
 struct FakeLayout {
@@ -10640,6 +10670,176 @@ fn text_inherits_from_views_and_classes_set_props() {
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+}
+
+#[test]
+fn text_indent_reaches_the_engine() {
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            style_op(
+                2,
+                &[
+                    ("fontSize", StyleValue::Number(20.0)),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 3,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // `em` is of the block's font size.
+    assert_eq!(engine.indent.get(), Some(Some(Points(40.0))));
+
+    // A content box inherits the indent of the views around it, and a
+    // change of it reaches the engine again.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("textIndent", StyleValue::Number(12.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(12.0))));
+    // A change of it reaches the engine again.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("textIndent", StyleValue::Number(20.0))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(20.0))));
+
+    // `em` of a font size that is itself relative: 10 × 1.5 × 2.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("fontSize", StyleValue::Number(10.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            style_op(
+                3,
+                &[
+                    ("fontSize", StyleValue::Str("1.5em")),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(30.0))));
+}
+
+#[test]
+fn the_approx_engine_indents_a_paragraphs_first_line() {
+    use crate::text::{ApproxTextEngine, TextOptions};
+    let engine = ApproxTextEngine;
+    let mut text = AttributedText::default();
+    text.push(
+        "abc",
+        ResolvedTextStyle {
+            font_size: Points(10.0),
+            ..Default::default()
+        },
+    );
+    // Three characters 5.5 wide, 12 high.
+    let plain = engine.measure(&engine.prepare(&text), None);
+    assert_eq!(plain, size_pt(16.5, 12.0));
+    let indented = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(7.0)),
+    );
+    let size = engine.measure(&indented, None);
+    assert!((size.width.0 - 23.5).abs() < 0.01, "{size:?}");
+    // The first line holds 13: two characters, and the third wraps.
+    let wrapped = engine.measure(&indented, Some(Points(20.0)));
+    assert_eq!(wrapped.height, Points(24.0));
+    assert!((wrapped.width.0 - 20.0).abs() < 0.01, "{wrapped:?}");
+    // A negative indent is no indent (`TextOptions` drops it).
+    let hanging = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(-7.0)),
+    );
+    assert_eq!(engine.measure(&hanging, None), plain);
 }
 
 #[test]
@@ -28968,6 +29168,98 @@ mod views {
         );
     }
 
+    /// Leading `header_left_items` reach the screen's config next to the
+    /// trailing ones, each list with its own handlers: a symbol with a
+    /// title is one button, and pressing either side runs its own handler.
+    #[test]
+    fn leading_header_items_reach_the_screens_config() {
+        use std::cell::Cell;
+
+        use crate::{
+            EventKind, EventPayload, HeaderItemContent, PayloadValue, ROOT_ID,
+            element::header::HeaderItem,
+        };
+
+        thread_local! {
+            static LEFT: Cell<u32> = const { Cell::new(0) };
+            static RIGHT: Cell<u32> = const { Cell::new(0) };
+        }
+        LEFT.with(|c| c.set(0));
+        RIGHT.with(|c| c.set(0));
+
+        #[derive(Default)]
+        struct LeftItemsPage;
+        #[derive(Clone, PartialEq, Props)]
+        struct LeftItemsPageProps {}
+        impl Component for LeftItemsPage {
+            type Props = LeftItemsPageProps;
+            type Event = NoEvent;
+            fn view(_: LeftItemsPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+                stack().flex_1().child(
+                    screen()
+                        .header_left_items(vec![
+                            HeaderItem::symbol("line.3.horizontal")
+                                .label("Chats")
+                                .key("menu"),
+                            HeaderItem::symbol_title("sparkles", "Upgrade")
+                                .key("upgrade")
+                                .shares_background(false)
+                                .on_press(|| LEFT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_right_items(vec![
+                            HeaderItem::symbol("square.and.pencil")
+                                .key("new")
+                                .on_press(|| RIGHT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_left_symbol("line.3.horizontal")
+                        .header_left(view().on_press(|_: &()| {}))
+                        .child(view().flex_1()),
+                )
+            }
+        }
+
+        let mut c = core();
+        c.mount_root(&Root::new::<LeftItemsPage>(|| LeftItemsPageProps {}));
+        let config = c
+            .commit()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+            .expect("a screen");
+        assert_eq!(config.left_items.len(), 2);
+        assert_eq!(config.left_items[0].key.as_deref(), Some("menu"));
+        assert_eq!(config.left_items[0].label.as_deref(), Some("Chats"));
+        assert_eq!(
+            config.left_items[1].content,
+            HeaderItemContent::SymbolTitle {
+                symbol: "sparkles".into(),
+                title: "Upgrade".into()
+            }
+        );
+        assert!(config.left_items[0].shares_background);
+        assert!(!config.left_items[1].shares_background);
+        assert_eq!(
+            config.left_symbol.as_deref(),
+            Some("line.3.horizontal"),
+            "the single symbol stays in the config; the platform prefers the list"
+        );
+        assert_eq!(config.right_items.len(), 1);
+        let menu = |id| EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]);
+        let (left, right) = (
+            config.left_items[1].press_id,
+            config.right_items[0].press_id,
+        );
+        assert!(left != 0 && right != 0 && left != right);
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(left)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 0));
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(right)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 1));
+    }
+
     /// A header button's `on_press` and a menu item's `on_select` run when
     /// the platform reports their ids as the root's `Menu` event; replacing
     /// the items (same keys, so UIKit keeps the buttons) assigns new ids
@@ -29068,7 +29360,7 @@ mod views {
             })
             .expect("updated screen");
         assert!(
-            crate::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+            crate::element::header::same_buttons(&config.right_items, &updated.right_items),
             "identity stays so UIKit keeps the UIBarButtonItems"
         );
         let new_press_id = updated.right_items[0].press_id;

@@ -1611,6 +1611,8 @@ final class ScrollBox extends FrameLayout implements Node {
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (action == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
         if (action == MotionEvent.ACTION_DOWN) {
             // The user scrolls now: what was owed no longer applies.

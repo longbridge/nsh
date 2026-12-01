@@ -5921,7 +5921,8 @@ impl Mounter {
         }
     }
 
-    /// A trailing `ios.headerRightItems` press or menu action: the root's
+    /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
+    /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
     pub(crate) fn menu_id_event(&self, id: u32) {
         self.control.dispatch_event(

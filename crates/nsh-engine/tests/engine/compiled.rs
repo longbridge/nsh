@@ -1728,7 +1728,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         })
         .expect("updated page");
     assert!(
-        nsh_core::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+        nsh_core::element::header::same_buttons(&config.right_items, &updated.right_items),
         "same keys keep the UIBarButtonItems"
     );
     let new_edit_id = updated.right_items[0].press_id;

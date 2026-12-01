@@ -72,6 +72,15 @@ impl<E: Event> Scope<E> {
 pub(crate) struct OnceInstance<C: Component> {
     /// The props: as set before the view is made, held afterwards.
     props: C::Props,
+    /// What does not depend on the component: one copy of its code for
+    /// all of them.
+    state: OnceState,
+    _component: PhantomData<fn() -> C>,
+}
+
+/// The part of a [`OnceInstance`] that does not depend on its component:
+/// the owners and the node, and what is done with them.
+struct OnceState {
     /// What owns the props' own signals, made with the instance: they hold
     /// the values JS and parents give for as long as the instance lives.
     initial: Option<Owner>,
@@ -82,7 +91,6 @@ pub(crate) struct OnceInstance<C: Component> {
     /// The run that created it; detached for externally managed JS hosts.
     lifetime: Owner,
     host: NodeId,
-    _component: PhantomData<fn() -> C>,
 }
 
 impl<C: Component> OnceInstance<C> {
@@ -90,53 +98,42 @@ impl<C: Component> OnceInstance<C> {
         let (initial, props) = super::create_root(C::Props::initial);
         Self {
             props,
-            initial: Some(initial),
-            owner: None,
-            parent: Owner::detached(),
-            lifetime: Owner::detached(),
-            host: 0,
+            state: OnceState {
+                initial: Some(initial),
+                owner: None,
+                parent: Owner::detached(),
+                lifetime: Owner::detached(),
+                host: 0,
+            },
             _component: PhantomData,
         }
     }
 }
 
-impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
-    fn set_prop(&mut self, name: &str, value: Option<AnyValue>) -> Result<bool, PropError> {
+impl OnceState {
+    /// Runs `f` under the props' owner while it lives.
+    fn with_initial(&self, f: &mut dyn FnMut()) {
         match self.initial {
-            Some(initial) => initial.run(|| self.props.set(name, value)),
-            None => self.props.set(name, value),
+            Some(initial) => initial.run(f),
+            None => f(),
         }
     }
 
-    fn set_props(&mut self, props: &dyn Any) {
-        match props.downcast_ref::<C::Props>() {
-            // Before the view: the props it starts with, values in its own
-            // signals.
-            Some(p) if self.owner.is_none() => {
-                let props = &mut self.props;
-                match self.initial {
-                    Some(initial) => initial.run(|| props.update_from(p)),
-                    None => props.update_from(p),
-                };
-            }
-            // After: a new element is a new instance (the core never
-            // matches one with an old one).
-            Some(_) => log::error!(
-                target: "js",
-                "{}: props given after its view was made",
-                super::component::name_of::<C>()
-            ),
-            None => {}
+    /// Makes the view with `make` (given the host), once, under an owner
+    /// of its own that the creating run disposes.
+    #[inline(never)]
+    fn view(&mut self, make: &mut dyn FnMut(NodeId) -> ElNode) -> ElNode {
+        if self.owner.is_some() {
+            log::error!(target: "js", "a component's view was asked for again");
+            return ElNode::empty_view();
         }
-    }
-
-    fn set_slot(&mut self, name: &'static str, filled: bool) {
-        self.props
-            .set_slot(name, filled.then(|| super::Slot::new(name)));
-    }
-
-    fn set_children(&mut self, present: bool) {
-        self.props.set_children(super::Children::new(present));
+        let host = self.host;
+        let (owner, node) = self.parent.run(|| super::create_root(|| make(host)));
+        // Placement can adopt another context, but the creating run owns its lifetime.
+        self.lifetime
+            .run(|| super::cleanup(move || owner.dispose()));
+        self.owner = Some(owner);
+        node
     }
 
     fn cleanup(&mut self) {
@@ -146,46 +143,6 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         {
             owner.dispose();
         }
-    }
-
-    fn view(&mut self) -> ElNode {
-        if self.owner.is_some() {
-            log::error!(target: "js", "a component's view was asked for again");
-            return ElNode::empty_view();
-        }
-        let scope = Scope {
-            host: self.host,
-            _event: PhantomData,
-        };
-        let props = &mut self.props;
-        let (owner, node) = self.parent.run(|| {
-            super::create_root(|| {
-                let held = props.held();
-                *props = held.clone();
-                C::view(held, scope).into_element().0
-            })
-        });
-        // Placement can adopt another context, but the creating run owns its lifetime.
-        self.lifetime
-            .run(|| super::cleanup(move || owner.dispose()));
-        self.owner = Some(owner);
-        node
-    }
-
-    fn name(&self) -> &'static str {
-        super::component::name_of::<C>()
-    }
-
-    fn call(&mut self, call: MethodCall) -> Option<JsResult> {
-        super::reactive::call_api(self.host, call)
-    }
-
-    fn owner(&self) -> Option<Owner> {
-        self.owner
-    }
-
-    fn failure_owner(&self) -> Owner {
-        self.owner.unwrap_or(self.parent)
     }
 
     fn adopt(&mut self, parent: Owner) {
@@ -209,6 +166,91 @@ impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
         self.host = host;
         self.parent = parent;
         self.lifetime = parent;
+    }
+}
+
+impl<C: Component> super::component::AnyInstance for OnceInstance<C> {
+    fn set_prop(&mut self, name: &str, value: Option<AnyValue>) -> Result<bool, PropError> {
+        let props = &mut self.props;
+        let mut value = Some(value);
+        let mut result = Ok(false);
+        self.state.with_initial(&mut || {
+            if let Some(value) = value.take() {
+                result = props.set(name, value);
+            }
+        });
+        result
+    }
+
+    fn set_props(&mut self, props: &dyn Any) {
+        match props.downcast_ref::<C::Props>() {
+            // Before the view: the props it starts with, values in its own
+            // signals.
+            Some(p) if self.state.owner.is_none() => {
+                let props = &mut self.props;
+                self.state.with_initial(&mut || {
+                    props.update_from(p);
+                });
+            }
+            // After: a new element is a new instance (the core never
+            // matches one with an old one).
+            Some(_) => log::error!(
+                target: "js",
+                "{}: props given after its view was made",
+                super::component::name_of::<C>()
+            ),
+            None => {}
+        }
+    }
+
+    fn set_slot(&mut self, name: &'static str, filled: bool) {
+        self.props
+            .set_slot(name, filled.then(|| super::Slot::new(name)));
+    }
+
+    fn set_children(&mut self, present: bool) {
+        self.props.set_children(super::Children::new(present));
+    }
+
+    fn cleanup(&mut self) {
+        self.state.cleanup();
+    }
+
+    fn view(&mut self) -> ElNode {
+        let props = &mut self.props;
+        self.state.view(&mut |host| {
+            let scope = Scope {
+                host,
+                _event: PhantomData,
+            };
+            let held = props.held();
+            *props = held.clone();
+            C::view(held, scope).into_element().0
+        })
+    }
+
+    fn name(&self) -> &'static str {
+        super::component::name_of::<C>()
+    }
+
+    fn call(&mut self, call: MethodCall) -> Option<JsResult> {
+        super::reactive::call_api(self.state.host, call)
+    }
+
+    fn owner(&self) -> Option<Owner> {
+        self.state.owner
+    }
+
+    fn failure_owner(&self) -> Owner {
+        self.state.owner.unwrap_or(self.state.parent)
+    }
+
+    fn adopt(&mut self, parent: Owner) {
+        self.state.adopt(parent);
+    }
+
+    fn place(&mut self, host: NodeId, parent: Owner) {
+        self.state.place(host, parent);
     }
 }
 

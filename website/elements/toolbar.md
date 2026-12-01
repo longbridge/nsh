@@ -177,6 +177,9 @@ takes no presses, the arrow keys pass it by, and screen readers announce it as d
 </Toolbar>
 ```
 
+An item that becomes disabled while the keyboard is on it (Redo, once nothing is left to redo) hands the focus to the
+next enabled item, else the one before, so the keyboard stays in the toolbar.
+
 ## Accessibility
 
 - `Toolbar` has the role `"toolbar"`, named by `accessibilityLabel`. It reports `axis` as its orientation. Its items

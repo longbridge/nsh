@@ -236,6 +236,7 @@ view()
 | `leading-[<number>]` | `lineHeight`，字号的倍数（`leading-[1.5]`），子元素继承该倍数；`em` 和 `%` 先按当前字号计算为长度，再继承该长度 |
 | `tracking-tighter`（-0.05em）、`tracking-tight`（-0.025em）、`tracking-normal`（0）、`tracking-wide`（0.025em）、`tracking-wider`（0.05em）、`tracking-widest`（0.1em） | 相对字号的 `letterSpacing` |
 | `tracking-[<value>]` | `letterSpacing`：`tracking-[0.2em]`、`tracking-[1px]` |
+| `indent-<n>`、`indent-[<length>]` | `textIndent`，单位为点（`indent-4` = 16），即每个段落第一行缩进的距离；`indent-[2em]` 相对字号；负值按 0 处理（没有 `-indent-*`） |
 
 ### 对齐、大小写与换行
 
