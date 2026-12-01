@@ -108,6 +108,8 @@ pub use nsh_macros::{
 };
 
 // The core's parts of `nsh_base`'s navigation and dialogs.
+#[allow(deprecated)]
+pub use self::host::{Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
 pub(crate) use self::{
@@ -171,8 +173,8 @@ pub use self::{
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{
         CanvasArg, CanvasPaint, CanvasView, GpuView, Input, InputAccessoryView, IntoUniform, Modal,
-        NativeView, Orientation, Overlay, Painter, Screen, Scroll, ShaderView, Stack, Svg, Uniform,
-        Video, WebView, canvas, gpu_view, input, input_accessory_view, native, overlay,
+        NativeView, NavPage, NavStack, Orientation, Overlay, Painter, Scroll, ShaderView, Svg,
+        Uniform, Video, WebView, canvas, gpu_view, input, input_accessory_view, native, overlay,
         screen_effect, screen_transition, scroll, shader, shader_effect, shader_transition, svg,
         video, web_view, web_view_html,
     },

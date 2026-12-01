@@ -186,15 +186,15 @@ host_element! {
     /// made by `nsh_base::nav_stack`:
     /// UINavigationController on iOS (swipe back, native header), a stack
     /// with a toolbar and predictive back on Android. Its children are its
-    /// [`Screen`]s, bottom to top.
-    Stack
+    /// [`NavPage`]s, bottom to top.
+    NavStack
 }
 
 host_element! {
-    /// One page of a [`Stack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
+    /// One page of a [`NavStack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
     /// made by `nsh_base::nav_page`: its header options and its content (its
     /// children).
-    Screen
+    NavPage
 }
 
 host_element! {
@@ -203,6 +203,14 @@ host_element! {
     /// else; its children are its content.
     Modal
 }
+
+/// The old name of [`NavStack`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
+pub type Stack = NavStack;
+
+/// The old name of [`NavPage`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
+pub type Screen = NavPage;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -262,8 +270,8 @@ impl ParentElement for Overlay {}
 impl ParentElement for ShaderView {}
 impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
-impl ParentElement for Stack {}
-impl ParentElement for Screen {}
+impl ParentElement for NavStack {}
+impl ParentElement for NavPage {}
 impl ParentElement for Modal {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
@@ -317,8 +325,8 @@ pub fn scroll() -> Scroll {
 ///
 /// The core's part of `nsh_base::nav_stack`, which apps use.
 #[doc(hidden)]
-pub fn stack() -> Stack {
-    Stack(ElNode::new(Tag::Stack))
+pub fn stack() -> NavStack {
+    NavStack(ElNode::new(Tag::Stack))
 }
 
 /// A screen of a [`stack`]. What it shows reads its insets below the
@@ -326,11 +334,11 @@ pub fn stack() -> Stack {
 ///
 /// The core's part of `nsh_base::nav_page`, which apps use.
 #[doc(hidden)]
-pub fn screen() -> Screen {
+pub fn screen() -> NavPage {
     let mut node = ElNode::new(Tag::Screen);
     // Its insets come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Screen(node)
+    NavPage(node)
 }
 
 /// A modal presenting its children. Put it in the view to present it (in
@@ -995,7 +1003,7 @@ impl Scroll {
 
 impl super::Scrollable for Scroll {}
 
-impl Screen {
+impl NavPage {
     fn header_item(mut self, slot: HeaderSlot, key: &'static str, item: impl IntoElement) -> Self {
         let mut node = ElNode::new(Tag::HeaderItem);
         node.key = Some(key.into());
