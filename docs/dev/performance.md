@@ -1733,3 +1733,41 @@ either way; paint and frame times are what it resolves.
 Every process runs in its own group and is killed with its descendants (SIGTERM, then SIGKILL) after each sample;
 timeouts, exits and leaked processes stay in the samples and the summary counts them apart. Tests:
 `python3 examples/gallery/tools/bench_test.py`. Compare optimizations with alternating A/B runs on the same machine.
+
+## Budgets: runtime size, cold start, idle memory (`cargo xtask budget`)
+
+What a user of a packaged app pays for NSH, measured on the distribution `cargo xtask dist` made, and held to
+`docs/benchmarks/budget.json`. The release builds (`release.yml`, nightly and tags) run it after the smoke test on
+every platform; it never fails a build:
+
+- **Size**: this machine's release runner (`nsh-<os>-app`, what `nsh package` ships), development host and CLI as
+  distributed (stripped). Warns over the baseline by more than **5%**.
+- **Cold start**: `examples/counter` built with `nsh build --release`, run by the release runner as a packaged app
+  runs (`NSH_APP_DIR`), from spawning the process to its first window on screen, seen from outside the process: the
+  window server's list (`CGWindowListCopyWindowInfo`, a normal-layer window with alpha above 0) on macOS, X11
+  (`xdotool search --onlyvisible --pid`, CI runs it under Xvfb) or `hyprctl clients` on Linux. One launch first is not
+  measured (a new executable's first launch pays for the system's checks); the value is the median of `--runs` (5).
+  Warns over the baseline by more than **30 ms**. This is not `examples/bench/jank`'s `startup`, which includes the
+  test host, bundling and its 100 ms quiet period.
+- **Idle memory**: `--settle` (3) seconds after the window showed: `phys_footprint` on macOS (`proc_pid_rusage`, what
+  Activity Monitor shows), USS (private clean + dirty of `smaps_rollup`) on Linux; RSS is reported alongside, not
+  compared. Warns over the baseline by more than **5 MiB**.
+
+Windows measures the sizes only. The thresholds are the baseline file's `thresholds`. The log has a line per value
+with its baseline and delta; in GitHub Actions each value over budget is a warning annotation and the step summary has
+the table. A platform without a baseline prints its values as JSON to copy into the file.
+
+```sh
+cargo xtask dist                             # or point --dist at an unpacked release's nsh/
+cargo xtask budget                           # this machine, against docs/benchmarks/budget.json
+cargo xtask budget --sizes-only
+cargo xtask budget --write-baseline          # record this machine's values as its platform's
+cargo xtask budget --runner delayed.sh       # launch a wrapper instead of the runner: `sleep 0.15; exec nsh-macos-app "$@"`
+```
+
+The baseline holds the release builds' runners (thin LTO, `release.yml`): refresh a platform from its release log
+when a change is meant to move it, never from a developer machine, whose values differ. Measure at normal
+priority: started from a launchd job of `ProcessType` Background, macOS takes 0.7–1.1 s to show the counter's window
+instead of 120–190 ms. A local run (2026-12-01, Mac mini, Apple silicon, nightly
+`b36c783`, interactive priority): window after 116–195 ms, `phys_footprint` 25.7 MiB, RSS 110 MiB, the runner
+52.1 MiB. A wrapper that sleeps 150 ms before running the runner read 349 ms, +171 ms, and warned.

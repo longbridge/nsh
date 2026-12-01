@@ -394,6 +394,24 @@ jobs:
           ls "$RUNNER_TEMP/smoke-out"
           find dist/nsh -type f | sort
 
+      # The runtime's size as distributed, the counter's cold start (spawn to
+      # its first window on screen) and its idle memory against
+      # docs/benchmarks/budget.json (docs/dev/performance.md, Budgets): the
+      # values and their deltas in the log and the step summary, a warning
+      # annotation per value over budget, never a failed build. Linux runs
+      # it under Xvfb; Windows measures the sizes only.
+      - name: Budgets
+        continue-on-error: true
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            if [[ "${{ runner.environment }}" == github-hosted ]]; then
+              sudo apt-get install -y --no-install-recommends xvfb xauth xdotool > /dev/null
+            fi
+            env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s '-screen 0 1280x1024x24' cargo --locked xtask budget
+          else
+            cargo --locked xtask budget
+          fi
+
       - name: Package
         run: |
           # `target/` outlives the run on a self-hosted runner: start empty,

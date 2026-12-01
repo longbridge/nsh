@@ -19,8 +19,12 @@
 //!   the `nsh-compat` repository, and runs the apps of `tests/compat/`;
 //!   `compat record <version>` records a release there
 //!   (docs/dev/compatibility.md).
+//! - `budget`: the distribution's runtime size, an app's cold start and its
+//!   idle memory against `docs/benchmarks/budget.json`, warning over the
+//!   thresholds (docs/dev/performance.md, Budgets).
 
 mod android;
+mod budget;
 mod cargo;
 mod compat;
 mod dist;
@@ -81,6 +85,9 @@ enum Task {
     AndroidEmbed(android::EmbedOptions),
     /// Build the distribution in `dist/nsh`.
     Dist,
+    /// Measure the distribution's runtime size, cold start and idle memory
+    /// against the baseline (warnings only).
+    Budget(budget::Args),
     /// Build only the iOS embedding XCFrameworks.
     IosEmbed(ios::Options),
     /// Build the WebAssembly runtime and the website's demos.
@@ -163,6 +170,7 @@ fn task(task: Task) -> anyhow::Result<()> {
         Task::ClippyAndroid => android::clippy(),
         Task::AndroidEmbed(options) => android::embed(options).map(|out| term::note(out.display())),
         Task::Dist => dist::dist(),
+        Task::Budget(args) => budget::budget(args),
         Task::IosEmbed(options) => ios::build(options).map(|out| term::note(out.display())),
         Task::Web { out } => web::build(&out),
         Task::EmojiData { version } => emoji::generate(&version),

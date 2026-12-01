@@ -1,0 +1,16 @@
+{
+  "thresholds": {
+    "size_percent": 5.0,
+    "startup_ms": 30.0,
+    "memory_mib": 5.0
+  },
+  "platforms": {
+    "macos-arm64": {
+      "sizes": {
+        "nsh": 77939104,
+        "nsh-macos-app": 54607856,
+        "nsh-macos-host": 56854880
+      }
+    }
+  }
+}
