@@ -552,6 +552,14 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
+  its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
+  with keys, and on the first key after touches (in touch mode no button has focus until then).
+  `SystemUi.focusByDefault` takes the last shown default button, else a cancel button, from `OnShowListener` (a
+  focus requested right after `show()` is lost as the window takes focus): `requestFocus` for keys,
+  `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
+  down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
+  `tests/alert-focus/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
