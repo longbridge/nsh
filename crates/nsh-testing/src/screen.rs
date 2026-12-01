@@ -3466,6 +3466,16 @@ impl Screen {
         })
     }
 
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
+        })
+    }
+
     /// The views `id` is in, innermost first, up to and including the root
     /// of its window (a window of the app's own is a window of its own on a
     /// platform, so nothing above its root takes part).

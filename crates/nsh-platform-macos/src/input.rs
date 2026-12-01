@@ -2006,7 +2006,8 @@ fn down(
     // a click outside a field does on Windows and in browsers: a list's
     // keys then reach the list, not the field. A press that starts a text
     // selection keeps the field (Cmd+C copies the selection around a
-    // chat's composer), and a press on the field's own view is its own.
+    // chat's composer), and so does a press in a `focusable={false}` view
+    // (a completion list, a format toolbar).
     if hit.native.is_none()
         && let Some(window) = event_root(surface).ns().window()
     {
@@ -2017,9 +2018,10 @@ fn down(
             .find(|view| explicitly_focusable(view));
         let leaves_field = crate::text_input::editing(surface)
             && selecting.is_none()
-            && !views
-                .iter()
-                .any(|view| view.state().kind == ViewKind::Input);
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+            });
         if leaves_field {
             // The window first: a focusable view under an editing field
             // would refuse it (`NshView::acceptsFirstResponder`).

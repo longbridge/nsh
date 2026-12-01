@@ -2319,10 +2319,13 @@ impl Headless {
         if let Some(stop) = stop {
             self.move_focus(Some(stop));
         } else if self.screen.key_focus().is_some_and(|id| id != view)
-            || (desktop && self.screen.focused().is_some_and(|id| id != view))
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
         {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to, and on the desktops off a field it is outside of.
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
             self.move_focus(None);
         }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
