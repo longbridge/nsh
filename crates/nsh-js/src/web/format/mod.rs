@@ -3,7 +3,9 @@
 //! digits; grouping; sign display; standard, scientific, engineering and
 //! compact notation) and `Intl.DateTimeFormat` (the date and time fields,
 //! `dateStyle` / `timeStyle`, 12- and 24-hour cycles; local time, UTC, a
-//! fixed offset or a named zone the app ships), with `format`, `formatToParts` and `resolvedOptions`;
+//! fixed offset or a named zone the app ships) and `Intl.ListFormat` (a
+//! list joined with the language's conjunction, disjunction or unit
+//! separator), with `format`, `formatToParts` and `resolvedOptions`;
 //! and the locale-aware `toLocaleString` of numbers, BigInts and dates.
 //! QuickJS has no `Intl`; this one formats natively, in Rust.
 //!
@@ -36,7 +38,7 @@
 //! ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
 //!
 //! Not there: `Collator`, `PluralRules`, `RelativeTimeFormat`,
-//! `ListFormat`, `DisplayNames`, `Segmenter`, `Intl.Locale`; named time
+//! `DisplayNames`, `Segmenter`, `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
 //! calendars other than the Gregorian, non-Latin digits, `currencySign:
@@ -44,6 +46,7 @@
 //! codes). The constructors need `new`.
 
 mod date;
+mod list;
 mod locale;
 mod number;
 mod zone;
@@ -555,7 +558,7 @@ native!(
 );
 
 native!(
-    /// `supportedLocalesOf` of both classes: the requested tags with data.
+    /// `supportedLocalesOf` of the classes: the requested tags with data.
     fn supported_locales_of(cx, this, args) {
         let tags = requested(cx, args.get(0))?;
         let mut items = Vec::new();
@@ -597,6 +600,124 @@ native!(
             items.push(js::string(cx, name)?);
         }
         js::new_array(cx, items)
+    }
+);
+
+// --- ListFormat -------------------------------------------------------------
+
+fn list_format(cx: Ctx, options: Raw) -> R<list::Format> {
+    use list::{Format, Style, Type};
+    let o = self::options(cx, options)?;
+    let kind = match string_option(cx, &o, "type", &["conjunction", "disjunction", "unit"])? {
+        Some("disjunction") => Type::Disjunction,
+        Some("unit") => Type::Unit,
+        _ => Type::Conjunction,
+    };
+    let style = match string_option(cx, &o, "style", &["long", "short", "narrow"])? {
+        Some("short") => Style::Short,
+        Some("narrow") => Style::Narrow,
+        _ => Style::Long,
+    };
+    Ok(Format { kind, style })
+}
+
+/// The items of `list`: an array-like object whose items are strings
+/// (ECMA-402's `ToStringList`).
+fn list_items(cx: Ctx, list: Raw) -> R<Vec<String>> {
+    if !js::is_object(list) {
+        return Err(js::type_error(cx, "Argument must be an object"));
+    }
+    let length = js::to_number(cx, js::get(cx, list, "length")?.raw())?;
+    let length = length.max(0.0).min(2f64.powi(53)) as usize;
+    let mut items = Vec::with_capacity(length.min(256));
+    for i in 0..length {
+        let item = js::get(cx, list, &i.to_string())?;
+        // SAFETY: an inline tag check.
+        if !unsafe { qjs::JS_IsString(item.raw()) } {
+            return Err(js::type_error(cx, "List items must be strings"));
+        }
+        items.push(js::to_string(cx, item.raw())?);
+    }
+    Ok(items)
+}
+
+struct ListFormat {
+    locale: Locale,
+    format: list::Format,
+    /// `format`, bound to the object (made on first read).
+    bound: Option<V>,
+}
+
+trace!(ListFormat { bound });
+
+impl Object for ListFormat {}
+
+fn format_list(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
+    let (locale, format) = {
+        let lf = data::<ListFormat>(cx, this, "ListFormat")?;
+        (lf.locale.clone(), lf.format)
+    };
+    let items = list_items(cx, value)?;
+    Ok(list::format(&items, &format, &locale.lists))
+}
+
+native!(
+    fn list_format_constructor(cx, this, args) {
+        let locale = resolve(cx, args.get(0))?;
+        let format = list_format(cx, args.get(1))?;
+        instance(cx, this, Class::ListFormat, ListFormat { locale, format, bound: None })
+    }
+);
+
+native!(
+    fn list_format_format(cx, this, args) {
+        if let Some(bound) = &data::<ListFormat>(cx, this, "ListFormat")?.bound {
+            return Ok(bound.clone_ref());
+        }
+        let f = js::closure(cx, vec![V::dup(cx, this)], |cx, captures, args| {
+            let parts = format_list(cx, captures[0].raw(), args.get(0))?;
+            js::string(cx, &join(&parts))
+        })?;
+        data::<ListFormat>(cx, this, "ListFormat")?.bound = Some(f.clone_ref());
+        Ok(f)
+    }
+);
+
+native!(
+    fn list_format_to_parts(cx, this, args) {
+        let parts = format_list(cx, this, args.get(0))?;
+        parts_array(cx, &parts)
+    }
+);
+
+native!(
+    fn list_format_resolved_options(cx, this, args) {
+        use list::{Style, Type};
+        let (locale, f) = {
+            let lf = data::<ListFormat>(cx, this, "ListFormat")?;
+            (lf.locale.clone(), lf.format)
+        };
+        let o = js::new_object(cx)?;
+        let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
+        let text = |s: &str| js::string(cx, s);
+        set("locale", text(locale.tag.as_str())?)?;
+        set(
+            "type",
+            text(match f.kind {
+                Type::Conjunction => "conjunction",
+                Type::Disjunction => "disjunction",
+                Type::Unit => "unit",
+            })?,
+        )?;
+        set(
+            "style",
+            text(match f.style {
+                Style::Long => "long",
+                Style::Short => "short",
+                Style::Narrow => "narrow",
+            })?,
+        )?;
+        Ok(o)
     }
 );
 
@@ -1298,12 +1419,13 @@ pub(crate) fn install(cx: Ctx) -> R<()> {
     Ok(())
 }
 
-/// The `Intl` object: the namespace of the two classes.
+/// The `Intl` object: the namespace of the classes.
 pub(crate) fn namespace(cx: Ctx) -> R<V> {
     let global = js::new_object(cx)?;
     for (name, class) in [
         ("NumberFormat", Class::NumberFormat),
         ("DateTimeFormat", Class::DateTimeFormat),
+        ("ListFormat", Class::ListFormat),
     ] {
         let ctor = super::constructor(cx, class)?;
         js::define(cx, global.raw(), name, ctor, false)?;
@@ -1360,6 +1482,25 @@ pub(crate) const SPECS: &[Spec] = &[
             ),
         ],
         accessors: &[(c"format", date_time_format_format, None)],
+        statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
+        constants: &[],
+        global: false,
+        ts: super::ClassTs::NONE,
+    },
+    Spec {
+        class: Class::ListFormat,
+        name: c"ListFormat",
+        parent: None,
+        constructor: Some((list_format_constructor, 0)),
+        methods: &[
+            (Key::Name(c"formatToParts"), list_format_to_parts, 1),
+            (
+                Key::Name(c"resolvedOptions"),
+                list_format_resolved_options,
+                0,
+            ),
+        ],
+        accessors: &[(c"format", list_format_format, None)],
         statics: &[(c"supportedLocalesOf", supported_locales_of, 1)],
         constants: &[],
         global: false,
