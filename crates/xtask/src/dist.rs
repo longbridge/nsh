@@ -6,6 +6,7 @@
 //! dist/nsh/runtime/ios/iphonesimulator/{nsh-ios-app,nsh-ios-host}
 //! dist/nsh/runtime/ios/maccatalyst/nsh-ios-host                development host
 //! dist/nsh/runtime/macos/{nsh-macos-host,nsh-macos-app}        development host, packaged app runner
+//! dist/nsh/runtime/macos/nsh-macos-app.link/                   the runner's link kit (arm64), linker/ its linker
 //! dist/nsh/runtime/linux/{nsh-linux-host,nsh-linux-app}        development host, packaged app runner
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
@@ -98,16 +99,16 @@ pub(crate) fn dist() -> anyhow::Result<()> {
         ios_runtimes(&release, &out)?;
     }
     if cfg!(target_os = "macos") {
-        for (package, what) in [
-            ("nsh-macos-host", "the development host for macOS"),
-            ("nsh-macos-app", "the release runner for macOS"),
-        ] {
-            cargo(&["build", "--release", "-p", package], what)?;
-            copy_executable(
-                &release.join("release").join(package),
-                &out.join("runtime/macos").join(package),
-            )?;
-        }
+        let package = "nsh-macos-host";
+        cargo(
+            &["build", "--release", "-p", package],
+            "the development host for macOS",
+        )?;
+        copy_executable(
+            &release.join("release").join(package),
+            &out.join("runtime/macos").join(package),
+        )?;
+        macos_runner(&root, &release, &out.join("runtime/macos"))?;
     }
     if cfg!(target_os = "linux") {
         // Web views need WebKitGTK 6.0 to build (and then to run packaged
@@ -573,6 +574,74 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     )?;
     copy(&rust_lld()?, &kit.join("bin/ld.lld.exe"))?;
     step.done("made the Windows runner's link kit");
+    Ok(())
+}
+
+/// The macOS release runner. On Apple silicon it is linked from per-crate
+/// objects, without LTO, and its link kit made next to it (#1644): `nsh
+/// package` links it again with only the parts an app imports, with the
+/// kit's `rust-lld` (the component `macos-linker`) and no Xcode. On Intel
+/// Macs it is built as before, with no kit.
+fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<()> {
+    let package = "nsh-macos-app";
+    let what = "the release runner for macOS";
+    let built = release.join("release");
+    let runner = built.join(package);
+    if !cfg!(target_arch = "aarch64") {
+        cargo(&["build", "--release", "-p", package], what)?;
+        return copy_executable(&runner, &runtime.join(package));
+    }
+    let link_args = built.join("nsh-macos-app.link-args.txt");
+    // Cargo runs rustc again, which prints the link's arguments, only when
+    // the runner is not there.
+    remove(&runner)?;
+    remove(&link_args)?;
+    // Without LTO: the kit's objects stay per crate, and the link drops the
+    // sections of a part an app does not import. `--config` wins over the
+    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    let print = format!("link-args={}", link_args.display());
+    cargo(
+        &[
+            "rustc",
+            "--release",
+            "-p",
+            package,
+            "--bin",
+            package,
+            "--config",
+            "profile.release.lto=false",
+            "--config",
+            "profile.release.codegen-units=16",
+            "--",
+            "-C",
+            "save-temps",
+            "--print",
+            &print,
+        ],
+        what,
+    )?;
+    copy_executable(&runner, &runtime.join(package))?;
+
+    let kit = runtime.join("nsh-macos-app.link");
+    let step = term::Step::start("making the macOS runner's link kit");
+    term::run(
+        Command::new("node")
+            .arg(root.join("crates/nsh-macos-app/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(&runner)
+            .arg(&kit),
+    )?;
+    // rust-lld loads the toolchain's libLLVM through `@loader_path/../lib`.
+    let lld = rust_lld()?;
+    let llvm = lld
+        .ancestors()
+        .nth(5)
+        .map(|sysroot| sysroot.join("lib/libLLVM.dylib"))
+        .filter(|dylib| dylib.is_file())
+        .context("no libLLVM.dylib in the toolchain's lib/ for rust-lld")?;
+    copy(&lld, &kit.join("linker/bin/rust-lld"))?;
+    copy(&llvm, &kit.join("linker/lib/libLLVM.dylib"))?;
+    step.done("made the macOS runner's link kit");
     Ok(())
 }
 

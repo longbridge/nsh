@@ -2324,7 +2324,8 @@ fn package_macos(
         id,
         executable,
     } = *app;
-    let runners = macos_runners(options.arch)?;
+    let mut runners = macos_runners(options.arch)?;
+    let linked = link_macos_runner(options, config, built, &mut runners);
     let app = options.out.join(format!("{name}.app"));
     let step = ui::Step::start(format!("packaging {}", ui::path(&app)));
     if app.exists() {
@@ -2337,6 +2338,9 @@ fn package_macos(
     fs::create_dir_all(&macos)?;
     fs::create_dir_all(&nsh)?;
     install_macos_runner(&runners, &macos.join(executable))?;
+    if let Some(linked) = linked {
+        let _ = fs::remove_file(linked);
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(nsh.join("bundle.nshc"), &built.bytecode)?;
@@ -2604,6 +2608,56 @@ fn macos_runners(arch: Option<Arch>) -> anyhow::Result<Vec<MacRunner>> {
     Ok(runners)
 }
 
+/// Links the app's own runner when `runners` is one prebuilt runner with a
+/// link kit (macOS arm64, [`crate::runner_link`]): only the parts the app
+/// imports, in place of the prebuilt runner, which has them all. Returns
+/// the linked runner, to remove once it is installed; a failure keeps the
+/// prebuilt one, with a warning.
+fn link_macos_runner(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    built: &crate::build::Built,
+    runners: &mut [MacRunner],
+) -> Option<PathBuf> {
+    use crate::runner_link::Os;
+    let [runner] = runners else { return None };
+    if runner.fat || crate::rust_app::current().is_some() {
+        return None;
+    }
+    let uses = built.native_use.as_ref()?;
+    let kit = crate::runner_link::kit_for(&runner.path)?;
+    let gates =
+        crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+    if let Err(e) = crate::runner_link::ensure_linker(Os::Macos, &kit) {
+        ui::warn(format!("could not add the runner's linker: {e:#}"));
+    }
+    if let Err(e) = fs::create_dir_all(options.out) {
+        ui::warn(format!("kept the prebuilt runner: {e}"));
+        return None;
+    }
+    let linked = options.out.join("nsh-macos-app.linked");
+    let step = ui::Step::start("linking the runner with the parts the app imports");
+    match crate::runner_link::link(Os::Macos, &kit, &gates, &linked) {
+        Ok(left_out) => {
+            step.done(format!(
+                "linked the runner without {} parts",
+                left_out.len()
+            ));
+            ui::debug(format!("left out: {}", left_out.join(", ")));
+            runner.path = linked.clone();
+            Some(linked)
+        }
+        Err(e) => {
+            step.done("kept the prebuilt runner");
+            ui::warn(format!(
+                "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+            ));
+            let _ = fs::remove_file(&linked);
+            None
+        }
+    }
+}
+
 /// Where a macOS release runner comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunnerSource {
@@ -2643,6 +2697,11 @@ fn wrong_runner_arch(path: &Path, source: RunnerSource, archs: &[String], triple
 /// The architectures of the executable `path` (`lipo -archs`): `arm64`,
 /// `x86_64`.
 fn lipo_archs(path: &Path) -> anyhow::Result<Vec<String>> {
+    // Read from the file's header: packaging a TSX app needs no Xcode
+    // (`lipo` is one of its tools); `lipo` for a header this doesn't know.
+    if let Some(archs) = fs::read(path).ok().and_then(|bytes| macho_archs(&bytes)) {
+        return Ok(archs);
+    }
     let output = Command::new("lipo")
         .arg("-archs")
         .arg(path)
@@ -2659,6 +2718,37 @@ fn lipo_archs(path: &Path) -> anyhow::Result<Vec<String>> {
         .split_whitespace()
         .map(str::to_owned)
         .collect())
+}
+
+/// The architectures of a Mach-O file, as `lipo -archs` names them: those
+/// of a universal file's slices, or the one of a thin 64-bit file. `None`
+/// for any other file, or an architecture this doesn't name.
+fn macho_archs(bytes: &[u8]) -> Option<Vec<String>> {
+    let be = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let le = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+    let name = |cpu: u32, sub: u32| match (cpu, sub & 0xff) {
+        (0x0100_000c, 2) => Some("arm64e"),
+        (0x0100_000c, _) => Some("arm64"),
+        (0x0100_0007, _) => Some("x86_64"),
+        _ => None,
+    };
+    match be(0)? {
+        // A universal file: its slices' headers, 20 bytes each (32 in the
+        // 64-bit form), after the magic and their count.
+        magic @ (0xcafe_babe | 0xcafe_babf) => {
+            let size = if magic == 0xcafe_babf { 32 } else { 20 };
+            let count = be(4)? as usize;
+            (0..count)
+                .map(|i| {
+                    let at = 8 + i * size;
+                    name(be(at)?, be(at + 4)?).map(str::to_owned)
+                })
+                .collect()
+        }
+        // A thin 64-bit file, little-endian.
+        0xcffa_edfe => Some(vec![name(le(4)?, le(8)?)?.to_owned()]),
+        _ => None,
+    }
 }
 
 /// Runs `lipo` with `args`.
@@ -3811,6 +3901,19 @@ mod tests {
         let thin = dir.join("Thin");
         install_macos_runner(&[runner(&universal, "x86_64")], &thin).unwrap();
         assert_eq!(lipo_archs(&thin).unwrap(), ["x86_64"]);
+        // The header says what `lipo` does.
+        for file in [&universal, &thin] {
+            let lipo = Command::new("lipo")
+                .arg("-archs")
+                .arg(file)
+                .output()
+                .unwrap();
+            let lipo: Vec<String> = String::from_utf8_lossy(&lipo.stdout)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(macho_archs(&fs::read(file).unwrap()), Some(lipo));
+        }
         // The part taken out is not left beside the executable.
         assert!(!dir.join("Thin.x86_64").exists());
         fs::remove_dir_all(&dir).unwrap();

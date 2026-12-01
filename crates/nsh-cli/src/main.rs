@@ -30,6 +30,7 @@ mod provisioning;
 mod publish_ios;
 mod publish_windows;
 mod run;
+mod runner_link;
 mod runtime;
 mod rust_app;
 mod self_update;
@@ -45,7 +46,6 @@ mod ui;
 mod updater;
 mod web;
 mod windows;
-mod windows_link;
 mod xar;
 
 use std::{
