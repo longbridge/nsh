@@ -113,6 +113,11 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
 
 不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
 
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是
+`macos-linker` [组件](./installation.md#组件)，第一次打包时下载；系统库按同一目录里的存根链接。链接失败时，应用使用预编译的运行器，
+包含所有部件。通用包和 Intel 包（`--arch x86_64`）始终使用预编译的运行器。
+
 应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入统一日志，以它的 id 为子系统：“控制台”应用会显示它们，
 `log stream --predicate 'subsystem == "com.example.notes"'` 也会。从终端启动时（`.nsh/out/<Name>.app/Contents/MacOS/<Name>`），
 它还会把日志打印在终端里；标准错误重定向到文件时（`2> app.log`、`open --stderr app.log`）也会写进文件

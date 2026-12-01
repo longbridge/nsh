@@ -168,7 +168,7 @@ impl Sdk {
 
     /// Writes `library` to `to` without the symbols nothing links against
     /// (the dynamic ones, `JNI_OnLoad` and the natives, stay): an app's
-    /// release `libnsh.so`, which APKs store uncompressed.
+    /// release `libnsh.so`.
     pub(crate) fn strip(&self, library: &Path, to: &Path) -> anyhow::Result<()> {
         run(Command::new(self.ndk_toolchain()?.join("bin/llvm-strip"))
             .arg("--strip-unneeded")
@@ -180,7 +180,7 @@ impl Sdk {
     /// Writes `library` to `to` without its debug info, keeping its symbol
     /// table (the names in crash reports and backtraces): an app's or the
     /// development host's debug `libnsh.so`, whose debug info is most of it
-    /// and which APKs store uncompressed.
+    /// and which development APKs store uncompressed.
     pub(crate) fn strip_debug(&self, library: &Path, to: &Path) -> anyhow::Result<()> {
         run(Command::new(self.ndk_toolchain()?.join("bin/llvm-strip"))
             .arg("--strip-debug")
@@ -622,8 +622,9 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         flat.push(zip);
     }
 
+    let compressed = compressed_libraries(apk, format);
     let manifest = work.join("AndroidManifest.xml");
-    fs::write(&manifest, manifest_xml(apk, &java.manifest))?;
+    fs::write(&manifest, manifest_xml(apk, &java.manifest, compressed))?;
     let base = work.join("base.apk");
     let mut link = Command::new(sdk.tool("aapt2"));
     link.arg("link")
@@ -666,9 +667,9 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
 
     // Code, native libraries and app files.
     let unaligned = work.join("unaligned.apk");
-    add_files(&base, &unaligned, apk, &java, &Layout::APK)?;
+    add_files(&base, &unaligned, apk, &java, &Layout::APK, compressed)?;
     let aligned = work.join("aligned.apk");
-    // `-P 16`: shared libraries on 16 KB pages (Android 15 devices).
+    // `-P 16`: stored shared libraries on 16 KB pages (Android 15 devices).
     run(Command::new(sdk.tool("zipalign"))
         .args(["-P", "16", "-f", "4"])
         .arg(&unaligned)
@@ -677,6 +678,18 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
     fs::rename(&aligned, out)?;
     fs::remove_dir_all(&work)?;
     Ok(())
+}
+
+/// Whether the native libraries go into `format` compressed, the system
+/// extracting them when it installs the app (`extractNativeLibs="true"`),
+/// rather than stored and mapped in place: a release APK, which people
+/// download and install themselves, at about 40% of the size of its stored
+/// libraries (a `libnsh.so` of 53 MB deflates to 21 MB). A development APK
+/// keeps them stored, quicker to write and reinstall on each change; so
+/// does a bundle: Google Play compresses the download itself and its
+/// updates stay small with stored libraries.
+fn compressed_libraries(apk: &Apk<'_>, format: Format) -> bool {
+    format == Format::Apk && !apk.dev
 }
 
 /// The theme of the application: the launch theme ([`LAUNCH_THEME`]) when
@@ -940,7 +953,11 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
 
 /// The manifest of `apk`, with what its crates and libraries add
 /// (`additions`, [`library_manifest::additions`]).
-fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> String {
+fn manifest_xml(
+    apk: &Apk<'_>,
+    additions: &library_manifest::Additions,
+    compressed_libraries: bool,
+) -> String {
     let icon = match apk.icon {
         Some(Icon::Image(_)) => r#" android:icon="@mipmap/ic_launcher""#,
         Some(Icon::Adaptive(_)) => {
@@ -1071,7 +1088,7 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
         </intent>{queries}
     </queries>
     <application android:label="{label}"{icon}{cleartext}
-        android:extractNativeLibs="false"
+        android:extractNativeLibs="{extract}"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
         android:theme="{theme}">{rust}{share_meta}
@@ -1096,6 +1113,7 @@ fn manifest_xml(apk: &Apk<'_>, additions: &library_manifest::Additions) -> Strin
         package = apk.package,
         activity = apk.activity,
         theme = theme(apk),
+        extract = compressed_libraries,
     )
 }
 
@@ -1140,7 +1158,7 @@ fn write_bundle(
     java: &libraries::Contents,
 ) -> anyhow::Result<()> {
     let files = work_file(out, "files.zip");
-    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE)?;
+    let abis = add_files(linked, &files, apk, java, &Layout::BUNDLE, false)?;
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(&files)?)?;
     let mut zip = ZipWriter::new(fs::File::create(out)?);
@@ -1279,8 +1297,9 @@ fn java_tool(name: &str) -> PathBuf {
 
 /// Copies `base` (manifest, resources) and adds the dex (the runtime's,
 /// then the libraries' `java`), the native libraries (the runtime's and the
-/// libraries', stored: the system maps them in place), the assets (the
-/// app's and the libraries') and the libraries' Java resources, where
+/// libraries', stored for the system to map them in place, or compressed
+/// when `compressed_libraries`: see [`compressed_libraries`]), the assets
+/// (the app's and the libraries') and the libraries' Java resources, where
 /// `layout` keeps them; returns the ABIs of the native libraries.
 fn add_files(
     base: &Path,
@@ -1288,6 +1307,7 @@ fn add_files(
     apk: &Apk<'_>,
     java: &libraries::Contents,
     layout: &Layout,
+    compressed_libraries: bool,
 ) -> anyhow::Result<Vec<String>> {
     use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
     let mut input = ZipArchive::new(fs::File::open(base)?)?;
@@ -1305,6 +1325,11 @@ fn add_files(
     }
     let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let lib = if compressed_libraries {
+        deflate
+    } else {
+        stored
+    };
     zip.start_file(layout.dex, deflate)?;
     let mut dex = Vec::new();
     fs::File::open(apk.runtime.join("classes.dex"))
@@ -1360,10 +1385,10 @@ fn add_files(
             );
         }
         let so = libs.join(abi).join("libnsh.so");
-        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), stored)?;
+        zip.start_file(format!("{}/{abi}/libnsh.so", layout.lib), lib)?;
         zip.write_all(&fs::read(&so)?)?;
         for (name, bytes) in libraries::native_for(&java.native, abi)? {
-            zip.start_file(format!("{}/{abi}/{name}", layout.lib), stored)?;
+            zip.start_file(format!("{}/{abi}/{name}", layout.lib), lib)?;
             zip.write_all(bytes)?;
         }
     }
@@ -2025,6 +2050,7 @@ mod tests {
                 Vec::new(),
             )
             .unwrap(),
+            false,
         )
     }
 
@@ -2435,6 +2461,45 @@ mod tests {
     }
 
     #[test]
+    fn a_release_apk_compresses_its_native_libraries() {
+        use super::{Format, compressed_libraries};
+        let release = apk(false, false);
+        let dev = super::Apk {
+            dev: true,
+            ..apk(false, false)
+        };
+        assert!(compressed_libraries(&release, Format::Apk));
+        assert!(!compressed_libraries(&dev, Format::Apk));
+        assert!(!compressed_libraries(&release, Format::Aab));
+
+        let (dir, base) = runtime_and_base("compressed");
+        let runtime = dir.join("runtime");
+        let apk = super::Apk {
+            runtime: &runtime,
+            ..apk(false, false)
+        };
+        let java = super::libraries::Contents::default();
+        let out = dir.join("out.zip");
+        for (compressed, method) in [
+            (true, zip::CompressionMethod::Deflated),
+            (false, zip::CompressionMethod::Stored),
+        ] {
+            super::add_files(&base, &out, &apk, &java, &super::Layout::APK, compressed).unwrap();
+            let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+            let lib = archive.by_name("lib/arm64-v8a/libnsh.so").unwrap();
+            assert_eq!(lib.compression(), method);
+            // The system extracts compressed libraries; stored ones it maps
+            // in place from the APK.
+            let manifest = super::manifest_xml(&apk, &java.manifest, compressed);
+            assert!(
+                manifest.contains(&format!("android:extractNativeLibs=\"{compressed}\"")),
+                "{manifest}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_libraries_dex_and_java_resources_follow_the_runtimes() {
         let (dir, base) = runtime_and_base("libraries");
         let runtime = dir.join("runtime");
@@ -2455,7 +2520,7 @@ mod tests {
                 runtime: &runtime,
                 ..apk(false, false)
             };
-            super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(
                 read(&out, &format!("{prefix}classes.dex")),
                 b"dex\n035\0runtime"
@@ -2483,6 +2548,7 @@ mod tests {
             &apk,
             &java,
             &super::Layout::APK,
+            false,
         )
         .unwrap_err()
         .to_string();
@@ -2562,11 +2628,11 @@ mod tests {
             ),
         ] {
             let out = dir.join("out.zip");
-            super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(entries(&out), expected);
         }
         // The manifest, word for word: libraries add nothing to it.
-        assert_eq!(super::manifest_xml(&apk, &java.manifest), MANIFEST);
+        assert_eq!(super::manifest_xml(&apk, &java.manifest, false), MANIFEST);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -2649,7 +2715,7 @@ mod tests {
         ] {
             let out = dir.join("out.zip");
             // The runtime's one ABI: the library's x86_64 stays out.
-            let abis = super::add_files(&base, &out, &apk, &java, layout).unwrap();
+            let abis = super::add_files(&base, &out, &apk, &java, layout, false).unwrap();
             assert_eq!(abis, ["arm64-v8a"]);
             let mut archive = zip::ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
             let mut method = |name: &str| archive.by_name(name).unwrap().compression();
@@ -2667,7 +2733,7 @@ mod tests {
             );
             assert!(!entries(&out).iter().any(|e| e.contains("x86_64")));
         }
-        let manifest = super::manifest_xml(&apk, &java.manifest);
+        let manifest = super::manifest_xml(&apk, &java.manifest, false);
         // The library's permission once NSH declares it already, its other
         // one after NSH's.
         assert_eq!(manifest.matches("android.permission.INTERNET").count(), 1);
@@ -2704,6 +2770,7 @@ mod tests {
             &with(both, placeholders),
             &java,
             &super::Layout::APK,
+            false,
         )
         .unwrap_err()
         .to_string();

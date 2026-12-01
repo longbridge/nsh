@@ -850,8 +850,13 @@ destination, and hears the mouse, only where the app listens. A component's own 
 takes its place (`ComponentSpec::host_props`: JS sets the rest on the host, in QuickJS and in the browser, and its
 declaration omits it from `ComponentHostProps`): `DataTable`'s and `Editor`'s `onContextMenu` report a row and column
 or a text position. A Rust view gives a nested component's element the
-same through `ComponentBuilder` (`test_id`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the
-listeners kept as the instance's `given_handlers` and run by the view that gave them). The host's node listens to the
+same through `ComponentBuilder` (`test_id`, `tooltip`, `focusable`, `accessibility_label`, `accessibility_description`,
+`accessibility_value`, `accessibility_actions`, `accessibility_active_descendant`, `accessibility_controls`,
+`on_accessibility_action`, `on_layout`, `on_mouse_*`, `on_context_menu`, `on_file_*`; the listeners kept as the
+instance's `given_handlers` and run by the view that gave them). The attributes go on the root's node over the root's
+own, as the insets do: along a chain of components whose views' roots are components the outer wins,
+and accessibility actions add up. A tooltip given so is an element of the giving view, made out of the tree, which the
+root's node shows as it shows JS's `tooltip`. The host's node listens to the
 union of its root's events, JS's and those given (`Core::host_listen`); an event on it reaches the root's listeners,
 then the given ones, then JS's (`dispatch_event`: a host JS listens on is never reported handled), except a context
 menu, which has one listener: a root that handles it keeps it. Wheels, pinches, presses, touches, gestures and focus

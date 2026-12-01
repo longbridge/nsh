@@ -193,6 +193,10 @@ nsh package --target android --run
 nsh package --target android --abi arm64-v8a
 ```
 
+每个 ABI 都带一份原生运行时，所以包含两个 ABI 的 APK 大约是一个的两倍。APK 中的原生库经过压缩，由 Android 在安装应用时解出：
+每个 ABI 的下载大小与桌面应用压缩后的安装包相当。上架 Google Play 的应用以 App Bundle（`--format aab`）上传，其中的原生库不压缩：
+Google Play 会自行压缩下载内容，并为每台设备生成只含其 ABI 的 APK。
+
 ### 发布签名
 
 不传 `--keystore` 时，APK 使用标准的 debug 密钥（`~/.android/debug.keystore`，不存在时自动创建）签名，NSH
@@ -267,7 +271,7 @@ Rust 通过 JNI 可以调用大多数 Android API，但有些 API 需要应用�
 会从 Maven 仓库解析一个库及其依赖（`nsh-maven add com.google.firebase:firebase-messaging:26.0.1`），把文件下载到应用中并在这里列出；
 加上 `--crate` 时则列在 nshm crate 的 `Cargo.toml` 里。
 
-Android 库（`.aar`）带来的不只是类（类按 jar 的方式处理）：它的原生库（`jni/<abi>/*.so`）按包含的 ABI 放入，和 NSH 自己的一样不压缩存放；
+Android 库（`.aar`）带来的不只是类（类按 jar 的方式处理）：它的原生库（`jni/<abi>/*.so`）按包含的 ABI 放入，和 NSH 自己的存放方式相同；
 它的 assets 和应用自己的 assets 放在一起；它的资源（`res/`）并入包里的资源，库的代码照它构建时那样通过自己的 `R` 类读取；它 manifest 里的权限、功能、`<queries>` 和组件并入应用的 manifest，相对类名（`.PushService`）
 补上它的包名，`${applicationId}` 换成应用的包名。几个库以同一个名字声明的组件（例如各自往同一个启动 provider 里加初始化器）合成一个。
 它 manifest 里（或 crate 的 `android.application` 里）的其他占位符取 `android.manifestPlaceholders` 的值，只有应用的 `nsh.json`
@@ -1158,7 +1162,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 | 目标 | 运行时 | TSX 应用 |
 |---|---|---|
 | iOS | `nsh-ios-app` 可执行文件 | `<Name>.app/nsh/bundle.nshc`、`nsh/assets/…` |
-| Android | `classes.dex`、`lib/<abi>/libnsh.so`（不带符号，不压缩存储，16 KB 对齐） | `assets/nsh/bundle.nshc`、`assets/nsh/assets/…` |
+| Android | `classes.dex`、`lib/<abi>/libnsh.so`（不带符号；APK 中压缩存放，App Bundle 中不压缩并 16 KB 对齐） | `assets/nsh/bundle.nshc`、`assets/nsh/assets/…` |
 | macOS | `nsh-macos-app` 可执行文件，重命名为 `<Name>` | `<Name>.app/Contents/Resources/nsh/bundle.nshc`、`nsh/assets/…` |
 | Linux | `nsh-linux-app` 可执行文件，重命名为 `<Name>` | `<Name>/nsh/bundle.nshc`、`nsh/assets/…` |
 | Windows | `nsh-windows-app.exe` 可执行文件，重命名为 `<Name>.exe` | `<Name>\nsh\bundle.nshc`、`nsh\assets\…` |

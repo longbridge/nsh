@@ -87,6 +87,13 @@ pub(crate) const COMPONENTS: &[Component] = &[
         hosts: Some(&["windows-x86_64"]),
     },
     Component {
+        name: "macos-linker",
+        what: "linker of the macOS runner (`nsh package --target macos`)",
+        paths: &["runtime/macos/nsh-macos-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["macos-arm64"]),
+    },
+    Component {
         name: "linux-linker",
         what: "linker of the Linux runner (`nsh package --target linux`)",
         paths: &["runtime/linux/nsh-linux-app.link/linker"],
