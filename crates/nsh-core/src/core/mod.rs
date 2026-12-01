@@ -2307,8 +2307,8 @@ impl<M: TextEngine> Core<M> {
             .set_storage(crate::storage::Store::new(backend));
     }
 
-    /// The app's own data directory, what [`crate::element::data_dir`]
-    /// gives; `None`: it has none.
+    /// The app's data directory used by core services such as updates and
+    /// WebView downloads. Use `None` when the core has no data directory.
     pub fn set_data_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.components.runtime.set_data_dir(dir);
     }
