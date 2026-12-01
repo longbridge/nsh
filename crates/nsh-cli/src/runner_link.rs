@@ -1,19 +1,21 @@
-//! An app's own Windows or Linux runner linked from the prebuilt runner's
-//! objects (#1644), with no Rust, Visual Studio or C toolchain on the
-//! machine: the parts of `nsh/base` the app does not import are left out
-//! of the executable.
+//! An app's own release runner linked from the prebuilt runner's objects
+//! (#1644), with no Rust, Visual Studio or Xcode on the machine: the parts
+//! of `nsh/base` the app does not import are left out of the executable.
 //!
-//! The release runner reaches each part but the core only through its
-//! gate, `nsh_part_<name>`, which its build resolves to the part
-//! (`-alternatename:nsh_part_<name>=nsh_have_<name>`, see
-//! `crates/nsh-windows-app/build.rs`). Next to the runner, its link kit
-//! `nsh-windows-app.link/` holds what linking it took: `link.rsp`, the
-//! linker's arguments with `${KIT}` for the kit's own directory, and the
-//! objects and libraries they name, rustc's metadata taken out. Linking
-//! again with the gates of the parts nothing imports resolved to
-//! `nsh_part_none` makes the linker drop those parts' code. The kit's
-//! linker, `bin/ld.lld.exe`, is a component of the distribution
-//! (`windows-linker`), added the first time an app is packaged.
+//! The release runner (Windows x86_64, macOS arm64, Linux x86_64) reaches each part but
+//! the core only through its gate, `nsh_part_<name>`, which its build
+//! resolves to the part (`-alternatename:nsh_part_<name>=nsh_have_<name>`
+//! on Windows, `-alias _nsh_have_<name> _nsh_part_<name>` on macOS, see the
+//! runners' `build.rs`). Next to the runner, its link kit
+//! `<runner>.link/` holds what linking it took: `link.rsp`, the linker's
+//! arguments with `${KIT}` for the kit's own directory, and the objects
+//! and libraries they name, rustc's metadata taken out (on macOS also
+//! `sdk/`, stubs of the system libraries the runner imports, so that no
+//! SDK is needed). Linking again with the gates of the parts nothing
+//! imports resolved to `nsh_part_none` makes the linker drop those parts'
+//! code. The kit's linker (`rust-lld`) is a component of the distribution
+//! (`windows-linker`, `macos-linker`, `linux-linker`), added the first time
+//! an app is packaged.
 //!
 //! The Linux runner's gates are `--defsym=nsh_part_<name>=nsh_have_<name>`
 //! (`crates/nsh-linux-app/build.rs`), and its kit `nsh-linux-app.link/`
@@ -32,6 +34,54 @@ use std::{
 
 use anyhow::Context as _;
 
+/// The system a link kit links a runner for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Os {
+    Windows,
+    Macos,
+    Linux,
+}
+
+impl Os {
+    /// `rust-lld`'s flavor for the system's linker.
+    fn flavor(self) -> &'static str {
+        match self {
+            Os::Windows => "gnu",
+            Os::Macos => "darwin",
+            Os::Linux => "gnu",
+        }
+    }
+
+    /// The component that holds the kit's linker.
+    fn component(self) -> &'static str {
+        match self {
+            Os::Windows => "windows-linker",
+            Os::Macos => "macos-linker",
+            Os::Linux => "linux-linker",
+        }
+    }
+
+    /// The kit's own linker.
+    fn own_linker(self, kit: &Path) -> PathBuf {
+        match self {
+            Os::Windows => kit.join("bin").join("ld.lld.exe"),
+            // Next to `lib/libLLVM.dylib`, which it loads.
+            Os::Macos => kit.join("linker/bin/rust-lld"),
+            // With the LLVM library it loads, in `linker/lib`.
+            Os::Linux => kit.join("linker/bin/ld.lld"),
+        }
+    }
+
+    /// A Rust toolchain's `rust-lld` for the system, under its sysroot.
+    fn toolchain_linker(self) -> &'static str {
+        match self {
+            Os::Windows => "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe",
+            Os::Macos => "lib/rustlib/aarch64-apple-darwin/bin/rust-lld",
+            Os::Linux => "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
+        }
+    }
+}
+
 /// The arguments' file of a link kit.
 const ARGS: &str = "link.rsp";
 
@@ -44,7 +94,12 @@ pub(crate) fn kit_for(runner: &Path) -> Option<PathBuf> {
 
 /// Links `kit`'s runner to `out` with the parts whose gates are in `gates`
 /// ([`crate::web::linked_gates`]) and none of the others.
-pub(crate) fn link(kit: &Path, gates: &[String], out: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn link(
+    os: Os,
+    kit: &Path,
+    gates: &[String],
+    out: &Path,
+) -> anyhow::Result<Vec<String>> {
     let template = fs::read_to_string(kit.join(ARGS))
         .with_context(|| format!("read {}", kit.join(ARGS).display()))?;
     let (args, left_out) = args(&template, &slashes(kit), gates, &slashes(out));
@@ -53,11 +108,13 @@ pub(crate) fn link(kit: &Path, gates: &[String], out: &Path) -> anyhow::Result<V
         &rsp,
         args.iter().map(|a| quote(a)).collect::<Vec<_>>().join("\n"),
     )?;
-    let lld = linker(kit)?;
+    let lld = linker(os, kit)?;
     let mut command = Command::new(&lld);
-    command.args(["-flavor", "gnu"]);
-    for dir in system_library_dirs() {
-        command.arg(format!("-L{dir}"));
+    command.args(["-flavor", os.flavor()]);
+    if os == Os::Linux {
+        for dir in system_library_dirs() {
+            command.arg(format!("-L{dir}"));
+        }
     }
     let output = command
         .arg(format!("@{}", rsp.display()))
@@ -76,30 +133,44 @@ pub(crate) fn link(kit: &Path, gates: &[String], out: &Path) -> anyhow::Result<V
 /// `kit` and the executable `out`; and the parts left out, those whose
 /// gate is not in `gates`.
 fn args(template: &str, kit: &str, gates: &[String], out: &str) -> (Vec<String>, Vec<String>) {
+    let kept = |part: &str| gates.iter().any(|g| *g == format!("nsh_part_{part}"));
     let mut left_out = Vec::new();
     let mut args: Vec<String> = template
         .lines()
         .map(|line| unquote(line.trim()))
         .filter(|line| !line.is_empty())
-        .map(|line| {
-            let line = line.replace("${KIT}", kit);
-            match part_of_gate(&line) {
-                Some(part) if !gates.iter().any(|g| *g == format!("nsh_part_{part}")) => {
-                    let to = line.replace(&format!("=nsh_have_{part}"), "=nsh_part_none");
-                    left_out.push(part.to_owned());
-                    to
-                }
-                _ => line,
-            }
-        })
+        .map(|line| line.replace("${KIT}", kit))
         .collect();
+    for i in 0..args.len() {
+        // Windows: `...alternatename:nsh_part_<part>=nsh_have_<part>`,
+        // Linux: `--defsym=nsh_part_<part>=nsh_have_<part>`.
+        if let Some(part) = part_of_gate(&args[i]).map(str::to_owned) {
+            if !kept(&part) {
+                args[i] = args[i].replace(&format!("=nsh_have_{part}"), "=nsh_part_none");
+                left_out.push(part);
+            }
+            continue;
+        }
+        // macOS: `-alias _nsh_have_<part> _nsh_part_<part>`.
+        if args[i] == "-alias"
+            && let Some(part) = args
+                .get(i + 2)
+                .and_then(|gate| gate.strip_prefix("_nsh_part_"))
+                .map(str::to_owned)
+            && args[i + 1] == format!("_nsh_have_{part}")
+            && !kept(&part)
+        {
+            args[i + 1] = "_nsh_part_none".to_owned();
+            left_out.push(part);
+        }
+    }
     args.extend(["-o".to_owned(), out.to_owned()]);
     (args, left_out)
 }
 
 /// The directories of this machine's shared libraries, where the Linux
-/// kit's `-l:<runtime file>` are found (none elsewhere: the Windows kit
-/// has its own libraries).
+/// kit's `-l:<runtime file>` are found (none elsewhere: the Windows and
+/// macOS kits have their own libraries and stubs).
 fn system_library_dirs() -> Vec<String> {
     if !cfg!(target_os = "linux") {
         return Vec::new();
@@ -129,48 +200,34 @@ fn part_of_gate(arg: &str) -> Option<&str> {
     (have == format!("nsh_have_{part}")).then_some(part)
 }
 
-/// Adds the kit's linker, the component `windows-linker` or
-/// `linux-linker`, when `kit` is an installed distribution's and has no
+/// Adds the kit's linker, the component `windows-linker`, `macos-linker`
+/// or `linux-linker`, when `kit` is an installed distribution's and has no
 /// linker yet: the linker (`rust-lld`) comes with the first app packaged,
 /// not with nsh.
-pub(crate) fn ensure_linker(kit: &Path) -> anyhow::Result<()> {
-    let own = own_linker(kit);
+pub(crate) fn ensure_linker(os: Os, kit: &Path) -> anyhow::Result<()> {
+    let own = os.own_linker(kit);
     if own.is_file() || std::env::var_os("NSH_LLD").is_some() {
         return Ok(());
     }
     match crate::component::distribution() {
         Some(root) if kit.starts_with(root.join("runtime")) => {
-            let component = if cfg!(windows) {
-                "windows-linker"
-            } else {
-                "linux-linker"
-            };
-            crate::component::ensure(&root, component, &own)
+            crate::component::ensure(&root, os.component(), &own)
         }
         _ => Ok(()),
     }
 }
 
-fn own_linker(kit: &Path) -> PathBuf {
-    if cfg!(windows) {
-        kit.join("bin").join("ld.lld.exe")
-    } else {
-        // With the LLVM library it loads, in `linker/lib`.
-        kit.join("linker/bin/ld.lld")
-    }
-}
-
 /// The linker: the kit's own, else `NSH_LLD`, else the `rust-lld` of a
 /// Rust toolchain.
-fn linker(kit: &Path) -> anyhow::Result<PathBuf> {
-    let own = own_linker(kit);
+fn linker(os: Os, kit: &Path) -> anyhow::Result<PathBuf> {
+    let own = os.own_linker(kit);
     if own.is_file() {
         return Ok(own);
     }
     if let Some(lld) = std::env::var_os("NSH_LLD") {
         return Ok(lld.into());
     }
-    if cfg!(target_os = "linux")
+    if os == Os::Linux
         && let Some(lld) = std::env::var_os("PATH").and_then(|paths| {
             std::env::split_paths(&paths)
                 .map(|dir| dir.join("ld.lld"))
@@ -186,11 +243,7 @@ fn linker(kit: &Path) -> anyhow::Result<PathBuf> {
         .filter(|out| out.status.success())
         .context("no linker in the runner's link kit, and no Rust toolchain for rust-lld")?;
     let sysroot = String::from_utf8_lossy(&sysroot.stdout).trim().to_owned();
-    let lld = Path::new(&sysroot).join(if cfg!(windows) {
-        "lib/rustlib/x86_64-pc-windows-msvc/bin/rust-lld.exe"
-    } else {
-        "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld"
-    });
+    let lld = Path::new(&sysroot).join(os.toolchain_linker());
     anyhow::ensure!(lld.is_file(), "no rust-lld in {sysroot}");
     Ok(lld)
 }
@@ -251,6 +304,36 @@ mod tests {
                 "-l:libgtk-4.so.1",
                 "-o",
                 "/out/app",
+            ]
+        );
+        assert_eq!(left_out, ["editor"]);
+    }
+
+    #[test]
+    fn the_aliases_of_parts_not_imported_resolve_to_none() {
+        let template = "\"-syslibroot\"\n\"${KIT}/sdk\"\n\"${KIT}/lib/libnsh_base.a\"\n\
+            \"-alias\"\n\"_nsh_have_editor\"\n\"_nsh_part_editor\"\n\
+            \"-alias\"\n\"_nsh_have_plot\"\n\"_nsh_part_plot\"\n\
+            \"-alias\"\n\"_main_alias\"\n\"_other\"\n";
+        let gates = ["nsh_part_core".to_owned(), "nsh_part_plot".to_owned()];
+        let (args, left_out) = args(template, "/kit", &gates, "/out/App");
+        assert_eq!(
+            args,
+            [
+                "-syslibroot",
+                "/kit/sdk",
+                "/kit/lib/libnsh_base.a",
+                "-alias",
+                "_nsh_part_none",
+                "_nsh_part_editor",
+                "-alias",
+                "_nsh_have_plot",
+                "_nsh_part_plot",
+                "-alias",
+                "_main_alias",
+                "_other",
+                "-o",
+                "/out/App",
             ]
         );
         assert_eq!(left_out, ["editor"]);

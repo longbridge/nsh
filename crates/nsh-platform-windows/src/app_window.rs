@@ -2102,4 +2102,61 @@ mod tests {
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
+
+    /// The keys scroll the scroll view under the pointer in a window of the
+    /// app's own, whose tree a pick from the surface's root does not reach.
+    #[test]
+    fn the_keys_scroll_a_scroll_view_in_a_window_of_the_apps_own() {
+        use nsh_core::{MountItem, geometry::size};
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        open_test_window(surface, 7, None);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Frame {
+                    id: 7,
+                    frame: crate::geom::rect(0.0, 0.0, 400.0, 300.0),
+                },
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 20,
+                    frame: crate::geom::rect(0.0, 0.0, 400.0, 300.0),
+                },
+                MountItem::ScrollContent {
+                    id: 20,
+                    size: size(Points(400.0), Points(2000.0)),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let end = crate::input::KeyEvent {
+            vk: windows::Win32::UI::Input::KeyboardAndMouse::VK_END.0,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+        };
+        let scrolled = {
+            let _input = enter(surface, 7);
+            crate::scroll::key(surface, &end, 200.0, 150.0)
+        };
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(scrolled, "End found no scroll view in the window");
+    }
 }

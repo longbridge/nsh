@@ -402,6 +402,10 @@ pub struct Headless {
     audio: Option<audio::FakeAudio>,
     step: String,
     applied: u64,
+    /// How many times finished native animations were reported to the
+    /// engine: what their ends set off (a sheet that leaves once its slide
+    /// out ends) is work it has not run yet when the report goes.
+    reported: u64,
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
@@ -641,6 +645,7 @@ impl Headless {
             audio,
             step: "open".to_owned(),
             applied: 0,
+            reported: 0,
             exited: false,
             environment,
             viewport,
@@ -1442,6 +1447,7 @@ impl Headless {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
             self.engine.control().animations_finished(finished);
+            self.reported += 1;
         }
     }
 
@@ -1582,11 +1588,18 @@ impl Headless {
                 self.drain();
                 continue;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let idle = self.flush(end);
             self.drain();
-            if self.applied != applied || self.wants_frames() || !self.errors.is_empty() {
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.applied != applied
+                || self.reported != reported
+                || self.wants_frames()
+                || !self.errors.is_empty()
+            {
                 continue;
             }
             if idle && self.host.calls_in_flight() == 0 {
@@ -1643,12 +1656,18 @@ impl Headless {
             if Instant::now() >= end {
                 return false;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let (idle, due) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
+                continue;
+            }
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.reported != reported {
                 continue;
             }
             let framing = self.frames.load(Ordering::SeqCst) > 0 || self.animator.finishing();
