@@ -898,6 +898,9 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn mounted_view_style(&self, key: Key) -> Box<ViewStyle> {
         let node = &self.nodes[key as usize];
         let mut style = node.mounted_view_style();
+        if self.focus_ring_clipped(key, &style) {
+            super::focus_ring::draw_inside(&mut style);
+        }
         let parent = node.parent;
         if parent == NO_KEY || node.inline {
             return style;

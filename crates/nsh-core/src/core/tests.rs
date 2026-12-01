@@ -59944,3 +59944,153 @@ fn data_image_uses_the_size_in_its_bytes() {
         Some((100.0, 50.0))
     );
 }
+
+/// A clipping parent (`overflow-hidden`, 200×100) holding a focusable view
+/// with `classes`, placed by the parent's `padding`.
+fn focus_ring_in_clip(classes: &str, padding: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(padding)),
+            ("overflow", StyleValue::Str("hidden")),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, classes),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c
+}
+
+#[test]
+fn a_focus_outline_a_clipping_parent_would_cut_is_drawn_inside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2 focus:outline-offset-1", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.width, px(2.0));
+    assert_eq!(style.outline.offset, px(-2.0));
+    // Without the focus there is no ring to move.
+    c.set_states(3, 0);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert!(!style.outline.is_visible());
+}
+
+#[test]
+fn a_focus_outline_with_room_stays_outside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-20 h-10 focus:outline-2 focus:outline-offset-1", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(1.0));
+}
+
+#[test]
+fn a_focus_outline_moves_inside_once_its_room_is_gone() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // The parent loses its padding: the field now touches the clip.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+                ("overflow", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}
+
+#[test]
+fn a_focus_ring_shadow_a_clipping_parent_would_cut_is_inset() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 shadow-md focus:ring-2", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    let shadows = &style.effects.as_ref().unwrap().box_shadows;
+    let rings: Vec<_> = shadows
+        .iter()
+        .filter(|s| s.spread == px(2.0) && s.blur == px(0.0))
+        .collect();
+    assert_eq!(rings.len(), 1);
+    assert!(rings[0].inset);
+    // The blurred drop shadow is not a ring and stays outside.
+    assert!(shadows.iter().any(|s| s.blur.0 > 0.0 && !s.inset));
+}
+
+#[test]
+fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(4.0)),
+        ],
+    );
+    // A field at the top of the content, with room, and one far below
+    // the viewport: scrolled out of sight, not clipped for good.
+    for id in [3, 4] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                class_op(id, "w-full h-40 focus:outline-2"),
+                Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit().unwrap();
+    c.set_states(4, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // Without the padding the ring passes the content's edges.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}

@@ -710,9 +710,11 @@ Change the theme through the app's theme file (`nsh.json` `"theme"`), or let the
 naming tokens and Rust bindings reading `theme()` are restyled natively whenever it changes, with no JavaScript
 running. Code that copies a token's value into a signal of its own stops following it.
 
-An outward focus ring needs physical room. An ancestor with `overflow: hidden` (`overflow-hidden`) clips it. Prefer
-layouts that leave room; if a product must clip heavily, draw the focused state inside the control instead of silently
-hiding all keyboard focus.
+An outward focus ring needs physical room: an ancestor that clips (`overflow: hidden`, a scroll view, a list) cuts the
+part past its edge. While a view shows a focus state (`focus:`, `focus-visible:`, `focus-within:`), NSH checks its
+outward ring (`outline`, `ring-*`) against those ancestors and draws a ring that would be cut inside the view's border
+instead, so the keyboard focus never disappears. A scroll view counts by its content's edges, not its viewport's.
+Still prefer layouts that leave room: a ring drawn inside covers the control's edge and reads weaker.
 
 ### The user's text size is the app's zoom
 
