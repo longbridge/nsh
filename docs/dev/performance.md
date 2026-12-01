@@ -1092,7 +1092,9 @@ frame on macOS, mostly the Core Animation commit). The core now spreads them (`c
 - after each layout the waiting views that show (their frame meets the viewport of every scroll view and list around
   them) are made at once, down to their leaves; the rest come in later turns, nearest the viewport first, at most 32
   views or 4 ms a turn, and the engine asks for a display frame while some wait;
-- content culling's overscan keeps the same budget.
+- content culling's overscan keeps the same budget;
+- while the user scrolls, content culling and what counts as showing reach ahead the way the scroll moves, by its last
+  steps within a bound, so a fast scroll finds its content made (scrolls the core sends, and jumps, reach no further).
 
 Views not made yet are not in the platform's accessibility tree, as culled content is not: they are out of sight and
 come within a few frames. Selection and select-all read the core's nodes, not native views. Test drivers turn content

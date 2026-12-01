@@ -181,7 +181,11 @@ reasons: `reactive-components.md`.
   `text_view::merge_styles`, which gathers declarations alone in one pass): later ones win among declarations and,
   at equal variant rank, among typed styles of one kind, static or bound, while an element applies its declarations
   after its typed styles and its bound typed styles after its static ones, so a component applies an app's part
-  style after its own bound styles), `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
+  style after its own bound styles; a bound style follows typed styles only when it has some as the element is made,
+  so the style of parts a component picks by its own state (a selected row, a focused block, a reused row's
+  decorations) goes through `text_view::state_part_style`, which binds it with `state_inline_style` when the styles
+  the element can pick are typed; an element that keeps one part all its life needs no such binding),
+  `PropEnum`s, `JsObject` structs). A field that can change is a `Prop<T>` (`Copy`): in the
   instance each is a memo of its own, so a new value from JS or from a parent reaches only what read it
   (`props.title.get()` in a binding, `get_untracked()` in a listener). A plain field is read once. The JS face
   decodes a prop when JS sets it and sends the typed value (`Prop::RustProp`, an `AnyValue`); one of the wrong type
@@ -204,7 +208,8 @@ reasons: `reactive-components.md`.
   - `children: Prop<Children>`: `.child(props.children)` puts them all at one place among the view's own children;
     `.children_each(props.children, |child, at| view().py_3().child(child))` wraps each one (an `Each` keyed by
     the child's node: a child that stays keeps its wrapper; `at` is a `Position`: `index()`, `count()`,
-    `is_first()`, `is_last()`, signals read in bindings).
+    `is_first()`, `is_last()`, signals read in bindings). `child.is_text()` says whether it is text (a string or a
+    `Text`), so a view can wrap only those in a text of its own and place an icon as it is.
   - `render_code: Prop<Option<Renderer<CodeBlock>>>`: a render function, `renderCode?: (value: CodeBlock) =>
     JSX.Element` in TS (optional; `T`'s TS type, its named types declared), for content the app draws for values the
     view has (a code block of a document, a mention). A renderer of `InContext<A, B>` (a value and what surrounds it) is `(value: A, context:

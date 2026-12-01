@@ -3056,17 +3056,29 @@ pub struct Child(ChildRef);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildRef {
-    Js(NodeId),
+    /// A JS child, and whether it is text.
+    Js(NodeId, bool),
     Row,
 }
 
 impl Child {
-    pub(crate) fn js(id: NodeId) -> Self {
-        Self(ChildRef::Js(id))
+    pub(crate) fn js(id: NodeId, text: bool) -> Self {
+        Self(ChildRef::Js(id, text))
     }
 
     pub(crate) fn row() -> Self {
         Self(ChildRef::Row)
+    }
+
+    /// The child is text: a string (`<Button>Save</Button>`, Rust's
+    /// `.child("Save")`) or a `Text`. A component that wraps its children
+    /// in a text of its own (a label taking its text styles) wraps this
+    /// one, and places any other child (a view, an image, an icon) as it
+    /// is: in a text, a view is an inline attachment that sits on the
+    /// line, as tall as the text's line. A list row's content is never
+    /// text.
+    pub fn is_text(&self) -> bool {
+        matches!(self.0, ChildRef::Js(_, true))
     }
 }
 
@@ -3074,7 +3086,7 @@ impl IntoElement for Child {
     fn into_element(self) -> AnyElement {
         let mut node = ElNode::new(Tag::View);
         node.kind = match self.0 {
-            ChildRef::Js(id) => ElKind::JsChild(id),
+            ChildRef::Js(id, _) => ElKind::JsChild(id),
             ChildRef::Row => ElKind::Children,
         };
         AnyElement(node)

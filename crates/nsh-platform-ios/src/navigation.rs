@@ -2050,7 +2050,13 @@ impl StackHost {
     /// Gives the navigation controller to `split`, as its column.
     pub(crate) fn join_split(&mut self, split: NodeId) {
         self.split = Some(split);
-        // The split adds it as its child (taking it out of any parent).
+        // The split shows the navigation controller's view in its column: take
+        // the view out of the stack's container first (`leave_split` puts it
+        // back), or UIKit finds it in the root controller's hierarchy and
+        // refuses the split as its parent.
+        if let Some(view) = self.nav.viewIfLoaded() {
+            view.removeFromSuperview();
+        }
         self.contained = false;
     }
 

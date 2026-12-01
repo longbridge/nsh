@@ -767,13 +767,15 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: an
+            // input editing elsewhere (a dialog's field that just took the
+            // focus) keeps it. The root (`dismiss_keyboard`) ends any
+            // editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if id != ROOT_ID => {
-                    crate::input::blur_control(surface, view);
-                    crate::text_input::blur_all(surface);
-                }
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::input::blur_control(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
                 if let Some(view) = view {

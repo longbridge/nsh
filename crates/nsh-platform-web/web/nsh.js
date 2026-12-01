@@ -7716,10 +7716,15 @@ class Player {
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
         break;
-      case "blur":
+      case "blur": {
+        // A view that is not a field lets go of the focus it holds only: a
+        // field focused elsewhere keeps it. The root (`dismiss_keyboard`)
+        // blurs whatever has the focus.
+        const active = document.activeElement;
         if (el?._field) el._field.blur();
-        else document.activeElement?.blur?.();
+        else if (id === ROOT_ID || (el && el.contains(active))) active?.blur?.();
         break;
+      }
       case "clearSelection": {
         // The selection of the selectable view `el` is, is in or holds:
         // `selectionchange` then reports `""`.

@@ -26,7 +26,11 @@ use super::{
         GutterMark, GutterPlace, RowContent, RulerMark, ShownBlock, SpanFont, SpanLabel, SpanTags,
     },
 };
-use crate::{input, text_view::merge_styles, theme};
+use crate::{
+    input,
+    text_view::{merge_styles, state_part_style},
+    theme,
+};
 
 /// The width of a caret.
 pub(crate) const CARET_WIDTH: f32 = 2.0;
@@ -1283,47 +1287,52 @@ fn row_view(ed: Ed, slot: ReadSignal<(usize, usize)>) -> impl IntoElement {
         EditorPart::Line,
     );
     // The line backgrounds of the decorations over the row.
-    let line = line
-        .app_class(move || {
-            let st = line_ed.st.borrow();
-            let classes: Vec<String> = content
+    let line = line.app_class(move || {
+        let st = line_ed.st.borrow();
+        let classes: Vec<String> = content
+            .with(|c| c.line_decorations.clone())
+            .into_iter()
+            .filter_map(|i| {
+                st.decoration_items
+                    .get(i)
+                    .and_then(|d| d.line_class.clone())
+            })
+            .map(|c| c.to_string())
+            .collect();
+        (!classes.is_empty()).then(|| SharedString::from(classes.join(" ")))
+    });
+    // A row shows the lines of other rows as the view scrolls and the
+    // decorations move: their typed `lineStyle`s follow it there.
+    let typed = props.decorations.with_untracked(|ds| {
+        ds.iter()
+            .any(|d| d.line_style.as_ref().is_some_and(Style::is_typed))
+    });
+    let line = state_part_style(line, typed, {
+        let ed = ed.clone();
+        move || {
+            let st = ed.st.borrow();
+            let styles: Vec<Style> = content
                 .with(|c| c.line_decorations.clone())
                 .into_iter()
                 .filter_map(|i| {
                     st.decoration_items
                         .get(i)
-                        .and_then(|d| d.line_class.clone())
+                        .and_then(|d| d.line_style.clone())
                 })
-                .map(|c| c.to_string())
                 .collect();
-            (!classes.is_empty()).then(|| SharedString::from(classes.join(" ")))
-        })
-        .inline_style({
-            let ed = ed.clone();
-            move || {
-                let st = ed.st.borrow();
-                let styles: Vec<Style> = content
-                    .with(|c| c.line_decorations.clone())
-                    .into_iter()
-                    .filter_map(|i| {
-                        st.decoration_items
-                            .get(i)
-                            .and_then(|d| d.line_style.clone())
-                    })
-                    .collect();
-                let style = merge_styles(&styles);
-                // A row with larger text is taller, and so is its text's
-                // line (the others take the root's): in the binding the row
-                // has, no style of its own for the rows that need none.
-                match content.with(|c| c.line_height) {
-                    Some(height) => style.with(
-                        nsh_core::StyleKey::LineHeight,
-                        nsh_core::PropertyValue::LineHeight(nsh_core::LineHeight::from(height)),
-                    ),
-                    None => style,
-                }
+            let style = merge_styles(&styles);
+            // A row with larger text is taller, and so is its text's
+            // line (the others take the root's): in the binding the row
+            // has, no style of its own for the rows that need none.
+            match content.with(|c| c.line_height) {
+                Some(height) => style.with(
+                    nsh_core::StyleKey::LineHeight,
+                    nsh_core::PropertyValue::LineHeight(nsh_core::LineHeight::from(height)),
+                ),
+                None => style,
             }
-        });
+        }
+    });
     let span_ed = ed.clone();
     line.child(
         text("")

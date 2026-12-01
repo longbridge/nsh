@@ -27,7 +27,7 @@ use super::{
     controller::{BlockItem, Rv},
     geometry::{COMPOSITION_SIDE, DOC, InlineMap, Run, slot_id},
     node_view::{MarkView, NodeView, NodeViewCx},
-    parts::{self, Part},
+    parts::{self, Part, RichEditorStyles},
     table,
 };
 use crate::{
@@ -39,7 +39,7 @@ use crate::{
         tables::{TableRole, table_role},
     },
     syntax::Token,
-    text_view::{highlight::Tokens, merge_styles},
+    text_view::{highlight::Tokens, merge_styles, state_part_style},
     theme,
 };
 
@@ -625,43 +625,43 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     // The parts' classes and styles after the block's own styles: a table's
     // theme colors are bound, and an app's typed part style bound before
     // them would be covered by them.
-    let wrapper = wrapper
-        .app_class(move || {
-            let it = item.get();
-            let (selected, focused) = active.get();
-            class_rv.deco_rev.get();
-            let decorations = if class_rv.decorations.borrow().is_empty() {
-                Vec::new()
-            } else {
-                class_rv.doc_rev.get();
-                node_decoration_classes(&class_rv, &it)
-            };
-            props.classes.with(|c| {
-                let mut list = parts::node_classes(c, &it.node);
-                list.extend(decorations);
-                if selected && let Some(s) = c.part(Part::SelectedNode) {
-                    list.push(s.to_string());
-                }
-                if focused && let Some(s) = c.part(Part::FocusedNode) {
-                    list.push(s.to_string());
-                }
-                parts::join(list)
-            })
+    let wrapper = wrapper.app_class(move || {
+        let it = item.get();
+        let (selected, focused) = active.get();
+        class_rv.deco_rev.get();
+        let decorations = if class_rv.decorations.borrow().is_empty() {
+            Vec::new()
+        } else {
+            class_rv.doc_rev.get();
+            node_decoration_classes(&class_rv, &it)
+        };
+        props.classes.with(|c| {
+            let mut list = parts::node_classes(c, &it.node);
+            list.extend(decorations);
+            if selected && let Some(s) = c.part(Part::SelectedNode) {
+                list.push(s.to_string());
+            }
+            if focused && let Some(s) = c.part(Part::FocusedNode) {
+                list.push(s.to_string());
+            }
+            parts::join(list)
         })
-        .inline_style(move || {
-            let it = item.get();
-            let (selected, focused) = active.get();
-            props.styles.with(|s| {
-                let mut list = parts::node_styles(s, &it.node);
-                if selected && let Some(style) = s.part(Part::SelectedNode) {
-                    list.push(style.clone());
-                }
-                if focused && let Some(style) = s.part(Part::FocusedNode) {
-                    list.push(style.clone());
-                }
-                merge_styles(&list)
-            })
-        });
+    });
+    let typed = props.styles.with_untracked(RichEditorStyles::blocks_typed);
+    let wrapper = state_part_style(wrapper, typed, move || {
+        let it = item.get();
+        let (selected, focused) = active.get();
+        props.styles.with(|s| {
+            let mut list = parts::node_styles(s, &it.node);
+            if selected && let Some(style) = s.part(Part::SelectedNode) {
+                list.push(style.clone());
+            }
+            if focused && let Some(style) = s.part(Part::FocusedNode) {
+                list.push(style.clone());
+            }
+            merge_styles(&list)
+        })
+    });
     let task = render_kind(&first.node) == Some("task");
     let content = match kind {
         Kind::View(view) => {
