@@ -95,6 +95,11 @@ capability; `nsh/base`'s `Tabs` switches tabbed content across platforms. Its pr
 catalog of system-styled form controls. Existing system-managed presentations (navigation headers and alerts) keep
 their documented behavior. An embedding app can register a particular native control when its product requires one.
 
+The Rust `TabBarItem` spec declares optional `svg` markup for iOS and Android. Both platforms rasterize a changed
+tab list's SVGs in one background batch at the icon slot's physical pixel size. UIKit uses template images and
+Android tints the raster through its alpha channel. The bar uses the named SF Symbol or Android drawable when an
+SVG is absent or fails to draw.
+
 For additions, classify the capability by role, keep shared state and event contracts coherent across targets,
 and verify input, accessibility, measurement and app styling on affected platforms. The public
 [Goals and design principles](../../website/docs/goals.md) describes this boundary for app developers.

@@ -9,12 +9,14 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 
 /**
  * Loads images off the UI thread, decoded at (about) their display size,
@@ -158,6 +160,27 @@ final class Images {
 
     Images(AssetReader assets) {
         this.assets = assets;
+    }
+
+    /** Fits SVG documents in a square icon slot on the image threads. */
+    Future<?> loadSvgIcons(String[] documents, int size, Consumer<Bitmap[]> done) {
+        return POOL.submit(() -> {
+            Bitmap[] icons = new Bitmap[documents.length];
+            int[] dimensions = new int[2 * documents.length];
+            try {
+                byte[][] rasters = Native.svgIcons(documents, size, dimensions);
+                if (rasters != null) {
+                    for (int i = 0; i < rasters.length; i++) {
+                        if (rasters[i] != null) {
+                            icons[i] = bitmapFromRgba(rasters[i], dimensions[2 * i], dimensions[2 * i + 1]);
+                        }
+                    }
+                }
+            } catch (OutOfMemoryError e) {
+                // An icon that cannot be decoded falls back to the platform drawable.
+            }
+            main.post(() -> done.accept(icons));
+        });
     }
 
     static String key(String uri, int maxPx, int blurPx) {
@@ -317,10 +340,15 @@ final class Images {
         float[] intrinsic = new float[2];
         byte[] pixels = Native.svg(bytes, maxPx, density, size, intrinsic);
         if (pixels == null) return null;
-        Bitmap bitmap = Bitmap.createBitmap(size[0], size[1], Bitmap.Config.ARGB_8888);
-        bitmap.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(pixels));
+        Bitmap bitmap = bitmapFromRgba(pixels, size[0], size[1]);
         if (blurPx > 0) bitmap = Blur.blurred(bitmap, blurPx);
         return new Image(bitmap, size[2], size[3], true, intrinsic[0], intrinsic[1]);
+    }
+
+    private static Bitmap bitmapFromRgba(byte[] pixels, int width, int height) {
+        Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels));
+        return bitmap;
     }
 
     /** GIF, animated WebP (VP8X with the animation flag) or APNG (acTL). */

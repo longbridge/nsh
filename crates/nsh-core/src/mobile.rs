@@ -40,6 +40,11 @@ pub struct TabBarItem {
     /// `platform.select` picks one per platform.
     #[prop(skip_none)]
     pub icon: Option<SharedString>,
+    /// Its icon as an SVG document on iOS and Android. The bar fits it in
+    /// the icon slot and tints it for the tab's selection and appearance.
+    /// The bar uses [`Self::icon`] if the SVG is absent or cannot be drawn.
+    #[prop(skip_none)]
+    pub svg: Option<SharedString>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
     /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
     /// `None` (the default) shows none. The badge is the system's
@@ -61,6 +66,12 @@ impl TabBarItem {
     /// Its icon, by the platform's name for it ([`TabBarItem::icon`]).
     pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
         self.icon = Some(name.into());
+        self
+    }
+
+    /// Its icon as an SVG document on iOS and Android ([`TabBarItem::svg`]).
+    pub fn svg(mut self, markup: impl Into<SharedString>) -> Self {
+        self.svg = Some(markup.into());
         self
     }
 
@@ -142,7 +153,7 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
         .into_element()
 }
 
-/// The tabs as the platforms read them: `[{ title, icon?, badge? }]`.
+/// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`.
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
     items
         .iter()
@@ -151,6 +162,9 @@ fn tabs_json(items: &[TabBarItem]) -> JsonValue {
             tab.insert("title".into(), item.title.as_ref().into());
             if let Some(icon) = &item.icon {
                 tab.insert("icon".into(), icon.as_ref().into());
+            }
+            if let Some(svg) = &item.svg {
+                tab.insert("svg".into(), svg.as_ref().into());
             }
             if let Some(badge) = &item.badge {
                 tab.insert("badge".into(), badge.as_ref().into());
@@ -264,6 +278,22 @@ mod tests {
         assert_eq!(
             tabs_json(&tabs),
             json!([{ "title": "Records", "icon": "list.bullet" }, { "title": "Stats" }])
+        );
+    }
+
+    #[test]
+    fn tab_svgs_keep_the_platform_icon_as_a_fallback() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Records").icon("list.bullet").svg(svg),
+            TabBarItem::new("Stats").svg(svg),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Records", "icon": "list.bullet", "svg": svg },
+                { "title": "Stats", "svg": svg },
+            ])
         );
     }
 

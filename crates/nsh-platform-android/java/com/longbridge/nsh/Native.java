@@ -116,6 +116,12 @@ final class Native {
     static native byte[] svg(byte[] bytes, int maxPx, float density, int[] size, float[] intrinsic);
 
     /**
+     * Fits each SVG in a square of {@code size} physical pixels. Each entry is premultiplied RGBA,
+     * with its width and height in {@code dimensions}, or null if that SVG cannot be drawn.
+     */
+    static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
+
+    /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.
      */

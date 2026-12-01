@@ -5,6 +5,7 @@ import android.animation.AnimatorListenerAdapter;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -25,6 +26,7 @@ import android.widget.TextView;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 
 /**
@@ -48,9 +50,12 @@ final class TabBarComponent implements NshComponent {
     private final Context context;
     private final NshComponentContext events;
     private final BooleanSupplier night;
+    private final Images images;
     private final float density;
     private final Bar bar;
     private final List<Item> items = new ArrayList<>();
+    private Future<?> iconLoad;
+    private int iconGeneration;
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
@@ -59,10 +64,11 @@ final class TabBarComponent implements NshComponent {
     private final BottomBarVisibility visibility = new BottomBarVisibility();
     private boolean appliedHidden;
 
-    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night) {
+    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night, Images images) {
         this.context = context;
         this.events = events;
         this.night = night;
+        this.images = images;
         this.density = context.getResources().getDisplayMetrics().density;
         this.bar = new Bar(context);
         events.setSize(0, BAR_DP);
@@ -178,20 +184,52 @@ final class TabBarComponent implements NshComponent {
     }
 
     private void setItems(List<?> tabs) {
+        cancelIconLoad();
         bar.removeAllViews();
         items.clear();
+        List<Item> vectorItems = new ArrayList<>();
+        List<String> documents = new ArrayList<>();
         if (tabs != null) {
             for (int i = 0; i < tabs.size(); i++) {
                 Object tab = tabs.get(i);
                 Map<?, ?> fields = tab instanceof Map ? (Map<?, ?>) tab : java.util.Collections.emptyMap();
                 Item item = new Item(context, i, string(fields.get("title")), string(fields.get("icon")),
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
+                String svg = string(fields.get("svg"));
+                if (svg.isEmpty()) {
+                    item.setIcon(null);
+                } else {
+                    vectorItems.add(item);
+                    documents.add(svg);
+                }
                 items.add(item);
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
         }
         paint();
         select();
+        if (!documents.isEmpty()) {
+            int generation = iconGeneration;
+            iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
+                if (generation != iconGeneration) return;
+                iconLoad = null;
+                for (int i = 0; i < icons.length; i++) vectorItems.get(i).setIcon(icons[i]);
+            });
+        }
+    }
+
+    @Override
+    public void destroy() {
+        cancelIconLoad();
+    }
+
+    private void cancelIconLoad() {
+        // A worker may already have posted its result for the previous items.
+        iconGeneration++;
+        if (iconLoad != null) {
+            iconLoad.cancel(false);
+            iconLoad = null;
+        }
     }
 
     private static String string(Object value) {
@@ -346,10 +384,12 @@ final class TabBarComponent implements NshComponent {
         final TextView badge;
         final GradientDrawable pill = new GradientDrawable();
         final GradientDrawable badgePill = new GradientDrawable();
+        final String iconName;
 
         Item(Context context, int index, String title, String iconName, String badgeText) {
             super(context);
             this.index = index;
+            this.iconName = iconName;
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_HORIZONTAL);
             setPadding(0, px(12), 0, px(16));
@@ -371,8 +411,6 @@ final class TabBarComponent implements NshComponent {
             indicator = new FrameLayout(context);
             icon = new ImageView(context);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            Drawable drawable = drawable(context, iconName);
-            if (drawable != null) icon.setImageDrawable(drawable);
             indicator.addView(icon, new FrameLayout.LayoutParams(px(ICON_DP), px(ICON_DP), Gravity.CENTER));
             addView(indicator, new LayoutParams(px(INDICATOR_W_DP), px(INDICATOR_H_DP)));
 
@@ -425,6 +463,14 @@ final class TabBarComponent implements NshComponent {
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             lp.topMargin = px(4);
             addView(label, lp);
+        }
+
+        void setIcon(Bitmap svg) {
+            if (svg != null) {
+                icon.setImageBitmap(svg);
+            } else {
+                icon.setImageDrawable(drawable(getContext(), iconName));
+            }
         }
 
         /**
