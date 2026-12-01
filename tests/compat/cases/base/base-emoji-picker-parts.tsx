@@ -19,7 +19,7 @@ function App() {
         style={{ height: 240 }}
         searchBarClass="flex-row h-[50px]"
         searchBarStyle={{ backgroundColor: "#110000" }}
-        searchClass="flex-1"
+        searchClass="w-[200px]"
         searchStyle={{ backgroundColor: "#220000" }}
         searchSuffix={<Text>PartSuffix</Text>}
         listStyle={{ backgroundColor: "#330000" }}

@@ -2529,6 +2529,10 @@ style scroll:label:Alpha backgroundColor #330000ff
 style label:Alpha backgroundColor #440000ff
 style parent:text:Second backgroundColor #550000ff
 frame parent:text:Second 0 0 390 22
+frame label:SearchParts 0 0 200 50
+# The line between two sections, before the second's header: its row
+# holds the app's 3-point rule with the app's 2-point margins around it.
+frame below:parent:parent:text:Second 0 39 390 7
 # Without a search field, neither the field nor its slot.
 expect Epsilon
 absent HiddenSuffix
@@ -2540,6 +2544,9 @@ covers [props] Command.listStyle
 covers [props] Command.itemStyle
 covers [props] Command.groupClass
 covers [props] Command.groupStyle
+covers [props] Command.searchClass
+covers [props] Command.separatorClass
+covers [props] Command.separatorStyle
 covers [props] Command.searchable
 # base-emoji-picker
 tap id:case-base-emoji-picker
@@ -2627,6 +2634,7 @@ expect PartSuffix
 style parent:label:SearchParts backgroundColor #110000ff
 frame parent:label:SearchParts 0 0 390 50
 style label:SearchParts backgroundColor #220000ff
+frame label:SearchParts 0 0 200 50
 # The list, a row of cells, a cell and a group's header.
 style scroll:label:"grinning face" backgroundColor #330000ff
 style parent:label:"grinning face" backgroundColor #440000ff
@@ -2639,6 +2647,7 @@ prop label:SearchOwn value xiaoku
 covers [props] EmojiPicker.searchBarClass
 covers [props] EmojiPicker.searchBarStyle
 covers [props] EmojiPicker.searchStyle
+covers [props] EmojiPicker.searchClass
 covers [props] EmojiPicker.searchSuffix
 covers [props] EmojiPicker.listStyle
 covers [props] EmojiPicker.rowClass

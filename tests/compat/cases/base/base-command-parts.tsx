@@ -22,13 +22,15 @@ function App() {
         style={{ height: 200 }}
         searchBarClass="flex-row h-[50px]"
         searchBarStyle={{ backgroundColor: "#110000" }}
-        searchClass="flex-1"
+        searchClass="w-[200px]"
         searchStyle={{ backgroundColor: "#220000" }}
         searchSuffix={<Text>PartSuffix</Text>}
         listStyle={{ backgroundColor: "#330000" }}
         itemStyle={{ backgroundColor: "#440000" }}
         groupClass="h-[22px]"
         groupStyle={{ backgroundColor: "#550000" }}
+        separatorClass="my-[2px]"
+        separatorStyle={{ height: 3 }}
       />
       <Command
         items={[{ id: "e", label: "Epsilon" }]}
