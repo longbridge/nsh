@@ -31,6 +31,12 @@ pub(crate) fn begin_frame() -> cache::FrameGuard {
     cache::FrameGuard::begin()
 }
 
+/// Drops cached decoration bitmaps and pooled offscreen device contexts.
+pub(crate) fn clear_caches() {
+    cache::clear();
+    layer::clear();
+}
+
 use std::{cell::RefCell, hash::Hasher};
 
 use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};

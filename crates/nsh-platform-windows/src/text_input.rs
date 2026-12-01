@@ -2725,6 +2725,12 @@ pub(crate) fn paste_focused(
     Ok(())
 }
 
+/// Re-evaluates whether the caret blink timer should run (called when a
+/// surface hides, minimizes, or returns on screen).
+pub(crate) fn update_blink() {
+    blink::update();
+}
+
 // --- The caret's blinking ----------------------------------------------------
 
 /// The caret blinks on one thread timer for all surfaces (a `TIMERPROC`,
@@ -2751,9 +2757,11 @@ mod blink {
     fn carets() -> Vec<NshView> {
         FOCUS.with(|f| {
             f.borrow()
-                .values()
-                .filter(|f| !f.inactive)
-                .filter_map(|f| f.view.clone())
+                .iter()
+                .filter(|(key, f)| {
+                    !f.inactive && Surface::by_key(**key).is_some_and(|s| s.composing())
+                })
+                .filter_map(|(_, f)| f.view.clone())
                 .collect()
         })
     }
