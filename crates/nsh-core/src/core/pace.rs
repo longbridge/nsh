@@ -81,6 +81,34 @@ pub(super) struct Pace {
     pub(super) waiting: Vec<(Key, crate::NodeId)>,
     /// Content culling left views it would have made for the budget.
     pub(super) culled_waiting: bool,
+    /// Prototype (#2066, `NSH_PROTO_PACE_VISIBLE`): which slice of the
+    /// viewport the views in sight are made down to this turn.
+    band_step: u32,
+    /// Prototype: a view in sight waited for a later slice this turn.
+    band_deferred: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's `NSH_PROTO_PACE_VISIBLE`.
+    pub(super) static TEST_SLICES: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Prototype (#2066, local bench only): `NSH_PROTO_PACE_VISIBLE=<n>` makes
+/// the views in sight of a scroll view top to bottom over `n` turns, a
+/// slice of the viewport's height a turn, instead of all in one.
+fn proto_slices() -> Option<u32> {
+    #[cfg(test)]
+    if let Some(n) = TEST_SLICES.get() {
+        return Some(n);
+    }
+    static SLICES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *SLICES.get_or_init(|| {
+        std::env::var("NSH_PROTO_PACE_VISIBLE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &u32| n > 1)
+    })
 }
 
 impl Pace {
@@ -136,9 +164,66 @@ impl<M: TextEngine> Core<M> {
         };
         self.pace.paced = 0;
         self.pace.started = None;
+        if std::mem::take(&mut self.pace.band_deferred) {
+            self.pace.band_step += 1;
+        } else {
+            self.pace.band_step = 0;
+        }
         if std::mem::take(&mut self.pace.culled_waiting) {
             self.cull_dirty = true;
         }
+    }
+
+    /// Prototype (`proto_slices`): whether a view in sight, `top` points
+    /// down its viewport of height `h`, waits for a later turn's slice.
+    /// One in a made parent that is short and began in the slice is made
+    /// with it, for no row to show half made.
+    pub(super) fn band_holds(&mut self, top: f32, h: f32, parent: Option<(f32, f32)>) -> bool {
+        let Some(slices) = proto_slices() else {
+            return false;
+        };
+        if !self.culls_content || !(top.is_finite() && h > 0.0) {
+            return false;
+        }
+        let step = self.pace.band_step + 1;
+        if step >= slices {
+            return false;
+        }
+        let end = h * step as f32 / slices as f32;
+        let slice = h / slices as f32;
+        let held = top >= end && parent.is_none_or(|(ptop, ph)| ptop >= end || ph > slice);
+        if held {
+            self.pace.band_deferred = true;
+        }
+        held
+    }
+
+    /// Prototype: `key`'s top in the viewport of the scroll view or list
+    /// around it and that viewport's height, and its own height.
+    fn viewport_top(&self, key: Key) -> Option<(f32, f32, f32)> {
+        let node = &self.nodes[key as usize];
+        let own_h = node.frame.size.height.0;
+        let mut top = node.frame.origin.y.0;
+        let mut k = node.parent;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            if let Some(list) = n.list.as_ref().filter(|l| !l.parent) {
+                if list.horizontal {
+                    return None;
+                }
+                return Some((top - list.offset, n.frame.size.height.0, own_h));
+            }
+            if n.kind == Kind::Scroll {
+                let off = n.scroll.as_deref().map_or(0.0, |s| s.offset.1);
+                return Some((top - off, n.frame.size.height.0, own_h));
+            }
+            if n.is_layout_root() {
+                return None;
+            }
+            top += n.frame.origin.y.0;
+            k = n.parent;
+        }
+        None
     }
 
     /// Whether content culling may make a view in its window that does not
@@ -328,6 +413,17 @@ impl<M: TextEngine> Core<M> {
                     }
                     self.pace.paced += 1;
                 } else {
+                    if proto_slices().is_some()
+                        && let Some((top, h, _)) = self.viewport_top(key)
+                    {
+                        let parent = self.nodes[key as usize].parent;
+                        let p = self.viewport_top(parent).map(|(t, _, ph)| (t, ph));
+                        if self.band_holds(top, h, p) {
+                            let id = self.nodes[key as usize].id;
+                            self.pace.waiting.push((key, id));
+                            continue;
+                        }
+                    }
                     shown = true;
                 }
                 // One view: its children wait, ranked in the next pass.

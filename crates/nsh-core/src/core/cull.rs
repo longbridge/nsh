@@ -433,6 +433,17 @@ impl<M: TextEngine> Core<M> {
                 {
                     continue;
                 }
+                // Prototype (#2066): what shows, a slice a turn.
+                if seen && !f.origin.x.0.is_nan() && parent != scope {
+                    let ph = self.nodes[parent as usize].frame.size.height.0;
+                    if self.band_holds(cy - y, h, Some((py - y, ph))) {
+                        self.pace.culled_waiting = true;
+                        continue;
+                    }
+                } else if seen && !f.origin.x.0.is_nan() && self.band_holds(cy - y, h, None) {
+                    self.pace.culled_waiting = true;
+                    continue;
+                }
                 self.make_culled(parent, child);
                 made = true;
                 if self.nodes[child as usize].kind.is_container() {

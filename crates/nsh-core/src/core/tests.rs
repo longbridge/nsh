@@ -55284,6 +55284,44 @@ fn a_scroll_view_makes_its_overscan_over_turns() {
     assert_eq!(turns, 3);
 }
 
+/// Prototype (#2066): with the views in sight paced, a scroll view's rows
+/// in sight come top to bottom, a third of its height a turn.
+#[test]
+fn proto_visible_pace_makes_what_shows_a_slice_a_turn() {
+    super::pace::TEST_SLICES.set(Some(3));
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(99.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..99u32 {
+        ops.extend(child_view(10 + i, 2, 1.0, &[]));
+    }
+    apply(&mut c, ops);
+    let in_sight = |made: &[NodeId]| -> Vec<NodeId> {
+        made.iter()
+            .copied()
+            .filter(|id| (10..109).contains(id))
+            .collect()
+    };
+    let first = in_sight(&created_in(&c.commit().unwrap()));
+    assert_eq!(first, (10..43).collect::<Vec<_>>());
+    assert!(c.has_paced_mounts());
+    let second = in_sight(&created_in(&c.commit().unwrap()));
+    assert_eq!(second, (43..76).collect::<Vec<_>>());
+    let third = in_sight(&created_in(&c.commit().unwrap()));
+    assert_eq!(third, (76..109).collect::<Vec<_>>());
+    super::pace::TEST_SLICES.set(None);
+}
+
 /// A turn between two display frames ([`Core::hold_paced_mounts`]) leaves
 /// the overscan waiting; the next frame's turn makes its slice (#2472).
 #[test]
