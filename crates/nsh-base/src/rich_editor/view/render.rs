@@ -400,20 +400,24 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         };
     }
     let geo = rv.geo.borrow();
-    let frame = |i: usize| {
-        geo.frames
-            .get(&items[i].id)
-            .filter(|(parent, _)| *parent == Some(DOC))
-            .map(|(_, b)| b)
-    };
+    // Each block's frame, looked up once.
+    let frames: Vec<Option<&Bounds<Points>>> = items
+        .iter()
+        .map(|item| {
+            geo.frames
+                .get(&item.id)
+                .filter(|(parent, _)| *parent == Some(DOC))
+                .map(|(_, b)| b)
+        })
+        .collect();
     // The gap between blocks (their margins, the box's gap), from
     // neighbours measured in one layout.
     let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for i in 0..n {
-        if let Some(b) = frame(i) {
+    for (i, frame) in frames.iter().enumerate() {
+        if let Some(b) = frame {
             sum += b.size.height.0;
             count += 1;
-            if let Some(next) = (i + 1 < n).then(|| frame(i + 1)).flatten() {
+            if let Some(next) = frames.get(i + 1).copied().flatten() {
                 let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
                 if (0.0..200.0).contains(&gap) {
                     gaps += gap;
@@ -428,14 +432,18 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         0.0
     };
-    let pitch = |i: usize| frame(i).map_or(average, |b| b.size.height.0) + gap;
+    let pitches: Vec<f32> = frames
+        .iter()
+        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
+        .collect();
+    drop(frames);
+    drop(geo);
     let viewport = rv.viewport.get().height.0;
     let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
     let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
     let bottom = rv.scroll_y.get().0 + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
-    for i in 0..n {
-        let h = pitch(i);
+    for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
             start = i;
         }
@@ -454,10 +462,18 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        let at = items.iter().position(|it| {
+        // The blocks are in document order: the first holding `pos`, the
+        // last starting before it or the one starting at it.
+        let holds = |i: usize| {
+            let it: &BlockItem = &items[i];
             tree.pos(it.id)
                 .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
-        });
+        };
+        let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
+        let at = next
+            .checked_sub(1)
+            .filter(|&i| holds(i))
+            .or_else(|| (next < n && holds(next)).then_some(next));
         if let Some(i) = at
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
@@ -467,8 +483,8 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         }
     }
     let end = end.min(n);
-    let above = (0..start).map(pitch).sum();
-    let below = (end..n).map(pitch).sum();
+    let above = pitches[..start].iter().sum();
+    let below = pitches[end..].iter().sum();
     Window {
         start,
         end,
@@ -491,9 +507,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
             .get(&DOC)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let items = items.to_vec();
-        drop(tree);
-        doc_window(&window_rv, &items)
+        doc_window(&window_rv, items)
     });
     let list_rv = rv.clone();
     let list = computed(move || {
