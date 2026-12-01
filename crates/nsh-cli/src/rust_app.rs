@@ -2750,6 +2750,14 @@ lto = \"fat\"
 codegen-units = 1
 strip = true
 panic = \"abort\"
+
+# The release runners `nsh package` builds, as nsh builds its own (nsh's
+# `Cargo.toml`): fat LTO over one codegen unit, for size. A profile of
+# their own, so `nsh run --release` keeps building its host without LTO.
+[profile.{RUNNER_PROFILE}]
+inherits = \"release\"
+lto = \"fat\"
+codegen-units = 1
 {web_dev}"),
             false,
         )?;
@@ -3878,13 +3886,29 @@ opt-level = \"s\"
         extra: &[&str],
         what: &str,
     ) -> anyhow::Result<PathBuf> {
+        self.build_profiled(workspace, package, triple, release, None, extra, what)
+    }
+
+    /// [`Self::build`] with `profile` (a release runner's, [`RUNNER_PROFILE`])
+    /// instead of `release`'s.
+    #[allow(clippy::too_many_arguments)]
+    fn build_profiled(
+        &self,
+        workspace: &Path,
+        package: &str,
+        triple: Option<&str>,
+        release: bool,
+        profile: Option<&str>,
+        extra: &[&str],
+        what: &str,
+    ) -> anyhow::Result<PathBuf> {
         let artifact = format!("{package}{}", crate::runtime::exe_suffix(triple));
         let build = Build {
             workspace,
             package,
             triple,
             release,
-            profile: None,
+            profile,
             extra,
             artifact: &artifact,
             what,
@@ -4083,7 +4107,10 @@ opt-level = \"s\"
             what
         };
         let what = format!("{what}{}", crate::runtime::other_triple(platform, triple));
-        self.build(&workspace, &package, triple, release, features, &what)
+        let profile = runner.then_some(RUNNER_PROFILE);
+        self.build_profiled(
+            &workspace, &package, triple, release, profile, features, &what,
+        )
     }
 
     /// A Rust app's runner for `platform` (`rust-<platform>`): a release
@@ -4119,11 +4146,12 @@ opt-level = \"s\"
             crate::runtime::other_triple(platform, triple)
         );
         let web_view = rust_runner_web_view(platform, || may_make_web_view(self));
-        self.build(
+        self.build_profiled(
             &self.workspace,
             &self.bin(dir),
             triple,
             release,
+            release.then_some(RUNNER_PROFILE),
             &web_view,
             &what,
         )
@@ -4947,6 +4975,10 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
         (false, kind) => kind.file(),
     }
 }
+
+/// The profile the generated workspace builds release runners with
+/// (`nsh package`): `release` with fat LTO over one codegen unit.
+const RUNNER_PROFILE: &str = "runner";
 
 /// The profile the app's web runtime of `kind` builds with: `web` for
 /// published apps, `web-dev` for development ([`RustApp::web_dev_profile`]).
@@ -6960,6 +6992,22 @@ panic = \"abort\"
 ";
         assert!(manifest.contains(web), "{manifest}");
         assert_eq!(manifest.matches("[profile.web.").count(), 0, "{manifest}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_runners_build_with_fat_lto_in_a_profile_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
+        let app = app(&dir, &[("app-native", dir.join("native"))], None);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let runner = format!(
+            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\n",
+            super::RUNNER_PROFILE
+        );
+        assert!(manifest.contains(&runner), "{manifest}");
+        // `nsh run --release`'s host keeps `release` as Cargo has it.
+        assert!(!manifest.contains("[profile.release]"), "{manifest}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
