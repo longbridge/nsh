@@ -2900,6 +2900,124 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// A host with `zones` shipped and `time(zone, name)` formatting an
+    /// hour and minute in `en`.
+    fn host_with_zones(zones: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let zones = zones
+            .iter()
+            .map(|zone| (*zone).to_owned())
+            .collect::<Vec<_>>();
+        let bundle =
+            nsh_i18n::bundle_json(&Default::default(), None, &zones, |w| panic!("{w}")).unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ i18n }} from "nsh:rt";
+            i18n({bundle:?});
+            globalThis.time = (timeZone, timeZoneName) => new Intl.DateTimeFormat("en", {{
+              timeZone, timeZoneName, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+            }});
+            "#
+        ))
+        .unwrap();
+        host
+    }
+
+    /// `timeZoneName: "long"` writes the English long name for a North
+    /// American zone by the instant's daylight saving time.
+    #[test]
+    fn long_zone_names_follow_daylight_saving_time() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "long").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "long").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("America/New_York", "long").resolvedOptions().timeZoneName);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "12:00 Eastern Standard Time",
+                "12:00 Eastern Daylight Time",
+                "long",
+            ]
+        );
+    }
+
+    /// A zone without a bundled long name writes its long offset, and the
+    /// offset forms ignore the abbreviation.
+    #[test]
+    fn long_zone_names_fall_back_to_the_long_offset() {
+        let host = host_with_zones(&["Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("Asia/Kolkata", "long").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "longOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "shortOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// `timeZoneName: "short"` writes what it did before long names.
+    #[test]
+    fn short_zone_names_are_unchanged() {
+        let host = host_with_zones(&["America/New_York", "Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "short").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "short").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("Asia/Kolkata", "short").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// `Intl.supportedValuesOf("timeZone")` lists the shipped zones,
+    /// sorted, as a new array.
+    #[test]
+    fn supported_values_of_lists_the_shipped_zones_sorted() {
+        let host = host_with_zones(&[
+            "America/New_York",
+            "Asia/Kolkata",
+            "Australia/Lord_Howe",
+            "Europe/Istanbul",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const list = Intl.supportedValuesOf("timeZone");
+            report(list.join(","));
+            report([list.includes("America/New_York"), list.includes("Europe/Istanbul")].join());
+            report([...list].sort().join(",") === list.join(","));
+            report(list.length);
+            report(Intl.supportedValuesOf("timeZone") !== list);
+            try {{ Intl.supportedValuesOf("calendar"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "America/New_York,Asia/Kolkata,Australia/Lord_Howe,Europe/Istanbul",
+                "true,true",
+                "true",
+                "4",
+                "true",
+                "RangeError",
+            ]
+        );
+    }
+
     #[test]
     fn timers_fire_in_order_and_cancel() {
         let host = Host::new().unwrap();

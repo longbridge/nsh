@@ -29,13 +29,16 @@
 //! named zones (`America/New_York`) are those the app ships (nsh.json
 //! `timeZones`: their rules from the IANA database, `zone.rs`), registered
 //! with the languages ([`add_zones`]); their short names are the
-//! database's abbreviations (`EST`), else the offset (`GMT+10:30`). TypeScript declares all of
-//! it in its ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
+//! database's abbreviations (`EST`), their long names the English ones for
+//! North American zones (`Eastern Standard Time`), else the offset
+//! (`GMT+10:30`, `GMT+05:30`). `Intl.supportedValuesOf("timeZone")` lists the
+//! named zones the app ships. TypeScript declares all of it in its
+//! ECMAScript library (`lib.es2023`), so `globals.d.ts` does not.
 //!
 //! Not there: `Collator`, `PluralRules`, `RelativeTimeFormat`,
 //! `ListFormat`, `DisplayNames`, `Segmenter`, `Intl.Locale`; named time
-//! zones the app does not ship, long zone names (`Eastern Standard Time`),
-//! `Intl.supportedValuesOf`;
+//! zones the app does not ship, long zone names of languages other than
+//! English;
 //! calendars other than the Gregorian, non-Latin digits, `currencySign:
 //! "accounting"` (written as `standard`) and currency names (written as
 //! codes). The constructors need `new`.
@@ -577,6 +580,26 @@ native!(
     }
 );
 
+native!(
+    /// `Intl.supportedValuesOf`: the named zones the app ships, sorted.
+    fn supported_values_of(cx, this, args) {
+        let key = js::to_string(cx, args.get(0))?;
+        if key != "timeZone" {
+            return Err(js::range_error(cx, &format!("Invalid key: {key}")));
+        }
+        let names = {
+            let mut names: Vec<String> = super::web(cx).zones.names().map(str::to_owned).collect();
+            names.sort_unstable();
+            names
+        };
+        let mut items = Vec::with_capacity(names.len());
+        for name in &names {
+            items.push(js::string(cx, name)?);
+        }
+        js::new_array(cx, items)
+    }
+);
+
 // --- DateTimeFormat ---------------------------------------------------------
 
 /// Which fields a format without any gets (ECMA-402's `ToDateTimeOptions`).
@@ -780,7 +803,7 @@ fn date_format(
     options: Raw,
     defaults: Defaults,
 ) -> R<(date::Format, date::Zone, Option<Styles>)> {
-    use date::{Format, HourCycle, Month, Num, Text};
+    use date::{Format, HourCycle, Month, Num, Text, ZoneName};
     let o = self::options(cx, options)?;
     let text = |s: Option<&str>| match s {
         Some("long") => Some(Text::Long),
@@ -821,7 +844,7 @@ fn date_format(
     let minute = num(string_option(cx, &o, "minute", NUMS)?);
     let second = num(string_option(cx, &o, "second", NUMS)?);
     let fraction = number_option(cx, &o, "fractionalSecondDigits", 1, 3)?.unwrap_or(0);
-    let zone_name = string_option(
+    let zone_name = match string_option(
         cx,
         &o,
         "timeZoneName",
@@ -833,8 +856,15 @@ fn date_format(
             "shortGeneric",
             "longGeneric",
         ],
-    )?
-    .is_some();
+    )? {
+        Some("short") => Some(ZoneName::Short),
+        Some("long") => Some(ZoneName::Long),
+        Some("shortOffset") => Some(ZoneName::ShortOffset),
+        Some("longOffset") => Some(ZoneName::LongOffset),
+        Some("shortGeneric") => Some(ZoneName::ShortGeneric),
+        Some("longGeneric") => Some(ZoneName::LongGeneric),
+        _ => None,
+    };
     let date_style = string_option(cx, &o, "dateStyle", &["full", "long", "medium", "short"])?;
     let time_style = string_option(cx, &o, "timeStyle", &["full", "long", "medium", "short"])?;
     let hour_cycle = match (hour12, hour_cycle) {
@@ -866,7 +896,7 @@ fn date_format(
         || minute.is_some()
         || second.is_some()
         || fraction > 0
-        || zone_name;
+        || zone_name.is_some();
     if date_style.is_some() || time_style.is_some() {
         if any_field {
             return Err(js::type_error(
@@ -930,7 +960,11 @@ fn styled(f: &mut date::Format, (date_style, time_style): Styles, locale: &Local
         if time_style != "short" {
             f.second = Some(Num::Numeric);
         }
-        f.zone_name = time_style == "long" || time_style == "full";
+        f.zone_name = match time_style {
+            "long" => Some(date::ZoneName::Short),
+            "full" => Some(date::ZoneName::Long),
+            _ => None,
+        };
     }
 }
 
@@ -978,14 +1012,19 @@ fn format_date(
     zone: date::Zone,
     ms: f64,
 ) -> R<Vec<Part>> {
-    let (offset, abbr) = match zone {
-        date::Zone::Local => (local_offset(cx, ms)?, None),
-        date::Zone::Utc => (0, None),
-        date::Zone::Offset(minutes) => (minutes, None),
+    let (offset, abbr, long) = match zone {
+        date::Zone::Local => (local_offset(cx, ms)?, None, None),
+        date::Zone::Utc => (0, None, None),
+        date::Zone::Offset(minutes) => (minutes, None, None),
         date::Zone::Named(index) => {
-            let (seconds, abbr) = super::web(cx).zones.get(index).at(ms);
+            let named = super::web(cx).zones.get(index);
+            let (seconds, abbr) = named.at(ms);
             let abbr = writes_abbreviation(locale.tag.as_str(), abbr).then(|| abbr.to_owned());
-            (seconds.div_euclid(60), abbr)
+            let long = abbr
+                .as_deref()
+                .and_then(|abbr| long_name(&named.name, abbr))
+                .map(str::to_owned);
+            (seconds.div_euclid(60), abbr, long)
         }
     };
     Ok(date::format(
@@ -993,6 +1032,7 @@ fn format_date(
         offset,
         zone,
         abbr.as_deref(),
+        long.as_deref(),
         f,
         &locale.dates,
     ))
@@ -1013,6 +1053,30 @@ fn writes_abbreviation(locale: &str, abbr: &str) -> bool {
     english
         && region.is_none_or(|r| r.eq_ignore_ascii_case("US") || r.eq_ignore_ascii_case("CA"))
         && NORTH_AMERICAN.contains(&abbr)
+}
+
+/// The long name English uses for a North American zone's abbreviation
+/// (`EST`: `Eastern Standard Time`), as browsers write it. The bundled
+/// language data carries no long zone names.
+fn long_name(zone: &str, abbr: &str) -> Option<&'static str> {
+    if !zone.starts_with("America/") && zone != "Pacific/Honolulu" {
+        return None;
+    }
+    Some(match abbr {
+        "EST" => "Eastern Standard Time",
+        "EDT" => "Eastern Daylight Time",
+        "CST" => "Central Standard Time",
+        "CDT" => "Central Daylight Time",
+        "MST" => "Mountain Standard Time",
+        "MDT" => "Mountain Daylight Time",
+        "PST" => "Pacific Standard Time",
+        "PDT" => "Pacific Daylight Time",
+        "AKST" => "Alaska Standard Time",
+        "AKDT" => "Alaska Daylight Time",
+        "HST" => "Hawaii Standard Time",
+        "HDT" => "Hawaii Daylight Time",
+        _ => return None,
+    })
 }
 
 fn format_with(cx: Ctx, this: Raw, value: Raw) -> R<Vec<Part>> {
@@ -1132,8 +1196,8 @@ native!(
         if f.fraction > 0 {
             set("fractionalSecondDigits", V::num(f64::from(f.fraction)))?;
         }
-        if f.zone_name {
-            set("timeZoneName", text("short")?)?;
+        if let Some(name) = f.zone_name {
+            set("timeZoneName", text(name.name())?)?;
         }
         Ok(o)
     }
@@ -1246,6 +1310,8 @@ pub(crate) fn namespace(cx: Ctx) -> R<V> {
     }
     let f = js::function(cx, c"getCanonicalLocales", get_canonical_locales, 1)?;
     js::define(cx, global.raw(), "getCanonicalLocales", f, false)?;
+    let f = js::function(cx, c"supportedValuesOf", supported_values_of, 1)?;
+    js::define(cx, global.raw(), "supportedValuesOf", f, false)?;
     let tag = js::string(cx, "Intl")?;
     // SAFETY: the property takes the string.
     unsafe {
