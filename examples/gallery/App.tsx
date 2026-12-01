@@ -1,11 +1,11 @@
-import { type Bounds, type JSX, computed, effect, type InputRef, mount, Scroll, signal, Text, untracked, View, type ScrollRef } from "nsh";
+import { type Bounds, type JSX, computed, effect, token, type InputRef, mount, Scroll, signal, Text, untracked, View, type ScrollRef } from "nsh";
 import { Animated, createAnimatedValue, Easing } from "nsh";
 import { fpsEnabled, platform, setFpsEnabled, windowSize } from "nsh";
 import process from "process";
-import { Window, Application, isAvailable as desktopWindows, Menu as AppMenu } from "nsh/desktop";
-import { AlertDialog, Input, Menu, MenuItem, NavPage, NavStack, Scrollbar, TitleBar as WindowTitleBar } from "nsh/base";
+import { Window, Application, currentWindow, isAvailable as desktopWindows, Menu as AppMenu } from "nsh/desktop";
+import { AlertDialog, Input, Menu, MenuItem, MenuSeparator, NavPage, NavStack, Scrollbar, Submenu, TitleBar as WindowTitleBar, Toolbar } from "nsh/base";
 import { keymap } from "nsh";
-import { Storage } from "nsh";
+import { openUrl, Storage } from "nsh";
 import { Icon, LucideIcon, type LucideIconName } from "./icons";
 import { TitleBar } from "./TitleBar";
 import { Toaster } from "./toast";
@@ -22,7 +22,7 @@ import toggleSound from "./sounds/toggle.wav";
 import warningSound from "./sounds/warning.wav";
 import { type DemoEntry, nav, shownDemo } from "./nav";
 import { field, fieldLook, fieldSize, fieldText } from "../nsh-gallery-ui/demo";
-import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuItemLabel, menuItemLook, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
+import { alpha, Appear, Banner, colors, desktop, focusedSection, focusRing, header, hovered, IconTile, isDark, lazy, Logo, menuIndicator, menuItemGlyph, SubmenuBack, SubmenuRow, menuItemLabel, menuItemLook, menuItemNote, MenuMark, menuSeparator, radius, PageHeader, Press, scrollbarTheme, SIDEBAR, sidebarOpen, paneDocked, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, SoundToggle, ThemeToggle, ToolButton, DirectionToggle, demoDirection, rtl, appearance, setAppearance, type Appearance, segmentedLook, menuPopup } from "./ui";
 
 // Loaded once, ahead of the first press: a sound plays within a frame then.
 loadSounds({
@@ -586,7 +586,6 @@ function Sidebar() {
           {!terminal && <Logo size={22} />}
           {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
           <View style={{ flex: 1 }} />
-          <AppMenuButton />
           <SidebarToggle />
         </View>
       </WindowTitleBar>
@@ -769,22 +768,32 @@ function DemoPane() {
           style={
             terminal
               ? { flex: 1, height: TERMINAL_ROW, flexDirection: "row", alignItems: "center", gap: TERMINAL_COLUMN, paddingHorizontal: TERMINAL_COLUMN }
-              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() ? 32 : 12, paddingEnd: 16 }
+              : { flex: 1, height: 43, flexDirection: "row", alignItems: "center", gap: 6, paddingStart: sidebarOpen() && !showsMenuBar ? 32 : 12, paddingEnd: 16 }
           }
         >
           {/* While the sidebar is hidden, its top row's logo and toggle come here. */}
           <If when={!sidebarOpen()}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
               {!terminal && <Logo size={22} />}
-              <AppMenuButton />
               <SidebarToggle />
             </View>
           </If>
-          <Text style={{ fontSize: 13, color: colors.muted }}>{group()}</Text>
-          <If when={!terminal} else={<Text style={{ fontSize: 13, color: colors.faint }}>›</Text>}>
-            <Icon name="chevron" size={12} tint={colors.faint} />
+          {/* Windows and Linux: the menu button, which swaps where the demo is for the menu bar until pressed again. */}
+          <MenuBarToggle />
+          <If
+            when={!(showsMenuBar && menuBarShown())}
+            else={
+              <View style={{ flex: 1, flexDirection: "row" }}>
+                <AppMenuBar />
+              </View>
+            }
+          >
+            <Text style={{ fontSize: 13, color: colors.muted }}>{group()}</Text>
+            <If when={!terminal} else={<Text style={{ fontSize: 13, color: colors.faint }}>›</Text>}>
+              <Icon name="chevron" size={12} tint={colors.faint} />
+            </If>
+            <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: "600", color: colors.text }}>{selected().name}</Text>
           </If>
-          <Text style={{ numberOfLines: 1, flex: 1, fontSize: 13, fontWeight: "600", color: colors.text }}>{selected().name}</Text>
         </View>
         </WindowTitleBar>
       </View>
@@ -951,52 +960,206 @@ function applicationMenu() {
   Application.on("quit", () => Storage.setItem(SIDEBAR_OPEN, String(untracked(sidebarOpen))));
 }
 
-/** The gallery's own menus: the application menu's, and the Linux menu button's. */
-function appMenuItems() {
+
+/** An item of the gallery's menus: what `setApplicationMenu` takes. */
+type AppMenuEntry =
+  | { type: "separator" }
+  | {
+      label?: string;
+      /** The drawn menu bar's icon (not the native menus', which take images). */
+      glyph?: LucideIconName;
+      role?: "toggleFullScreen" | "quit";
+      shortcut?: string;
+      checked?: boolean;
+      disabled?: boolean;
+      onSelect?: () => void;
+      submenu?: AppMenuEntry[];
+    };
+
+/** Every demo of the desktop layout, in the sidebar's order. */
+const allDemos = () => groups.flatMap((g) => g.demos);
+
+/** Shows the demo `step` places after the one shown (before, when negative). */
+const stepDemo = (step: number) => {
+  const demos = allDemos();
+  const at = demos.findIndex((d) => d.name === untracked(selected).name);
+  const demo = demos[at + step];
+  if (demo) select(demo);
+};
+
+const separator = { type: "separator" } as const;
+
+/**
+ * The gallery's own menus, one list for every desktop: macOS shows it in
+ * its menu bar, which NSH completes with the app menu (where `quit` goes),
+ * Edit and Window; Windows and Linux draw it in the title bar
+ * (`AppMenuBar`).
+ */
+function appMenuItems(): { label: string; submenu: AppMenuEntry[] }[] {
+  const demos = allDemos();
+  const at = demos.findIndex((d) => d.name === selected().name);
   return [
-    { label: "File", submenu: [{ label: "Search Demos…", shortcut: "mod+k", onSelect: focusSearch }] },
+    {
+      label: "File",
+      submenu: [{ label: "Search Demos…", glyph: "search", shortcut: "mod+k", onSelect: focusSearch }, separator, { role: "quit" }],
+    },
     {
       label: "View",
-      submenu: [{ label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar }, { type: "separator" as const }, { role: "toggleFullScreen" as const }],
+      submenu: [
+        { label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar },
+        separator,
+        {
+          label: "Theme",
+          glyph: "palette",
+          submenu: (["system", "light", "dark"] as const).map((value) => ({
+            label: value === "system" ? "System" : value === "light" ? "Light" : "Dark",
+            checked: appearance() === value,
+            onSelect: () => setAppearance(value),
+          })),
+        },
+        { label: "Right to Left", checked: rtl(), onSelect: () => rtl.set(!untracked(rtl)) },
+        separator,
+        { label: "Frame Rate", checked: fpsEnabled(), onSelect: () => setFpsEnabled(!fpsEnabled()) },
+        { label: "Sounds", checked: soundsOn(), onSelect: () => setSoundsOn(!soundsOn()) },
+        separator,
+        { role: "toggleFullScreen" },
+      ],
+    },
+    {
+      label: "Go",
+      submenu: [
+        { label: "Previous Demo", glyph: "arrow-up", shortcut: "mod+[", disabled: at <= 0, onSelect: () => stepDemo(-1) },
+        { label: "Next Demo", glyph: "arrow-down", shortcut: "mod+]", disabled: at >= demos.length - 1, onSelect: () => stepDemo(1) },
+        separator,
+        ...groups.map((group) => ({
+          label: group.title,
+          glyph: "layers" as const,
+          submenu: group.demos.map((demo) => ({ label: demo.name, checked: demo.name === selected().name, onSelect: () => select(demo) })),
+        })),
+      ],
+    },
+    {
+      label: "Help",
+      submenu: [{ label: "NSH Website", glyph: "external-link", onSelect: () => void openUrl("https://nsh.dev") }],
     },
   ];
 }
 
-/** One item of the Linux menu button's menu: a label, its shortcut at the end, a check while on. */
-function AppMenuItem(props: { label: string; icon: JSX.Element; shortcut?: string; checked?: boolean; onSelect: () => void }) {
+/** A title of the menu bar: quiet until hovered, the accent fill while its menu is open. */
+function MenuBarTitle(props: { label: string; open: boolean }) {
   return (
-    <MenuItem checked={props.checked} onSelect={props.onSelect} {...menuItemLook({ style: { height: 32, gap: 10 } })}>
-      {props.icon}
-      <Text style={menuItemLabel()}>{props.label}</Text>
-      {props.shortcut && <Text style={{ fontSize: 12, color: colors.faint }}>{keymap.label(props.shortcut)}</Text>}
-      {props.checked !== undefined && (
-        <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
-          <If when={props.checked}><Icon name="check" size={14} tint={colors.text} /></If>
-        </View>
-      )}
+    <View
+      hoverStyle={props.open ? undefined : { backgroundColor: alpha(colors.text, 0.06) }}
+      activeStyle={{ backgroundColor: alpha(colors.text, 0.1) }}
+      style={{
+        height: 28,
+        justifyContent: "center",
+        paddingHorizontal: 10,
+        borderRadius: 7,
+        backgroundColor: props.open ? token("accent") : "transparent",
+        transitionProperty: "background-color",
+        transitionDuration: 120,
+      }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "500", color: colors.text }}>{props.label}</Text>
+    </View>
+  );
+}
+
+/** The rows of a menu bar menu, submenus opening beside their rows. */
+function MenuBarEntries(props: { entries: AppMenuEntry[] }) {
+  return (
+    <Each of={props.entries}>
+      {(entry) => {
+        const e = entry();
+        if ("type" in e) return <MenuSeparator style={menuSeparator()} />;
+        if (e.submenu) {
+          return (
+            <Submenu
+              offset={4}
+              trigger={<SubmenuRow label={e.label!} lead={e.glyph ? <LucideIcon name={e.glyph} {...menuItemGlyph()} /> : undefined} />}
+              back={<SubmenuBack label={e.label!} />}
+            >
+              <MenuBarEntries entries={e.submenu} />
+            </Submenu>
+          );
+        }
+        return <MenuBarItem entry={e} />;
+      }}
+    </Each>
+  );
+}
+
+/** One row of a menu bar menu: its label, its shortcut, a check while on. */
+function MenuBarItem(props: { entry: Exclude<AppMenuEntry, { type: "separator" }> }) {
+  const e = props.entry;
+  const window = currentWindow();
+  // Roles are the system's on macOS; here the gallery carries them out.
+  const glyph: LucideIconName | undefined = e.role === "toggleFullScreen" ? "maximize-2" : e.role === "quit" ? "x" : e.glyph;
+  const label = e.role === "toggleFullScreen" ? "Full Screen" : e.role === "quit" ? (platform.os === "windows" ? "Exit" : "Quit") : e.label!;
+  const shortcut = e.role === "quit" ? (platform.os === "windows" ? "alt+f4" : "mod+q") : e.shortcut;
+  const select =
+    e.role === "toggleFullScreen"
+      ? () => window.setMode(window.state()?.mode === "fullScreen" ? "normal" : "fullScreen")
+      : e.role === "quit"
+        ? () => void confirmQuit()
+        : e.onSelect;
+  return (
+    <MenuItem
+      onSelect={select}
+      disabled={e.disabled}
+      checked={e.checked}
+      indicatorClass={menuIndicator}
+      indicator={e.checked === undefined ? undefined : <MenuMark kind="check" size={14} tint={colors.accent} />}
+      {...menuItemLook()}
+    >
+      {/* A checkable row shows its mark where the icon goes. */}
+      <If when={glyph && e.checked === undefined}>
+        <LucideIcon name={glyph!} {...menuItemGlyph()} />
+      </If>
+      <Text style={menuItemLabel()}>{label}</Text>
+      <If when={shortcut}>
+        <Text style={menuItemNote()}>{keymap.label(shortcut!)}</Text>
+      </If>
     </MenuItem>
   );
 }
 
+/** Windows and Linux draw the menus in the title bar; macOS shows them in its menu bar. */
+const showsMenuBar = desktopWindows && platform.os !== "macos" && !terminal;
+/** The title bar shows the menu bar in place of where the demo is. */
+const menuBarShown = signal(false);
+
+/** The title bar's menu button: shows the menu bar, and hides it again. */
+function MenuBarToggle() {
+  if (!showsMenuBar) return null;
+  return <ToolButton icon="hamburger" label="Menu bar" title="Menu" on={menuBarShown()} onPress={() => menuBarShown.set(!untracked(menuBarShown))} />;
+}
+
 /**
- * Linux windows show no menu bar: there the gallery's commands open from
- * a menu button in its title bar, as GNOME apps' main menu does, drawn in
- * the gallery's own style. macOS and Windows list the same commands in
- * their menu bars (`appMenuItems`).
+ * The gallery's menus in its title bar on Windows and Linux, drawn with
+ * its own `Menu`: the same list the macOS menu bar shows
+ * (`appMenuItems`), where the window shows none. With one menu open, the
+ * pointer over another title opens that one.
  */
-function AppMenuButton() {
-  if (!desktopWindows || platform.os !== "linux" || terminal) return null;
-  const trigger = (
-    <View accessibilityLabel="Main menu" hoverStyle={hovered()} activeStyle={{ backgroundColor: alpha(colors.text, 0.09) }} focusVisibleStyle={focusRing()} style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: radius.control }}>
-      <Icon name="hamburger" size={16} tint={colors.muted} />
-    </View>
-  );
+function AppMenuBar() {
+  const open = signal<string | null>(null);
   return (
-    <Menu placement="bottom" align="end" offset={6} margin={8} {...menuPopup({ side: "bottom", minWidth: 220 })} trigger={trigger}>
-      <AppMenuItem label="Search Demos…" shortcut="mod+k" icon={<Icon name="search" size={16} tint={colors.muted} />} onSelect={focusSearch} />
-      <AppMenuItem label="Sidebar" shortcut="mod+b" checked={sidebarOpen()} icon={<Icon name="sidebar" size={16} tint={colors.muted} />} onSelect={toggleSidebar} />
-      <AppMenuItem label="Quit" shortcut="mod+q" icon={<Icon name="close" size={16} tint={colors.muted} />} onSelect={() => void confirmQuit()} />
-    </Menu>
+    <Toolbar accessibilityLabel="Menu bar" style={{ flexDirection: "row", gap: 2, marginStart: 2 }}>
+      <Each of={appMenuItems()}>
+        {(menu) => (
+          <Menu
+            offset={4}
+            margin={8}
+            {...menuPopup({ minWidth: 220 })}
+            onOpenChange={(on) => open.set(on ? menu().label : open() === menu().label ? null : open())}
+            trigger={<MenuBarTitle label={menu().label} open={open() === menu().label} />}
+          >
+            <MenuBarEntries entries={menu().submenu} />
+          </Menu>
+        )}
+      </Each>
+    </Toolbar>
   );
 }
 
