@@ -406,6 +406,10 @@ impl Hud {
             if std::env::var_os("NSH_BENCH_VIEWS").is_some() {
                 let (views, layers) = bench_count_views(self.panel.mtm());
                 line.push_str(&format!(" views {views} layers {layers}"));
+                if crate::view::proto_cells() {
+                    let n = crate::view::CELL_LEAVES.with(|c| c.get());
+                    line.push_str(&format!(" cell_leaves {n}"));
+                }
                 if crate::view::proto_flat() {
                     let (flat, lost) = crate::view::FLAT_COUNT.with(|c| c.get());
                     line.push_str(&format!(" flat {flat} flat_lost {lost}"));

@@ -312,6 +312,20 @@ impl Mounter {
         self.batching.set(true);
         self.ahead.clear();
         self.ahead_items = (items.as_ptr(), items.len());
+        if crate::view::proto_cells() {
+            crate::view::CELL_IDS.with_borrow_mut(|ids| {
+                ids.clear();
+                for item in items {
+                    if let MountItem::ViewProps { id, props } = item {
+                        if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                            ids.insert(*id);
+                        } else {
+                            ids.remove(id);
+                        }
+                    }
+                }
+            });
+        }
         if crate::view::proto_flat() {
             for (i, item) in items.iter().enumerate() {
                 match item {
@@ -394,6 +408,7 @@ impl Mounter {
         self.batching.set(false);
         self.ahead.clear();
         self.ahead_items = (std::ptr::null(), 0);
+        crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();

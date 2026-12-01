@@ -503,6 +503,14 @@ pub(crate) struct Ivars {
     /// The flat view this child belongs to (its host is `parent`).
     flat_parent: RefCell<Option<objc2::rc::Weak<ViewObj>>>,
     flat_veto: Cell<bool>,
+    /// Prototype (#2066, `NSH_PROTO_CELLS`): a table cell's own layer in
+    /// its row's, standing for it while it is a leaf (its view in no
+    /// hierarchy), and holding its text leaves (clipped when it clips).
+    cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// Prototype (`NSH_PROTO_CELLS`): its children in their order, which
+    /// its layer's sublayers do not keep once cell leaves are among child
+    /// views (AppKit restacks its subviews' layers).
+    kids_order: RefCell<Vec<Retained<ViewObj>>>,
 }
 
 define_class!(
@@ -2015,6 +2023,20 @@ pub(crate) fn proto_flat() -> bool {
     ON.with(|v| *v)
 }
 
+/// Prototype switch (#2066): table cells holding only text are leaves
+/// ([`Ivars::cell_box`]).
+pub(crate) fn proto_cells() -> bool {
+    thread_local! { static ON: bool = std::env::var_os("NSH_PROTO_CELLS").is_some(); }
+    ON.with(|v| *v)
+}
+
+thread_local! {
+    /// The views the batch being applied gives the `Cell` role (its props
+    /// arrive after their `Insert`: the mount is bottom-up).
+    pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
+    pub(crate) static CELL_LEAVES: Cell<usize> = const { Cell::new(0) };
+}
+
 thread_local! {
     pub(crate) static FLAT_COUNT: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     pub(crate) static FLAT_WHY: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
@@ -2090,6 +2112,8 @@ impl NshView {
             flat_kids: RefCell::new(Vec::new()),
             flat_parent: RefCell::new(None),
             flat_veto: Cell::new(false),
+            cell_box: RefCell::new(None),
+            kids_order: RefCell::new(Vec::new()),
         });
         // SAFETY: NSView's designated initializer.
         let t = std::time::Instant::now();
@@ -2606,8 +2630,11 @@ impl NshView {
 
     /// The layer its position, transform, opacity and visibility go on:
     /// a leaf's content layer, or its view's layer.
-    fn shown_layer(&self) -> Option<Retained<CALayer>> {
+    pub(crate) fn shown_layer(&self) -> Option<Retained<CALayer>> {
         if self.is_leaf_layer() {
+            if let Some(b) = &*self.ivars().cell_box.borrow() {
+                return Some(b.clone());
+            }
             return self
                 .ivars()
                 .content
@@ -2621,6 +2648,9 @@ impl NshView {
     /// Its content layer, made (empty, at its size) if it has none: what
     /// shows it as a leaf.
     fn leaf_content_layer(&self) -> Retained<CALayer> {
+        if self.kind() == ViewKind::View {
+            return self.cell_box_layer();
+        }
         if let Some((layer, _)) = &*self.ivars().content.borrow() {
             return layer.clone();
         }
@@ -2634,6 +2664,21 @@ impl NshView {
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
         self.ensure_layered();
+        if let Some(b) = self.ivars().cell_box.borrow().clone() {
+            // Back in its own view's layer, at its origin, still holding
+            // its leaves.
+            b.removeFromSuperlayer();
+            b.setTransform(IDENTITY);
+            b.setOpacity(1.0);
+            b.setHidden(false);
+            b.setZPosition(0.0);
+            b.setPosition(CGPoint::new(0.0, 0.0));
+            if let Some(host) = self.ns().layer() {
+                host.addSublayer(&b);
+            }
+            CELL_LEAVES.with(|c| c.set(c.get().saturating_sub(1)));
+            return;
+        }
         let Some(layer) = self
             .ivars()
             .content
@@ -3276,6 +3321,18 @@ impl NshView {
     /// layer-backed view's anchor, position and transform when it moves the
     /// view or attaches it: this runs again after each.
     fn set_layer_geometry(&self) {
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            let size = self.ns().frame().size;
+            if b.bounds().size != size {
+                b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), size));
+            }
+            if let Ok(s) = self.0.ivars().state.try_borrow() {
+                let clips = s.clips();
+                if b.masksToBounds() != clips {
+                    b.setMasksToBounds(clips);
+                }
+            }
+        }
         let Some(layer) = self.shown_layer() else {
             return;
         };
@@ -3367,6 +3424,11 @@ impl NshView {
 
     /// Its child views, bottom to top: its leaves, when it has them.
     pub(crate) fn child_views(&self) -> Vec<NshView> {
+        if proto_cells()
+            && let Some(all) = self.mixed_children()
+        {
+            return all;
+        }
         let leaves = self.leaf_children();
         if !leaves.is_empty() {
             return leaves;
@@ -3399,17 +3461,36 @@ impl NshView {
         if proto_flat() && self.insert_flat(parent) {
             return;
         }
+        if proto_cells() && parent.kind() == ViewKind::View {
+            let mut order = parent.ivars().kids_order.borrow_mut();
+            order.retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+            let at = before
+                .and_then(|b| {
+                    order
+                        .iter()
+                        .position(|k| std::ptr::eq::<ViewObj>(&**k, &*b.0))
+                })
+                .unwrap_or(order.len());
+            order.insert(at, self.0.clone());
+        }
         // A leaf has no children: one getting a child becomes a view.
         if parent.is_leaf_layer()
+            && !(parent.ivars().cell_box.borrow().is_some()
+                && self.kind() == ViewKind::Text
+                && self.leaf_eligible())
             && let Some(grand) = parent.parent_view()
         {
             grand.materialize_leaves();
         }
-        if self.leaf_eligible() && parent.takes_leaves() {
+        let cell = self.kind() == ViewKind::View;
+        if self.leaf_eligible() && (parent.takes_leaves() || (cell && parent.takes_cell_leaves())) {
             return self.insert_leaf(parent, before);
         }
-        // Children are all leaves or all views: the others become views.
-        parent.materialize_leaves();
+        // Children are all leaves or all views: the others become views
+        // (prototype: cell leaves stay among views).
+        if !parent.only_cell_leaves() {
+            parent.materialize_leaves();
+        }
         self.insert_view(parent, before);
     }
 
@@ -3479,7 +3560,7 @@ impl NshView {
     /// a view's layer out of a view-backed layer that has no such subview,
     /// but leaves a layer of no view alone.
     fn insert_leaf(&self, parent: &NshView, before: Option<&NshView>) {
-        let Some(parent_layer) = parent.container().layer() else {
+        let Some(parent_layer) = parent.leaf_host_layer() else {
             return self.insert_view(parent, before);
         };
         let layer = self.leaf_content_layer();
@@ -3541,12 +3622,59 @@ impl NshView {
         }
     }
 
+    /// Prototype (#2066): whether a cell leaf can go in it among child
+    /// views (a row): a plain view with no hosted native views, and leaves
+    /// that are cells only.
+    fn takes_cell_leaves(&self) -> bool {
+        proto_cells()
+            && !self.is_leaf_layer()
+            && self.kind() == ViewKind::View
+            && self.state().natives.is_empty()
+            && self.only_cell_leaves()
+    }
+
+    /// Prototype (#2066): whether all its leaves (if any) are cells.
+    fn only_cell_leaves(&self) -> bool {
+        proto_cells()
+            && self
+                .ivars()
+                .leaves
+                .borrow()
+                .iter()
+                .all(|l| l.ivars().cell_box.borrow().is_some() || l.ivars().leaf_of.get() == 0)
+    }
+
+    /// Prototype (#2066): its children in their order (the order of their
+    /// layers in its container's), when it has both leaves and child views.
+    pub(crate) fn mixed_children(&self) -> Option<Vec<NshView>> {
+        if !self.has_leaves() || self.container().subviews().count() == 0 {
+            return None;
+        }
+        let this = Retained::as_ptr(&self.0);
+        let out: Vec<NshView> = self
+            .ivars()
+            .kids_order
+            .borrow()
+            .iter()
+            .map(|k| NshView(k.clone()))
+            .filter(|k| {
+                k.ivars()
+                    .parent
+                    .borrow()
+                    .as_ref()
+                    .and_then(|p| p.load())
+                    .is_some_and(|p| std::ptr::eq(Retained::as_ptr(&p), this))
+            })
+            .collect();
+        Some(out)
+    }
+
     /// Whether its children can be leaves: a plain view with no child views
     /// and no hosted native views (which stack above children).
     fn takes_leaves(&self) -> bool {
         // Plain views only: scroll views, stacks and the like order or
         // measure their children's views (sticky cells, screens).
-        !self.is_leaf_layer()
+        (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
             && self.kind() == ViewKind::View
             && self.state().natives.is_empty()
             && (self.has_leaves()
@@ -3557,12 +3685,74 @@ impl NshView {
                     .any(|v| NshView::from_ns(&v).is_some()))
     }
 
+    /// Prototype (#2066): its cell box, made at its size if it has none,
+    /// with the leaves it holds moved into it from its view's layer.
+    fn cell_box_layer(&self) -> Retained<CALayer> {
+        CELL_LEAVES.with(|c| c.set(c.get() + 1));
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            return b.clone();
+        }
+        let b = CALayer::new();
+        b.setAnchorPoint(CGPoint::new(0.0, 0.0));
+        b.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), self.ns().frame().size));
+        b.setMasksToBounds(self.state().clips());
+        for leaf in self.leaf_children() {
+            if let Some(l) = leaf.shown_layer() {
+                b.addSublayer(&l);
+            }
+        }
+        *self.ivars().cell_box.borrow_mut() = Some(b.clone());
+        b
+    }
+
+    /// The layer its leaves' layers are in: its cell box, or its
+    /// container's layer.
+    fn leaf_host_layer(&self) -> Option<Retained<CALayer>> {
+        if let Some(b) = &*self.ivars().cell_box.borrow() {
+            return Some(b.clone());
+        }
+        self.container().layer()
+    }
+
+    /// Prototype (#2066): a table cell (`role(Cell)`, also when the batch
+    /// gives it the role later) whose only decoration is a rectangular clip,
+    /// holding text leaves only: nothing needs its `NSView` in the
+    /// hierarchy.
+    fn cell_leaf_eligible(&self) -> bool {
+        if !proto_cells()
+            || self.kind() != ViewKind::View
+            || self.container().subviews().count() != 0
+        {
+            return false;
+        }
+        let s = self.state();
+        let mut props = (*s.props).clone();
+        // What only accessibility reads: its own view answers for it.
+        let a11y = std::mem::take(&mut props.accessibility);
+        props.test_id = None;
+        let role = a11y.role;
+        let cell = role == nsh_core::AccessibilityRole::Cell
+            || (role == nsh_core::AccessibilityRole::default()
+                && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
+        cell && props == Default::default()
+            && crate::decor::bare_but_clip(&s)
+            && s.events == Default::default()
+            && s.tracked == 0
+            && s.natives.is_empty()
+            && s.input_count == 0
+            && s.opacity() >= 1.0
+            && s.scroll.is_none()
+    }
+
     /// A text with no listener, props, tracked states, hosted views or
     /// children: nothing needs it to be an `NSView` in the hierarchy, so
     /// only its layer is (#2066). Its own view still answers for it:
     /// picking, accessibility and selection reach it through its parent's
     /// leaves.
     pub(crate) fn leaf_eligible(&self) -> bool {
+        if self.kind() == ViewKind::View {
+            return self.cell_leaf_eligible();
+        }
         if self.kind() != ViewKind::Text
             || self.has_leaves()
             || self.container().subviews().count() != 0
@@ -3584,7 +3774,7 @@ impl NshView {
     pub(crate) fn is_within(&self, ancestor: &NSView) -> bool {
         match self.parent_view().filter(|_| self.is_leaf_layer()) {
             Some(parent) => {
-                std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.ns().isDescendantOf(ancestor)
+                std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.is_within(ancestor)
             }
             None => self.ns().isDescendantOf(ancestor),
         }
@@ -3636,7 +3826,7 @@ impl NshView {
         if !self.ivars().leaves_unordered.replace(false) {
             return;
         }
-        let Some(host) = self.container().layer() else {
+        let Some(host) = self.leaf_host_layer() else {
             return;
         };
         // SAFETY: a main-thread read of the host's sublayers.
@@ -3697,6 +3887,14 @@ impl NshView {
 
     /// Takes it out of its parent.
     pub(crate) fn unparent(&self) {
+        if proto_cells()
+            && let Some(p) = self.parent_view()
+        {
+            p.ivars()
+                .kids_order
+                .borrow_mut()
+                .retain(|k| !std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        }
         if let Some(fp) = self
             .ivars()
             .flat_parent

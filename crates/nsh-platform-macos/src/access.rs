@@ -93,6 +93,22 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
 /// outermost layer-backed view bridges back to window coordinates, also
 /// when the surface is embedded in another view.
 pub(crate) fn frame(view: &NSView) -> Option<NSRect> {
+    // A cell leaf (#2066) is shown by its box, not its view's layer.
+    // A cell leaf (#2066) is shown by its box, and a leaf in one by its
+    // layer in that box, not by their views' layers: their rectangle is
+    // at the shown layer's origin.
+    let shown = NshView::from_ns(view)
+        .filter(|v| {
+            v.is_leaf_layer()
+                && (v.kind() == nsh_core::ViewKind::View
+                    || v.parent_view().is_some_and(|p| p.is_leaf_layer()))
+        })
+        .and_then(|v| v.shown_layer());
+    if let Some(layer) = shown {
+        let size = view.frame().size;
+        let rect = NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), size);
+        return frame_in(view, &layer, rect);
+    }
     frame_of(view, view.layer()?.bounds())
 }
 
@@ -102,6 +118,38 @@ pub(crate) fn with_leaves(
     view: &NshView,
     children: Option<Retained<NSArray>>,
 ) -> Option<Retained<NSArray>> {
+    if crate::view::proto_cells()
+        && let Some(all) = view.mixed_children()
+    {
+        // In their order: the AppKit children that are views of its
+        // children go where those are.
+        let kids: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
+        let mut out: Vec<Retained<AnyObject>> = Vec::with_capacity(kids.len() + all.len());
+        let mut used = vec![false; kids.len()];
+        for child in &all {
+            let ns: &NSView = child.ns();
+            if child.is_leaf_layer() {
+                out.push(AsRef::<AnyObject>::as_ref(child.ns()).retain());
+                continue;
+            }
+            for (i, k) in kids.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let inside = k
+                    .downcast_ref::<NSView>()
+                    .map(Message::retain)
+                    .or_else(|| text_spans::owner(k))
+                    .is_some_and(|v| v.isDescendantOf(ns));
+                if inside {
+                    used[i] = true;
+                    out.push(k.clone());
+                }
+            }
+        }
+        out.extend(kids.iter().zip(used).filter(|(_, u)| !u).map(|(k, _)| k.clone()));
+        return Some(NSArray::from_retained_slice(&out));
+    }
     let leaves = view.leaf_children();
     if leaves.is_empty() {
         return children;
@@ -118,20 +166,26 @@ pub(crate) fn with_leaves(
 /// The view in the window hierarchy that `view` is drawn in: itself, or
 /// for a leaf (#2066), the parent whose layer its layer is in.
 fn hosting(view: &NSView) -> Retained<NSView> {
-    match NshView::from_ns(view)
+    // A leaf's parent may be a leaf too (a cell's text, #2066).
+    let mut at = view.retain();
+    while let Some(parent) = NshView::from_ns(&at)
         .filter(NshView::is_leaf_layer)
         .and_then(|v| v.parent_view())
     {
-        Some(parent) => AsRef::<NSView>::as_ref(parent.ns()).retain(),
-        None => view.retain(),
+        at = AsRef::<NSView>::as_ref(parent.ns()).retain();
     }
+    at
 }
 
 /// A rectangle of a view in AppKit screen coordinates, including layer transforms.
 pub(crate) fn frame_of(view: &NSView, rect: NSRect) -> Option<NSRect> {
+    frame_in(view, &*view.layer()?, rect)
+}
+
+/// [`frame_of`] for a rectangle of `layer`, which shows `view`.
+fn frame_in(view: &NSView, layer: &objc2_quartz_core::CALayer, rect: NSRect) -> Option<NSRect> {
     let host = hosting(view);
     let window = host.window()?;
-    let layer = view.layer()?;
     let mut outer = host.clone();
     let mut parent = superview(&host);
     while let Some(view) = parent {
