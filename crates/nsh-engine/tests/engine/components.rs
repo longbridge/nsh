@@ -3600,6 +3600,53 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
     );
 }
 
+const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";
+import { Button, Switch } from "nsh/base";
+
+function App() {
+  return (
+    <View>
+      <Button testID="skipped" focusable={false}>
+        <Text>Pointer only</Text>
+      </Button>
+      <Switch testID="switch" focusable={false} />
+      <Button testID="stop">
+        <Text>Stop</Text>
+      </Button>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// `focusable` on a component goes on its host, the view Tab stops at, as
+/// on a view: false leaves a pressable component to the pointer, and a
+/// component given none keeps its own.
+#[test]
+fn a_component_host_takes_focusable() {
+    let (_engine, rx) = start(BASE_FOCUSABLE_HOST);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let focusable = |test_id: &str| {
+        first
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(props.focusable)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{test_id}"))
+    };
+    assert_eq!(focusable("skipped"), Some(false));
+    assert_eq!(focusable("switch"), Some(false));
+    assert_eq!(focusable("stop"), None);
+}
+
 const BASE_SWITCH: &str = r##"import { mount, signal, Text, View } from "nsh";
 import { Switch } from "nsh/base";
 
@@ -5616,7 +5663,18 @@ fn popups_report_their_open_change_first(environment: Environment) {
             heard.push(format!("{name} {life}"));
             let wanted = format!("Heard: {}", heard.join(", "));
             press(view);
-            let batches = until(&rx, |b| shows(b, &wanted));
+            // No platform here reports a sheet's motion end, so on touch
+            // screens its lifecycle follows the 2 s fallback cap: wait past
+            // it rather than for 500 ms of quiet.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut batches = vec![];
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                let done = shows(&batch, &wanted);
+                batches.push(batch);
+                if done {
+                    break;
+                }
+            }
             assert!(
                 batches.iter().any(|b| shows(b, &wanted)),
                 "{wanted}: {:?}",

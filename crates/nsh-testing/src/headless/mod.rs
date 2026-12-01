@@ -402,6 +402,10 @@ pub struct Headless {
     audio: Option<audio::FakeAudio>,
     step: String,
     applied: u64,
+    /// How many times finished native animations were reported to the
+    /// engine: what their ends set off (a sheet that leaves once its slide
+    /// out ends) is work it has not run yet when the report goes.
+    reported: u64,
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
@@ -641,6 +645,7 @@ impl Headless {
             audio,
             step: "open".to_owned(),
             applied: 0,
+            reported: 0,
             exited: false,
             environment,
             viewport,
@@ -1442,6 +1447,7 @@ impl Headless {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
             self.engine.control().animations_finished(finished);
+            self.reported += 1;
         }
     }
 
@@ -1582,11 +1588,18 @@ impl Headless {
                 self.drain();
                 continue;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let idle = self.flush(end);
             self.drain();
-            if self.applied != applied || self.wants_frames() || !self.errors.is_empty() {
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.applied != applied
+                || self.reported != reported
+                || self.wants_frames()
+                || !self.errors.is_empty()
+            {
                 continue;
             }
             if idle && self.host.calls_in_flight() == 0 {
@@ -1643,12 +1656,18 @@ impl Headless {
             if Instant::now() >= end {
                 return false;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let (idle, due) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
+                continue;
+            }
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.reported != reported {
                 continue;
             }
             let framing = self.frames.load(Ordering::SeqCst) > 0 || self.animator.finishing();
@@ -2296,11 +2315,17 @@ impl Headless {
         let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
             .then(|| self.screen.stop_around(view))
             .flatten();
+        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         if let Some(stop) = stop {
             self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view) {
+        } else if self.screen.key_focus().is_some_and(|id| id != view)
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
+        {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to.
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
             self.move_focus(None);
         }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
@@ -4347,8 +4372,8 @@ mod tests {
             _ => panic!("{s} is shown"),
         };
         let (confirm, close) = (id(&app, "id:confirm"), id(&app, "id:close"));
-        // Into the dialog, around inside it, never to the page under it.
-        app.press_key("tab").unwrap();
+        // Opened with its first control focused, Tab goes around inside
+        // it, never to the page under it.
         assert_eq!(app.screen().key_focus(), Some(confirm));
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().key_focus(), Some(close));
@@ -4413,11 +4438,9 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
                 app.press_key("return").unwrap();
                 app.wait_for("id:close").unwrap();
-                // The focus leaves the page under the dialog: Return
-                // presses nothing there.
-                assert_eq!(app.screen().key_focus(), None, "{os:?}");
+                // The focus leaves the page under the dialog for the
+                // dialog's first control.
                 let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
-                app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
                 app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
@@ -4437,6 +4460,100 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
         }
+    }
+
+    /// A page whose button opens a dialog with a tooltip on its first
+    /// control, its close button. The dialog closes on Escape itself
+    /// (`by_app` false) or by the app's Escape binding (`by_app`).
+    fn dialog_with_tooltip_button(by_app: bool) -> impl IntoElement {
+        let open = signal(false);
+        if by_app {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| open.set(false),
+            );
+        }
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(!by_app)
+                        .on_close(move || open.set(false))
+                        .child(
+                            view()
+                                .test_id("close")
+                                .on_press(move || open.set(false))
+                                .tooltip(nsh_base::tooltip().child(text("Close tip")))
+                                .child(text("Close")),
+                        )
+                })
+            }))
+    }
+
+    #[component]
+    fn DialogClosingOnEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(false)
+    }
+
+    #[component]
+    fn DialogClosedByAppEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(true)
+    }
+
+    /// Opens the dialog from the keyboard, then one Escape closes it.
+    fn escape_closes_dialog_with_tooltip(config: impl Fn() -> EngineConfig) {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = config();
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Opened from the keyboard: the dialog's close button takes
+            // the focus as it opens, and its tooltip stays hidden.
+            app.press_key("tab").unwrap();
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            let crate::screen::Pick::One(close) =
+                app.screen().view(&Selector::parse("id:close").unwrap())
+            else {
+                panic!("one close button");
+            };
+            assert_eq!(app.screen().key_focus(), Some(close), "{os:?}");
+            assert!(
+                app.wait_for_within("Close tip", Duration::from_millis(300))
+                    .is_err(),
+                "{os:?}: the tooltip shows for the focus the dialog gave"
+            );
+            // The first Escape closes the dialog: no tooltip takes it.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosingOnEscape>())
+        });
+    }
+
+    #[test]
+    fn the_apps_escape_binding_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosedByAppEscape>())
+        });
     }
 
     /// A stack whose first page has a button with a tooltip that pushes
@@ -4498,10 +4615,13 @@ mod tests {
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            // Tab to the button: its tooltip shows for the keyboard's focus.
+            // Tab to the button: its tooltip shows for the keyboard's focus
+            // (not on macOS, whose tooltips follow only the pointer).
             app.press_key("tab").unwrap();
-            app.wait_for("Opens the next page")
-                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            if os != Os::MacOs {
+                app.wait_for("Opens the next page")
+                    .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            }
             app.press_key("return").unwrap();
             app.wait_for("Second page").unwrap();
             // The covered page's button lost the focus, as the platforms

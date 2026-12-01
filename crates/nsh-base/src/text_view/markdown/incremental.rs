@@ -172,6 +172,8 @@ pub(crate) struct Incremental {
     /// given, shared with it, unless it had other line endings.
     text: SharedString,
     prefix: Prefix,
+    /// The text read whole, kept for a replacement of a part of it.
+    edit: Option<Edit>,
 }
 
 /// The part of a text that is final.
@@ -191,6 +193,8 @@ struct Prefix {
     /// The text holds what needs all of it read on every change (a
     /// definition): so will every text it starts.
     whole: bool,
+    /// What a read of the whole text kept for an edit of a part of it.
+    edit: Option<Edit>,
 }
 
 impl Incremental {
@@ -204,6 +208,8 @@ impl Incremental {
     /// It is one conversion for plugins, whatever parts it is read in.
     fn parse_in_steps(&mut self, parser: &Parser, source: &SharedString, step: usize) -> Parsed {
         let conversion = ConversionId::next();
+        // What it keeps is of the last text only.
+        let edit = self.edit.take();
         if !incremental(parser) {
             self.clear();
             return parse_whole_in(parser, source, conversion).into();
@@ -219,6 +225,23 @@ impl Incremental {
         let grew = parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && text.starts_with(self.text.as_str());
+        // A text that does not start with the last one, read whole last
+        // time (it defines a link or a footnote): only the blocks around
+        // what changed are read (`Edit`).
+        if !grew
+            && parser.plugins.is_empty()
+            && self.parser.as_ref().is_some_and(|p| same(p, parser))
+            && let Some(edit) = &edit
+            && let Some((parsed, next)) = edit.apply(parser, conversion, text.as_str())
+        {
+            self.text = text;
+            self.prefix = Prefix {
+                whole: true,
+                ..Prefix::default()
+            };
+            self.edit = Some(next);
+            return parsed;
+        }
         let read = if grew {
             self.text.len()
         } else {
@@ -236,6 +259,7 @@ impl Incremental {
             self.prefix
                 .advance(parser, conversion, &self.text, whole, read, step);
             if let Some(parsed) = self.prefix.read(parser, conversion, &self.text, whole) {
+                self.edit = self.prefix.edit.take();
                 return parsed;
             }
         }
@@ -441,6 +465,11 @@ impl Prefix {
                 // is the document, with no second parse.
                 let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
                 converter.source = tree.source;
+                if let Some(read) = Edit::read(&mut converter, parser, tree.source, nodes) {
+                    let (document, edit) = read;
+                    self.edit = Some(edit);
+                    return Some(Read::Whole(document));
+                }
                 let mut blocks = Vec::new();
                 converter.blocks_into(nodes, &mut blocks);
                 let footnotes = converter.footnotes();
@@ -507,6 +536,318 @@ impl Prefix {
         self.blocks.extend(done.into_iter().map(SharedBlock::new));
         Some(Read::Open(after))
     }
+}
+
+/// A text read whole because it defines a link or a footnote, kept so that
+/// a text that replaces a part of it (an edit, not more text at the end) is
+/// read only around what changed: the top-level blocks from the paragraph
+/// before the change to the paragraph after it, with the document's
+/// definitions after them, as a part a container cut apart is read
+/// (`super::parse_whole_in`). The blocks around them stay when what they
+/// depend on did not change: the region defines nothing, before or after
+/// the change, its headings have the same texts (the anchors of the
+/// headings after it) and it refers to the same footnotes in the same order
+/// (their numbers). Otherwise the text is read whole, as before.
+struct Edit {
+    /// The text as parsed (`super::prepare`).
+    source: String,
+    /// Its top-level nodes, in order.
+    spans: Vec<Span>,
+    blocks: Vec<SharedBlock>,
+    footnotes: Vec<Footnote>,
+    /// The source of its definitions, each followed by a blank line, and
+    /// how many there are.
+    definitions: String,
+    defined: usize,
+    /// The texts of its headings and the identifiers of the footnotes its
+    /// blocks refer to, in order (`super::Trace`).
+    headings: Vec<String>,
+    notes: Vec<String>,
+    /// The footnotes' identifiers in the order of their first reference.
+    order: Vec<String>,
+}
+
+/// A top-level node of an [`Edit`]'s text: where it is, and how many blocks,
+/// headings and footnote references there are up to its end.
+#[derive(Clone, Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+    blocks: usize,
+    headings: usize,
+    notes: usize,
+    paragraph: bool,
+    defines: bool,
+}
+
+impl Edit {
+    /// The document of the whole text `source`, its top-level `nodes`
+    /// converted one at a time to know where each block comes from, and
+    /// what an edit needs of it. `None` (nothing converted) when an edit
+    /// could not keep its blocks: an HTML block may pair with another, a
+    /// definition is not of the top level.
+    fn read<'a>(
+        converter: &mut Converter<'a>,
+        parser: &Parser,
+        source: &'a str,
+        nodes: &'a [Node],
+    ) -> Option<(Document, Edit)> {
+        if !parser.plugins.is_empty() {
+            return None;
+        }
+        let mut definitions = String::new();
+        let mut defined = 0;
+        let mut positions = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let p = node.position()?;
+            positions.push((p.start.offset, p.end.offset));
+            match node {
+                Node::Html(_) => return None,
+                Node::Definition(_) | Node::FootnoteDefinition(_) => {
+                    let p = node.position()?;
+                    definitions.push_str(source.get(p.start.offset..p.end.offset)?);
+                    definitions.push_str("\n\n");
+                    defined += 1;
+                }
+                _ if defines(node) => return None,
+                _ => {}
+            }
+        }
+        converter.trace = Some(super::Trace::default());
+        let mut blocks = Vec::new();
+        let mut spans = Vec::with_capacity(nodes.len());
+        for (node, &(start, end)) in nodes.iter().zip(&positions) {
+            converter.blocks_into(std::slice::from_ref(node), &mut blocks);
+            let (headings, notes) = traced(converter);
+            spans.push(Span {
+                start,
+                end,
+                blocks: blocks.len(),
+                headings,
+                notes,
+                paragraph: matches!(node, Node::Paragraph(_)),
+                defines: matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)),
+            });
+        }
+        let trace = converter.trace.take().unwrap_or_default();
+        let order = converter
+            .footnote_order
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let footnotes = converter.footnotes();
+        let edit = Edit {
+            source: source.to_owned(),
+            spans,
+            blocks: blocks.iter().cloned().map(SharedBlock::new).collect(),
+            footnotes: footnotes.clone(),
+            definitions,
+            defined,
+            headings: trace.headings,
+            notes: trace.notes.into_iter().map(str::to_owned).collect(),
+            order,
+        };
+        Some((Document { blocks, footnotes }, edit))
+    }
+
+    /// `text` (its line endings `\n`), which replaces this edit's text, read
+    /// around what changed, and what the next edit needs. `None` when it is
+    /// to be read whole (the type's documentation).
+    fn apply(
+        &self,
+        parser: &Parser,
+        conversion: ConversionId,
+        text: &str,
+    ) -> Option<(Parsed, Edit)> {
+        if self.definitions.is_empty() {
+            return None;
+        }
+        let new = super::prepare(parser, Cow::Borrowed(text));
+        let old = self.source.as_str();
+        let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+        let common = old_bytes.len().min(new_bytes.len());
+        let before = old_bytes
+            .iter()
+            .zip(new_bytes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let after = old_bytes
+            .iter()
+            .rev()
+            .zip(new_bytes.iter().rev())
+            .take(common - before)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = old.len() - after;
+        let spans = &self.spans;
+
+        // The region starts at the line of a node after a paragraph and a
+        // blank line (or at the start), at or before the first change; it
+        // ends at the line of a node after a paragraph and a blank line (or
+        // at the end), past the last change.
+        let starts = |i: usize| {
+            i == 0
+                || spans[i - 1].paragraph
+                    && blank_gap(&old[spans[i - 1].end..line_start(old, spans[i].start)])
+        };
+        let mut first = spans
+            .partition_point(|s| line_start(old, s.start) <= before)
+            .saturating_sub(1);
+        while first > 0 && !starts(first) {
+            first -= 1;
+        }
+        let mut last = spans
+            .partition_point(|s| line_start(old, s.start) < changed)
+            .max(first);
+        while last < spans.len() && !starts(last) {
+            last += 1;
+        }
+        let at = if first == 0 {
+            0
+        } else {
+            line_start(old, spans[first].start)
+        };
+        let (old_end, new_end) = match spans.get(last) {
+            Some(span) => {
+                let end = line_start(old, span.start);
+                (end, end + new.len() - old.len())
+            }
+            None => (old.len(), new.len()),
+        };
+        if old_end < changed || spans[first..last].iter().any(|s| s.defines) {
+            return None;
+        }
+
+        // The region read with the document's definitions after it.
+        let mut region = new[at..new_end].to_owned();
+        if last == spans.len() && !region.ends_with("\n\n") {
+            region.push_str(if region.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        let defined_at = region.len();
+        region.push_str(&self.definitions);
+        let tree = tree(parser, &region, at == 0);
+        let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
+        let count = nodes
+            .iter()
+            .take_while(|n| n.position().is_some_and(|p| p.start.offset < defined_at))
+            .count();
+        let (inside, defined) = nodes.split_at(count);
+        if defined.len() != self.defined
+            || !defined
+                .iter()
+                .all(|n| matches!(n, Node::Definition(_) | Node::FootnoteDefinition(_)))
+            || inside.iter().any(|n| {
+                matches!(n, Node::Html(_))
+                    || defines(n)
+                    || n.position().is_none_or(|p| p.end.offset > defined_at)
+            })
+        {
+            return None;
+        }
+        // Before the blocks kept after it, the region ends in a paragraph
+        // and a blank line, as the text it replaces did.
+        if last < spans.len() {
+            let end = inside.last()?;
+            let gap = &region[end.position()?.end.offset..defined_at];
+            if !matches!(end, Node::Paragraph(_)) || !blank_gap(gap) {
+                return None;
+            }
+        }
+
+        // Its blocks, read with the anchors and footnote numbers of the
+        // blocks before it.
+        let kept = |i: usize, f: fn(&Span) -> usize| if i == 0 { 0 } else { f(&spans[i - 1]) };
+        let headings = kept(first, |s| s.headings)..kept(last, |s| s.headings);
+        let notes = kept(first, |s| s.notes)..kept(last, |s| s.notes);
+        let blocks = kept(first, |s| s.blocks)..kept(last, |s| s.blocks);
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = tree.source;
+        for heading in &self.headings[..headings.start] {
+            converter.slugger.slug(heading);
+        }
+        for (i, id) in self.order.iter().enumerate() {
+            converter.footnote_order.push(id.as_str());
+            converter.footnote_index.insert(id.as_str(), i as u32 + 1);
+        }
+        converter.trace = Some(super::Trace::default());
+        let mut read = Vec::new();
+        let mut region_spans = Vec::with_capacity(inside.len());
+        for node in inside {
+            converter.blocks_into(std::slice::from_ref(node), &mut read);
+            let (h, n) = traced(&converter);
+            let p = node.position()?;
+            region_spans.push(Span {
+                start: at + p.start.offset,
+                end: at + p.end.offset,
+                blocks: blocks.start + read.len(),
+                headings: headings.start + h,
+                notes: notes.start + n,
+                paragraph: matches!(node, Node::Paragraph(_)),
+                defines: false,
+            });
+        }
+        let trace = converter.trace.take().unwrap_or_default();
+        if trace.headings[..] != self.headings[headings]
+            || !trace
+                .notes
+                .iter()
+                .copied()
+                .eq(self.notes[notes].iter().map(String::as_str))
+        {
+            return None;
+        }
+
+        let shift = |n: usize| n + new.len() - old.len();
+        let moved = blocks.end;
+        let read_len = read.len();
+        let mut next_blocks = Vec::with_capacity(self.blocks.len() + read_len - blocks.len());
+        next_blocks.extend(self.blocks[..blocks.start].iter().cloned());
+        next_blocks.extend(read.into_iter().map(SharedBlock::new));
+        next_blocks.extend(self.blocks[moved..].iter().cloned());
+        let mut next_spans = Vec::with_capacity(first + region_spans.len() + spans.len() - last);
+        next_spans.extend_from_slice(&spans[..first]);
+        next_spans.extend(region_spans);
+        next_spans.extend(spans[last..].iter().map(|s| Span {
+            start: shift(s.start),
+            end: shift(s.end),
+            blocks: s.blocks - moved + blocks.start + read_len,
+            ..*s
+        }));
+        let parsed = Parsed {
+            blocks: next_blocks.clone(),
+            footnotes: self.footnotes.clone(),
+        };
+        let next = Edit {
+            source: new.into_owned(),
+            spans: next_spans,
+            blocks: next_blocks,
+            footnotes: self.footnotes.clone(),
+            definitions: self.definitions.clone(),
+            defined: self.defined,
+            headings: self.headings.clone(),
+            notes: self.notes.clone(),
+            order: self.order.clone(),
+        };
+        Some((parsed, next))
+    }
+}
+
+/// How many headings and footnote references `converter` traced so far.
+fn traced(converter: &Converter<'_>) -> (usize, usize) {
+    converter
+        .trace
+        .as_ref()
+        .map_or((0, 0), |t| (t.headings.len(), t.notes.len()))
+}
+
+/// Whether `gap`, between two blocks, is blank and holds a blank line.
+fn blank_gap(gap: &str) -> bool {
+    gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) && gap.matches('\n').count() >= 2
+}
+
+/// Where the line of `at` starts in `text`.
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
 /// The last line of `tail` a boundary can move to (the module's
@@ -1828,6 +2169,137 @@ mod tests {
         (reads, moved, panicked)
     }
 
+    /// `before`, then `after` that replaces part of it, read by one
+    /// [`Incremental`] and by `parser` whole: the documents are the same.
+    #[track_caller]
+    fn edit(parser: &Parser, incremental: &mut Incremental, before: &str, after: &str) {
+        for text in [before, after] {
+            assert_eq!(
+                incremental.parse(parser, &shared(text)).document(),
+                parser.markdown(text),
+                "{text:?} after {before:?}"
+            );
+        }
+    }
+
+    /// Texts with definitions edited anywhere, each edit read around what
+    /// changed when it can be (`Edit`), as one parse of the whole text.
+    #[test]
+    fn edits_of_texts_with_definitions() {
+        let footnotes_first = format!("{FOOTNOTES}\n{DEFINITIONS}");
+        let typical = format!(
+            "{TYPICAL}.\n\n{DEFINITIONS}\n## Section\n\nNote[^a] and [docs].\n\n[^a]: A [docs] note.\n\nLast.\n"
+        );
+        let edits: [fn(&str, usize) -> String; 6] = [
+            |t, at| format!("{}x{}", &t[..at], &t[at..]),
+            |t, at| format!("{}\n\n{}", &t[..at], &t[at..]),
+            |t, at| format!("{}[docs]{}", &t[..at], &t[at..]),
+            |t, at| format!("{}[^a]{}", &t[..at], &t[at..]),
+            |t, at| format!("{}# {}", &t[..at], &t[at..]),
+            |t, at| {
+                let end = (at + 7).min(t.len());
+                let end = (end..=t.len()).find(|&e| t.is_char_boundary(e)).unwrap();
+                format!("{}{}", &t[..at], &t[end..])
+            },
+        ];
+        for source in [
+            DEFINITIONS,
+            FOOTNOTES,
+            footnotes_first.as_str(),
+            typical.as_str(),
+        ] {
+            for streaming in [true, false] {
+                let parser = parser(streaming);
+                let mut incremental = Incremental::default();
+                for at in (0..=source.len()).filter(|&at| source.is_char_boundary(at)) {
+                    for edited in &edits {
+                        edit(&parser, &mut incremental, source, &edited(source, at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random documents of [`FRAGMENTS`] with a definition, a random part
+    /// replaced by random fragments, read both ways.
+    #[test]
+    fn random_edits() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..3000 {
+            let parser = parser(rng.below(2) == 0);
+            let piece = |rng: &mut Rng, count: usize| -> String {
+                (0..count)
+                    .map(|_| FRAGMENTS[rng.below(FRAGMENTS.len())])
+                    .collect()
+            };
+            let count = 4 + rng.below(40);
+            let mut source = piece(&mut rng, count);
+            source.push_str("\n\n[id]: https://a.dev\n\n[^n]: note\n");
+            let mut incremental = Incremental::default();
+            for _ in 0..4 {
+                let mut at = rng.below(source.len() + 1);
+                while !source.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let mut end = (at + rng.below(12)).min(source.len());
+                while !source.is_char_boundary(end) {
+                    end += 1;
+                }
+                let count = rng.below(3);
+                let replaced = format!(
+                    "{}{}{}",
+                    &source[..at],
+                    piece(&mut rng, count),
+                    &source[end..]
+                );
+                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(&replaced)))
+                else {
+                    break;
+                };
+                let read = incremental.parse(&parser, &shared(&source)).document();
+                assert_eq!(read, parser.markdown(&source), "{source:?}");
+                let read = incremental.parse(&parser, &shared(&replaced)).document();
+                assert_eq!(read, whole, "{replaced:?} after {source:?}");
+                source = replaced;
+            }
+        }
+    }
+
+    /// An edit of a long text with definitions parses the blocks around it
+    /// and the definitions, not the whole text (the `MarkdownDefinitions`
+    /// bench: 40 KB, a word near its start replaced back and forth).
+    #[test]
+    fn edits_parse_around_the_change() {
+        use super::super::LONGEST_PARSE;
+        let section = "## Part\n\nSome **bold** text with `code`, [docs] and a note[^a].\n\n";
+        let body = section.repeat(40_000 / section.len() + 1);
+        let source =
+            format!("{body}[docs]: https://example.com/guide\n\n[^a]: A note with [docs].");
+        let middle = source.len() / 2;
+        let middle = middle + source[middle..].find("Some").unwrap();
+        let near_end = source.rfind("Some").unwrap();
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            let mut incremental = Incremental::default();
+            incremental.parse(&parser, &shared(&source));
+            for at in [source.find("Some").unwrap(), middle, near_end] {
+                let replaced = format!("{}More{}", &source[..at], &source[at + 4..]);
+                for text in [&replaced, &source] {
+                    LONGEST_PARSE.with(|longest| longest.set(0));
+                    let read = incremental.parse(&parser, &shared(text)).document();
+                    let longest = LONGEST_PARSE.with(|longest| longest.get());
+                    assert!(
+                        longest < 300,
+                        "one parse read {longest} of {} bytes",
+                        text.len()
+                    );
+                    assert_eq!(read, parser.markdown(text));
+                }
+            }
+        }
+    }
+
     #[test]
     fn random_documents() {
         let (reads, moved, _) = random(0x9E37_79B9_7F4A_7C15, 400);
@@ -1964,6 +2436,35 @@ mod tests {
             }
         }
         ms.map(|ms| ms / 30.0)
+    }
+
+    /// An edit of a 40 KB text with definitions (the `MarkdownDefinitions`
+    /// bench), read whole and around the change (`Edit`).
+    /// `cargo test --release -p nsh-base --lib bench_edit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_edit() {
+        let section = "## Part\n\nSome **bold** text with `code`, [docs] and a note[^a].\n\n";
+        let body = section.repeat(40_000 / section.len() + 1);
+        let source =
+            format!("{body}[docs]: https://example.com/guide\n\n[^a]: A note with [docs].");
+        let middle = source.len() / 2;
+        let middle = middle + source[middle..].find("Some").unwrap();
+        println!("mean ms of 30 runs; setup, comparison and drop excluded");
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            for (name, at) in [
+                ("near the start", source.find("Some").unwrap()),
+                ("in the middle", middle),
+                ("near the end", source.rfind("Some").unwrap()),
+            ] {
+                let replaced = format!("{}More{}", &source[..at], &source[at + 4..]);
+                let [whole, kept] = bench_set(&parser, Some(&source), &replaced);
+                println!(
+                    "{name:<15} streaming {streaming:<5} | whole {whole:>7.3} | edit {kept:>7.3}"
+                );
+            }
+        }
     }
 
     /// `cargo test --release -p nsh-base --lib bench_streaming_set -- --ignored --nocapture`

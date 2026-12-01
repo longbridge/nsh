@@ -30,6 +30,7 @@ mod provisioning;
 mod publish_ios;
 mod publish_windows;
 mod run;
+mod runner_link;
 mod runtime;
 mod rust_app;
 mod self_update;
@@ -45,7 +46,13 @@ mod ui;
 mod updater;
 mod web;
 mod windows;
-mod windows_link;
+mod xar;
+
+/// `bytes` in lowercase hex: a digest as checksums and manifests write it
+/// (`sha2` 0.11's digests have no `LowerHex`).
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
 
 use std::{
     net::Ipv4Addr,
@@ -481,6 +488,8 @@ enum Command {
         #[arg(long)]
         previous: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
+        /// On GitHub, the release's own `releases/download/<tag>`, so a
+        /// newer release cannot move them.
         #[arg(long)]
         base_url: Option<String>,
         /// The directory the manifest is written to.
@@ -608,6 +617,11 @@ enum PublishStore {
     /// processing, give it to TestFlight groups, prepare the App Store
     /// version and listing, and submit it for review with `--submit`.
     Ios(publish_ios::Args),
+    /// Upload a Mac App Store package (`nsh package --target macos --format
+    /// pkg`) to App Store Connect, wait for processing, give it to
+    /// TestFlight groups, prepare the App Store version and listing, and
+    /// submit it for review with `--submit`.
+    Macos(publish_ios::Args),
     /// Report where a store has the app's newest release. Exits 0 live,
     /// 10 pending (processing or in review), 11 draft, 12 action needed.
     Status {
@@ -634,6 +648,8 @@ enum PublishStore {
 enum StatusStore {
     /// App Store Connect.
     Ios(publish_ios::StatusArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::StatusArgs),
     /// Every Google Play track's releases, status and rollout.
     Android {
         #[command(flatten)]
@@ -662,6 +678,8 @@ enum StatusStore {
 enum DoctorStore {
     /// App Store Connect.
     Ios(publish_ios::DoctorArgs),
+    /// App Store Connect, the Mac App Store.
+    Macos(publish_ios::DoctorArgs),
     /// Google Play.
     Android {
         #[command(flatten)]
@@ -718,9 +736,16 @@ struct PackageArgs {
     sign: Option<String>,
     /// Provisioning profile for devices (`.mobileprovision`). Repeat it to
     /// give each app extension (`nsh.json` `ios.extensions`) its own: every
-    /// bundle takes the profile for its identifier.
+    /// bundle takes the profile for its identifier. macOS: the app's
+    /// profile (`.provisionprofile`), embedded and granting the
+    /// entitlements only a profile can, such as a Mac App Store profile for
+    /// `--format pkg`.
     #[arg(long)]
     profile: Vec<PathBuf>,
+    /// macOS `--format pkg`: the identity that signs the installer package,
+    /// e.g. "3rd Party Mac Developer Installer: …".
+    #[arg(long)]
+    installer_sign: Option<String>,
     /// Android release keystore (default: the debug key).
     #[arg(long, requires = "key_alias")]
     keystore: Option<PathBuf>,
@@ -739,7 +764,9 @@ struct PackageArgs {
     /// AppImage (`appimage`), a Flatpak (`flatpak`), a Debian package
     /// (`deb`) or an RPM package (`rpm`); on Windows also an
     /// MSIX package (`msix`, the Microsoft Store), signed with `--sign
-    /// <cert.pfx>` when given.
+    /// <cert.pfx>` when given; on macOS also an installer package for the
+    /// Mac App Store (`pkg`), which needs `--sign`, `--profile` and
+    /// `--installer-sign`.
     #[arg(long, value_enum, default_value_t)]
     format: crate::android::Format,
     /// macOS: the processors the app runs on, `arm64` (Apple silicon),
@@ -918,11 +945,18 @@ fn run(mut command: Command) -> anyhow::Result<()> {
     } = command
     {
         return match store {
-            PublishStore::Ios(args) => publish_ios::publish(&args),
+            PublishStore::Ios(args) => publish_ios::publish(&args, apple::ApplePlatform::Ios),
+            PublishStore::Macos(args) => publish_ios::publish(&args, apple::ApplePlatform::Macos),
             PublishStore::Status {
                 store: StatusStore::Ios(args),
             } => {
-                let code = publish_ios::print_status(&args)?;
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Ios)?;
+                std::process::exit(code)
+            }
+            PublishStore::Status {
+                store: StatusStore::Macos(args),
+            } => {
+                let code = publish_ios::print_status(&args, apple::ApplePlatform::Macos)?;
                 std::process::exit(code)
             }
             PublishStore::Status {
@@ -930,7 +964,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
             } => play::print_status(&app, json),
             PublishStore::Doctor {
                 store: DoctorStore::Ios(args),
-            } => publish_ios::doctor(&args),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Ios),
+            PublishStore::Doctor {
+                store: DoctorStore::Macos(args),
+            } => publish_ios::doctor(&args, apple::ApplePlatform::Macos),
             PublishStore::Doctor {
                 store: DoctorStore::Android { app, store },
             } => play::doctor(&app, store.as_deref()),
@@ -1149,6 +1186,10 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         if ui::stop_requested() {
             return Ok(());
         }
+        // A restart follows a change to the app's Rust, its `Cargo.toml`
+        // among what a session watches: what its crates declare is read
+        // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
+        module_meta::clear_cache();
         match app.describe() {
             Ok(sets) => set_app_sets(sets),
             // Its build failed and waited for the next change already.
@@ -1274,6 +1315,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 icon,
                 sign,
                 profile,
+                installer_sign,
                 keystore,
                 key_alias,
                 keystore_password,
@@ -1298,6 +1340,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 config,
                 sign: sign.as_deref(),
                 profiles: &profile,
+                installer_sign: installer_sign.as_deref(),
                 keystore: keystore.as_deref().map(|k| {
                     (
                         k,
@@ -1456,6 +1499,67 @@ mod command_tests {
     use clap::Parser as _;
 
     use super::{Cli, Command, run::Target};
+
+    #[test]
+    fn publish_macos_and_the_mac_app_store_package_parse() {
+        let cli = Cli::try_parse_from(["nsh", "publish", "macos", "App.pkg", "--submit"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Macos(_)),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "status", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Status {
+                    store: super::StatusStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        let cli = Cli::try_parse_from(["nsh", "publish", "doctor", "macos"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Publish {
+                store: Some(super::PublishStore::Doctor {
+                    store: super::DoctorStore::Macos(_)
+                }),
+                ..
+            }
+        ));
+        // An entry directory named `macos` is told apart by its path.
+        let cli = Cli::try_parse_from([
+            "nsh",
+            "publish",
+            "./macos",
+            "--key",
+            "key.secret",
+            "--cert",
+            "key.cert",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Command::Publish { store: None, .. }));
+        assert!(
+            Cli::try_parse_from([
+                "nsh",
+                "package",
+                "--target",
+                "macos",
+                "--format",
+                "pkg",
+                "--sign",
+                "Apple Distribution: Example",
+                "--profile",
+                "App.provisionprofile",
+                "--installer-sign",
+                "3rd Party Mac Developer Installer: Example",
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn publish_ios_and_package_signing_have_separate_arguments() {

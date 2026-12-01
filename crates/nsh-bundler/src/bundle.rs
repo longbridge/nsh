@@ -8,8 +8,8 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, SourceMapType,
-    plugin::Pluginable,
+    Bundler, BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions,
+    RawMinifyOptionsDetailed, SourceMapType, plugin::Pluginable,
 };
 use rolldown_common::{ChunkFilenamesOutputOption, CodeSplittingMode, Output};
 
@@ -706,7 +706,21 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
         dir: Some(".".into()),
         // Imports of the native modules stay.
         format: Some(OutputFormat::Esm),
-        minify: Some(RawMinifyOptions::Bool(options.minify)),
+        // ASCII-only output: QuickJS reports stack columns in UTF-8
+        // bytes, source maps count UTF-16 units; with non-ASCII text
+        // earlier on a minified line they differ and a stack maps to later
+        // source. Unminified code keeps its text, its lines stay right.
+        minify: Some(if options.minify {
+            RawMinifyOptions::Object(RawMinifyOptionsDetailed {
+                mangle: Some(Default::default()),
+                mangle_properties: None,
+                compress: Some(Default::default()),
+                remove_whitespace: true,
+                ascii_only: true,
+            })
+        } else {
+            RawMinifyOptions::Bool(false)
+        }),
         // Kept out of the code; used to symbolicate stack traces.
         sourcemap: Some(SourceMapType::Hidden),
         // Split: the entry is the module every chunk imports as
@@ -1287,6 +1301,24 @@ mod tests {
             ..Default::default()
         })
         .unwrap()
+    }
+
+    /// Minified code is ASCII: QuickJS reports stack columns in bytes,
+    /// source maps in UTF-16 units, and they only agree on ASCII.
+    #[test]
+    fn minified_code_is_ascii() {
+        let dir = app("ascii-only");
+        std::fs::write(
+            dir.join("App.tsx"),
+            "import { mount, signal, Text, View } from \"nsh\";\n\
+             const status = signal(\"点按钮触发错误\");\n\
+             const label = `已触发 ${status()} 错误`;\n\
+             mount(() => <View><Text>NSH 错误上报测试</Text><Text>{label}</Text></View>);\n",
+        )
+        .unwrap();
+        let bundle = bundle_app(&dir, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(bundle.code.is_ascii(), "{}", bundle.code);
     }
 
     #[test]

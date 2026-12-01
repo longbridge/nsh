@@ -713,8 +713,8 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit) and GPUI hosts take attached steps. The others say
-`attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows and GPUI hosts take attached steps. The others
+say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
 batch applied to a `Screen` once more on the main thread, in development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
@@ -1193,13 +1193,22 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
-keys and the Android entries, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
+keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
 Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
 this CLI does not know are reported and left out, so the format can grow.
+
+Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary
+through the `build.rs` of the generated package that links it (`RustApp::build_with` writes it again
+before each build): each one a `cargo:rustc-link-arg-bins` line. Nothing else in the dependency graph
+takes a new fingerprint, and the app's own `build.rustflags` stay as they are. A crate cannot write
+them itself: Cargo passes a dependency's `rustc-link-arg` to that package's own targets, not to the
+binary that links it. The declarations are read once per workspace and set of triples, and again when
+a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
+than linking without what a crate needs.
 
 ## Finding the runtimes
 

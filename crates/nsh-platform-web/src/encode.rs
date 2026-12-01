@@ -1528,11 +1528,25 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
         },
         MountItem::Command { id, command } => encode_command(out, *id, command),
         MountItem::Component { id, name } => out.item("comp").num(*id).str(name).end(),
+        // `nsh.js` hands each to the component's `setProp`: `[name, value]`,
+        // `[name]` for one removed.
+        MountItem::ComponentProps { id, props } => {
+            let props: Vec<serde_json::Value> = props
+                .iter()
+                .map(|(name, value)| match value {
+                    Some(value) => serde_json::json!([name.as_ref(), value]),
+                    None => serde_json::json!([name.as_ref()]),
+                })
+                .collect();
+            out.item("cprops")
+                .num(*id)
+                .raw(&serde_json::Value::Array(props).to_string())
+                .end();
+        }
         // Browsers hit-test what overflows a box themselves; the keymap
-        // stays in Rust (`nsh_key`).
-        // No registered native components on the web.
-        MountItem::ComponentProps { .. }
-        | MountItem::ComponentPropSlots { .. }
+        // stays in Rust (`nsh_key`). Web components take no slots (they
+        // draw their own content).
+        MountItem::ComponentPropSlots { .. }
         | MountItem::Keymap(_)
         | MountItem::TreeOrder(_)
         | MountItem::ProjectStates { .. }
@@ -1796,6 +1810,15 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
                 .num(id)
                 .str("hostCall")
                 .raw(&request.to_string())
+                .str(name)
+                .raw(&args.to_string())
+                .end();
+        }
+        // `nsh.js` hands it to the component's `command`.
+        Command::Native { name, args } => {
+            out.item("cmd")
+                .num(id)
+                .str("native")
                 .str(name)
                 .raw(&args.to_string())
                 .end();
@@ -2111,6 +2134,38 @@ mod tests {
         assert_eq!(
             out.finish(),
             r#"[["video",7,"https://example.com/clip.mp4","https://example.com/poster.png",false,false,1,1,false,"contain",false,250]]"#
+        );
+    }
+
+    #[test]
+    fn a_native_components_props_and_commands_reach_the_browser() {
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ComponentProps {
+                id: 4,
+                props: vec![
+                    (
+                        "flvUrl".into(),
+                        Some(serde_json::json!("https://cdn.test/a.flv")),
+                    ),
+                    ("muted".into(), None),
+                ],
+            },
+        );
+        encode(
+            &mut out,
+            &MountItem::Command {
+                id: 4,
+                command: Command::Native {
+                    name: "seek".into(),
+                    args: serde_json::json!({ "to": 3 }),
+                },
+            },
+        );
+        assert_eq!(
+            out.finish(),
+            r#"[["cprops",4,[["flvUrl","https://cdn.test/a.flv"],["muted"]]],["cmd",4,"native","seek",{"to":3}]]"#
         );
     }
 }

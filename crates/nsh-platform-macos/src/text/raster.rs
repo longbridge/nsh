@@ -264,8 +264,9 @@ impl Job<'_> {
             return None;
         }
         let (w, h) = (w as usize, h as usize);
-        let surface = surface(w, h)?;
-        // SAFETY: the surface is new and this thread's alone: locked for
+        let surface = POOL.take(w, h)?;
+        // SAFETY: the surface is this thread's alone (new, or a pooled one
+        // nothing else holds or shows, see [`Pool::take`]): locked for
         // writing while the context draws into its memory, `h` rows of
         // `bytes_per_row` bytes, and unlocked before anyone else sees it.
         unsafe {
@@ -370,6 +371,120 @@ fn surface(w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
     Some(surface)
 }
 
+/// The surfaces of the rasters painted, by pixel size, to paint again
+/// once nothing shows them: a recycled list cell paints a text of the same
+/// size as the one it showed, and making an IOSurface is a call into the
+/// kernel that costs more than painting a short text into it.
+static POOL: Pool = Pool::new();
+
+/// At most this many surfaces of one size are kept to be reused.
+const POOL_PER_SIZE: usize = 64;
+
+/// At most this many bytes of surfaces are kept to be reused; past it, the
+/// least recently used free ones are let go.
+const POOL_BYTES: usize = 64 << 20;
+
+struct Pool(std::sync::Mutex<PoolState>);
+
+#[derive(Default)]
+struct PoolState {
+    sizes: FxHashMap<(usize, usize), Vec<Pooled>>,
+    bytes: usize,
+    /// Counts the surfaces taken, to tell the least recently used.
+    clock: u64,
+}
+
+struct Pooled {
+    surface: CFRetained<IOSurfaceRef>,
+    used: u64,
+}
+
+// SAFETY: IOSurfaces are shared between threads (and processes); the pool
+// hands one out only while nothing else holds it.
+unsafe impl Send for Pooled {}
+
+impl Pooled {
+    /// Whether nothing but the pool holds it, in this process (a layer's
+    /// `contents`, a raster) or out of it (the window server showing it).
+    fn free(&self) -> bool {
+        self.surface.retain_count() == 1 && !self.surface.is_in_use()
+    }
+
+    fn bytes(&self) -> usize {
+        self.surface.bytes_per_row() * self.surface.height()
+    }
+}
+
+impl Pool {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(PoolState {
+            sizes: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
+            bytes: 0,
+            clock: 0,
+        }))
+    }
+
+    /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
+    /// new one, kept to be reused once nothing shows it.
+    fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
+        let Ok(mut pool) = self.0.lock() else {
+            return surface(w, h);
+        };
+        let pool = &mut *pool;
+        pool.clock += 1;
+        let clock = pool.clock;
+        let list = pool.sizes.entry((w, h)).or_default();
+        if let Some(pooled) = list.iter_mut().find(|p| p.free()) {
+            pooled.used = clock;
+            return Some(pooled.surface.clone());
+        }
+        let surface = surface(w, h)?;
+        if list.len() < POOL_PER_SIZE {
+            let pooled = Pooled {
+                surface: surface.clone(),
+                used: clock,
+            };
+            pool.bytes += pooled.bytes();
+            list.push(pooled);
+            if pool.bytes > POOL_BYTES {
+                pool.trim();
+            }
+        }
+        Some(surface)
+    }
+}
+
+impl PoolState {
+    /// Lets go of the least recently used free surfaces until the pool is
+    /// within [`POOL_BYTES`] (or none is free).
+    fn trim(&mut self) {
+        let mut free: Vec<(u64, (usize, usize))> = self
+            .sizes
+            .iter()
+            .flat_map(|(size, list)| {
+                list.iter()
+                    .filter(|p| p.free())
+                    .map(move |p| (p.used, *size))
+            })
+            .collect();
+        free.sort_unstable();
+        for (used, size) in free {
+            if self.bytes <= POOL_BYTES * 3 / 4 {
+                break;
+            }
+            let Some(list) = self.sizes.get_mut(&size) else {
+                continue;
+            };
+            if let Some(i) = list.iter().position(|p| p.used == used && p.free()) {
+                self.bytes -= list.swap_remove(i).bytes();
+            }
+            if list.is_empty() {
+                self.sizes.remove(&size);
+            }
+        }
+    }
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -403,10 +518,10 @@ mod tests {
         CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
         CGBitmapContextGetWidth, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_io_surface::IOSurfaceLockOptions;
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, State, prerender};
+    use super::{super::CoreTextEngine, POOL, State, prerender};
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -737,5 +852,24 @@ mod tests {
             &mut state,
         );
         assert!(rasters.take(2, after_text, after_layout).is_none());
+    }
+    #[test]
+    fn a_surface_nothing_holds_is_painted_again() {
+        // Sizes no other test uses, so the shared pool is this test's.
+        let (w, h) = (37, 23);
+        let first = POOL.take(w, h).unwrap();
+        let held = POOL.take(w, h).unwrap();
+        // One still held (as by a raster or a layer's contents) is not
+        // handed out again.
+        assert!(!std::ptr::eq(&*first, &*held));
+        let ptr: *const IOSurfaceRef = &*first;
+        drop(first);
+        let again = POOL.take(w, h).unwrap();
+        assert!(std::ptr::eq(&*again, ptr));
+        assert_eq!((again.width(), again.height()), (w, h));
+        drop(held);
+        // Another size never gets it.
+        let other = POOL.take(w + 1, h).unwrap();
+        assert!(!std::ptr::eq(&*other, ptr));
     }
 }

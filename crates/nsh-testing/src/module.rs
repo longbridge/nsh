@@ -2225,8 +2225,8 @@ impl App {
     /// `options.position` in it when given: points from its top left
     /// corner, so a press can land on a part another view does not cover
     /// (a sheet's backdrop around its panel). On iOS, a header button of
-    /// `ios.headerRightItems` is pressed too, by `id:<key>` or its label:
-    /// it presses it, or opens its menu.
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
     pub async fn press(
         this: Instance<Self>,
         selector: String,

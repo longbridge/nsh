@@ -210,6 +210,23 @@ pub(super) fn secondary_modifier(modifiers: Modifiers) -> bool {
     }
 }
 
+/// Whether `selection` names a column that is hidden (no place on screen).
+fn shows_hidden_column(selection: Selection, columns: &Columns) -> bool {
+    let hidden = |c: usize| columns.display_of(c).is_none();
+    match selection {
+        Selection::Column(c) => hidden(c),
+        Selection::Cell(_, c) => hidden(c),
+        Selection::Range(range) => {
+            hidden(range.start.column as usize)
+                || hidden(range.end.column as usize)
+                || range
+                    .active
+                    .is_some_and(|active| hidden(active.column as usize))
+        }
+        Selection::None | Selection::Row(_) => false,
+    }
+}
+
 fn spec_of(column: &DataTableColumn) -> Spec {
     let min = column.min_width.map_or(MIN_WIDTH, |w| w.0).max(0.0);
     let max = column.max_width.map_or(MAX_WIDTH, |w| w.0).max(min);
@@ -222,6 +239,7 @@ fn spec_of(column: &DataTableColumn) -> Spec {
             .grow
             .filter(|g| g.is_finite())
             .map_or(0.0, |g| g.max(0.0)),
+        hidden: column.hidden,
     }
 }
 
@@ -504,8 +522,12 @@ impl Dt {
         let rows = self.row_count();
         let changed = {
             let mut st = self.st.borrow_mut();
-            let columns = st.columns.len();
-            let next = selection::clamp(st.selection, allowed, rows, columns);
+            // A definition index, not a place: hidden columns keep theirs.
+            let columns = st.defs.len();
+            let mut next = selection::clamp(st.selection, allowed, rows, columns);
+            if shows_hidden_column(next, &st.columns) {
+                next = Selection::None;
+            }
             let changed = next != st.selection;
             st.selection = next;
             changed
@@ -853,7 +875,7 @@ impl Dt {
         let next = given.map_or(Selection::None, from_public);
         let allowed = untracked(|| self.selectable_kinds());
         let rows = self.row_count();
-        let columns = self.st.borrow().columns.len();
+        let columns = self.st.borrow().defs.len();
         // A ref's command cannot throw: a row or column the table does not
         // have leaves the selection as it is, logged.
         let (row, column) = (next.row(), next.column());
@@ -869,6 +891,17 @@ impl Dt {
             && !selection::range_in_bounds(range, rows, columns)
         {
             log::warn!("DataTable.select: cell range extends outside the table");
+            return;
+        }
+        let hidden = {
+            let st = self.st.borrow();
+            shows_hidden_column(next, &st.columns)
+        };
+        if hidden {
+            log::warn!(
+                "DataTable.select: column {} is hidden",
+                next.column().unwrap_or(0)
+            );
             return;
         }
         self.set_selection(selection::clamp(next, allowed, rows, columns), report);
@@ -1292,7 +1325,7 @@ impl Dt {
 
     pub(super) fn select_drag_range(&self, range: DataTableCellRange) {
         let rows = self.row_count();
-        let columns = self.st.borrow().columns.len();
+        let columns = self.st.borrow().defs.len();
         if !selection::range_in_bounds(range, rows, columns) {
             return;
         }

@@ -305,6 +305,18 @@ first set, a replaced text, and every update while nothing is kept) is the whole
 is converted as it is, footnotes too. A definition that arrives in a tail drops what was kept and has the whole
 text read from its start, in that update and the ones after it.
 
+A text read whole for its definitions keeps where each of its top-level blocks came from (`Edit`), so a text that
+replaces a part of it (an edit in a preview or an editor, not more text at its end) is read around what changed: the
+top-level blocks from the last paragraph and blank line before the first change to the first paragraph and blank line
+after the last one, parsed with the document's definitions after them, as a part a container cut apart is read. The
+blocks before and after are kept (shared, compared by pointer) when nothing they depend on changed: the region
+defines nothing, before or after the edit; its headings have the same texts, so the anchors after it stay; it
+refers to the same footnotes in the same order, so their numbers stay. Its anchors and footnote numbers continue
+those before it. Any of that not holding, an HTML block or a definition below the top level in the text, has the
+whole text read, as before. A 40 KB text whose one word changes reads a few hundred bytes plus its definitions;
+what is left grows with the document is the edit's copy of its block list and the scans that find the change
+(`performance.md` "`TextView` edits").
+
 So that the tail is not read first, only for its tree to be dropped, a tail with a line that looks like a
 definition is not read at all (`may_define`): outside fenced code, where a block can start (after a blank line,
 code, a heading or a rule, at an item's or an interrupting quote's start; a footnote's anywhere), a label and a
@@ -350,7 +362,7 @@ blocks are one blank row apart and nothing trails the last (`shown_before` skips
 rule); headings drop their `#` marks and take their level's color in bold,
 with a `─` rule under h1 only (`terminal_heading`); a quote is `▎` in the accent before muted text; code blocks and
 formulas are bands as wide as their longest line plus a Cell each side (`terminal_band`), a code block under its
-language label; an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
+language label (none with `codeBlockLanguageLabel` off, where the app names the language around the view); an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
 tint where the terminal draws no bands; tables fit the view by narrowing their widest column, never below
 `MIN_COLUMN` Cells (`fit_columns`, cached in one `computed` from the table's laid-out width, with cells and rules
 borrowing its column widths through `Memo::with`), their cells wrapping with the sides as tall as the row

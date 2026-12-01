@@ -128,11 +128,11 @@ pollster = "0.4"
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
-ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast", "zeroize"] }
-sha2 = "0.10"
-sha1 = "0.10"
-md-5 = "0.10"
-hmac = "0.12"
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+sha2 = "0.11"
+sha1 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
 crc32c = "0.6"
 # The image disk cache (`nsh_core::image::DiskCache`): HTTP dates and entry checksums.
 httpdate = "1"
@@ -214,6 +214,7 @@ windows = { version = "0.62", features = [
   "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
+  "Win32_System_Shutdown",
   "Win32_System_SystemInformation",
   "Win32_System_SystemServices",
   "Win32_System_Threading",
@@ -352,6 +353,7 @@ objc2-ui-kit = { version = "0.3.2", default-features = false, features = [
   "UIAction",
   "UIBezierPath",
   "UIButton",
+  "UIButtonConfiguration",
   "UIContextMenuConfiguration",
   "UIContextMenuInteraction",
   "UIMenu",
@@ -676,6 +678,46 @@ opt-level = 3
 [profile.dev.package.fdeflate]
 opt-level = 3
 
+# Code that runs on loads and one-off events, not every frame (highlighting
+# a code block, drawing an SVG, decoding an image, checking a signature, a TLS
+# handshake, parsing HTML, translating a shader): optimized for size
+# (docs/dev/performance.md, "Binary size"). Layout, text, the reactive core
+# and QuickJS stay at 3.
+[profile.release.package.syntect]
+opt-level = "s"
+[profile.release.package.two-face]
+opt-level = "s"
+[profile.release.package.resvg]
+opt-level = "s"
+[profile.release.package.usvg]
+opt-level = "s"
+[profile.release.package.tiny-skia]
+opt-level = "s"
+[profile.release.package.tiny-skia-path]
+opt-level = "s"
+[profile.release.package.image]
+opt-level = "s"
+[profile.release.package.zune-jpeg]
+opt-level = "s"
+[profile.release.package.zune-core]
+opt-level = "s"
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.fdeflate]
+opt-level = "s"
+[profile.release.package.ed25519-dalek]
+opt-level = "s"
+[profile.release.package.curve25519-dalek]
+opt-level = "s"
+[profile.release.package.rustls]
+opt-level = "s"
+[profile.release.package.html5ever]
+opt-level = "s"
+[profile.release.package.markup5ever]
+opt-level = "s"
+[profile.release.package.naga]
+opt-level = "s"
+
 # The web runtime (`nsh.wasm`): what pages download, so it is optimized for
 # size.
 [profile.web]
@@ -683,3 +725,38 @@ inherits = "release"
 opt-level = "z"
 strip = true
 panic = "abort"
+# The release profile's size-optimized packages above: as small as the rest.
+[profile.web.package.syntect]
+opt-level = "z"
+[profile.web.package.two-face]
+opt-level = "z"
+[profile.web.package.resvg]
+opt-level = "z"
+[profile.web.package.usvg]
+opt-level = "z"
+[profile.web.package.tiny-skia]
+opt-level = "z"
+[profile.web.package.tiny-skia-path]
+opt-level = "z"
+[profile.web.package.image]
+opt-level = "z"
+[profile.web.package.zune-jpeg]
+opt-level = "z"
+[profile.web.package.zune-core]
+opt-level = "z"
+[profile.web.package.png]
+opt-level = "z"
+[profile.web.package.fdeflate]
+opt-level = "z"
+[profile.web.package.ed25519-dalek]
+opt-level = "z"
+[profile.web.package.curve25519-dalek]
+opt-level = "z"
+[profile.web.package.rustls]
+opt-level = "z"
+[profile.web.package.html5ever]
+opt-level = "z"
+[profile.web.package.markup5ever]
+opt-level = "z"
+[profile.web.package.naga]
+opt-level = "z"

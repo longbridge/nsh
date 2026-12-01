@@ -4,6 +4,29 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 9 7950X, release, against
+`0a68d7456`): a Rust element's static styles lower once into the rules the core keeps by those styles
+(`Components::lowered`), but a style's hash took the value of only 9 of the 65 kinds (`PropertyValue::hash`): not
+lengths, font sizes, line heights or keywords. Elements whose styles differ only there, as a chart's bars or a table's
+measured columns do, all hashed alike, so each lookup compared the style with every one cached before it (up to
+4,096). Every kind now hashes its value: floats as `OrderedFloat`s, taffy's lengths by the bits they compare by, lists
+by their length. `bench_bars_of_their_own_widths` (`core/tests.rs`, the best of five mounts of `n` views each
+`w(px(1 + i))`, the first commit included):
+
+| Bars | Before | After |
+|---:|---:|---:|
+| 250 | 0.64 ms | 0.31 ms |
+| 1,000 | 6.5 ms | 1.4 ms |
+| 2,000 | 24.4 ms | 2.8 ms |
+| 4,000 | 96.3 ms | 5.8 ms |
+
+The table alone, 4,096 styles `w(px(i))` in an `FxHashMap` (the best of five): inserting them took 45.4 ms and now
+0.32 ms, looking each up 45.3 ms and now 0.04 ms; styles that differ in opacity, a value hashed before, take 0.33 /
+0.04 ms with both versions. `styles_that_differ_in_a_value_hash_apart` (`element/style.rs`) keeps lengths and
+keywords hashing apart. The counter control (eight presses of `+1`, fifteen alternating debug runs), whose TSX styles
+never reach the hash, keeps 9 commits, 148 ops, 128 mount items and 30 nodes; its summed commit times overlap (median
+1,806 / 1,892 µs, ranges 1,734–1,920 / 1,734–1,972 µs).
+
 Overlay watches compared in one pass (`core/overlay.rs`, 2026-11-29, Linux x86_64, Ryzen 9 7950X, against
 `7e3cf5479`): every commit tells which nodes start and stop listening for the overlays (`Core::rewatch`), and on a
 desktop that list holds the anchor of every hint in the view, one per link of a `TextView` or a `Link`. Each node of
@@ -110,6 +133,43 @@ commits between the two bases); every mount item is the same:
 
 `positions_are_looked_at_once_per_parent_as_rows_mount` keeps the siblings looked at in step with the rows (80,200 and
 1,280,800 for 400 and 1,600 rows before, sixteen times).
+
+RichEditor inline node views kept across edits (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`5e4d55ba8` and from the change, headless `nsh test examples/bench/RichEditorNodeViews.tsx --trace`, six presses of
+`id:edit`): a textblock's spans were one `dynamic`, so every edit in the block made all its inline leaves again, and
+each app (JS) node view's element with them, though no tag changed. The spans are now an `each` keyed by a leaf's order
+among the block's leaves and its node (text runs are still made again: they are runs of one native text), and a kept
+leaf reads its offset from its row, so `getPos` and the node selection follow the move.
+
+| Per edit (300 inline tags) | Before | After |
+|---|---:|---:|
+| Mount items | 2,104 (300 Create, 300 Delete, 300 Remove, 600 Insert, 602 Frame, 1 Text, 1 Overflow) | 304 (302 Frame, 1 Text, 1 Overflow) |
+| Commit (debug) | 150–223 ms | 23–26 ms |
+| Node views made | 300 | 0 |
+
+The release build of `b36c783` measured 2,104 items and 1.2 ms a commit (T-12373). The 302 frames that remain are
+needed: inserting a character before the tags moves every one of them along the line. The first commit keeps its
+5,167 items and 1,814 nodes. `typing_before_inline_node_views_makes_none_again` counts the views a `NodeView` makes
+while typing before 40 tags (none).
+
+RichEditor edits walk only the blocks they change (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`a6bfa86fb` (#3826) and from the change, headless `nsh test examples/bench/RichEditor.tsx --trace` with its paragraph
+count set to 250, 1,000 and 4,000, eight presses of `id:edit`, the last four): every document change walked the whole
+block tree again, rebuilding each block's position, the position index and every textblock's entry, and the window
+looked up every top-level block's frame several times. The walk now covers the top-level blocks between the unchanged
+ones at the document's start and end; those after the change move by the size it added, in the position list (now a
+sorted vector) and their position, text and atom entries. A change with a table, or the first document, still walks
+everything. The window looks each frame up once and finds the selection's block by binary search.
+
+| Per edit (debug) | 250 before | 250 after | 1,000 before | 1,000 after | 4,000 before | 4,000 after |
+|---|---:|---:|---:|---:|---:|---:|
+| Timers and tasks | 387–545 µs | 120–140 µs | 1,779–2,344 µs | 226–329 µs | 3,995–5,641 µs | 499–694 µs |
+| List JS (commit) | 30–41 µs | 29–35 µs | 307–433 µs | 91–124 µs | 660–881 µs | 191–248 µs |
+
+Mount items stay at 3 per edit. What still grows with the document is cheap per block: finding the unchanged ends
+(pointer comparisons), moving the blocks after the edit (two hash updates each) and the window's one frame lookup per
+top-level block. `an_edit_walks_the_blocks_it_changed` counts the blocks an edit walks (at most 3 for typing, splitting
+and deleting in 250, 1,000 and 4,000 blocks) and checks the tree against a full walk after each edit.
 
 A long RichEditor document with tables (2026-11-21, Linux x86_64, Intel Core Ultra 7 270K Plus, debug, against
 `ca7b8fba3`): every block reports its frame in a layout event of its own, and each event went through all of the
@@ -243,6 +303,24 @@ typeset nothing and mount the text once with the layout drawn, and arriving word
 either way (`fading_words_typeset_the_paragraph_only_for_new_words` keeps both). What grows with the paragraph is
 each arrival, fading or not: reading the Markdown again and one typesetting of the whole paragraph. Where a
 platform's cost of a fading frame grows with the paragraph, it is its drawing, not the engine.
+
+An edit of Markdown with link or footnote definitions (`text_view/markdown/incremental.rs`, 2026-12-01, Linux
+x86_64, Intel Core Ultra 7 270K Plus, release): a 40 KB document of sections that use `[docs]` and `[^a]`, with both
+definitions at its end, and four characters replaced near its start, middle and end. Before, any replacement in a
+text with definitions read the whole source again; now the reader keeps the source span of every top-level block,
+reads only the blocks around the change together with the document's definitions, and reuses the rest. It still
+reads the whole text when the change touches a definition, a heading's text or the order of footnote references.
+`cargo test --release -p nsh-base --lib bench_edit -- --ignored --nocapture`, mean ms of 30 runs:
+
+| Change | Whole source (before) | Around the change (after) |
+|---|---:|---:|
+| near the start | 7.29 | 0.13 |
+| in the middle | 7.17 | 0.17 |
+| near the end | 7.27 | 0.22 |
+
+The same 40 KB case in `examples/bench/MarkdownDefinitions.tsx` measured 6.7–8.5 ms a commit on macOS (nightly
+b36c783); the parse was most of it. `edits_of_texts_with_definitions` and `edits_parse_around_the_change` keep the
+blocks read in step with the change and the result equal to a whole read.
 
 Out-of-line rare attributes (`core/element/builder.rs`, 2026-11-18, macOS arm64, release `bench_components`
 and `size_of` on the same machine, `main` against the change): `Attrs` keeps its common
@@ -1069,7 +1147,9 @@ frame on macOS, mostly the Core Animation commit). The core now spreads them (`c
 - after each layout the waiting views that show (their frame meets the viewport of every scroll view and list around
   them) are made at once, down to their leaves; the rest come in later turns, nearest the viewport first, at most 32
   views or 4 ms a turn, and the engine asks for a display frame while some wait;
-- content culling's overscan keeps the same budget.
+- content culling's overscan keeps the same budget;
+- while the user scrolls, content culling and what counts as showing reach ahead the way the scroll moves, by its last
+  steps within a bound, so a fast scroll finds its content made (scrolls the core sends, and jumps, reach no further).
 
 Views not made yet are not in the platform's accessibility tree, as culled content is not: they are out of sight and
 come within a few frames. Selection and select-all read the core's nodes, not native views. Test drivers turn content
@@ -1708,3 +1788,43 @@ either way; paint and frame times are what it resolves.
 Every process runs in its own group and is killed with its descendants (SIGTERM, then SIGKILL) after each sample;
 timeouts, exits and leaked processes stay in the samples and the summary counts them apart. Tests:
 `python3 examples/gallery/tools/bench_test.py`. Compare optimizations with alternating A/B runs on the same machine.
+
+## macOS runtime size
+
+`nsh-macos-app`, stripped (`strip -o`), arm64. Measured on a Mac mini with the repo's release profile (fat LTO, one
+codegen unit) against `bcb84f154`, so before and after differ only by the change; the shipped runner is built
+differently (below). "Code" is `__text`, attributed by crate from `nm -n` sizes and `c++filt` (Rust v0 names).
+
+| Build | Before | After | Change | Code before → after |
+| --- | --- | --- | --- | --- |
+| Default features | 44.86 MB | 43.50 MB | −1.35 MB (−3.0%) | 32.78 → 31.48 MB |
+| `--no-default-features --features js,svg` | 25.38 MB | 24.59 MB | −0.79 MB (−3.1%) | 19.40 → 18.63 MB |
+
+Where the code went: `nsh_base` −553 KB and `nsh_core` −180 KB (one copy each of `Owner::run`, `create_root`,
+`batch` and `untracked` instead of one per closure); `naga` −206 KB, `usvg` −91 KB, `rustls` −79 KB, `tiny_skia`
+−42 KB and the image decoders −68 KB (`opt-level = "s"`); `curve25519_dalek` and its siblings exist once
+(ed25519-dalek 3 only).
+
+What is left, by crate, with default features: `nsh_core` 7.2 MB (`element` 4.5 MB: closures made per component and
+inlined into their reactive wrappers, `reactive::erased` ×1496 and `Compute::run` ×1084 about 1 MB each), `nsh_base`
+5.6 MB (`rich_editor` 1.8 MB, `editor` 0.7 MB, `text_view` 0.5 MB, `plot` 0.4 MB), `core`/`alloc`/`std`/`hashbrown`
+4.3 MB, the JS engine and its standard library 2.9 MB, `naga` and `wgpu` 1.6 MB. Outside `__text`: `__eh_frame`
+2.9 MB and `__gcc_except_tab` 1.5 MB (unwinding is kept: the JS bridge catches panics), `__const` 4.4 MB.
+
+The shipped runner differs from these builds: `cargo xtask dist` builds it without LTO and with 16 codegen units, so
+`nsh package` can link it again from its link kit with only what an app imports (#1644). The nightly `b36c783` runner
+is 53.72 MB (`__text` 37.5 MB, `__eh_frame` 4.8 MB): the fat-LTO build of a nearby commit (`bcb84f154`, above) is 8.9 MB smaller, but
+leaves no per-crate objects for the kit.
+
+That last part does not hold on macOS: the kit of a fat-LTO runner (one codegen unit) is the one object LTO makes, and
+ld64 drops a part an app does not import from it as from per-crate objects, since each function is an atom of its own
+(`.subsections_via_symbols`). `cargo xtask dist` now builds the macOS arm64 runner that way. Measured on a Mac mini
+against `ffedff7ab`, stripped: the runner with every part 53.33 → 43.54 MB (−18.4%), relinked with the core only (what
+`examples/counter` imports) 31.81 → 27.26 MB (−14.3%); the kit 187 → 75 MB; relinking takes about a second either way.
+The relinked fat-LTO runner starts and runs a packaged app. Linux and Windows still build theirs without LTO.
+
+`examples/counter`, packaged by the nightly `b36c783` CLI (`nsh package --target macos`, built from source with the
+features the app imports, no link kit installed): 31.05 MB stripped, `__text` 22.2 MB. The editor, plots, shaders and
+math are gone; `nsh_core` (5.7 MB), `nsh_base` (2.1 MB), the JS engine (2.4 MB) and fonts/shaping/SVG stay, and so do
+`html5ever` (0.14 MB) and `markdown` (0.17 MB), although `TextView` itself is not linked: they are not optional
+dependencies of `nsh-base`, and a path outside the gated parts still reaches them (not traced yet).

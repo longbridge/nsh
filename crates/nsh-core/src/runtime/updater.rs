@@ -136,6 +136,10 @@ pub(crate) struct UpdateProgress {
 #[derive(Debug, Clone, Default, JsObject)]
 #[non_exhaustive]
 pub(crate) struct UpdateCheckOptions {
+    /// The manifest to check, for an app built with
+    /// `"updater": { "source": "runtime" }`. HTTPS, or plain HTTP with
+    /// `"allowHttp": true`. Cannot be used with `channel`.
+    pub(crate) url: Option<String>,
     /// The name of a channel in `nsh.json`'s `"updater": { "channels" }`
     /// to check instead of the default source. Only names the package
     /// declares are accepted: the app's code chooses, the package says
@@ -263,20 +267,20 @@ pub(crate) struct Updater;
 impl Updater {
     /// Asks the source in `nsh.json`'s `"updater"` for a newer version:
     /// its `url` or `github`, or with `channel`, the manifest of that name
-    /// in its `"channels"`. Resolves with the update, or `null` when the
-    /// app is up to date, has no `"updater"`, or runs where apps do not
-    /// update (the web, a development run). Rejects when the package
-    /// declares no channel of that name, and when the source cannot be
-    /// reached or its manifest is not acceptable: a bad signature, another
-    /// app's id, a URL that is not HTTPS. `downloadUpdate`,
+    /// in its `"channels"`. With `url`, asks that manifest instead, if
+    /// the app opts in with `"updater": { "source": "runtime" }`.
+    /// Resolves with the update, or `null` when the app is up to date, has
+    /// no `"updater"`, or runs where apps do not update (the web or a
+    /// development run). Rejects when the source is unreachable, the
+    /// manifest has an invalid signature, or the options are unacceptable
+    /// (for example, passing both `url` and `channel`). `downloadUpdate`,
     /// `installAndRestart` and `installOnQuit` use what the last check
     /// found, whichever source.
     pub(crate) fn check_for_update(
         options: Option<UpdateCheckOptions>,
         sys: System,
     ) -> Later<Option<AppUpdate>> {
-        let options = options.unwrap_or_default();
-        Later::new(native::check(sys, options.channel, options.locale))
+        Later::new(native::check(sys, options.unwrap_or_default()))
     }
 
     /// Downloads the update the last `checkForUpdate` found and checks it
@@ -352,8 +356,9 @@ impl Updater {
     /// app's code: a signed package newer than the running build (the
     /// running package's, else the one the app shipped with) that this
     /// runtime runs. With `url`, asks that manifest instead, when the
-    /// package lets the app's code choose (`"packages": { "source":
-    /// "runtime" }`). Resolves with it, or `null` when there is none, the
+    /// app lets its code choose (`updater.source` or
+    /// `updater.packages.source` set to `"runtime"`). Resolves with it,
+    /// or `null` when there is none, the
     /// app trusts no package roots (`"updater": { "packages": { "roots" } }`)
     /// or runs where apps do not update (the web, a development run).
     /// Rejects as `checkForUpdate` does, and for a `url` the package does
@@ -514,8 +519,7 @@ mod native {
 
     pub(super) async fn check(
         sys: System,
-        channel: Option<String>,
-        locale: Option<String>,
+        options: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
         let found = sys.locals.get::<Found>();
         let _operation = begin(&found)?;
@@ -531,18 +535,17 @@ mod native {
                 return Ok(None);
             };
             let config = Config::parse(&bytes).map_err(|e| e.to_string())?;
-            if !config.has_source() && channel.is_none() {
-                return Err(
-                    "no update source: the app's nsh.json names no github or url, only \
-                            package feeds its code chooses (checkForPackage({ url }))"
-                        .to_owned(),
-                );
-            }
             // Only the source changes: the id, version and key are the
             // package's, and the installation is found by its own file.
-            let config = match &channel {
-                Some(name) => config.channel(name).map_err(|e| e.to_string())?,
-                None => config,
+            let config = match (options.url.as_deref(), options.channel.as_deref()) {
+                (Some(_), Some(_)) => return Err("checkForUpdate: pass either url or channel".into()),
+                (Some(url), None) => config.app_feed(url).map_err(|e| e.to_string())?,
+                (None, Some(name)) => config.channel(name).map_err(|e| e.to_string())?,
+                (None, None) if config.has_source() => config,
+                (None, None) => return Err(
+                    "no update source: set github or url in nsh.json, or pass url to checkForUpdate with updater.source set to \"runtime\""
+                        .into(),
+                ),
             };
             #[cfg(any(
                 all(target_os = "linux", not(target_env = "ohos")),
@@ -566,7 +569,8 @@ mod native {
             let running = worker.running_package();
             Ok(available.map(|mut available| {
                 let shell = package_covers(running.as_ref(), &available.version);
-                if let Some(notes) = localized(&*worker, &available.localized_notes, locale) {
+                if let Some(notes) = localized(&*worker, &available.localized_notes, options.locale)
+                {
                     available.notes = Some(notes);
                 }
                 (bytes, config, available, shell)
@@ -612,11 +616,13 @@ mod native {
                 available.sha256.is_some(),
             ) {
                 update.can_install = true;
-                // The same version again keeps its download; a newer one
-                // replaces it, so a restart always installs the latest.
+                // Rechecking the same asset keeps its download. A change
+                // of source must also replace the URLs used to fetch it.
                 let same = found.as_ref().is_some_and(|pending| {
                     pending.available.version == available.version
                         && pending.available.sha256 == available.sha256
+                        && pending.available.url == available.url
+                        && pending.available.delta == available.delta
                 });
                 if !same {
                     *found = Some(Rc::new(Pending {
@@ -1458,7 +1464,7 @@ mod native {
                 Some(url) => config.package_feed(url).map_err(|e| e.to_string())?,
                 None if !config.has_source() => {
                     return Err("checkForPackage: pass `url`: the app's nsh.json names no \
-                                source of its own (\"packages\": { \"source\": \"runtime\" })"
+                                default update source"
                         .to_owned());
                 }
                 None => config,
@@ -1821,7 +1827,13 @@ mod native {
                 tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
-                    .block_on(check(sys.clone(), channel.map(str::to_owned), None))
+                    .block_on(check(
+                        sys.clone(),
+                        UpdateCheckOptions {
+                            channel: channel.map(str::to_owned),
+                            ..Default::default()
+                        },
+                    ))
             };
             // The default source has nothing newer; the beta channel has.
             assert!(checked(None).unwrap().is_none());
@@ -1855,8 +1867,11 @@ mod native {
                     .unwrap()
                     .block_on(check(
                         sys.clone(),
-                        Some("beta".into()),
-                        locale.map(str::to_owned),
+                        UpdateCheckOptions {
+                            channel: Some("beta".into()),
+                            locale: locale.map(str::to_owned),
+                            url: None,
+                        },
                     ))
                     .unwrap()
                     .unwrap();
@@ -2561,6 +2576,58 @@ mod native {
         }
 
         #[test]
+        fn an_app_check_reads_the_feed_the_app_names_when_it_opts_in() {
+            let platform = nsh_updater::platform();
+            let mut host = ScriptedHost::new(b"", []);
+            host.package_config = Some(format!(
+                r#"{{"id":"dev.noop.app","version":"1.0.0","publicKey":"{PUBLIC}","source":"runtime","allowHttp":true}}"#
+            ).into_bytes());
+            host.package_manifest = Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "id": "dev.noop.app",
+                    "version": "1.0.1",
+                    "platforms": { (platform): { "url": "app.zip", "sha256": "ab" } },
+                }))
+                .unwrap(),
+            );
+            let host = Arc::new(host);
+            let sys = System::default().with_updater(Some(host.clone()));
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let feed = "http://10.0.0.2:8080/updates/latest.json";
+            let check_feed = |url: Option<&str>, channel: Option<&str>| {
+                rt.block_on(check(
+                    sys.clone(),
+                    UpdateCheckOptions {
+                        url: url.map(str::to_owned),
+                        channel: channel.map(str::to_owned),
+                        ..Default::default()
+                    },
+                ))
+            };
+            assert!(check_feed(None, None).is_err());
+            assert!(check_feed(Some(feed), Some("beta")).is_err());
+            assert!(check_feed(Some("https://user@updates.example/latest.json"), None).is_err());
+            assert!(host.urls.lock().unwrap().is_empty());
+
+            let update = check_feed(Some(feed), None).unwrap().unwrap();
+            assert_eq!(update.url, "http://10.0.0.2:8080/updates/app.zip");
+            let next = "https://updates.example/latest.json";
+            let update = check_feed(Some(next), None).unwrap().unwrap();
+            assert_eq!(update.url, "https://updates.example/app.zip");
+            assert_eq!(
+                *host.urls.lock().unwrap(),
+                [
+                    feed.to_owned(),
+                    format!("{feed}.sig"),
+                    next.to_owned(),
+                    format!("{next}.sig")
+                ]
+            );
+        }
+
+        #[test]
         fn a_package_check_reads_the_feed_the_app_names_when_it_opts_in() {
             let payload = b"signed-nshpkg-bytes";
             let manifest = serde_json::to_vec(&serde_json::json!({
@@ -2597,8 +2664,20 @@ mod native {
             ));
             let err = check_feed(&sys, None).unwrap_err();
             assert!(format!("{err:?}").contains("pass `url`"), "{err:?}");
-            let err = rt.block_on(check(sys.clone(), None, None)).unwrap_err();
+            let err = rt
+                .block_on(check(sys.clone(), UpdateCheckOptions::default()))
+                .unwrap_err();
             assert!(format!("{err:?}").contains("no update source"), "{err:?}");
+            let err = rt
+                .block_on(check(
+                    sys.clone(),
+                    UpdateCheckOptions {
+                        url: Some(feed.into()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap_err();
+            assert!(format!("{err:?}").contains("updater.source"), "{err:?}");
             assert!(runtime.urls.lock().unwrap().is_empty());
             assert_eq!(check_feed(&sys, Some(feed)).unwrap().unwrap().build, 2.0);
             rt.block_on(download_package(sys.clone(), None)).unwrap();
@@ -2760,8 +2839,7 @@ mod native {
 
     pub(super) async fn check(
         sys: System,
-        _: Option<String>,
-        _: Option<String>,
+        _: UpdateCheckOptions,
     ) -> Result<Option<AppUpdate>, JsError> {
         configured(&sys).await?;
         Ok(None)
@@ -2836,7 +2914,7 @@ mod native {
             // A development run or an app without `"updater"`: no update.
             for sys in [with(None), with(Some(Host(None)))] {
                 assert!(
-                    rt.block_on(check(sys.clone(), None, None))
+                    rt.block_on(check(sys.clone(), UpdateCheckOptions::default()))
                         .unwrap()
                         .is_none()
                 );
@@ -2848,7 +2926,9 @@ mod native {
             }
             // An app that ships a configuration hears why it cannot update.
             let sys = with(Some(Host(Some("{}"))));
-            let err = rt.block_on(check(sys.clone(), None, None)).unwrap_err();
+            let err = rt
+                .block_on(check(sys.clone(), UpdateCheckOptions::default()))
+                .unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));
             let err = rt.block_on(check_package(sys, None, None)).unwrap_err();
             assert_eq!(err.code(), Some(codes::UNAVAILABLE));

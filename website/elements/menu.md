@@ -309,6 +309,56 @@ fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElem
 A mark at the trailing edge goes in the content instead, styled with `group-checked:` classes under `group` on the
 item.
 
+## Destructive items
+
+An item that deletes, removes or stops something takes `destructive`. It has the attribute `data-destructive`, so its
+`data-destructive:` classes style it (the label in the theme's `destructive` color, a tinted highlight), and with
+`group` on the item its icon follows with `group-data-destructive:`. The look stays yours, as for every state; screen
+readers hear the item as any other, so its label says what it does ("Delete", not "OK").
+
+```tsx tabs
+import { Image, Text } from "nsh";
+import { MenuItem } from "nsh/base";
+import trash from "./icons/trash.svg"; // Lucide trash-2
+
+<MenuItem
+  destructive
+  onSelect={remove}
+  class="group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 data-destructive:text-destructive data-destructive:hover:bg-destructive/10 data-destructive:focus:bg-destructive/10"
+>
+  <Image src={trash} class="size-4 tint-muted-foreground group-data-destructive:tint-destructive" />
+  <Text>Delete</Text>
+</MenuItem>
+```
+
+```rust tabs
+use nsh_base::menu_item;
+use nsh_core::prelude::*;
+
+// Lucide trash-2, in the crate's assets/icons.
+const TRASH: ImageAsset = asset!("icons/trash.svg");
+
+fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .destructive(true)
+        .on_select(on_select)
+        .app_class(Some(SharedString::from(
+            "group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 \
+             data-destructive:text-destructive data-destructive:hover:bg-destructive/10 \
+             data-destructive:focus:bg-destructive/10",
+        )))
+        .child(
+            image(TRASH)
+                .size(px(16.0))
+                .app_class(Some(SharedString::from("tint-muted-foreground group-data-destructive:tint-destructive"))),
+        )
+        .child(text("Delete"))
+}
+```
+
+Put a destructive item last, after a separator, so it is not chosen on the way to another. For the system's menus,
+`MenuButtonItem` has its own `destructive` (see MenuButton below).
+
 ## Entrance and exit
 
 The popup comes and goes with your transitions, as a [Popover](./popover.md#entrance-and-exit)'s:
@@ -576,6 +626,7 @@ iOS only.
 |---|---|---|---|---|
 | `disabled` | `.disabled(..)` | `boolean` | `false` | Not chosen; `disabled:` styles apply. |
 | `checked` | `.checked(..)` | `boolean` | none | Checked or not, which makes it a checkable item; owned by the app. |
+| `destructive` | `.destructive(..)` | `boolean` | `false` | A destructive action: `data-destructive:` classes apply ([Destructive items](#destructive-items)). |
 | `checkedStyle` | `.checked_style(..)` | `StyleProp<ViewStyle>` | none | Its style while checked, as `checked:` classes. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"menuitemcheckbox"` with `checked`, else `"menuitem"` | What it is for screen readers; `"menuitemradio"` for one choice of a group. |
 | `indicatorClass`, `indicatorStyle` | `.indicator_class(..)`, `.indicator_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The indicator, the part before its content; its `checked:` and `disabled:` classes follow the item. |
@@ -583,7 +634,7 @@ iOS only.
 | `closeOnSelect` | `.close_on_select(..)` | `boolean` | `true` | Choosing it closes the menu. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say, when the content is not enough. |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | none | More about it than its name, which screen readers read after it: what a choice does. |
-| `children`, `class`, `style` | `.child(..)`, style methods | | none | Its content and look, with `hover:`, `active:` and `checked:` states. |
+| `children`, `class`, `style` | `.child(..)`, style methods | | none | Its content and look, with `hover:`, `active:`, `checked:` and `data-destructive:` states. |
 
 ### Submenu
 

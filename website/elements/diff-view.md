@@ -162,6 +162,18 @@ changed character in a sentence marks only itself. A line that changed almost en
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
 ```
 
+## Ignoring whitespace
+
+`ignoreWhitespace` compares lines with their whitespace removed, so a line that changed only in spaces, tabs or
+indentation is unchanged, as `git diff -w` and code review tools' "Hide whitespace" do. The lines show as they are,
+and a whitespace-only change reads as context. Line breaks are not whitespace here: a missing final line break is
+still a change. A patch's hunks are compared the same way; a hunk that changes only whitespace keeps its header and
+lines and counts no change.
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
+```
+
 ## Collapsed lines
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
@@ -546,6 +558,7 @@ and the rows and sides grow with it.
 | `newValue` | `.new_value(..)` | `string` | | The new text. |
 | `patch` | `.patch(..)` | `string` | | A unified diff of one file or several, shown when `oldValue` and `newValue` are not set. |
 | `language` | `.language(..)` | `string` | plain text (a patch: each file's) | A language's name, alias, extension or file name. |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | Lines that differ only in whitespace are unchanged. |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | Side by side or one column. |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | What is highlighted within changed lines. |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | How changed lines are marked beside their numbers. |

@@ -144,6 +144,13 @@ timestamp (`codesign --options runtime --timestamp`), ready to notarize and dist
 with `codesign --verify --deep --strict`. `--run` opens the app after packaging it. See
 [Packaging: macOS](./packaging.md#macos).
 
+A TSX app's executable has only the parts of `nsh/base` the app imports. On Apple silicon, `nsh package` links nsh's
+release runner again from its prebuilt objects (`runtime/macos/nsh-macos-app.link/`) and leaves out the other parts.
+This needs neither Rust nor Xcode: the linker is the `macos-linker` [component](./installation.md#components), which
+the first package downloads, and the system libraries are linked against stubs in the same folder. If the link fails,
+the app gets the prebuilt runner, with every part. Universal and Intel (`--arch x86_64`) packages always get the
+prebuilt runner.
+
 The app logs its warnings, its errors and its `console.log` and `console.info` lines to the unified log, with its id
 as the subsystem: Console shows them, and so does `log stream --predicate 'subsystem == "com.example.notes"'`. Its
 standard error gets them too: the terminal it was started from (`.nsh/out/<Name>.app/Contents/MacOS/<Name>`) or a file
@@ -255,8 +262,9 @@ view.load(Bundle::source(code).into());
 (`AssetBase::Directory` or `AssetBase::Http`). Bytecode bundles (`bundle.nshc`) load with
 `unsafe { Bundle::bytecode(bytes) }`: bytecode is trusted input, so only load it from your own app's files.
 For an app that is only an NSH app, `run_app(source, options)` (`AppSource::Rust(root)` or `AppSource::Bundle(bundle)`) opens one `AppView` in a window with a standard menu
-(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close), which the app can replace with
-`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), and runs until the window closes.
+(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close). The app adds its own menus with
+`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), which keeps these standard menus
+around them, and runs until the window closes.
 By default, closing the window or choosing Quit stops the engine and returns from `run_app`;
 the caller can then finish cleanup or restart its executable.
 
@@ -337,7 +345,7 @@ The environment is a desktop's: the safe area and the keyboard height are 0, `id
 (`platform.idiom` is `"desktop"`), `os_version()` (`platform.version`) is the macOS version, and dark mode follows the system's appearance live. See
 [Device and environment](./device-and-environment.md).
 
-Input is a desktop's: the mouse, the trackpad (scrolling with momentum, stretching past the edges and springing back as in AppKit's scroll views, pinch and rotation) and the keyboard.
+Input is a desktop's: the mouse, the trackpad (scrolling, a flick's glide, stretching past the edges and springing back, all as in AppKit's scroll views; pinch and rotation) and the keyboard.
 During a drag handled by a JS responder, a view under the pointer with `cursor: "grabbing"` can show the
 closed hand while the button is held. When the drag ends and that view is removed, the cursor refreshes
 for what is underneath.
@@ -400,12 +408,11 @@ Not supported, or different:
   compositor effects: the test agent's composited screenshots show them, but its in-process fallback cannot.
   A `behindWindow` material shows the desktop only through a see-through window, requested by window attributes
   or a custom host's `AppOptions::transparent`; the view's blending never enables transparency itself.
-- **Inputs**: content types and autofill, keyboard types, autocapitalization, letter spacing; input accessory views
-  are never shown (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
+- **Inputs**: content types and autofill, keyboard types, autocapitalization; input accessory views are never shown
+  (there is no software keyboard) and `keyboardShouldPersistTaps` is ignored.
 - **`WebView`'s `scrollable={false}`** keeps the mouse wheel and the trackpad from scrolling the page: they scroll
   the app's scroll views around it, as on iOS. The page still scrolls with its keyboard (Space, the arrows) and its own
   scripts, and trackpad swipes between its pages (`allowsBackForwardNavigationGestures`) stop as well.
-- **Accessibility**: custom `accessibilityActions`.
 - **The status bar** and **haptics** (no desktop equivalent).
 
 ## See also

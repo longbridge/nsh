@@ -488,7 +488,8 @@ its selection with the arrow keys) sets `focusable` and binds its keys while foc
 opens a page.
 
 A ref's `focus()` moves the keyboard focus to a stop as Tab does (its focus styles show and `onFocus` fires), say to
-give it back to the trigger of a popup that closed, and `blur()` takes it off.
+give it back to the trigger of a popup that closed, and `blur()` takes it off. A view that does not have the focus
+keeps it where it is on `blur()`: an input editing elsewhere goes on editing. `Keyboard.dismiss()` ends any editing.
 
 A view around the focus styles itself with `focus-within:` (`focusWithinStyle`, `.focus_within(..)`) while the focus
 is on it or on any view inside it: a field's frame around the input that edits, a toolbar while one of its buttons has
@@ -498,7 +499,7 @@ its ref's `on_focus_in(..)` and `on_focus_out(..)`: moving between views inside 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). |
+| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). On a component (`<Button focusable={false}>`, `button().focusable(false)`) it goes on the view the component draws as its root. |
 | `onFocus` | `.on_focus(..)` | `() => void` | | Tab (or `focus()`) gave the view the keyboard focus. |
 | `onBlur` | `.on_blur(..)` | `() => void` | | The keyboard focus left the view. |
 | `onKeyDown` / `onKeyUp` | `.on_key_down(..)` / `.on_key_up(..)` | `(e: KeyEvent) => void` | | A hardware key went down on the focused view or inside it / came up on it. `KeyEvent` is `{ key, code, modifiers, repeat, defaultPrevented }`; one event bubbles to the enabled listening ancestors within the native window ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). |

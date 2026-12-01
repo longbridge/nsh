@@ -2129,7 +2129,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -2164,7 +2164,7 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -2202,7 +2202,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -2259,7 +2259,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -2295,7 +2295,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
@@ -2829,6 +2829,72 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `Intl.ListFormat` joins a list by its count with the language's
+    /// conjunction, disjunction or unit pattern, and reports the type and
+    /// style it resolved.
+    #[test]
+    fn formats_lists() {
+        let host = Host::new().unwrap();
+        let mut languages = serde_json::Map::new();
+        for lang in ["de", "ja", "tr"] {
+            let data = nsh_i18n::language_data(lang).unwrap();
+            languages.insert(lang.into(), serde_json::from_str(data).unwrap());
+        }
+        host.cx
+            .with(|cx| crate::web::add_languages(cx.as_raw().as_ptr(), languages));
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const en = (options) => new Intl.ListFormat("en", options);
+            report(JSON.stringify(en().format([])));
+            report(en().format(["apples"]));
+            report(en().format(["apples", "oranges"]));
+            report(en().format(["apples", "oranges", "pears"]));
+            report([
+              en({{ type: "conjunction", style: "long" }}),
+              en({{ type: "conjunction", style: "short" }}),
+              en({{ type: "conjunction", style: "narrow" }}),
+              en({{ type: "disjunction", style: "long" }}),
+              en({{ type: "disjunction", style: "short" }}),
+              en({{ type: "disjunction", style: "narrow" }}),
+              en({{ type: "unit", style: "long" }}),
+              en({{ type: "unit", style: "short" }}),
+              en({{ type: "unit", style: "narrow" }}),
+            ].map((f, i) => f.format(i < 6 ? ["apples", "oranges", "pears"] : ["10", "m", "s"])).join(" | "));
+            report(new Intl.ListFormat("tr").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("de").format(["Ali", "Ayşe", "Mehmet"]));
+            report(new Intl.ListFormat("ja").format(["Ali", "Ayşe", "Mehmet"]));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "disjunction" }}).formatToParts(["tea", "coffee"])));
+            report(JSON.stringify(new Intl.ListFormat("en", {{ type: "unit", style: "narrow" }}).formatToParts(["10", "m", "s"])));
+            try {{ en().format(["a", 1]); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ type: "and" }}); }} catch (e) {{ report(e.name); }}
+            try {{ en({{ style: "wide" }}); }} catch (e) {{ report(e.name); }}
+            report(JSON.stringify(new Intl.ListFormat("tr", {{ type: "disjunction", style: "short" }}).resolvedOptions()));
+            report(new Intl.ListFormat("xx").resolvedOptions().locale);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                r#""""#,
+                "apples",
+                "apples and oranges",
+                "apples, oranges, and pears",
+                "apples, oranges, and pears | apples, oranges, & pears | apples, oranges, pears | apples, oranges, or pears | apples, oranges, or pears | apples, oranges, or pears | 10, m, s | 10, m, s | 10 m s",
+                "Ali, Ayşe ve Mehmet",
+                "Ali, Ayşe und Mehmet",
+                "Ali、Ayşe、Mehmet",
+                r#"[{"type":"element","value":"tea"},{"type":"literal","value":" or "},{"type":"element","value":"coffee"}]"#,
+                r#"[{"type":"element","value":"10"},{"type":"literal","value":" "},{"type":"element","value":"m"},{"type":"literal","value":" "},{"type":"element","value":"s"}]"#,
+                "TypeError",
+                "RangeError",
+                "RangeError",
+                r#"{"locale":"tr","type":"disjunction","style":"short"}"#,
+                "en-US",
+            ]
+        );
+    }
+
     /// A named zone the app ships (nsh.json `timeZones`, packed into the
     /// bundle's `i18n` by `nsh-i18n`) formats at its offset at each
     /// instant: across daylight saving time in New York, at half an hour
@@ -2895,6 +2961,124 @@ const report = (v) => text(String(v));
                 "12:00:00 PM",
                 "12:00:00 PM EDT",
                 "19:00:00 GMT-5",
+                "RangeError",
+            ]
+        );
+    }
+
+    /// A host with `zones` shipped and `time(zone, name)` formatting an
+    /// hour and minute in `en`.
+    fn host_with_zones(zones: &[&str]) -> Host {
+        let host = Host::new().unwrap();
+        let zones = zones
+            .iter()
+            .map(|zone| (*zone).to_owned())
+            .collect::<Vec<_>>();
+        let bundle =
+            nsh_i18n::bundle_json(&Default::default(), None, &zones, |w| panic!("{w}")).unwrap();
+        host.eval_source(&format!(
+            r#"{REPORT}
+            import {{ i18n }} from "nsh:rt";
+            i18n({bundle:?});
+            globalThis.time = (timeZone, timeZoneName) => new Intl.DateTimeFormat("en", {{
+              timeZone, timeZoneName, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+            }});
+            "#
+        ))
+        .unwrap();
+        host
+    }
+
+    /// `timeZoneName: "long"` writes the English long name for a North
+    /// American zone by the instant's daylight saving time.
+    #[test]
+    fn long_zone_names_follow_daylight_saving_time() {
+        let host = host_with_zones(&["America/New_York"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "long").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "long").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("America/New_York", "long").resolvedOptions().timeZoneName);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "12:00 Eastern Standard Time",
+                "12:00 Eastern Daylight Time",
+                "long",
+            ]
+        );
+    }
+
+    /// A zone without a bundled long name writes its long offset, and the
+    /// offset forms ignore the abbreviation.
+    #[test]
+    fn long_zone_names_fall_back_to_the_long_offset() {
+        let host = host_with_zones(&["Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("Asia/Kolkata", "long").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "longOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            report(time("Asia/Kolkata", "shortOffset").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["05:30 GMT+05:30", "05:30 GMT+05:30", "05:30 GMT+5:30",]
+        );
+    }
+
+    /// `timeZoneName: "short"` writes what it did before long names.
+    #[test]
+    fn short_zone_names_are_unchanged() {
+        let host = host_with_zones(&["America/New_York", "Asia/Kolkata"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(time("America/New_York", "short").format(Date.UTC(2026, 0, 15, 17, 0)));
+            report(time("America/New_York", "short").format(Date.UTC(2026, 6, 15, 16, 0)));
+            report(time("Asia/Kolkata", "short").format(Date.UTC(2026, 0, 15, 0, 0)));
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            ["12:00 EST", "12:00 EDT", "05:30 GMT+5:30"]
+        );
+    }
+
+    /// `Intl.supportedValuesOf("timeZone")` lists the shipped zones,
+    /// sorted, as a new array.
+    #[test]
+    fn supported_values_of_lists_the_shipped_zones_sorted() {
+        let host = host_with_zones(&[
+            "America/New_York",
+            "Asia/Kolkata",
+            "Australia/Lord_Howe",
+            "Europe/Istanbul",
+        ]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const list = Intl.supportedValuesOf("timeZone");
+            report(list.join(","));
+            report([list.includes("America/New_York"), list.includes("Europe/Istanbul")].join());
+            report([...list].sort().join(",") === list.join(","));
+            report(list.length);
+            report(Intl.supportedValuesOf("timeZone") !== list);
+            try {{ Intl.supportedValuesOf("calendar"); }} catch (e) {{ report(e.name); }}
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "America/New_York,Asia/Kolkata,Australia/Lord_Howe,Europe/Istanbul",
+                "true,true",
+                "true",
+                "4",
+                "true",
                 "RangeError",
             ]
         );

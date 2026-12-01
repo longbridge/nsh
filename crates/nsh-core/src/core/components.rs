@@ -227,6 +227,9 @@ pub(super) struct Instance {
     root: Option<Expanded>,
     /// The host's JS children, in order.
     pub(super) js_children: Vec<NodeId>,
+    /// Those of `js_children` that are text (a string, a `Text`), which
+    /// `children_each` tells its wrappers ([`Child::is_text`]).
+    js_texts: FxHashSet<NodeId>,
     pub(super) children_at: Placement,
     /// Lazy children (`#[prop(lazy)]`): whether JS was told to make them.
     children_wanted: bool,
@@ -250,8 +253,9 @@ pub(super) struct Instance {
     /// a record is large, and a map's free slots are as large as its
     /// entries.
     pub(super) bound: FxHashMap<NodeId, Box<super::views::BoundNode>>,
-    /// In a view placing its JS children one by one: them, as a signal.
-    pub(super) js_kids: Option<crate::element::Signal<Vec<NodeId>>>,
+    /// In a view placing its JS children one by one: them, each with
+    /// whether it is text, as a signal.
+    pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, bool)>>>,
     /// A cell of a view's list: the owner of the row it shows.
     cell_owner: Option<crate::element::Owner>,
     /// ... and the index its content reads (its [`Position`]): a cell
@@ -285,24 +289,109 @@ pub(super) struct Instance {
     given_changed: bool,
     /// The insets its root's node has (its own, or given it).
     pub(super) root_insets_applied: (Option<crate::EdgeInsets>, Option<crate::EdgeInsets>),
-    /// The test id its root's node has (its own, or given it).
-    pub(super) root_test_id_applied: Option<Arc<str>>,
+    /// The host attributes its root's node was given over its own
+    /// ([`RootContext::host`]).
+    pub(super) root_host_applied: Vec<Prop>,
+    /// The host attributes JS sets on its host ([`js_host_attribute`]):
+    /// its root's node takes them over its own and over what views give
+    /// it, as the outermost.
+    pub(super) js_host: Vec<Prop>,
 }
 
-/// The test id among `attrs`' props.
-pub(super) fn test_id_of(attrs: &Attrs) -> Option<Arc<str>> {
-    attrs.props.iter().find_map(|p| match p {
-        Prop::TestId(id) => id.clone(),
+/// Whether `prop`, set by JS on a component's host, is a host attribute its
+/// root's node takes over its own ([`RootContext::host`]): its test id,
+/// tooltip, focus stop and what assistive technologies read of it but its
+/// role and state, which say what the component is and stay its root's.
+pub(super) fn js_host_attribute(prop: &Prop) -> bool {
+    use crate::AccessibilityProp as A;
+    match prop {
+        Prop::TestId(_) | Prop::Tooltip(_) | Prop::Focusable(_) => true,
+        Prop::Accessibility(a) => !matches!(a, A::Role(_) | A::State(_) | A::Orientation(_)),
+        _ => false,
+    }
+}
+
+/// Adds the host attributes of a nested component's root that `given` (a
+/// component element's attributes) sets to `host`, over the ones of the
+/// same kind there: its test id, tooltip, focus stop and the screen
+/// readers' label, description, value, actions (added up), active
+/// descendant and controlled element ([`crate::element::ComponentElement`]).
+/// A `None` among them is none given: the root keeps its own.
+pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
+    use crate::AccessibilityProp as A;
+    for prop in &given.props {
+        if matches!(
+            prop,
+            Prop::TestId(Some(_))
+                | Prop::Tooltip(_)
+                | Prop::Focusable(_)
+                | Prop::Accessibility(
+                    A::Actions(_) | A::ActiveDescendant(Some(_)) | A::Controls(Some(_))
+                )
+        ) {
+            give_host(host, prop.clone());
+        }
+    }
+    if let Some(label) = &given.label {
+        give_host(host, Prop::Accessibility(A::Label(Some(label.to_arc()))));
+    }
+    if let Some(rare) = &given.rare {
+        if let Some(description) = &rare.description {
+            give_host(
+                host,
+                Prop::Accessibility(A::Description(Some(description.to_arc()))),
+            );
+        }
+        if let Some(value) = &rare.value {
+            give_host(host, Prop::Accessibility(A::Value(Some(value.clone()))));
+        }
+    }
+}
+
+/// Sets host attribute `prop` among `props`: over the one of its kind, or
+/// for accessibility actions after the ones there, replacing those of the
+/// same names.
+fn give_host(props: &mut Vec<Prop>, prop: Prop) {
+    use crate::AccessibilityProp as A;
+    let Prop::Accessibility(A::Actions(given)) = prop else {
+        return crate::element::host::set_in(props, prop);
+    };
+    let own = props.iter_mut().find_map(|p| match p {
+        Prop::Accessibility(A::Actions(own)) => Some(own),
         _ => None,
-    })
+    });
+    let Some(own) = own else {
+        return props.push(Prop::Accessibility(A::Actions(given)));
+    };
+    for action in given {
+        match own.iter_mut().find(|a| a.name == action.name) {
+            Some(same) => *same = action,
+            None => own.push(action),
+        }
+    }
 }
 
-/// `attrs` with the test id `id` in place of its own (`None`: none), as its
-/// node has it.
-pub(super) fn with_test_id(mut attrs: Attrs, id: &Option<Arc<str>>) -> Attrs {
-    attrs.props.retain(|p| !matches!(p, Prop::TestId(_)));
-    if let Some(id) = id {
-        attrs.props.push(Prop::TestId(Some(id.clone())));
+/// `attrs` (a root's own) with the host attributes `host` given it
+/// ([`given_host`]), as its node has them.
+pub(super) fn with_host(mut attrs: Attrs, host: &[Prop]) -> Attrs {
+    use crate::AccessibilityProp as A;
+    for prop in host {
+        match prop {
+            Prop::Accessibility(A::Label(label)) => {
+                attrs.label = label.clone().map(SharedString::from);
+            }
+            Prop::Accessibility(A::Description(description)) => {
+                attrs.rare_mut().description = description.clone().map(SharedString::from);
+            }
+            Prop::Accessibility(A::Value(value)) => attrs.rare_mut().value = value.clone(),
+            Prop::Accessibility(A::Hint(hint)) => {
+                attrs.rare_mut().hint = hint.clone().map(SharedString::from);
+            }
+            Prop::Accessibility(A::Accessible(accessible)) => {
+                attrs.rare_mut().accessible = *accessible;
+            }
+            prop => give_host(&mut attrs.props, prop.clone()),
+        }
     }
     attrs
 }
@@ -326,8 +415,9 @@ pub(super) struct RootContext {
     /// The insets given it (the outer wins).
     inset_padding: Option<crate::EdgeInsets>,
     inset_margin: Option<crate::EdgeInsets>,
-    /// The test id given it (the outer wins), over the root's own.
-    test_id: Option<Arc<str>>,
+    /// The host attributes given it ([`given_host`]: the outer wins, JS's
+    /// on the top host the outermost), over the root's own.
+    pub(super) host: Vec<Prop>,
     /// Whether any view gives it anything besides styles.
     given: bool,
 }
@@ -341,10 +431,7 @@ impl RootContext {
         if let Some(insets) = self.inset_margin {
             attrs.rare_mut().inset_margin = Some(insets);
         }
-        if let Some(id) = &self.test_id {
-            crate::element::host::set_in(&mut attrs.props, Prop::TestId(Some(id.clone())));
-        }
-        attrs
+        with_host(attrs, &self.host)
     }
 }
 
@@ -394,6 +481,7 @@ impl Instance {
             given_events: EventMask::default(),
             root: None,
             js_children,
+            js_texts: FxHashSet::default(),
             children_at: Placement::None,
             children_wanted: false,
             slots: Vec::new(),
@@ -416,8 +504,36 @@ impl Instance {
             given: None,
             given_changed: false,
             root_insets_applied: (None, None),
-            root_test_id_applied: None,
+            root_host_applied: Vec::new(),
+            js_host: Vec::new(),
         }
+    }
+
+    /// Its JS children changed: the view placing them one by one follows.
+    fn js_children_changed(&self) {
+        if let Some(children) = self.js_kids {
+            // A nested component's view goes with the run that made it,
+            // which can go in this commit before the region holding the
+            // component is reconciled and releases it: a region in the
+            // component's content and the list row it is in changed
+            // together. Its content still leaves it, but its view, and so
+            // what read the signal, is gone.
+            children.try_set(self.js_kids());
+        }
+    }
+
+    /// Its JS children, each with whether it is text.
+    fn js_kids(&self) -> Vec<(NodeId, bool)> {
+        self.js_children
+            .iter()
+            .map(|&c| (c, self.js_texts.contains(&c)))
+            .collect()
+    }
+
+    /// Node `child` left its JS children.
+    fn forget_js_child(&mut self, child: NodeId) {
+        self.js_children.retain(|&c| c != child);
+        self.js_texts.remove(&child);
     }
 }
 
@@ -444,6 +560,9 @@ pub(super) enum Part {
     Fill(&'static str),
     /// Where this view places what fills its slot (no node of its own).
     Filled(&'static str),
+    /// The tooltip this view gives a nested component's root (no node of
+    /// its own: its child is the element, which that root's node shows).
+    Tooltip,
 }
 
 /// A node's app classes ([`Components::app_classes`]): its own rules, the
@@ -2147,18 +2266,20 @@ impl<M: TextEngine> Core<M> {
                 // until a use needs one: the view places it, so it does.
                 let run = self.runs.contains_key(&child);
                 self.materialize_run(child)?;
-                self.key(child)?;
+                let key = self.key(child)?;
+                let is_text = matches!(self.nodes[key as usize].kind, Kind::Text | Kind::RawText);
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let moved = inst.js_children.contains(&child);
-                inst.js_children.retain(|&c| c != child);
+                inst.forget_js_child(child);
                 let at = before.and_then(|b| inst.js_children.iter().position(|&c| c == b));
                 inst.js_children
                     .insert(at.unwrap_or(inst.js_children.len()), child);
-                let place = inst.children_at;
-                if let Some(children) = inst.js_kids {
-                    children.set(inst.js_children.clone());
+                if is_text {
+                    inst.js_texts.insert(child);
                 }
+                let place = inst.children_at;
+                inst.js_children_changed();
                 if was_empty || place == Placement::Each {
                     self.components.mark(parent);
                 }
@@ -2200,15 +2321,44 @@ impl<M: TextEngine> Core<M> {
             }
             Op::Remove { parent, child } if self.is_host(parent) => {
                 let inst = self.components.instances.get_mut(&parent).expect("host");
-                inst.js_children.retain(|&c| c != child);
-                if let Some(children) = inst.js_kids {
-                    children.set(inst.js_children.clone());
-                }
+                inst.forget_js_child(child);
+                inst.js_children_changed();
                 let place = inst.children_at;
                 if inst.js_children.is_empty() || place == Placement::Each {
                     self.components.mark(parent);
                 }
                 self.unplace(place, child);
+                Ok(None)
+            }
+            // A host attribute: its root's node takes it over its own.
+            Op::SetProp { id, prop }
+                if js_host_attribute(&prop)
+                    && self
+                        .components
+                        .instances
+                        .get(&id)
+                        .is_some_and(|i| matches!(i.inner, Inner::Component(_))) =>
+            {
+                let inst = self.components.instances.get_mut(&id).expect("host");
+                let before = inst.js_host.len();
+                // Cleared (set to its default): none given, the root's own
+                // come back.
+                if crate::element::host::reset(&prop).as_ref() == Some(&prop) {
+                    inst.js_host
+                        .retain(|p| !crate::element::host::same_kind(p, &prop));
+                    if inst.js_host.len() == before {
+                        return Ok(None);
+                    }
+                } else if inst.js_host.contains(&prop) {
+                    return Ok(None);
+                } else {
+                    crate::element::host::set_in(&mut inst.js_host, prop);
+                }
+                // Before its view is made, its first render takes them.
+                if inst.root.is_some() {
+                    inst.given_changed = true;
+                    self.components.mark(id);
+                }
                 Ok(None)
             }
             Op::SetProp {
@@ -2901,13 +3051,17 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             inst.root_insets_applied = insets;
-            let test_id = cx.test_id.clone().or_else(|| test_id_of(&attrs));
-            if test_id != inst.root_test_id_applied {
-                let _ = self.apply_op(Op::SetProp {
-                    id: host,
-                    prop: Prop::TestId(test_id.clone()),
-                });
-                inst.root_test_id_applied = test_id;
+            if cx.host != inst.root_host_applied {
+                // As the root's own go: combined with a slot's where its
+                // node takes one's props.
+                let mut attrs = attrs;
+                attrs.set_insets(insets);
+                let old = with_host(attrs.clone(), &inst.root_host_applied);
+                let new = with_host(attrs, &cx.host);
+                if !self.apply_target_attrs(host, &new, &old, app) {
+                    self.apply_attrs_over(host, &new, &old, app);
+                }
+                inst.root_host_applied = cx.host;
             }
         }
     }
@@ -3424,12 +3578,12 @@ impl<M: TextEngine> Core<M> {
         // As it was applied: with the insets its node got.
         let mut old_over = old_attrs.clone();
         old_over.set_insets(inst.root_insets_applied);
-        let old_over = with_test_id(old_over, &inst.root_test_id_applied);
+        let old_over = with_host(old_over, &inst.root_host_applied);
         if !self.apply_target_attrs(host, &attrs, &old_over, app) {
             self.apply_attrs_over(host, &attrs, &old_over, app);
         }
         inst.root_insets_applied = attrs.insets();
-        inst.root_test_id_applied = test_id_of(&attrs);
+        inst.root_host_applied = cx.host.clone();
         // Given an inline style or animated values while its own did not
         // change: they go now.
         let given_changed = std::mem::take(&mut inst.given_changed) || first;
@@ -3570,10 +3724,11 @@ impl<M: TextEngine> Core<M> {
             given_events: inst.given_events,
             inset_padding: None,
             inset_margin: None,
-            test_id: None,
+            host: Vec::new(),
             given: false,
         };
         if inst.above.is_none() && inst.given.is_none() {
+            cx.host.clone_from(&inst.js_host);
             return cx;
         }
         cx.combined = true;
@@ -3588,7 +3743,7 @@ impl<M: TextEngine> Core<M> {
                 cx.inset_padding = r.inset_padding.or(cx.inset_padding);
                 cx.inset_margin = r.inset_margin.or(cx.inset_margin);
             }
-            cx.test_id = test_id_of(given).or(cx.test_id.take());
+            given_host(given, &mut cx.host);
         };
         if let Some(given) = &inst.given {
             take(&mut cx, given);
@@ -3600,6 +3755,8 @@ impl<M: TextEngine> Core<M> {
             cx.user = self.merge_user(cx.user.take(), Some(given));
         }
         let mut app = inst.app_style.clone();
+        // JS's on the top host.
+        let mut js_host = None;
         let mut at = inst.above;
         while let Some(id) = at {
             let Some(above) = self.components.instances.get(&id) else {
@@ -3607,6 +3764,7 @@ impl<M: TextEngine> Core<M> {
             };
             let (outer, given) = (above.user.clone(), above.given.clone());
             app = above.app_style.clone();
+            js_host = Some(above.js_host.clone());
             cx.js = Some(above.js_events);
             cx.given_events = cx.given_events | above.given_events;
             at = above.above;
@@ -3618,6 +3776,9 @@ impl<M: TextEngine> Core<M> {
                 let given = self.app_class_list(&class);
                 cx.user = self.merge_user(cx.user.take(), Some(given));
             }
+        }
+        for prop in js_host.as_ref().unwrap_or(&inst.js_host) {
+            give_host(&mut cx.host, prop.clone());
         }
         if let Some(app) = &app {
             decls.extend(app.decls().iter().cloned());
@@ -4154,22 +4315,24 @@ impl<M: TextEngine> Core<M> {
                 }
                 inst.children_at = Placement::Each;
                 {
-                    let children = *inst.js_kids.get_or_insert_with(|| {
-                        crate::element::signal_with(
-                            inst.js_children.clone(),
+                    let children = match inst.js_kids {
+                        Some(children) => children,
+                        None => *inst.js_kids.insert(crate::element::signal_with(
+                            inst.js_kids(),
                             crate::element::SignalEquals::Never,
-                        )
-                    });
+                        )),
+                    };
                     // A wrapper per child, kept while the child stays; its
                     // position follows it.
                     let place = place.clone();
                     let count = crate::element::computed(move || children.with(Vec::len));
                     let region = crate::element::each(
                         children,
-                        |&child: &NodeId| child,
+                        |&(child, _): &(NodeId, bool)| child,
                         move |child, index| {
                             let at = Position::of(index.node(), count.node());
-                            place(Child::js(child.get_untracked()), at)
+                            let (child, text) = child.get_untracked();
+                            place(Child::js(child, text), at)
                         },
                     );
                     each.push(NewChild::Made(owner, region.0));
@@ -4502,13 +4665,11 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let count = inst.js_children.len();
-        inst.js_children.retain(|&c| c != child);
+        inst.forget_js_child(child);
         if inst.js_children.len() == count {
             return;
         }
-        if let Some(children) = inst.js_kids {
-            children.set(inst.js_children.clone());
-        }
+        inst.js_children_changed();
         let place = inst.children_at;
         if inst.js_children.is_empty() || place == Placement::Each {
             self.components.mark(nested);
@@ -4544,7 +4705,7 @@ impl<M: TextEngine> Core<M> {
                     .map(|f| self.fill_nodes(f))
                     .unwrap_or_default(),
                 // A slot's: placed by the nested view where it places it.
-                Part::Fill(_) => Vec::new(),
+                Part::Fill(_) | Part::Tooltip => Vec::new(),
                 _ => self.placed(e),
             })
             .partition(|id| self.components.slot_names.contains_key(id));
@@ -5244,11 +5405,32 @@ impl<M: TextEngine> Core<M> {
             if let Some(r) = &element_ref {
                 r.attach(id);
             }
+            // The tooltip it gives the root: an element of this view, which
+            // the root's node shows as it shows JS's.
+            let mut old_children = old_children;
+            let tooltip =
+                self.reconcile_given_tooltip(id, &mut old_children, &mut el.children, host, inst);
+            let tooltip_prop = tooltip
+                .as_ref()
+                .and_then(|t| t.children.first())
+                .filter(|e| e.id != 0)
+                .map(|e| Prop::Tooltip(crate::overlay::TooltipContent::Node(e.id)));
             // The rest goes on its root, after the root's own.
             if self.is_host(id) {
                 let given = match nested_attrs {
-                    Some((base, parts)) => self.bind_nested_attrs(id, base, parts),
-                    None => std::mem::take(&mut el.attrs),
+                    Some((mut base, parts)) => {
+                        if let Some(prop) = &tooltip_prop {
+                            crate::element::host::set_in(&mut base.props, prop.clone());
+                        }
+                        self.bind_nested_attrs(id, base, parts)
+                    }
+                    None => {
+                        let mut given = std::mem::take(&mut el.attrs);
+                        if let Some(prop) = tooltip_prop {
+                            crate::element::host::set_in(&mut given.props, prop);
+                        }
+                        given
+                    }
                 };
                 self.set_given(id, given);
             }
@@ -5287,7 +5469,8 @@ impl<M: TextEngine> Core<M> {
                     content.push(shown.into_element().0);
                 }
             }
-            let children = self.reconcile_children(id, old_children, content, host, inst);
+            let mut children = self.reconcile_children(id, old_children, content, host, inst);
+            children.extend(tooltip);
             let mut kept_attrs = Attrs::default();
             kept_attrs.set_element_ref(element_ref);
             return Expanded {
@@ -5350,6 +5533,45 @@ impl<M: TextEngine> Core<M> {
             part,
             children,
         }
+    }
+
+    /// The tooltip view `host` gives the root of the nested component on
+    /// `nested` ([`ElKind::Tooltip`], taken out of its element's `content`),
+    /// matched with the one it gave before (taken out of `old`, the
+    /// element's children as applied): its element is a node of this view,
+    /// out of the tree until the root's node shows it.
+    fn reconcile_given_tooltip(
+        &mut self,
+        nested: NodeId,
+        old: &mut Vec<Expanded>,
+        content: &mut Vec<ElNode>,
+        host: NodeId,
+        inst: &mut Instance,
+    ) -> Option<Expanded> {
+        let prev = old
+            .iter()
+            .position(|e| e.part == Part::Tooltip)
+            .map(|at| old.remove(at));
+        let Some(at) = content
+            .iter()
+            .position(|c| matches!(c.kind, ElKind::Tooltip))
+        else {
+            if let Some(prev) = prev {
+                self.release_expanded(prev);
+            }
+            return None;
+        };
+        let given = content.remove(at);
+        let new = given
+            .children
+            .into_iter()
+            .map(|c| NewChild::Made(None, c))
+            .collect();
+        let old = prev.map(|p| p.children).unwrap_or_default();
+        let (children, _) = self.match_children(nested, old, new, host, inst);
+        let mut tooltip = Expanded::js(0, Part::Tooltip);
+        tooltip.children = children;
+        Some(tooltip)
     }
 
     /// A piece `el` of a text's content: its raw text node, created or
@@ -5807,7 +6029,7 @@ impl<M: TextEngine> Core<M> {
             // what fills a slot by the view that fills it.
             Part::Children | Part::Filled(_) => return,
             // Its nodes are its children's.
-            Part::Fill(_) => {
+            Part::Fill(_) | Part::Tooltip => {
                 for c in e.children {
                     self.release_expanded(c);
                 }
@@ -7060,6 +7282,20 @@ impl<M: TextEngine> Core<M> {
             Action::Audio(action) => self.audio_action(action),
             Action::Notification(action) => self.notification_action(action),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
+            Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
+            Action::ChooseMenuItem(item) => {
+                // As the platform's menu bar reports a choice: a view's
+                // handler runs here, JS's in JS.
+                let payload =
+                    EventPayload::Map(vec![("id", crate::PayloadValue::Number(f64::from(item)))]);
+                if !self.dispatch_event(crate::ROOT_ID, EventKind::Menu, &payload) {
+                    self.events.push(crate::element::JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::Menu,
+                        payload,
+                    ));
+                }
+            }
             Action::NextUrlSchemeOpen(task, answer) => {
                 let executor = &self.components.executor;
                 self.components

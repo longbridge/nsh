@@ -763,6 +763,10 @@ pub(crate) struct Mounter {
     layout_animation: Option<LayoutAnimation>,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs whose value from JS the current batch dropped as stale:
+    /// a selection JS set with it in the batch is stale too (its offsets
+    /// are for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
     /// Views fading out before their removal.
     disappearing: rustc_hash::FxHashSet<NodeId>,
     /// The scroll view edges views name (`ios={{ scrollEdgeElement }}`),
@@ -942,6 +946,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             created: Vec::new(),
+            stale_values: Vec::new(),
             disappearing: Default::default(),
             soft_edges: Vec::new(),
             frame_link: crate::animation::frame_link(&target_for_link),
@@ -1032,6 +1037,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.created.clear();
+        self.stale_values.clear();
         self.finish_navigation();
         self.apply_orientations();
         if backdrop_changed {
@@ -2140,12 +2146,15 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot_mut(id)
-                {
-                    input.set_value(&text, count);
+                let stale = match self.slot_mut(id) {
+                    Some(Slot {
+                        native: Native::Input(input),
+                        ..
+                    }) => input.set_value(&text, count),
+                    _ => false,
+                };
+                if stale {
+                    self.stale_values.push(id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -2273,6 +2282,10 @@ impl Mounter {
             if let Some(responder) = area {
                 responder.select_everything();
             }
+            return;
+        }
+        // A selection JS set with a value the input dropped as stale.
+        if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
             return;
         }
         let Some(s) = self.slot(id) else { return };
@@ -5908,7 +5921,8 @@ impl Mounter {
         }
     }
 
-    /// A trailing `ios.headerRightItems` press or menu action: the root's
+    /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
+    /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
     pub(crate) fn menu_id_event(&self, id: u32) {
         self.control.dispatch_event(
@@ -6468,8 +6482,8 @@ impl Mounter {
             let Some(s) = self.slot(c.cell) else { continue };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let t =
-                (offset + extra - c.start.0).clamp(0.0, (c.end.0 - c.start.0).max(0.0)) as CGFloat;
+            let travel = c.end.0 - c.start.0;
+            let t = (offset + extra - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
             let (x, y) = if l.horizontal { (t, 0.0) } else { (0.0, t) };
             s.native
                 .view()

@@ -1179,6 +1179,20 @@ impl Screen {
         })
     }
 
+    /// The leading header buttons are UIKit's own (`ios={{ headerLeftItems
+    /// }}`), after the back button when one shows: as
+    /// [`Self::header_right_items`], a non-empty list wins over
+    /// [`Self::header_left_system_item`] / [`Self::header_left_symbol`] and
+    /// leaves the `header_left` view out of the iOS bar.
+    pub fn header_left_items(
+        self,
+        items: impl IntoReactive<Vec<super::header::HeaderItem>>,
+    ) -> Self {
+        self.bind_prop(items, |items| {
+            Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
+        })
+    }
+
     /// Whether the back button shows (default true).
     pub fn header_back_visible(self, visible: impl IntoReactive<bool>) -> Self {
         self.bind_prop(visible, |v| Prop::Screen(ScreenProp::HeaderBackVisible(v)))
@@ -1708,12 +1722,13 @@ impl WebView {
     }
 
     /// Serves the page the URLs of `scheme` (`"app-image"` for
-    /// `<img src="app-image:1">`) from the app: `handler` answers each
+    /// `<img src="app-image://img/1">`, the form every platform passes on as
+    /// written) from the app: `handler` answers each
     /// request with bytes and a MIME type
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

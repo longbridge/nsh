@@ -27,8 +27,10 @@ import BaseDockToolbar from "./base-dock-toolbar";
 import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
+import BaseEditorBlocks from "./base-editor-blocks";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
+import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavHeaderItems from "./base-nav-header-items";
@@ -83,6 +85,7 @@ import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
+import BaseFieldDescribedBy from "./base-field-described-by";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -104,8 +107,10 @@ const cases: Record<string, () => JSX.Element> = {
   "base-split-view": BaseSplitView,
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
+  "base-editor-blocks": BaseEditorBlocks,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
+  "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-header-items": BaseNavHeaderItems,
@@ -164,6 +169,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-token": BaseToken,
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
+  "base-field-described-by": BaseFieldDescribedBy,
 };
 const shown = signal("");
 

@@ -475,6 +475,17 @@ struct Converter<'a> {
     slugger: Slugger,
     /// How deep the reading is.
     depth: usize,
+    /// What the anchors and the footnote numbers of the blocks read depend
+    /// on, recorded when set (`incremental::Edit`).
+    trace: Option<Trace<'a>>,
+}
+
+/// The texts of the headings read (what their anchors are made of) and the
+/// identifiers of the footnotes referred to, each in order.
+#[derive(Default)]
+struct Trace<'a> {
+    headings: Vec<String>,
+    notes: Vec<&'a str>,
 }
 
 impl<'a> Converter<'a> {
@@ -489,6 +500,7 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth: 0,
+            trace: None,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -664,7 +676,11 @@ impl<'a> Converter<'a> {
             }
             Node::Heading(h) => {
                 let content = self.content(&h.children);
-                let slug = self.slugger.slug(&inlines_text(&content));
+                let text = inlines_text(&content);
+                let slug = self.slugger.slug(&text);
+                if let Some(trace) = &mut self.trace {
+                    trace.headings.push(text);
+                }
                 out.push(Block::Heading {
                     level: h.depth.clamp(1, 6),
                     content,
@@ -1052,6 +1068,9 @@ impl<'a> Converter<'a> {
                 else {
                     return self.literal(node, out);
                 };
+                if let Some(trace) = &mut self.trace {
+                    trace.notes.push(id);
+                }
                 let index = match self.footnote_index.get(id) {
                     Some(&index) => index,
                     None => {

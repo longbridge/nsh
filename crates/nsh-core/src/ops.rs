@@ -1843,8 +1843,9 @@ pub enum HeaderSystemItem {
     Cancel,
 }
 
-/// What a trailing iOS bar button shows (`ios={{ headerRightItems }}`):
-/// exactly one of a system item, an SF Symbol, or a text label.
+/// What an iOS bar button shows (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`): a system item, an SF Symbol, a text label, or an
+/// SF Symbol with a title next to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HeaderItemContent {
@@ -1854,9 +1855,18 @@ pub enum HeaderItemContent {
     Symbol(Arc<str>),
     /// A text title on the button.
     Label(Arc<str>),
+    /// An SF Symbol (its name) and a title after it, in one button
+    /// (`{ symbol, title }`).
+    SymbolTitle {
+        /// The SF Symbol's name.
+        symbol: Arc<str>,
+        /// The text after it.
+        title: Arc<str>,
+    },
 }
 
-/// A trailing iOS navigation-bar button (`ios={{ headerRightItems }}`), as
+/// An iOS navigation-bar button (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`), as
 /// the platform sees it: numeric ids for presses and menu actions report
 /// the root's [`EventKind::Menu`]. Rust apps build one with
 /// [`crate::element::header::HeaderItem`] (handlers included); JS sets
@@ -1874,7 +1884,9 @@ pub struct HeaderItem {
     /// What the button shows.
     pub content: HeaderItemContent,
     /// VoiceOver's label when the content is a system item or symbol
-    /// (the content's own text when it is a [`HeaderItemContent::Label`]).
+    /// (the content's own text when it is a [`HeaderItemContent::Label`];
+    /// the title when it is a [`HeaderItemContent::SymbolTitle`] and this
+    /// is `None`).
     pub label: Option<Arc<str>>,
     /// Whether the button is disabled.
     pub disabled: bool,
@@ -1884,6 +1896,12 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true). iOS 26 and later draw neighboring buttons in
+    /// one glass capsule; false gives this one a capsule of its own
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
+    /// such background and ignore it.
+    pub shares_background: bool,
 }
 
 impl HeaderItem {
@@ -1906,7 +1924,16 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            shares_background: true,
         }
+    }
+
+    /// Sets [`Self::shares_background`] on a button made by
+    /// [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
     }
 }
 
@@ -2362,6 +2389,13 @@ pub enum ScreenProp {
     /// (its `onPress` / `onSelect`).
     #[prop(ios = "headerRightItems", on = SCREEN)]
     HeaderRightItems(Vec<HeaderItem>),
+    /// `ios={{ headerLeftItems }}`: as `headerRightItems`, the leading
+    /// UIKit bar buttons, first at the leading edge, after the back button
+    /// when one shows; a non-empty list wins over `headerLeftSystemItem` /
+    /// `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS
+    /// bar.
+    #[prop(ios = "headerLeftItems", on = SCREEN)]
+    HeaderLeftItems(Vec<HeaderItem>),
     /// `headerBackVisible`: the system header's back button shows (default
     /// true; iOS and Android).
     #[prop(js = "headerBackVisible", default = true, on = SCREEN)]
@@ -2972,6 +3006,9 @@ pub enum Command {
     #[doc(hidden)]
     CancelPress,
     /// Select a range of an input (UTF-16 units; equal for a caret).
+    /// Platforms drop it when the same batch brought the input a value
+    /// they dropped as stale (`MountItem::InputValue`'s `count`): its
+    /// offsets are for the text JS had, not for what the user typed since.
     SetSelection {
         /// Start.
         start: u32,
@@ -3956,6 +3993,10 @@ pub enum Prop {
     /// root.
     #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
     UiTheme(Box<str>),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges (`setSnapToWindowMargin`), on the root.
+    #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]
+    SnapToWindowMargin(Points),
     /// An image option.
     #[prop(nested)]
     Image(ImageProp),

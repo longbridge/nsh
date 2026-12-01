@@ -289,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -443,6 +446,9 @@ pub struct AccessibilityNode {
     pub busy: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
+    /// It is a multi-line text field (an input's `multiline`); `false` for
+    /// other views.
+    pub multiline: bool,
     /// Its `accessibilityLevel`.
     pub level: Option<u32>,
     /// Its `accessibilityDescription`.
@@ -727,6 +733,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -1262,6 +1269,7 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
+                multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
                 description: v.description.as_deref().map(str::to_owned),
                 children: Vec::new(),
@@ -1671,8 +1679,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {
@@ -2237,6 +2247,18 @@ impl Screen {
                 .get(&id)
                 .and_then(|v| v.value_text.as_deref())
                 .or_else(|| self.input(id).map(|input| input.text.as_str()))),
+            Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
+            Pick::None | Pick::Disabled => Ok(None),
+        }
+    }
+
+    /// The text the input `selector` names holds in its native field, even
+    /// when [`Screen::input_text`] reads an accessibility value in its
+    /// place (a composed editor's sink); an error when it names several.
+    pub fn input_field_text(&self, selector: &str) -> Result<Option<&str>, String> {
+        let parsed = Selector::parse(selector)?;
+        match self.input_view(&parsed) {
+            Pick::One(id) => Ok(self.input(id).map(|input| input.text.as_str())),
             Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
             Pick::None | Pick::Disabled => Ok(None),
         }
@@ -3447,6 +3469,16 @@ impl Screen {
                 && self
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
+        })
+    }
+
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
         })
     }
 

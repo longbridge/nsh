@@ -13,6 +13,8 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod blur_focus;
+#[cfg(target_os = "macos")]
 mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
@@ -20,6 +22,8 @@ mod canvas_tiles;
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod deleted_scroll;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod deleted_tracking;
 #[cfg(target_os = "macos")]
 mod download_redirect;
 #[cfg(target_os = "macos")]
@@ -230,6 +234,8 @@ fn main() {
                 input_restyle::run();
             } else if std::env::var_os("NSH_REMOVED_FOCUS_CHECK_ONLY").is_some() {
                 removed_focus::run();
+            } else if std::env::var_os("NSH_BLUR_FOCUS_CHECK_ONLY").is_some() {
+                blur_focus::run();
             } else if std::env::var_os("NSH_INPUT_HIDDEN_CHECK_ONLY").is_some() {
                 input_hidden::run();
             } else if std::env::var_os("NSH_INPUT_LINE_HEIGHT_CHECK_ONLY").is_some() {
@@ -257,6 +263,11 @@ fn main() {
                 clamped_scroll::run();
             } else if std::env::var_os("NSH_DELETED_SCROLL_CHECK_ONLY").is_some() {
                 deleted_scroll::run();
+            } else if std::env::var_os("NSH_DELETED_TRACKING_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("deleted_tracking needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -343,12 +354,15 @@ fn main() {
                 input_restyle::run();
                 input_press::run();
                 removed_focus::run();
+                blur_focus::run();
                 focus_selection::run();
                 text_view_selection::run();
                 fps_collapse::run();
                 scaled_input::run();
                 zoom::run();
                 deleted_scroll::run();
+                #[cfg(feature = "dev")]
+                deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
                 scroll_indicator_layout::run();

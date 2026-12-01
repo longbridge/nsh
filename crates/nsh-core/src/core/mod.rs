@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod focus_ring;
 mod follow;
 mod layout_scope;
 mod layout_tree;
@@ -397,6 +398,10 @@ struct ScrollState {
     zoom: f32,
     /// The content offset the platform reported.
     offset: (f32, f32),
+    /// How far the platform's last report moved it, when the user (not the
+    /// core's own scrolls) did: what it makes reaches ahead by it
+    /// ([`ScrollState::lead`]).
+    step: (f32, f32),
     /// Scrolls the core sent a plain scroll view since its native view was
     /// made (`ScrollBy` items and `ScrollTo` commands; lists count theirs in
     /// their state): platforms report how many they applied.
@@ -441,6 +446,7 @@ impl Default for ScrollState {
             event_throttle_ms: 0.0,
             zoom: 1.0,
             offset: (0.0, 0.0),
+            step: (0.0, 0.0),
             issued: 0,
             target: None,
             dependents: Vec::new(),
@@ -748,6 +754,15 @@ struct Node {
     /// the platform draws one exactly where the layout reserved it. `None`
     /// off a terminal: the border as styled.
     cell_border: Option<u8>,
+    /// Its focus ring was last mounted inside its border box, as an
+    /// ancestor would clip it outside (`focus_ring.rs`).
+    ring_inside: bool,
+    /// In a terminal, its layout laid it out as its accessibility label in
+    /// place of its content (`terminal_layout`'s icon controls): mounted as
+    /// [`ViewStyle::shows_label`], so the platform draws the label exactly
+    /// where the layout gave it a row ([`ViewStyle::label_arrow_only`]
+    /// when it is a popup trigger's arrow alone).
+    cell_label: terminal_layout::Labelled,
     /// The multiline input a built-in bar is beside, at its frame and just
     /// above it (a bar of a scroll view draws above all of its children).
     beside: Key,
@@ -966,6 +981,8 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
+        style.shows_label = self.cell_label != terminal_layout::Labelled::No;
+        style.label_arrow_only = self.cell_label == terminal_layout::Labelled::Arrow;
         if let Some(sides) = self.cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
@@ -1077,6 +1094,8 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
+            ring_inside: false,
+            cell_label: terminal_layout::Labelled::No,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
@@ -1142,6 +1161,9 @@ impl Node {
 struct TextContext<P> {
     text: Arc<AttributedText>,
     alignments: crate::AttachmentAlignments,
+    /// What the block asks of its engine beyond its characters
+    /// ([`crate::TextOptions`]: `textIndent`).
+    options: crate::TextOptions,
     /// The UTF-16 offsets of the attachments of [`Self::text`] that are
     /// the horizontal padding of a span ([`span_padding`]), not views.
     spacers: Vec<u32>,
@@ -1213,6 +1235,7 @@ impl<P> TextContext<P> {
         Self {
             layout_hash: text.layout_hash(),
             alignments: Default::default(),
+            options: Default::default(),
             spacers: Vec::new(),
             text,
             prepared: None,
@@ -1261,7 +1284,9 @@ const FIELD_SAMPLE: &str = "00000000000000000000";
 
 /// Measured leaves: text blocks and images with a known natural size.
 enum LeafContext<P> {
-    Text(TextContext<P>),
+    /// Boxed: a text's context is far larger than an image's, and a leaf
+    /// slot of every node would carry the difference.
+    Text(Box<TextContext<P>>),
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
@@ -1501,6 +1526,9 @@ pub struct Core<M: TextEngine> {
     /// when the platform shows them beyond the root view
     /// ([`Core::set_overlay_area`]).
     overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// The distance overlays without a `margin` of their own keep from the
+    /// edges of their room ([`Core::set_snap_to_window_margin`]).
+    snap_to_window_margin: Points,
     list_binds: Vec<ListBind>,
     /// The lists keeping items rendered ([`Core::sync_kept`]).
     kept_lists: Vec<Key>,
@@ -1626,10 +1654,11 @@ pub struct Core<M: TextEngine> {
     /// The focus shows (`focus-visible:`), decided when it was reported
     /// (`classes::focus_shows`) and again when a key is typed.
     focus_visible: bool,
-    /// The keyboard moved the focus, decided when it was reported
-    /// (`classes::keyboard_moves_focus`) and kept until it moves again,
-    /// whatever is typed meanwhile: only such a focus shows the hint of
-    /// the anchor it comes to (`overlay::focus_hints`).
+    /// The keyboard moved the focus, on a platform whose tooltips follow
+    /// it (`classes::focus_shows_hints`), decided when it was reported
+    /// and kept until it moves again, whatever is typed meanwhile: only
+    /// such a focus shows the hint of the anchor it comes to
+    /// (`overlay::focus_hints`).
     focus_by_keyboard: bool,
     /// A pointer moved the focus where it is (a press, a popup a press
     /// used giving it back), decided when it was reported and kept until
@@ -1643,6 +1672,14 @@ pub struct Core<M: TextEngine> {
     /// A shown modal closed; focus reports restore context until the next
     /// user action, rather than requesting another hint.
     restoring_modal_focus: bool,
+    /// Modals made in this commit: each gives the keyboard focus to its
+    /// first control as it opens (`focus_opened_modals`).
+    modals_opened: Vec<(Key, NodeId)>,
+    /// The control an opening dialog gave the focus to, until the focus
+    /// is reported there or the user acts: that focus shows no hint, as
+    /// a desktop dialog's first control shows no tooltip when it opens,
+    /// so the first Escape closes the dialog (`classes::focus_reported`).
+    modal_focus_given: Option<NodeId>,
     /// The view in the `FOCUS_VISIBLE` state, by key and id
     /// (`classes::update_focus_visible`).
     focus_visible_on: Option<(Key, NodeId)>,
@@ -1890,6 +1927,7 @@ impl<M: TextEngine> Core<M> {
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
             overlay_bounds: None,
+            snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
             selection_kept: Vec::new(),
@@ -1939,6 +1977,8 @@ impl<M: TextEngine> Core<M> {
             focus_by_pointer: false,
             pointer_keymap: None,
             restoring_modal_focus: false,
+            modals_opened: Vec::new(),
+            modal_focus_given: None,
             focus_visible_on: None,
             focus_visible_moved: false,
             projected_focus: Vec::new(),
@@ -2001,6 +2041,28 @@ impl<M: TextEngine> Core<M> {
         if self.root_overlay_shown() {
             self.needs_layout = true;
         }
+    }
+
+    /// The distance the overlays without a `margin` of their own (menus,
+    /// popovers, tooltips, popups) keep from the edges of the window's
+    /// safe area ([`crate::element::set_snap_to_window_margin`]): they are placed,
+    /// flipped and shrunk within it, so none touches the window's edge.
+    pub fn set_snap_to_window_margin(&mut self, margin: Points) {
+        let margin = Points(margin.0.max(0.0));
+        if self.snap_to_window_margin == margin {
+            return;
+        }
+        self.snap_to_window_margin = margin;
+        for (_, node) in &mut self.nodes {
+            if let Some(root) = node.root.as_mut()
+                && let Some(overlay) = root.overlay.as_mut()
+                && !overlay.margin_set
+            {
+                overlay.placed = None;
+                root.laid_out = None;
+            }
+        }
+        self.needs_layout = true;
     }
 
     /// The platform presents root `id` (a modal) at `size`, with `insets`
@@ -2379,8 +2441,14 @@ impl<M: TextEngine> Core<M> {
         let mut moved = false;
         if let Some(scroll) = node.scroll.as_mut() {
             moved = scroll.offset != (x, y);
+            // A scroll the core sent is a jump, not the user's motion.
+            let issued = scroll.target.is_some_and(|(n, _)| n <= applied);
+            scroll.step = match issued {
+                true => (0.0, 0.0),
+                false => (x - scroll.offset.0, y - scroll.offset.1),
+            };
             scroll.offset = (x, y);
-            if scroll.target.is_some_and(|(n, _)| n <= applied) {
+            if issued {
                 scroll.target = None;
             }
             if !scroll.dependents.is_empty() {
@@ -3905,6 +3973,7 @@ impl<M: TextEngine> Core<M> {
         // a web view left with neither of them cancels what it holds, and
         // the cancel commands go out with this batch.
         self.sync_download_listeners();
+        self.focus_opened_modals();
         // A focus given back yields to one moved out of the popup anywhere
         // in this commit (in this round, or an earlier one's items),
         // whichever came first: the app's choice outranks a popup's
@@ -4022,6 +4091,9 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                if id == crate::ROOT_ID {
+                    self.remember_app_menu(desktop);
+                }
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -4383,20 +4455,39 @@ impl<M: TextEngine> Core<M> {
         let control = self.is_control(key);
         // A control's label in columns (a wide character takes two): what it shows
         // when all its content is left out (an icon button).
+        let popup = control
+            && self.nodes[key as usize].props.as_ref().is_some_and(|p| {
+                p.accessibility.state.expanded.is_some() && p.accessibility.state.has_popup
+            });
         let (label, word) = control
             .then(|| self.nodes[key as usize].props.as_ref())
             .flatten()
             .map_or((0, 0), |p| {
-                // A popup's trigger (its `expanded` set) shows as one
-                // chevron, `▾` or `▴`, in place of its label.
-                if p.accessibility.state.expanded.is_some() {
-                    return (1, 1);
+                let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
+                let name = p
+                    .accessibility
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty());
+                match (p.accessibility.state.expanded, name) {
+                    // A disclosure shows whether it is open, `▸` or `▾`,
+                    // and a popup's trigger with no name which way it
+                    // opens, `▾` or `▴`, in place of its label.
+                    (Some(_), _) if !popup => (1, 1),
+                    (Some(_), None) => (1, 1),
+                    // Another popup's trigger shows its name, then the
+                    // arrow (`Merge options ▾`), or the arrow alone where
+                    // words beside it name it (`terminal_layout`'s
+                    // `arrow_only`).
+                    (Some(_), Some(l)) => {
+                        let first = l.split_whitespace().next().unwrap_or("");
+                        (cols(l).saturating_add(2), cols(first).saturating_add(2))
+                    }
+                    (None, l) => l.map_or((0, 0), |l| {
+                        (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
+                    }),
                 }
-                p.accessibility.label.as_deref().map_or((0, 0), |l| {
-                    let l = l.trim();
-                    let cols = |t: &str| terminal_layout::columns(t).min(u16::MAX as usize) as u16;
-                    (cols(l), cols(l.split_whitespace().next().unwrap_or("")))
-                })
             });
         let node = &self.nodes[key as usize];
         let view = &node.view_style;
@@ -4457,6 +4548,7 @@ impl<M: TextEngine> Core<M> {
             control,
             label,
             word,
+            popup,
             disclosure,
             marked,
             text: matches!(kind, Kind::Text | Kind::Input),
@@ -5494,6 +5586,26 @@ impl<M: TextEngine> Core<M> {
     /// `desktop`'s menu and tray icons as the app may load them
     /// ([`Self::media_source`]): a refused icon is dropped (the item shows
     /// none) and reported.
+    /// Keeps the application menu and its labels where `MenuBar` reads them
+    /// ([`crate::element::desktop::application_menu`]).
+    fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
+        use crate::desktop::DesktopCommand;
+        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+            DesktopCommand::SetMenu(items) => {
+                let items = items.clone();
+                Box::new(move |m| m.items = items)
+            }
+            DesktopCommand::SetMenuLabels(labels) => {
+                let labels = (**labels).clone();
+                Box::new(move |m| m.labels = labels)
+            }
+            _ => return,
+        };
+        let _entered = self.components.runtime.enter();
+        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
+        signal.update(change);
+    }
+
     fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
         use crate::{
             ImageSource,
@@ -6707,6 +6819,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_ui_theme(&json);
                 return Ok(());
             }
+            Prop::SnapToWindowMargin(margin) => {
+                self.set_snap_to_window_margin(margin);
+                return Ok(());
+            }
             Prop::LayoutDirection(rtl) => {
                 // The surface's direction (the root's): the user's language, as
                 // JS or the policy sets it.
@@ -7025,6 +7141,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftSystemItem(v) => c.left_system_item = v,
                         ScreenProp::HeaderLeftSymbol(v) => c.left_symbol = v,
                         ScreenProp::HeaderRightItems(v) => c.right_items = v,
+                        ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
@@ -7103,6 +7220,14 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                 });
+                if matches!(prop, OverlayProp::Margin(_))
+                    && let Some(state) = self.overlay_mut(key)
+                    && !state.margin_set
+                {
+                    state.margin_set = true;
+                    state.placed = None;
+                    self.needs_layout = true;
+                }
                 return Ok(());
             }
             Prop::Tooltip(content) => {
@@ -8148,6 +8273,103 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// A dialog opening gives the keyboard focus to its first control, as
+    /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
+    /// is already inside it or goes there in this commit (`autoFocus`, the
+    /// app's `focus()`). Desktops and the web only: a phone would raise
+    /// its keyboard for a field.
+    fn focus_opened_modals(&mut self) {
+        let opened = std::mem::take(&mut self.modals_opened);
+        if !self.has_window() {
+            return;
+        }
+        for (modal, id) in opened {
+            // Opened and removed again in the same commit.
+            let Some(node) = self.nodes.get(modal as usize).filter(|n| n.id == id) else {
+                continue;
+            };
+            if node.kind != Kind::Modal
+                || !node.created
+                || node.parent == NO_KEY
+                || !self.displayed_in_tree(modal)
+                // A window of the app's own is no dialog.
+                || self.window_ids.values().any(|(root, _)| *root == node.id)
+            {
+                continue;
+            }
+            if self
+                .focus
+                .is_some_and(|(key, _)| self.is_ancestor(modal, key))
+            {
+                continue;
+            }
+            let inside = |this: &Self, id: NodeId| {
+                this.key(id).is_ok_and(|key| this.is_ancestor(modal, key))
+            };
+            let asked = self
+                .commands
+                .iter()
+                .any(|(to, c)| matches!(c, Command::Focus) && inside(self, *to))
+                || self.mount.iter().any(|m| {
+                    matches!(
+                        m,
+                        MountItem::Command {
+                            id: to,
+                            command: Command::Focus,
+                        } if inside(self, *to)
+                    )
+                });
+            if asked {
+                continue;
+            }
+            // A field that focuses itself (`autoFocus`) is `Err`.
+            if let Ok(Some(id)) = self.first_control(modal) {
+                self.commands.push((id, Command::Focus));
+                self.modal_focus_given = Some(id);
+            }
+        }
+    }
+
+    /// The first view under `key` (depth first) the keyboard focus can go
+    /// to: an enabled input, or an enabled view that takes presses or is
+    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// `Err` when an input under it focuses itself (`autoFocus`).
+    fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let mut found = None;
+        let mut stack: Vec<Key> = self.nodes[key as usize]
+            .children
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+                || node.layout.is_some_and(|l| self.layout.displays_none(l))
+            {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            if let Some(input) = node.input.as_ref() {
+                if input.config.auto_focus {
+                    return Err(());
+                }
+                if found.is_none() && !disabled && focusable != Some(false) {
+                    found = Some(node.id);
+                }
+            } else if found.is_none()
+                && !disabled
+                && (focusable == Some(true)
+                    || (focusable.is_none() && node.mounted_events().contains(EventKind::Press)))
+            {
+                found = Some(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        Ok(found)
+    }
+
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
         while key != NO_KEY {
             if key == ancestor {
@@ -8351,7 +8573,7 @@ impl<M: TextEngine> Core<M> {
                 node.base_layout.take().map(|b| *b)
             }
             .unwrap_or_default();
-            let cx = LeafContext::Text(TextContext::new(Arc::default()));
+            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
             let layout = self.layout.new_leaf_with_context(style, cx);
             self.layout.set_tag(layout, key);
             node.layout = Some(layout);
@@ -8375,6 +8597,9 @@ impl<M: TextEngine> Core<M> {
             .filter(|f| !f.origin.x.0.is_nan());
         self.tree_order_changed |= self.track_tree_order;
         self.tab_places_stale = true;
+        if node.kind == Kind::Modal {
+            self.modals_opened.push((key, node.id));
+        }
         if node.kind == Kind::Text {
             self.measure_for_real(key);
         }
@@ -9199,6 +9424,45 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// `textIndent` in effect for `key`: the nearest node that sets it,
+    /// with an `em` value resolved against that node's font size (an
+    /// inherited length does not grow with a child's font, as in CSS).
+    fn inherited_text_indent(&self, key: Key) -> Option<Points> {
+        let mut k = key;
+        while k != NO_KEY {
+            let style = &self.nodes[k as usize].text_style;
+            // A node sets one of the two (`textIndent` clears the other).
+            if let Some(em) = style.text_indent_em {
+                return Some(Points(self.font_size_at(k) * em));
+            }
+            if let Some(points) = style.text_indent {
+                return Some(points);
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        None
+    }
+
+    /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
+    /// percentage of the inherited one), else the one it inherits.
+    fn font_size_at(&self, key: Key) -> f32 {
+        let mut em = 1.0f32;
+        let mut k = key;
+        loop {
+            let style = &self.nodes[k as usize].text_style;
+            if let Some(scale) = style.font_size_em {
+                em *= scale;
+            } else if let Some(size) = style.font_size {
+                return size.0 * em;
+            }
+            let parent = self.nodes[k as usize].parent;
+            if parent == NO_KEY {
+                return self.base_text_style().font_size.0 * em;
+            }
+            k = parent;
+        }
+    }
+
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
@@ -9264,6 +9528,10 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let options = crate::TextOptions::default().indent(
+            self.inherited_text_indent(key)
+                .map(|indent| indent * multiplier),
+        );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
@@ -9299,7 +9567,7 @@ impl<M: TextEngine> Core<M> {
             cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
             cx.laid_out = None;
         }
-        if *cx.text == text && cx.alignments == alignments {
+        if *cx.text == text && cx.alignments == alignments && cx.options == options {
             if inserted {
                 // New attachment views: placed with the next final layout.
                 cx.laid_out = None;
@@ -9309,6 +9577,7 @@ impl<M: TextEngine> Core<M> {
         if !cx.text.metadata_eq(&text)
             && !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && cx.text.rendering_eq(&text)
         {
             cx.text = Arc::new(text);
@@ -9321,6 +9590,7 @@ impl<M: TextEngine> Core<M> {
         // text has a layout of its own text, made again).
         if !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && colors_at_draw
             && cx
                 .laid_out
@@ -9337,8 +9607,10 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
-        let same_layout = cx.text.layout_eq(&text) && cx.alignments == alignments;
+        let same_layout =
+            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
         cx.alignments = alignments;
+        cx.options = options;
         cx.text = Arc::new(text);
         // Platform typesetting state embeds colors too (unless it draws
         // them from the text, above): rebuild it.
@@ -9349,7 +9621,7 @@ impl<M: TextEngine> Core<M> {
             p.0 = f32::NAN;
         }
         if !same_layout {
-            cx.layout_hash = cx.alignments.layout_hash(&cx.text);
+            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
@@ -10321,6 +10593,9 @@ impl<M: TextEngine> Core<M> {
         if !right && !config.right_items.is_empty() {
             room -= config.right_items.len() as f32 * BUTTON;
         }
+        if !left && !config.left_items.is_empty() {
+            room -= config.left_items.len() as f32 * BUTTON;
+        }
         // Not the stack's first screen: a back button leads the bar.
         let first = self.nodes[screen.parent as usize].children.first() == Some(&key);
         if !left && config.back_visible && !first {
@@ -10651,8 +10926,15 @@ impl<M: TextEngine> Core<M> {
                 if matches!(&cx.laid_out, Some(l) if l.content == content) {
                     continue;
                 }
-                let text = Arc::new(fitted(engine, &cx.text, &cx.alignments, size, min));
-                let prepared = engine.prepare_aligned(&text, &cx.alignments);
+                let text = Arc::new(fitted(
+                    engine,
+                    &cx.text,
+                    &cx.alignments,
+                    &cx.options,
+                    size,
+                    min,
+                ));
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
                 cx.laid_out = Some(LaidText {
                     content,
@@ -10694,9 +10976,9 @@ impl<M: TextEngine> Core<M> {
                 // a window's resize does to most text, typeset for nothing.
                 Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
                 _ => {
-                    let prepared = cx
-                        .prepared
-                        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                    let prepared = cx.prepared.get_or_insert_with(|| {
+                        engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
+                    });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
                     if report_lines {
@@ -10944,7 +11226,8 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.set_frame(key, frame);
         }
-        self.sync_cell_border(key, &unrounded);
+        self.sync_cell_style(key, layout, &unrounded);
+        self.sync_focus_ring(key);
         let kind = self.nodes[key as usize].kind;
         if kind == Kind::Input {
             let content = content_box(&l);
@@ -10988,9 +11271,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// In a terminal, mounts node `key` without the borders its layout
-    /// `l` gives no Cell (`Node::cell_border`), again when that changes;
-    /// off a terminal, with its borders as styled again.
-    fn sync_cell_border(&mut self, key: Key, l: &taffy::Layout) {
+    /// `l` gives no Cell (`Node::cell_border`) and with whether that layout
+    /// shows its label (`Node::cell_label`), again when either changes;
+    /// off a terminal, with its borders as styled again and no label.
+    fn sync_cell_style(&mut self, key: Key, layout: LayoutId, l: &taffy::Layout) {
         let w = self.nodes[key as usize].view_style.borders.widths;
         let styled = [w.top, w.right, w.bottom, w.left]
             .iter()
@@ -11003,11 +11287,13 @@ impl<M: TextEngine> Core<M> {
                 .enumerate()
                 .fold(0u8, |m, (bit, &v)| m | (u8::from(v > 0.0) << bit))
         });
+        let label = self.layout.labelled(layout);
         let node = &mut self.nodes[key as usize];
-        if node.cell_border == sides {
+        if node.cell_border == sides && node.cell_label == label {
             return;
         }
         node.cell_border = sides;
+        node.cell_label = label;
         let id = node.id;
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });
@@ -12057,20 +12343,19 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
-/// A scroll view's scrollable extent from its rounded layout: the overflow
-/// rectangle is measured from the padding box origin and stops at the
-/// children's border boxes, so the leading border and trailing padding are
-/// added. The cross axis keeps the viewport's length, which the content
-/// spans (a vertical scroll view's width, a horizontal one's height). The
-/// main axis is the content's own extent, below the viewport too: a platform
-/// adds its own insets around the viewport (iOS's bars under a large title),
-/// and a floor there gives it a range to scroll over content that fits.
+/// A scroll view's scrollable extent from its rounded layout. The overflow
+/// rectangle is CSS's scrollable overflow, measured from the padding box
+/// origin: a scroll container's in-flow content reaches its trailing
+/// padding there (an empty one is its padding), and an absolutely
+/// positioned child its own box, so only the leading border is added. The
+/// cross axis keeps the viewport's length, which the content spans (a
+/// vertical scroll view's width, a horizontal one's height). The main axis
+/// is the content's own extent, below the viewport too: a platform adds its
+/// own insets around the viewport (iOS's bars under a large title), and a
+/// floor there gives it a range to scroll over content that fits.
 fn scroll_extent(l: &taffy::Layout, horizontal: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
-    let (width, height) = (
-        l.border.left + o.right() + l.padding.right,
-        l.border.top + o.bottom() + l.padding.bottom,
-    );
+    let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
     if horizontal {
         size_pt(width, height.max(l.size.height))
     } else {
@@ -12262,6 +12547,7 @@ fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
     alignments: &crate::AttachmentAlignments,
+    options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
 ) -> AttributedText {
@@ -12285,10 +12571,16 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
-        let full = engine.measure(&engine.prepare_aligned(&all, alignments), Some(size.width));
+        let full = engine.measure(
+            &engine.prepare_with(&all, alignments, options),
+            Some(size.width),
+        );
         let limited = if t.max_lines > 0 {
             engine
-                .measure(&engine.prepare_aligned(t, alignments), Some(size.width))
+                .measure(
+                    &engine.prepare_with(t, alignments, options),
+                    Some(size.width),
+                )
                 .height
         } else {
             Points(f32::INFINITY)
@@ -12512,7 +12804,7 @@ fn text_baseline<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let baseline = engine.first_baseline(prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
@@ -12753,7 +13045,7 @@ fn measure_text<M: TextEngine>(
             }
             let prepared = cx
                 .prepared
-                .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
             // Round up so rendering never truncates the last glyph, to a
             // device pixel: to a whole point the box grows past the text by
             // up to a point, all of it below the last line.
@@ -12836,7 +13128,7 @@ fn narrower_lines<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -13045,6 +13337,20 @@ fn root_style(viewport: Size<Points>) -> taffy::Style {
     };
     crate::style::resolve_normal_alignment(&mut style);
     style
+}
+
+/// The hash of a text context's content, attachments and options: it keys
+/// the measurement caches.
+fn text_layout_hash(
+    alignments: &crate::AttachmentAlignments,
+    text: &crate::AttributedText,
+    options: &crate::TextOptions,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    alignments.layout_hash(text).hash(&mut h);
+    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// `align` in a layout of direction `rtl`: left and right trade places
@@ -13352,7 +13658,9 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(TextContext::new(Arc::default()))),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
+            Arc::default(),
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,

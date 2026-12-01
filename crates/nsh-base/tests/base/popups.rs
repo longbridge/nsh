@@ -7,7 +7,7 @@
 //! trigger's again as a menu or popover closes, so Return during its exit
 //! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
-//! a tooltip in every idiom until it leaves or Escape is pressed, while a
+//! a tooltip, except on macOS and iOS, until it leaves or Escape is pressed, while a
 //! press or a tap that gives the trigger the focus leaves it to the
 //! pointer. Moving on from a trigger whose tooltip the pointer showed, the
 //! next one's shows at once within the 300 ms grace period, until a press or
@@ -972,7 +972,22 @@ fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
 
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
-    the_focus_shows_a_tooltip_in(Os::MacOs, Idiom::Desktop);
+    the_focus_shows_a_tooltip_in(Os::Windows, Idiom::Desktop);
+}
+
+/// On macOS a tooltip shows only for the pointer, as AppKit's `toolTip`
+/// does: Tab onto its trigger shows the focus, not the tooltip.
+#[test]
+fn the_keyboard_focus_shows_no_tooltip_on_a_mac() {
+    let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
+    let mut app = start_on(root, false, Os::MacOs, Idiom::Desktop).app;
+    app.press_key("tab").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(!app.shows("Tip"), "the keyboard's focus showed it");
+    assert!(app.shows("Changes:"), "nothing asked");
+    app.hover("id:trigger").unwrap();
+    app.run_for(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Tip"), "the pointer still shows it");
 }
 
 /// A click that gives the trigger the focus shows no tooltip for that
@@ -981,7 +996,7 @@ fn the_keyboard_focus_shows_a_tooltip_on_a_desktop() {
 #[test]
 fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
-    let mut app = start(root, false).app;
+    let mut app = start_on(root, false, Os::Windows, Idiom::Desktop).app;
     app.hover("id:trigger").unwrap();
     app.run_for(Duration::from_millis(600)).unwrap();
     assert!(app.shows("Tip"), "the pointer rested on it");
@@ -1005,7 +1020,7 @@ fn a_click_that_focuses_the_trigger_leaves_its_tooltip_to_the_pointer() {
 #[test]
 fn the_keyboard_focus_shows_a_tooltip_on_a_phone() {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: true });
-    let mut app = start_on(root, false, Os::Ios, Idiom::Phone).app;
+    let mut app = start_on(root, false, Os::Android, Idiom::Phone).app;
     // A tap focusing the field (the app's `focus()` after it) shows none.
     app.press("id:focus").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
@@ -1185,7 +1200,7 @@ fn a_press_or_escape_ends_the_tooltips_grace_period() {
 
 #[test]
 fn a_tooltip_the_keyboard_focus_shows_starts_no_grace_period() {
-    let mut app = toolbar_app(500.0);
+    let mut app = toolbar_app_on(500.0, Os::Windows, Idiom::Desktop);
     // Tab to the first tool: its tooltip shows at once, for the focus.
     app.press_key("tab").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();

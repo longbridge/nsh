@@ -2732,6 +2732,14 @@ pub struct MenuItemProps {
     /// it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// A destructive action (Delete, Remove, Stop): the item has the
+    /// attribute `data-destructive`, so its `data-destructive:` classes
+    /// apply (`data-destructive:text-destructive`,
+    /// `data-destructive:hover:bg-destructive/10`), and with `group` the
+    /// `group-data-destructive:` classes inside it (its icon's tint). The
+    /// look stays the app's; screen readers hear its label, as for any item.
+    #[prop(default)]
+    pub destructive: Prop<bool>,
     /// Checked or not, which makes it a checkable item (a setting the menu
     /// shows, one choice of a group): screen readers say whether it is
     /// checked, and `checked:` styles apply to it and its indicator while
@@ -2783,8 +2791,8 @@ pub enum MenuItemEvent {
 /// `checked` it is a checkable item, alone or one choice of a group (`role`
 /// `"menuitemradio"`), as `gpui-component`'s `PopupMenuItem::checked`. Its
 /// look is the app's: `class`, `style`, the `active:`, `hover:`,
-/// `disabled:` and `checked:` states, and the `indicator` it shows checked
-/// with. In a terminal a checkable item is a row of its content from the
+/// `disabled:` and `checked:` states, `data-destructive:` for a
+/// `destructive` item, and the `indicator` it shows checked with. In a terminal a checkable item is a row of its content from the
 /// row's start and the terminal's own mark at its end, in place of the
 /// indicator: `✓` checked (`●` on a `"menuitemradio"` item), a blank Cell
 /// unchecked ([`crate::terminal`]).
@@ -2918,6 +2926,7 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
         })
         .checked_style(props.checked_style)
         .disabled(disabled)
+        .project_data("destructive", props.destructive)
         .optional_label(props.accessibility_label)
         .optional_accessibility_description(props.accessibility_description)
         .on_focus(move || {
@@ -3486,12 +3495,17 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         Rc::new(move |_: &MouseEvent| items.unpoint(item_key, anchor))
     };
     let (hovered, pressed) = (open_by.clone(), open_by);
+    // Laid out, the trigger focuses what an opening from the keyboard asked
+    // for, as an item does: the items are made after the opening, and a
+    // menu whose items are all submenus has no other item to do it.
+    let laid_out = menu.items.clone();
     let trigger = match is_terminal() {
         // The terminal's item: the trigger's content, then ` ›` at the
         // row's end, one item.
         true => view()
             .flex_row()
             .element_ref(&anchor)
+            .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
             .role(AccessibilityRole::Menuitem)
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(sub_open.get()),
@@ -3510,7 +3524,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         false => props.trigger.place(move |t| {
             let (pointed, unpointed) = (pointed.clone(), unpointed.clone());
             let (hovered, pressed) = (hovered.clone(), pressed.clone());
+            let laid_out = laid_out.clone();
             t.element_ref(&anchor)
+                .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
                 .role(AccessibilityRole::Menuitem)
                 .accessibility_state(move || AccessibilityState {
                     expanded: Some(sub_open.get()),

@@ -903,7 +903,6 @@ impl Keyboard {
         tree: &mut Mounter,
         geometry: &[Geometry],
         control: &EngineControl,
-        modifiers: nsh_core::keymap::Modifiers,
     ) -> Handled {
         match action {
             Action::Next | Action::Previous | Action::Left | Action::Right => {
@@ -1030,18 +1029,14 @@ impl Keyboard {
                 if !has_press(events) {
                     return Handled::Ignored;
                 }
-                let position =
-                    nsh_core::Point::new(g.frame.size.width / 2.0, g.frame.size.height / 2.0);
-                let payload = EventPayload::Press(nsh_core::PressEvent {
-                    position,
-                    page_position: g.frame.origin + position,
-                    modifiers,
-                    // A keyboard activation, not a click.
-                    clicks: 0,
-                });
+                // A keyboard activation has no pointer to report: no
+                // payload, as the other backends and the headless driver
+                // press a control from the keyboard, so an app's listener
+                // reads it the same way everywhere (typed listeners and
+                // scripts get `PressEvent::default()`, no clicks).
                 for event in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                     if events.contains(event) {
-                        control.dispatch_event(g.id, event, payload.clone());
+                        control.dispatch_event(g.id, event, EventPayload::None);
                     }
                 }
                 Handled::Yes

@@ -142,6 +142,35 @@ test("a textbox role is ARIA's textbox", () => {
   assert.equal(el.attrs.get("role"), "textbox");
 });
 
+test("a text box input is its field, multi-line as ARIA says", () => {
+  const { player } = fakePlayer();
+  const element = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  const el = element();
+  const field = element();
+  field.tagName = "TEXTAREA";
+  el._field = field;
+  el._props = { role: "textbox" };
+  player.updateAria(el);
+  // The field is the text box, never the view around it.
+  assert.equal(el.attrs.has("role"), false);
+  assert.equal(field.attrs.get("role"), "textbox");
+  assert.equal(field.attrs.get("aria-multiline"), "true");
+
+  // A single line input is a text box still, not multi-line.
+  field.tagName = "INPUT";
+  player.updateAria(el);
+  assert.equal(field.attrs.get("role"), "textbox");
+  assert.equal(field.attrs.has("aria-multiline"), false);
+});
+
 test("links the app shows no menu for keep the browser's context menu", () => {
   const { player } = fakePlayer();
   const link = {
@@ -163,6 +192,48 @@ test("links the app shows no menu for keep the browser's context menu", () => {
   // A link without an href is a view like any other: no menu of the browser's.
   link.hasAttribute = () => false;
   assert.equal(player.contextMenu(e), false);
+});
+
+test("a right click keeps the browser menu unless an app view takes it", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  globalThis.window = new EventTarget();
+  globalThis.document = { addEventListener() {}, createElement: fakeElement };
+  try {
+    const { player } = fakePlayer();
+    const root = fakeElement("div");
+    const view = fakeElement("div");
+    Object.assign(view, {
+      _id: 2,
+      parentNode: root,
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    });
+    const opened = [];
+    player.root = root;
+    player.event = (id, name) => opened.push([id, name]);
+    player.point = (at) => [at.clientX, at.clientY];
+    player.installInput();
+
+    const rightClick = () => {
+      const event = new Event("contextmenu", { cancelable: true });
+      fire(root, event.type, {
+        target: view, button: 2, pointerType: "mouse", clientX: 10, clientY: 10,
+        preventDefault: () => event.preventDefault(),
+      });
+      return event.defaultPrevented;
+    };
+
+    assert.equal(rightClick(), false);
+    assert.deepEqual(opened, []);
+    view._events = new Set(["onContextMenu"]);
+    assert.equal(rightClick(), true);
+    assert.deepEqual(opened, [[2, "onContextMenu"]]);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
 });
 
 test("maxLength counts characters and cuts between user-perceived characters", () => {
@@ -1126,6 +1197,52 @@ test("setAccessibilityFocus leaves the keyboard focus in a field the user is typ
   }
 });
 
+test("blur takes the focus off its own view only; the root's off any", () => {
+  const { player } = fakePlayer();
+  const focusable = (children = []) => {
+    const el = {
+      children,
+      blurred: 0,
+      contains(other) { return other === this || this.children.some((c) => c.contains(other)); },
+      blur() { this.blurred += 1; if (globalThis.document.activeElement === this) globalThis.document.activeElement = null; },
+    };
+    return el;
+  };
+  const field = focusable();
+  const input = { _field: field, contains: (other) => other === field };
+  const label = focusable();
+  const item = focusable([label]);
+  const root = focusable([item]);
+  const views = new Map([[1, root], [2, item], [3, input]]);
+  player.view = (id) => views.get(id);
+  const blur = (id) => player.op_cmd([0, id, "blur"]);
+  try {
+    // A field edits (a dialog's that took the focus as it opened): an item
+    // that no longer has the focus, or a view gone, blurs nothing.
+    globalThis.document = { activeElement: field };
+    blur(2);
+    blur(9);
+    assert.equal(document.activeElement, field);
+    assert.equal(field.blurred, 0);
+    // The item, or a view inside it, has the focus: it goes.
+    document.activeElement = item;
+    blur(2);
+    assert.equal(item.blurred, 1);
+    document.activeElement = label;
+    blur(2);
+    assert.equal(label.blurred, 1);
+    // An input blurs its field; the root (`dismiss_keyboard`) any focus.
+    document.activeElement = field;
+    blur(3);
+    assert.equal(field.blurred, 1);
+    document.activeElement = field;
+    blur(1);
+    assert.equal(field.blurred, 2);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("a touch whose press focused a field leaves the focus there", () => {
   const { player } = fakePlayer();
   player.editable = (target) => target.field === true;
@@ -1153,6 +1270,34 @@ test("a touch whose press focused a field leaves the focus there", () => {
   assert.equal(kept("touch", pressable, {}, true), false, "the field no longer has the focus");
   delete globalThis.document;
   delete globalThis.window;
+});
+
+test("a click outside a field ends its editing, unless in an input or a focusable={false} view", () => {
+  const { player } = fakePlayer();
+  player.editable = () => false;
+  globalThis.window = { focus() {} };
+  // Whether a left click on a view in `chain` (innermost first) blurs a
+  // focused field.
+  const blurs = (chain) => {
+    let blurred = false;
+    const field = { classList: { contains: (c) => c === "nsh-field" }, blur: () => (blurred = true) };
+    const target = {};
+    globalThis.document = { activeElement: field, hasFocus: () => true };
+    player.lastPointer = "mouse";
+    player.pressFocus = null;
+    player.viewOf = (el) => (el === target ? chain[0] : el === field ? { _kind: "input" } : null);
+    player.ancestors = () => chain;
+    player.mouseDown({ target, button: 0, preventDefault() {} });
+    return blurred;
+  };
+  try {
+    assert.equal(blurs([{ _props: {} }, { _props: {} }]), true, "a row");
+    assert.equal(blurs([{ _props: {} }, { _kind: "input", _props: {} }]), false, "the input's own view");
+    assert.equal(blurs([{ _props: {} }, { _props: { focusable: false } }]), false, "a completion list");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
 });
 
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
@@ -5377,3 +5522,91 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
   }
 });
 
+
+test("a registered native component fills its view, takes props and commands and emits events", () => {
+  const log = [];
+  let made;
+  const { player, sent } = fakePlayer();
+  player.registerComponent("lb.livePlayer", (ctx) => {
+    made = ctx;
+    log.push(["made"]);
+    return {
+      element: { classList: { add: (c) => log.push(["class", c]) }, remove: () => log.push(["removed"]) },
+      setProp: (name, value) => log.push(["prop", name, value]),
+      command: (name, args) => {
+        log.push(["command", name, args]);
+        ctx.emit("state", { playing: true });
+        ctx.setSize(320, 180);
+      },
+      destroy: () => log.push(["destroyed"]),
+    };
+  });
+  const sizes = [];
+  player.wasm.nsh_component_size = (id, w, h) => { sizes.push([id, w, h]); return -1; };
+  const children = [];
+  const el = { _id: 7, append: (child) => children.push(child) };
+  player.view = (id) => (id === 7 ? el : null);
+
+  player.op_comp(["comp", 7, "lb.livePlayer"]);
+  assert.equal(children.length, 1);
+  player.op_cprops(["cprops", 7, [["flvUrl", "https://cdn.test/a.flv"], ["muted"]]]);
+  player.op_cmd(["cmd", 7, "native", "play", { at: 3 }]);
+  assert.deepEqual(log, [
+    ["made"],
+    ["class", "nsh-fill"],
+    ["prop", "flvUrl", "https://cdn.test/a.flv"],
+    ["prop", "muted", undefined],
+    ["command", "play", { at: 3 }],
+  ]);
+  assert.deepEqual(sent, [["onNativeEvent", { name: "state", data: { playing: true } }]]);
+  assert.deepEqual(sizes, [[7, 320, 180]]);
+
+  // The view going (`op_d`) or the app stopping takes it down; it emits
+  // no more.
+  log.length = 0;
+  player.dropComponent(el);
+  assert.deepEqual(log, [["destroyed"], ["removed"]]);
+  assert.equal(el._component, null);
+  assert.equal(player.componentViews.size, 0);
+  made.emit("state", { playing: false });
+  made.setSize(1, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sizes.length, 1);
+});
+
+test("a native component the page did not register leaves its view empty, said once", () => {
+  const logs = [];
+  const { player } = fakePlayer({ onLog: (level, m) => logs.push([level, m]) });
+  const el = { _id: 3, append: () => assert.fail("nothing is mounted") };
+  player.view = () => el;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    player.op_comp(["comp", 3, "lb.unknown"]);
+    player.op_comp(["comp", 3, "lb.unknown"]);
+    // Inherited object keys are no components.
+    player.op_comp(["comp", 3, "toString"]);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(logs.length, 2);
+  assert.match(logs[0][1], /lb\.unknown/);
+});
+
+test("registering replaces a component of that name and refuses NSH's own names", () => {
+  const made = [];
+  const { player } = fakePlayer();
+  const el = { _id: 4, append() {} };
+  player.view = () => el;
+  const component = (tag) => () => {
+    made.push(tag);
+    return { element: { classList: { add() {} } }, setProp() {} };
+  };
+  player.registerComponent("embed.map", component("first"));
+  player.registerComponent("embed.map", component("second"));
+  player.op_comp(["comp", 4, "embed.map"]);
+  assert.deepEqual(made, ["second"]);
+  // `nsh/` names are NSH's own: a page cannot supply them.
+  assert.throws(() => player.registerComponent("nsh/mobile.tabBar", () => ({})), /cannot register/);
+  assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
+});

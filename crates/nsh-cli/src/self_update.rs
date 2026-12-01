@@ -377,7 +377,7 @@ pub(crate) fn download(
         });
     }
     file.sync_all()?;
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = crate::hex(&hasher.finalize());
     if actual != expected {
         bail!("the download of {url} does not match its SHA-256");
     }

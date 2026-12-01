@@ -203,6 +203,13 @@ prop id:save accessibilityState busy=true
 tap text:Saving…
 expect Saves: 2
 prop id:save accessibilityState {}
+# `expanded` and `hasPopup`: a menu's trigger whose popup the app shows
+# itself says it opens one and whether it is open, following a signal.
+prop id:actions accessibilityState expanded=false hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=true hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=false hasPopup=true
 covers [nsh/base] Button
 covers [props] hitSlop
 covers [props] role
@@ -214,6 +221,8 @@ covers [events] onPressUp
 covers [events] onPress
 covers [props] Button.selected
 covers [props] Button.busy
+covers [props] Button.expanded
+covers [props] Button.hasPopup
 covers [props] selectedStyle
 # base-link
 tap id:case-base-link
@@ -505,13 +514,15 @@ covers [events] NavPage.onBackPress
 covers [events] NavPage.onDismiss
 # base-nav-header-items
 tap id:case-base-nav-header-items
-# Trailing iOS bar buttons (`ios.headerRightItems`) with a menu; other
-# platforms keep showing `headerRight`. The steps check the page's own texts
-# and the fallback `headerRight`. nsh-compat does not report a screen's header
-# buttons yet (as for `headerRightSymbol`), so `ios.headerRightItems` is not
-# claimed here; the core and engine tests cover the items and their handlers.
+# iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
+# with a menu and a symbol with a title; other platforms keep showing
+# `headerLeft` / `headerRight`. The steps check the page's own texts and the
+# fallbacks. nsh-compat does not report a screen's header buttons yet (as for
+# `headerRightSymbol`), so the iOS items are not claimed here; the core and
+# engine tests cover the items and their handlers.
 expect Log: none
 expect Filter: all
+expect Fallback left
 expect Fallback right
 prop id:home title Header items
 # base-nav-stack-change
@@ -928,6 +939,7 @@ covers [props] Menu.backdropStyle
 covers [props] Menu.trigger
 covers [events] Menu.onOpenChange
 covers [props] MenuItem.closeOnSelect
+covers [props] MenuItem.destructive
 covers [events] MenuItem.onSelect
 covers [props] Submenu.trigger
 covers [props] Submenu.open
@@ -1132,6 +1144,11 @@ noprop id:plain accessibilityDescription
 # A plain item stays a menuitem with no checked state.
 prop id:plain role menuitem
 prop id:plain accessibilityState {}
+# `destructive`: its `data-destructive:` classes apply, a plain item's do
+# not; it stays a menuitem for screen readers.
+style id:delete backgroundColor #444444ff
+nostyle id:plain backgroundColor
+prop id:delete role menuitem
 # Choosing a radio closes the menu (`closeOnSelect` defaults to true).
 tap text:SizeItem
 expect Sort: size
@@ -4357,11 +4374,11 @@ expect alpha
 # level 2 folds the inner block alone.
 # The gutter's strip of decorations' marks is `gutterDecorationsWidth`
 # wide, before the line numbers and the fold markers: the gutter is
-# 12 + 4 + 15 + 20 + 4 wide.
-frame below:parent:parent:parent:parent:span:c(); 0 0 55 200
-# Its vertical scroll view (below the layer drawn over it) keeps its bar
+# 12 + 4 + 15 + 20 + 4 wide, before the text's horizontal scroll view.
+frame below:scroll:span:c(); 0 0 55 200
+# Its vertical scroll view, around the horizontal one, keeps its bar
 # within `scrollbarInset`.
-prop below:parent:parent:parent:parent:parent:parent:span:c(); scrollbarInset top=6 right=2 bottom=6
+prop scroll:scroll:span:c(); scrollbarInset top=6 right=2 bottom=6
 tap id:fold-level
 expect Folded: 1-2
 # Folding the outer block recursively keeps the inner one folded, so
@@ -4479,6 +4496,24 @@ tap id:measure
 expect Rows: 40 20 40
 covers [props] Editor.decorations
 
+# base-editor-blocks
+tap id:case-base-editor-blocks
+# Each block holds what `renderBlock` rendered for it.
+expect Block photo 60
+expect Block note 30
+# The content holds the three rows of 20 and the blocks' room.
+expect Content: 300x150
+# A press on a block's content is its own: the caret does not move.
+tap id:block-photo
+expect Pressed: 1
+expect Caret: none
+# The second line is below the block under the first, the third below
+# the block above it.
+tap id:measure
+expect Rows: 80 130
+covers [props] Editor.blocks
+covers [props] Editor.renderBlock
+
 # base-diff
 tap id:case-base-diff
 # Two changes, one line each, with a line of context around them: the
@@ -4563,6 +4598,10 @@ expect Scrolled: 0 470 390x600 390x100
 tap id:read-offset
 expect Offset: 0 470
 expect line TWENTY-FIVE
+# `ignoreWhitespace` compares lines without their whitespace: a line that
+# changed only there counts no change.
+tap id:whitespace
+expect Whitespace: 0 0 0
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -4574,6 +4613,7 @@ covers [props] DiffView.oldValue
 covers [props] DiffView.newValue
 covers [props] DiffView.patch
 covers [props] DiffView.contextLines
+covers [props] DiffView.ignoreWhitespace
 covers [props] DiffView.renderSeparator
 covers [props] DiffView.renderHunkActions
 covers [props] DiffView.renderFileHeader
@@ -5205,3 +5245,33 @@ covers [props] accessibilityActions
 covers [props] accessibilityDescribedBy
 covers [props] importantForAccessibility
 covers [events] onAccessibilityAction
+
+# base-host-props
+# A component's host takes `focusable`, as a view does.
+tap id:case-base-host-props
+prop id:focus-skipped focusable false
+prop id:focus-switch focusable false
+# The app's value for screen readers wins over the component's own, which
+# comes back once the app clears it.
+prop id:steps accessibilityValue text=Step 2 of 5
+tap id:unstep
+prop id:steps accessibilityValue min=0 max=100 now=40
+
+# base-field-described-by
+tap id:case-base-field-described-by
+# The help line is read after each control's name, on the element that
+# takes the focus: the switch, each radio of the group, both thumbs, the
+# triggers and the fields' inputs.
+prop label:Alerts accessibilityDescription Required for checkout.
+prop id:free accessibilityDescription Required for checkout.
+prop id:plus accessibilityDescription Required for checkout.
+prop label:Low accessibilityDescription Required for checkout.
+prop label:High accessibilityDescription Required for checkout.
+prop label:Food accessibilityDescription Required for checkout.
+prop label:Amount accessibilityDescription Required for checkout.
+prop label:Code accessibilityDescription Required for checkout.
+prop label:Tags accessibilityDescription Required for checkout.
+prop label:Deadline accessibilityDescription Required for checkout.
+prop label:Start accessibilityDescription Required for checkout.
+prop label:Color accessibilityDescription Required for checkout.
+covers [props] accessibilityDescribedBy

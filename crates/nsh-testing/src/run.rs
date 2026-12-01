@@ -506,7 +506,13 @@ fn readable_sources(map: &str, dir: &Path) -> String {
 fn set_files(sets: &[Registry]) -> Vec<(String, PathBuf)> {
     sets.iter()
         .flat_map(Registry::asset_files)
-        .map(|file| (file.path().to_owned(), PathBuf::from(file.source)))
+        .map(|file| {
+            // This crate turns on nsh-core's `declarations`, which keeps them.
+            let source = file
+                .source
+                .expect("nsh-testing builds keep the files' paths");
+            (file.path().to_owned(), PathBuf::from(source))
+        })
         .collect()
 }
 

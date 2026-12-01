@@ -432,6 +432,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
+    crate::navigation::window_opened(surface, id);
     crate::file_drop::window_opened(surface, id, hwnd);
     crate::shell::sync(surface, hwnd, None, resolved);
     place(&window, open);
@@ -1102,7 +1103,12 @@ pub(crate) fn handle(
         }
         // The system's handling (its bar goes in `crate::window`'s).
         WM_COMMAND | WM_DESTROY => Some(None),
-        m if m >= WM_APP => Some(None),
+        m if m >= WM_APP => {
+            if m == crate::notifications::taskbar_button_created() {
+                crate::notifications::reapply_badge(surface, hwnd);
+            }
+            Some(None)
+        }
         _ => None,
     }
 }
@@ -2096,5 +2102,134 @@ mod tests {
         close_all(surface);
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A dialog open from the first render is presented before the window
+    /// of the app's own that holds it opens (its insertion comes first in
+    /// the batch): it ends up in that window's tree, where its input goes,
+    /// not under the surface's root.
+    #[test]
+    fn a_dialog_presented_before_its_window_opens_moves_into_it() {
+        use nsh_core::{
+            Command, ModalConfig, MountItem,
+            desktop::{WindowKind, WindowOptions},
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let dialog = ModalConfig {
+            window: 7,
+            ..Default::default()
+        };
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("main");
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(opts.options.kind);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 7,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::ModalConfig {
+                    id: 20,
+                    config: dialog,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::ModalConfig {
+                    id: 7,
+                    config: ModalConfig::default(),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 7,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 7,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let window = root_view(surface, 7);
+        let parent = surface
+            .mounter
+            .borrow()
+            .views
+            .get(20)
+            .and_then(|dialog| dialog.parent_view());
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(window.is_some(), "the window opened");
+        assert_eq!(parent, window, "the dialog is in the window's tree");
+    }
+
+    /// The keys scroll the scroll view under the pointer in a window of the
+    /// app's own, whose tree a pick from the surface's root does not reach.
+    #[test]
+    fn the_keys_scroll_a_scroll_view_in_a_window_of_the_apps_own() {
+        use nsh_core::{MountItem, geometry::size};
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        open_test_window(surface, 7, None);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Frame {
+                    id: 7,
+                    frame: crate::geom::rect(0.0, 0.0, 400.0, 300.0),
+                },
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Scroll,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 20,
+                    frame: crate::geom::rect(0.0, 0.0, 400.0, 300.0),
+                },
+                MountItem::ScrollContent {
+                    id: 20,
+                    size: size(Points(400.0), Points(2000.0)),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let end = crate::input::KeyEvent {
+            vk: windows::Win32::UI::Input::KeyboardAndMouse::VK_END.0,
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+        };
+        let scrolled = {
+            let _input = enter(surface, 7);
+            crate::scroll::key(surface, &end, 200.0, 150.0)
+        };
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(scrolled, "End found no scroll view in the window");
     }
 }
