@@ -51,6 +51,7 @@ fn next_frame() {
 /// The virtual keys the agent presses.
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
+const VK_ESCAPE: u16 = 0x1B;
 const VK_A: u16 = 0x41;
 
 /// The surface the agent acts on, by key (its calls must be `Send`).
@@ -469,12 +470,17 @@ impl Native for WindowsNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // The mouse's back button goes back from wherever the focus is
-        // ([`crate::input`]), as in browsers.
-        let middle = self.viewport();
-        let at = point(Points(middle.width.0 / 2.0), Points(middle.height.0 / 2.0));
-        self.click(at, CLICK, 3);
-        Ok(())
+        // Escape, as a user goes back (as on macOS and Linux): what the
+        // app shows over the page (a popover, a toast) hears it before
+        // the navigation does. In a focused field it only leaves it, so
+        // then once more.
+        self.in_focused(|s| {
+            if crate::text_input::focused(s).is_some() {
+                synth::press(s, VK_ESCAPE, Modifiers::default());
+            }
+            synth::press(s, VK_ESCAPE, Modifiers::default());
+        })
+        .ok_or_else(|| self.gone())
     }
 
     fn answer_dialog(&self, button: Option<&str>) -> Result<(), String> {
