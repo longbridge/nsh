@@ -424,6 +424,9 @@ impl Surface {
     pub(crate) fn new(mtm: MainThreadMarker, environment: Environment) -> Rc<Surface> {
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let root = NshView::new(mtm, ROOT_ID, nsh_core::ViewKind::View);
+        // The core places every child (`NshView::place`): AppKit's
+        // autoresizing would only visit each one on every resize step.
+        root.ns().setAutoresizesSubviews(false);
         let surface = Rc::new(Surface {
             key,
             mtm,
@@ -700,6 +703,13 @@ impl Surface {
     /// layout at that size is applied before this returns, unless the
     /// engine takes longer than [`RESIZE_WAIT`] (see the module doc).
     pub(crate) fn resized(self: &Rc<Self>, width: f32, height: f32) {
+        // One transaction for the whole step, implicit animations off: the
+        // new size, the environment, the title bar's area and the layout
+        // that answers them commit together.
+        quiet(|| self.resize_to(width, height));
+    }
+
+    fn resize_to(self: &Rc<Self>, width: f32, height: f32) {
         {
             let mut s = self.root.state_mut();
             if s.frame.size.width.0 == width && s.frame.size.height.0 == height {
