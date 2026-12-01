@@ -129,10 +129,10 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
-sha2 = "0.10"
-sha1 = "0.10"
-md-5 = "0.10"
-hmac = "0.12"
+sha2 = "0.11"
+sha1 = "0.11"
+md-5 = "0.11"
+hmac = "0.13"
 crc32c = "0.6"
 # The image disk cache (`nsh_core::image::DiskCache`): HTTP dates and entry checksums.
 httpdate = "1"

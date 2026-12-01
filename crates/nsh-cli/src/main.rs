@@ -48,6 +48,12 @@ mod web;
 mod windows;
 mod xar;
 
+/// `bytes` in lowercase hex: a digest as checksums and manifests write it
+/// (`sha2` 0.11's digests have no `LowerHex`).
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},

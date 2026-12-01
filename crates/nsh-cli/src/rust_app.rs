@@ -2994,7 +2994,7 @@ panic = \"abort\"
                 hash.update(entry);
             }
         }
-        format!("{:x}", hash.finalize())
+        crate::hex(&hash.finalize())
     }
 
     /// Whether one of the app's crates ships an SVG file under its
