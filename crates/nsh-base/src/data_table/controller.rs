@@ -22,7 +22,6 @@ use super::{
     DataTableRange, DataTableSelection, DataTableSort, DataTableSortDirection, DataTableTarget,
     axis::{Anchor, Axis},
     columns::{Columns, Spec},
-    data::format_number,
     selection::{self, Move, Nav, Selectable, Selection},
 };
 use crate::window::RowWindow;
@@ -538,31 +537,23 @@ impl Dt {
     }
 
     /// Whether a footer row shows (tracked): the app labels one, or a column
-    /// has an aggregate.
+    /// has a footer text.
     pub(crate) fn footer_shown(&self) -> bool {
         self.layout_rev.get();
         self.props.footer_label.get().is_some()
             || self.st.borrow().defs.iter().any(|c| c.footer.is_some())
     }
 
-    /// The text of the footer cell of column `def` (tracked): the aggregate
-    /// of its cells over the rows in `data`, or nothing.
+    /// The text of the footer cell of column `def` (tracked), as the app
+    /// computed it.
     pub(crate) fn footer_text(&self, def: usize) -> SharedString {
         self.layout_rev.get();
-        let Some((aggregate, key)) = self
-            .st
+        self.st
             .borrow()
             .defs
             .get(def)
-            .and_then(|c| c.footer.map(|a| (a, c.key.clone())))
-        else {
-            return SharedString::default();
-        };
-        self.props.data.with(|data| {
-            data.aggregate(&key, def, aggregate)
-                .map(|v| SharedString::from(format_number(v)))
-                .unwrap_or_default()
-        })
+            .and_then(|c| c.footer.clone())
+            .unwrap_or_default()
     }
 
     /// The text of the cell of `row` in column `def`: empty outside the

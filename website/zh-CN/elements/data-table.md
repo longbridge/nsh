@@ -7,7 +7,7 @@ demo: el-data-table
 
 # DataTable
 
-`DataTable` 像电子表格那样显示行和列，并向两个方向滚动，行数和列数都不限。只创建视野中的单元格，所以一百万行、一万列的表格滚动起来与小表格一样流畅。行、列或单元格可以用指针和键盘选择；列有固定的宽度，拖动边缘调整宽度，拖动标题移动，可以在其他列滚动时固定在左侧或右侧，也可以排序。标题可以位于分组标签之下，表尾行可以对各列求和、计数或求平均，单元格和标题都可以由应用绘制。
+`DataTable` 像电子表格那样显示行和列，并向两个方向滚动，行数和列数都不限。只创建视野中的单元格，所以一百万行、一万列的表格滚动起来与小表格一样流畅。行、列或单元格可以用指针和键盘选择；列有固定的宽度，拖动边缘调整宽度，拖动标题移动，可以在其他列滚动时固定在左侧或右侧，也可以排序。标题可以位于分组标签之下，表尾行显示应用为各列计算好的文本，单元格和标题都可以由应用绘制。
 
 `DataTable` 提供布局、对齐、虚拟化和交互。应用通过 `classes` 和 `styles` 设置各部件的内边距、颜色、边框和选中态外观。Rust 用 `nsh_base::data_table()` 创建它，TSX 用 `nsh/base` 中的 `<DataTable>`。
 
@@ -81,7 +81,7 @@ fn table() -> impl IntoElement {
 | `selectable` | 是否参与选择。按钮或复选框所在的列设为 `false`。默认 `true`。 |
 | `cellClass` | 该列单元格的 classes，排在 `cell` 部件之后：单列的内边距或对齐。 |
 | `headerClass` | 该列标题的 classes，排在 `headerCell` 部件之后。 |
-| `footer` | 该列表尾单元格的聚合方式（`"sum"`、`"count"` 或 `"average"`），作用于 `data` 中的行（见[表尾汇总](#footer-totals)）。默认无。 |
+| `footer` | 该列表尾单元格的文本，由应用计算（见[表尾行](#footer-row)）。默认无。 |
 | `footerClass` | 该列表尾单元格的 classes，排在 `footerCell` 部件之后。 |
 | `positiveClass` | 该列中表示上涨的单元格的 classes：大于零的数字，或以 `+` 开头的文本。 |
 | `negativeClass` | 该列中表示下跌的单元格的 classes：小于零的数字，或以 `-` 开头的文本。 |
@@ -248,19 +248,22 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-<a id="footer-totals"></a>
+<a id="footer-row"></a>
 
-## 表尾汇总
+## 表尾行
 
-列的 `footer` 在表尾行中它的下方放一个聚合值，表尾行在行和列滚动时始终位于底部：它各数字的 `sum`（和）、有多少个单元格有值（`count`）或各数字的 `average`（平均）。有列设置聚合方式，或 `footerLabel` 给它命名时，这一行就显示；标签位于行号单元格中（显示 `rowHeader` 时）。表尾单元格与所在列对齐并一起横向滚动，固定列也一样，并应用 `footer`、`footerCell` 部件和该列的 `footerClass`。
+列的 `footer` 在表尾行中它的下方放一段文本，表尾行在行和列滚动时始终位于底部。文本由应用根据它持有的行计算——合计、计数或平均——并以字符串传入。有列设置 `footer`，或 `footerLabel` 给它命名时，这一行就显示；标签位于行号单元格中（显示 `rowHeader` 时）。表尾单元格与所在列对齐并一起横向滚动，固定列也一样，并应用 `footer`、`footerCell` 部件和该列的 `footerClass`。
 
 ```tsx
+const sum = (key: "score" | "won") =>
+  people.reduce((total, person) => total + person[key], 0);
+
 <DataTable
   columns={[
     { key: "name", title: "Name" },
-    { key: "score", title: "Score", align: "end", footer: "average" },
-    { key: "won", title: "Won", align: "end", footer: "sum" },
-    { key: "played", title: "Played", align: "end", footer: "count" },
+    { key: "score", title: "Score", align: "end", footer: String(sum("score") / people.length) },
+    { key: "won", title: "Won", align: "end", footer: String(sum("won")) },
+    { key: "played", title: "Played", align: "end", footer: String(people.length) },
   ]}
   data={people}
   footerLabel="Total"
@@ -269,7 +272,7 @@ const page = signal({ start: 0, rows: load(0) });
 />
 ```
 
-聚合覆盖 `data` 中（从 `dataStart` 开始）已持有的行，不包含应用尚未交出的行：分页的表格显示当前这一页的聚合值。聚合在原生代码中根据单元格计算，所以实时表格更新表尾时不会调用 JS；没有数字的列求和或求平均时显示为空。列的 `footerClass` 设置它自己的表尾单元格；应用的 `footer` 部件设置这一行的背景和分隔线。
+文本覆盖 `data` 中（从 `dataStart` 开始）已持有的行，不包含应用尚未交出的行：分页的表格显示当前这一页的汇总，除非应用自己把其他页也算进去。因为文本是属性，实时表格会随 `data` 的变化更新表尾。列的 `footerClass` 设置它自己的表尾单元格；应用的 `footer` 部件设置这一行的背景和分隔线。
 
 <a id="live-data"></a>
 
@@ -410,7 +413,7 @@ const columns: DataTableColumn[] = [
 | `cellClasses` | `.cell_classes(..)` | `DataTableCellClass[]` | `[]` | 单个单元格的类名，按数据行号和列下标对应，加在部件类和该列 `cellClass` 之后。单元格的文字仍由表格绘制。 |
 | `rowHeight` | `.row_height(..)` | `number` | `32` | 表体行的高度，单位为点；在终端里一行就是一个 Cell。 |
 | `headerHeight` | `.header_height(..)` | `number` | 行高 | 标题行的高度；在终端里标题行就是一个 Cell。 |
-| `footerLabel` | `.footer_label(..)` | `string` | 无 | 表尾汇总的名称，显示在它的行号单元格中；没有列设置 `footer` 时，它是这一行显示的唯一原因。 |
+| `footerLabel` | `.footer_label(..)` | `string` | 无 | 表尾行的名称，显示在它的行号单元格中；没有列设置 `footer` 时，它是这一行显示的唯一原因。 |
 | `groups` | `.groups(..)` | `DataTableColumnGroup[][]` | `[]` | 列上方的标签，从最低一层开始。 |
 | `sort` | `.sort(..)` | `DataTableSort` | | 数据的排序依据，显示在标题上。 |
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | 按下和按键可以选择行。 |

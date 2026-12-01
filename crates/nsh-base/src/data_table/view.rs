@@ -1719,8 +1719,8 @@ fn header(dt: Dt, custom: bool) -> impl IntoElement {
 
 // The footer.
 
-/// The footer row: the label in the row header and every column's aggregate,
-/// in the body's regions, under the rows and over the desktops' bar.
+/// The footer row: the label in the row header and every column's footer
+/// text, in the body's regions, under the rows and over the desktops' bar.
 fn footer(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let w = windows(&dt);
@@ -1851,7 +1851,7 @@ fn footer_cell(dt: Dt, def: usize, which: Region, w: Windows) -> impl IntoElemen
     .child(label)
 }
 
-/// The footer's row header cell: the app's label for the summary.
+/// The footer's row header cell: the app's label for the row.
 fn footer_lead(dt: Dt) -> impl IntoElement {
     let props = dt.props;
     let shown = {

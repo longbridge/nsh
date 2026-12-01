@@ -16,8 +16,6 @@ use nsh_core::element::{
 };
 use rustc_hash::FxHashMap;
 
-use super::DataTableAggregate;
-
 /// What a cell holds.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) enum Cell {
@@ -165,36 +163,6 @@ impl DataTableRows {
         match self.names.get(key) {
             Some(&c) => self.named.get(c),
             None => self.indexed.get(position),
-        }
-    }
-
-    /// The footer value of the column `key` at `position` for `aggregate`:
-    /// the sum, count or average of its cells over the rows given. `None`
-    /// for a sum or an average with no number to take.
-    pub(crate) fn aggregate(
-        &self,
-        key: &str,
-        position: usize,
-        aggregate: DataTableAggregate,
-    ) -> Option<f64> {
-        let (mut numbers, mut values, mut sum) = (0usize, 0usize, 0.0);
-        for cell in self.column(key, position).map_or(&[][..], Vec::as_slice) {
-            match cell {
-                Cell::Empty => {}
-                Cell::Number(n) => {
-                    numbers += 1;
-                    values += 1;
-                    sum += n;
-                }
-                _ => values += 1,
-            }
-        }
-        match aggregate {
-            DataTableAggregate::Sum => (numbers > 0 && sum.is_finite()).then_some(sum),
-            DataTableAggregate::Count => Some(values as f64),
-            DataTableAggregate::Average => {
-                (numbers > 0 && sum.is_finite()).then_some(sum / numbers as f64)
-            }
         }
     }
 

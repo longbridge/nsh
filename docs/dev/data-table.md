@@ -11,7 +11,7 @@ supplies padding, colors, borders and state feedback through `classes` and `styl
 
 | File | What |
 |---|---|
-| `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `DataTableAggregate` (a footer cell's `Sum`, `Count` or `Average`), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
+| `mod.rs` | The component: `DataTableProps`, `DataTableEvent`, `DataTableApi` (the ref's methods); the values: `DataTableAlign`, `DataTableSortDirection` (`PropEnum`s), `nsh_base::data_table::ColumnFixed` (`None` / `Left` / `Right`, following GPUI Kit's side naming), `DataTableColumn`, `DataTableColumnGroup`, `DataTableSort`, `DataTableSelection`, `DataTableRange`, `DataTableCell`, ... (`JsObject`s) |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `DataTableClasses`, `DataTableStyles` and `DataTablePart` |
 | `data.rs` | `DataTableRows`: the rows from JS (arrays, or objects by the columns' keys) or from Rust a typed column at a time (`new`, `texts`, `numbers`, `bools`, as the core's `Rows::from_columns`), each field as a `Cell` |
 | `axis.rs` | `Axis`: one axis's real extent against the extent the scroll views get (see "Huge tables") |
@@ -128,12 +128,10 @@ viewport and from the body, the hit layer and the empty and loading overlays. On
 its own band under it (`Geo::strip`, `STRIP`), so the footer never covers the bar; with no footer the bar lies over
 the body's last points as before.
 
-`DataTableAggregate` is computed in Rust over the rows in `data` (`DataTableRows::aggregate`, `data.rs`), never in JS:
-`Sum` and `Average` take the numeric cells and are blank with none, `Count` counts the cells with a value. The scope is
-the rows held, not `rowCount`: a paged table shows the aggregate of the page it holds, as the user page says.
-`footer_text` reads the columns through `layout_rev` and the data through `data`, so a tick changes the footer without
-a render of the rows. A column's `footerClass` comes after the `footerCell` part (`column_parts`), and the label takes
-the `footerCell` part in the row header's place.
+A column's `footer` is text the app computes and passes as a string; the table draws it and aggregates nothing. The
+scope is the app's: the rows held, not `rowCount`, unless the app counts more, as the user page says. `footer_text`
+reads the columns through `layout_rev`, so a change to the props changes the footer. A column's `footerClass` comes
+after the `footerCell` part (`column_parts`), and the label takes the `footerCell` part in the row header's place.
 
 ## Performance
 

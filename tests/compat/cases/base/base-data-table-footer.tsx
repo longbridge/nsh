@@ -1,17 +1,27 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `DataTable`'s
-// footer row, whose label names the summary in the row header and whose
-// cells sum and average the rows the table holds.
+// footer row, whose label names the row in the row header and whose cells
+// show the totals the app computes.
 import { View } from "nsh";
 import { DataTable } from "nsh/base";
 
-const columns = [
-  { key: "name", title: "Name" },
-  { key: "qty", title: "Qty", align: "end" as const, footer: "sum" as const },
-  { key: "price", title: "Price", align: "end" as const, footer: "average" as const },
-];
 const rows = [
   { name: "Ada", qty: 10, price: 2 },
   { name: "Grace", qty: 20, price: 4 },
+];
+const columns = [
+  { key: "name", title: "Name" },
+  {
+    key: "qty",
+    title: "Qty",
+    align: "end" as const,
+    footer: String(rows.reduce((sum, row) => sum + row.qty, 0)),
+  },
+  {
+    key: "price",
+    title: "Price",
+    align: "end" as const,
+    footer: String(rows.reduce((sum, row) => sum + row.price, 0) / rows.length),
+  },
 ];
 
 export default function BaseDataTableFooter() {

@@ -9,11 +9,11 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableAggregate, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSort,
+    DataTableAlign, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSort,
     DataTableSortDirection, data_table, resize_handle,
 };
 use nsh_core::{
-    Command, MountItem, NodeId, Size,
+    Command, MountItem, NodeId, Size, TextAlign,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
@@ -1011,23 +1011,59 @@ fn typed_row_styles_merge_in_order_the_later_winning() {
     assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
 }
 
-/// A column whose footer cell is `aggregate`.
-fn footer_column(key: &str, aggregate: DataTableAggregate) -> DataTableColumn {
+/// A column whose footer cell shows `footer`, as the app computed it.
+fn footer_column(key: &str, footer: &str) -> DataTableColumn {
     let mut column = column(key);
-    column.footer = Some(aggregate);
+    column.footer = Some(footer.to_owned().into());
     column
 }
 
-/// Two quotes, the second without a symbol: a footer counts the symbols,
-/// sums the quantities and averages the prices.
+/// The x of the text `text` on screen.
+fn text_left(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+        .bounds
+        .origin
+        .x
+        .0
+}
+
+/// The y of the text `text` on screen.
+fn text_top(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+        .bounds
+        .origin
+        .y
+        .0
+}
+
+/// The alignment of the text `text` on screen.
+fn text_align(app: &Headless, text: &str) -> TextAlign {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .and_then(|node| node.text.map(|t| t.text.align))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+}
+
+/// Two quotes, the second without a symbol: the app's footer texts show a
+/// count, a sum and an average.
 #[component]
 fn FooterQuotes() -> impl IntoElement {
     data_table()
         .h(px(200.0))
         .columns(vec![
-            footer_column("symbol", DataTableAggregate::Count),
-            footer_column("qty", DataTableAggregate::Sum),
-            footer_column("last", DataTableAggregate::Average),
+            footer_column("symbol", "1"),
+            footer_column("qty", "30"),
+            footer_column("last", "3"),
         ])
         .data(
             DataTableRows::new(2)
@@ -1038,24 +1074,13 @@ fn FooterQuotes() -> impl IntoElement {
 }
 
 #[test]
-fn a_footer_row_sits_under_the_rows_with_each_columns_aggregate() {
+fn a_footer_row_shows_the_texts_the_app_gives() {
     let mut app = start::<FooterQuotes>();
     app.wait_for("30").unwrap();
-    let nodes = app.screen().layout_nodes();
-    let top = |text: &str| {
-        nodes
-            .iter()
-            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
-            .unwrap_or_else(|| panic!("{text} on screen"))
-            .bounds
-            .origin
-            .y
-            .0
-    };
-    assert_eq!(top("1"), top("30"), "the count and the sum share a row");
-    assert_eq!(top("3"), top("30"), "the average too");
+    assert_eq!(text_top(&app, "1"), text_top(&app, "30"), "one row");
+    assert_eq!(text_top(&app, "3"), text_top(&app, "30"), "one row");
     assert!(
-        top("30") > top("20"),
+        text_top(&app, "30") > text_top(&app, "20"),
         "under the rows: {:?}",
         app.screen().texts()
     );
@@ -1076,54 +1101,50 @@ fn a_footer_row_sits_under_the_rows_with_each_columns_aggregate() {
     );
 }
 
-/// A footer's label names the summary in the row header.
+/// A footer's label names the row in its row header.
 #[component]
 fn LabelledFooter() -> impl IntoElement {
     data_table()
         .h(px(160.0))
         .row_header(true)
-        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+        .columns(vec![footer_column("qty", "15")])
         .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
         .footer_label("Total")
 }
 
 #[test]
-fn a_footer_label_names_the_summary_in_the_row_header() {
+fn a_footer_label_names_the_row_in_the_row_header() {
     let mut app = start::<LabelledFooter>();
     app.wait_for("Total").unwrap();
-    let nodes = app.screen().layout_nodes();
-    let top = |text: &str| {
-        nodes
-            .iter()
-            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
-            .unwrap_or_else(|| panic!("{text} on screen"))
-            .bounds
-            .origin
-            .y
-            .0
-    };
-    assert_eq!(top("Total"), top("15"), "the label is the summary's row");
+    assert_eq!(text_top(&app, "Total"), text_top(&app, "15"), "one row");
 }
 
-/// A table of ten rows that holds only the two from row 4: the footer sums
-/// what it holds, as paging components do.
+/// Footer texts in columns aligned at the start, in the middle and at the
+/// end.
 #[component]
-fn PagedFooter() -> impl IntoElement {
+fn AlignedFooter() -> impl IntoElement {
+    let mut center = footer_column("center", "middle");
+    center.align = DataTableAlign::Center;
+    let mut end = footer_column("end", "right");
+    end.align = DataTableAlign::End;
     data_table()
         .h(px(160.0))
-        .row_header(true)
-        .row_count(Some(10))
-        .data_start(4)
-        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
-        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
-        .footer_label("Total")
+        .columns(vec![footer_column("start", "left"), center, end])
+        .data(
+            DataTableRows::new(1)
+                .texts("start", ["a"])
+                .texts("center", ["b"])
+                .texts("end", ["c"]),
+        )
 }
 
 #[test]
-fn a_footer_aggregates_the_rows_the_table_holds() {
-    let mut app = start::<PagedFooter>();
-    app.wait_for("15").unwrap();
-    assert!(app.shows("15"), "{:?}", app.screen().texts());
+fn a_footer_cell_takes_its_columns_alignment() {
+    let mut app = start::<AlignedFooter>();
+    app.wait_for("left").unwrap();
+    assert_eq!(text_align(&app, "left"), TextAlign::Left);
+    assert_eq!(text_align(&app, "middle"), TextAlign::Center);
+    assert_eq!(text_align(&app, "right"), TextAlign::Right);
 }
 
 /// A footer cell takes the `footerCell` part, the label included.
@@ -1138,7 +1159,7 @@ fn StyledFooter() -> impl IntoElement {
     data_table()
         .h(px(160.0))
         .row_header(true)
-        .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+        .columns(vec![footer_column("qty", "15")])
         .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
         .footer_label("Total")
         .styles(styles)
@@ -1155,7 +1176,7 @@ fn a_footer_cell_takes_the_footer_cell_part() {
 /// A footer cell takes its column's `footerClass` after the part's classes.
 #[component]
 fn ClassedFooter() -> impl IntoElement {
-    let mut qty = footer_column("qty", DataTableAggregate::Sum);
+    let mut qty = footer_column("qty", "15");
     qty.footer_class = Some("text-[#0000ff]".into());
     data_table()
         .h(px(160.0))
@@ -1176,16 +1197,20 @@ fn a_footer_cell_takes_its_columns_footer_class() {
 /// the cells of their own regions, the fixed column's too.
 #[component]
 fn FixedFooter() -> impl IntoElement {
-    let summed = |key: &str, width: f32| {
-        let mut column = footer_column(key, DataTableAggregate::Sum);
+    let summed = |key: &str, footer: &str, width: f32| {
+        let mut column = footer_column(key, footer);
         column.width = Some(px(width));
         column
     };
-    let mut fixed = summed("a", 100.0);
+    let mut fixed = summed("a", "20", 100.0);
     fixed.fixed = nsh_base::data_table::ColumnFixed::Left;
     data_table()
         .h(px(160.0))
-        .columns(vec![fixed, summed("b", 300.0), summed("c", 300.0)])
+        .columns(vec![
+            fixed,
+            summed("b", "4", 300.0),
+            summed("c", "6", 300.0),
+        ])
         .data(
             DataTableRows::new(2)
                 .numbers("a", [10.0, 10.0])
@@ -1198,30 +1223,119 @@ fn FixedFooter() -> impl IntoElement {
 fn a_fixed_columns_footer_stays_under_its_cells() {
     let mut app = start::<FixedFooter>();
     app.wait_for("20").unwrap();
-    let nodes = app.screen().layout_nodes();
-    let left = |text: &str| {
-        nodes
-            .iter()
-            .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
-            .unwrap_or_else(|| panic!("{text} on screen"))
-            .bounds
-            .origin
-            .x
-            .0
-    };
-    assert_eq!(left("20"), left("10"), "under the fixed column");
-    assert_eq!(left("4"), left("2"), "under a scrolling column");
+    assert_eq!(
+        text_left(&app, "20"),
+        text_left(&app, "10"),
+        "under the fixed column"
+    );
+    assert_eq!(
+        text_left(&app, "4"),
+        text_left(&app, "2"),
+        "under a scrolling column"
+    );
 }
 
-/// A quantity that the app changes: the footer follows it.
+/// Wide footers that move with the columns they belong to.
+#[component]
+fn ScrollingFooter() -> impl IntoElement {
+    let first = signal(0);
+    let mut columns = Vec::new();
+    for (key, footer) in [("a", "a-total"), ("b", "b-total"), ("c", "c-total")] {
+        let mut column = footer_column(key, footer);
+        column.width = Some(px(300.0));
+        columns.push(column);
+    }
+    view()
+        .child(
+            data_table()
+                .h(px(200.0))
+                .columns(columns)
+                .data(
+                    DataTableRows::new(1)
+                        .texts("a", ["Wheel target"])
+                        .texts("b", ["Second"]),
+                )
+                .on_visible_columns_change(move |range: &nsh_base::DataTableRange| {
+                    first.set(range.start);
+                }),
+        )
+        .child(text(move || format!("First column {}", first.get())))
+}
+
+#[test]
+fn a_footer_scrolls_with_its_columns() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrollingFooter>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("First column 0").unwrap();
+    assert_eq!(
+        text_left(&app, "a-total"),
+        text_left(&app, "Wheel target"),
+        "under its column before scrolling"
+    );
+    app.wheel("text:Wheel target", point(px(400.0), px(0.0)))
+        .unwrap();
+    app.wait_for("First column 1").unwrap();
+    assert_eq!(
+        text_left(&app, "b-total"),
+        text_left(&app, "Second"),
+        "under its column after scrolling"
+    );
+}
+
+/// A table with no footer text and no label: its rows, and no footer row.
+#[component]
+fn FooterlessRows() -> impl IntoElement {
+    data_table()
+        .h(px(160.0))
+        .columns(vec![column("qty")])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+}
+
+#[test]
+fn no_footer_row_shows_when_nothing_is_set() {
+    let mut app = start::<FooterlessRows>();
+    app.wait_for("7").unwrap();
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .expect("the grid");
+    let body_rows = grid
+        .children
+        .iter()
+        .filter(|row| {
+            row.role == Some(AccessibilityRole::Row)
+                && row
+                    .children
+                    .iter()
+                    .any(|cell| cell.role == Some(AccessibilityRole::Cell))
+        })
+        .count();
+    assert_eq!(body_rows, 2, "one row for each data row, none for a footer");
+}
+
+/// A quantity that the app changes: the footer shows the text it computes.
 #[component]
 fn LiveFooter() -> impl IntoElement {
     let qty = signal(5.0);
     view()
         .child(dynamic(move || {
+            let mut column = column("qty");
+            column.footer = Some(format!("{}", qty.get() + 1.0).into());
             data_table()
                 .h(px(160.0))
-                .columns(vec![footer_column("qty", DataTableAggregate::Sum)])
+                .columns(vec![column])
                 .data(DataTableRows::new(2).numbers("qty", [qty.get(), 1.0]))
         }))
         .child(
@@ -1234,7 +1348,7 @@ fn LiveFooter() -> impl IntoElement {
 }
 
 #[test]
-fn a_footer_follows_the_rows_it_aggregates() {
+fn a_footer_shows_the_text_the_app_updates() {
     let mut app = start::<LiveFooter>();
     app.wait_for("6").unwrap();
     app.press("id:add").unwrap();

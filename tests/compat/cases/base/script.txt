@@ -4699,8 +4699,8 @@ expect Widths: fill 390 fitted true
 
 # base-data-table-footer
 tap id:case-base-data-table-footer
-# The footer row names its summary in the row header and sums and averages
-# the rows held under its columns.
+# The footer row names the row in the row header and shows the totals the
+# app computed under its columns.
 expect Total
 expect 30
 expect 3
