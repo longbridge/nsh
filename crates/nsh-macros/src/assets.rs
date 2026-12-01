@@ -633,7 +633,7 @@ mod tests {
                 ("logo@2x.png", "Image"),
             ]
         );
-        // Each one's source is the file on this system, except in a release
+        // Each one's source is the file on this system (`Some`), except in a release
         // build without nsh-core's `declarations`: a packaged app's binary
         // carries no path of the machine that built it.
         let source = dir.join("logo@2x.png");
