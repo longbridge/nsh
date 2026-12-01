@@ -2025,13 +2025,17 @@ thread_local! {
     pub(crate) static NOT_BOX: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
 }
 
-/// Whether `props` leave a view a layer node: accessibility and `testID`
-/// only, which its own view answers for (#2066).
+/// Whether `props` leave a view a layer node: accessibility only, which
+/// its own view answers for (#2066). A `testID` too on a table cell (#3807):
+/// elsewhere it names a view tools look up in the view hierarchy.
 pub(crate) fn box_props(props: &nsh_core::ViewProps) -> bool {
     *props == Default::default() || {
+        let cell = props.accessibility.role == nsh_core::AccessibilityRole::Cell;
         let mut props = props.clone();
         props.accessibility = Default::default();
-        props.test_id = None;
+        if cell {
+            props.test_id = None;
+        }
         props == Default::default()
     }
 }
@@ -3631,7 +3635,7 @@ impl NshView {
     /// A layer node: a plain view whose decoration its box draws itself
     /// ([`crate::decor::box_draws`]: a background, a uniform border, one
     /// radius, a clip, its opacity), with no listener, props but
-    /// accessibility and `testID`, tracked states, hosted views, inputs,
+    /// accessibility ([`box_props`]), tracked states, hosted views, inputs,
     /// scrolling or child views (#2066): nothing needs its `NSView` in the
     /// hierarchy. Its box ([`Ivars::cell_box`]) is in its nearest view's
     /// layer tree, at any depth, and holds its own leaves. Its own view

@@ -906,6 +906,10 @@ pub(crate) fn style_box_draws(style: &ViewStyle) -> bool {
         && style.blend_mode == Default::default()
         && style.transition.is_none()
         && style.animation.is_none()
+        // A shadow, and what its own view does: a cursor, a material.
+        && style.elevation.0 <= 0.0
+        && style.cursor == Default::default()
+        && style.backdrop_material == Default::default()
 }
 
 /// Draws `s`'s decoration ([`box_draws`]) on a layer node's box of `size`

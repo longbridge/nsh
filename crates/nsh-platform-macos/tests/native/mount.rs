@@ -1145,16 +1145,8 @@ fn LeafBox() -> impl IntoElement {
             .w(move || Length::from(px(size().0)))
             .h(move || Length::from(px(size().1)))
     };
-    // Its parent has a listener too: a plain one would be a layer node
-    // (#2066), with no view of its own in the hierarchy to find.
     view()
-        .child(
-            view()
-                .test_id("leaf-box")
-                .items_start()
-                .on_press(|| {})
-                .child(label()),
-        )
+        .child(view().test_id("leaf-box").items_start().child(label()))
         .child(
             view()
                 .test_id("view-box")
