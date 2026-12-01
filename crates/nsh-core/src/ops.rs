@@ -3959,6 +3959,10 @@ pub enum Prop {
     /// root.
     #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
     UiTheme(Box<str>),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges (`setSnapToWindowMargin`), on the root.
+    #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]
+    SnapToWindowMargin(Points),
     /// An image option.
     #[prop(nested)]
     Image(ImageProp),

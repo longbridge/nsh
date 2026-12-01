@@ -7282,6 +7282,20 @@ impl<M: TextEngine> Core<M> {
             Action::Audio(action) => self.audio_action(action),
             Action::Notification(action) => self.notification_action(action),
             Action::LoginItem(enabled, answer) => self.login_item_action(enabled, answer),
+            Action::SnapToWindowMargin(margin) => self.set_snap_to_window_margin(margin),
+            Action::ChooseMenuItem(item) => {
+                // As the platform's menu bar reports a choice: a view's
+                // handler runs here, JS's in JS.
+                let payload =
+                    EventPayload::Map(vec![("id", crate::PayloadValue::Number(f64::from(item)))]);
+                if !self.dispatch_event(crate::ROOT_ID, EventKind::Menu, &payload) {
+                    self.events.push(crate::element::JsEvent::Event(
+                        crate::ROOT_ID,
+                        EventKind::Menu,
+                        payload,
+                    ));
+                }
+            }
             Action::NextUrlSchemeOpen(task, answer) => {
                 let executor = &self.components.executor;
                 self.components

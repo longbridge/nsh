@@ -2249,6 +2249,16 @@ pub(crate) fn desktop_command(command: crate::desktop::DesktopCommand) {
     ));
 }
 
+/// Sets the distance every overlay without a `margin` of its own (menus,
+/// submenus, popovers, tooltips, hover cards, popups) keeps from the edges
+/// of the window's safe area: placed, flipped and shrunk within it, so
+/// none touches the window's edge. Default
+/// [`crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN`] (8 points); `0` lets them
+/// reach the edges. TS: `setSnapToWindowMargin(points)` from `nsh`.
+pub fn set_snap_to_window_margin(margin: crate::geometry::Points) {
+    act(Action::SnapToWindowMargin(margin));
+}
+
 /// Asks the core whether the app launches at login (`enabled` `None`) or
 /// to change it ([`Action::LoginItem`]).
 pub(crate) fn login_item_request(

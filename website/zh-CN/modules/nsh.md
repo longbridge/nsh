@@ -322,6 +322,14 @@ brand("#e11d48");
 setTheme(null); // 恢复应用的主题
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+设置浮层与窗口边缘保持的距离：菜单及其子菜单、Popover、Tooltip、HoverCard 和 Popup 都在窗口安全区域减去这段距离的范围内放置、翻转和缩小，不会贴到窗口边缘。默认 8 点；设为 `0` 时可以贴边。浮层自己的 `margin` 属性优先。Rust：`set_snap_to_window_margin(px(points))`。
+
 ## appInfo
 
 ```ts

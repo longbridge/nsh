@@ -1520,6 +1520,9 @@ pub struct Core<M: TextEngine> {
     /// when the platform shows them beyond the root view
     /// ([`Core::set_overlay_area`]).
     overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// The distance overlays without a `margin` of their own keep from the
+    /// edges of their room ([`Core::set_snap_to_window_margin`]).
+    snap_to_window_margin: Points,
     list_binds: Vec<ListBind>,
     /// The lists keeping items rendered ([`Core::sync_kept`]).
     kept_lists: Vec<Key>,
@@ -1918,6 +1921,7 @@ impl<M: TextEngine> Core<M> {
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
             overlay_bounds: None,
+            snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
             selection_kept: Vec::new(),
@@ -2031,6 +2035,28 @@ impl<M: TextEngine> Core<M> {
         if self.root_overlay_shown() {
             self.needs_layout = true;
         }
+    }
+
+    /// The distance the overlays without a `margin` of their own (menus,
+    /// popovers, tooltips, popups) keep from the edges of the window's
+    /// safe area ([`crate::element::set_snap_to_window_margin`]): they are placed,
+    /// flipped and shrunk within it, so none touches the window's edge.
+    pub fn set_snap_to_window_margin(&mut self, margin: Points) {
+        let margin = Points(margin.0.max(0.0));
+        if self.snap_to_window_margin == margin {
+            return;
+        }
+        self.snap_to_window_margin = margin;
+        for (_, node) in &mut self.nodes {
+            if let Some(root) = node.root.as_mut()
+                && let Some(overlay) = root.overlay.as_mut()
+                && !overlay.margin_set
+            {
+                overlay.placed = None;
+                root.laid_out = None;
+            }
+        }
+        self.needs_layout = true;
     }
 
     /// The platform presents root `id` (a modal) at `size`, with `insets`
@@ -4059,6 +4085,9 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                if id == crate::ROOT_ID {
+                    self.remember_app_menu(desktop);
+                }
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -5551,6 +5580,26 @@ impl<M: TextEngine> Core<M> {
     /// `desktop`'s menu and tray icons as the app may load them
     /// ([`Self::media_source`]): a refused icon is dropped (the item shows
     /// none) and reported.
+    /// Keeps the application menu and its labels where `MenuBar` reads them
+    /// ([`crate::element::desktop::application_menu`]).
+    fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
+        use crate::desktop::DesktopCommand;
+        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+            DesktopCommand::SetMenu(items) => {
+                let items = items.clone();
+                Box::new(move |m| m.items = items)
+            }
+            DesktopCommand::SetMenuLabels(labels) => {
+                let labels = (**labels).clone();
+                Box::new(move |m| m.labels = labels)
+            }
+            _ => return,
+        };
+        let _entered = self.components.runtime.enter();
+        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
+        signal.update(change);
+    }
+
     fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
         use crate::{
             ImageSource,
@@ -6764,6 +6813,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_ui_theme(&json);
                 return Ok(());
             }
+            Prop::SnapToWindowMargin(margin) => {
+                self.set_snap_to_window_margin(margin);
+                return Ok(());
+            }
             Prop::LayoutDirection(rtl) => {
                 // The surface's direction (the root's): the user's language, as
                 // JS or the policy sets it.
@@ -7160,6 +7213,14 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                 });
+                if matches!(prop, OverlayProp::Margin(_))
+                    && let Some(state) = self.overlay_mut(key)
+                    && !state.margin_set
+                {
+                    state.margin_set = true;
+                    state.placed = None;
+                    self.needs_layout = true;
+                }
                 return Ok(());
             }
             Prop::Tooltip(content) => {

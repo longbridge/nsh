@@ -1219,10 +1219,38 @@ fn menu(cx: *mut JsContext) -> JsValue {
         qjs::JS_SetPropertyStr(cx, o, c"setApplicationMenu".as_ptr(), set);
         let pop = reactive::new_function(cx, c"popup", popup, 2);
         qjs::JS_SetPropertyStr(cx, o, c"popup".as_ptr(), pop);
+        let f = reactive::new_function(cx, c"perform", perform, 1);
+        qjs::JS_SetPropertyStr(cx, o, c"perform".as_ptr(), f);
         let bar = reactive::new_function(cx, c"setMenuBar", set_menu_bar, 1);
         qjs::JS_SetPropertyStr(cx, o, c"setMenuBar".as_ptr(), bar);
         o
     }
+}
+
+/// `Menu.perform(role)`: performs a menu role as the application menu's
+/// item of that role does.
+unsafe extern "C" fn perform(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let name = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    let Some(role) = name
+        .as_deref()
+        .and_then(nsh_core::desktop::MenuRole::from_name)
+    else {
+        return throw(
+            cx,
+            "Menu.perform: expected a menu role (\"copy\", \"paste\", …)",
+        );
+    };
+    if !os(cx).is_desktop() {
+        return UNDEFINED;
+    }
+    send(cx, DesktopCommand::PerformMenuRole(role))
+        .err()
+        .unwrap_or(UNDEFINED)
 }
 
 /// `Menu.setMenuBar(mode)`: when the window's menu bar shows, where the
@@ -1586,6 +1614,13 @@ export interface MenuModule {
    * again to change it (in an `effect`, it follows the signals it reads);
    * `null` restores the platform's default menu. */
   setApplicationMenu(items: readonly (MenuItem | null | undefined | false)[] | null): void;
+  /** Performs `role` as the application menu's item of that role does:
+   * `"copy"`, `"paste"` and the other edit roles act on the focused view,
+   * window roles on the focused window, `"quit"` asks as the Quit item does.
+   * For menus the app draws itself, such as `MenuBar` from `nsh/base`.
+   * Standalone apps on macOS, Windows and Linux; elsewhere it does
+   * nothing. A `TypeError` for an unknown role. */
+  perform(role: MenuRole): void;
   /** When the window's menu bar shows on Windows and Linux where the app's
    * window draws the application menu as a bar (the GPUI backend):
    * `"shown"` (the default) always; `"autoHide"` only after Alt is pressed

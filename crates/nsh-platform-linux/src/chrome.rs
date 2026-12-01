@@ -26,9 +26,9 @@
 //! - **Menus** are `gio::Menu` models: separators split sections, each
 //!   item is an action of a group inserted on the window (`nsh.item-N`;
 //!   checkable items are stateful boolean actions, so the menu shows the
-//!   check), disabled items disabled actions. The menu bar is a
-//!   `gtk::PopoverMenuBar` above the app, not shown while the title bar is
-//!   hidden or in full screen; shortcuts are dispatched by the window's
+//!   check), disabled items disabled actions. Windows show no
+//!   menu bar: the app opens its menus where it wants (a menu button in
+//!   its title bar), while the application menu's shortcuts are dispatched by the window's
 //!   key decision ([`crate::key_focus::press`]) after the app's own
 //!   bindings (`keymap::claims`) and the focused view's raw keys and
 //!   capture, and before its defaults, so a capture takes a menu key. The
@@ -180,7 +180,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            // Completed with the standard Edit menu and Quit item.
+            *c.menu.borrow_mut() = menu.as_ref().map(|items| {
+                let mut bar = nsh_core::desktop::menu_bar(items, false);
+                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                bar.into()
+            });
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }
@@ -202,6 +207,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CancelQuitRequest => {
             crate::quit_request::answer(surface);
         }
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // Quits as above, then the runner starts the app again.
         DesktopCommand::Restart => crate::app::restart(),
         // Addressed to a dialog root ([`crate::window`]).
@@ -739,7 +745,11 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
     } else {
         Some(shortcuts.into())
     };
-    set_menu_bar(surface, Some(&model));
+    // Linux windows show no menu bar of their own: the app decides where
+    // its menus open (a menu button in its title bar). The menu's
+    // shortcuts and actions stay.
+    let _ = model;
+    set_menu_bar(surface, None);
 }
 
 /// The application menu's shortcut for `event`, as GTK's

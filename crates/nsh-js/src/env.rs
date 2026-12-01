@@ -356,6 +356,44 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     ),
 );
 
+/// `setSnapToWindowMargin(points)`: the distance overlays without a `margin`
+/// keep from the window's edges ([`nsh_core::element::set_snap_to_window_margin`]).
+unsafe extern "C" fn set_snap_to_window_margin(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let v = arg(argc, argv, 0);
+    let mut n = 0.0f64;
+    // SAFETY: an inline tag check, then a number read on a live context.
+    let number = unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 };
+    if !number || !n.is_finite() || n < 0.0 {
+        return type_error(
+            cx,
+            "setSnapToWindowMargin: expected a number of points, 0 or more",
+        );
+    }
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::SnapToWindowMargin(nsh_core::geometry::Points(n as f32)),
+    };
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
+
+/// `setSnapToWindowMargin` of `nsh`.
+pub(crate) const SET_SNAP_TO_WINDOW_MARGIN_EXPORT: crate::modules::Item = (
+    "setSnapToWindowMargin",
+    Export::Function(set_snap_to_window_margin, 1),
+    Ts::function(
+        "Sets the distance, in points, that every overlay without a `margin` of its\nown (menus and their submenus, popovers, tooltips, hover cards, popups)\nkeeps from the edges of the window's safe area: it is placed, flipped and\nshrunk within it, so none touches the window's edge. The default is 8;\n`0` lets them reach the edges. A `TypeError` for a negative or non-finite\nnumber.",
+        &["(points: number): void"],
+    ),
+);
+
 /// `token(name)`: the design token `name` in the appearance shown (a
 /// color as `#rrggbbaa`, a number, a font family), `undefined` when there
 /// is none. Reading it tracks the tokens and the appearance.

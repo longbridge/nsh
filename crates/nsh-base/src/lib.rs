@@ -95,6 +95,7 @@ pub use crate::emoji_picker::EMOJI_DATA;
 #[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub const MATH_FONTS: &[u8] = include_bytes!("../fonts/katex.pack.zst");
+mod menu_bar;
 mod theme;
 mod time_field;
 mod title_bar;
@@ -191,6 +192,7 @@ pub use crate::{
         MenuSeparatorElement, MenuSeparatorProps, Submenu, SubmenuElement, SubmenuEvent,
         SubmenuProps, context_menu, menu, menu_item, menu_list, menu_separator, submenu,
     },
+    menu_bar::{MenuBar, MenuBarElement, MenuBarProps, menu_bar},
     menu_button::{
         MenuButton, MenuButtonElement, MenuButtonEvent, MenuButtonItem, MenuButtonProps,
         menu_button,
@@ -438,6 +440,7 @@ pub mod parts {
         registry
             .register::<ContextMenu>()
             .register::<Menu>()
+            .register::<crate::MenuBar>()
             .register::<MenuButton>()
             .register::<MenuItem>()
             .register::<MenuSeparator>()
@@ -689,6 +692,7 @@ mod tests {
                 "HoverCard",
                 "Link",
                 "Menu",
+                "MenuBar",
                 "MenuButton",
                 "MenuItem",
                 "MenuSeparator",
@@ -835,6 +839,7 @@ mod tests {
 pub const COMPONENT_PARTS: &[(&str, &str)] = &[
     ("ContextMenu", "menu"),
     ("Menu", "menu"),
+    ("MenuBar", "menu"),
     ("MenuButton", "menu"),
     ("MenuItem", "menu"),
     ("MenuSeparator", "menu"),

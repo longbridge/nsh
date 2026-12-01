@@ -704,25 +704,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
 }
 
 fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
-    use crate::desktop::MenuRole;
-    Some(match name {
-        "about" => MenuRole::About,
-        "hide" => MenuRole::Hide,
-        "hideOthers" => MenuRole::HideOthers,
-        "showAll" => MenuRole::ShowAll,
-        "quit" => MenuRole::Quit,
-        "undo" => MenuRole::Undo,
-        "redo" => MenuRole::Redo,
-        "cut" => MenuRole::Cut,
-        "copy" => MenuRole::Copy,
-        "paste" => MenuRole::Paste,
-        "selectAll" => MenuRole::SelectAll,
-        "minimize" => MenuRole::Minimize,
-        "zoom" => MenuRole::Zoom,
-        "toggleFullScreen" => MenuRole::ToggleFullScreen,
-        "close" => MenuRole::Close,
-        _ => return None,
-    })
+    crate::desktop::MenuRole::from_name(name)
 }
 
 // --- Whole variants ---------------------------------------------------------
@@ -916,6 +898,12 @@ pub(crate) fn class_list<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop
 /// `tailwindTheme`: JSON; nothing without it.
 pub(crate) fn tailwind_theme<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::TailwindTheme(input.as_string()?.into()))
+}
+
+/// `snapToWindowMargin`: points, finite and not negative.
+pub(crate) fn snap_to_window_margin<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
+    let n = input.as_number()?;
+    (n.is_finite() && n >= 0.0).then(|| Prop::SnapToWindowMargin(Points(n as f32)))
 }
 
 /// `uiTheme`: JSON; nothing without it.
