@@ -114,11 +114,17 @@ nsh package --target windows # My-App-1.3.0-windows-x86_64.zip
 nsh update-manifest *.tar.gz *.zip \
   --notes CHANGES.md \
   --key keys/update.secret \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>" \
   --link ios=https://apps.apple.com/app/id000000000
 ```
 
 Upload the archives, `latest.json` and `latest.json.sig` (with `--key`) as assets of the GitHub Release, or to your host
 next to each other. A release marked as a draft or prerelease on GitHub is not offered.
+
+On GitHub, replace `<tag>` with the release's tag. Apps read the manifest at
+`releases/latest/download/latest.json`, which follows the newest release. Relative archive URLs follow it too. An
+update checked just before the next release is published is then looked for in that release and fails to download.
+`nsh update-manifest` warns when `updater.github` is set without `--base-url`.
 
 For notes in more than one language, add `--notes <tag>=<file>` for each, a BCP 47 tag such as
 `--notes zh-TW=CHANGES.zh-TW.md`. Each is written as `notes.<tag>.md` beside `latest.json`, which records its SHA-256;
@@ -135,7 +141,8 @@ SHA-256 in the signed manifest. Apps on older versions, or older runtimes, downl
 
 ```sh
 gh release download v1.2.0 -p 'My-App-1.2.0-*' -D previous
-nsh update-manifest *.tar.gz *.zip --previous previous/* --notes CHANGES.md --key keys/update.secret
+nsh update-manifest *.tar.gz *.zip --previous previous/* --notes CHANGES.md --key keys/update.secret \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/<tag>"
 ```
 
 On NSH's own release packages a patch between adjacent versions is 24–37% of the archive. Making one takes about a

@@ -124,7 +124,8 @@ gh secret set NSH_UPDATE_KEY < keys/update.secret
 ```sh
 mkdir -p dist
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.notes-13.nshpkg
-nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist
+nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/v1.2.1"
 ```
 
 `nsh publish` 以 release 模式构建应用并签名，id、`version` 和 `build` 取自 `nsh.json`（可用 `--app-version` 和 `--build` 覆盖）。`nsh update-manifest` 按应用 id 和 `nsh.json` 中的根密钥校验包，然后写出带 `"package"` 的 `dist/latest.json`，并签名为 `dist/latest.json.sig`：
@@ -138,7 +139,7 @@ nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.m
   "package": {
     "version": "1.2.1",
     "build": 13,
-    "url": "com.example.notes-13.nshpkg",
+    "url": "https://github.com/<owner>/<repo>/releases/download/v1.2.1/com.example.notes-13.nshpkg",
     "sha256": "9f2c…",
     "size": 48213,
     "minRuntime": "0.4.0"
@@ -146,7 +147,7 @@ nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.m
 }
 ```
 
-包的 `url` 是它的文件名，与清单放在一起；`--base-url` 可以放到别处。只有包的版本不传压缩包也不传 `--link`，所以 `checkForUpdate` 在其中找不到新应用。一个版本也可以两者都有：`nsh update-manifest *.tar.gz *.zip --package … --link ios=…`（见[应用更新](./app-updates.md#发布新版本)）。
+包的 `url` 是它的文件名，与清单放在一起；`--base-url` 可以放到别处。在 GitHub 上用这个 Release 自己的 `releases/download/<tag>`，这样发布新版本后地址不会跟着移动。只有包的版本不传压缩包也不传 `--link`，所以 `checkForUpdate` 在其中找不到新应用。一个版本也可以两者都有：`nsh update-manifest *.tar.gz *.zip --package … --link ios=…`（见[应用更新](./app-updates.md#发布新版本)）。
 
 把包、`latest.json` 和 `latest.json.sig` 上传到 GitHub Release：
 
@@ -199,7 +200,8 @@ jobs:
           mkdir -p dist
           PACKAGE="dist/$(jq -r .id nsh.json)-$(jq -r .build nsh.json).nshpkg"
           nsh publish --key "$RUNNER_TEMP/keys/release.secret" --cert "$RUNNER_TEMP/keys/release.cert" -o "$PACKAGE"
-          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist
+          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
 
       - name: Create the release
