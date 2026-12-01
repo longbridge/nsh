@@ -51,7 +51,8 @@ A Rust app's APK holds its own `libnsh.so`, built with your crate, whose activit
 The APK is built with the SDK's build tools, without Gradle, and signed with the debug key unless you pass a release
 keystore. Signing for release and icons: [Packaging](./packaging.md#android).
 
-NSH builds `libnsh.so` with 16 KB ELF alignment and packages the uncompressed native libraries on 16 KB ZIP boundaries.
+NSH builds `libnsh.so` with 16 KB ELF alignment. A release APK compresses its native libraries, which Android extracts
+when it installs the app; development APKs and App Bundles keep them uncompressed on 16 KB ZIP boundaries.
 A release APK carries `libnsh.so` without its symbol tables and debug info. The complete library sits next to the
 runtime in `symbols/<abi>/libnsh.so` (a Rust app's in `.nsh/rust/android-rust-release/symbols/<abi>/`): give it to
 `ndk-stack` or upload it to Play Console as native debug symbols to read native crash stacks.

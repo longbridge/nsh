@@ -114,7 +114,7 @@ pub(crate) fn root() -> PathBuf {
 /// `target/android/<profile>[-dev]`, returning that directory.
 ///
 /// Release libraries go into `lib/<abi>` without their symbol tables and
-/// debug info, which APKs store uncompressed (a quarter of each library),
+/// debug info (a quarter of each library),
 /// debug ones without their debug info (most of them), keeping the symbol
 /// table for the names in crash reports; `symbols/<abi>` keeps them whole,
 /// for `ndk-stack`, debuggers, Play Console and the AAR (Gradle strips what
