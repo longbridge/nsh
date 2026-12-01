@@ -448,6 +448,13 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CancelQuitRequest => {
             crate::quit_request::answer(surface);
         }
+        // As the bar's item of the role, for the window that has the focus.
+        DesktopCommand::PerformMenuRole(role) => {
+            // SAFETY: reads this thread's active window.
+            let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+            let hwnd = if active.0.is_null() { surface.hwnd() } else { active };
+            choose(surface, hwnd, 0, Some(*role), None);
+        }
         // Quits as above, then the runner starts the app again; an
         // embedding app's window is its own.
         DesktopCommand::Restart => {

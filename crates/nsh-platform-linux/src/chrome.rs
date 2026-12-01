@@ -207,6 +207,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::CancelQuitRequest => {
             crate::quit_request::answer(surface);
         }
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // Quits as above, then the runner starts the app again.
         DesktopCommand::Restart => crate::app::restart(),
         // Addressed to a dialog root ([`crate::window`]).

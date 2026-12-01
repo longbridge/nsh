@@ -1119,6 +1119,17 @@ pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
 }
 
+/// Performs `role` as the application menu's item of that role does: copy,
+/// paste and the other edit roles act on the focused view, window roles on
+/// the focused window, `quit` asks as the Quit item does (TS:
+/// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
+/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+pub fn perform_menu_role(role: crate::desktop::MenuRole) {
+    if desktop_os() {
+        super::desktop_command(DesktopCommand::PerformMenuRole(role));
+    }
+}
+
 pub use super::quit::QUIT_TIMEOUT;
 
 /// Runs `f` as the app quits, for its cleanup (TS: `Application.on("quit",

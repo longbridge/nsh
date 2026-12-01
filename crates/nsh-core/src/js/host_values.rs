@@ -704,25 +704,7 @@ fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::d
 }
 
 fn menu_role(name: &str) -> Option<crate::desktop::MenuRole> {
-    use crate::desktop::MenuRole;
-    Some(match name {
-        "about" => MenuRole::About,
-        "hide" => MenuRole::Hide,
-        "hideOthers" => MenuRole::HideOthers,
-        "showAll" => MenuRole::ShowAll,
-        "quit" => MenuRole::Quit,
-        "undo" => MenuRole::Undo,
-        "redo" => MenuRole::Redo,
-        "cut" => MenuRole::Cut,
-        "copy" => MenuRole::Copy,
-        "paste" => MenuRole::Paste,
-        "selectAll" => MenuRole::SelectAll,
-        "minimize" => MenuRole::Minimize,
-        "zoom" => MenuRole::Zoom,
-        "toggleFullScreen" => MenuRole::ToggleFullScreen,
-        "close" => MenuRole::Close,
-        _ => return None,
-    })
+    crate::desktop::MenuRole::from_name(name)
 }
 
 // --- Whole variants ---------------------------------------------------------

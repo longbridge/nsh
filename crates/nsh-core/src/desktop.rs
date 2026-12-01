@@ -1343,6 +1343,32 @@ pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
     out
 }
 
+impl MenuRole {
+    /// The role named `name` as TS writes it (`"copy"`, `"selectAll"`,
+    /// `"toggleFullScreen"`, …).
+    #[doc(hidden)]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "about" => Self::About,
+            "hide" => Self::Hide,
+            "hideOthers" => Self::HideOthers,
+            "showAll" => Self::ShowAll,
+            "quit" => Self::Quit,
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
+            "cut" => Self::Cut,
+            "copy" => Self::Copy,
+            "paste" => Self::Paste,
+            "selectAll" => Self::SelectAll,
+            "minimize" => Self::Minimize,
+            "zoom" => Self::Zoom,
+            "toggleFullScreen" => Self::ToggleFullScreen,
+            "close" => Self::Close,
+            _ => return None,
+        })
+    }
+}
+
 /// A desktop command, on a window's root node (the root for the main
 /// window and what is the app's: menus, the tray, global shortcuts).
 #[derive(Debug, Clone, PartialEq)]
@@ -1398,6 +1424,10 @@ pub enum DesktopCommand {
     SetMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
+    /// Performs a menu role as the application menu's item of that role
+    /// does (`Menu.perform`): an edit role acts on the focused view, a
+    /// window role on the focused window. For menus the app draws itself.
+    PerformMenuRole(MenuRole),
     /// The core translated the labels of NSH's menus for the language
     /// the app shows. Native backends update their menus at once.
     SetMenuLabels(Box<MenuLabels>),
