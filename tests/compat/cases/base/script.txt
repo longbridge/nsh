@@ -4724,6 +4724,42 @@ covers [props] DataTable.loading
 covers [props] DataTable.loadingView
 covers [props] DataTable.hasMore
 
+# base-data-table-rows
+tap id:case-base-data-table-rows
+# Rows and titles of the app's heights, cells in its font.
+expect apple
+frame parent:parent:text:apple 0 0 120 40
+frame parent:parent:text:fig 0 40 120 40
+frame parent:text:Name 0 0 120 50
+style text:apple fontFamily Menlo
+# The columns in view are reported.
+expect Columns: 0-1
+# Rows do not select: a press of a row leaves the selection empty.
+tap text:fig
+expect Selected: none
+# A drag of a column's edge sets its width, reported with its key.
+touch start id:resize:name 0 5
+touch move 30 5
+touch end 30 5
+expect Width: name 150
+# Row numbers at the left select their row; the arrow keys stop at the ends.
+tap text:1
+expect Keyed: row 0
+key down
+expect Keyed: row 1
+key up
+expect Keyed: row 0
+key up
+expect Keyed: row 0
+covers [props] DataTable.rowHeight
+covers [props] DataTable.headerHeight
+covers [props] DataTable.fontFamily
+covers [props] DataTable.rowSelectable
+covers [props] DataTable.rowHeader
+covers [props] DataTable.loopSelection
+covers [events] DataTable.onVisibleColumnsChange
+covers [events] DataTable.onColumnResize
+
 # base-data-table-activate
 tap id:case-base-data-table-activate
 expect Activated: none
