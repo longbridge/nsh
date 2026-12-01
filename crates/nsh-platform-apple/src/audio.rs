@@ -491,6 +491,14 @@ impl Sounds {
                 .as_ref()
                 .is_some_and(|f| msg_send![f, isEqual: &*format]);
             if !same {
+                if voice.format.is_some() {
+                    // The varispeed's input and output must have the same
+                    // channel count: while its output is still connected
+                    // with the previous format, connecting its input with
+                    // another one raises kAudioUnitErr_FormatNotSupported
+                    // (-10868) as an exception, which aborts the app.
+                    let _: () = msg_send![&engine, disconnectNodeOutput: &*voice.varispeed];
+                }
                 let mixer: Retained<AnyObject> = msg_send![&engine, mainMixerNode];
                 let _: () = msg_send![&engine, connect: &*voice.player, to: &*voice.varispeed, format: &*format];
                 let _: () =
