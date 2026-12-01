@@ -1,13 +1,13 @@
 ---
-title: AI 对话预览（MCP）
-description: 把 Claude 或 ChatGPT 连接到 Native Shell 的 MCP 服务器 https://mcp.nsh.dev，在对话里描述界面，直接操作实时的 NSH 预览，再下载项目继续开发。
+title: NSH MCP 服务器
+description: Native Shell 的 MCP 服务器 https://mcp.nsh.dev 为 Claude、ChatGPT 和编程智能体提供对应版本的 NSH 文档，并把它们写出的界面在对话里作为可交互的 NSH 应用运行起来，可直接下载为 nsh 项目。
 order: 59.5
 group: tools
 ---
 
-# AI 对话预览（MCP）
+# NSH MCP 服务器
 
-通过 NSH Preview（Native Shell 的 MCP 服务器），可以在 AI 对话里做 NSH 界面。你在 Claude 或 ChatGPT 里描述想要的界面，模型把它写成 NSH TSX，对话里随即出现在 NSH Web 运行时上跑起来的预览。你可以直接点按操作，切换手机尺寸或深色模式，把错误发回给模型修改，最后下载项目，用 `nsh` 接着开发。
+NSH MCP 服务器（NSH Preview）把 AI 模型接入 Native Shell。它把某个 NSH 版本的文档提供给模型，让模型写出的代码与该版本的 API 一致。在 Claude 或 ChatGPT 里，它还会运行这些代码：你描述想要的界面，模型写成 NSH TSX，对话里随即出现一个实时运行的 NSH 应用。你可以直接点按操作，切换手机尺寸或深色模式，把错误发回给模型修改。结果可以下载为 `nsh init` 项目，在 NSH 的所有目标平台上运行。
 
 服务器地址：
 
@@ -19,7 +19,7 @@ https://mcp.nsh.dev
 
 MCP（Model Context Protocol，模型上下文协议）是对话应用和编程智能体连接外部工具的标准方式。实时预览用的是 MCP Apps，它是 MCP 的扩展，允许工具结果在对话里显示一个可交互的页面。这个服务器不需要账号、密钥，也不用登录。
 
-这个服务器用来在对话里试做界面。要在自己的项目里开发应用，请改用 `nsh` CLI 和 NSH 技能（见[本地开发](#develop-locally)）。
+Claude Code、Codex 等编程智能体也通过这个服务器读文档，并在你的项目里配合 `nsh` CLI 和 NSH 技能使用（见[本地开发](#develop-locally)）。
 
 ## 连接客户端
 
@@ -172,7 +172,7 @@ nsh run --target ios       # iOS 模拟器
 
 ## 本地开发
 
-NSH Preview 用来在对话里试做界面。要持续开发的应用，请在本机的项目里用 `nsh` CLI 开发，Claude Code、Codex 这类编程智能体用的也是同一个 CLI：
+在对话里开始的设计，可以在本机的项目里接着做。在项目里，你和 Claude Code、Codex 等编程智能体都用 `nsh` CLI：
 
 ```sh
 curl -fsSL https://nsh.dev/install.sh | sh     # Windows：irm https://nsh.dev/install.ps1 | iex
@@ -182,7 +182,7 @@ cd my-app
 nsh run
 ```
 
-CLI 能给你和智能体提供对话预览做不到的事：
+在项目里，CLI 还提供：
 
 - **类型检查**，依据为你所用 NSH 版本生成的声明（`.nsh/types`）。
 - **所有目标平台**：`nsh run --target ios`、`android`、`macos`、`windows`、`linux` 或 `web`。
