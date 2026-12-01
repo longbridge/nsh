@@ -1136,6 +1136,16 @@ Not covered yet: the Rust app's startup (the #3365 probe, a Rust app whose windo
 opens it, timed 783 ms median after the fix against 962 ms before it on the same host, debug), and p99: the monitor's
 line gives each second's p50 / p95 / max, so the worst p95 and the max stand in for it.
 
+## Settled TextView lists in scrolling replies
+
+On macOS arm64, a 60 Hz release host scrolled into a completed reply with 350 formatted
+list items in an 80-turn transcript. With identical upward wheel input, two runs of each
+mode in the same binary gave peak frame processing of 34.3 / 36.7 ms with eager items
+and 5.5 / 4.0 ms with `deferListItems`. Returning to the tail was measured separately.
+A 640 × 480 headless `nsh test --trace` of 350 numbered items reduced first-commit mount
+items from 5,979 to 910 and nodes from 1,757 to 237. The renderer and its selection
+behavior are described in [TextView](text-view.md).
+
 ## Views made over frames (all platforms)
 
 A list row bound in the overscan, or a long reply staged into a chat, used to make its whole subtree in one batch:

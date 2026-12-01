@@ -780,6 +780,7 @@ covers [props] TextView.extensions
 covers [props] TextView.classes
 covers [props] TextView.styles
 covers [props] selectable
+covers [props] TextView.deferListItems
 covers [props] TextView.codeBlockScrollbar
 covers [props] TextView.tableScrollbar
 covers [props] TextView.streamingCaret

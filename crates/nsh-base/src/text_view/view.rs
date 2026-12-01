@@ -61,6 +61,10 @@ pub struct TextViewProps {
     /// a pointer), each block on its own.
     #[prop(default)]
     pub selectable: Prop<bool>,
+    /// Mount long, text-only list runs as they approach the surrounding scroll
+    /// viewport. Unvisited runs retain their text for selection and copying.
+    #[prop(default)]
+    pub defer_list_items: Prop<bool>,
     /// What a press on a link does: `"report"` (the default) reports it
     /// (`onLinkPress`) and opens nothing; `"open"` also opens a link to
     /// another app or site outside the app (`openUrl` of `nsh/device`,
@@ -521,6 +525,12 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
                     let row = row.get();
                     cx.task.set(row.tasks_before);
+                    if props.defer_list_items.get()
+                        && !props.options.get().streaming
+                        && let Some(list) = cx.deferred_list(&row)
+                    {
+                        return list;
+                    }
                     cx.block(&row.block, &row.index.to_string(), row.last, row.before)
                 }))
             },
@@ -1065,18 +1075,36 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> AnyElement {
-        let n = items.len();
+        self.list_column(ordered)
+            .children(self.list_rows((ordered, start, loose), items, key, tail, 0..items.len()))
+            .into_element()
+    }
+
+    fn list_column(&self, ordered: bool) -> View {
         let kind = if ordered {
             Part::OrderedList
         } else {
             Part::UnorderedList
         };
+        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
+    }
+
+    fn list_rows(
+        &self,
+        (ordered, start, loose): (bool, u32, bool),
+        items: &[ListItem],
+        key: &str,
+        tail: bool,
+        range: std::ops::Range<usize>,
+    ) -> Vec<View> {
+        let n = items.len();
         let depth = self.list_depth.get();
         let terminal = is_terminal();
         // A terminal's numbers right-aligned to the widest, so the items'
         // content stays in line.
         let digits = (start as usize + n.saturating_sub(1)).to_string().len();
-        let rows = items.iter().enumerate().map(|(i, item)| {
+        let rows = range.map(|i| {
+            let item = &items[i];
             let key = format!("{key}.{i}");
             // A press on a task's box reports it; the item's first line
             // names the box to an assistive technology.
@@ -1246,11 +1274,120 @@ impl Cx {
         self.list_depth.set(depth.saturating_add(1));
         let rows: Vec<_> = rows.collect();
         self.list_depth.set(depth);
-        // Loose or not, items are as close (Allsum's paragraphs in items
-        // have no margins); a loose item's own blocks are a gap apart.
-        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
-            .children(rows)
-            .into_element()
+        rows
+    }
+
+    fn deferred_list(&self, row: &Row) -> Option<AnyElement> {
+        const RUN: usize = 16;
+        let Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        } = &*row.block
+        else {
+            return None;
+        };
+        if items.len() < 6 * RUN
+            || is_terminal()
+            || self.caret.is_some()
+            || !self.typed.is_empty()
+            || self.classes != TextViewClasses::default()
+            || self.styles.changes_copy()
+        {
+            return None;
+        }
+        // Every unvisited run is a real text in reading order. Only use this
+        // representation when a native copy consists of the list markers and
+        // paragraph texts: task controls, attachments and custom renderers
+        // keep their own views.
+        let shape = (*ordered, *start, *loose);
+        let count = items.len();
+        let key = Rc::<str>::from(row.index.to_string());
+        let context = Rc::new(self.clone());
+        let mut column = self.list_column(*ordered);
+        // Permanent endpoints let Select All keep its anchor and focus while
+        // intervening runs gain their styled rows.
+        column = column.children(self.list_rows(shape, items, &key, false, 0..1));
+        for from in (1..count - 1).step_by(RUN) {
+            let end = (from + RUN).min(count - 1);
+            let mut copy = String::new();
+            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+                let [Block::Paragraph { content }] = &item.children[..] else {
+                    return false;
+                };
+                if item.checked.is_some() || !copyable_inlines(content) {
+                    return false;
+                }
+                if i != 0 {
+                    copy.push('\n');
+                }
+                let line_start = copy.len();
+                let marker = if *ordered {
+                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
+                } else {
+                    std::borrow::Cow::Borrowed(bullet(0))
+                };
+                // Match `nsh_core::selection::marker_of`: copies prepend markers up to 4 chars.
+                if marker.chars().count() <= 4 {
+                    copy.push_str(&marker);
+                    copy.push(' ');
+                }
+                let text_start = copy.len();
+                super::document::inline_text(content, &mut copy);
+                if copy.len() == text_start {
+                    // Empty items have no selected characters, so `SelectionModel` omits their marker.
+                    copy.truncate(line_start);
+                }
+                true
+            });
+            if !plain {
+                column = column.children(self.list_rows(shape, items, &key, false, from..end));
+                continue;
+            }
+            let copy: SharedString = copy.into();
+            let revealed = signal(false);
+            let block = row.block.clone();
+            let cx = context.clone();
+            let key = key.clone();
+            column = column.child(dynamic(move || {
+                if revealed.get() {
+                    let Block::List { items, .. } = &*block else {
+                        unreachable!()
+                    };
+                    return cx
+                        .list_rows(shape, items, &key, false, from..end)
+                        .into_iter()
+                        .map(IntoElement::into_element)
+                        .collect();
+                }
+                // The ordinary text supplies wrapping and the complete copy
+                // until the parent's overscan reaches this run. Replacing the
+                // probe once keeps visited text nodes stable during a drag.
+                let height = px((end - from) as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP));
+                let probe = virtual_list(1, move |_| {
+                    revealed.set(true);
+                    view()
+                })
+                .viewport(ListViewport::Parent)
+                .estimated_item_size(height)
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None);
+                vec![
+                    view()
+                        .min_h(height)
+                        .child(text(copy.clone()).when(cx.selectable, |text| text.select_text()))
+                        .child(probe)
+                        .into_element(),
+                ]
+            }));
+        }
+        Some(
+            column
+                .children(self.list_rows(shape, items, &key, row.last, count - 1..count))
+                .into_element(),
+        )
     }
 
     /// A GitHub alert: a box tinted with its kind's color, its icon before
@@ -2656,6 +2793,22 @@ const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
 const ALERT_ICON: f32 = 16.0;
 
+/// Inlines whose rendered copy is exactly their document text.
+fn copyable_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().all(|inline| match inline {
+        Inline::Text { .. } | Inline::Code { .. } | Inline::Keyboard { .. } | Inline::Break => true,
+        Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content } => copyable_inlines(content),
+        _ => false,
+    })
+}
 /// A block of the top level, as its row gets it.
 #[derive(Clone, PartialEq)]
 struct Row {
