@@ -232,6 +232,15 @@ pub(crate) struct Apk<'a> {
     /// builds (the dev server's assets) and apps whose `nsh.json` sets
     /// `android.usesCleartextTraffic`.
     pub(crate) cleartext: bool,
+    /// The app's data may leave the device: Android's default, and the
+    /// development host's. Off (`nsh.json` `android.allowBackup`), the
+    /// manifest has `android:allowBackup="false"`, which keeps the data out
+    /// of cloud backups and `adb backup`, and, for apps that target
+    /// Android 12+, data extraction rules that leave out every domain from
+    /// both cloud backups and device-to-device transfers
+    /// ([`DATA_EXTRACTION_RULES`]): on Android 12+ some devices transfer
+    /// an app's data to a new device whatever `allowBackup` says.
+    pub(crate) backup: bool,
     /// The app may show notifications: `POST_NOTIFICATIONS` is declared.
     pub(crate) notifications: bool,
     /// Web pages may use the microphone and the camera
@@ -587,6 +596,19 @@ pub(crate) fn build(sdk: &Sdk, apk: &Apk<'_>, format: Format, out: &Path) -> any
         )?);
     }
 
+    // The data extraction rules the manifest names when backups are off.
+    if data_extraction_rules(apk) {
+        let dir = work.join("res").join("xml");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("nsh_data_extraction_rules.xml");
+        fs::write(&path, DATA_EXTRACTION_RULES)?;
+        flat.extend(compile_resources(
+            sdk,
+            &[path],
+            &work.join("compiled-backup"),
+        )?);
+    }
+
     // Notification sounds: raw resources, which a channel's sound names.
     if !apk.sounds.is_empty() {
         let raw = work.join("res").join("raw");
@@ -862,6 +884,45 @@ fn launch_resources(
     Ok(files)
 }
 
+/// The data extraction rules of an app that turns backups off
+/// ([`Apk::backup`]): every domain left out of cloud backups and of
+/// device-to-device transfers. A section without rules would let
+/// everything through, and the domains are separate locations, so each
+/// is named; `.` is its whole directory.
+const DATA_EXTRACTION_RULES: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="root" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="external" path="." />
+        <exclude domain="device_root" path="." />
+        <exclude domain="device_file" path="." />
+        <exclude domain="device_database" path="." />
+        <exclude domain="device_sharedpref" path="." />
+    </device-transfer>
+</data-extraction-rules>
+"#;
+
+/// Whether the manifest names [`DATA_EXTRACTION_RULES`]
+/// (`res/xml/nsh_data_extraction_rules.xml`): backups are off and the app
+/// targets Android 12+ (API 31), whose attribute it is.
+fn data_extraction_rules(apk: &Apk<'_>) -> bool {
+    !apk.backup && apk.target_sdk >= 31
+}
+
 /// The size of the launch screen's image, which must be a PNG (it is copied
 /// into the package as one).
 fn png_size(path: &Path) -> anyhow::Result<(u32, u32)> {
@@ -969,6 +1030,13 @@ fn manifest_xml(
         r#" android:usesCleartextTraffic="true""#
     } else {
         ""
+    };
+    let backup = if apk.backup {
+        ""
+    } else if data_extraction_rules(apk) {
+        r#" android:allowBackup="false" android:dataExtractionRules="@xml/nsh_data_extraction_rules""#
+    } else {
+        r#" android:allowBackup="false""#
     };
     let rust = if apk.rust {
         "\n        <meta-data android:name=\"com.longbridge.nsh.RUST\" android:value=\"true\" />"
@@ -1087,7 +1155,7 @@ fn manifest_xml(
             <data android:mimeType="text/plain" />
         </intent>{queries}
     </queries>
-    <application android:label="{label}"{icon}{cleartext}
+    <application android:label="{label}"{icon}{cleartext}{backup}
         android:extractNativeLibs="{extract}"
         android:enableOnBackInvokedCallback="true"
         android:supportsRtl="true"
@@ -2064,6 +2132,7 @@ mod tests {
             activity: "com.longbridge.nsh.AppActivity",
             dev: false,
             cleartext: false,
+            backup: true,
             notifications,
             microphone: false,
             camera: false,
@@ -2941,6 +3010,64 @@ mod tests {
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find(attribute).expect(&manifest);
         assert!(application < at && at < activity, "{manifest}");
+    }
+
+    #[test]
+    fn an_app_that_turns_backups_off_keeps_its_data_on_the_device() {
+        let allow = r#"android:allowBackup"#;
+        let rules = r#"android:dataExtractionRules="@xml/nsh_data_extraction_rules""#;
+        let on = apk(false, false);
+        assert!(!manifest_of(&on).contains(allow));
+        assert!(!manifest_of(&on).contains(rules));
+        assert!(!super::data_extraction_rules(&on));
+
+        let off = super::Apk {
+            backup: false,
+            ..apk(false, false)
+        };
+        let manifest = manifest_of(&off);
+        let application = manifest.find("<application").unwrap();
+        let activity = manifest.find("<activity").unwrap();
+        for attribute in [r#"android:allowBackup="false""#, rules] {
+            let at = manifest.find(attribute).expect(&manifest);
+            assert!(application < at && at < activity, "{manifest}");
+        }
+        assert!(super::data_extraction_rules(&off));
+        // Every domain, out of both cloud backups and device transfers.
+        let xml = super::DATA_EXTRACTION_RULES;
+        for section in ["cloud-backup", "device-transfer"] {
+            let start = xml.find(&format!("<{section}>")).unwrap();
+            let end = xml.find(&format!("</{section}>")).unwrap();
+            for domain in [
+                "root",
+                "file",
+                "database",
+                "sharedpref",
+                "external",
+                "device_root",
+                "device_file",
+                "device_database",
+                "device_sharedpref",
+            ] {
+                assert!(
+                    xml[start..end].contains(&format!(r#"<exclude domain="{domain}" path="." />"#)),
+                    "{section} {domain}"
+                );
+            }
+        }
+
+        // Before Android 12 there are no extraction rules to name.
+        let old = super::Apk {
+            target_sdk: 30,
+            ..off
+        };
+        let manifest = manifest_of(&old);
+        assert!(
+            manifest.contains(r#"android:allowBackup="false""#),
+            "{manifest}"
+        );
+        assert!(!manifest.contains("dataExtractionRules"), "{manifest}");
+        assert!(!super::data_extraction_rules(&old));
     }
 
     fn text(files: &[super::ResFile], dir: &str) -> String {
