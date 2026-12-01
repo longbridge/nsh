@@ -2802,6 +2802,20 @@ const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
 const ALERT_ICON: f32 = 16.0;
 
+/// A block of the top level, as its row gets it.
+#[derive(Clone, PartialEq)]
+struct Row {
+    /// Where it is among the blocks.
+    index: usize,
+    /// The tasks before this row, including those in closed disclosures.
+    tasks_before: u32,
+    block: SharedBlock,
+    /// What comes before it: a heading's room above it.
+    before: Before,
+    /// Whether it is the last block, which the caret follows.
+    last: bool,
+}
+
 /// Inlines whose rendered copy is exactly their document text.
 fn copyable_inlines(inlines: &[Inline]) -> bool {
     inlines.iter().all(|inline| match inline {
@@ -2818,6 +2832,7 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         _ => false,
     })
 }
+
 /// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
 /// first item: made with the row, outside its renders, so a render again
 /// (a theme, a prop) keeps the rows a scroll brought in.
@@ -2854,20 +2869,6 @@ impl ShownRuns {
             let _ = request_animation_frame(move |_| run.set(true));
         });
     }
-}
-
-/// A block of the top level, as its row gets it.
-#[derive(Clone, PartialEq)]
-struct Row {
-    /// Where it is among the blocks.
-    index: usize,
-    /// The tasks before this row, including those in closed disclosures.
-    tasks_before: u32,
-    block: SharedBlock,
-    /// What comes before it: a heading's room above it.
-    before: Before,
-    /// Whether it is the last block, which the caret follows.
-    last: bool,
 }
 
 /// What comes before a block in its column, for the room above it.
