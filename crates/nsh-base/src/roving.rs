@@ -49,8 +49,11 @@ pub(crate) enum Pattern {
     /// to the page; without one both pairs move, whatever the app's layout.
     /// Home the first, End the last.
     Tabs(Option<Axis>),
-    /// A radio group: Up / Left the previous radio, Down / Right the next.
-    Radios,
+    /// A radio group: without an axis, Up / Left the previous radio and
+    /// Down / Right the next, whatever the app's layout; with one its
+    /// arrows along it (Left / Right in a row, Up / Down in a column) and
+    /// the other pair left to the page.
+    Radios(Option<Axis>),
     /// A toggle group on its own: with an axis, its arrows along it (Left /
     /// Right in a row, Up / Down in a column) the previous and next toggle,
     /// the other pair left to the page; without one both pairs move, whatever
@@ -80,6 +83,14 @@ const RADIO_KEYS: &[(&str, bool, Step)] = &[
     ("right", true, Step::Next),
     ("down", true, Step::Next),
 ];
+
+/// A radio group in a row: Left the previous radio, Right the next.
+const RADIO_ROW_KEYS: &[(&str, bool, Step)] =
+    &[("left", true, Step::Previous), ("right", true, Step::Next)];
+
+/// A radio group in a column: Up the previous radio, Down the next.
+const RADIO_COLUMN_KEYS: &[(&str, bool, Step)] =
+    &[("up", true, Step::Previous), ("down", true, Step::Next)];
 
 const ROW_KEYS: &[(&str, bool, Step)] = &[
     ("left", true, Step::Previous),
@@ -235,7 +246,9 @@ impl Roving {
             | Pattern::Toggles(Some(Axis::Vertical))
             | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
             Pattern::Tabs(None) | Pattern::Toggles(None) => TAB_KEYS,
-            Pattern::Radios => RADIO_KEYS,
+            Pattern::Radios(None) => RADIO_KEYS,
+            Pattern::Radios(Some(Axis::Horizontal)) => RADIO_ROW_KEYS,
+            Pattern::Radios(Some(Axis::Vertical)) => RADIO_COLUMN_KEYS,
         };
         let moved = group.clone();
         bind_while_directed(move || focused.get(), keys, move |step| moved.step(step));
