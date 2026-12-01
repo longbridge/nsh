@@ -1192,6 +1192,15 @@ impl Host {
         });
     }
 
+    /// The release of NSH the evaluated bundle was built for (`target`
+    /// of `nsh:rt`); [`Release::FIRST_COMPATIBLE`] for one that names none.
+    /// A behavior change applies to bundles built for its release or later.
+    ///
+    /// [`Release::FIRST_COMPATIBLE`]: crate::Release::FIRST_COMPATIBLE
+    pub fn target(&self) -> crate::Release {
+        self.cx.with(|cx| crate::env::target(cx.as_raw().as_ptr()))
+    }
+
     /// True if JS asked for a display frame (`requestAnimationFrame`).
     pub fn wants_frame(&self) -> bool {
         !self.shared.frames.borrow().is_empty()
@@ -1949,6 +1958,30 @@ mod tests {
     };
 
     use super::*;
+
+    /// A bundle names the release it is built for; one that names none, or
+    /// one the runtime cannot read, is the first compatible release's.
+    #[test]
+    fn the_bundle_names_the_release_it_is_built_for() {
+        use crate::Release;
+        assert_eq!(Release::parse("0.10.2"), Some(Release(0, 10, 2)));
+        assert_eq!(Release::parse("1.0.0-beta.1"), Some(Release(1, 0, 0)));
+        for text in ["", "1.0", "1.0.0.0", "x.1.2"] {
+            assert_eq!(Release::parse(text), None, "{text}");
+        }
+        assert!(Release(0, 10, 0) > Release::FIRST_COMPATIBLE);
+
+        let host = Host::new().unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("not a release");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release::FIRST_COMPATIBLE);
+        host.eval_source(r#"import { target } from "nsh:rt"; target("0.11.3");"#)
+            .unwrap();
+        assert_eq!(host.target(), Release(0, 11, 3));
+        // Per VM: another host keeps its own.
+        assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
 
     #[test]
     fn strings_outside_a_text_are_reported_once_per_element() {

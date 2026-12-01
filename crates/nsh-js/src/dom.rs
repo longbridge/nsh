@@ -4290,6 +4290,11 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
+    (
+        "target",
+        Export::Function(crate::env::set_target, 1),
+        Ts::Internal,
+    ),
 ];
 
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
