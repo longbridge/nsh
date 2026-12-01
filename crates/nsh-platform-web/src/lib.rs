@@ -1995,6 +1995,16 @@ pub extern "C" fn nsh_scroll_ended(id: u32) -> f64 {
     send(|app| app.animation.scroll_ended(id))
 }
 
+/// Registered native component `id` sized itself (`ctx.setSize` in
+/// `nsh.js`): the size its style leaves open.
+#[unsafe(no_mangle)]
+pub extern "C" fn nsh_component_size(id: u32, width: f32, height: f32) -> f64 {
+    send(|app| {
+        app.control
+            .set_component_size(id, Size::new(Points(width), Points(height)))
+    })
+}
+
 /// The user zoomed zoomable scroll view `id` to `scale` (reported before
 /// the offset it scrolled to).
 #[unsafe(no_mangle)]
