@@ -114,6 +114,8 @@ final class InputBox extends FrameLayout implements Node {
         if (pointerEvents == 1 || pointerEvents == 2) return false;
         // Where its clip path cuts it away, the touch goes to the views below.
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling box that takes touches there, the touch is that box's (Box.covered).
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         int action = e.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             // A touch on the padding is the field's, at the nearest point
