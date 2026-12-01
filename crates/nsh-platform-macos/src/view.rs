@@ -3485,13 +3485,29 @@ impl NshView {
             .borrow()
             .iter()
             .position(|k| std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        let above = self.view_above(&parent);
         self.unparent();
-        self.insert_view(&parent, None);
+        self.insert_view(&parent, above.as_ref());
         if let Some(at) = at {
             let mut order = parent.ivars().kids_order.borrow_mut();
             let at = at.min(order.len());
             order.insert(at, self.0.clone());
         }
+    }
+
+    /// The lowest of `parent`'s child views above it in their order
+    /// ([`Ivars::kids_order`]): what it goes below as a view again, so a
+    /// layer node that turns into one keeps its place among overlapping
+    /// siblings, not on top of them (none: it is the topmost).
+    fn view_above(&self, parent: &NshView) -> Option<NshView> {
+        let order = parent.ivars().kids_order.borrow();
+        let at = order
+            .iter()
+            .position(|k| std::ptr::eq::<ViewObj>(&**k, &*self.0))?;
+        order[at + 1..]
+            .iter()
+            .map(|k| NshView(k.clone()))
+            .find(|k| !k.is_leaf_layer() && k.parent_id() == Some(parent.id()))
     }
 
     /// Whether a cell leaf can go in it among child views (a row, #2066):
@@ -3780,7 +3796,10 @@ impl NshView {
             leaf.ivars().listed_by.borrow_mut().take();
             self.adjust_waiting(leaf.ivars().waiting.get(), false);
             leaf.unleaf_content_layer();
-            leaf.insert_view(self, None);
+            // Bottom to top, each below the views above it among its
+            // siblings' (#2066).
+            let above = leaf.view_above(self);
+            leaf.insert_view(self, above.as_ref());
         }
     }
 

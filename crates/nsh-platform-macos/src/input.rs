@@ -1758,6 +1758,13 @@ fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
 /// pad, which stacks there rather than over the whole view).
 fn pick_children(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     let cp = into_container(view, p);
+    // Layer nodes among child views (#2066): all of them, in their order.
+    if let Some(all) = view.mixed_children() {
+        return all
+            .iter()
+            .rev()
+            .find_map(|child| into_child(child, cp).and_then(|c| pick_in(child, c)));
+    }
     let leaves = view.leaf_children();
     if !leaves.is_empty() {
         return leaves
