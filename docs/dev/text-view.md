@@ -57,6 +57,14 @@ colored with the theme's tokens; the app restyles each part over it.
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
   selections, copies and `selectedText` aligned with `Document::plain_text()`.
+- **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
+  view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
+  the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
+  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
+  is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
+  First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
+  made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
+  the ordinary list. Terminal and streaming views use the ordinary list too.
 - **Tables** (`Cx::table`) lay out as gpui-kit's: columns fit their content when there is room, shrink (their cells
   wrapping) down to a floor per column when the view is narrower, and below the floors the table scrolls horizontally
   (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). The cells are one CSS grid, so columns line up across rows: each column is a `minmax(<floor>,
