@@ -702,6 +702,24 @@ define_class!(
             self.ivars().foreign.set(true);
         }
 
+        // AppKit marks a view for layout each time its frame changes
+        // size, and the window then lays out its view tree before the
+        // next commit: without a layout engine it first walks every view
+        // of the window looking for one that needs it
+        // (`_findAnySubviewNeedingAutoLayoutEngine`), thousands under a
+        // scrolling table, every frame. A view whose subviews are all
+        // nsh's has nothing for AppKit to lay out: nsh places them
+        // ([`NshView::place`]), which sets the layer geometry `layout`
+        // would set again. One holding a hosted AppKit view keeps it.
+        #[unsafe(method(setNeedsLayout:))]
+        fn set_needs_layout(&self, flag: bool) {
+            if flag && first_foreign(self).is_none() {
+                return;
+            }
+            // SAFETY: NSView's own setter, on the main thread.
+            unsafe { msg_send![super(self), setNeedsLayout: flag] }
+        }
+
         // AppKit sets a layer-backed view's layer geometry (anchor,
         // position, transform) from the view when it lays it out or
         // displays it: nsh's transforms would be gone after the first
