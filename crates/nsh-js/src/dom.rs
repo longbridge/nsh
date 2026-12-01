@@ -1057,7 +1057,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             // Not the op queue: a finalizer may run while it is borrowed.
             d.shared.releases.borrow_mut().push(data.id);
         }
-        // Trailing header bar handlers live as long as the page, a
+        // Header bar handlers live as long as the page, a
         // selection menu's as long as its view.
         if data.tag == Some(Tag::Screen) || data.selection_menu {
             crate::desktop::clear_header_rt(rt, data.id);
@@ -1547,8 +1547,8 @@ fn set_prop(
         unsafe { (*p).selection_menu = true };
         return crate::desktop::set_selection_menu(cx, id, value);
     }
-    if name == "headerRightItems" {
-        return crate::desktop::set_header_right_items(cx, id, value);
+    if name == "headerLeftItems" || name == "headerRightItems" {
+        return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
     }
     if let Some(prop) = nsh_core::js::host::style_patch_prop(name) {
         let prop = prop(part_style(cx, name, value)?);

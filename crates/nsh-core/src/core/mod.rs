@@ -7135,6 +7135,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftSystemItem(v) => c.left_system_item = v,
                         ScreenProp::HeaderLeftSymbol(v) => c.left_symbol = v,
                         ScreenProp::HeaderRightItems(v) => c.right_items = v,
+                        ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
@@ -10538,6 +10539,9 @@ impl<M: TextEngine> Core<M> {
         let config = &screen.root.as_ref()?.screen;
         if !right && !config.right_items.is_empty() {
             room -= config.right_items.len() as f32 * BUTTON;
+        }
+        if !left && !config.left_items.is_empty() {
+            room -= config.left_items.len() as f32 * BUTTON;
         }
         // Not the stack's first screen: a back button leads the bar.
         let first = self.nodes[screen.parent as usize].children.first() == Some(&key);

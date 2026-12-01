@@ -1179,6 +1179,20 @@ impl Screen {
         })
     }
 
+    /// The leading header buttons are UIKit's own (`ios={{ headerLeftItems
+    /// }}`), after the back button when one shows: as
+    /// [`Self::header_right_items`], a non-empty list wins over
+    /// [`Self::header_left_system_item`] / [`Self::header_left_symbol`] and
+    /// leaves the `header_left` view out of the iOS bar.
+    pub fn header_left_items(
+        self,
+        items: impl IntoReactive<Vec<super::header::HeaderItem>>,
+    ) -> Self {
+        self.bind_prop(items, |items| {
+            Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
+        })
+    }
+
     /// Whether the back button shows (default true).
     pub fn header_back_visible(self, visible: impl IntoReactive<bool>) -> Self {
         self.bind_prop(visible, |v| Prop::Screen(ScreenProp::HeaderBackVisible(v)))

@@ -1843,8 +1843,9 @@ pub enum HeaderSystemItem {
     Cancel,
 }
 
-/// What a trailing iOS bar button shows (`ios={{ headerRightItems }}`):
-/// exactly one of a system item, an SF Symbol, or a text label.
+/// What an iOS bar button shows (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`): a system item, an SF Symbol, a text label, or an
+/// SF Symbol with a title next to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HeaderItemContent {
@@ -1854,9 +1855,18 @@ pub enum HeaderItemContent {
     Symbol(Arc<str>),
     /// A text title on the button.
     Label(Arc<str>),
+    /// An SF Symbol (its name) and a title after it, in one button
+    /// (`{ symbol, title }`).
+    SymbolTitle {
+        /// The SF Symbol's name.
+        symbol: Arc<str>,
+        /// The text after it.
+        title: Arc<str>,
+    },
 }
 
-/// A trailing iOS navigation-bar button (`ios={{ headerRightItems }}`), as
+/// An iOS navigation-bar button (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`), as
 /// the platform sees it: numeric ids for presses and menu actions report
 /// the root's [`EventKind::Menu`]. Rust apps build one with
 /// [`crate::element::header::HeaderItem`] (handlers included); JS sets
@@ -1874,7 +1884,9 @@ pub struct HeaderItem {
     /// What the button shows.
     pub content: HeaderItemContent,
     /// VoiceOver's label when the content is a system item or symbol
-    /// (the content's own text when it is a [`HeaderItemContent::Label`]).
+    /// (the content's own text when it is a [`HeaderItemContent::Label`];
+    /// the title when it is a [`HeaderItemContent::SymbolTitle`] and this
+    /// is `None`).
     pub label: Option<Arc<str>>,
     /// Whether the button is disabled.
     pub disabled: bool,
@@ -2362,6 +2374,13 @@ pub enum ScreenProp {
     /// (its `onPress` / `onSelect`).
     #[prop(ios = "headerRightItems", on = SCREEN)]
     HeaderRightItems(Vec<HeaderItem>),
+    /// `ios={{ headerLeftItems }}`: as `headerRightItems`, the leading
+    /// UIKit bar buttons, first at the leading edge, after the back button
+    /// when one shows; a non-empty list wins over `headerLeftSystemItem` /
+    /// `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS
+    /// bar.
+    #[prop(ios = "headerLeftItems", on = SCREEN)]
+    HeaderLeftItems(Vec<HeaderItem>),
     /// `headerBackVisible`: the system header's back button shows (default
     /// true; iOS and Android).
     #[prop(js = "headerBackVisible", default = true, on = SCREEN)]

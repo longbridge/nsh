@@ -1,4 +1,5 @@
-//! Trailing iOS navigation-bar buttons (`ios={{ headerRightItems }}`).
+//! iOS navigation-bar buttons (`ios={{ headerLeftItems }}`, `ios={{
+//! headerRightItems }}`).
 //!
 //! Rust apps build [`HeaderItem`]s with per-item [`HeaderItem::on_press`]
 //! and menus of [`super::desktop::MenuItem`]s (their
@@ -13,13 +14,15 @@ use std::{fmt, rc::Rc, sync::Arc};
 use super::{cleanup, desktop, menus::MenuHandler, reactive::Owner, view_menus};
 use crate::{HeaderItemContent, HeaderSystemItem};
 
-/// A trailing iOS bar button for [`super::host::Screen::header_right_items`]:
+/// An iOS bar button for [`super::host::Screen::header_left_items`] and
+/// [`super::host::Screen::header_right_items`]:
 /// what it shows, an optional native menu of [`desktop::MenuItem`]s, and
 /// handlers that run when the platform reports their ids as the root's
 /// `Menu` event.
 ///
 /// ```ignore
 /// HeaderItem::system(HeaderSystemItem::Edit).on_press(edit)
+/// HeaderItem::symbol_title("sparkles", "Upgrade").on_press(upgrade)
 /// HeaderItem::symbol("ellipsis.circle")
 ///     .label("More")
 ///     .menu([
@@ -65,6 +68,15 @@ impl HeaderItem {
     /// A titled button (`label` is what it shows).
     pub fn new(label: impl Into<Arc<str>>) -> Self {
         Self::of(HeaderItemContent::Label(label.into()))
+    }
+
+    /// A button showing an SF Symbol and `title` after it; VoiceOver reads
+    /// the title unless [`Self::label`] is set.
+    pub fn symbol_title(name: impl Into<Arc<str>>, title: impl Into<Arc<str>>) -> Self {
+        Self::of(HeaderItemContent::SymbolTitle {
+            symbol: name.into(),
+            title: title.into(),
+        })
     }
 
     /// Optional key for keeping a `UIBarButtonItem` across updates; also
@@ -115,7 +127,8 @@ impl fmt::Debug for HeaderItem {
 
 /// Decodes `items` into the platform's form, keeps their handlers under a
 /// generation that a cleanup drops when this binding is replaced or the
-/// owner goes, and returns what [`crate::ScreenConfig::right_items`] holds.
+/// owner goes, and returns what [`crate::ScreenConfig::left_items`] /
+/// [`crate::ScreenConfig::right_items`] holds.
 pub(crate) fn register(items: Vec<HeaderItem>) -> Vec<crate::HeaderItem> {
     let menus = view_menus();
     let owner = Owner::current();
@@ -165,21 +178,21 @@ fn decode_item(
     }
 }
 
-/// Whether two lists keep the same trailing `UIBarButtonItem`s: count,
+/// Whether two lists keep the same `UIBarButtonItem`s: count,
 /// keys (or unkeyed contents), content kind that can update in place, and
 /// whether each has a menu. A label's title or a symbol's image can change
 /// without rebuilding; a system-item change or a content-kind change needs
 /// a new button. Menus' contents, accessibility labels and `disabled` can
 /// change either way.
 #[doc(hidden)]
-pub fn same_right_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
+pub fn same_buttons(a: &[crate::HeaderItem], b: &[crate::HeaderItem]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
             .all(|(x, y)| keepable(x, y) && x.menu.is_some() == y.menu.is_some())
 }
 
-/// What a kept button ([`same_right_buttons`]) shows once updated to an
+/// What a kept button ([`same_buttons`]) shows once updated to an
 /// item: the platforms apply it to the button they kept, so a changed
 /// label, symbol, accessibility label or `disabled` reaches the screen.
 #[doc(hidden)]
@@ -200,6 +213,9 @@ pub enum KeptContent<'a> {
     /// This SF Symbol, and no title; `fallback` is the title where the
     /// platform has no such symbol.
     Symbol { name: &'a str, fallback: &'a str },
+    /// This SF Symbol with this title after it (the title alone where the
+    /// platform has no such symbol).
+    SymbolTitle { name: &'a str, title: &'a str },
     /// A system item: kept only while it is the same item, so its look
     /// stays as it is.
     Unchanged,
@@ -213,6 +229,10 @@ pub fn kept_button(item: &crate::HeaderItem) -> KeptButton<'_> {
         HeaderItemContent::Symbol(name) => KeptContent::Symbol {
             name,
             fallback: item.label.as_deref().unwrap_or(name),
+        },
+        HeaderItemContent::SymbolTitle { symbol, title } => KeptContent::SymbolTitle {
+            name: symbol,
+            title,
         },
         _ => KeptContent::Unchanged,
     };
@@ -232,12 +252,14 @@ fn keepable(a: &crate::HeaderItem, b: &crate::HeaderItem) -> bool {
     }
 }
 
-/// Label and symbol content update in place; a system item only when it is
-/// the same item (UIKit cannot change a system item on an existing button).
+/// Label, symbol and symbol-with-title content update in place; a system
+/// item only when it is the same item (UIKit cannot change a system item on
+/// an existing button).
 fn content_keeps_button(a: &HeaderItemContent, b: &HeaderItemContent) -> bool {
     match (a, b) {
         (HeaderItemContent::Label(_), HeaderItemContent::Label(_)) => true,
         (HeaderItemContent::Symbol(_), HeaderItemContent::Symbol(_)) => true,
+        (HeaderItemContent::SymbolTitle { .. }, HeaderItemContent::SymbolTitle { .. }) => true,
         (HeaderItemContent::SystemItem(x), HeaderItemContent::SystemItem(y)) => x == y,
         _ => false,
     }
@@ -266,7 +288,7 @@ mod tests {
         let a = keyed("edit", HeaderItemContent::Label(Arc::from("Edit")));
         let b = keyed("edit", HeaderItemContent::Label(Arc::from("Done")));
         assert!(
-            same_right_buttons(&[a], &[b]),
+            same_buttons(&[a], &[b]),
             "same key + Label→Label: update title in place"
         );
     }
@@ -276,7 +298,7 @@ mod tests {
         let a = keyed("star", HeaderItemContent::Symbol(Arc::from("star")));
         let b = keyed("star", HeaderItemContent::Symbol(Arc::from("star.fill")));
         assert!(
-            same_right_buttons(&[a], &[b]),
+            same_buttons(&[a], &[b]),
             "same key + Symbol→Symbol: update image in place"
         );
     }
@@ -315,11 +337,40 @@ mod tests {
     }
 
     #[test]
+    fn keyed_symbol_title_change_keeps_button() {
+        let a = keyed(
+            "plan",
+            HeaderItemContent::SymbolTitle {
+                symbol: Arc::from("sparkles"),
+                title: Arc::from("Upgrade"),
+            },
+        );
+        let b = keyed(
+            "plan",
+            HeaderItemContent::SymbolTitle {
+                symbol: Arc::from("star"),
+                title: Arc::from("Plans"),
+            },
+        );
+        assert!(same_buttons(&[a], &[b.clone()]));
+        assert_eq!(
+            kept_button(&b).content,
+            KeptContent::SymbolTitle {
+                name: "star",
+                title: "Plans"
+            }
+        );
+        // A symbol alone is a different button (an image, no title).
+        let c = keyed("plan", HeaderItemContent::Symbol(Arc::from("star")));
+        assert!(!same_buttons(&[b], &[c]));
+    }
+
+    #[test]
     fn keyed_system_item_change_rebuilds() {
         let a = keyed("x", HeaderItemContent::SystemItem(HeaderSystemItem::Edit));
         let b = keyed("x", HeaderItemContent::SystemItem(HeaderSystemItem::Done));
         assert!(
-            !same_right_buttons(&[a], &[b]),
+            !same_buttons(&[a], &[b]),
             "UIKit cannot change a system item in place"
         );
     }
@@ -329,7 +380,7 @@ mod tests {
         let a = keyed("x", HeaderItemContent::Label(Arc::from("Edit")));
         let b = keyed("x", HeaderItemContent::Symbol(Arc::from("pencil")));
         assert!(
-            !same_right_buttons(&[a], &[b]),
+            !same_buttons(&[a], &[b]),
             "Label→Symbol needs a new UIBarButtonItem"
         );
     }
