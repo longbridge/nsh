@@ -63,10 +63,13 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
 import BaseCommand from "./base-command";
+import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
 import BaseEmojiPicker from "./base-emoji-picker";
+import BaseEmojiPickerParts from "./base-emoji-picker-parts";
 import BaseScrollbar from "./base-scrollbar";
 import BaseSelect from "./base-select";
 import BaseSelectableView from "./base-selectable-view";
@@ -156,10 +159,13 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
   "base-command": BaseCommand,
+  "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,
   "base-emoji-picker": BaseEmojiPicker,
+  "base-emoji-picker-parts": BaseEmojiPickerParts,
   "base-scrollbar": BaseScrollbar,
   "base-select": BaseSelect,
   "base-slider": BaseSlider,
