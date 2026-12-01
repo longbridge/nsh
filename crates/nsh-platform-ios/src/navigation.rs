@@ -1907,9 +1907,19 @@ fn update_header_item(
         target.set_press_id(item.press_id);
     }
     button.setEnabled(kept.enabled);
+    set_shares_background(button, kept.shares_background);
     // `None` clears a label an earlier binding set.
     set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
+}
+
+/// Whether `button` shares its glass background with its neighbors:
+/// `sharesBackground` is iOS 26's, and earlier versions draw no such
+/// background, so they skip it.
+fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
+    if button.respondsToSelector(objc2::sel!(setSharesBackground:)) {
+        button.setSharesBackground(shares);
+    }
 }
 
 /// VoiceOver's label of a bar button, on the system button it shows when
@@ -1984,6 +1994,7 @@ fn make_header_item(
         custom.setEnabled(!item.disabled);
     }
     button.setEnabled(!item.disabled);
+    set_shares_background(&button, item.shares_background);
     if let Some(label) = item.label.as_deref() {
         set_item_label(mtm, &button, Some(label));
     }

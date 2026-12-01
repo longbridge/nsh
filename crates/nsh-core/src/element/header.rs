@@ -41,6 +41,7 @@ pub struct HeaderItem {
     disabled: bool,
     on_press: Option<MenuHandler>,
     menu: Option<Vec<desktop::MenuItem>>,
+    shares_background: bool,
 }
 
 impl HeaderItem {
@@ -52,6 +53,7 @@ impl HeaderItem {
             disabled: false,
             on_press: None,
             menu: None,
+            shares_background: true,
         }
     }
 
@@ -93,6 +95,16 @@ impl HeaderItem {
         self
     }
 
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true): on iOS 26 and later, false gives it a glass
+    /// capsule of its own instead of the one its neighbors share
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions ignore
+    /// it.
+    pub fn shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
+    }
+
     /// Disables the button.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
@@ -120,6 +132,7 @@ impl fmt::Debug for HeaderItem {
             .field("content", &self.content)
             .field("label", &self.label)
             .field("disabled", &self.disabled)
+            .field("shares_background", &self.shares_background)
             .field("menu", &self.menu.as_ref().map(|m| m.len()))
             .finish_non_exhaustive()
     }
@@ -175,6 +188,7 @@ fn decode_item(
         disabled: item.disabled,
         press_id,
         menu,
+        shares_background: item.shares_background,
     }
 }
 
@@ -202,6 +216,8 @@ pub struct KeptButton<'a> {
     /// VoiceOver's label; `None` clears the one set before.
     pub label: Option<&'a str>,
     pub enabled: bool,
+    /// Whether it shares its background with its neighbors (iOS 26+).
+    pub shares_background: bool,
 }
 
 /// A kept button's content after an update.
@@ -240,6 +256,7 @@ pub fn kept_button(item: &crate::HeaderItem) -> KeptButton<'_> {
         content,
         label: item.label.as_deref(),
         enabled: !item.disabled,
+        shares_background: item.shares_background,
     }
 }
 
@@ -280,6 +297,7 @@ mod tests {
             disabled: false,
             press_id: 0,
             menu: None,
+            shares_background: true,
         }
     }
 
@@ -352,7 +370,7 @@ mod tests {
                 title: Arc::from("Plans"),
             },
         );
-        assert!(same_buttons(&[a], &[b.clone()]));
+        assert!(same_buttons(&[a], std::slice::from_ref(&b)));
         assert_eq!(
             kept_button(&b).content,
             KeptContent::SymbolTitle {

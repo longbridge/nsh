@@ -1896,6 +1896,12 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true). iOS 26 and later draw neighboring buttons in
+    /// one glass capsule; false gives this one a capsule of its own
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
+    /// such background and ignore it.
+    pub shares_background: bool,
 }
 
 impl HeaderItem {
@@ -1918,7 +1924,16 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            shares_background: true,
         }
+    }
+
+    /// Sets [`Self::shares_background`] on a button made by
+    /// [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
     }
 }
 

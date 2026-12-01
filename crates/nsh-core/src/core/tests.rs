@@ -29003,6 +29003,7 @@ mod views {
                                 .key("menu"),
                             HeaderItem::symbol_title("sparkles", "Upgrade")
                                 .key("upgrade")
+                                .shares_background(false)
                                 .on_press(|| LEFT.with(|c| c.set(c.get() + 1))),
                         ])
                         .header_right_items(vec![
@@ -29039,6 +29040,8 @@ mod views {
                 title: "Upgrade".into()
             }
         );
+        assert!(config.left_items[0].shares_background);
+        assert!(!config.left_items[1].shares_background);
         assert_eq!(
             config.left_symbol.as_deref(),
             Some("line.3.horizontal"),

@@ -638,6 +638,10 @@ impl HostValue for HeaderItem {
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            shares_background: input
+                .field("sharesBackground")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
         })
     }
 
@@ -650,8 +654,10 @@ impl HostValue for HeaderItem {
                  * button (VoiceOver reads it unless `label` is set).\n\
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
-                 * `onPress` runs when the button has no menu. */\n\
+                 * `onPress` runs when the button has no menu. `sharesBackground:\n\
+                 * false` gives the button its own glass capsule on iOS 26+. */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
+                 sharesBackground?: boolean;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
                  {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
                  | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \

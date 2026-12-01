@@ -1,6 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md): iOS bar
 // buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`),
-// one showing a symbol with a title, with `nsh/desktop`'s `MenuItem` menus
+// one showing a symbol with a title in a capsule of its own
+// (`sharesBackground: false`), with `nsh/desktop`'s `MenuItem` menus
 // (`destructive`, `inline`, `symbol`) and per-item `onPress` / `onSelect`.
 // Other platforms ignore the iOS items and keep `headerLeft` / `headerRight`.
 import { Text, View, signal } from "nsh";
@@ -29,6 +30,7 @@ function Home() {
             key: "upgrade",
             symbol: "sparkles",
             title: "Upgrade",
+            sharesBackground: false,
             onPress: () => log.set("press upgrade"),
           },
         ],
