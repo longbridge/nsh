@@ -1640,10 +1640,11 @@ pub struct Core<M: TextEngine> {
     /// The focus shows (`focus-visible:`), decided when it was reported
     /// (`classes::focus_shows`) and again when a key is typed.
     focus_visible: bool,
-    /// The keyboard moved the focus, decided when it was reported
-    /// (`classes::keyboard_moves_focus`) and kept until it moves again,
-    /// whatever is typed meanwhile: only such a focus shows the hint of
-    /// the anchor it comes to (`overlay::focus_hints`).
+    /// The keyboard moved the focus, on a platform whose tooltips follow
+    /// it (`classes::focus_shows_hints`), decided when it was reported
+    /// and kept until it moves again, whatever is typed meanwhile: only
+    /// such a focus shows the hint of the anchor it comes to
+    /// (`overlay::focus_hints`).
     focus_by_keyboard: bool,
     /// A pointer moved the focus where it is (a press, a popup a press
     /// used giving it back), decided when it was reported and kept until

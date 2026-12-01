@@ -4609,10 +4609,13 @@ mod tests {
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            // Tab to the button: its tooltip shows for the keyboard's focus.
+            // Tab to the button: its tooltip shows for the keyboard's focus
+            // (not on macOS, whose tooltips follow only the pointer).
             app.press_key("tab").unwrap();
-            app.wait_for("Opens the next page")
-                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            if os != Os::MacOs {
+                app.wait_for("Opens the next page")
+                    .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            }
             app.press_key("return").unwrap();
             app.wait_for("Second page").unwrap();
             // The covered page's button lost the focus, as the platforms

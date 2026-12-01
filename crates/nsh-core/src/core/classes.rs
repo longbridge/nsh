@@ -497,8 +497,10 @@ impl<M: TextEngine> Core<M> {
             // The focus a dialog gave its first control as it opened: no
             // hint for it (`Core::modal_focus_given`).
             let given_by_modal = self.modal_focus_given.take() == Some(id);
-            self.focus_by_keyboard =
-                self.keyboard_moves_focus() && !self.restoring_modal_focus && !given_by_modal;
+            self.focus_by_keyboard = self.focus_shows_hints()
+                && self.modality == Some(InputModality::Keyboard)
+                && !self.restoring_modal_focus
+                && !given_by_modal;
             // A popup a pointer opened gave it back (`pointer_focus_back`):
             // still the pointer's, whatever closed the popup.
             let given_back = self.pointer_focus_back.take() == Some(id);
@@ -551,10 +553,26 @@ impl<M: TextEngine> Core<M> {
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) and the hints the
-    /// focus shows (`Core::focus_hints`) follow it; a hint has no
-    /// exception for an input that edits, so a click into a field leaves
-    /// its tooltip to the pointer.
+    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// hints the focus shows (`Core::focus_hints`) ask for a key first
+    /// and a platform whose tooltips follow the focus
+    /// ([`Self::focus_shows_hints`]).
+    /// Whether the focus the keyboard moves shows the hint of the anchor
+    /// it comes to (`Core::focus_by_keyboard`). Not on macOS and iOS:
+    /// AppKit's `toolTip` and UIKit's `UIToolTipInteraction` show only
+    /// for the pointer resting on a view, never for Full Keyboard Access
+    /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
+    /// `ToolTipService` shows a tooltip for the keyboard's focus and the
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. Even there a
+    /// focus before any input (an `autoFocus` at launch) shows none: the
+    /// user moved nothing.
+    fn focus_shows_hints(&self) -> bool {
+        !matches!(
+            self.components.environment.os,
+            crate::platform::Os::MacOs | crate::platform::Os::Ios
+        )
+    }
+
     fn keyboard_moves_focus(&self) -> bool {
         self.modality != Some(InputModality::Pointer)
     }
