@@ -432,6 +432,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
+    crate::navigation::window_opened(surface, id);
     crate::file_drop::window_opened(surface, id, hwnd);
     crate::shell::sync(surface, hwnd, None, resolved);
     place(&window, open);
@@ -2101,6 +2102,78 @@ mod tests {
         close_all(surface);
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
+    }
+
+    /// A dialog open from the first render is presented before the window
+    /// of the app's own that holds it opens (its insertion comes first in
+    /// the batch): it ends up in that window's tree, where its input goes,
+    /// not under the surface's root.
+    #[test]
+    fn a_dialog_presented_before_its_window_opens_moves_into_it() {
+        use nsh_core::{
+            Command, ModalConfig, MountItem,
+            desktop::{WindowKind, WindowOptions},
+        };
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let dialog = ModalConfig {
+            window: 7,
+            ..Default::default()
+        };
+        let mut opts = OpenWindow::default();
+        opts.options = WindowOptions::new("main");
+        opts.options.kind = WindowKind::Normal;
+        opts.options.attributes = WindowAttributes::for_kind(opts.options.kind);
+        {
+            let mut m = surface.mounter.borrow_mut();
+            for item in [
+                MountItem::Create {
+                    id: 7,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Modal,
+                },
+                MountItem::ModalConfig {
+                    id: 20,
+                    config: dialog,
+                },
+                MountItem::Insert {
+                    parent: 7,
+                    child: 20,
+                    before: None,
+                },
+                MountItem::ModalConfig {
+                    id: 7,
+                    config: ModalConfig::default(),
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 7,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 7,
+                    command: Command::Desktop(Box::new(DesktopCommand::OpenWindow(Box::new(opts)))),
+                },
+            ] {
+                m.apply(surface, &item);
+            }
+            m.end_batch(surface);
+        }
+        let window = root_view(surface, 7);
+        let parent = surface
+            .mounter
+            .borrow()
+            .views
+            .get(20)
+            .and_then(|dialog| dialog.parent_view());
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
+        assert!(window.is_some(), "the window opened");
+        assert_eq!(parent, window, "the dialog is in the window's tree");
     }
 
     /// The keys scroll the scroll view under the pointer in a window of the
