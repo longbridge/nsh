@@ -1660,6 +1660,11 @@ pub struct Core<M: TextEngine> {
     /// Modals made in this commit: each gives the keyboard focus to its
     /// first control as it opens (`focus_opened_modals`).
     modals_opened: Vec<(Key, NodeId)>,
+    /// The control an opening dialog gave the focus to, until the focus
+    /// is reported there or the user acts: that focus shows no hint, as
+    /// a desktop dialog's first control shows no tooltip when it opens,
+    /// so the first Escape closes the dialog (`classes::focus_reported`).
+    modal_focus_given: Option<NodeId>,
     /// The view in the `FOCUS_VISIBLE` state, by key and id
     /// (`classes::update_focus_visible`).
     focus_visible_on: Option<(Key, NodeId)>,
@@ -1957,6 +1962,7 @@ impl<M: TextEngine> Core<M> {
             pointer_keymap: None,
             restoring_modal_focus: false,
             modals_opened: Vec::new(),
+            modal_focus_given: None,
             focus_visible_on: None,
             focus_visible_moved: false,
             projected_focus: Vec::new(),
@@ -8245,6 +8251,7 @@ impl<M: TextEngine> Core<M> {
             // A field that focuses itself (`autoFocus`) is `Err`.
             if let Ok(Some(id)) = self.first_control(modal) {
                 self.commands.push((id, Command::Focus));
+                self.modal_focus_given = Some(id);
             }
         }
     }
