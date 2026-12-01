@@ -140,16 +140,15 @@ fn rows(items: &[DesktopMenuItem], looks: Looks) -> Vec<AnyElement> {
                 menu_separator().app_class(looks.separator).into_element()
             }
             DesktopMenuItem::Submenu { label, items, .. } => submenu()
-                .trigger(
-                    row(
-                        looks,
-                        checkable,
-                        None,
-                        label.clone().into(),
-                        Some("›".into()),
-                    )
-                    .app_class(looks.item),
-                )
+                // Its row in a view of the item's look, as an item's is in
+                // the item: both rows line up.
+                .trigger(view().app_class(looks.item).child(row(
+                    looks,
+                    checkable,
+                    None,
+                    label.clone().into(),
+                    Some("›".into()),
+                )))
                 .child(rows(items, looks))
                 .into_element(),
             DesktopMenuItem::Action(action) => item_row(action.clone(), looks, checkable),
