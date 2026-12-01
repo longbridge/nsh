@@ -21,8 +21,10 @@ mod macos {
     use nsh_core::{element::Root, prelude::*};
     use nsh_platform_macos::{
         AppOptions, AppView,
-        objc2::{MainThreadMarker, Message, rc::Retained},
-        objc2_app_kit::{NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask},
+        objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
+        objc2_app_kit::{
+            NSAccessibility, NSApplication, NSBackingStoreType, NSView, NSWindow, NSWindowStyleMask,
+        },
         objc2_foundation::{NSDate, NSPoint, NSRect, NSRunLoop, NSSize},
     };
 
