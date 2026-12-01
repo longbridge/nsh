@@ -517,8 +517,19 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of. The block takes
                 // the row's place among the blocks (`first:`, `last:`).
+                let table_shape = row
+                    .with_untracked(|r| matches!(&*r.block, Block::Table(_)))
+                    .then(|| computed(move || row.with(|r| regular_table_shape(&r.block))));
                 view().__pass_position(true).child(dynamic(move || {
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+                    if !is_terminal()
+                        && props.options.get().streaming
+                        && cx.caret.is_none()
+                        && cx.render_table_actions.is_none()
+                        && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
+                    {
+                        return cx.streaming_grid(row, width, align);
+                    }
                     let row = row.get();
                     cx.task.set(row.tasks_before);
                     cx.block(&row.block, &row.index.to_string(), row.last, row.before)
@@ -1666,34 +1677,14 @@ impl Cx {
                 column_floor(cells.filter_map(|row| at(row, c).map(|i| &row[i])))
             })
             .collect();
-        let tracks = floors
-            .iter()
-            .map(|f| format!("minmax({f:.2}rem, auto)"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let tracks = grid_tracks(&floors);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
         for (r, cells) in rows.enumerate().skip(headless) {
-            let head = r == 0;
             let line = i16::try_from(r + 1 - headless).unwrap_or(i16::MAX);
-            let row_parts: &[Part] = if head {
-                &[Part::TableRow, Part::TableHead]
-            } else {
-                &[Part::TableRow]
-            };
-            let cell_parts: &[Part] = if head {
-                &[Part::TableCell, Part::TableHeaderCell]
-            } else {
-                &[Part::TableCell]
-            };
-            // First, so the cells are drawn over it.
-            let row = view()
-                .row_start(line)
-                .col_span_full()
-                .when(head, |v| v.bg(move || theme().muted));
-            grid.push(self.parts(row, row_parts).into_element());
+            grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
             let mut placed = Vec::new();
@@ -1709,59 +1700,177 @@ impl Cx {
             placed.extend((col..columns).map(|c| (c, 1, &[][..])));
             grid.extend(placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
-                let key = format!("{key}.{r}.{c}");
-                let t = match only_images(content) {
-                    Some(images) => {
-                        let column = self.image_column(&images, &key);
-                        match align(c) {
-                            ColumnAlign::Center => column.items_center(),
-                            ColumnAlign::Right => column.items_end(),
-                            ColumnAlign::Left | ColumnAlign::None => column,
-                        }
-                        .into_element()
-                    }
-                    None => {
-                        let t = self.paragraph(content, &key, end);
-                        match align(c) {
-                            ColumnAlign::Center => t.text_center(),
-                            ColumnAlign::Right => t.text_right(),
-                            ColumnAlign::Left => t.text_left(),
-                            ColumnAlign::None => t,
-                        }
-                        .into_element()
-                    }
-                };
-                // On the cell, so its classes can set another weight. Each
-                // cell draws its right and bottom lines, the grid the top
-                // and left ones: no line is drawn twice.
-                let cell = view()
-                    .row_start(line)
-                    // Start and end lines: a span would replace the start.
-                    .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
-                    .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
-                    .py(px(8.0))
-                    .px(px(12.0))
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(move || theme().border)
-                    .when(head, |v| {
-                        v.text_size(px(CODE_SIZE))
-                            .text_color(move || theme().muted_foreground)
-                    });
-                self.parts(cell, cell_parts).child(t).into_element()
+                let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
+                self.grid_cell(r, line, c, span)
+                    .child(content)
+                    .into_element()
             }));
         }
         let actions = self.render_table_actions.as_ref().map(|r| {
             self.chrome(view())
                 .child(r.render(format!("table:{key}"), table.clone()))
         });
+        self.grid_frame(
+            tracks,
+            Length::from(rems(floors.iter().sum())),
+            actions,
+            grid,
+        )
+    }
+
+    /// Keep the grid and the cells of completed Markdown rows mounted while
+    /// their last sibling is being written. Other document shapes (including
+    /// spanning HTML cells), action slots and carets use the general renderer.
+    fn streaming_grid(
+        &self,
+        row: ReadSignal<Row>,
+        columns: usize,
+        align: Vec<ColumnAlign>,
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(GridRowCache::default());
+        let projection = computed(move || {
+            row.with(|r| {
+                let Block::Table(table) = &*r.block else {
+                    return Vec::new();
+                };
+                cache.borrow_mut().update(table, columns)
+            })
+        });
+        let floors = computed(move || {
+            projection.with(|rows| rows.last().map(|r| r.floors.clone()).unwrap_or_default())
+        });
+        let key = row.with_untracked(|r| r.index.to_string());
+        let cx = self.clone();
+        cx.line.set(TABLE_SIZE * TABLE_LINE);
+        let rows = each(
+            projection,
+            |r| r.index,
+            move |item, _| {
+                let r = item.with_untracked(|r| r.index);
+                let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
+                let mut cells = Vec::with_capacity(columns + 1);
+                cells.push(cx.grid_row_background(r, line));
+                for c in 0..columns {
+                    let cx = cx.clone();
+                    let text_key = format!("{key}.{r}.{c}");
+                    let alignment = align.get(c).copied().unwrap_or_default();
+                    let cell = cx.grid_cell(r, line, c, 1);
+                    cells.push(
+                        cell.child(dynamic(move || {
+                            item.with(|record| {
+                                cx.grid_content(
+                                    record
+                                        .cells
+                                        .get(c)
+                                        .map_or(&[], |cell| cell.content.as_slice()),
+                                    &text_key,
+                                    false,
+                                    alignment,
+                                )
+                            })
+                        }))
+                        .into_element(),
+                    );
+                }
+                cells
+            },
+        );
+        self.grid_frame(
+            move || floors.with(|f| grid_tracks(f)),
+            move || Length::from(rems(floors.with(|f| f.iter().sum()))),
+            None,
+            vec![rows],
+        )
+    }
+
+    fn grid_row_background(&self, r: usize, line: i16) -> AnyElement {
+        let head = r == 0;
+        let parts: &[Part] = if head {
+            &[Part::TableRow, Part::TableHead]
+        } else {
+            &[Part::TableRow]
+        };
+        self.parts(
+            view()
+                .row_start(line)
+                .col_span_full()
+                .when(head, |v| v.bg(move || theme().muted)),
+            parts,
+        )
+        .into_element()
+    }
+
+    fn grid_content(
+        &self,
+        content: &[Inline],
+        key: &str,
+        end: bool,
+        align: ColumnAlign,
+    ) -> AnyElement {
+        match only_images(content) {
+            Some(images) => {
+                let column = self.image_column(&images, key);
+                match align {
+                    ColumnAlign::Center => column.items_center(),
+                    ColumnAlign::Right => column.items_end(),
+                    ColumnAlign::Left | ColumnAlign::None => column,
+                }
+                .into_element()
+            }
+            None => {
+                let t = self.paragraph(content, key, end);
+                match align {
+                    ColumnAlign::Center => t.text_center(),
+                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Left => t.text_left(),
+                    ColumnAlign::None => t,
+                }
+                .into_element()
+            }
+        }
+    }
+
+    fn grid_cell(&self, r: usize, line: i16, c: usize, span: usize) -> View {
+        let head = r == 0;
+        let cell_parts: &[Part] = if head {
+            &[Part::TableCell, Part::TableHeaderCell]
+        } else {
+            &[Part::TableCell]
+        };
+        // On the cell, so its classes can set another weight. Each
+        // cell draws its right and bottom lines, the grid the top
+        // and left ones: no line is drawn twice.
+        let cell = view()
+            .row_start(line)
+            // Start and end lines: a span would replace the start.
+            .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
+            .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
+            .py(px(8.0))
+            .px(px(12.0))
+            .border_r_1()
+            .border_b_1()
+            .border_color(move || theme().border)
+            .when(head, |v| {
+                v.text_size(px(CODE_SIZE))
+                    .text_color(move || theme().muted_foreground)
+            });
+        self.parts(cell, cell_parts)
+    }
+
+    fn grid_frame(
+        &self,
+        tracks: impl IntoReactive<SharedString>,
+        minimum: impl IntoReactive<Length>,
+        actions: Option<View>,
+        grid: Vec<AnyElement>,
+    ) -> AnyElement {
         // As wide as the view, never narrower than the floors: past them,
         // the scroll view moves it.
         let frame = view()
             .grid()
-            .grid_template_columns(SharedString::from(tracks))
+            .grid_template_columns(tracks)
             .w_full()
-            .min_w(rems(floors.iter().sum()))
+            .min_w(minimum)
             .border_t_1()
             .border_l_1()
             .border_color(move || theme().border);
@@ -2656,6 +2765,69 @@ const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
 const ALERT_ICON: f32 = 16.0;
 
+/// A grid of one cell per column can keep the same positioned cell nodes.
+fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
+    let Block::Table(table) = block else {
+        return None;
+    };
+    let n = table.head.len();
+    (n > 0
+        && table.align.len() <= n
+        && std::iter::once(&table.head)
+            .chain(&table.rows)
+            .all(|row| row.len() == n && row.iter().all(|c| c.span() == 1)))
+    .then(|| (n, table.align.clone()))
+}
+
+fn grid_tracks(floors: &[f32]) -> SharedString {
+    floors
+        .iter()
+        .map(|f| format!("minmax({f:.2}rem, auto)"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into()
+}
+
+#[derive(Clone, PartialEq)]
+struct GridRow {
+    index: usize,
+    cells: Rc<[super::TableCell]>,
+    // Column floors through this row, so replacing even the widest last
+    // cell restores the right minimum without measuring earlier cells.
+    floors: Rc<[f32]>,
+}
+
+#[derive(Default)]
+struct GridRowCache(Vec<GridRow>);
+
+impl GridRowCache {
+    fn update(&mut self, table: &Table, columns: usize) -> Vec<GridRow> {
+        let rows = std::iter::once(&table.head).chain(&table.rows);
+        let same = self
+            .0
+            .iter()
+            .zip(rows.clone())
+            .take_while(|(old, row)| old.cells.as_ref() == row.as_slice())
+            .count();
+        self.0.truncate(same);
+        for (index, cells) in rows.enumerate().skip(same) {
+            let mut floors = self
+                .0
+                .last()
+                .map_or_else(|| vec![0.0; columns], |r| r.floors.to_vec());
+            for (floor, cell) in floors.iter_mut().zip(cells) {
+                *floor = floor.max(column_floor(std::iter::once(cell)));
+            }
+            self.0.push(GridRow {
+                index,
+                cells: cells.clone().into(),
+                floors: floors.into(),
+            });
+        }
+        self.0.clone()
+    }
+}
+
 /// A block of the top level, as its row gets it.
 #[derive(Clone, PartialEq)]
 struct Row {
@@ -2893,6 +3065,31 @@ mod tests {
     use nsh_core::geometry::{Percentage, Points};
 
     use super::*;
+
+    #[test]
+    fn streaming_table_retains_completed_cells_and_restores_column_floors() {
+        let cell =
+            |text: &str| super::super::TableCell::new(vec![Inline::Text { text: text.into() }]);
+        let mut table = Table {
+            head: vec![cell("H")],
+            rows: vec![vec![cell("a")]],
+            ..Default::default()
+        };
+        let mut cache = GridRowCache::default();
+        let initial = cache.update(&table, 1);
+        table.rows.push(vec![cell(&"宽".repeat(40))]);
+        let wider = cache.update(&table, 1);
+        assert!(Rc::ptr_eq(&initial[1].cells, &wider[1].cells));
+        assert!(wider[2].floors[0] > initial[1].floors[0]);
+        table.rows[1] = vec![cell("")];
+        let narrower = cache.update(&table, 1);
+        assert!(Rc::ptr_eq(&initial[1].cells, &narrower[1].cells));
+        assert_eq!(narrower[2].floors, initial[1].floors);
+        table.rows.clear();
+        let truncated = cache.update(&table, 1);
+        assert_eq!(truncated.len(), 1);
+        assert!(Rc::ptr_eq(&initial[0].cells, &truncated[0].cells));
+    }
 
     fn image(src: &str) -> Inline {
         Inline::Image(Image::new(src))

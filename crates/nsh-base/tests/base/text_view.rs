@@ -279,6 +279,47 @@ fn a_tables_grid_takes_the_apps_frame() {
     );
 }
 
+#[component]
+fn GrowingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let phase = signal(0);
+    view().flex_col()
+        .child(text("Update").on_press(move || phase.update(|p| *p += 1)))
+        .child(text_view().options(MarkdownOptions { streaming: true, ..Default::default() })
+            .markdown(move || {
+                let markdown = match phase.get() {
+                    0 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n",
+                    1 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Second |",
+                    2 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Changed |",
+                    3 => "| Key |\n| --- |\n| Narrow |",
+                    _ => "Following paragraph",
+                };
+                Some(SharedString::from(markdown))
+            }))
+}
+
+#[test]
+fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingTable>(),
+    ))
+    .unwrap();
+    app.wait_for("Retained").unwrap();
+    let id = app.screen().id("Retained").unwrap();
+    for text in ["Second", "Changed"] {
+        app.press("Update").unwrap();
+        app.wait_for(text).unwrap();
+        assert_eq!(app.screen().id("Retained").unwrap(), id);
+    }
+    app.press("Update").unwrap();
+    app.wait_for("Narrow").unwrap();
+    assert!(!app.shows("Retained"));
+    assert!(!app.shows("Changed"));
+    app.press("Update").unwrap();
+    app.wait_for("Following paragraph").unwrap();
+    assert!(!app.shows("Narrow"));
+}
+
 /// A paragraph with two links, and a stop after it; what the links
 /// reported and where the focus came, on screen.
 #[component]
