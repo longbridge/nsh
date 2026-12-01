@@ -2129,7 +2129,7 @@ const report = (v) => text(String(v));
             .collect()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn native_future_wakes_engine_and_resumes_without_idle_polling() {
         let host = Host::new().unwrap();
@@ -2164,7 +2164,7 @@ const report = (v) => text(String(v));
         assert!(!host.has_system_tasks());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn dropping_host_cancels_pending_native_future_and_wake_callback() {
         struct Dropped(Arc<AtomicBool>);
@@ -2202,7 +2202,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn stopping_host_cancels_native_work_without_dropping_snapshot() {
         struct Dropped(Arc<AtomicBool>);
@@ -2259,7 +2259,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn top_level_await_resumes_and_reports_rejection_on_native_wake() {
         let mut host = Host::new().unwrap();
@@ -2295,7 +2295,7 @@ const report = (v) => text(String(v));
         );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "websocket"))]
     #[test]
     fn oom_retires_pending_native_future_without_dropping_host() {
         struct Dropped(Arc<AtomicBool>);
