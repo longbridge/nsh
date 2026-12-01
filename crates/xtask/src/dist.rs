@@ -7,6 +7,7 @@
 //! dist/nsh/runtime/ios/maccatalyst/nsh-ios-host                development host
 //! dist/nsh/runtime/macos/{nsh-macos-host,nsh-macos-app}        development host, packaged app runner
 //! dist/nsh/runtime/linux/{nsh-linux-host,nsh-linux-app}        development host, packaged app runner
+//! dist/nsh/runtime/linux/nsh-linux-app.link/                   the runner's link kit (x86_64), linker/ its linker
 //! dist/nsh/runtime/windows/{nsh-windows-host,nsh-windows-app}.exe  development host, packaged app runner
 //! dist/nsh/runtime/windows/nsh-windows-app.link/               the runner's link kit (x86_64), bin/ld.lld.exe its linker
 //! dist/nsh/runtime/gpui/nsh-gpui-host[.exe]                   development host (GPUI; apps embed it, never package it)
@@ -122,27 +123,17 @@ pub(crate) fn dist() -> anyhow::Result<()> {
                 "no WebKitGTK 6.0 (libwebkitgtk-6.0-dev): the Linux runtime shows placeholders for web views",
             );
         }
-        for (package, what) in [
-            ("nsh-linux-host", "the development host for Linux"),
-            ("nsh-linux-app", "the release runner for Linux"),
-        ] {
-            let mut args = vec!["build", "--release", "-p", package];
-            if !webkit {
-                args.push("--no-default-features");
-                // Without web views only: the release runner keeps the rest.
-                if package == "nsh-linux-app" {
-                    args.extend([
-                        "--features",
-                        "js,shader,editor,highlight,math,plot,rich-editor,zlib,crypto,websocket,updater,svg,net,sound",
-                    ]);
-                }
-            }
-            cargo(&args, what)?;
-            copy_executable(
-                &release.join("release").join(package),
-                &out.join("runtime/linux").join(package),
-            )?;
+        let package = "nsh-linux-host";
+        let mut args = vec!["build", "--release", "-p", package];
+        if !webkit {
+            args.push("--no-default-features");
         }
+        cargo(&args, "the development host for Linux")?;
+        copy_executable(
+            &release.join("release").join(package),
+            &out.join("runtime/linux").join(package),
+        )?;
+        linux_runner(&root, &release, &out.join("runtime/linux"), webkit)?;
     }
     if cfg!(windows) {
         let package = "nsh-windows-host";
@@ -573,6 +564,88 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     )?;
     copy(&rust_lld()?, &kit.join("bin/ld.lld.exe"))?;
     step.done("made the Windows runner's link kit");
+    Ok(())
+}
+
+/// The Linux release runner, into `runtime`, with every part of
+/// `nsh/base` (without WebKitGTK, web views are placeholders). On x86_64 it
+/// is built without LTO and comes with its link kit `nsh-linux-app.link/`
+/// (objects and static libraries without rustc's metadata, glibc's start
+/// files, `link.rsp`) and the linker in the kit's `linker/` (the
+/// toolchain's `rust-lld` and its LLVM library, the `linux-linker`
+/// component): `nsh package`
+/// links it again with only the parts an app imports (#1644). On arm64 it
+/// is built as before, without a kit.
+fn linux_runner(root: &Path, release: &Path, runtime: &Path, webkit: bool) -> anyhow::Result<()> {
+    let package = "nsh-linux-app";
+    let what = "the release runner for Linux";
+    let mut features = Vec::new();
+    if !webkit {
+        // Without web views only: the release runner keeps the rest.
+        features.extend([
+            "--no-default-features",
+            "--features",
+            "js,shader,editor,highlight,math,plot,rich-editor,zlib,crypto,websocket,updater,svg,net,sound",
+        ]);
+    }
+    let built = release.join("release");
+    let runner = built.join(package);
+    if !cfg!(target_arch = "x86_64") {
+        let mut args = vec!["build", "--release", "-p", package];
+        args.extend(&features);
+        cargo(&args, what)?;
+        return copy_executable(&runner, &runtime.join(package));
+    }
+    let link_args = built.join("nsh-linux-app.link-args.txt");
+    // Cargo runs rustc again, which prints the link's arguments, only when
+    // the runner is not there.
+    remove(&runner)?;
+    remove(&link_args)?;
+    // Without LTO: the kit's objects stay per crate, and the link drops the
+    // sections of a part an app does not import. `--config` wins over the
+    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    let print = format!("link-args={}", link_args.display());
+    let mut args = vec!["rustc", "--release", "-p", package, "--bin", package];
+    args.extend(&features);
+    args.extend([
+        "--config",
+        "profile.release.lto=false",
+        "--config",
+        "profile.release.codegen-units=16",
+        "--",
+        "-C",
+        "save-temps",
+        "--print",
+        &print,
+    ]);
+    cargo(&args, what)?;
+    copy_executable(&runner, &runtime.join(package))?;
+
+    let kit = runtime.join("nsh-linux-app.link");
+    let step = term::Step::start("making the Linux runner's link kit");
+    term::run(
+        Command::new("node")
+            .arg(root.join("crates/nsh-linux-app/script/link-kit.js"))
+            .arg(&link_args)
+            .arg(&kit),
+    )?;
+    // `rust-lld` loads the toolchain's LLVM library (its RUNPATH has
+    // `$ORIGIN/../lib`).
+    let lld = rust_lld()?;
+    copy(&lld, &kit.join("linker/bin/ld.lld"))?;
+    let toolchain_lib = lld
+        .ancestors()
+        .nth(5)
+        .context("rust-lld's sysroot")?
+        .join("lib");
+    for entry in fs::read_dir(&toolchain_lib)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name.starts_with("libLLVM") && name.contains(".so") {
+            copy(&path, &kit.join("linker/lib").join(&*name))?;
+        }
+    }
+    step.done("made the Linux runner's link kit");
     Ok(())
 }
 

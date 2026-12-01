@@ -40,7 +40,8 @@ name: Release
 # runtimes, which an installed nsh downloads from its own release
 # (`nsh component`). x86_64 Windows' archive also holds the release
 # runner's link kit, and its linker is the component
-# `nsh-windows-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
+# `nsh-windows-linker.tar.gz`; x86_64 Linux's likewise, with
+# `nsh-linux-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
 # `nsh-embed-android.zip`. Publishing the draft runs `packages.yml` (Homebrew).
 
 on:

@@ -54,17 +54,17 @@ pub(crate) fn package(
     // parts the app imports; a failure leaves the prebuilt one, with all.
     if crate::rust_app::current().is_none()
         && let Some(uses) = built.native_use.as_ref()
-        && let Some(kit) = crate::windows_link::kit_for(&runner)
+        && let Some(kit) = crate::runner_link::kit_for(&runner)
     {
         let gates =
             crate::native_features::part_gates(Some(uses), &config.features, Default::default());
-        if let Err(e) = crate::windows_link::ensure_linker(&kit) {
+        if let Err(e) = crate::runner_link::ensure_linker(&kit) {
             ui::warn(format!("could not add the runner's linker: {e:#}"));
         }
         fs::create_dir_all(options.out)?;
         let linked = options.out.join("nsh-windows-app.linked.exe");
         let step = ui::Step::start("linking the runner with the parts the app imports");
-        match crate::windows_link::link(&kit, &gates, &linked) {
+        match crate::runner_link::link(&kit, &gates, &linked) {
             Ok(left_out) => {
                 step.done(format!(
                     "linked the runner without {} parts",
