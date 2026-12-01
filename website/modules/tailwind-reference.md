@@ -236,7 +236,7 @@ Container widths (points): `3xs` 256, `2xs` 288, `xs` 320, `sm` 384, `md` 448, `
 | `leading-[<number>]` | `lineHeight` as a multiple of the font size (`leading-[1.5]`), inherited as that multiplier; `em` and `%` compute a length at the element's font size before inheritance |
 | `tracking-tighter` (-0.05em), `tracking-tight` (-0.025em), `tracking-normal` (0), `tracking-wide` (0.025em), `tracking-wider` (0.05em), `tracking-widest` (0.1em) | `letterSpacing` relative to the font size |
 | `tracking-[<value>]` | `letterSpacing`: `tracking-[0.2em]`, `tracking-[1px]` |
-| `indent-<n>`, `indent-[<length>]`, `-indent-<n>` | `textIndent` in points (`indent-4` = 16), how far each paragraph's first line starts in; `indent-[2em]` is relative to the font size, and a negative value hangs the first line |
+| `indent-<n>`, `indent-[<length>]` | `textIndent` in points (`indent-4` = 16), how far each paragraph's first line starts in; `indent-[2em]` is relative to the font size; a negative value is 0 (no `-indent-*`) |
 
 ### Alignment, case and wrapping
 

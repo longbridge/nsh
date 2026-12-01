@@ -4281,8 +4281,8 @@ pub trait Styled: Sized {
     }
 
     /// The first line of every paragraph indented by `indent` from the
-    /// leading edge (CSS's `text-indent`); a negative value hangs it into
-    /// the margin.
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
     fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
         self.style()
             .bind_value(indent, |s, indent: AbsoluteLength| {

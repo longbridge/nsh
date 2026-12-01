@@ -760,13 +760,11 @@ impl TextEngine for PangoTextEngine {
         let prepared = self.prepare_aligned(text, alignments);
         // CSS's `text-indent`: Pango starts the first line of each paragraph
         // (each line break of the text) `indent` in from the layout's edge.
-        // Its negative value is the opposite, a hanging indent of the lines
-        // after the first (Pango's documentation), not CSS's first line
-        // outdented into the margin, so a negative one is 0 here, as on
-        // Windows and Android.
-        if let Some(indent) = options.indent
-            && indent.0 > 0.0
-        {
+        // `TextOptions` has dropped a value that is not positive: Pango's
+        // negative indent is the opposite, a hanging indent of the lines
+        // after the first (its documentation), not CSS's first line
+        // outdented into the margin.
+        if let Some(indent) = options.indent {
             prepared.layout.set_indent(to_pango(indent.0));
         }
         prepared

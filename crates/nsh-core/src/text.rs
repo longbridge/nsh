@@ -1370,16 +1370,26 @@ impl fmt::Debug for TextLayout {
 #[non_exhaustive]
 pub struct TextOptions {
     /// `textIndent`: how far the first line of each paragraph starts in
-    /// from the leading edge, in points. A negative value hangs it into the
-    /// margin. `None` is no indent.
+    /// from the leading edge, in points. `None` is no indent.
+    ///
+    /// CSS's `text-indent` also takes a negative value, which hangs the
+    /// first line into the margin; the engines here cannot do that the
+    /// same way on every platform (DirectWrite has no width to hang into,
+    /// Pango indents the lines after the first instead, a terminal has no
+    /// margin), so a value that is not positive is no indent, as
+    /// [`Self::indent`] keeps it.
     pub indent: Option<Points>,
 }
 
 impl TextOptions {
-    /// Sets [`Self::indent`].
+    /// Sets [`Self::indent`], dropping a value that is not positive (or
+    /// not finite): it would hang the first line, which no engine does the
+    /// same way on every platform.
     #[must_use]
     pub fn indent(mut self, indent: impl Into<Option<Points>>) -> Self {
-        self.indent = indent.into();
+        self.indent = indent
+            .into()
+            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0);
         self
     }
 }
@@ -1809,8 +1819,7 @@ impl Default for ApproxPrepared {
 /// unspaced, its x height `0.5 × font size`), where attachments are placed by
 /// [`TextAttachment::ascent`] on the line their character wraps to (its lines,
 /// carets and hits are those of one line). A `textIndent` starts each
-/// paragraph's first line that far in and narrows it by as much; a negative
-/// one is 0 here, having no margin to hang into.
+/// paragraph's first line that far in and narrows it by as much.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ApproxTextEngine;
 
@@ -1873,12 +1882,8 @@ impl TextEngine for ApproxTextEngine {
         options: &TextOptions,
     ) -> Self::Prepared {
         let mut prepared = self.prepare_aligned(text, alignments);
-        // A negative indent hangs, and the approximate model has no
-        // margin to hang into: it is 0 here.
-        prepared.indent = options
-            .indent
-            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0)
-            .unwrap_or(Points::ZERO);
+        // `TextOptions` keeps an indent that is not positive out.
+        prepared.indent = options.indent.unwrap_or(Points::ZERO);
         prepared
     }
 

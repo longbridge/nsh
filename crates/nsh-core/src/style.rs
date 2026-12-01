@@ -1147,7 +1147,8 @@ pub struct TextStyle {
     /// `end`), which right to left is the other side.
     pub text_align_physical: bool,
     /// How far the first line of each paragraph starts from the leading
-    /// edge (`textIndent`); `None` inherits.
+    /// edge (`textIndent`); `None` inherits. A negative value is 0: the
+    /// first line does not hang into the margin.
     pub text_indent: Option<Points>,
     /// The same in ems of this node's font size (`"2em"`); overrides
     /// `text_indent` when set after it.
@@ -1972,7 +1973,7 @@ style_keys! {
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
     TextAlign = "textAlign": Text "\"auto\" | \"left\" | \"center\" | \"right\" | \"justify\" | \"start\" | \"end\"" "`left` and `right` keep their sides in right-to-left layouts; `start` and `end` follow the direction.",
-    TextIndent = "textIndent": Text "number | `${number}em`" "CSS's `text-indent`: how far the first line of every paragraph starts from the block's leading edge, in points or in `em` of the font size; a negative value hangs the first line. Default 0.",
+    TextIndent = "textIndent": Text "number | `${number}em`" "CSS's `text-indent`: how far the first line of every paragraph starts from the block's leading edge, in points or in `em` of the font size; a negative value is 0 (the first line does not hang into the margin on every platform the same way). Default 0.",
     PlaceholderColor = "placeholderColor": Input "ColorValue" "An input's placeholder (`placeholder:text-*`).",
     SelectionColor = "selectionColor": Text "ColorValue" "An input's or a selectable text's selection highlight (`selection:bg-*`); iOS draws an input's caret in it too, unless `caretColor` is set (UIKit tints both with one color).",
     CaretColor = "caretColor": Input "ColorValue" "CSS's `caret-color`: an input's caret (`caret-*`); on iOS also its selection highlight (UIKit tints both with one color).",

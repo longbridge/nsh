@@ -61,10 +61,10 @@
   `measure`, `lines`, paragraph cuts, hit tests and selection, so nothing reports a synthetic character. The terminal
   engine (`Cells`) has no fractional position: it starts a paragraph's first row the nearest whole Cell in and has no
   margin to hang into, and the headless engine, whose model is one line, adds the indent to a paragraph's first line
-  in its size only. A negative value hangs the first line into the margin on macOS, iOS, the web and GPUI; Windows
-  (no inline object width to give), Android (`LeadingMarginSpan` has no negative margin), Linux
-  (Pango's negative indent hangs the lines after the first, which is not CSS's outdented first line)
-  and the terminal engines have no hanging indent, and clamp it to 0.
+  in its size only. A value that is not positive is no indent on every engine: CSS's negative `text-indent` hangs the
+  first line into the margin, which the engines cannot do the same way (Windows has no inline object width to give it,
+  Android's `LeadingMarginSpan` has no negative margin, Pango's negative indent hangs the lines after the first, and a
+  terminal has no margin), so `TextOptions` drops it.
 - A text laid out gives Taffy its first line's baseline, below its top through its padding and border
   (`TextEngine::first_baseline`: every built-in engine, CoreText on macOS and iOS, Android, Pango, DirectWrite, GPUI,
   the web, Cells and the headless one; `measure_leaf`, cached per width in `TextContext::baseline`), so a flex row

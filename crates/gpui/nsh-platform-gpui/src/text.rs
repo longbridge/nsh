@@ -882,7 +882,8 @@ pub(crate) struct Prepared {
     /// The paragraphs' base direction is right to left.
     rtl: bool,
     /// `textIndent`: how far each paragraph's first line starts in from its
-    /// leading edge (negative hangs it into the margin).
+    /// leading edge (`TextOptions` has dropped a value that is not
+    /// positive).
     indent: f32,
     clusters: Vec<Cluster>,
     glyphs: Vec<PGlyph>,
@@ -1492,13 +1493,12 @@ impl TextEngine for GpuiTextEngine {
         options: &nsh_core::TextOptions,
     ) -> Prepared {
         let mut prepared = self.prepare_aligned(t, alignments);
-        let indent = options.indent.map_or(0.0, |indent| indent.0);
-        // An empty text has no first line to start in, and a width no
-        // arithmetic can hold.
-        prepared.indent = if t.text.is_empty() || !indent.is_finite() {
+        // An empty text has no first line to start in (`TextOptions` has
+        // dropped a value that is not positive).
+        prepared.indent = if t.text.is_empty() {
             0.0
         } else {
-            indent
+            options.indent.map_or(0.0, |indent| indent.0)
         };
         prepared
     }

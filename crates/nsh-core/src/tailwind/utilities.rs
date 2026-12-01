@@ -2296,13 +2296,19 @@ static PREFIXES: &[(&str, Handler)] = &[
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
     ("indent", |t, v, n| {
+        // A negative `textIndent` hangs the first line into the margin,
+        // which no engine here does the same way on every platform, so
+        // `-indent-*` is no class (`indent-[-4px]` sets a negative value
+        // the engines lay out as 0).
+        if n {
+            return None;
+        }
         // `indent-[2em]` stays relative to the font size, as `textIndent`
         // takes it; Tailwind's spacing steps are points.
         if let Some(a) = arbitrary(v) {
-            let a = if n { format!("-{a}") } else { a };
             return one(arb(K::TextIndent, &a)?);
         }
-        one(spacing(K::TextIndent, t, v, n, false)?)
+        one(spacing(K::TextIndent, t, v, false, false)?)
     }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
     ("decoration", |t, v, _| {

@@ -3567,15 +3567,11 @@ mod tests {
             (indented[at] - 48.0).abs() < 0.5,
             "the second paragraph's first line starts 48 in: {indented:?}"
         );
-        // A negative one hangs the first line into the margin.
+        // A negative one is no indent: the first line keeps its edge.
         let (hanging, _) = lines(-48.0);
         assert!(
-            (hanging[0] + 48.0).abs() < 0.5,
-            "the first line hangs 48: {hanging:?}"
-        );
-        assert!(
-            hanging[1].abs() < 0.5,
-            "the line it wraps onto stays flush: {hanging:?}"
+            hanging[0].abs() < 0.5,
+            "a negative indent does not hang the first line: {hanging:?}"
         );
     }
 

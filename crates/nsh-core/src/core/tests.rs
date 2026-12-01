@@ -10833,7 +10833,7 @@ fn the_approx_engine_indents_a_paragraphs_first_line() {
     let wrapped = engine.measure(&indented, Some(Points(20.0)));
     assert_eq!(wrapped.height, Points(24.0));
     assert!((wrapped.width.0 - 20.0).abs() < 0.01, "{wrapped:?}");
-    // A negative indent hangs, and this engine has no margin to hang into.
+    // A negative indent is no indent (`TextOptions` drops it).
     let hanging = engine.prepare_with(
         &text,
         &Default::default(),

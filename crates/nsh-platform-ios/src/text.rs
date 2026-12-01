@@ -1103,8 +1103,8 @@ fn paragraph_style(
         ),
     ];
     // The first line of each paragraph starts `indent` in from the leading
-    // edge; a negative value hangs it into the margin (CSS's
-    // `text-indent`). CoreText starts a paragraph at each line break of the
+    // edge (CSS's `text-indent`; `TextOptions` has dropped a value that is
+    // not positive). CoreText starts a paragraph at each line break of the
     // text, so one setting covers the block.
     let indent = indent.map_or(0.0, |indent| indent.0 as CGFloat);
     if indent != 0.0 {

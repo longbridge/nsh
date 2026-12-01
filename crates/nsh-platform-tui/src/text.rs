@@ -484,12 +484,12 @@ impl TextEngine for CellTextEngine {
     ) -> Self::Prepared {
         let mut prepared = self.prepare_aligned(text, alignments);
         // The grid is whole Cells: any `textIndent` starts the row the
-        // nearest Cell in. A terminal has no hanging indent, so a negative
-        // one is 0.
+        // nearest Cell in (`TextOptions` has dropped a value that is not
+        // positive).
         prepared.indent = options.indent.map_or(0, |indent| {
             let cell = self.cells.width().0;
-            if cell > 0.0 && indent.0.is_finite() {
-                (indent.0.max(0.0) / cell).round() as usize
+            if cell > 0.0 {
+                (indent.0 / cell).round() as usize
             } else {
                 0
             }
