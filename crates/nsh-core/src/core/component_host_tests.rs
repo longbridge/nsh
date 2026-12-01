@@ -281,3 +281,216 @@ fn a_label_given_a_component_names_its_root() {
         "the root's own label gives way"
     );
 }
+
+thread_local! {
+    static ON: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+}
+
+fn turn_off(c: &mut Core<FakeEngine>) {
+    let on = ON.with(Cell::get).unwrap();
+    let _entered = c.components.runtime.enter();
+    on.set(false);
+}
+
+/// [`Acts`] given a description and a focus stop bound to a signal: no view
+/// renders again, only the binding changes them.
+#[component]
+fn Binds() -> impl IntoElement {
+    let on = signal(true);
+    ON.with(|s| s.set(Some(on)));
+    view().child(
+        acts()
+            .accessibility_description(move || if on.get() { "given a" } else { "given b" })
+            .focusable(move || !on.get()),
+    )
+}
+
+#[test]
+fn bound_attributes_given_a_component_follow_their_signal() {
+    let mut c = core();
+    c.mount_root(&Root::new::<Binds>(|| ()));
+    c.commit().unwrap();
+    let root = labeled(&c, "acts");
+    let props = props_of(&c, root);
+    assert_eq!(props.accessibility.description.as_deref(), Some("given a"));
+    assert_eq!(props.focusable, Some(false));
+    turn_off(&mut c);
+    c.commit().unwrap();
+    assert_eq!(labeled(&c, "acts"), root, "the same node");
+    let props = props_of(&c, root);
+    assert_eq!(props.accessibility.description.as_deref(), Some("given b"));
+    assert_eq!(props.focusable, Some(true));
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct PlacesProps {
+    trigger: crate::element::Prop<Option<Slot>>,
+}
+
+/// Places its trigger and says of it what a disclosure would.
+#[component]
+fn Places(props: PlacesProps) -> impl IntoElement {
+    view().child(props.trigger.place(|t| {
+        t.px_2()
+            .accessibility_description("slot's own")
+            .focusable(true)
+    }))
+}
+
+/// Fills [`Places`]' trigger with an [`Acts`] given a description and a
+/// focus stop bound to a signal.
+#[component]
+fn Fills() -> impl IntoElement {
+    let on = signal(true);
+    ON.with(|s| s.set(Some(on)));
+    view().child(
+        places().trigger(
+            acts()
+                .accessibility_description(move || if on.get() { "given a" } else { "given b" })
+                .focusable(move || !on.get()),
+        ),
+    )
+}
+
+/// What a slot's component sets on the element filling it wins over what
+/// the placing view gives it, on the first render and after a given
+/// attribute changes alike.
+#[test]
+fn a_slots_own_attributes_win_over_ones_given_its_fill_after_they_change() {
+    let mut c = core();
+    c.mount_root(&Root::new::<Fills>(|| ()));
+    c.commit().unwrap();
+    let root = labeled(&c, "acts");
+    let first = props_of(&c, root);
+    assert_eq!(
+        first.accessibility.description.as_deref(),
+        Some("slot's own")
+    );
+    assert_eq!(first.focusable, Some(true));
+    turn_off(&mut c);
+    // Nothing the node shows changes.
+    c.commit();
+    let after = props_of(&c, root);
+    assert_eq!(
+        after.accessibility.description.as_deref(),
+        Some("slot's own")
+    );
+    assert_eq!(after.focusable, Some(true));
+}
+
+/// Makes a host of component `C` the way a TSX app does, with `props` on
+/// it.
+fn js_host<C: Component>(c: &mut Core<FakeEngine>, props: Vec<crate::Prop>) {
+    let mut registry = crate::element::Registry::new();
+    registry.register::<C>();
+    c.set_components(registry);
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: crate::Prop::Component(std::any::type_name::<C>().into()),
+        },
+    ];
+    ops.extend(props.into_iter().map(|prop| Op::SetProp { id: 2, prop }));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(c, ops);
+}
+
+fn js_description(says: Option<&str>) -> crate::Prop {
+    crate::Prop::Accessibility(crate::AccessibilityProp::Description(says.map(Into::into)))
+}
+
+/// A TSX app's `<Acts accessibilityDescription="tsx" focusable={false}>`:
+/// its host is the outermost, over the root's own; cleared, the root's own
+/// come back.
+#[test]
+fn a_tsx_hosts_attributes_win_over_the_roots_own_and_go_back() {
+    let mut c = core();
+    js_host::<Acts>(
+        &mut c,
+        vec![
+            js_description(Some("tsx")),
+            crate::Prop::Focusable(Some(false)),
+        ],
+    );
+    c.commit().unwrap();
+    let root = labeled(&c, "acts");
+    let props = props_of(&c, root);
+    assert_eq!(props.accessibility.description.as_deref(), Some("tsx"));
+    assert_eq!(props.focusable, Some(false));
+
+    apply(
+        &mut c,
+        vec![
+            Op::SetProp {
+                id: 2,
+                prop: js_description(None),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: crate::Prop::Focusable(None),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let props = props_of(&c, root);
+    assert_eq!(props.accessibility.description.as_deref(), Some("own"));
+    assert_eq!(props.focusable, None);
+}
+
+/// A TSX app's `<Wraps accessibilityDescription="tsx">`, whose view gives
+/// its root ([`Acts`]) "inner": the TSX host is the outer.
+#[test]
+fn a_tsx_hosts_attributes_win_over_what_a_rust_view_gives_its_root() {
+    let mut c = core();
+    js_host::<Wraps>(&mut c, vec![js_description(Some("tsx"))]);
+    c.commit().unwrap();
+    let props = props_of(&c, labeled(&c, "acts"));
+    assert_eq!(props.accessibility.description.as_deref(), Some("tsx"));
+    // What [`Wraps`] gives and JS does not stays.
+    assert_eq!(props.focusable, Some(true));
+}
+
+/// A root that names its own active descendant and controlled element (a
+/// list's cursor row).
+#[component]
+fn OwnsRow() -> impl IntoElement {
+    let row = element_ref();
+    view()
+        .size_10()
+        .label("owner")
+        .on_press(|| {})
+        .accessibility_active_descendant(Some(row))
+        .accessibility_controls(Some(row))
+        .child(view().label("own row").element_ref(&row))
+}
+
+/// Gives [`OwnsRow`] no active descendant and no controlled element
+/// (`None`), as a bound `Option<ElementRef>` is between rows.
+#[component]
+fn GivesNone() -> impl IntoElement {
+    view().child(
+        owns_row()
+            .accessibility_active_descendant(None::<crate::element::ElementRef>)
+            .accessibility_controls(None::<crate::element::ElementRef>),
+    )
+}
+
+/// `None` is none given, as for `accessibility_value`: the root's own stay.
+#[test]
+fn no_active_descendant_given_a_component_leaves_the_roots_own() {
+    let mut c = core();
+    c.mount_root(&Root::new::<GivesNone>(|| ()));
+    c.commit().unwrap();
+    let a11y = props_of(&c, labeled(&c, "owner")).accessibility;
+    let row = labeled(&c, "own row");
+    assert_eq!(a11y.active_descendant, Some(row));
+    assert_eq!(a11y.controls, Some(row));
+}

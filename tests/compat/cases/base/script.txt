@@ -5244,8 +5244,13 @@ covers [props] accessibilityDescribedBy
 covers [props] importantForAccessibility
 covers [events] onAccessibilityAction
 
-# base-host-focusable
+# base-host-props
 # A component's host takes `focusable`, as a view does.
-tap id:case-base-host-focusable
+tap id:case-base-host-props
 prop id:focus-skipped focusable false
 prop id:focus-switch focusable false
+# The app's value for screen readers wins over the component's own, which
+# comes back once the app clears it.
+prop id:steps accessibilityValue text=Step 2 of 5
+tap id:unstep
+prop id:steps accessibilityValue min=0 max=100 now=40

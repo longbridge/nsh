@@ -3199,12 +3199,14 @@ impl IntoElement for Children {
 /// classes on a TSX component do. It hears and is to
 /// assistive technologies what the component says (its events and props):
 /// it is not [`Interactive`] or [`Accessible`]. The few host attributes it
-/// takes besides ([`Self::tooltip`], [`Self::focusable`], the
-/// accessibility label, description, value, actions, active descendant and
-/// controlled element) go on that root's node as its test id does, over
-/// the root's own; given along a chain of components whose views' roots
-/// are components, the outer wins (accessibility actions add up: one
-/// named as the root's own replaces it). A component whose props have one
+/// takes besides ([`ComponentBuilder::tooltip`],
+/// [`ComponentBuilder::focusable`], the accessibility label, description,
+/// value, actions, active descendant and controlled element) go on that
+/// root's node as its test id does, over the root's own; given along a
+/// chain of components whose views' roots are components, the outer wins
+/// (accessibility actions add up: one named as the root's own replaces
+/// it), and a TSX app's on the component's host are the outermost. A
+/// component whose props have one
 /// of these names keeps its own: the prop's setter comes before the method
 /// (as TSX gives the component, not its root, a prop it declares), and
 /// nothing of that name goes on the root. The element a
@@ -3368,90 +3370,6 @@ impl<C: Component> ComponentElement<C> {
     /// as [`Interactive::test_id`] names a view.
     pub fn test_id(mut self, id: &str) -> Self {
         super::host::set(&mut self.node, Prop::TestId(Some(id.into())));
-        self
-    }
-
-    /// A hint about its root, shown as [`Interactive::tooltip`] shows a
-    /// view's (TS: `tooltip` given the component): the element is this
-    /// view's, its root's node shows it.
-    pub fn tooltip(mut self, tooltip: impl IntoTooltip) -> Self {
-        give_tooltip(&mut self.node, tooltip);
-        self
-    }
-
-    /// Whether its root is a stop of the keyboard focus (Tab), as
-    /// [`Interactive::focusable`] says of a view: false leaves a root that
-    /// takes presses to the pointer.
-    pub fn focusable(mut self, focusable: impl IntoReactive<bool>) -> Self {
-        give_host(&mut self.node, |n| n.focusable(focusable));
-        self
-    }
-
-    /// What screen readers say of its root, as [`Accessible::label`] says
-    /// of a view (TS: `accessibilityLabel` given the component).
-    pub fn accessibility_label(mut self, label: impl IntoReactive<SharedString>) -> Self {
-        give_host(&mut self.node, |n| n.label(label));
-        self
-    }
-
-    /// More about its root than its name, for screen readers, as
-    /// [`Accessible::accessibility_description`].
-    pub fn accessibility_description(
-        mut self,
-        description: impl IntoReactive<SharedString>,
-    ) -> Self {
-        give_host(&mut self.node, |n| n.accessibility_description(description));
-        self
-    }
-
-    /// Its root's value for screen readers, as
-    /// [`Accessible::accessibility_value`].
-    pub fn accessibility_value(
-        mut self,
-        value: impl IntoReactive<Option<AccessibilityValue>>,
-    ) -> Self {
-        give_host(&mut self.node, |n| n.accessibility_value(value));
-        self
-    }
-
-    /// The actions assistive technologies offer on its root, besides the
-    /// root's own, as [`Accessible::accessibility_actions`];
-    /// [`Self::on_accessibility_action`] hears them.
-    pub fn accessibility_actions(
-        mut self,
-        actions: impl IntoReactive<Vec<crate::AccessibilityActionDef>>,
-    ) -> Self {
-        give_host(&mut self.node, |n| n.accessibility_actions(actions));
-        self
-    }
-
-    /// An assistive technology performed an action on its root (its name),
-    /// after the component's own listener, as
-    /// [`Interactive::on_accessibility_action`].
-    pub fn on_accessibility_action<M>(mut self, listener: impl IntoListener<str, M>) -> Self {
-        give_host(&mut self.node, |n| n.on_accessibility_action(listener));
-        self
-    }
-
-    /// The element that is the active one while its root keeps the
-    /// keyboard focus, as [`Accessible::accessibility_active_descendant`].
-    pub fn accessibility_active_descendant(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
-        give_host(&mut self.node, |n| {
-            n.accessibility_active_descendant(target)
-        });
-        self
-    }
-
-    /// The element whose content its root controls, as
-    /// [`Accessible::accessibility_controls`].
-    pub fn accessibility_controls(
-        mut self,
-        target: impl IntoReactive<Option<super::ElementRef>>,
-    ) -> Self {
-        give_host(&mut self.node, |n| n.accessibility_controls(target));
         self
     }
 
@@ -3704,7 +3622,7 @@ pub trait ComponentBuilder: Element {
     /// The element that is the active one while its root keeps the
     /// keyboard focus, which screen readers read as it changes, as
     /// [`Accessible::accessibility_active_descendant`]: a field's
-    /// highlighted option.
+    /// highlighted option. `None` gives none: the root's own stays.
     fn accessibility_active_descendant(
         mut self,
         target: impl IntoReactive<Option<super::ElementRef>>,
@@ -3715,7 +3633,7 @@ pub trait ComponentBuilder: Element {
 
     /// The element whose content its root controls, for assistive
     /// technologies, as [`Accessible::accessibility_controls`]: a field's
-    /// listbox.
+    /// listbox. `None` gives none: the root's own stays.
     fn accessibility_controls(
         mut self,
         target: impl IntoReactive<Option<super::ElementRef>>,
@@ -3812,6 +3730,14 @@ impl<C: Component> Element for ComponentElement<C> {
 /// its `Children`, [`ComponentElement::fill`] its slots, placed where its
 /// view places the app's.
 impl<C: Component> ParentElement for ComponentElement<C> {}
+
+impl<C: Component> ComponentBuilder for ComponentElement<C> {
+    type Component = C;
+
+    fn __element(&mut self) -> &mut ComponentElement<C> {
+        self
+    }
+}
 
 impl<C: Component> IntoElement for ComponentElement<C> {
     fn into_element(self) -> AnyElement {
