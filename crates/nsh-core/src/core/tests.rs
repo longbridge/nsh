@@ -29949,8 +29949,9 @@ mod views {
         assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
         let batch = c.commit().unwrap();
         let pop = native_parent(&c, text_node(&batch, "pop")).expect("shown");
-        // Below the element (0, 100, 80 × 30), not its 10-point box.
-        assert_eq!(frame_of(&batch, pop), Some(rect(0.0, 134.0, 40.0, 20.0)));
+        // Below the element (0, 100, 80 × 30), not its 10-point box; 8
+        // points off the window's edge (the snap margin).
+        assert_eq!(frame_of(&batch, pop), Some(rect(8.0, 134.0, 40.0, 20.0)));
     }
 
     /// Rows of a list, each with a filled corner, a holder of a text and a
@@ -36723,6 +36724,8 @@ fn told_room(
 fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A trigger low in a 320 × 480 screen: 56 points below it (less the
     // offset), 376 above.
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(380.0))]);
@@ -37749,6 +37752,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
             ),
             overlay_prop(8, crate::OverlayProp::Align(crate::overlay::Align::Start)),
             overlay_prop(8, crate::OverlayProp::Offset(crate::geometry::px(4.0))),
+            // At the window's top edge: no snap margin to keep.
+            overlay_prop(8, crate::OverlayProp::Margin(crate::geometry::px(0.0))),
         ],
     );
     let batch = c.commit().unwrap();
@@ -37761,6 +37766,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
 fn overlays_anchored_to_content_go_by_what_the_wrapper_draws() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A wrapper the root stretches, around an 80 × 30 trigger.
     add(
         &mut c,
@@ -38438,7 +38445,10 @@ fn the_keyboard_focus_shows_no_tooltip_on_macos_and_ios() {
         c.set_states(8, 0);
         c.commit();
         assert!(focus_visible(&c, 2), "{os:?}");
-        assert!(!tooltip_shown(&c, 2), "{os:?}: the keyboard's focus showed it");
+        assert!(
+            !tooltip_shown(&c, 2),
+            "{os:?}: the keyboard's focus showed it"
+        );
     }
 }
 
@@ -52692,10 +52702,11 @@ fn overlays_with_a_cover_follow_its_size_changing() {
         resize(&mut c, 1904.0, 464.0),
         Some(rect(8.0, 608.0, 1904.0, 464.0))
     );
-    // Taller: its middle on the slot's, kept inside the window.
+    // Taller: its middle on the slot's, kept inside the window and 8
+    // points off its bottom edge (the snap margin).
     assert_eq!(
         resize(&mut c, 1888.0, 720.0),
-        Some(rect(8.0, 360.0, 1888.0, 720.0))
+        Some(rect(8.0, 352.0, 1888.0, 720.0))
     );
     // Back: on the slot again, not where its former height put it.
     assert_eq!(
@@ -59988,4 +59999,46 @@ fn data_image_uses_the_size_in_its_bytes() {
         frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
         Some((100.0, 50.0))
     );
+}
+
+#[test]
+fn overlays_keep_the_snap_margin_from_the_window_unless_they_set_one() {
+    use StyleValue::Number;
+    let place = |margin: Option<f32>, snap: Option<f32>| {
+        let mut c = core();
+        if let Some(snap) = snap {
+            c.set_snap_to_window_margin(crate::geometry::px(snap));
+        }
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            ROOT_ID,
+            &[("width", Number(20.0)), ("height", Number(20.0))],
+        );
+        add(&mut c, 8, Tag::Overlay, ROOT_ID, &[]);
+        add(
+            &mut c,
+            10,
+            Tag::View,
+            8,
+            &[("width", Number(40.0)), ("height", Number(30.0))],
+        );
+        let mut props = vec![overlay_prop(
+            8,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )];
+        if let Some(margin) = margin {
+            props.push(overlay_prop(
+                8,
+                crate::OverlayProp::Margin(crate::geometry::px(margin)),
+            ));
+        }
+        apply(&mut c, props);
+        frame_of(&c.commit().unwrap(), 8).map(|f| f.origin.x.0)
+    };
+    // 8 points by default, the app's default, and an overlay's own margin.
+    assert_eq!(place(None, None), Some(8.0));
+    assert_eq!(place(None, Some(12.0)), Some(12.0));
+    assert_eq!(place(Some(0.0), Some(12.0)), Some(0.0));
 }
