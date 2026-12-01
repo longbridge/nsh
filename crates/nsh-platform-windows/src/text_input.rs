@@ -181,6 +181,12 @@ pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
 }
 
 /// Inputs that invalidate a cached RichEdit command-list recording.
+///
+/// Maintenance invariant: `tx_invalidate_rect` and `tx_view_change` skip
+/// setting `visual_dirty` while `host.drawing` is true so self-invalidations
+/// fired during `TxDrawD2D` do not defeat the cache. Any new in-draw RichEdit
+/// state mutation must therefore either be represented in `DrawnKey` or
+/// explicitly call `Editor::mark_visual_dirty()`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct DrawnKey {
     gfx_gen: u64,
