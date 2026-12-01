@@ -2524,8 +2524,9 @@ impl NshView {
         // it: never stretched, pinned to the visual top left (under the
         // flipped host layer Core Animation's vertical gravities are
         // inverted, so `kCAGravityBottomLeft` is the top left). The rest
-        // draw again at their new size.
-        if self.state().text.is_some() {
+        // draw again at their new size. Told by its kind: a leaf's layer is
+        // made when it is inserted, before its text comes.
+        if self.kind() == ViewKind::Text || self.state().text.is_some() {
             layer.setContentsGravity(unsafe { kCAGravityBottomLeft });
         }
         // The same density a sharpening walk would give it, capped by its
