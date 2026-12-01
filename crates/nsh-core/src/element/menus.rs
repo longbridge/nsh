@@ -55,6 +55,16 @@ pub(crate) struct ViewMenus {
     pub(crate) tray_generation: u64,
     /// The global shortcuts registered.
     pub(crate) globals: Vec<Global>,
+    /// The application menu, made on first use (under the core's runtime).
+    pub(crate) app_menu: Option<super::Signal<AppMenu>>,
+}
+
+/// The application menu as the core last sent it, with the labels of the
+/// menus NSH adds: what [`super::desktop::application_menu`] reads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AppMenu {
+    pub(crate) items: Option<std::sync::Arc<[crate::desktop::MenuItem]>>,
+    pub(crate) labels: crate::desktop::MenuLabels,
 }
 
 /// The tray click's handler, given the icon's frame on the screen.
@@ -137,4 +147,14 @@ impl ViewMenus {
             slot.borrow_mut().deliver(());
         }
     }
+}
+
+/// The application menu's signal, made on first use.
+pub(crate) fn app_menu(menus: &std::cell::RefCell<ViewMenus>) -> super::Signal<AppMenu> {
+    if let Some(signal) = menus.borrow().app_menu {
+        return signal;
+    }
+    let signal = super::Owner::detached().run(|| super::signal(AppMenu::default()));
+    menus.borrow_mut().app_menu = Some(signal);
+    signal
 }

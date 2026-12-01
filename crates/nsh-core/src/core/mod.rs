@@ -4080,6 +4080,9 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                if id == crate::ROOT_ID {
+                    self.remember_app_menu(desktop);
+                }
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -5572,6 +5575,26 @@ impl<M: TextEngine> Core<M> {
     /// `desktop`'s menu and tray icons as the app may load them
     /// ([`Self::media_source`]): a refused icon is dropped (the item shows
     /// none) and reported.
+    /// Keeps the application menu and its labels where `MenuBar` reads them
+    /// ([`crate::element::desktop::application_menu`]).
+    fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
+        use crate::desktop::DesktopCommand;
+        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+            DesktopCommand::SetMenu(items) => {
+                let items = items.clone();
+                Box::new(move |m| m.items = items)
+            }
+            DesktopCommand::SetMenuLabels(labels) => {
+                let labels = (**labels).clone();
+                Box::new(move |m| m.labels = labels)
+            }
+            _ => return,
+        };
+        let _entered = self.components.runtime.enter();
+        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
+        signal.update(change);
+    }
+
     fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
         use crate::{
             ImageSource,
