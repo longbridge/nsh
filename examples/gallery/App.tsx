@@ -5,7 +5,7 @@ import process from "process";
 import { Window, Application, currentWindow, isAvailable as desktopWindows, Menu as AppMenu } from "nsh/desktop";
 import { AlertDialog, Input, Menu, MenuItem, MenuSeparator, NavPage, NavStack, Scrollbar, Submenu, TitleBar as WindowTitleBar, Toolbar } from "nsh/base";
 import { keymap } from "nsh";
-import { openUrl, Storage } from "nsh";
+import { appInfo, openUrl, Storage } from "nsh";
 import { Icon, LucideIcon, type LucideIconName } from "./icons";
 import { TitleBar } from "./TitleBar";
 import { Toaster } from "./toast";
@@ -745,7 +745,7 @@ function SettingsMenu() {
     </View>
   );
   return (
-    <Menu placement="top" align="end" offset={6} margin={8} {...menuPopup({ side: "top", minWidth: 210 })} trigger={trigger}>
+    <Menu placement="top" align="end" offset={6} {...menuPopup({ side: "top", minWidth: 210 })} trigger={trigger}>
       <SettingItem label="FPS" icon={<LucideIcon name="activity" size={16} tint={colors.muted} />} checked={fpsEnabled()} onSelect={() => setFpsEnabled(!fpsEnabled())} />
       <SettingItem label="Sounds" icon={<Icon name="volume-high" size={16} tint={colors.muted} />} checked={soundsOn()} onSelect={flipSounds} />
       <SettingItem label="RTL" icon={<LucideIcon name="pilcrow" size={16} tint={colors.muted} />} checked={rtl()} onSelect={() => rtl.set(!rtl())} />
@@ -968,7 +968,7 @@ type AppMenuEntry =
       label?: string;
       /** The drawn menu bar's icon (not the native menus', which take images). */
       glyph?: LucideIconName;
-      role?: "toggleFullScreen" | "quit";
+      role?: "toggleFullScreen" | "quit" | "about";
       shortcut?: string;
       checked?: boolean;
       disabled?: boolean;
@@ -1040,7 +1040,14 @@ function appMenuItems(): { label: string; submenu: AppMenuEntry[] }[] {
     },
     {
       label: "Help",
-      submenu: [{ label: "NSH Website", glyph: "external-link", onSelect: () => void openUrl("https://nsh.dev") }],
+      submenu: [
+        { label: "NSH Website", glyph: "globe", onSelect: () => void openUrl("https://nsh.dev") },
+        { label: "GitHub", glyph: "code", onSelect: () => void openUrl("https://github.com/longbridge/nsh") },
+        { label: "X (Twitter)", glyph: "at-sign", onSelect: () => void openUrl("https://x.com/native_shell") },
+        separator,
+        // macOS moves it to the app menu.
+        { role: "about" },
+      ],
     },
   ];
 }
@@ -1095,15 +1102,17 @@ function MenuBarItem(props: { entry: Exclude<AppMenuEntry, { type: "separator" }
   const e = props.entry;
   const window = currentWindow();
   // Roles are the system's on macOS; here the gallery carries them out.
-  const glyph: LucideIconName | undefined = e.role === "toggleFullScreen" ? "maximize-2" : e.role === "quit" ? "x" : e.glyph;
-  const label = e.role === "toggleFullScreen" ? "Full Screen" : e.role === "quit" ? (platform.os === "windows" ? "Exit" : "Quit") : e.label!;
+  const glyph: LucideIconName | undefined = e.role === "toggleFullScreen" ? "maximize-2" : e.role === "quit" ? "x" : e.role === "about" ? "info" : e.glyph;
+  const label = e.role === "about" ? "About" : e.role === "toggleFullScreen" ? "Full Screen" : e.role === "quit" ? (platform.os === "windows" ? "Exit" : "Quit") : e.label!;
   const shortcut = e.role === "quit" ? (platform.os === "windows" ? "alt+f4" : "mod+q") : e.shortcut;
   const select =
     e.role === "toggleFullScreen"
       ? () => window.setMode(window.state()?.mode === "fullScreen" ? "normal" : "fullScreen")
       : e.role === "quit"
         ? () => void confirmQuit()
-        : e.onSelect;
+        : e.role === "about"
+          ? () => void showAbout()
+          : e.onSelect;
   return (
     <MenuItem
       onSelect={select}
@@ -1150,9 +1159,11 @@ function AppMenuBar() {
         {(menu) => (
           <Menu
             offset={4}
-            margin={8}
             {...menuPopup({ minWidth: 220 })}
-            onOpenChange={(on) => open.set(on ? menu().label : open() === menu().label ? null : open())}
+            onOpenChange={(e) => {
+              if (e.open) open.set(menu().label);
+              else if (untracked(open) === menu().label) open.set(null);
+            }}
             trigger={<MenuBarTitle label={menu().label} open={open() === menu().label} />}
           >
             <MenuBarEntries entries={menu().submenu} />
@@ -1161,6 +1172,16 @@ function AppMenuBar() {
       </Each>
     </Toolbar>
   );
+}
+
+/** The About box of the drawn menu bar (macOS shows its own from the app menu). */
+async function showAbout() {
+  await AlertDialog.show({
+    title: appInfo().name,
+    description: `Version ${appInfo().version}`,
+    actions: [{ label: "OK", role: "cancel", id: "ok" }],
+    closeOnEscape: true,
+  });
 }
 
 let confirming = false;
