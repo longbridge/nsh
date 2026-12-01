@@ -7,6 +7,9 @@
 #[path = "accessibility/actions.rs"]
 mod actions;
 #[cfg(target_os = "macos")]
+#[path = "accessibility/flat_cells.rs"]
+mod flat_cells;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
@@ -15,6 +18,7 @@ mod table;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    flat_cells::run();
     macos::run();
     table::run();
     input_confirm::run();

@@ -1167,9 +1167,14 @@ define_class!(
         // A leaf (#2066) has no superview: its parent is the view it is in.
         #[unsafe(method_id(accessibilityParent))]
         fn accessibility_parent(&self) -> Option<Retained<AnyObject>> {
-            let leaf_parent = (self.ivars().leaf_of.get() != 0)
-                .then(|| self.ivars().parent.borrow().as_ref().and_then(|p| p.load()))
-                .flatten();
+            // Prototype (#2066): a flat view's parent is its host; a view
+            // hosted for a flat one belongs to it.
+            let flat_parent = self.ivars().flat_parent.borrow().as_ref().and_then(|p| p.load());
+            let leaf_parent = flat_parent.or_else(|| {
+                (self.ivars().leaf_of.get() != 0 || self.ivars().flat.get())
+                    .then(|| self.ivars().parent.borrow().as_ref().and_then(|p| p.load()))
+                    .flatten()
+            });
             match leaf_parent {
                 Some(parent) => Some(Retained::into_super(Retained::into_super(
                     Retained::into_super(Retained::into_super(parent)),
@@ -1181,6 +1186,12 @@ define_class!(
 
         #[unsafe(method(accessibilityFrame))]
         fn accessibility_frame(&self) -> NSRect {
+            if self.ivars().flat.get() {
+                let view = NshView(self.retain());
+                if let Some(r) = view.flat_ax_frame() {
+                    return r;
+                }
+            }
             crate::access::frame(self).unwrap_or_else(|| {
                 // SAFETY: NSView's own geometry for an unattached view.
                 unsafe { msg_send![super(self), accessibilityFrame] }
@@ -1197,12 +1208,16 @@ define_class!(
                 .try_borrow()
                 .map_or(crate::access::Reached::All, |s| crate::access::reached(&s));
             let all = || -> Option<Retained<NSArray>> {
-                // SAFETY: NSView's own children.
-                let all: Option<Retained<NSArray>> =
-                    unsafe { msg_send![super(self), accessibilityChildren] };
                 let view = NshView(self.retain());
+                // SAFETY: NSView's own children.
+                let all: Option<Retained<NSArray>> = if view.is_flat() {
+                    Some(view.flat_ax_children())
+                } else {
+                    unsafe { msg_send![super(self), accessibilityChildren] }
+                };
                 // Leaves (#2066) are in no view hierarchy for AppKit to list.
                 let all = crate::access::with_leaves(&view, all);
+                let all = if proto_flat() && !view.is_flat() { view.with_flat_children(all) } else { all };
                 crate::access::in_reading_order(&view, crate::access::text_spans::children(&view, all))
             };
             match reached {
@@ -2013,6 +2028,35 @@ fn lazy_text_layer() -> bool {
 pub(crate) fn proto_flat() -> bool {
     thread_local! { static ON: bool = std::env::var_os("NSH_PROTO_FLAT").is_some(); }
     ON.with(|v| *v)
+}
+
+/// Prototype (#2066): props a flat view may have: a cell's or column
+/// header's role and state, exposed by the view itself while it is out of
+/// the AppKit hierarchy ([`NshView::is_flat`]).
+pub(crate) fn flat_props_ok(p: &nsh_core::ViewProps) -> bool {
+    use nsh_core::AccessibilityRole as Role;
+    if *p == Default::default() {
+        return true;
+    }
+    if !matches!(p.accessibility.role, Role::Cell | Role::ColumnHeader) {
+        return false;
+    }
+    let mut q = p.clone();
+    q.accessibility.role = Default::default();
+    q.accessibility.state = Default::default();
+    q == Default::default()
+}
+
+/// Prototype (#2066): what a flat view may be: no decoration but square
+/// clipping, no listener, tracked states, hiding or translucency.
+pub(crate) fn flat_state_ok(s: &ViewState) -> bool {
+    crate::decor::bare_but_clipping(s)
+        && s.events == Default::default()
+        && flat_props_ok(&s.props)
+        && s.tracked == 0
+        && s.opacity() >= 1.0
+        && s.scroll.is_none()
+        && !s.style.hidden
 }
 
 thread_local! {
@@ -3030,24 +3074,23 @@ impl NshView {
         if !self.is_flat() {
             return;
         }
-        let lost = {
-            let s = self.state();
-            !crate::decor::bare(&s)
-                || s.events != Default::default()
-                || *s.props != Default::default()
-                || s.tracked != 0
-                || s.opacity() < 1.0
-                || s.scroll.is_some()
-        };
-        if !lost {
+        if flat_state_ok(&self.state()) {
+            return;
+        }
+        self.unflatten();
+    }
+
+    /// Prototype: makes a flat view a view again.
+    fn unflatten(&self) {
+        if !self.is_flat() {
             return;
         }
         {
             let s = self.state();
             let r = [
-                !crate::decor::bare(&s),
+                !crate::decor::bare_but_clipping(&s),
                 s.events != Default::default(),
-                *s.props != Default::default(),
+                !flat_props_ok(&s.props),
                 s.tracked != 0,
                 s.opacity() < 1.0,
             ];
@@ -3102,6 +3145,95 @@ impl NshView {
         self.ivars().flat.get()
     }
 
+    /// Prototype (#2066): the outermost flat view this hosted view belongs
+    /// to.
+    pub(crate) fn flat_top(&self) -> Option<NshView> {
+        let mut top = None;
+        let mut at = self.flat_parent();
+        while let Some(p) = at {
+            at = p.flat_parent();
+            top = Some(p);
+        }
+        top
+    }
+
+    /// Its accessibility parent: the flat view it is hosted for, if any.
+    pub(crate) fn ax_parent_view(&self) -> Option<NshView> {
+        self.flat_parent().or_else(|| self.parent_view())
+    }
+
+    /// Its children as accessibility sees them: a flat view's own; and
+    /// in a host, flat children instead of the views hosted for them.
+    pub(crate) fn ax_child_views(&self) -> Vec<NshView> {
+        if self.is_flat() {
+            return self.ivars().flat_kids.borrow().iter().cloned().map(NshView).collect();
+        }
+        let mut out: Vec<NshView> = Vec::new();
+        for child in self.child_views() {
+            let child = match child.flat_top() {
+                Some(top) => top,
+                None => child,
+            };
+            if !out.iter().any(|v| std::ptr::eq::<ViewObj>(&*v.0, &*child.0)) {
+                out.push(child);
+            }
+        }
+        out
+    }
+
+    /// The accessibility children of a flat view: its children's
+    /// elements, or for an ignored child, its own children.
+    fn flat_ax_children(&self) -> Retained<NSArray> {
+        let mut out: Vec<Retained<AnyObject>> = Vec::new();
+        for kid in self.ivars().flat_kids.borrow().iter() {
+            if kid.isAccessibilityElement() {
+                out.push(Retained::into_super(Retained::into_super(Retained::into_super(Retained::into_super(kid.clone())))));
+            } else if let Some(c) = kid.accessibilityChildren() {
+                out.extend(c.iter());
+            }
+        }
+        NSArray::from_retained_slice(&out)
+    }
+
+    /// `children` (a host's accessibility children), with each element of
+    /// a view hosted for a flat child replaced by that flat child.
+    fn with_flat_children(&self, children: Option<Retained<NSArray>>) -> Option<Retained<NSArray>> {
+        let children = children?;
+        let mut changed = false;
+        let mut out: Vec<Retained<AnyObject>> = Vec::new();
+        for child in children.iter() {
+            let mut el = child.clone();
+            // The view the element is in, up to this host.
+            let mut at: Option<Retained<NSView>> = el.downcast_ref::<NSView>().map(|v| v.retain());
+            while let Some(v) = at {
+                if std::ptr::eq::<NSView>(&*v, self.ns()) {
+                    break;
+                }
+                if let Some(top) = NshView::from_ns(&v)
+                    .and_then(|n| n.flat_top())
+                    .filter(|t| !std::ptr::eq::<NSView>(t.ns(), self.ns()))
+                {
+                    el = Retained::into_super(Retained::into_super(Retained::into_super(Retained::into_super(top.0.clone()))));
+                    changed = true;
+                    break;
+                }
+                at = superview(&v);
+            }
+            if !out.iter().any(|o| std::ptr::eq::<AnyObject>(&**o, &*el)) {
+                out.push(el);
+            }
+        }
+        Some(if changed { NSArray::from_retained_slice(&out) } else { children })
+    }
+
+    /// A flat view's frame in screen coordinates: its rectangle in its
+    /// host's.
+    fn flat_ax_frame(&self) -> Option<NSRect> {
+        let host = self.parent_view()?;
+        let rect = self.placed_rect();
+        crate::access::frame_of(host.ns(), rect)
+    }
+
     /// A plain `View` nothing needs as an `NSView`: no decoration,
     /// listener, props, tracked states, hosted views or children yet.
     pub(crate) fn set_flat_veto(&self, veto: bool) {
@@ -3118,14 +3250,7 @@ impl NshView {
             return false;
         }
         let s = self.state();
-        crate::decor::bare(&s)
-            && s.events == Default::default()
-            && *s.props == Default::default()
-            && s.tracked == 0
-            && s.natives.is_empty()
-            && s.input_count == 0
-            && s.opacity() >= 1.0
-            && s.scroll.is_none()
+        flat_state_ok(&s) && s.natives.is_empty() && s.input_count == 0
     }
 
     /// Prototype (#2066): inserts it as a flat view, or hosts it for its
@@ -3183,10 +3308,32 @@ impl NshView {
     pub(crate) fn place(&self) {
         if self.is_flat() {
             let kids = self.ivars().flat_kids.borrow().clone();
-            for kid in kids {
-                NshView(kid).place();
+            // Clipping without a view of its own: only while its children
+            // fit in its bounds; otherwise it becomes a view, which clips.
+            let fits = {
+                let s = self.state();
+                !s.clips() || {
+                    let (w, h) = (s.frame.size.width.0 + 0.5, s.frame.size.height.0 + 0.5);
+                    kids.iter().all(|k| {
+                        let k = NshView(k.clone());
+                        let c = k.state();
+                        let (x, y) = (c.frame.origin.x.0 + c.shift.0, c.frame.origin.y.0 + c.shift.1);
+                        x >= -0.5 && y >= -0.5 && x + c.frame.size.width.0 <= w && y + c.frame.size.height.0 <= h
+                    })
+                }
+            };
+            if fits {
+                for kid in kids {
+                    NshView(kid).place();
+                }
+                return;
             }
-            return;
+            FLAT_WHY2.with(|w| {
+                let mut v = w.get();
+                v[4] += 1;
+                w.set(v);
+            });
+            self.unflatten();
         }
         let rect = self.placed_rect();
         let root = {

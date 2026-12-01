@@ -69,7 +69,7 @@ fn descendants(view: &NshView, accepts: fn(Role) -> bool) -> Vec<NshView> {
         {
             return;
         }
-        for child in view.child_views() {
+        for child in view.ax_child_views() {
             if child.try_state().is_none_or(|s| s.access.ax.hidden) {
                 continue;
             }
@@ -109,7 +109,7 @@ pub(crate) fn array(views: &[NshView]) -> Retained<NSArray> {
 }
 
 fn ancestor(view: &NshView, accepts: fn(Role) -> bool) -> Option<NshView> {
-    let mut at = view.parent_view();
+    let mut at = view.ax_parent_view();
     while let Some(view) = at {
         let role = role(&view);
         if accepts(role) {
@@ -121,7 +121,7 @@ fn ancestor(view: &NshView, accepts: fn(Role) -> bool) -> Option<NshView> {
         ) {
             return None;
         }
-        at = view.parent_view();
+        at = view.ax_parent_view();
     }
     None
 }

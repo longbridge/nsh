@@ -326,7 +326,7 @@ impl Mounter {
                         });
                         self.ahead.entry(*id).or_default().1 = true
                     }
-                    MountItem::ViewProps { id, props } if **props != Default::default() => {
+                    MountItem::ViewProps { id, props } if !crate::view::flat_props_ok(props) => {
                         crate::view::FLAT_WHY.with(|w| {
                             let mut v = w.get();
                             v[1] += 1;
@@ -377,7 +377,7 @@ impl Mounter {
             return false;
         };
         let old = std::mem::replace(&mut view.state_mut().style, style.clone());
-        let bare = crate::decor::bare(&view.state());
+        let bare = crate::view::flat_state_ok(&view.state());
         view.state_mut().style = old;
         if !bare {
             crate::view::FLAT_WHY.with(|w| {

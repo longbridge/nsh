@@ -855,6 +855,12 @@ pub(crate) fn apply(view: &NshView) {
 /// Whether `s` draws nothing on its view's own layer: no background,
 /// border, outline, effects, glass, backdrop, clipping or blending (#2066).
 pub(crate) fn bare(s: &ViewState) -> bool {
+    bare_but_clipping(s) && !s.clips()
+}
+
+/// [`bare`] but for clipping its children to its square bounds (#2066
+/// prototype: a flat cell clips by checking its children fit).
+pub(crate) fn bare_but_clipping(s: &ViewState) -> bool {
     let style = &s.style;
     s.background().is_transparent()
         && !s.borders().is_visible()
@@ -865,7 +871,10 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && style.tint_color.is_none()
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
-        && !s.clips()
+        && (!s.clips() || {
+            let r = style.radii();
+            r.top_left.0 <= 0.0 && r.top_right.0 <= 0.0 && r.bottom_right.0 <= 0.0 && r.bottom_left.0 <= 0.0
+        })
         && s.anim.background.is_none()
         && s.anim.border_color.is_none()
         && s.shader.is_none()
