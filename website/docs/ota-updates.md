@@ -157,7 +157,8 @@ version and build.
 ```sh
 mkdir -p dist
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.notes-13.nshpkg
-nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist
+nsh update-manifest --package dist/com.example.notes-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
+  --base-url "https://github.com/<owner>/<repo>/releases/download/v1.2.1"
 ```
 
 `nsh publish` builds the app in release mode and signs it, taking the id, `version` and `build` from `nsh.json`
@@ -173,7 +174,7 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
   "package": {
     "version": "1.2.1",
     "build": 13,
-    "url": "com.example.notes-13.nshpkg",
+    "url": "https://github.com/<owner>/<repo>/releases/download/v1.2.1/com.example.notes-13.nshpkg",
     "sha256": "9f2c…",
     "size": 48213,
     "minRuntime": "0.4.0"
@@ -181,7 +182,8 @@ roots in `nsh.json`, then writes `dist/latest.json` with a `"package"` entry and
 }
 ```
 
-The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. A release with only a
+The package's `url` is its file name, next to the manifest; `--base-url` puts it elsewhere. On GitHub, use the
+release's own `releases/download/<tag>` so publishing a newer release cannot move it. A release with only a
 package passes no archives and no `--link`, so `checkForUpdate` finds no new app in it. A release can also carry both:
 `nsh update-manifest *.tar.gz *.zip --package … --link ios=…` ([App Updates](./app-updates.md#publish-a-release)).
 
@@ -237,7 +239,8 @@ jobs:
           mkdir -p dist
           PACKAGE="dist/$(jq -r .id nsh.json)-$(jq -r .build nsh.json).nshpkg"
           nsh publish --key "$RUNNER_TEMP/keys/release.secret" --cert "$RUNNER_TEMP/keys/release.cert" -o "$PACKAGE"
-          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist
+          nsh update-manifest --package "$PACKAGE" --notes CHANGES.md --key "$RUNNER_TEMP/keys/update.secret" -o dist \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}"
           echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
 
       - name: Create the release
