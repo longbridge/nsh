@@ -426,38 +426,60 @@ impl Pool {
 
     /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
     /// new one, kept to be reused once nothing shows it.
+    ///
+    /// The pool is locked only to look a surface up and to keep a new one:
+    /// making an IOSurface is a call into the kernel, and a batch's paint
+    /// threads all take surfaces at once. While a window is resized every
+    /// text's size is new, so each take makes one: made under the lock,
+    /// the threads would wait on each other's and paint in turn.
     fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
         let Ok(mut pool) = self.0.lock() else {
             return surface(w, h);
         };
-        let pool = &mut *pool;
         pool.clock += 1;
         let clock = pool.clock;
-        let list = pool.sizes.entry((w, h)).or_default();
-        if let Some(pooled) = list.iter_mut().find(|p| p.free()) {
+        if let Some(pooled) = pool
+            .sizes
+            .get_mut(&(w, h))
+            .and_then(|list| list.iter_mut().find(|p| p.free()))
+        {
             pooled.used = clock;
             return Some(pooled.surface.clone());
         }
+        drop(pool);
         let surface = surface(w, h)?;
-        if list.len() < POOL_PER_SIZE {
-            let pooled = Pooled {
-                surface: surface.clone(),
-                used: clock,
-            };
-            pool.bytes += pooled.bytes();
-            list.push(pooled);
-            if pool.bytes > POOL_BYTES {
-                pool.trim();
-            }
+        let Ok(mut pool) = self.0.lock() else {
+            return Some(surface);
+        };
+        let list = pool.sizes.entry((w, h)).or_default();
+        if list.len() >= POOL_PER_SIZE {
+            return Some(surface);
         }
+        list.push(Pooled {
+            surface: surface.clone(),
+            used: clock,
+        });
+        pool.bytes += surface.bytes_per_row() * surface.height();
+        let freed = if pool.bytes > POOL_BYTES {
+            pool.trim()
+        } else {
+            Vec::new()
+        };
+        drop(pool);
+        // Let go with the pool unlocked: freeing a surface is a call into
+        // the kernel too.
+        drop(freed);
         Some(surface)
     }
 }
 
 impl PoolState {
-    /// Lets go of the least recently used free surfaces until the pool is
-    /// within [`POOL_BYTES`] (or none is free).
-    fn trim(&mut self) {
+    /// Takes out the least recently used free surfaces until the pool is
+    /// within [`POOL_BYTES`] (or none is free), for the caller to let go
+    /// once the pool is unlocked.
+    #[must_use]
+    fn trim(&mut self) -> Vec<Pooled> {
+        let mut out = Vec::new();
         let mut free: Vec<(u64, (usize, usize))> = self
             .sizes
             .iter()
@@ -476,12 +498,15 @@ impl PoolState {
                 continue;
             };
             if let Some(i) = list.iter().position(|p| p.used == used && p.free()) {
-                self.bytes -= list.swap_remove(i).bytes();
+                let pooled = list.swap_remove(i);
+                self.bytes -= pooled.bytes();
+                out.push(pooled);
             }
             if list.is_empty() {
                 self.sizes.remove(&size);
             }
         }
+        out
     }
 }
 
@@ -521,7 +546,7 @@ mod tests {
     use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, POOL, State, prerender};
+    use super::{super::CoreTextEngine, POOL, Rasters, State, prerender};
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -853,6 +878,63 @@ mod tests {
         );
         assert!(rasters.take(2, after_text, after_layout).is_none());
     }
+
+    /// Live resize: every text's view changes size each frame, so no pooled
+    /// surface fits and each is new; the frame before stays shown (held)
+    /// until the next is painted. `cargo test -p nsh-platform-macos --lib
+    /// --release resize_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "live-resize timing benchmark"]
+    fn resize_bench() {
+        let engine = CoreTextEngine::default();
+        let n: u32 = std::env::var("BENCH_TEXTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(120);
+        let frames: usize = std::env::var("BENCH_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let items: Vec<(MountItem, Size<Points>)> =
+            (0..n).map(|i| text_item(&engine, 10_000 + i)).collect();
+        let mut state = State::default();
+        let mut shown: Option<Rasters> = None;
+        let mut times = Vec::new();
+        for f in 0..frames {
+            let mut batch = MountBatch { items: Vec::new() };
+            for (item, size) in &items {
+                let MountItem::Text { id, .. } = item else {
+                    unreachable!()
+                };
+                let view = Size::new(
+                    size.width + Points(8.0 + f as f32),
+                    size.height + Points(6.0),
+                );
+                batch.items.push(MountItem::Frame {
+                    id: *id,
+                    frame: Bounds::new(Point::default(), view),
+                });
+                batch.items.push(item.clone());
+            }
+            let t = std::time::Instant::now();
+            let rasters = prerender(&batch, 2.0, &mut state);
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(rasters.0.len(), n as usize);
+            shown = Some(rasters);
+        }
+        drop(shown);
+        let warm = &mut times[5..];
+        warm.sort_by(f64::total_cmp);
+        let at = |q: f64| warm[((warm.len() - 1) as f64 * q).round() as usize];
+        println!(
+            "prerender {n} texts x {} frames: p50 {:.2}ms p95 {:.2}ms max {:.2}ms",
+            warm.len(),
+            at(0.5),
+            at(0.95),
+            at(1.0)
+        );
+    }
+
     #[test]
     fn a_surface_nothing_holds_is_painted_again() {
         // Sizes no other test uses, so the shared pool is this test's.
