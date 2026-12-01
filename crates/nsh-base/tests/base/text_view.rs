@@ -1456,12 +1456,34 @@ fn DeferredOrderedList() -> impl IntoElement {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    scroll().size_full().test_id("history").child(
-        text_view()
-            .markdown(markdown)
-            .defer_list_items(true)
-            .selectable(true),
-    )
+    // A prop the rows read: flipping it renders every row again.
+    let bars = signal(true);
+    view()
+        .size_full()
+        .child(
+            text("Render again")
+                .label("Render again")
+                .on_press(move || bars.update(|b| *b = !*b)),
+        )
+        .child(
+            scroll().flex_1().test_id("history").child(
+                text_view()
+                    .markdown(markdown)
+                    .table_scrollbar(bars)
+                    .selectable(true),
+            ),
+        )
+}
+
+#[component]
+fn ShortList() -> impl IntoElement {
+    let markdown = (0..95)
+        .map(|i| format!("{}. Entry {i}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll()
+        .size_full()
+        .child(text_view().markdown(markdown).selectable(true))
 }
 
 #[test]
@@ -1504,6 +1526,21 @@ fn deferred_list_keeps_every_selectable_line_and_materializes_its_original_numbe
     app.scroll("id:history", px(3450.)).unwrap();
     app.wait_for("127.").unwrap();
     assert!(app.shows("Entry 120"));
+    // A render of the rows again keeps the runs a scroll brought in.
+    app.press("label:Render again").unwrap();
+    app.settle();
+    assert!(app.shows("127."), "a shown run went back to its text");
+}
+
+#[test]
+fn a_list_under_the_threshold_mounts_every_row() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<ShortList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let markers = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert_eq!(markers, 95, "every item has its own marker row");
 }
 
 /// A text under a batch's selectable view: its content, its `userSelect`

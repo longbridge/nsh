@@ -61,10 +61,6 @@ pub struct TextViewProps {
     /// a pointer), each block on its own.
     #[prop(default)]
     pub selectable: Prop<bool>,
-    /// Mount long, text-only list runs as they approach the surrounding scroll
-    /// viewport. Unvisited runs retain their text for selection and copying.
-    #[prop(default)]
-    pub defer_list_items: Prop<bool>,
     /// What a press on a link does: `"report"` (the default) reports it
     /// (`onLinkPress`) and opens nothing; `"open"` also opens a link to
     /// another app or site outside the app (`openUrl` of `nsh/device`,
@@ -518,6 +514,9 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             |row: &Row| (row.index, row.block.kind().to_owned()),
             move |row, _| {
                 let plugins = row_plugins.clone();
+                // The runs of a long list this row has shown (`deferred_list`):
+                // kept by the row, so a render of it again keeps them shown.
+                let shown = ShownRuns::default();
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of. The block takes
                 // the row's place among the blocks (`first:`, `last:`).
@@ -525,9 +524,8 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
                     let row = row.get();
                     cx.task.set(row.tasks_before);
-                    if props.defer_list_items.get()
-                        && !props.options.get().streaming
-                        && let Some(list) = cx.deferred_list(&row)
+                    if !props.options.get().streaming
+                        && let Some(list) = cx.deferred_list(&row, &shown)
                     {
                         return list;
                     }
@@ -1277,7 +1275,7 @@ impl Cx {
         rows
     }
 
-    fn deferred_list(&self, row: &Row) -> Option<AnyElement> {
+    fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
         const RUN: usize = 16;
         let Block::List {
             ordered,
@@ -1346,10 +1344,12 @@ impl Cx {
                 continue;
             }
             let copy: SharedString = copy.into();
-            let revealed = signal(false);
+            let revealed = shown.run(from);
             let block = row.block.clone();
             let cx = context.clone();
             let key = key.clone();
+            let lines = end - from;
+            let shown = shown.clone();
             column = column.child(dynamic(move || {
                 if revealed.get() {
                     let Block::List { items, .. } = &*block else {
@@ -1362,21 +1362,30 @@ impl Cx {
                         .collect();
                 }
                 // The ordinary text supplies wrapping and the complete copy
-                // until the parent's overscan reaches this run. Replacing the
-                // probe once keeps visited text nodes stable during a drag.
-                let height = px((end - from) as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP));
+                // until the parent's overscan reaches this run. It is laid
+                // out as the rows will be (their indent, the gaps between
+                // them), so showing them moves nothing after the run.
+                // The probe asks for the rows once, after this render: a
+                // render writes no state.
+                let asked = std::cell::Cell::new(false);
+                let shown = shown.clone();
                 let probe = virtual_list(1, move |_| {
-                    revealed.set(true);
+                    if !asked.replace(true) {
+                        shown.show(from);
+                    }
                     view()
                 })
                 .viewport(ListViewport::Parent)
-                .estimated_item_size(height)
+                .estimated_item_size(px(
+                    lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP
+                ))
                 .absolute()
                 .inset_0()
                 .pointer_events(PointerEvents::None);
                 vec![
                     view()
-                        .min_h(height)
+                        .ps(px(LIST_INDENT))
+                        .pb(px(lines.saturating_sub(1) as f32 * ITEM_GAP))
                         .child(text(copy.clone()).when(cx.selectable, |text| text.select_text()))
                         .child(probe)
                         .into_element(),
@@ -2809,6 +2818,44 @@ fn copyable_inlines(inlines: &[Inline]) -> bool {
         _ => false,
     })
 }
+/// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
+/// first item: made with the row, outside its renders, so a render again
+/// (a theme, a prop) keeps the rows a scroll brought in.
+#[derive(Clone)]
+struct ShownRuns {
+    owner: Owner,
+    runs: Rc<std::cell::RefCell<std::collections::HashMap<usize, Signal<bool>>>>,
+}
+
+impl Default for ShownRuns {
+    fn default() -> Self {
+        Self {
+            owner: Owner::current(),
+            runs: Rc::default(),
+        }
+    }
+}
+
+impl ShownRuns {
+    /// Whether the run from item `from` is shown, made in the row's scope.
+    fn run(&self, from: usize) -> Signal<bool> {
+        *self
+            .runs
+            .borrow_mut()
+            .entry(from)
+            .or_insert_with(|| self.owner.run(|| signal(false)))
+    }
+
+    /// Shows the run from item `from` at the next frame, not in the render
+    /// that asks: a task of the row's, so it outlives the probe that asked.
+    fn show(&self, from: usize) {
+        let run = self.run(from);
+        self.owner.run(|| {
+            let _ = request_animation_frame(move |_| run.set(true));
+        });
+    }
+}
+
 /// A block of the top level, as its row gets it.
 #[derive(Clone, PartialEq)]
 struct Row {

@@ -1141,7 +1141,7 @@ line gives each second's p50 / p95 / max, so the worst p95 and the max stand in 
 On macOS arm64, a 60 Hz release host scrolled into a completed reply with 350 formatted
 list items in an 80-turn transcript. With identical upward wheel input, two runs of each
 mode in the same binary gave peak frame processing of 34.3 / 36.7 ms with eager items
-and 5.5 / 4.0 ms with `deferListItems`. Returning to the tail was measured separately.
+and 5.5 / 4.0 ms with the runs deferred (now the default for settled lists of 96 items or more). Returning to the tail was measured separately.
 A 640 × 480 headless `nsh test --trace` of 350 numbered items reduced first-commit mount
 items from 5,979 to 910 and nodes from 1,757 to 237. The renderer and its selection
 behavior are described in [TextView](text-view.md).
