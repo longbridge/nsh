@@ -1841,6 +1841,18 @@ fn leaf(
                 selected.set(is_sel);
             });
         }
+        // What its position follows: the document (its block moving) and
+        // its offset in the block, which settles after the document's
+        // revision when an edit before it in the same block moves it.
+        let moved = signal(0u64);
+        {
+            let rv = rv.clone();
+            effect(move || {
+                rv.doc_rev.get();
+                offset.get();
+                moved.update(|m| *m += 1);
+            });
+        }
         cleanup(move || live.set(false));
         let cx = NodeViewCx::new(
             rv.session.clone(),
@@ -1850,7 +1862,7 @@ fn leaf(
             signal(Vec::new()).read_only(),
             None,
         )
-        .rendered_at(rv.cx.__host(), key, rv.doc_rev.read_only());
+        .rendered_at(rv.cx.__host(), key, moved.read_only());
         let el = view.create(&cx, &node);
         cleanup(move || view.destroy());
         return styled(view_box()).child(el).into_element();
