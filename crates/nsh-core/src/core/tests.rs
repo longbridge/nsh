@@ -43436,6 +43436,70 @@ fn a_view_moved_without_a_bound_is_made_with_its_parent() {
 }
 
 #[test]
+fn what_a_sticky_view_holds_is_made_wherever_it_sticks() {
+    // A sticky view shows away from its frame, as far as its scroll view
+    // scrolls: what it holds is made with it, and stays while it sticks.
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // A header sticking to the top, 3000 of content, a bar sticking to the
+    // bottom (its frame at 3040, far below the viewport and its overscan),
+    // then 3000 more. Each holds a view.
+    ops.extend(child_view(
+        3,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(4, 3, 20.0, &[]));
+    ops.extend(child_view(5, 2, 3000.0, &[]));
+    ops.extend(child_view(
+        6,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(7, 6, 20.0, &[]));
+    ops.extend(child_view(8, 2, 3000.0, &[]));
+    apply(&mut c, ops);
+    // The bar sticks at the bottom of the viewport: its content is made.
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&6) && made.contains(&7), "{made:?}");
+    // Scrolled past the bar, far below the header's frame: the header
+    // sticks at the top, its content is not given up.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(5000.0)), 0);
+    let batch = c.commit().unwrap();
+    let deleted: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Delete { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !deleted.contains(&3) && !deleted.contains(&4),
+        "{deleted:?}"
+    );
+}
+
+#[test]
 fn a_fading_view_is_culled_as_a_still_one() {
     // An animated opacity moves nothing.
     let mut c = core();
