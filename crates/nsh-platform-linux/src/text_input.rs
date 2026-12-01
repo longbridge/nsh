@@ -13,9 +13,10 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing
-//! is never overwritten. The report waits until the main loop is idle (or
-//! the input submits or loses the focus), so an edit GTK makes in steps
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. The report
+//! waits until the main loop is idle (or the input submits or loses the
+//! focus), so an edit GTK makes in steps
 //! reports its result once: a text view replaces a selection (a paste,
 //! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
 //! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
@@ -1607,18 +1608,24 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// True when it is dropped as stale: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
-    if count < input.count.get() || input.editor.borrow().text() == text {
-        return;
+    if count < input.count.get() {
+        return true;
+    }
+    if input.editor.borrow().text() == text {
+        return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     input.replace_text(text);
+    false
 }
 
 /// The view's animated values changed (a frame of a native animation):

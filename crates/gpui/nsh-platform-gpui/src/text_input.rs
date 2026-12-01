@@ -1787,16 +1787,20 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// While the input method composes, the value waits for the composition
-/// to end (the newest one; whether it is stale is decided then).
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// to end (the newest one; whether it is stale is decided then). True
+/// when it is dropped as stale now: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     if input.composing() {
         input.pending.replace(Some((text.to_owned(), count)));
-        return;
+        return false;
     }
+    let stale = count < input.count.get();
     set_value(view, &input, text, count);
+    stale
 }
 
 /// The value JS set that waits for the composition to end (tests).

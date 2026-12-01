@@ -34,8 +34,8 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing is
-//! never overwritten. Programmatic changes (JS values) report nothing but
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. Programmatic changes (JS values) report nothing but
 //! the selection. Lengths and offsets JS sees are UTF-16 units, as
 //! RichEdit's.
 //!
@@ -2008,16 +2008,19 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// While the IME composes, the value waits for the composition to end
-/// (the newest one; whether it is stale is decided then).
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// (the newest one; whether it is stale is decided then). True when it
+/// is dropped as stale now: a selection JS set with it is stale too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     if input.composing.get().is_some() {
         input.pending.replace(Some((text.to_owned(), count)));
-        return;
+        return false;
     }
+    let stale = count < input.count.get();
     set_value(view, &input, text, count);
+    stale
 }
 
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
@@ -4239,5 +4242,76 @@ mod tests {
         assert_ne!(b & TXTBIT_USEPASSWORD, 0);
         assert_ne!(b & TXTBIT_READONLY, 0);
         assert_ne!(b & TXTBIT_D2DDWRITE, 0);
+    }
+
+    /// A selection JS sets with a value the field drops as stale (the user
+    /// typed since JS saw the text) is dropped with it: its offsets are for
+    /// JS's text, and the caret stays where the typing left it.
+    #[test]
+    fn a_selection_set_with_a_stale_value_is_dropped() {
+        use nsh_core::{Command, MountItem};
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 30,
+                kind: nsh_core::ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 30,
+                before: None,
+            },
+            MountItem::Input {
+                id: 30,
+                config: Box::default(),
+            },
+            MountItem::InputContent {
+                id: 30,
+                content: Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+            },
+            MountItem::InputValue {
+                id: 30,
+                text: "a".into(),
+                count: 0,
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(30).unwrap();
+        let input = input_of(&view).unwrap();
+        focus(&view);
+        // The user types "b" before JS's answer to "a" comes.
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "ab");
+        apply(&[
+            MountItem::InputValue {
+                id: 30,
+                text: "A".into(),
+                count: 0,
+            },
+            MountItem::Command {
+                id: 30,
+                command: Command::SetSelection { start: 1, end: 1 },
+            },
+        ]);
+        assert_eq!(input.text(), "ab", "the stale value is dropped");
+        assert_eq!(
+            input.selection(),
+            (2, 2),
+            "the caret stays after the typing"
+        );
+        // A selection on its own still applies.
+        apply(&[MountItem::Command {
+            id: 30,
+            command: Command::SetSelection { start: 1, end: 1 },
+        }]);
+        assert_eq!(input.selection(), (1, 1));
+        // The focus map outlives the test: it must not hold the view.
+        blur_all(&surface);
     }
 }

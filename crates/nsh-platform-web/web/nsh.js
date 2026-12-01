@@ -2572,10 +2572,15 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    // The inputs whose value from JS the batch dropped as stale: a
+    // selection JS set with it in the batch is stale too (its offsets are
+    // for the text JS had, not for what the user typed since).
+    this.staleValues = null;
     for (const item of batch) {
       const handler = this[`op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
+    this.staleValues = null;
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -6344,7 +6349,11 @@ class Player {
 
   op_iv([, id, text, count]) {
     const field = this.view(id)?._field;
-    if (!field || count < field._count) return;
+    if (!field) return;
+    if (count < field._count) {
+      (this.staleValues ??= new Set()).add(id);
+      return;
+    }
     if (field._composing) {
       field._pending = [text, count];
       return;
@@ -7773,7 +7782,9 @@ class Player {
         if (area) getSelection()?.selectAllChildren(area);
         break;
       }
-      case "setSelection": el?._field?.setSelectionRange(args[0], args[1]); break;
+      case "setSelection":
+        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
         // `input` reports it. `execCommand` edits the focused field only.
