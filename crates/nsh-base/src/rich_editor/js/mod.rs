@@ -678,17 +678,17 @@ impl RichEditorSession {
         self.session.find_previous()
     }
 
-    /// Replaces the current match with `with` and selects the next one:
+    /// Replaces the current match with `text` and selects the next one:
     /// whether the document changed. A regular expression's replacement
     /// expands its groups (`$1`, `${name}`).
-    pub(crate) fn replace(&self, with: String) -> bool {
-        self.session.replace(&with)
+    pub(crate) fn replace(&self, text: String) -> bool {
+        self.session.replace(&text)
     }
 
-    /// Replaces every match with `with` as one undoable change.
-    pub(crate) fn replace_all(&self, with: String) -> RichEditorReplaceAll {
+    /// Replaces every match with `text` as one undoable change.
+    pub(crate) fn replace_all(&self, text: String) -> RichEditorReplaceAll {
         RichEditorReplaceAll {
-            count: self.session.replace_all(&with),
+            count: self.session.replace_all(&text),
         }
     }
 

@@ -131,12 +131,12 @@ impl Compiled {
         found
     }
 
-    /// What replaces match `found` with `with` (`$1`, `${name}` expanded
+    /// What replaces match `found` with `text` (`$1`, `${name}` expanded
     /// for regular expressions; `$$` is a `$`).
-    pub(crate) fn replacement(&self, found: &FoundMatch, with: &str) -> String {
+    pub(crate) fn replacement(&self, found: &FoundMatch, text: &str) -> String {
         match (&self.regex, self.query.regex) {
-            (Some(regex), true) => expand(regex, &found.source, found.start, with),
-            _ => with.to_owned(),
+            (Some(regex), true) => expand(regex, &found.source, found.start, text),
+            _ => text.to_owned(),
         }
     }
 }
@@ -304,16 +304,16 @@ fn next_char(text: &str, offset: usize) -> usize {
         .map_or(offset + 1, |c| offset + c.len_utf8())
 }
 
-/// `with` expanded with the captures of the match of `regex` at `start` of
-/// `text`; `with` as written when the regex no longer matches there.
-fn expand(regex: &Regex, text: &str, start: usize, with: &str) -> String {
-    match regex.captures_at(text, start) {
+/// `text` expanded with the captures of the match of `regex` at `start` of
+/// `haystack`; `text` as written when the regex no longer matches there.
+fn expand(regex: &Regex, haystack: &str, start: usize, text: &str) -> String {
+    match regex.captures_at(haystack, start) {
         Some(captures) if captures.get(0).is_some_and(|m| m.start() == start) => {
             let mut out = String::new();
-            captures.expand(with, &mut out);
+            captures.expand(text, &mut out);
             out
         }
-        _ => with.to_owned(),
+        _ => text.to_owned(),
     }
 }
 
@@ -419,21 +419,21 @@ impl Search {
         })
     }
 
-    /// What replaces match `index` with `with`.
-    pub(crate) fn replacement(&self, index: usize, with: &str) -> Option<String> {
+    /// What replaces match `index` with `text`.
+    pub(crate) fn replacement(&self, index: usize, text: &str) -> Option<String> {
         let found = self.matches.get(index)?;
         let compiled = self.compiled.as_ref()?;
-        Some(compiled.replacement(found, with))
+        Some(compiled.replacement(found, text))
     }
 
     /// Every match with its replacement, in document order.
-    pub(crate) fn edits(&self, with: &str) -> Vec<(Range<usize>, String)> {
+    pub(crate) fn edits(&self, text: &str) -> Vec<(Range<usize>, String)> {
         let Some(compiled) = &self.compiled else {
             return Vec::new();
         };
         self.matches
             .iter()
-            .map(|found| (found.from..found.to, compiled.replacement(found, with)))
+            .map(|found| (found.from..found.to, compiled.replacement(found, text)))
             .collect()
     }
 }

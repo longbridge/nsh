@@ -581,10 +581,10 @@ impl EditorSession {
         index.is_some_and(|index| self.select_search_match(&state, index))
     }
 
-    /// Replaces the current match with `with` (a regular expression's
+    /// Replaces the current match with `text` (a regular expression's
     /// groups expand `$1`, `${name}`) and selects the next one: whether the
     /// document changed.
-    pub fn replace(&self, with: &str) -> bool {
+    pub fn replace(&self, text: &str) -> bool {
         let state = self.state();
         let Some((from, to, replacement)) = ({
             let search = self.0.search.lock().unwrap_or_else(|e| e.into_inner());
@@ -592,7 +592,7 @@ impl EditorSession {
                 search
                     .matches()
                     .get(index)
-                    .map(|m| (m.from, m.to, search.replacement(index, with)))
+                    .map(|m| (m.from, m.to, search.replacement(index, text)))
             })
         }) else {
             return false;
@@ -612,16 +612,16 @@ impl EditorSession {
         true
     }
 
-    /// Replaces every match with `with` as one change (one undo step): how
+    /// Replaces every match with `text` as one change (one undo step): how
     /// many replaced.
-    pub fn replace_all(&self, with: &str) -> usize {
+    pub fn replace_all(&self, text: &str) -> usize {
         let state = self.state();
         let edits = self
             .0
             .search
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .edits(with);
+            .edits(text);
         if edits.is_empty() {
             return 0;
         }
