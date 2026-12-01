@@ -408,7 +408,8 @@ impl Hud {
                 line.push_str(&format!(" views {views} layers {layers}"));
                 if crate::view::proto_cells() {
                     let n = crate::view::CELL_LEAVES.with(|c| c.get());
-                    line.push_str(&format!(" cell_leaves {n}"));
+                    let why = crate::view::CELL_WHY.with(|c| c.get());
+                    line.push_str(&format!(" cell_leaves {n} in_leaf/view_among/settle_cell/settle_text/inelig/(notcell_leaf+1000*parent) {why:?} text decor/events/props/tracked/subviews {:?}", crate::view::CELL_WHY2.with(|c| c.get())));
                 }
                 if crate::view::proto_flat() {
                     let (flat, lost) = crate::view::FLAT_COUNT.with(|c| c.get());

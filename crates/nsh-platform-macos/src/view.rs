@@ -2035,6 +2035,8 @@ thread_local! {
     /// arrive after their `Insert`: the mount is bottom-up).
     pub(crate) static CELL_IDS: RefCell<std::collections::HashSet<NodeId>> = RefCell::default();
     pub(crate) static CELL_LEAVES: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static CELL_WHY: Cell<[usize; 6]> = const { Cell::new([0; 6]) };
+    pub(crate) static CELL_WHY2: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
 }
 
 thread_local! {
@@ -3474,21 +3476,49 @@ impl NshView {
             order.insert(at, self.0.clone());
         }
         // A leaf has no children: one getting a child becomes a view.
-        if parent.is_leaf_layer()
-            && !(parent.ivars().cell_box.borrow().is_some()
-                && self.kind() == ViewKind::Text
-                && self.leaf_eligible())
+        let cell_parent = parent.is_leaf_layer() && parent.ivars().cell_box.borrow().is_some();
+        let boxed = cell_parent
+            && match self.kind() {
+                ViewKind::Text => self.leaf_eligible(),
+                ViewKind::View => self.box_ok(false),
+                _ => false,
+            };
+        if boxed {
+            return self.insert_leaf(parent, before);
+        }
+        if cell_parent {
+            // Prototype: only that cell becomes a view, its siblings stay.
+            let i = match self.kind() { ViewKind::Text => 0, ViewKind::View => 1, _ => 3 };
+            CELL_WHY.with(|w| { let mut v = w.get(); v[i] += 1; w.set(v); });
+            if self.kind() == ViewKind::Text {
+                let s = self.state();
+                let r = [!crate::decor::bare(&s), s.events != Default::default(), *s.props != Default::default(), s.tracked != 0, self.container().subviews().count() != 0];
+                drop(s);
+                CELL_WHY2.with(|w| { let mut v = w.get(); for (j, b) in r.iter().enumerate() { v[j] += *b as usize; } w.set(v); });
+            }
+            parent.materialize_cell();
+        } else if parent.is_leaf_layer()
+            && !cell_parent
             && let Some(grand) = parent.parent_view()
         {
+            if parent.ivars().cell_box.borrow().is_some() { CELL_WHY.with(|w| { let mut v = w.get(); v[0] += 1; w.set(v); }); }
             grand.materialize_leaves();
         }
         let cell = self.kind() == ViewKind::View;
+        if proto_cells() && cell && self.leaf_eligible() && !parent.takes_leaves() && !parent.takes_cell_leaves() {
+            CELL_WHY.with(|w| {
+                let mut v = w.get();
+                v[5] += 1000;
+                w.set(v);
+            });
+        }
         if self.leaf_eligible() && (parent.takes_leaves() || (cell && parent.takes_cell_leaves())) {
             return self.insert_leaf(parent, before);
         }
         // Children are all leaves or all views: the others become views
         // (prototype: cell leaves stay among views).
         if !parent.only_cell_leaves() {
+            if parent.ivars().leaves.borrow().iter().any(|l| l.ivars().cell_box.borrow().is_some()) { CELL_WHY.with(|w| { let mut v = w.get(); v[1] += 1; w.set(v); }); }
             parent.materialize_leaves();
         }
         self.insert_view(parent, before);
@@ -3622,6 +3652,37 @@ impl NshView {
         }
     }
 
+    /// Prototype (#2066): makes this cell leaf a child view of its row, in
+    /// its place among its siblings.
+    fn materialize_cell(&self) {
+        // The cell itself, when this is a view in one: a view in its box
+        // cannot be a child view of a view in no hierarchy.
+        if let Some(p) = self
+            .parent_view()
+            .filter(|p| self.is_leaf_layer() && p.is_leaf_layer())
+        {
+            p.materialize_cell();
+            p.materialize_leaves();
+            return;
+        }
+        let Some(parent) = self.parent_view() else {
+            return;
+        };
+        let at = parent
+            .ivars()
+            .kids_order
+            .borrow()
+            .iter()
+            .position(|k| std::ptr::eq::<ViewObj>(&**k, &*self.0));
+        self.unparent();
+        self.insert_view(&parent, None);
+        if let Some(at) = at {
+            let mut order = parent.ivars().kids_order.borrow_mut();
+            let at = at.min(order.len());
+            order.insert(at, self.0.clone());
+        }
+    }
+
     /// Prototype (#2066): whether a cell leaf can go in it among child
     /// views (a row): a plain view with no hosted native views, and leaves
     /// that are cells only.
@@ -3719,6 +3780,16 @@ impl NshView {
     /// holding text leaves only: nothing needs its `NSView` in the
     /// hierarchy.
     fn cell_leaf_eligible(&self) -> bool {
+        // A view in a cell leaf (what the app's render puts in it) is
+        // held by a box the same way.
+        let in_box = self
+            .parent_view()
+            .is_some_and(|p| p.is_leaf_layer() && p.ivars().cell_box.borrow().is_some());
+        self.box_ok(!(in_box && self.is_leaf_layer()))
+    }
+
+    /// [`Self::cell_leaf_eligible`], with or without the `Cell` role.
+    fn box_ok(&self, need_cell: bool) -> bool {
         if !proto_cells()
             || self.kind() != ViewKind::View
             || self.container().subviews().count() != 0
@@ -3734,14 +3805,29 @@ impl NshView {
         let cell = role == nsh_core::AccessibilityRole::Cell
             || (role == nsh_core::AccessibilityRole::default()
                 && CELL_IDS.with_borrow(|ids| ids.contains(&self.id())));
-        cell && props == Default::default()
-            && crate::decor::bare_but_clip(&s)
-            && s.events == Default::default()
-            && s.tracked == 0
-            && s.natives.is_empty()
-            && s.input_count == 0
-            && s.opacity() >= 1.0
-            && s.scroll.is_none()
+        let cell = cell || !need_cell;
+        if !cell && self.is_leaf_layer() { CELL_WHY.with(|w| { let mut v = w.get(); v[5] += 1; w.set(v); }); }
+        if !cell {
+            return false;
+        }
+        let why = [
+            props != Default::default(),
+            !crate::decor::bare_but_clip(&s),
+            s.events != Default::default(),
+            s.tracked != 0,
+            !s.natives.is_empty() || s.input_count != 0 || s.scroll.is_some(),
+            s.opacity() < 1.0,
+        ];
+        if why.iter().any(|b| *b) {
+            CELL_WHY.with(|w| {
+                let mut v = w.get();
+                let _ = why;
+                v[4] += 1;
+                w.set(v);
+            });
+            return false;
+        }
+        true
     }
 
     /// A text with no listener, props, tracked states, hosted views or
@@ -3881,6 +3967,14 @@ impl NshView {
             && !self.leaf_eligible()
             && let Some(parent) = self.parent_view()
         {
+            if self.kind() == ViewKind::View && proto_cells() {
+                CELL_WHY.with(|w| { let mut v = w.get(); v[2] += 1; w.set(v); });
+                return self.materialize_cell();
+            }
+            if parent.is_leaf_layer() && parent.ivars().cell_box.borrow().is_some() {
+                parent.materialize_cell();
+            }
+            if self.kind() == ViewKind::View { CELL_WHY.with(|w| { let mut v = w.get(); v[2] += 1; w.set(v); }); } else if parent.ivars().cell_box.borrow().is_some() { CELL_WHY.with(|w| { let mut v = w.get(); v[3] += 1; w.set(v); }); }
             parent.materialize_leaves();
         }
     }
