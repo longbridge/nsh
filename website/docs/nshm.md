@@ -857,6 +857,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `ios.infoPlist` | Keys of the iOS app's `Info.plist`, as `nsh.json`'s `ios.infoPlist` |
 | `ios.infoPlistStrings` | The text of those keys in other languages, by language, as `nsh.json`'s `ios.infoPlistStrings` ([Packaging](./packaging.md#infoplist-text-in-other-languages)) |
 | `ios.entitlements` | The iOS app's entitlements |
+| `ios.linkerArgs` | Arguments of the linker that links the app's iOS binary, each one an entry of its own: `-ObjC` for a static framework's categories, `-Wl,-rpath,/usr/lib/swift` for its Swift code, `-force_load` and the archive as the entry after it |
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
@@ -864,6 +865,14 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
+
+```toml
+[package.metadata.nsh.ios]
+# A static framework's categories load, and its Swift code finds its runtime.
+linkerArgs = ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]
+```
+
+Each entry is one argument of the linker, not of `rustc` (`-ObjC`, `-Wl,-rpath,/usr/lib/swift`). A framework a crate depends on is not one of them: `cargo:rustc-link-lib=framework=<name>` in its `build.rs` already reaches the app's binary, and this key is for what that cannot say. The arguments join the app's iOS binary in the order the crates are read, each crate's entries together so a `-force_load` keeps the archive after it, and a development host built for the app links them too, so `nsh run` and `nsh test` need nothing extra.
 
 A crate does not set `android.manifestPlaceholders`, which is an error: the values of placeholders (a service's key) are
 the app's, set in its `nsh.json`. The version of an Android library two crates carry in different versions is the one
@@ -987,4 +996,4 @@ After `nsh add nsh-harmony`, the app's `nsh run`, `nsh dev`, `nsh test` and `nsh
 
 ## Security
 
-An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code) and entitlements to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.
+An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code), entitlements and linker arguments to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.
