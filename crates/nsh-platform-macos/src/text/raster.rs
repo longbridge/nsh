@@ -209,33 +209,177 @@ pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -
         (b.size.width * b.size.height).total_cmp(&(a.size.width * a.size.height))
     });
     let jobs = &jobs;
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (1..threads)
-            .map(|t| {
-                scope.spawn(move || {
-                    jobs.iter()
-                        .skip(t)
-                        .step_by(threads)
-                        .filter_map(|job| Some((job.id, job.paint(scale)?)))
-                        .collect::<Vec<_>>()
-                })
-            })
+    let shares: Vec<std::sync::Mutex<Vec<(NodeId, Raster)>>> =
+        (0..threads).map(|_| Default::default()).collect();
+    WORKERS.run(threads, &|t| {
+        let painted: Vec<_> = jobs
+            .iter()
+            .skip(t)
+            .step_by(threads)
+            .filter_map(|job| Some((job.id, job.paint(scale)?)))
             .collect();
-        // This thread takes its share too.
-        rasters.extend(
-            jobs.iter()
-                .step_by(threads)
-                .filter_map(|job| Some((job.id, job.paint(scale)?))),
-        );
-        for worker in workers {
-            // A thread that panicked painted nothing: the main thread
-            // draws its texts.
-            if let Ok(painted) = worker.join() {
-                rasters.extend(painted);
-            }
+        if let Ok(mut share) = shares[t].lock() {
+            *share = painted;
         }
     });
+    // A share whose thread panicked painted nothing: the main thread draws
+    // its texts.
+    for share in shares {
+        rasters.extend(share.into_inner().unwrap_or_default());
+    }
     Rasters(rasters)
+}
+
+/// The threads that paint a batch's texts with the engine thread, kept
+/// from one batch to the next: while a window is resized every frame has
+/// texts to paint, and starting (and joining) threads for each cost about
+/// as much as painting a few texts.
+static WORKERS: Workers = Workers::new();
+
+/// A share of a batch's work, run by [`Workers::run`] with each share's
+/// index: borrowed from the caller, which waits until every share is done.
+type Share<'a> = &'a (dyn Fn(usize) + Sync);
+
+struct Workers {
+    /// Held by the one caller whose shares the threads run.
+    caller: std::sync::Mutex<()>,
+    state: std::sync::Mutex<WorkState>,
+    /// Signals the threads that there is work, and the caller that a share
+    /// is done.
+    signal: std::sync::Condvar,
+}
+
+struct WorkState {
+    /// Threads started (thread `i` runs share `i`, from 1).
+    started: usize,
+    /// Counts the runs, for a thread to tell a new one.
+    run: u64,
+    /// The run's shares, while it lasts, with its lifetime erased.
+    share: Option<Share<'static>>,
+    /// Shares in the run (the caller runs share 0).
+    shares: usize,
+    /// Shares of threads not done yet.
+    pending: usize,
+}
+
+impl Workers {
+    const fn new() -> Self {
+        Self {
+            caller: std::sync::Mutex::new(()),
+            state: std::sync::Mutex::new(WorkState {
+                started: 0,
+                run: 0,
+                share: None,
+                shares: 0,
+                pending: 0,
+            }),
+            signal: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Runs `share(0)` on this thread and `share(1)` to `share(shares - 1)`
+    /// on the kept threads, at once, and returns once all are done. While
+    /// another thread's run lasts (another window's engine), or the
+    /// threads cannot start, the shares run on threads of their own.
+    fn run(&'static self, shares: usize, share: Share<'_>) {
+        let Ok(_caller) = self.caller.try_lock() else {
+            return scoped(shares, share);
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return scoped(shares, share);
+        };
+        while state.started + 1 < shares {
+            let index = state.started + 1;
+            let spawned = std::thread::Builder::new()
+                .name(format!("nsh-text-raster-{index}"))
+                .spawn(move || self.work(index));
+            if spawned.is_err() {
+                break;
+            }
+            state.started = index;
+        }
+        let threads = shares.min(state.started + 1);
+        // SAFETY: the lifetime is erased only while the run lasts: `Done`
+        // waits, even as this thread unwinds, until every thread is done
+        // with the share, and then takes it back.
+        state.share = Some(unsafe { std::mem::transmute::<Share<'_>, Share<'static>>(share) });
+        state.shares = threads;
+        state.pending = threads - 1;
+        state.run += 1;
+        drop(state);
+        self.signal.notify_all();
+        let _done = Done(self);
+        share(0);
+        // Shares the threads could not take (one failed to start).
+        for t in threads..shares {
+            share(t);
+        }
+    }
+
+    /// A kept thread: runs share `index` of each run that has one.
+    fn work(&'static self, index: usize) {
+        let mut seen = 0;
+        loop {
+            let share = {
+                let Ok(mut state) = self.state.lock() else {
+                    return;
+                };
+                loop {
+                    if state.run != seen {
+                        seen = state.run;
+                        if index < state.shares {
+                            break state.share;
+                        }
+                    }
+                    state = match self.signal.wait(state) {
+                        Ok(state) => state,
+                        Err(_) => return,
+                    };
+                }
+            };
+            if let Some(share) = share {
+                // A share that panics painted nothing; the thread stays.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| share(index)));
+            }
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            state.pending -= 1;
+            if state.pending == 0 {
+                self.signal.notify_all();
+            }
+        }
+    }
+}
+
+/// Ends a run of [`Workers`]: waits until the threads are done with its
+/// share, then takes the share back.
+struct Done(&'static Workers);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        // A poisoned lock still guards the counts (nothing panics holding
+        // it), so the wait goes on through it.
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.pending > 0 {
+            state = self.0.signal.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        state.share = None;
+        state.shares = 0;
+    }
+}
+
+/// Runs `shares` shares at once, each but the first on a thread of its own
+/// (one that panics painted nothing).
+fn scoped(shares: usize, share: Share<'_>) {
+    std::thread::scope(|scope| {
+        for t in 1..shares {
+            scope.spawn(move || {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| share(t)));
+            });
+        }
+        share(0);
+    });
 }
 
 /// A text of a batch to paint.
@@ -264,7 +408,11 @@ impl Job<'_> {
             return None;
         }
         let (w, h) = (w as usize, h as usize);
-        let surface = POOL.take(w, h)?;
+        // A surface of the size's class: at least the picture's size, its
+        // picture in its top left and the rest clear, which the content
+        // layer's gravity (the visual top left, never stretched) leaves
+        // past its bounds.
+        let surface = POOL.take(bucket(w), bucket(h))?;
         // SAFETY: the surface is this thread's alone (new, or a pooled one
         // nothing else holds or shows, see [`Pool::take`]): locked for
         // writing while the context draws into its memory, `h` rows of
@@ -273,7 +421,7 @@ impl Job<'_> {
             if surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()) != 0 {
                 return None;
             }
-            let painted = paint_into(&surface, (w, h), scale, |cx| {
+            let painted = paint_into(&surface, scale, |cx| {
                 super::paint(cx, self.text, laid, self.content, None, None);
             });
             surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
@@ -289,21 +437,21 @@ impl Job<'_> {
     }
 }
 
-/// Runs `paint` into the locked `surface` of `w` × `h` pixels, cleared,
-/// y down in points at `scale`: as Core Animation hands a content layer's
+/// Runs `paint` into the locked `surface`, cleared, y down in points at
+/// `scale` from its top left: as Core Animation hands a content layer's
 /// delegate its context, font smoothing on (Core Animation smooths, which
 /// darkens stems, in the backing stores of layers that are not opaque too;
 /// a raster drawn without it looked lighter on every glyph).
 ///
 /// # Safety
 ///
-/// `surface` is locked for writing and is `w` × `h` `'BGRA'` pixels.
+/// `surface` is locked for writing and holds `'BGRA'` pixels.
 unsafe fn paint_into(
     surface: &IOSurfaceRef,
-    (w, h): (usize, usize),
     scale: CGFloat,
     paint: impl FnOnce(&CGContext),
 ) -> Option<()> {
+    let (w, h) = (surface.width(), surface.height());
     // SAFETY: a constant of CoreGraphics.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     // SAFETY: the surface's memory, locked by the caller, holds `h` rows of
@@ -334,6 +482,21 @@ unsafe fn paint_into(
     paint(&context);
     CGContext::flush(c);
     Some(())
+}
+
+/// The side, in pixels, of the surface a picture `side` pixels across is
+/// painted into: rounded up to a step of an eighth of its power of two (at
+/// least 16 pixels, at most [`MAX_SIDE`]), so at most an eighth (or 15
+/// pixels) larger. While a window is resized, its texts' sizes change a
+/// little each frame; in steps they keep their sizes' class over several
+/// frames, and paint again into the surfaces the frame before let go
+/// rather than each into a new one, made and freed in the kernel.
+fn bucket(side: usize) -> usize {
+    let step = ((1usize << side.max(1).ilog2()) / 8).max(16);
+    side.div_ceil(step)
+        .saturating_mul(step)
+        .min(MAX_SIDE)
+        .max(side)
 }
 
 /// An IOSurface of `w` × `h` premultiplied `'BGRA'` pixels in sRGB, the
@@ -378,7 +541,7 @@ fn surface(w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
 static POOL: Pool = Pool::new();
 
 /// At most this many surfaces of one size are kept to be reused.
-const POOL_PER_SIZE: usize = 64;
+const POOL_PER_SIZE: usize = 256;
 
 /// At most this many bytes of surfaces are kept to be reused; past it, the
 /// least recently used free ones are let go.
@@ -732,7 +895,11 @@ mod tests {
             (points.width * scale).ceil() as usize,
             (points.height * scale).ceil() as usize,
         );
-        assert_eq!((raster.surface.width(), raster.surface.height()), (w, h));
+        // In the top left of a surface of its size's class.
+        assert_eq!(
+            (raster.surface.width(), raster.surface.height()),
+            (super::bucket(w), super::bucket(h))
+        );
 
         let (text, layout, content) = (text.clone(), layout.clone(), *content);
         let expected = drawn_by_core_animation(
@@ -933,6 +1100,25 @@ mod tests {
             at(0.95),
             at(1.0)
         );
+    }
+
+    /// A size's class holds it, is at most an eighth (or 15 pixels)
+    /// larger, and is the class of the sizes a resize steps through.
+    #[test]
+    fn sizes_paint_into_surfaces_of_their_class() {
+        use super::{MAX_SIDE, bucket};
+        for side in 1..=MAX_SIDE {
+            let b = bucket(side);
+            assert!(b >= side && b <= MAX_SIDE, "{side} -> {b}");
+            assert!(b - side <= (side / 8).max(15), "{side} -> {b}");
+            assert_eq!(bucket(b), b, "a class is its own");
+        }
+        assert_eq!(bucket(1), 16);
+        assert_eq!(bucket(130), 144);
+        assert_eq!(bucket(601), 640);
+        // A 300-point label widened a point a frame at 2x keeps its class
+        // over 32 frames.
+        assert_eq!(bucket(577), bucket(640));
     }
 
     #[test]
