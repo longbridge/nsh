@@ -599,12 +599,19 @@ impl Rv {
         self.tree.borrow().pos(id)
     }
 
+    /// Whether block `id` is selected (a node selection holds it) and
+    /// focused, kept up to date by `sync_active_blocks`. One signal per
+    /// block, watched once, by the block's view: whatever else in it needs
+    /// the state shares the block's.
     pub(crate) fn watch_block(&self, id: u64) -> ReadSignal<(bool, bool)> {
         let sig = {
             let mut ab = self.active_blocks.borrow_mut();
             let init = (ab.selected == Some(id), ab.focused.contains(&id));
             let sig = signal(init);
-            ab.signals.insert(id, sig);
+            let old = ab.signals.insert(id, sig);
+            // A second watch would take the first one's place, and its
+            // watchers would no longer follow the block.
+            debug_assert!(old.is_none(), "block {id} is watched twice");
             sig
         };
         let active = self.active_blocks.clone();

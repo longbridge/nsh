@@ -680,7 +680,7 @@ fn block(rv: Rv, item: ReadSignal<BlockItem>) -> AnyElement {
     let content = match kind {
         Kind::View(view) => {
             let slot_in = slotted.map(|(block_ref, size)| (block_ref, size.read_only()));
-            Some(node_view_block(rv.clone(), item, view, slot_in).into_element())
+            Some(node_view_block(rv.clone(), item, view, slot_in, active).into_element())
         }
         Kind::Text => Some(text_block(rv.clone(), item, id).into_element()),
         Kind::Image => Some(dynamic(move || image_of(&item.get().node)).into_element()),
@@ -1906,17 +1906,19 @@ fn view_box() -> View {
 
 /// A node view's element for a block, made again when the view's
 /// `update` refuses a new node. `slot_in`: the block's ref and size, for
-/// a view with an editable content slot (`slot`).
+/// a view with an editable content slot (`slot`). `active`: the block's
+/// own [`Rv::watch_block`], which keeps one signal per block, so the view
+/// shares it rather than taking the block's place.
 fn node_view_block(
     rv: Rv,
     item: ReadSignal<BlockItem>,
     view: Arc<dyn NodeView>,
     slot_in: Option<(ElementRef, ReadSignal<Size<Points>>)>,
+    active: ReadSignal<(bool, bool)>,
 ) -> AnyElement {
     let first = item.get_untracked();
     let id = first.id;
     let node = signal(first.node.clone());
-    let active = rv.watch_block(id);
     let selected = signal(active.get_untracked().0);
     let decorations = signal(Vec::<Decoration>::new());
     let generation = signal(0u64);
