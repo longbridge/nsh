@@ -369,7 +369,10 @@ unsafe extern "C" fn set_snap_to_window_margin(
     // SAFETY: an inline tag check, then a number read on a live context.
     let number = unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 };
     if !number || !n.is_finite() || n < 0.0 {
-        return type_error(cx, "setSnapToWindowMargin: expected a number of points, 0 or more");
+        return type_error(
+            cx,
+            "setSnapToWindowMargin: expected a number of points, 0 or more",
+        );
     }
     let op = nsh_core::Op::SetProp {
         id: nsh_core::ROOT_ID,
