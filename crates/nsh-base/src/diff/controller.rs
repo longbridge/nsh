@@ -189,6 +189,8 @@ pub(crate) struct State {
     pub(crate) annotation_heights: HashMap<SharedString, Points>,
     /// A patch's files (none for two texts).
     pub(crate) files: Files,
+    /// Lines that differ only in whitespace are unchanged (`ignoreWhitespace`).
+    pub(crate) ignore_whitespace: bool,
     /// Each change's last row takes a row below it for the app's hunk
     /// actions (a terminal's: placed over the rows, they would cover code).
     pub(crate) action_rows: bool,
@@ -219,6 +221,7 @@ impl State {
             placed: Vec::new(),
             annotation_heights: HashMap::new(),
             files: Files::default(),
+            ignore_whitespace: false,
             action_rows: false,
         }
     }
@@ -226,7 +229,7 @@ impl State {
     /// Diffs `old` and `new` again (`numbers`: a patch's numbering of each
     /// side, `headers` its hunks' headers).
     fn set_texts(&mut self, old: String, new: String, numbers: Numbers, headers: Vec<Header>) {
-        self.model = DiffModel::compute(&old, &new);
+        self.model = DiffModel::compute_with(&old, &new, self.ignore_whitespace);
         self.old = Side::new(old, numbers.0);
         self.new = Side::new(new, numbers.1);
         self.patch = !headers.is_empty();
@@ -839,11 +842,17 @@ impl Dv {
             let new = dv.props.new_value.get();
             let patch_text = dv.props.patch.get();
             let language = dv.props.language.get();
+            let ignore_whitespace = dv.props.ignore_whitespace.get();
             {
                 let mut st = dv.st.borrow_mut();
+                st.ignore_whitespace = ignore_whitespace;
                 match (old, new, patch_text) {
                     (None, None, Some(text)) => {
-                        let joined = files::join(&text, language.as_ref().map(|l| l.as_str()));
+                        let joined = files::join(
+                            &text,
+                            language.as_ref().map(|l| l.as_str()),
+                            ignore_whitespace,
+                        );
                         let name = language.map(|l| l.to_string()).or(joined.path.clone());
                         st.syntax = languages::resolve(name.as_deref().unwrap_or("")).1;
                         st.set_patch(joined);
