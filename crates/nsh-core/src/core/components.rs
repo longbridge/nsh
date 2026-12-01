@@ -292,6 +292,23 @@ pub(super) struct Instance {
     /// The host attributes its root's node was given over its own
     /// ([`RootContext::host`]).
     pub(super) root_host_applied: Vec<Prop>,
+    /// The host attributes JS sets on its host ([`js_host_attribute`]):
+    /// its root's node takes them over its own and over what views give
+    /// it, as the outermost.
+    pub(super) js_host: Vec<Prop>,
+}
+
+/// Whether `prop`, set by JS on a component's host, is a host attribute its
+/// root's node takes over its own ([`RootContext::host`]): its test id,
+/// tooltip, focus stop and what assistive technologies read of it but its
+/// role and state, which say what the component is and stay its root's.
+pub(super) fn js_host_attribute(prop: &Prop) -> bool {
+    use crate::AccessibilityProp as A;
+    match prop {
+        Prop::TestId(_) | Prop::Tooltip(_) | Prop::Focusable(_) => true,
+        Prop::Accessibility(a) => !matches!(a, A::Role(_) | A::State(_) | A::Orientation(_)),
+        _ => false,
+    }
 }
 
 /// Adds the host attributes of a nested component's root that `given` (a
@@ -299,6 +316,7 @@ pub(super) struct Instance {
 /// same kind there: its test id, tooltip, focus stop and the screen
 /// readers' label, description, value, actions (added up), active
 /// descendant and controlled element ([`crate::element::ComponentElement`]).
+/// A `None` among them is none given: the root keeps its own.
 pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
     use crate::AccessibilityProp as A;
     for prop in &given.props {
@@ -307,7 +325,9 @@ pub(super) fn given_host(given: &Attrs, host: &mut Vec<Prop>) {
             Prop::TestId(Some(_))
                 | Prop::Tooltip(_)
                 | Prop::Focusable(_)
-                | Prop::Accessibility(A::Actions(_) | A::ActiveDescendant(_) | A::Controls(_))
+                | Prop::Accessibility(
+                    A::Actions(_) | A::ActiveDescendant(Some(_)) | A::Controls(Some(_))
+                )
         ) {
             give_host(host, prop.clone());
         }
@@ -364,6 +384,12 @@ pub(super) fn with_host(mut attrs: Attrs, host: &[Prop]) -> Attrs {
                 attrs.rare_mut().description = description.clone().map(SharedString::from);
             }
             Prop::Accessibility(A::Value(value)) => attrs.rare_mut().value = value.clone(),
+            Prop::Accessibility(A::Hint(hint)) => {
+                attrs.rare_mut().hint = hint.clone().map(SharedString::from);
+            }
+            Prop::Accessibility(A::Accessible(accessible)) => {
+                attrs.rare_mut().accessible = *accessible;
+            }
             prop => give_host(&mut attrs.props, prop.clone()),
         }
     }
@@ -389,8 +415,8 @@ pub(super) struct RootContext {
     /// The insets given it (the outer wins).
     inset_padding: Option<crate::EdgeInsets>,
     inset_margin: Option<crate::EdgeInsets>,
-    /// The host attributes given it ([`given_host`]: the outer wins), over
-    /// the root's own.
+    /// The host attributes given it ([`given_host`]: the outer wins, JS's
+    /// on the top host the outermost), over the root's own.
     pub(super) host: Vec<Prop>,
     /// Whether any view gives it anything besides styles.
     given: bool,
@@ -479,6 +505,7 @@ impl Instance {
             given_changed: false,
             root_insets_applied: (None, None),
             root_host_applied: Vec::new(),
+            js_host: Vec::new(),
         }
     }
 
@@ -2303,6 +2330,37 @@ impl<M: TextEngine> Core<M> {
                 self.unplace(place, child);
                 Ok(None)
             }
+            // A host attribute: its root's node takes it over its own.
+            Op::SetProp { id, prop }
+                if js_host_attribute(&prop)
+                    && self
+                        .components
+                        .instances
+                        .get(&id)
+                        .is_some_and(|i| matches!(i.inner, Inner::Component(_))) =>
+            {
+                let inst = self.components.instances.get_mut(&id).expect("host");
+                let before = inst.js_host.len();
+                // Cleared (set to its default): none given, the root's own
+                // come back.
+                if crate::element::host::reset(&prop).as_ref() == Some(&prop) {
+                    inst.js_host
+                        .retain(|p| !crate::element::host::same_kind(p, &prop));
+                    if inst.js_host.len() == before {
+                        return Ok(None);
+                    }
+                } else if inst.js_host.contains(&prop) {
+                    return Ok(None);
+                } else {
+                    crate::element::host::set_in(&mut inst.js_host, prop);
+                }
+                // Before its view is made, its first render takes them.
+                if inst.root.is_some() {
+                    inst.given_changed = true;
+                    self.components.mark(id);
+                }
+                Ok(None)
+            }
             Op::SetProp {
                 id,
                 prop: Prop::Class(class),
@@ -2994,14 +3052,15 @@ impl<M: TextEngine> Core<M> {
             }
             inst.root_insets_applied = insets;
             if cx.host != inst.root_host_applied {
+                // As the root's own go: combined with a slot's where its
+                // node takes one's props.
+                let mut attrs = attrs;
+                attrs.set_insets(insets);
                 let old = with_host(attrs.clone(), &inst.root_host_applied);
                 let new = with_host(attrs, &cx.host);
-                let mut props = std::mem::take(&mut self.components.props);
-                new.changes(&old, &mut props);
-                for prop in props.drain(..) {
-                    let _ = self.apply_op(Op::SetProp { id: host, prop });
+                if !self.apply_target_attrs(host, &new, &old, app) {
+                    self.apply_attrs_over(host, &new, &old, app);
                 }
-                self.components.props = props;
                 inst.root_host_applied = cx.host;
             }
         }
@@ -3669,6 +3728,7 @@ impl<M: TextEngine> Core<M> {
             given: false,
         };
         if inst.above.is_none() && inst.given.is_none() {
+            cx.host.clone_from(&inst.js_host);
             return cx;
         }
         cx.combined = true;
@@ -3695,6 +3755,8 @@ impl<M: TextEngine> Core<M> {
             cx.user = self.merge_user(cx.user.take(), Some(given));
         }
         let mut app = inst.app_style.clone();
+        // JS's on the top host.
+        let mut js_host = None;
         let mut at = inst.above;
         while let Some(id) = at {
             let Some(above) = self.components.instances.get(&id) else {
@@ -3702,6 +3764,7 @@ impl<M: TextEngine> Core<M> {
             };
             let (outer, given) = (above.user.clone(), above.given.clone());
             app = above.app_style.clone();
+            js_host = Some(above.js_host.clone());
             cx.js = Some(above.js_events);
             cx.given_events = cx.given_events | above.given_events;
             at = above.above;
@@ -3713,6 +3776,9 @@ impl<M: TextEngine> Core<M> {
                 let given = self.app_class_list(&class);
                 cx.user = self.merge_user(cx.user.take(), Some(given));
             }
+        }
+        for prop in js_host.as_ref().unwrap_or(&inst.js_host) {
+            give_host(&mut cx.host, prop.clone());
         }
         if let Some(app) = &app {
             decls.extend(app.decls().iter().cloned());

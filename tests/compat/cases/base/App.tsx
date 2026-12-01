@@ -30,6 +30,7 @@ import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
+import BaseHostProps from "./base-host-props";
 import BaseLink from "./base-link";
 import BaseNavPage from "./base-nav-page";
 import BaseNavHeaderItems from "./base-nav-header-items";
@@ -108,6 +109,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor-blocks": BaseEditorBlocks,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
+  "base-host-props": BaseHostProps,
   "base-link": BaseLink,
   "base-nav-page": BaseNavPage,
   "base-nav-header-items": BaseNavHeaderItems,
