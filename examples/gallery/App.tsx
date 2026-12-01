@@ -586,6 +586,7 @@ function Sidebar() {
           {!terminal && <Logo size={22} />}
           {!terminal && <Text style={{ marginStart: 8, fontSize: 15, fontWeight: "600", color: colors.text, letterSpacing: -0.2 }}>NSH</Text>}
           <View style={{ flex: 1 }} />
+          <AppMenuButton />
           <SidebarToggle />
         </View>
       </WindowTitleBar>
@@ -775,6 +776,7 @@ function DemoPane() {
           <If when={!sidebarOpen()}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginEnd: terminal ? TERMINAL_COLUMN : 8 }}>
               {!terminal && <Logo size={22} />}
+              <AppMenuButton />
               <SidebarToggle />
             </View>
           </If>
@@ -941,20 +943,61 @@ const SIDEBAR_OPEN = "sidebarOpen";
  */
 function applicationMenu() {
   if (!desktopWindows) return;
-  effect(() => {
-    AppMenu.setApplicationMenu([
-      { label: "File", submenu: [{ label: "Search Demos…", shortcut: "mod+k", onSelect: focusSearch }] },
-      {
-        label: "View",
-        submenu: [{ label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar }, { type: "separator" }, { role: "toggleFullScreen" }],
-      },
-    ]);
-  });
+  effect(() => AppMenu.setApplicationMenu(appMenuItems()));
   Application.on("quitRequest", () => void confirmQuit());
   Storage.getItem(SIDEBAR_OPEN).then((open) => {
     if (open != null) sidebarOpen.set(open === "true");
   });
   Application.on("quit", () => Storage.setItem(SIDEBAR_OPEN, String(untracked(sidebarOpen))));
+}
+
+/** The gallery's own menus: the application menu's, and the Linux menu button's. */
+function appMenuItems() {
+  return [
+    { label: "File", submenu: [{ label: "Search Demos…", shortcut: "mod+k", onSelect: focusSearch }] },
+    {
+      label: "View",
+      submenu: [{ label: "Sidebar", shortcut: "mod+b", checked: sidebarOpen(), onSelect: toggleSidebar }, { type: "separator" as const }, { role: "toggleFullScreen" as const }],
+    },
+  ];
+}
+
+/** One item of the Linux menu button's menu: a label, its shortcut at the end, a check while on. */
+function AppMenuItem(props: { label: string; icon: JSX.Element; shortcut?: string; checked?: boolean; onSelect: () => void }) {
+  return (
+    <MenuItem checked={props.checked} onSelect={props.onSelect} {...menuItemLook({ style: { height: 32, gap: 10 } })}>
+      {props.icon}
+      <Text style={menuItemLabel()}>{props.label}</Text>
+      {props.shortcut && <Text style={{ fontSize: 12, color: colors.faint }}>{keymap.label(props.shortcut)}</Text>}
+      {props.checked !== undefined && (
+        <View style={{ width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
+          <If when={props.checked}><Icon name="check" size={14} tint={colors.text} /></If>
+        </View>
+      )}
+    </MenuItem>
+  );
+}
+
+/**
+ * Linux windows show no menu bar: there the gallery's commands open from
+ * a menu button in its title bar, as GNOME apps' main menu does, drawn in
+ * the gallery's own style. macOS and Windows list the same commands in
+ * their menu bars (`appMenuItems`).
+ */
+function AppMenuButton() {
+  if (!desktopWindows || platform.os !== "linux" || terminal) return null;
+  const trigger = (
+    <View accessibilityLabel="Main menu" hoverStyle={hovered()} activeStyle={{ backgroundColor: alpha(colors.text, 0.09) }} focusVisibleStyle={focusRing()} style={{ width: 28, height: 28, alignItems: "center", justifyContent: "center", borderRadius: radius.control }}>
+      <Icon name="hamburger" size={16} tint={colors.muted} />
+    </View>
+  );
+  return (
+    <Menu placement="bottom" align="end" offset={6} margin={8} {...menuPopup({ side: "bottom", minWidth: 220 })} trigger={trigger}>
+      <AppMenuItem label="Search Demos…" shortcut="mod+k" icon={<Icon name="search" size={16} tint={colors.muted} />} onSelect={focusSearch} />
+      <AppMenuItem label="Sidebar" shortcut="mod+b" checked={sidebarOpen()} icon={<Icon name="sidebar" size={16} tint={colors.muted} />} onSelect={toggleSidebar} />
+      <AppMenuItem label="Quit" shortcut="mod+q" icon={<Icon name="close" size={16} tint={colors.muted} />} onSelect={() => void confirmQuit()} />
+    </Menu>
+  );
 }
 
 let confirming = false;
