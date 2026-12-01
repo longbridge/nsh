@@ -583,7 +583,7 @@ The paths below keep their existing behavior:
   root, so Option+Left moves the caret and Cmd+[ does nothing there.
 - **Input method compositions** (`text_input.rs` `Ctx::composition_changed`): the editing view's marked text is
   followed after each change, selection change and unmark, and reported as `onCompositionChange` (as it starts and
-  changes, and as it ends, after the `onChangeText` of the committed text). Leaving the field commits it, as a browser's
+  changes, and as it ends, after the `onChange` of the committed text). Leaving the field commits it, as a browser's
   blur does: as the editor resigns (a text view's `resignFirstResponder`, a field's `textShouldEndEditing:`), the input
   method's session is dropped (`discardMarkedText`) and the marked text inserted as its commit would be
   (`commit_marked`), so the change comes before the end. A value
