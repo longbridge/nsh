@@ -588,7 +588,7 @@ impl HostValue for Ripple {
     }
 }
 
-/// A trailing iOS bar button: `{ key?, systemItem | symbol | label,
+/// An iOS bar button: `{ key?, systemItem | symbol (title?) | label,
 /// disabled?, menu? }`. Handlers (`onPress`, menu `onSelect`) are taken by
 /// the JS runtime when it sets the prop; this decode leaves their ids at 0.
 impl HostValue for HeaderItem {
@@ -599,12 +599,19 @@ impl HostValue for HeaderItem {
         let system = field::<HeaderSystemItem, _>(input, "systemItem", cx);
         let symbol = field::<std::sync::Arc<str>, _>(input, "symbol", cx);
         let label_content = field::<std::sync::Arc<str>, _>(input, "label", cx);
-        let content = match (system, symbol, label_content.clone()) {
-            (Some(item), None, _) => HeaderItemContent::SystemItem(item),
-            (None, Some(name), _) => HeaderItemContent::Symbol(name),
-            (None, None, Some(text)) => HeaderItemContent::Label(text),
+        let title = field::<std::sync::Arc<str>, _>(input, "title", cx);
+        let content = match (system, symbol, label_content.clone(), title) {
+            (Some(item), None, _, None) => HeaderItemContent::SystemItem(item),
+            (None, Some(name), _, None) => HeaderItemContent::Symbol(name),
+            (None, Some(symbol), _, Some(title)) => {
+                HeaderItemContent::SymbolTitle { symbol, title }
+            }
+            (None, None, Some(text), None) => HeaderItemContent::Label(text),
             _ => {
-                cx.warn("headerRightItems entry needs exactly one of systemItem, symbol, or label");
+                cx.warn(
+                    "header item needs exactly one of systemItem, symbol, or label \
+                     (title only with symbol)",
+                );
                 return None;
             }
         };
@@ -631,6 +638,10 @@ impl HostValue for HeaderItem {
             disabled: flag("disabled"),
             press_id: 0,
             menu,
+            shares_background: input
+                .field("sharesBackground")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
         })
     }
 
@@ -638,22 +649,27 @@ impl HostValue for HeaderItem {
         let system = HeaderSystemItem::ts_type(types);
         types.declare("HeaderItem", |_| {
             format!(
-                "/** A trailing iOS navigation-bar button (`ios.headerRightItems`).\n\
+                "/** An iOS navigation-bar button (`ios.headerLeftItems`,\n\
+                 * `ios.headerRightItems`). `title` shows after `symbol` in one\n\
+                 * button (VoiceOver reads it unless `label` is set).\n\
                  * `menu` takes `nsh/desktop`'s `MenuItem` items (`onSelect` per\n\
                  * item; `destructive`, `inline`, `symbol` as documented there).\n\
-                 * `onPress` runs when the button has no menu. */\n\
+                 * `onPress` runs when the button has no menu. `sharesBackground:\n\
+                 * false` gives the button its own glass capsule on iOS 26+. */\n\
                  export type HeaderItem = {{\n  key?: string;\n  disabled?: boolean;\n  \
+                 sharesBackground?: boolean;\n  \
                  onPress?: () => void;\n  menu?: import(\"nsh/desktop\").MenuItem[];\n}} & (\n  \
-                 {{ systemItem: {system}; symbol?: never; label?: string }} \
-                 | {{ symbol: string; systemItem?: never; label?: string }} \
-                 | {{ label: string; systemItem?: never; symbol?: never }}\n);"
+                 {{ systemItem: {system}; symbol?: never; title?: never; label?: string }} \
+                 | {{ symbol: string; title?: string; systemItem?: never; label?: string }} \
+                 | {{ label: string; systemItem?: never; symbol?: never; title?: never }}\n);"
             )
         })
     }
 }
 
 /// One `nsh/desktop` menu item without its handlers (ids stay 0); JS's
-/// special path for `headerRightItems` assigns ids and keeps the functions.
+/// special path for `headerLeftItems` / `headerRightItems` assigns ids and
+/// keeps the functions.
 fn decode_menu_item<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<crate::desktop::MenuItem> {
     use crate::{
         desktop::{MenuAction, MenuItem},

@@ -568,8 +568,8 @@ fn windows_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result
     Ok(())
 }
 
-/// The macOS release runner. On Apple silicon it is linked from per-crate
-/// objects, without LTO, and its link kit made next to it (#1644): `nsh
+/// The macOS release runner. On Apple silicon it is linked from the one
+/// object of a fat LTO build, and its link kit made next to it (#1644): `nsh
 /// package` links it again with only the parts an app imports, with the
 /// kit's `rust-lld` (the component `macos-linker`) and no Xcode. On Intel
 /// Macs it is built as before, with no kit.
@@ -587,9 +587,12 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
     // the runner is not there.
     remove(&runner)?;
     remove(&link_args)?;
-    // Without LTO: the kit's objects stay per crate, and the link drops the
-    // sections of a part an app does not import. `--config` wins over the
-    // release workflow's `CARGO_PROFILE_RELEASE_*`.
+    // Fat LTO over one codegen unit, as the release profile has it: the
+    // kit holds the one object it makes, and ld64 still drops what only a
+    // part's gate reaches (each function is an atom of its own,
+    // `.subsections_via_symbols`), a part an app does not import with it.
+    // A fifth smaller than without LTO, its kit under half the size.
+    // `--config` wins over the release workflow's `CARGO_PROFILE_RELEASE_*`.
     let print = format!("link-args={}", link_args.display());
     cargo(
         &[
@@ -600,9 +603,9 @@ fn macos_runner(root: &Path, release: &Path, runtime: &Path) -> anyhow::Result<(
             "--bin",
             package,
             "--config",
-            "profile.release.lto=false",
+            "profile.release.lto=\"fat\"",
             "--config",
-            "profile.release.codegen-units=16",
+            "profile.release.codegen-units=1",
             "--",
             "-C",
             "save-temps",

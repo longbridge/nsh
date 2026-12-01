@@ -56,7 +56,7 @@ NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应
 
 `examples/bench` 里的同一组基准，在两台机器上用 release 构建运行：
 
-- **macOS**：Mac mini（Apple silicon），2026-12-01 的 nightly。测量时屏幕锁定，显示刷新约 41 Hz。`MarkdownDefinitions` 的替换和 `data-table` 真实窗口两项，在提速改动合入后，用 `main`（`c1e362b`）的 release 构建在同一台机器上重测。
+- **macOS**：Mac mini（Apple silicon），2026-12-01 的 nightly。测量时屏幕锁定，显示刷新约 41 Hz。`MarkdownDefinitions` 的替换和 `data-table` 真实窗口两项，在提速改动合入后，用 `main`（`c1e362b`）的 release 构建在同一台机器上重测；三个 `RichEditor` 基准用 `main`（`2cbd555`）的 release 构建重测。
 - **Linux**：台式机（x86_64，24 线程，Hyprland、Wayland），4K 显示器，60 Hz。
 
 ### 无界面
@@ -69,10 +69,10 @@ NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应
 |---|---|---|---|
 | 计数器（`examples/counter`） | 首次 commit | 0.23 ms（50 个 mount item） | 0.13 ms |
 | | 点击一次 | 0.10–0.16 ms | 0.01–0.07 ms |
-| `RichEditor`，1,000 段 | 首次 commit | 6.8 ms（1,658 个 mount item） | 10.4 ms |
-| | 编辑一次，整轮 | 0.86–0.93 ms | 0.29–0.64 ms |
-| `RichEditorNodeViews`，300 个行内节点视图 | 编辑一次 | 1.2 ms（2,104 个 mount item） | 2.4–5.3 ms |
-| `RichEditorLongDocument`，5,000 行 | 首次 commit | 15.5 ms | 27.3 ms |
+| `RichEditor`，1,000 段 | 首次 commit | 2.5–3.9 ms（1,658 个 mount item） | 10.4 ms |
+| | 编辑一次，整轮 | 0.39–0.65 ms | 0.29–0.64 ms |
+| `RichEditorNodeViews`，300 个行内节点视图 | 编辑一次，整轮 | 1.3–2.4 ms（305 个 mount item） | 2.4–5.3 ms |
+| `RichEditorLongDocument`，5,000 行 | 首次 commit | 11.8–12.0 ms | 27.3 ms |
 | `MarkdownDefinitions`，40 KB 文档 | 首次 commit | 26.7 ms | 41.9 ms |
 | | 替换一次 | 0.55–1.4 ms | 9.0–11.3 ms |
 | `TextViewStream` | 首次 commit | 8.4 ms | 18.0 ms |
@@ -85,7 +85,9 @@ NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应
 
 </div>
 
-`MarkdownDefinitions` 的替换现在只读改动附近的块和文档里的定义（[#3833](https://github.com/longbridge/nsh/pull/3833)）。macOS 上从 6.7–8.5 ms 降到 0.55–1.4 ms；连续六次替换里第一次是 5.0–5.8 ms（之前 26–32 ms）。Linux 一列是这项改动之前的数据。`RichEditor` 几行是编辑只遍历改动块之前的数据（[#3826](https://github.com/longbridge/nsh/pull/3826)，审查中），合入后再重测。
+`MarkdownDefinitions` 的替换现在只读改动附近的块和文档里的定义（[#3833](https://github.com/longbridge/nsh/pull/3833)）。macOS 上从 6.7–8.5 ms 降到 0.55–1.4 ms；连续六次替换里第一次是 5.0–5.8 ms（之前 26–32 ms）。Linux 一列是这项改动之前的数据。
+
+`RichEditor` 编辑一次现在只遍历改动到的顶层块，在行内节点视图前面编辑也会保留这些视图、不再重建（[#3826](https://github.com/longbridge/nsh/pull/3826)）。与 `c1e362b` 在同一台机器上对比，取连续八次编辑的后四次：`RichEditor` 每轮从 0.71–0.92 ms 降到 0.39–0.65 ms；`RichEditorNodeViews` 从 2,105 个 mount item、每轮 1.8–2.5 ms 降到 305 个、1.3–2.4 ms（单看 commit 从 1.3–1.9 ms 降到 0.69–1.1 ms）。首次 commit 方面，`RichEditor` 从 4.6–4.7 ms 降到 2.5–3.9 ms，`RichEditorLongDocument` 从 17.1–17.6 ms 降到 11.8–12.0 ms。这几行的 Linux 数据是这项改动之前的。
 
 Linux 机器上的首次 commit 慢 50–110%。两边跑的是同一份代码，差别来自这台 x86_64 的单核速度低于 Apple silicon。点击、编辑这类单步操作，Linux 持平或更快。
 
@@ -127,6 +129,8 @@ macOS 上在主线程外绘制的文字，现在复用同尺寸的 surface，不
 ```sh
 echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
 echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditorNodeViews.tsx --trace
+nsh test examples/bench/RichEditorLongDocument.tsx --trace
 echo 'await app.wait(100); for (let i = 0; i < 6; i++) await app.press("id:replace"); await app.wait(100);' | nsh test examples/bench/MarkdownDefinitions.tsx --trace
 nsh test examples/bench/data-table/scroll.test.tsx --trace
 nsh test examples/bench/data-table/scroll.test.tsx --target macos --fps -v

@@ -495,6 +495,9 @@ pub struct ScreenConfig {
     /// non-empty list wins over `right_system_item` / `right_symbol` and
     /// leaves `right`'s view out of the iOS bar. Empty is unset.
     pub right_items: Vec<crate::HeaderItem>,
+    /// As `right_items`, the leading bar buttons (`ios={{ headerLeftItems
+    /// }}`), over `left_system_item` / `left_symbol` and `left`'s view.
+    pub left_items: Vec<crate::HeaderItem>,
     /// Custom title view.
     pub title_view: Option<NodeId>,
     /// The app's header (`header`): on a platform without a native header
@@ -534,6 +537,7 @@ impl Default for ScreenConfig {
             left_system_item: None,
             left_symbol: None,
             right_items: Vec::new(),
+            left_items: Vec::new(),
             title_view: None,
             header_view: None,
             header_height: Points::ZERO,

@@ -711,7 +711,7 @@ macro cannot use usvg); one sized in `em` / `ex`, or by what it draws, fails the
 it as vectors, `image(asset!("icon.svg"))` as a raster.
 The URI is `asset:/@<package>/<path>`, apart from the app's own files. The registry
 ships the directory: `registry.assets(assets!())` lists every file (`AssetFile`: URI, the file where the crate was
-built, kind; the file is `None` in a release build without nsh-core's `declarations`, so a packaged app's binary has no build path), which `nsh` (`rust_app.rs`, from the description of the set: each file's path and source) serves in development and
+built, kind; the file is `None` in a release build without nsh-core's `declarations`, so a packaged app's binary has no build path, and describing the set for `nsh` in such a build fails, naming the file), which `nsh` (`rust_app.rs`, from the description of the set: each file's path and source) serves in development and
 copies into packages next to the imported assets, and whose fonts the engine registers before the first view
 (`EngineConfig::ui_sets`, read through `EngineConfig::assets`). `registry.assets_for(&[Os::Web], assets!())`
 (`nsh_core::platform::Os`, the `platform.os` values) scopes files to the listed targets: the description carries each file's `targets` (none: every target), `Built::assets_for`

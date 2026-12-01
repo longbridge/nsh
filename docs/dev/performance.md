@@ -1816,6 +1816,13 @@ The shipped runner differs from these builds: `cargo xtask dist` builds it witho
 is 53.72 MB (`__text` 37.5 MB, `__eh_frame` 4.8 MB): the fat-LTO build of a nearby commit (`bcb84f154`, above) is 8.9 MB smaller, but
 leaves no per-crate objects for the kit.
 
+That last part does not hold on macOS: the kit of a fat-LTO runner (one codegen unit) is the one object LTO makes, and
+ld64 drops a part an app does not import from it as from per-crate objects, since each function is an atom of its own
+(`.subsections_via_symbols`). `cargo xtask dist` now builds the macOS arm64 runner that way. Measured on a Mac mini
+against `ffedff7ab`, stripped: the runner with every part 53.33 → 43.54 MB (−18.4%), relinked with the core only (what
+`examples/counter` imports) 31.81 → 27.26 MB (−14.3%); the kit 187 → 75 MB; relinking takes about a second either way.
+The relinked fat-LTO runner starts and runs a packaged app. Linux and Windows still build theirs without LTO.
+
 `examples/counter`, packaged by the nightly `b36c783` CLI (`nsh package --target macos`, built from source with the
 features the app imports, no link kit installed): 31.05 MB stripped, `__text` 22.2 MB. The editor, plots, shaders and
 math are gone; `nsh_core` (5.7 MB), `nsh_base` (2.1 MB), the JS engine (2.4 MB) and fonts/shaping/SVG stay, and so do

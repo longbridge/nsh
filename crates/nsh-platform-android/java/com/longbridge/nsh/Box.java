@@ -816,6 +816,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private boolean dispatchTouch(MotionEvent e) {
         if (pointerEvents == 1) return false;
         int action = e.getActionMasked();
+        // Under a sibling box that takes touches where the finger lands: the
+        // touch went to it (and, untaken, goes on to the parent), never on to
+        // the views it covers, as UIKit's hit test gives it to the topmost view.
+        if (action == MotionEvent.ACTION_DOWN && covered(this)) return false;
         // Outside its clip path, neither the box nor its children: the touch
         // goes on to what is under it.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -854,7 +858,58 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             View target = slopTarget(e.getX(), e.getY());
             if (target != null) return dispatchInside(target, e);
         }
+        if (action == MotionEvent.ACTION_DOWN) {
+            downCover = coverAt(e.getX(), e.getY());
+            try {
+                return super.dispatchTouchEvent(e);
+            } finally {
+                downCover = null;
+            }
+        }
         return super.dispatchTouchEvent(e);
+    }
+
+    // While a DOWN is dispatched to the children: the topmost child at its point that takes touches there
+    // ({@link #coverAt}), which the children under it leave it to.
+    private View downCover;
+
+    /** Whether {@code v} is under the sibling box that the DOWN being dispatched landed on. */
+    static boolean covered(View v) {
+        ViewParent parent = v.getParent();
+        if (!(parent instanceof Box)) return false;
+        View cover = ((Box) parent).downCover;
+        return cover != null && cover != v;
+    }
+
+    /**
+     * The topmost child at ({@code x}, {@code y}) of this view, in the order ViewGroup offers a touch to its
+     * children (by Z, then the later one), when it or a view inside it takes touches there
+     * ({@link TouchTracker#deepest}): a box, text, image, scroll or stack view. The children that take none there
+     * (pointerEvents none, box-none with nothing under the point, a transparent view as UIKit's hit test skips) are
+     * passed over, as the touch goes on through them; null when the topmost other child is no NSH view.
+     */
+    private View coverAt(float x, float y) {
+        int count = getChildCount();
+        if (count < 2) return null;
+        java.util.ArrayList<View> order = new java.util.ArrayList<>(count);
+        for (int i = count - 1; i >= 0; i--) order.add(getChildAt(i));
+        order.sort((a, b) -> Float.compare(b.getZ(), a.getZ()));
+        for (View c : order) {
+            if (c.getVisibility() != VISIBLE) continue;
+            float[] pt = {x + getScrollX() - c.getLeft(), y + getScrollY() - c.getTop()};
+            android.graphics.Matrix m = c.getMatrix();
+            if (!m.isIdentity()) {
+                android.graphics.Matrix inverse = new android.graphics.Matrix();
+                if (m.invert(inverse)) inverse.mapPoints(pt);
+            }
+            if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
+            Decor clipped = Decor.of(c);
+            if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
+            if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
+            if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
+            return c;
+        }
+        return null;
     }
 
     /**

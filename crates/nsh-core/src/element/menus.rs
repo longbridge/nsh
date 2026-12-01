@@ -1,7 +1,8 @@
 //! Menus of views ([`super::desktop::set_application_menu`],
 //! [`super::desktop::popup_menu`]; TS: `Menu.setApplicationMenu`,
-//! `Menu.popup`) and trailing iOS header bar buttons
-//! ([`super::host::Screen::header_right_items`]).
+//! `Menu.popup`) and iOS header bar buttons
+//! ([`super::host::Screen::header_left_items`],
+//! [`super::host::Screen::header_right_items`]).
 //!
 //! A view's menu is decoded into [`crate::desktop::MenuItem`]s with an id
 //! per item that has a handler, the handlers kept here by id. The platform
@@ -40,8 +41,9 @@ pub(crate) struct ViewMenus {
     pub(crate) popup: Vec<(u32, MenuHandler)>,
     /// Counts the context menus shown, as `app_generation`.
     pub(crate) popup_generation: u64,
-    /// Trailing header bar button handlers: (generation, handlers). Each
-    /// page's binding of `header_right_items` holds one generation.
+    /// Header bar button handlers: (generation, handlers). Each page's
+    /// binding of `header_left_items` / `header_right_items` holds one
+    /// generation.
     pub(crate) header: Vec<(u64, Vec<(u32, MenuHandler)>)>,
     /// Counts header bindings, as `app_generation`.
     pub(crate) header_generation: u64,

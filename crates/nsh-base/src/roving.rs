@@ -18,11 +18,14 @@
 //! only moves). In a right-to-left layout the row runs from the right, so
 //! Left and Right trade places (Left the next item), as the patterns say;
 //! Up and Down keep theirs. Disabled items are skipped, as they are no
-//! stops. The items are in the tree's order: components render in the
-//! order the core makes them (an item inside a toolbar's group, or a
-//! popover's trigger, renders after the toolbar's later children), so the
-//! group asks the core to put them in order as they come and as the app
-//! moves them (`watch_order`), in the batch they come or move in.
+//! stops; on a toolbar, the item the focus is on becoming disabled gives it
+//! to the next enabled item, else the one before, as the platforms take it
+//! away from a view that is no stop. The items are in the tree's order:
+//! components render in the order the core makes them (an item inside a
+//! toolbar's group, or a popover's trigger, renders after the toolbar's
+//! later children), so the group asks the core to put them in order as they
+//! come and as the app moves them (`watch_order`), in the batch they come
+//! or move in.
 //!
 //! Each item's view reads a flag of its own, which the group sets when the
 //! stop changes: moving the focus runs the bindings of the item it left and
@@ -213,6 +216,38 @@ impl Roving {
                 for (flag, on) in flags {
                     flag.try_set(on);
                 }
+            });
+        }
+        // A toolbar's item the focus is on that becomes disabled (Redo once
+        // nothing is left to redo) is no stop, and the platforms take the
+        // focus away from it: it goes on to the next enabled item, else the
+        // one before, so the keys stay in the toolbar. Nothing is pressed.
+        if toolbar {
+            let items = items.clone();
+            effect(move || {
+                changed.get();
+                let Some(key) = focus.get() else { return };
+                let next = {
+                    let items = items.borrow();
+                    let Some(at) = items.iter().position(|i| i.key == key) else {
+                        return;
+                    };
+                    if !items[at].is_disabled() {
+                        return;
+                    }
+                    items[at + 1..]
+                        .iter()
+                        .chain(items[..at].iter().rev())
+                        .find(|i| !i.is_disabled())
+                        .map(|i| (i.key, i.node))
+                };
+                let Some((key, node)) = next else { return };
+                // The stop first, so `focus()` finds the item focusable.
+                batch(|| {
+                    focus.set(Some(key));
+                    last.set(Some(key));
+                });
+                node.focus();
             });
         }
         let order = {
