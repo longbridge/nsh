@@ -400,20 +400,24 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         };
     }
     let geo = rv.geo.borrow();
-    let frame = |i: usize| {
-        geo.frames
-            .get(&items[i].id)
-            .filter(|(parent, _)| *parent == Some(DOC))
-            .map(|(_, b)| b)
-    };
+    // Each block's frame, looked up once.
+    let frames: Vec<Option<&Bounds<Points>>> = items
+        .iter()
+        .map(|item| {
+            geo.frames
+                .get(&item.id)
+                .filter(|(parent, _)| *parent == Some(DOC))
+                .map(|(_, b)| b)
+        })
+        .collect();
     // The gap between blocks (their margins, the box's gap), from
     // neighbours measured in one layout.
     let (mut sum, mut count, mut gaps, mut gap_count) = (0.0f32, 0usize, 0.0f32, 0usize);
-    for i in 0..n {
-        if let Some(b) = frame(i) {
+    for (i, frame) in frames.iter().enumerate() {
+        if let Some(b) = frame {
             sum += b.size.height.0;
             count += 1;
-            if let Some(next) = (i + 1 < n).then(|| frame(i + 1)).flatten() {
+            if let Some(next) = frames.get(i + 1).copied().flatten() {
                 let gap = next.origin.y.0 - (b.origin.y.0 + b.size.height.0);
                 if (0.0..200.0).contains(&gap) {
                     gaps += gap;
@@ -428,14 +432,18 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         0.0
     };
-    let pitch = |i: usize| frame(i).map_or(average, |b| b.size.height.0) + gap;
+    let pitches: Vec<f32> = frames
+        .iter()
+        .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
+        .collect();
+    drop(frames);
+    drop(geo);
     let viewport = rv.viewport.get().height.0;
     let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
     let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
     let bottom = rv.scroll_y.get().0 + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
-    for i in 0..n {
-        let h = pitch(i);
+    for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
             start = i;
         }
@@ -454,10 +462,18 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        let at = items.iter().position(|it| {
+        // The blocks are in document order: the first holding `pos`, the
+        // last starting before it or the one starting at it.
+        let holds = |i: usize| {
+            let it: &BlockItem = &items[i];
             tree.pos(it.id)
                 .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
-        });
+        };
+        let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
+        let at = next
+            .checked_sub(1)
+            .filter(|&i| holds(i))
+            .or_else(|| (next < n && holds(next)).then_some(next));
         if let Some(i) = at
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
@@ -467,8 +483,8 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         }
     }
     let end = end.min(n);
-    let above = (0..start).map(pitch).sum();
-    let below = (end..n).map(pitch).sum();
+    let above = pitches[..start].iter().sum();
+    let below = pitches[end..].iter().sum();
     Window {
         start,
         end,
@@ -491,9 +507,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
             .get(&DOC)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let items = items.to_vec();
-        drop(tree);
-        doc_window(&window_rv, &items)
+        doc_window(&window_rv, items)
     });
     let list_rv = rv.clone();
     let list = computed(move || {
@@ -1386,23 +1400,33 @@ fn text_block(rv: Rv, item: ReadSignal<BlockItem>, owner: u64) -> impl IntoEleme
         .on_text_layout(move |g: &nsh_core::TextGeometry| {
             lines_rv.set_lines(id, g.lines(), g.clone());
         })
-        .child(dynamic(move || {
-            let inline = content.get();
-            let mut list = spans(&spans_rv, inline.pieces.clone(), id);
-            if inline.pieces == [Piece::Filler]
-                && let Some(label) = placeholder.get()
-            {
-                list.push(
-                    part(
-                        text(label).text_color(move || theme().muted_foreground),
-                        &spans_rv,
-                        Part::Placeholder,
-                    )
-                    .into_element(),
-                );
-            }
-            list
-        }));
+        .child({
+            // The spans by key: an inline leaf keeps its element while it
+            // is the same node at the same place among the block's leaves,
+            // so typing before a node view moves it rather than making its
+            // box again; the other pieces are made again on every change
+            // (they are runs of the text, not views of their own).
+            let pass = Cell::new(0u64);
+            let rows = computed(move || {
+                let inline = content.get();
+                pass.set(pass.get() + 1);
+                let mut rows = span_rows(inline.pieces.clone(), pass.get());
+                if inline.pieces == [Piece::Filler]
+                    && let Some(label) = placeholder.get()
+                {
+                    rows.push(SpanRow {
+                        key: SpanKey::Piece(pass.get(), rows.len()),
+                        piece: SpanPiece::Placeholder(label),
+                    });
+                }
+                rows
+            });
+            each(
+                rows,
+                |row: &SpanRow| row.key,
+                move |row, _| span(&spans_rv, row, id),
+            )
+        });
     view()
         .relative()
         .on_layout(move |b: &Bounds<Points>| frame_rv.set_text_frame(id, owner, *b))
@@ -1607,84 +1631,147 @@ fn placeholder_text(rv: &Rv, it: &BlockItem) -> Option<String> {
 }
 
 /// The spans of textblock `id`'s pieces.
-fn spans(rv: &Rv, pieces: Vec<Piece>, id: u64) -> Vec<AnyElement> {
-    let props = rv.props;
-    // Inline leaves by their order in the block: a node view's key that
-    // typing before it does not change.
+/// What a span of a textblock's text is keyed by in its list
+/// ([`span_rows`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SpanKey {
+    /// An inline leaf: its order among the block's leaves and its node.
+    Leaf(usize, usize),
+    /// Any other piece: the pass that made it and its index.
+    Piece(u64, usize),
+}
+
+/// What a span draws: a piece of the text, or the empty block's
+/// placeholder.
+#[derive(Clone, Debug, PartialEq)]
+enum SpanPiece {
+    Piece(Piece),
+    Placeholder(String),
+}
+
+/// A span of a textblock's text and its key.
+#[derive(Clone, Debug, PartialEq)]
+struct SpanRow {
+    key: SpanKey,
+    piece: SpanPiece,
+}
+
+/// The spans of `pieces`, keyed: a leaf by its order among the leaves and
+/// its node, so one that stays where it is among them keeps its view; the
+/// others by `pass`, so they are made again.
+fn span_rows(pieces: Vec<Piece>, pass: u64) -> Vec<SpanRow> {
     let mut leaves = 0usize;
     pieces
         .into_iter()
-        .map(|piece| match piece {
-            Piece::Text {
-                text: t,
-                marks,
-                classes,
-                token,
-            } => {
-                if let Some((mark, view)) = marks
-                    .iter()
-                    .find_map(|m| rv.mark_view(m.ty().name()).map(|v| (m, v)))
-                {
-                    return view.create(mark, &t);
+        .enumerate()
+        .map(|(i, piece)| {
+            let key = match &piece {
+                Piece::Leaf { node, .. } => {
+                    leaves += 1;
+                    SpanKey::Leaf(leaves, node.as_ptr())
                 }
-                let style_marks = marks.clone();
-                // The built-in link mark's destination, shown while the
-                // pointer rests on it, as `TextView`'s links show theirs (a
-                // terminal links the text itself). Hover only: the span
-                // takes no presses, so the editor's touches still place the
-                // caret, select and open the link (`handleClickLink`). An
-                // app's `MarkView` of a mark here renders the piece itself,
-                // above, and owns its hint.
-                let hint = (!crate::terminal::is_terminal())
-                    .then(|| link_destination(&marks))
-                    .flatten()
-                    .map(|(href, title)| {
-                        link_hint(
-                            move || Some(href.clone()),
-                            move || title.clone(),
-                            HintAt::Pointer,
-                        )
-                    });
-                let mut span = text(t);
-                if let Some(token) = token {
-                    *span.style() = token.style();
-                }
-                span.app_class(move || {
-                    props.classes.with(|c| {
-                        let mut list: Vec<String> = marks
-                            .iter()
-                            .flat_map(|m| parts::mark_classes(c, m))
-                            .collect();
-                        list.extend(classes.iter().cloned());
-                        parts::join(list)
-                    })
-                })
-                .inline_style(move || {
-                    props.styles.with(|s| {
-                        let list: Vec<Style> = style_marks
-                            .iter()
-                            .flat_map(|m| parts::mark_styles(s, m))
-                            .collect();
-                        merge_styles(&list)
-                    })
-                })
-                .when_some(hint, |t, hint| t.child(hint))
-                .into_element()
+                _ => SpanKey::Piece(pass, i),
+            };
+            SpanRow {
+                key,
+                piece: SpanPiece::Piece(piece),
             }
-            Piece::Leaf { node, offset, text } => {
-                leaves += 1;
-                let key = SharedString::from(format!("i{id}.{leaves}"));
-                leaf(rv, node, (id, offset), text, key)
-            }
-            Piece::Widget { class } => view()
-                .app_class(class.map(SharedString::from))
-                .into_element(),
-            Piece::Composition { text: t } => {
-                part(text(t).underline(), rv, Part::Composition).into_element()
-            }
-            Piece::Filler => text("\u{200B}").into_element(),
         })
         .collect()
+}
+
+/// Span `row` of textblock `id`.
+fn span(rv: &Rv, row: ReadSignal<SpanRow>, id: u64) -> AnyElement {
+    let props = rv.props;
+    let first = row.get_untracked();
+    let piece = match first.piece {
+        SpanPiece::Piece(piece) => piece,
+        SpanPiece::Placeholder(label) => {
+            return part(
+                text(label).text_color(move || theme().muted_foreground),
+                rv,
+                Part::Placeholder,
+            )
+            .into_element();
+        }
+    };
+    match piece {
+        Piece::Text {
+            text: t,
+            marks,
+            classes,
+            token,
+        } => {
+            if let Some((mark, view)) = marks
+                .iter()
+                .find_map(|m| rv.mark_view(m.ty().name()).map(|v| (m, v)))
+            {
+                return view.create(mark, &t);
+            }
+            let style_marks = marks.clone();
+            // The built-in link mark's destination, shown while the
+            // pointer rests on it, as `TextView`'s links show theirs (a
+            // terminal links the text itself). Hover only: the span
+            // takes no presses, so the editor's touches still place the
+            // caret, select and open the link (`handleClickLink`). An
+            // app's `MarkView` of a mark here renders the piece itself,
+            // above, and owns its hint.
+            let hint = (!crate::terminal::is_terminal())
+                .then(|| link_destination(&marks))
+                .flatten()
+                .map(|(href, title)| {
+                    link_hint(
+                        move || Some(href.clone()),
+                        move || title.clone(),
+                        HintAt::Pointer,
+                    )
+                });
+            let mut span = text(t);
+            if let Some(token) = token {
+                *span.style() = token.style();
+            }
+            span.app_class(move || {
+                props.classes.with(|c| {
+                    let mut list: Vec<String> = marks
+                        .iter()
+                        .flat_map(|m| parts::mark_classes(c, m))
+                        .collect();
+                    list.extend(classes.iter().cloned());
+                    parts::join(list)
+                })
+            })
+            .inline_style(move || {
+                props.styles.with(|s| {
+                    let list: Vec<Style> = style_marks
+                        .iter()
+                        .flat_map(|m| parts::mark_styles(s, m))
+                        .collect();
+                    merge_styles(&list)
+                })
+            })
+            .when_some(hint, |t, hint| t.child(hint))
+            .into_element()
+        }
+        Piece::Leaf { node, text, .. } => {
+            let SpanKey::Leaf(ordinal, _) = first.key else {
+                unreachable!("a leaf is keyed as one")
+            };
+            let key = SharedString::from(format!("i{id}.{ordinal}"));
+            // Its offset in the block, which an edit before it changes.
+            let offset = computed(move || match row.get().piece {
+                SpanPiece::Piece(Piece::Leaf { offset, .. }) => offset,
+                _ => 0,
+            });
+            leaf(rv, node, (id, offset), text, key)
+        }
+        Piece::Widget { class } => view()
+            .app_class(class.map(SharedString::from))
+            .into_element(),
+        Piece::Composition { text: t } => {
+            part(text(t).underline(), rv, Part::Composition).into_element()
+        }
+        Piece::Filler => text("\u{200B}").into_element(),
+    }
 }
 
 /// The destination and title of the built-in link mark (`link`, Tiptap's
@@ -1708,7 +1795,7 @@ fn link_destination(marks: &[Mark]) -> Option<(SharedString, Option<SharedString
 fn leaf(
     rv: &Rv,
     node: Node,
-    at: (u64, usize),
+    at: (u64, Memo<usize>),
     drawn: Option<String>,
     key: SharedString,
 ) -> AnyElement {
@@ -1736,7 +1823,7 @@ fn leaf(
             let pos_rv = rv.clone();
             Rc::new(move || {
                 live.get()
-                    .then(|| Some(pos_rv.block_pos(block_id)? + 1 + offset))?
+                    .then(|| Some(pos_rv.block_pos(block_id)? + 1 + offset.get_untracked()))?
             })
         };
         let selected = signal(false);
@@ -1747,11 +1834,23 @@ fn leaf(
                     Some(sel_pos) => {
                         rv.doc_rev.get();
                         rv.block_pos(block_id)
-                            .is_some_and(|p| p + 1 + offset == sel_pos)
+                            .is_some_and(|p| p + 1 + offset.get() == sel_pos)
                     }
                     None => false,
                 };
                 selected.set(is_sel);
+            });
+        }
+        // What its position follows: the document (its block moving) and
+        // its offset in the block, which settles after the document's
+        // revision when an edit before it in the same block moves it.
+        let moved = signal(0u64);
+        {
+            let rv = rv.clone();
+            effect(move || {
+                rv.doc_rev.get();
+                offset.get();
+                moved.update(|m| *m += 1);
             });
         }
         cleanup(move || live.set(false));
@@ -1763,7 +1862,7 @@ fn leaf(
             signal(Vec::new()).read_only(),
             None,
         )
-        .rendered_at(rv.cx.__host(), key, rv.doc_rev.read_only());
+        .rendered_at(rv.cx.__host(), key, moved.read_only());
         let el = view.create(&cx, &node);
         cleanup(move || view.destroy());
         return styled(view_box()).child(el).into_element();

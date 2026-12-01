@@ -134,7 +134,7 @@ pub(crate) struct Geometry {
     /// Each block's frame in its parent's box, and its parent (a node view's
     /// content slot: its block, measured in the block's box); `None` for a
     /// frame in the content box.
-    pub(crate) frames: HashMap<u64, (Option<u64>, Bounds<Points>)>,
+    pub(crate) frames: rustc_hash::FxHashMap<u64, (Option<u64>, Bounds<Points>)>,
     /// Where a block's children start in its box, when they sit in a
     /// holder that is not the block's own origin (a task item's content,
     /// after its checkbox): their frames are in the holder, not the block.
@@ -143,12 +143,12 @@ pub(crate) struct Geometry {
     pub(crate) table_scroll: HashMap<u64, (Points, Points)>,
     pub(crate) table_scroll_handles: HashMap<u64, ElementRef>,
     /// The textblocks, by block id.
-    pub(crate) texts: HashMap<u64, TextGeo>,
+    pub(crate) texts: rustc_hash::FxHashMap<u64, TextGeo>,
     /// Textblock ids ordered by `TextGeo::start`.
     pub(crate) text_order: Vec<(usize, u64)>,
     /// The atoms and node views edited as units, by block id: their
     /// position.
-    pub(crate) atoms: HashMap<u64, usize>,
+    pub(crate) atoms: rustc_hash::FxHashMap<u64, usize>,
 }
 
 fn to_text_affinity(affinity: Affinity) -> nsh_core::Affinity {

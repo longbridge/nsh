@@ -128,8 +128,10 @@ impl<M: TextEngine> Core<M> {
             );
         }
         use taffy::style::ExpandedLengthPercentageAuto as Inset;
-        // `top` (`left`) wins where both insets are set, as in CSS; a
-        // trailing inset alone holds the view at the viewport's end.
+        // Where both insets are set only `top` (`left`) applies and the
+        // trailing one is ignored; CSS applies both and lets the leading
+        // one win only where they conflict. A trailing inset alone holds
+        // the view at the viewport's end.
         let (inset, from_end) = match lead.expand() {
             Inset::Length(v) => (v, false),
             // Of the scroll view's viewport, as of a scrollport.

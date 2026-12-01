@@ -9,6 +9,7 @@ mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod edit_cost;
 mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
