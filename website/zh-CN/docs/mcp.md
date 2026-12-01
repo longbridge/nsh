@@ -25,8 +25,8 @@ MCP（Model Context Protocol，模型上下文协议）是对话应用和编程�
 
 | 客户端 | 添加方式 | 能否显示实时预览 |
 |---|---|---|
-| [Claude](#claude-web-and-desktop)（网页版和桌面版） | 自定义连接器 | 能 |
 | [ChatGPT](#chatgpt)（网页版） | 开发者模式下的应用 | 能 |
+| [Claude](#claude-web-and-desktop)（网页版和桌面版） | 自定义连接器 | 暂时不能：有文档，预览只显示控件、不运行应用 |
 | [Claude Code](#claude-code) | `claude mcp add` | 不能：只有文档和文字结果 |
 | [Codex](#codex) | `codex mcp add` | 不能：只有文档和文字结果 |
 | [其他客户端](#other-clients)（Cursor、VS Code 等） | JSON 配置 | 取决于客户端是否支持 MCP Apps |
@@ -34,6 +34,8 @@ MCP（Model Context Protocol，模型上下文协议）是对话应用和编程�
 Claude 和 ChatGPT 是从它们自己的服务器发起连接的，所以必须用上面的公网 HTTPS 地址，访问不到 `localhost`。
 
 ### Claude（网页版和桌面版）
+
+Claude 暂时还不能显示实时预览。预览要在来自 `https://mcp-preview.nsh.dev` 的框架里运行应用，而 Claude 不允许应用内部嵌入来自其他地址的框架，应用声明了也不行（[anthropics/claude-ai-mcp#40](https://github.com/anthropics/claude-ai-mcp/issues/40)）。预览会显示控件，并提示应用无法在这里运行。模型照样能读文档、写出项目，你可以下载后用 `nsh run` 运行（见[继续开发](#keep-working-on-it)）。等 Claude 放开这类框架，预览就能直接在 Claude 里使用，你这边不用做任何改动。在那之前，实时预览请用 [ChatGPT](#chatgpt)。
 
 1. 在 Claude 里打开「Customize → Connectors」（`claude.ai/customize/connectors`）。
 2. 点击「Add custom connector」，名称填 `NSH Preview`，服务器地址填 `https://mcp.nsh.dev`。
@@ -262,7 +264,7 @@ CLI 能给你和智能体提供对话预览做不到的事：
 | 问题 | 解决方法 |
 |---|---|
 | 模型回复了，但没有预览 | 检查这个对话里是否打开了 NSH Preview 连接器或应用。不支持 MCP Apps 的客户端只会显示文字结果。 |
-| “The preview runner did not load from https://mcp-preview.nsh.dev” | 对话应用拦截了预览的框架。刷新对话；如果一直这样，说明这个应用不允许嵌入框架。 |
+| “This chat doesn't allow the preview's frame from https://mcp-preview.nsh.dev” | 这个对话应用不允许在应用内部嵌入来自其他地址的框架，Claude 目前就是这样（见 [Claude](#claude-web-and-desktop)）。实时预览请用 ChatGPT，或者下载项目，用 `nsh run` 运行。 |
 | “runtimeVersion … is not available; this server runs NSH …” | 模型用了另一个 NSH 版本。模型会在工具结果里看到这个错误，通常会自己改用服务器的版本重新提交。 |
 | 点 Download 没反应 | 对话应用拦截了下载，请从 **Source** 复制文件。 |
 | 运行时错误的行号和代码对不上 | 运行时错误指向编译后的代码，行号可能和 TSX 差几行。编译错误指向的是 TSX 本身。 |
