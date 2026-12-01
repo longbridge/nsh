@@ -142,6 +142,35 @@ test("a textbox role is ARIA's textbox", () => {
   assert.equal(el.attrs.get("role"), "textbox");
 });
 
+test("a text box input is its field, multi-line as ARIA says", () => {
+  const { player } = fakePlayer();
+  const element = () => {
+    const attrs = new Map();
+    return {
+      attrs,
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  const el = element();
+  const field = element();
+  field.tagName = "TEXTAREA";
+  el._field = field;
+  el._props = { role: "textbox" };
+  player.updateAria(el);
+  // The field is the text box, never the view around it.
+  assert.equal(el.attrs.has("role"), false);
+  assert.equal(field.attrs.get("role"), "textbox");
+  assert.equal(field.attrs.get("aria-multiline"), "true");
+
+  // A single line input is a text box still, not multi-line.
+  field.tagName = "INPUT";
+  player.updateAria(el);
+  assert.equal(field.attrs.get("role"), "textbox");
+  assert.equal(field.attrs.has("aria-multiline"), false);
+});
+
 test("links the app shows no menu for keep the browser's context menu", () => {
   const { player } = fakePlayer();
   const link = {

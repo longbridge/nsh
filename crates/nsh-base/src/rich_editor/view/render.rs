@@ -17,7 +17,7 @@ use std::{
 };
 
 use nsh_core::{
-    PropertyValue, StyleDecl, StyleKey,
+    AccessibilityValue, PropertyValue, StyleDecl, StyleKey,
     element::{EventKind, EventPayload, Style},
     prelude::*,
 };
@@ -2140,6 +2140,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     );
     let menu = rv.clone();
     let moved = rv.clone();
+    let text = rv.clone();
     let value = rv.sink_value;
     input()
         .element_ref(&rv.input)
@@ -2165,6 +2166,17 @@ fn sink(rv: Rv) -> impl IntoElement {
         .paste_behavior(PasteBehavior::Report)
         .paste_max_size(props.paste_max_size)
         .value(move || value.get())
+        // The native field is only a keyboard sink; screen readers land on it
+        // as the editor's text box, with the document as its value. The
+        // visible blocks are the editor's drawing, not a second element.
+        .role(AccessibilityRole::Textbox)
+        .accessibility_value(move || {
+            text.doc_rev.get();
+            Some(AccessibilityValue {
+                text: Some(text.session.state().doc().text_content().into()),
+                ..Default::default()
+            })
+        })
         .label(move || props.accessibility_label.get().unwrap_or_default())
         // The keyboard is the sink's, so the editor's accessory is too;
         // unset, the empty id (as the label's).

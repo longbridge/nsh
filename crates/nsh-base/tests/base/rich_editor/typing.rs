@@ -31,10 +31,11 @@ fn focus(app: &mut Headless) {
     app.type_text("id:editor", "").unwrap();
 }
 
-/// What the editor's sink holds.
+/// What the editor's sink holds, not the document its accessibility value
+/// reads.
 fn sink(app: &Headless) -> Option<String> {
     app.screen()
-        .input_text("id:editor")
+        .input_field_text("id:editor")
         .unwrap()
         .map(str::to_owned)
 }
