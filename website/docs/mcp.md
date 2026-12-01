@@ -108,7 +108,7 @@ The toolbar buttons are icons; hover one for its name.
 
 | Control | What it does |
 |---|---|
-| **Desktop / Phone** (monitor, phone) | Runs the UI at a desktop size or in a phone-sized frame with the phone idiom. It restarts the UI. |
+| **Desktop / Phone** (monitor, phone) | Resizes the running UI to a desktop size or a phone-sized frame, keeping its state. The idiom is the one the UI started with; **Restart** runs it with the current size's idiom. |
 | **Dark / Light** (moon, sun) | Switches the UI's theme. The preview starts in the chat's theme. |
 | **Restart** (circular arrow) | Starts the UI again from a clean state. |
 | **Source** (`<>`) | Shows the files the model wrote, with syntax highlighting. |
@@ -253,7 +253,7 @@ A project over a limit gets "Invalid project" and a message that names the file 
 - **The server stores nothing.** It checks the project and returns it in the tool result. The chat app keeps the conversation, the server keeps no copy. It runs no code and calls no model.
 - **The code runs in your browser,** in a frame from its own address, `https://mcp-preview.nsh.dev`. That address has no cookies or sign-in. The browser keeps the code away from the chat page and from the preview's controls.
 - **The code can't reach the internet.** The preview's content security policy allows connections to its own address only.
-- Each restart, viewport change and new version gets a new frame. The old frame and everything running in it are removed.
+- Each restart and new version gets a new frame. The old frame and everything running in it are removed.
 
 A UI that never yields, such as a `while (true)` loop, can freeze the preview until you close it.
 
