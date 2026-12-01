@@ -183,6 +183,14 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
 
+### Camera
+
+`Camera` takes one photo with the system's camera: iOS shows its camera full screen, Android starts the camera app.
+
+```sh
+nsh add nsh-extra --features camera
+```
+
 ```tsx
 import { Camera } from "nsh-extra";
 
