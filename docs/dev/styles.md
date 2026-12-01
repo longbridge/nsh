@@ -192,8 +192,9 @@
   place less its `top`, or `left` in a horizontal one, to where its end meets its parent's content box) and sends it
   with that view's sticky list rows (`core/sticky.rs`, `MountItem::StickyCells`), which the platforms pin on every
   scroll. A `bottom` (`right`) inset instead holds it at the viewport's end less the inset and its size while its
-  normal place is past it, never before its parent's content box's start; when both insets on an axis are set, the
-  start one wins, as in CSS. It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's
+  normal place is past it, never before its parent's content box's start; when both insets on an axis are set, only
+  the start one applies and the end one is ignored (CSS applies both, letting the start one win only where they
+  conflict). It draws above its siblings of the same `zIndex` (`Node::stack_rank`), as above a page's
   in-flow boxes. An animated `top` (`left`) is where it sticks, followed every frame: the core keeps it out of the
   view's bindings (`AnimationProp::StickyTop` / `StickyLeft`, warned once on a view that is not sticky) and sends it as
   the range's `StickyCell::offset`, which the platforms add as they pin, as for a list's animated
