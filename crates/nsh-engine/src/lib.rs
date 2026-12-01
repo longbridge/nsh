@@ -3031,7 +3031,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A timer that keeps scheduling itself at once (`setTimeout(f,
             // 0)` in `f`) would hold the clock at one time for good.
             let frame = (frames && self.state.frame_requested).then(|| self.next_frame());
-            let next = [self.due(), self.clock.next_alarm(), frame]
+            // What the last round queued (a task an answer of its commit
+            // woke) runs at the time it came, before the clock moves on:
+            // what it schedules counts from there.
+            let queued = (round > 0 && !rx.is_empty()).then(|| self.clock.now());
+            let next = [self.due(), self.clock.next_alarm(), frame, queued]
                 .into_iter()
                 .flatten()
                 .min()
