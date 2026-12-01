@@ -1277,7 +1277,7 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS) and the app's capabilities grant
+/// the platform delivers it (macOS, Windows) and the app's capabilities grant
 /// `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {

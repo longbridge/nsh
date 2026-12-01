@@ -417,7 +417,7 @@ In Rust these are `WebInput::Click { x, y }`, `WebInput::Text(text)` and `WebInp
 
 Trusted input carries user activation (it may open windows, write the clipboard, open the system's file panel or press a page's confirm button), so it is a capability of its own: the app needs `"webview": { "input": true }` in `nsh.json`'s `capabilities` ([`webview`](./sandbox-and-capabilities.md#webview)), also when it declares none, and the core drops the call otherwise.
 
-Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS delivers the input; the other platforms ignore it for now.
+Like a click, `sendInput` takes the keyboard focus for the web view, away from the app's own `Input`. The page handles input on its own schedule: a click's events can still be on their way when the next call starts, so let a click settle (a frame or so) before typing after it. macOS and Windows deliver the input. On Windows a click goes through WebView2's own mouse input, and text and keys through the browser's key path, with `KeyboardEvent.code` naming the US layout's key (empty for characters no US key types). Linux (WebKitGTK has no way to hand a page trusted input without moving the system's pointer), iOS and Android ignore it for now.
 
 Before offering anything that depends on it, ask whether it works here: `web_input_available()` (`WebView.inputAvailable()`) resolves `true` only where the platform delivers the input and the app holds `webview.input`, so it is `false` on platforms that ignore the call and in apps without the grant.
 
