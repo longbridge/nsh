@@ -158,6 +158,7 @@ fn native(registry: &mut Registry) {
 | `cmd+g` / `cmd+shift+g`、`f3` / `shift+f3` | `f3` / `shift+f3` | 查找下一个 / 上一个匹配项 |
 | `cmd+e` | | 查找选中的文本（`onFindWithSelection`） |
 | `cmd+alt+[` / `cmd+alt+]` | `ctrl+shift+[` / `ctrl+shift+]` | 折叠 / 展开光标所在行 |
+| `f2` | `f2` | 重命名光标处的符号（`onRenameRequest`） |
 | `f12` | `f12` | 跳转到光标处的定义（`onDefinitionRequest`） |
 | `cmd+.` | `ctrl+.` | 选区处的代码操作（`onCodeActionRequest`） |
 | `cmd+c` / `cmd+x` / `cmd+v` | `ctrl+c` / `ctrl+x` / `ctrl+v` | 复制 / 剪切 / 粘贴 |
@@ -545,6 +546,7 @@ const hover = signal<EditorHoverEvent | null>(null);
 - 在单词上按住 Mod（鼠标停在那里时按下，或按住时把鼠标移到那里），编辑器以 `onDefinitionRequest(event)` 请求，触发方式 `"hover"`：`event` 包含它的 `id`、字符的 `position` 和 `offset`，以及单词的 `range`。语言服务器找到定义时，以 `presentDefinitionLink(event.id, range)` 回应：这个范围加上下划线（`definitionLink` 部件），指针在它上面变成手形。松开 Mod、鼠标离开它、文本改变或滚动，或者调用 `hideDefinitionLink()` 时，链接消失。显示的是对最新请求的回应；更早的回应会被搁置。
 - 在单词上 Mod 点击，以触发方式 `"press"` 请求；在链接上点击时光标保持原位。F12（`goToDefinition`，`run("goToDefinition")`）请求光标处的单词，触发方式 `"key"`。由应用跳转到定义：同一文本中的定义用 `revealPosition` 和 `setSelections`，另一个文件中的用它自己的导航。
 - Mod+.（`showCodeActions`，`run("showCodeActions")`）报告 `onCodeActionRequest({ range, position, bounds })`：主选区（起点在前）、光标和它的方框。应用向语言服务器请求操作，在 `bounds.pageBounds` 处显示自己的菜单（[`Menu`](./menu.md) 或 `Overlay`），再用 `edit(edits)` 应用所选操作的编辑。
+- F2（`renameSymbol`，`run("renameSymbol")`）报告 `onRenameRequest({ range, position, bounds })`：主光标处的单词（在单词末尾时是它前面的单词）、光标和它的方框。没有单词的空白和标点不发出请求。应用在 `bounds.pageBounds` 处显示自己的输入框，向语言服务器请求重命名，再用 `edit(edits)` 应用返回的编辑；编辑器自己不显示输入框。只读编辑器也会发出请求：是否以及如何重命名由应用决定。
 
 ```tsx
 let editor!: EditorRef;
@@ -564,6 +566,12 @@ let editor!: EditorRef;
     const actions = await server.codeActions(e.range);
     const picked = await choose(actions, e.bounds?.pageBounds);
     if (picked) editor.edit(picked.edits);
+  }}
+  onRenameRequest={(e) => {
+    renameInput(e.range, e.bounds?.pageBounds, async (newName) => {
+      const edits = await server.rename(e.position, newName);
+      editor.edit(edits);
+    });
   }}
   class="flex-1"
 />
@@ -699,6 +707,7 @@ let editor!: EditorRef;
 | `showCompletions` | 在光标处请求补全（[补全](#补全)）。 |
 | `goToDefinition` | 请求光标处单词的定义（`onDefinitionRequest`，触发方式 `"key"`）。 |
 | `showCodeActions` | 请求选区处的代码操作（`onCodeActionRequest`）。 |
+| `renameSymbol` | 请求重命名光标处的符号（`onRenameRequest`），只读时也会请求。 |
 
 <a id="styling-the-parts"></a>
 
@@ -833,6 +842,7 @@ let editor!: EditorRef;
 | `onInlineCompletionRequest` | `.on_inline_completion_request(\|event: &EditorInlineCompletionRequest\| ..)` | 输入停顿了：`{ id, offset, position }`，用于行内补全。 |
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | 编辑器请求一个定义：`{ id, position, offset, range, trigger }`（[跳转到定义](#跳转到定义与代码操作)）。 |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | 用户请求代码操作：`{ range, position, bounds? }`。 |
+| `onRenameRequest` | `.on_rename_request(\|event: &EditorRenameRequest\| ..)` | 用户请求重命名光标处的符号：`{ range, position, bounds? }`；用 `edit(edits)` 回应。 |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | 文本滚动了，或者内容或视口的尺寸变了：`{ offset, contentSize, size }`，与 `Scroll` 的相同（Rust 中为 `EditorEvent::Scroll(offset, content_size, size)`）。编辑器完成布局时触发一次，之后其中任何一项变化时再触发（[尺寸与滚动](#size-and-scrolling)）。 |
 
 <a id="accessibility"></a>

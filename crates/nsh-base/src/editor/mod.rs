@@ -52,7 +52,9 @@ pub use data::{
     EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
     EditorSearch, EditorSearchResult, EditorSelection, EditorToken,
 };
-pub use definition::{EditorCodeActionRequest, EditorDefinitionRequest, EditorDefinitionTrigger};
+pub use definition::{
+    EditorCodeActionRequest, EditorDefinitionRequest, EditorDefinitionTrigger, EditorRenameRequest,
+};
 pub use highlighter::{
     EditorHighlighter, EditorText, EditorTextEdit, EditorTextPoint, EditorTokens,
 };
@@ -297,6 +299,11 @@ pub enum EditorEvent {
     /// (`showCodeActions`, Mod+.): the app shows its menu at `bounds`.
     #[args(event)]
     CodeActionRequest(EditorCodeActionRequest),
+    /// The user asked to rename the symbol at the primary caret
+    /// (`renameSymbol`, F2): the app shows its input at `bounds` and answers
+    /// with `edit`. A read-only editor asks too; renaming is the app's decision.
+    #[args(event)]
+    RenameRequest(EditorRenameRequest),
     /// The text scrolled, or the viewport or the content changed size (a
     /// resize, an edit, a fold, soft wrap): the offset, the content's size
     /// and the viewport's, as a `Scroll`'s `onScroll` gives them, when one
@@ -532,6 +539,10 @@ pub enum EditorCommand {
     /// Asks for the code actions at the primary selection
     /// (`onCodeActionRequest`; Mod+.).
     ShowCodeActions,
+    /// Asks to rename the symbol at the primary caret (`onRenameRequest`;
+    /// F2). Blanks and punctuation ask nothing. A read-only editor asks too:
+    /// renaming is the app's decision.
+    RenameSymbol,
 }
 
 /// The methods of an [`Editor`]'s ref.

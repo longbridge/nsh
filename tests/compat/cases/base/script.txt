@@ -4457,6 +4457,10 @@ expect Defined: 3 key 7 5-11
 # Code actions at the selection, start first, with the caret's box.
 tap id:code-actions
 expect Acted: 5-11 5 placed
+# Rename at the caret reports its word and box; the app's answer edits it.
+tap id:rename-symbol
+expect Renamed: 5-11 7 placed
+expect goto renamed();
 # The seventh editor reports where its text is scrolled once laid out:
 # 30 rows of 20 points with no room past the last, wrapped (as wide as
 # its 390 × 100 viewport), at the top. The ref scrolls it, reported.
@@ -4485,6 +4489,7 @@ covers [props] Editor.gutterDecorationsWidth
 covers [props] scrollbarInset
 covers [events] Editor.onDefinitionRequest
 covers [events] Editor.onCodeActionRequest
+covers [events] Editor.onRenameRequest
 covers [events] onScroll
 
 # base-editor-fonts

@@ -18,7 +18,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `view.rs` | The view: the scroll views, the gutter, the rows' box and its layers, the sink |
 | `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, snippet placeholders, inline completion, and the list's overlay and ghost text |
 | `snippet.rs` | LSP snippet syntax for completion items: the inserted text, its placeholders and the tab stops they make |
-| `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
+| `definition.rs` | Go to definition, code actions and rename: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.), `onRenameRequest` (F2) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
 | `touch.rs` | Touch selection: taps, double taps and long presses, the range a touch made, its handles and their drags, the edit menu's `onContextMenu` (`EditorRect`) |
@@ -174,8 +174,9 @@ others theirs (Control by words, Home / End, Control+Home / End), on a common VS
 controller runs itself (find next / previous, folding, `findWithSelection`, the selection history, expanding) are bound
 from `editor_bindings(apple)`, as the `EditorCommand`s `run` takes: VS Code's keys (`cmd+g` / `cmd+shift+g` on Apple
 platforms and `f3` / `shift+f3` everywhere, `cmd+alt+[` / `]` or `ctrl+shift+[` / `]` to fold, `cmd+e`, `cmd+u` or
-`ctrl+u`, `ctrl+shift+cmd+right` / `left` or `shift+alt+right` / `left`, `f12` to go to a definition and `mod+.` for
-code actions). Escape (back to one caret) is bound only while there are several carets or a selection to collapse,
+`ctrl+u`, `ctrl+shift+cmd+right` / `left` or `shift+alt+right` / `left`, `f2` to rename a symbol, `f12` to go to a
+definition and `mod+.` for code actions). Escape (back to one caret) is bound only while there are several carets or
+a selection to collapse,
 so with nothing to collapse it reaches the page (a dialog closes; in a terminal the focus leaves the field and Tab
 goes on after it). The gutter, its line numbers, fold markers and fold placeholders, and the rows take presses but are no Tab
 stops (`focusable(false)`): one Tab from the control before an editor enters its text. Copy and cut (`mod+c`, `mod+x`) are the
@@ -205,9 +206,9 @@ the text and the point in the root view, for the app's `Menu.popup`. A press on 
 
 ### Language features
 
-Completion, go to definition and the request for code actions are built in (`completion.rs`, with `completion`;
-`definition.rs`); hover cards and code action menus are the app's, built on what gpui-base's `lsp` hooks use
-(`hooks.rs`). Completion is the editor's because a view's key bindings win over the
+Completion, go to definition and the requests for code actions and rename are built in (`completion.rs`, with
+`completion`; `definition.rs`); hover cards, code action menus and rename inputs are the app's, built on what
+gpui-base's `lsp` hooks use (`hooks.rs`). Completion is the editor's because a view's key bindings win over the
 app's (`Core::keymap`): while the editor has the focus Up, Down, Enter, Tab and Escape are its own, so only it can
 give them to a list. Typing a word character at a word's end asks the app (`onCompletionRequest`, trigger `typing`,
 the query the word before the caret), as does one of `completionTriggerCharacters` (`character`, an empty query after
@@ -272,7 +273,9 @@ press places it first. `goToDefinition` (F12) asks with trigger `key` at the pri
 before it at a word's end). Answers to `press` and `key` are the app's to act on (`revealPosition`, `setSelections`,
 opening another file). `showCodeActions` (Mod+.) reports `onCodeActionRequest`: the primary selection, start first,
 the caret, and the caret's box (`caretBounds`), where the app opens its menu of the language server's actions, whose
-edits `edit` applies.
+edits `edit` applies. `renameSymbol` (F2) reports `onRenameRequest` for the word at the primary caret, using the same
+word range and caret box: whitespace and punctuation without a word ask nothing. The app shows the input and answers
+with `edit`; a read-only editor asks too, because renaming is the app's decision.
 
 Where the text is in the root view: the editor and its rows' box are measured (`ElementRef::measure`) after their
 layouts and when the gutter changes width, and every pointer event over the rows tells where they are then (its

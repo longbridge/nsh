@@ -38,10 +38,11 @@
 // editor goes to definitions: Mod held over a word asks the app
 // (`onDefinitionRequest`, trigger `hover`), whose answer underlines it
 // (`presentDefinitionLink`, `hideDefinitionLink`); `run("goToDefinition")`
-// asks at the caret (trigger `key`), and `run("showCodeActions")` asks for
-// the code actions at the selection (`onCodeActionRequest`). A seventh
-// editor reports where its text is scrolled, the content's size and the
-// viewport's (`onScroll`), once laid out and as the ref scrolls it
+// asks at the caret (trigger `key`), `run("showCodeActions")` asks for
+// the code actions at the selection (`onCodeActionRequest`), and
+// `run("renameSymbol")` asks to rename its word (`onRenameRequest`), whose
+// answer applies edits. A seventh editor reports where its text is scrolled,
+// the content's size and the viewport's (`onScroll`), once laid out and as the ref scrolls it
 // (`setScrollOffset`).
 import { Text, View, signal } from "nsh";
 import { Editor, type EditorFoldRange, type EditorRef } from "nsh/base";
@@ -64,6 +65,7 @@ export default function BaseEditor() {
   const tagged = signal("none");
   const defined = signal("none");
   const acted = signal("none");
+  const renamed = signal("none");
   const scrolled = signal("none");
   let editor!: EditorRef;
   let grown!: EditorRef;
@@ -322,11 +324,18 @@ export default function BaseEditor() {
               `${e.range.start.column}-${e.range.end.column} ${e.position.column} ${e.bounds ? "placed" : "unplaced"}`,
             )
           }
+          onRenameRequest={e => {
+            renamed.set(
+              `${e.range.start.column}-${e.range.end.column} ${e.position.column} ${e.bounds ? "placed" : "unplaced"}`,
+            );
+            navigator.edit([{ range: e.range, text: "renamed" }]);
+          }}
           style={{ flex: 1 }}
         />
       </View>
       <Text>{() => `Defined: ${defined()}`}</Text>
       <Text>{() => `Acted: ${acted()}`}</Text>
+      <Text>{() => `Renamed: ${renamed()}`}</Text>
       <View testID="hide-link" style={{ height: 20 }} onPress={() => navigator.hideDefinitionLink()} />
       <View
         testID="go-to-definition"
@@ -342,6 +351,14 @@ export default function BaseEditor() {
         onPress={() => {
           navigator.setSelections([{ anchor: { line: 0, column: 11 }, head: { line: 0, column: 5 } }]);
           navigator.run("showCodeActions");
+        }}
+      />
+      <View
+        testID="rename-symbol"
+        style={{ height: 20 }}
+        onPress={() => {
+          navigator.setSelections([{ anchor: { line: 0, column: 7 }, head: { line: 0, column: 7 } }]);
+          navigator.run("renameSymbol");
         }}
       />
       <View style={{ width: 390, height: 100 }}>

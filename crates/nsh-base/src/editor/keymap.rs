@@ -189,6 +189,7 @@ const EDITOR_COMMON: &[EditorBinding] = {
     &[
         run_repeat("f3", FindNext),
         run_repeat("shift+f3", FindPrevious),
+        run("f2", RenameSymbol),
         run("f12", GoToDefinition),
         run("mod+.", ShowCodeActions),
     ]
@@ -297,6 +298,9 @@ mod tests {
         assert_eq!(editor(true, "cmd+g"), Some(EditorCommand::FindNext));
         assert_eq!(editor(false, "cmd+g"), None);
         assert_eq!(editor(false, "f3"), Some(EditorCommand::FindNext));
+        for apple in [true, false] {
+            assert_eq!(editor(apple, "f2"), Some(EditorCommand::RenameSymbol));
+        }
         assert_eq!(editor(true, "cmd+alt+["), Some(EditorCommand::Fold));
         assert_eq!(editor(false, "ctrl+shift+]"), Some(EditorCommand::Unfold));
         assert_eq!(

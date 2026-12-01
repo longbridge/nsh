@@ -3,7 +3,7 @@
 //! released, the pointer leaves it or the text changes; stale answers are
 //! dropped; a Mod-click on the link asks with trigger `press` and keeps the
 //! caret; F12 asks at the caret; Mod+. asks for code actions at the
-//! selection.
+//! selection; F2 asks to rename the word at the caret, also when read-only.
 
 use std::{
     collections::HashMap,
@@ -13,7 +13,8 @@ use std::{
 
 use nsh_base::editor::{
     Editor, EditorApi, EditorCodeActionRequest, EditorCommand, EditorDefinitionRequest,
-    EditorDefinitionTrigger, EditorPosition, EditorRange, EditorSelection, editor,
+    EditorDefinitionTrigger, EditorEdit, EditorPosition, EditorRange, EditorRenameRequest,
+    EditorSelection, editor,
 };
 use nsh_core::{
     Cursor, EventKind, EventPayload, MountItem, MouseEvent, NodeId, PressEvent, Size,
@@ -24,14 +25,17 @@ use nsh_core::{
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
 
-/// The text: `alpha` and `beta` on row 0, `gamma` on row 1.
-const TEXT: &str = "alpha beta\ngamma";
+/// The text: `alpha` and `beta` on row 0, `gamma` on row 1. The second
+/// space and semicolon are not at a word's end, for rename's negative cases.
+const TEXT: &str = "alpha  beta;;\ngamma";
 
 #[derive(Clone, PartialEq, Props)]
 struct HarnessProps {
     /// Hover requests are answered at once with their word (else by the
     /// buttons).
     answer: bool,
+    /// The editor's `readOnly`.
+    read_only: bool,
 }
 
 fn position(p: EditorPosition) -> String {
@@ -52,6 +56,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let first_range = signal(EditorRange::default());
     let last_range = signal(EditorRange::default());
     let actions = signal(String::from("-"));
+    let renames = signal(0u32);
+    let rename = signal(String::from("-"));
+    let value = signal(String::from(TEXT));
     let selections = signal(String::from("-"));
     let ed = component_ref::<Editor>();
     let api = move |f: &dyn Fn(&EditorApi)| {
@@ -60,6 +67,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         }
     };
     let answer = props.answer;
+    let read_only = props.read_only;
     let button = move |id: &str, f: Box<dyn Fn(&EditorApi)>| {
         view()
             .test_id(id)
@@ -69,6 +77,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     };
     let el = editor()
         .default_value(TEXT)
+        .read_only(read_only)
         .folding(false)
         .on_definition_request(move |e: &EditorDefinitionRequest| {
             requests.update(|n| *n += 1);
@@ -110,6 +119,22 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 }
             ))
         })
+        .on_rename_request(move |e: &EditorRenameRequest| {
+            renames.update(|n| *n += 1);
+            rename.set(format!(
+                "{} at {} {}",
+                range(e.range),
+                position(e.position),
+                if e.bounds.is_some() {
+                    "placed"
+                } else {
+                    "unplaced"
+                }
+            ));
+        })
+        .on_change(move |change: &SharedString| {
+            value.set(change.to_string());
+        })
         .on_selection_change(move |s: &Vec<EditorSelection>| {
             let text: Vec<String> = s
                 .iter()
@@ -124,6 +149,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Definitions {}", requests.get())))
         .child(text(move || format!("Definition {}", last.get())))
         .child(text(move || format!("Actions {}", actions.get())))
+        .child(text(move || format!("Renames {}", renames.get())))
+        .child(text(move || format!("Rename {}", rename.get())))
+        .child(text(move || format!("Value {}", value.get())))
         .child(text(move || format!("Selections {}", selections.get())))
         .child(
             view()
@@ -151,6 +179,25 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
                 .child(button(
                     "actions",
                     Box::new(|a| a.run(EditorCommand::ShowCodeActions)),
+                ))
+                .child(button(
+                    "rename",
+                    Box::new(|a| a.run(EditorCommand::RenameSymbol)),
+                ))
+                .child(button(
+                    "answer-rename",
+                    Box::new(|a| {
+                        let at = |start, end| {
+                            EditorRange::new(
+                                EditorPosition::new(0, start),
+                                EditorPosition::new(0, end),
+                            )
+                        };
+                        a.edit(vec![
+                            EditorEdit::new(at(0, 5), "omega"),
+                            EditorEdit::new(at(7, 11), "delta"),
+                        ]);
+                    }),
                 )),
         )
 }
@@ -179,10 +226,14 @@ impl Cursors {
     }
 }
 
-/// The harness of `props` on a Linux desktop's headless surface (`mod` is
-/// Control), shown, with the cursors it sets followed.
+/// The harness on a Linux desktop's headless surface (`mod` is Control),
+/// shown, with the cursors it sets followed.
 fn start(answer: bool) -> (Headless, Cursors) {
-    let props = HarnessProps { answer };
+    start_with(answer, false)
+}
+
+fn start_with(answer: bool, read_only: bool) -> (Headless, Cursors) {
+    let props = HarnessProps { answer, read_only };
     let mut config = EngineConfig {
         viewport: Size::new(px(800.0), px(900.0)),
         ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
@@ -230,7 +281,7 @@ fn modifiers(ctrl: bool) -> Modifiers {
 /// The view of the rows (what the mouse hovers and presses).
 fn rows(app: &Headless) -> NodeId {
     app.screen()
-        .press_target("text:alpha beta")
+        .press_target("text:alpha  beta;;")
         .unwrap()
         .expect("the rows show")
 }
@@ -298,13 +349,13 @@ fn the_link_follows_the_pointer_and_goes_when_it_leaves() {
     hands(&mut app, &cursors, 1);
     // Another word: asked about at once.
     hover(&mut app, 1.0, 25.0, true);
-    see(&mut app, "Definition 2 hover at 11 [1:0-1:5]");
+    see(&mut app, "Definition 2 hover at 14 [1:0-1:5]");
     hands(&mut app, &cursors, 1);
     // Past the line's end there is no word.
     hover(&mut app, 500.0, 25.0, true);
     hands(&mut app, &cursors, 0);
     hover(&mut app, 1.0, 25.0, true);
-    see(&mut app, "Definition 3 hover at 11 [1:0-1:5]");
+    see(&mut app, "Definition 3 hover at 14 [1:0-1:5]");
     hands(&mut app, &cursors, 1);
     // The mouse leaves the rows.
     let rows = rows(&app);
@@ -323,7 +374,7 @@ fn stale_answers_are_dropped_and_an_edit_hides_the_link() {
     hover(&mut app, 1.0, 5.0, true);
     see(&mut app, "Definition 1 hover at 0 [0:0-0:5]");
     hover(&mut app, 1.0, 25.0, true);
-    see(&mut app, "Definition 2 hover at 11 [1:0-1:5]");
+    see(&mut app, "Definition 2 hover at 14 [1:0-1:5]");
     // The answer to the first request comes after the second was made.
     app.press("id:present-first").unwrap();
     settle(&mut app);
@@ -339,7 +390,7 @@ fn stale_answers_are_dropped_and_an_edit_hides_the_link() {
     // Asked again, answered, then the text changes.
     hover(&mut app, 500.0, 25.0, true);
     hover(&mut app, 1.0, 25.0, true);
-    see(&mut app, "Definition 3 hover at 11 [1:0-1:5]");
+    see(&mut app, "Definition 3 hover at 14 [1:0-1:5]");
     app.press("id:present-last").unwrap();
     hands(&mut app, &cursors, 1);
     app.type_text("id:editor", "x").unwrap();
@@ -366,7 +417,7 @@ fn a_mod_click_on_the_link_asks_and_keeps_the_caret() {
     hands(&mut app, &cursors, 0);
     click(&mut app, 1.0, 25.0, true);
     see(&mut app, "Selections 1:0>1:0");
-    see(&mut app, "Definition 3 press at 11 [1:0-1:5]");
+    see(&mut app, "Definition 3 press at 14 [1:0-1:5]");
     // A click without Mod asks nothing.
     click(&mut app, 1.0, 5.0, false);
     see(&mut app, "Selections 0:0>0:0");
@@ -403,4 +454,65 @@ fn mod_period_asks_for_code_actions_at_the_selection() {
     see(&mut app, "Selections 1:5>1:0");
     app.press("id:actions").unwrap();
     see(&mut app, "Actions 1:0-1:5 at 1:0 placed");
+}
+
+#[test]
+fn f2_asks_once_to_rename_the_word_at_the_caret() {
+    let (mut app, _) = start(true);
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("f2").unwrap();
+    see(&mut app, "Rename 0:0-0:5 at 0:0 placed");
+    settle(&mut app);
+    assert!(app.shows("Renames 1"));
+}
+
+#[test]
+fn f2_on_whitespace_or_punctuation_asks_nothing() {
+    let (mut app, _) = start(true);
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("ctrl+right").unwrap();
+    app.press_key("right").unwrap();
+    see(&mut app, "Selections 0:6>0:6");
+    app.press_key("f2").unwrap();
+    settle(&mut app);
+    assert!(app.shows("Renames 0"));
+    app.press_key("ctrl+right").unwrap();
+    app.press_key("right").unwrap();
+    see(&mut app, "Selections 0:12>0:12");
+    app.press_key("f2").unwrap();
+    settle(&mut app);
+    assert!(app.shows("Renames 0"));
+}
+
+#[test]
+fn the_rename_command_does_what_f2_does() {
+    let (mut app, _) = start(true);
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("ctrl+right").unwrap();
+    app.press_key("f2").unwrap();
+    see(&mut app, "Rename 0:0-0:5 at 0:5 placed");
+    app.press("id:rename").unwrap();
+    see(&mut app, "Renames 2");
+    assert!(app.shows("Rename 0:0-0:5 at 0:5 placed"));
+}
+
+#[test]
+fn a_read_only_editor_still_asks_the_app_to_rename() {
+    let (mut app, _) = start_with(true, true);
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("f2").unwrap();
+    see(&mut app, "Rename 0:0-0:5 at 0:0 placed");
+}
+
+#[test]
+fn a_rename_answer_replaces_every_range_in_one_undo_step() {
+    let (mut app, _) = start(true);
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("f2").unwrap();
+    see(&mut app, "Renames 1");
+    app.press("id:answer-rename").unwrap();
+    see(&mut app, "Value omega  delta;;\ngamma");
+    app.type_text("id:editor", "").unwrap();
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &format!("Value {TEXT}"));
 }

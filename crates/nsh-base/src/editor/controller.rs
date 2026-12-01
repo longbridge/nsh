@@ -765,6 +765,10 @@ impl Ed {
                 self.show_code_actions();
                 None
             }
+            E::RenameSymbol => {
+                self.rename_symbol();
+                None
+            }
         };
         if let Some(command) = command {
             self.run(command);

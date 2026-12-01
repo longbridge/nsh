@@ -200,6 +200,7 @@ elsewhere (`keymap`'s keystrokes).
 | `cmd+g` / `cmd+shift+g`, `f3` / `shift+f3` | `f3` / `shift+f3` | Find the next / previous match |
 | `cmd+e` | | Find the selection (`onFindWithSelection`) |
 | `cmd+alt+[` / `cmd+alt+]` | `ctrl+shift+[` / `ctrl+shift+]` | Fold / unfold the caret's line |
+| `f2` | `f2` | Rename the symbol at the caret (`onRenameRequest`) |
 | `f12` | `f12` | Go to the definition at the caret (`onDefinitionRequest`) |
 | `cmd+.` | `ctrl+.` | Code actions at the selection (`onCodeActionRequest`) |
 | `cmd+c` / `cmd+x` / `cmd+v` | `ctrl+c` / `ctrl+x` / `ctrl+v` | Copy / cut / paste |
@@ -686,6 +687,11 @@ editors:
   primary selection (start first), the caret and its box. The app asks its language server for actions, shows its
   menu at `bounds.pageBounds` (a [`Menu`](./menu.md) or an `Overlay`), and applies the chosen one's edits with
   `edit(edits)`.
+- F2 (`renameSymbol`, `run("renameSymbol")`) reports `onRenameRequest({ range, position, bounds })`: the word at the
+  primary caret (the word before it at a word's end), the caret and its box. Whitespace and punctuation without a word
+  report nothing. The app shows its own input at `bounds.pageBounds` and asks its language server for the rename. It
+  applies the returned edits with `edit(edits)`. The editor shows no input itself. Read-only editors also report the
+  request. The app decides whether and how to rename.
 
 ```tsx
 let editor!: EditorRef;
@@ -705,6 +711,12 @@ let editor!: EditorRef;
     const actions = await server.codeActions(e.range);
     const picked = await choose(actions, e.bounds?.pageBounds);
     if (picked) editor.edit(picked.edits);
+  }}
+  onRenameRequest={(e) => {
+    renameInput(e.range, e.bounds?.pageBounds, async (newName) => {
+      const edits = await server.rename(e.position, newName);
+      editor.edit(edits);
+    });
   }}
   class="flex-1"
 />
@@ -850,6 +862,7 @@ let editor!: EditorRef;
 | `showCompletions` | Ask for completions at the caret ([Completion](#completion)). |
 | `goToDefinition` | Ask for the definition of the word at the caret (`onDefinitionRequest`, trigger `"key"`). |
 | `showCodeActions` | Ask for the code actions at the selection (`onCodeActionRequest`). |
+| `renameSymbol` | Ask to rename the symbol at the caret (`onRenameRequest`), also when read-only. |
 
 ## Styling the parts
 
@@ -981,6 +994,7 @@ with the user's text size (`fontScale()`), and the rows grow with it.
 | `onInlineCompletionRequest` | `.on_inline_completion_request(\|event: &EditorInlineCompletionRequest\| ..)` | Typing paused: `{ id, offset, position }`, for an inline completion. |
 | `onDefinitionRequest` | `.on_definition_request(\|event: &EditorDefinitionRequest\| ..)` | The editor asks for a definition: `{ id, position, offset, range, trigger }` ([Go to definition](#go-to-definition-and-code-actions)). |
 | `onCodeActionRequest` | `.on_code_action_request(\|event: &EditorCodeActionRequest\| ..)` | The user asked for code actions: `{ range, position, bounds? }`. |
+| `onRenameRequest` | `.on_rename_request(\|event: &EditorRenameRequest\| ..)` | The user asked to rename the symbol at the caret: `{ range, position, bounds? }`. Answer with `edit(edits)`. |
 | `onScroll` | `.on_scroll(\|e: &EditorEvent\| ..)` | The text scrolled, or it or the viewport changed size: `{ offset, contentSize, size }`, as a `Scroll`'s (`EditorEvent::Scroll(offset, content_size, size)` in Rust). It fires once the editor is laid out and again when one of them changes ([Size and scrolling](#size-and-scrolling)). |
 
 ## Accessibility

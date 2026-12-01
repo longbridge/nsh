@@ -1,7 +1,8 @@
-//! Go to definition and code actions, built into the editor in the shape
-//! of completion: the editor asks the app (`onDefinitionRequest`,
-//! `onCodeActionRequest`) and the app answers later through the ref
-//! (`presentDefinitionLink`), so the main thread never waits for JS.
+//! Go to definition, code actions and rename, built into the editor in the
+//! shape of completion: the editor asks the app (`onDefinitionRequest`,
+//! `onCodeActionRequest`, `onRenameRequest`) and the app answers later
+//! through the ref (`presentDefinitionLink`, `edit`), so the main thread
+//! never waits for JS.
 //!
 //! With Mod held (Command on Apple platforms, Control elsewhere) the word
 //! under the pointer is asked about at once (trigger `hover`); the app's
@@ -16,6 +17,9 @@
 //! `showCodeActions` (Mod+.) reports the primary selection and the
 //! caret's box (`onCodeActionRequest`): the app asks its language server
 //! and shows its own menu there, then applies what is picked with `edit`.
+//! `renameSymbol` (F2) reports the word at the primary caret and the same
+//! box (`onRenameRequest`): the app shows its own rename input there and
+//! applies the language server's edits with `edit`.
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -77,6 +81,23 @@ pub struct EditorCodeActionRequest {
     pub position: EditorPosition,
     /// The caret's box, in the editor and in the root view: where the
     /// menu opens (absent before the editor is laid out).
+    #[prop(skip_none)]
+    pub bounds: Option<EditorBounds>,
+}
+
+/// An editor asks to rename the symbol at its primary caret
+/// (`onRenameRequest`, `renameSymbol`, F2): what to ask a language server
+/// (`textDocument/rename`) and where to show the app's input. A read-only
+/// editor asks too: whether and how to rename is the app's decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct EditorRenameRequest {
+    /// The word at the primary caret (the word before it at a word's end).
+    pub range: EditorRange,
+    /// The primary caret.
+    pub position: EditorPosition,
+    /// The caret's box, in the editor and in the root view: where the
+    /// input opens (absent before the editor is laid out).
     #[prop(skip_none)]
     pub bounds: Option<EditorBounds>,
 }
@@ -311,6 +332,29 @@ impl Ed {
             bounds: self.caret_bounds(),
         };
         self.cx.emit(EditorEvent::CodeActionRequest(event));
+    }
+
+    /// `renameSymbol`: asks to rename the word at the primary caret, the
+    /// word before it at a word's end. Blanks and punctuation ask nothing.
+    pub(crate) fn rename_symbol(&self) {
+        let (range, position) = {
+            let st = self.st.borrow();
+            let head = st.primary_head();
+            let word = movement::word_range(&st.buffer, head, st.language.word_chars);
+            if !is_symbol(&st, &word) {
+                return;
+            }
+            (
+                EditorRange::new(st.position(word.start), st.position(word.end)),
+                st.position(head),
+            )
+        };
+        let event = EditorRenameRequest {
+            range,
+            position,
+            bounds: self.caret_bounds(),
+        };
+        self.cx.emit(EditorEvent::RenameRequest(event));
     }
 }
 
