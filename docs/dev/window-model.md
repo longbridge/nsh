@@ -336,7 +336,10 @@ open windows if it wants session restoration.
 ### macOS
 
 - `Menu.setApplicationMenu(items)` sets the system menu bar. It belongs to the
-  app host, not to a window.
+  app host, not to a window. Every platform completes it with its standard
+  menus (`MenuItem::with_standard_menus`): the app, Edit and Window menus on
+  macOS, Edit and Exit on Windows and Linux; GPUI embeds into a host app's
+  menu and does not.
 - The first submenu containing a window role becomes the Window menu; macOS
   appends the open windows by title (the registry keeps titles current).
 - Window roles run through the responder chain: Close, Minimize and Zoom act on

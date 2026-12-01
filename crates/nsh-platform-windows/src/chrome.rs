@@ -172,7 +172,10 @@ pub(crate) struct Chrome {
     /// platform's own menus and the role items with no label of their own
     /// show them.
     pub(crate) labels: RefCell<MenuLabels>,
-    /// The application menu.
+    /// The application menu as the app set it.
+    app_menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The application menu shown: the app's, completed with the standard
+    /// menus ([`MenuItem::with_standard_menus`]) in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
@@ -453,7 +456,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            *c.app_menu.borrow_mut() = menu.clone();
+            complete_menu(surface);
             show_menu_bar(surface);
         }
         // The Win32 menu bar always shows.
@@ -461,6 +465,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         // The edit menus read them as they open, the menu bars now.
         DesktopCommand::SetMenuLabels(labels) => {
             c.labels.replace((**labels).clone());
+            complete_menu(surface);
             show_menu_bar(surface);
         }
         DesktopCommand::PopupMenu { items, at } => {
@@ -2323,6 +2328,18 @@ fn show_menu_bar(surface: &Surface) {
     for hwnd in windows {
         update_bar(surface, hwnd);
     }
+}
+
+/// Makes the application menu shown from the app's: completed with the
+/// standard Edit menu and Exit item in the current labels.
+fn complete_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    let shown = c
+        .app_menu
+        .borrow()
+        .as_ref()
+        .map(|items| MenuItem::with_standard_menus(items, false, &c.labels.borrow()).into());
+    *c.menu.borrow_mut() = shown;
 }
 
 /// Gives window `hwnd` the application menu as its menu bar, made anew, or

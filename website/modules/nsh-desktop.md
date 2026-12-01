@@ -932,6 +932,10 @@ In Rust, `set_application_menu(items)` takes a `Vec<MenuItem>` (`None` restores 
 
 Call `setApplicationMenu` again to change the menu. Inside an `effect` it follows the signals it reads: a check mark or a disabled state that depends on app state stays current.
 
+### Standard menus
+
+Every application menu gets the platform's standard menus, so an app lists only its own: on macOS, the app menu (About, Hide, Hide Others, Show All, Quit) first, an Edit menu after the app's first menu, and a Window menu (Minimize, Zoom, Full Screen, Close) last; on Windows and Linux, the Edit menu after the first menu and Exit at the end of the first menu. The edit roles pass Undo, Redo, Cut, Copy, Paste and Select All to the focused text field, and the platform labels the added items in the app's language. A menu that already has the part keeps its own: an edit role anywhere keeps NSH's Edit menu out, About or Hide in the first menu makes it the app menu, a window role makes a Window menu. On macOS, a `quit` role in another menu (a cross-platform File menu's Exit) moves to the app menu. Without `setApplicationMenu`, macOS shows the standard bar and Windows and Linux show none.
+
 ### Menu items
 
 ```ts
@@ -1003,30 +1007,20 @@ On the GPUI backend, a native component with the keyboard focus sees each key fi
 
 ```tsx tabs
 import { effect, signal } from "nsh";
-import { platform } from "nsh";
 import { Menu } from "nsh/desktop";
 
-const mac = platform.os === "macos";
 const wrap = signal(true);
 
+// The app's own menus only: NSH adds the app menu, Edit and Window on
+// macOS, and Edit and Exit on Windows and Linux.
 effect(() => {
   Menu.setApplicationMenu([
-    mac && {
-      label: "My App",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }],
-    },
     {
       label: "File",
       submenu: [
         { label: "New", shortcut: "mod+n", onSelect: () => createDocument() },
         { label: "Open…", shortcut: "mod+o", onSelect: () => openDocument() },
-        !mac && { type: "separator" },
-        !mac && { role: "quit", label: "Exit" },
       ],
-    },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }],
     },
     {
       label: "View",
@@ -1043,50 +1037,25 @@ effect(() => {
 use nsh_core::{
     desktop::MenuRole,
     element::desktop::{MenuItem, set_application_menu},
-    platform::Os,
     prelude::*,
 };
 
 #[component]
 fn AppMenu() -> impl IntoElement {
-    let mac = os() == Os::MacOs;
     let wrap = signal(true);
     effect(move || {
-        let mut menus = Vec::new();
-        if mac {
-            menus.push(MenuItem::submenu("My App", [
-                MenuItem::role(MenuRole::About),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Hide),
-                MenuItem::role(MenuRole::HideOthers),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ]));
-        }
-        let mut file = vec![
-            MenuItem::new("New").shortcut("mod+n").on_select(create_document),
-            MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
-        ];
-        if !mac {
-            file.push(MenuItem::separator());
-            file.push(MenuItem::role(MenuRole::Quit).label("Exit"));
-        }
-        menus.push(MenuItem::submenu("File", file));
-        menus.push(MenuItem::submenu("Edit", [
-            MenuItem::role(MenuRole::Undo),
-            MenuItem::role(MenuRole::Redo),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Cut),
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        ]));
-        menus.push(MenuItem::submenu("View", [
-            MenuItem::new("Word Wrap")
-                .checked(wrap.get())
-                .on_select(move || wrap.update(|w| *w = !*w)),
-            MenuItem::role(MenuRole::ToggleFullScreen),
-        ]));
-        set_application_menu(menus);
+        set_application_menu(vec![
+            MenuItem::submenu("File", [
+                MenuItem::new("New").shortcut("mod+n").on_select(create_document),
+                MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
+            ]),
+            MenuItem::submenu("View", [
+                MenuItem::new("Word Wrap")
+                    .checked(wrap.get())
+                    .on_select(move || wrap.update(|w| *w = !*w)),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ]),
+        ]);
     });
     view()
 }

@@ -180,7 +180,10 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            // Completed with the standard Edit menu and Quit item.
+            *c.menu.borrow_mut() = menu.as_ref().map(|items| {
+                MenuItem::with_standard_menus(items, false, &Default::default()).into()
+            });
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }

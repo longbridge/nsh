@@ -1083,6 +1083,185 @@ impl MenuItem {
             .or_else(|| first(&|r| r == MenuRole::ToggleFullScreen))
     }
 
+    /// `items` (an application menu's top-level items) completed with the
+    /// platform's standard menus, so every app's menu bar has what the
+    /// platform's users expect without the app building it per platform:
+    ///
+    /// - macOS: the app menu first (About, Hide, Hide Others, Show All,
+    ///   Quit) unless the first menu already holds one of those roles but
+    ///   Quit;
+    ///   then the roles found in the app's other menus (a cross-platform
+    ///   File menu's Quit) move there. A Window menu (Minimize, Zoom, Full
+    ///   Screen, Close) ends the bar unless one exists
+    ///   ([`Self::window_menu`]).
+    /// - Windows and Linux: Quit (Exit) ends the first menu unless the
+    ///   menu has it somewhere.
+    /// - Everywhere: an Edit menu (Undo, Redo, Cut, Copy, Paste, Select
+    ///   All) follows the app's first menu (its File menu) unless the menu
+    ///   holds an editing role, so text fields answer the standard keys
+    ///   and the menu bar lists them.
+    ///
+    /// An empty menu stays empty. The added items are roles (id 0): the
+    /// platform labels them ([`MenuLabels`]) and carries them out.
+    #[doc(hidden)]
+    pub fn with_standard_menus(
+        items: &[MenuItem],
+        mac: bool,
+        labels: &MenuLabels,
+    ) -> Vec<MenuItem> {
+        use MenuRole as R;
+        const APP: &[MenuRole] = &[R::About, R::Hide, R::HideOthers, R::ShowAll, R::Quit];
+        const EDIT: &[MenuRole] = &[R::Undo, R::Redo, R::Cut, R::Copy, R::Paste, R::SelectAll];
+        fn has(items: &[MenuItem], roles: &[MenuRole]) -> bool {
+            items.iter().any(|item| match item {
+                MenuItem::Action(action) => action.role.is_some_and(|r| roles.contains(&r)),
+                MenuItem::Submenu { items, .. } => has(items, roles),
+                MenuItem::Separator => false,
+            })
+        }
+        /// `items` without the actions of `roles`, and without the
+        /// separators left leading, trailing or doubled.
+        fn without(items: &[MenuItem], roles: &[MenuRole]) -> Vec<MenuItem> {
+            let mut out: Vec<MenuItem> = Vec::new();
+            for item in items {
+                match item {
+                    MenuItem::Action(a) if a.role.is_some_and(|r| roles.contains(&r)) => {}
+                    MenuItem::Separator
+                        if matches!(out.last(), None | Some(MenuItem::Separator)) => {}
+                    MenuItem::Submenu {
+                        label,
+                        enabled,
+                        items,
+                        icon,
+                        symbol,
+                        inline,
+                    } => out.push(MenuItem::Submenu {
+                        label: label.clone(),
+                        enabled: *enabled,
+                        items: without(items, roles),
+                        icon: icon.clone(),
+                        symbol: symbol.clone(),
+                        inline: *inline,
+                    }),
+                    other => out.push(other.clone()),
+                }
+            }
+            while matches!(out.last(), Some(MenuItem::Separator)) {
+                out.pop();
+            }
+            out
+        }
+        let role = |role: MenuRole| {
+            MenuItem::Action(MenuAction {
+                id: 0,
+                label: String::new(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role: Some(role),
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+            })
+        };
+        let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
+            label: label.to_owned(),
+            enabled: true,
+            items: roles
+                .iter()
+                .map(|r| r.map_or(MenuItem::Separator, role))
+                .collect(),
+            icon: None,
+            symbol: None,
+            inline: false,
+        };
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut out = items.to_vec();
+        // The index of the app menu (macOS), which the Edit menu follows
+        // with the app's first menu.
+        let mut first = 0;
+        if mac {
+            // Quit alone does not make an app menu: a cross-platform File
+            // menu ends with it.
+            const MAC_ONLY: &[MenuRole] = &[R::About, R::Hide, R::HideOthers, R::ShowAll];
+            let leads = matches!(out.first(), Some(MenuItem::Submenu { items, .. }) if has(items, MAC_ONLY));
+            if !leads {
+                // A menu left empty by the move (a File menu that held
+                // only Quit) goes.
+                out = without(&out, APP)
+                    .into_iter()
+                    .filter(|item| !matches!(item, MenuItem::Submenu { items, inline: false, .. } if items.is_empty()))
+                    .collect();
+                // AppKit titles the first menu with the app's name.
+                out.insert(
+                    0,
+                    menu(
+                        "App",
+                        &[
+                            Some(R::About),
+                            None,
+                            Some(R::Hide),
+                            Some(R::HideOthers),
+                            Some(R::ShowAll),
+                            None,
+                            Some(R::Quit),
+                        ],
+                    ),
+                );
+            }
+            first = 1;
+        } else if !has(&out, &[R::Quit])
+            && let Some(MenuItem::Submenu { items, .. }) = out
+                .iter_mut()
+                .find(|item| matches!(item, MenuItem::Submenu { inline: false, .. }))
+        {
+            if !items.is_empty() {
+                items.push(MenuItem::Separator);
+            }
+            items.push(role(R::Quit));
+        }
+        if !has(&out, EDIT) {
+            let at = if out.len() > first {
+                first + 1
+            } else {
+                out.len()
+            };
+            let edit = labels.edit_menu.as_deref().unwrap_or("Edit");
+            out.insert(
+                at,
+                menu(
+                    edit,
+                    &[
+                        Some(R::Undo),
+                        Some(R::Redo),
+                        None,
+                        Some(R::Cut),
+                        Some(R::Copy),
+                        Some(R::Paste),
+                        Some(R::SelectAll),
+                    ],
+                ),
+            );
+        }
+        if mac && Self::window_menu(&out).is_none() {
+            let window = labels.window_menu.as_deref().unwrap_or("Window");
+            out.push(menu(
+                window,
+                &[
+                    Some(R::Minimize),
+                    Some(R::Zoom),
+                    Some(R::ToggleFullScreen),
+                    None,
+                    Some(R::Close),
+                ],
+            ));
+        }
+        out
+    }
+
     /// Calls `f` with the icon of every item of `items`, submenus' too.
     pub fn each_icon<'a>(items: &'a [MenuItem], f: &mut impl FnMut(&'a ImageSource)) {
         for item in items {
@@ -1324,6 +1503,101 @@ pub(crate) fn title_bar_height(height: Option<Points>) -> Option<Points> {
 
 #[cfg(test)]
 mod tests {
+    /// The bar's menus as (title, roles), a separator as `None`.
+    fn outline(items: &[super::MenuItem]) -> Vec<(String, Vec<Option<super::MenuRole>>)> {
+        use super::MenuItem;
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Submenu { label, items, .. } => Some((
+                    label.clone(),
+                    items
+                        .iter()
+                        .map(|i| match i {
+                            MenuItem::Action(a) => a.role,
+                            _ => None,
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn file_menu() -> Vec<super::MenuItem> {
+        use super::{MenuAction, MenuItem, MenuRole, When};
+        let action = |label: &str, role| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+            })
+        };
+        vec![MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            items: vec![
+                action("New", None),
+                MenuItem::Separator,
+                action("Exit", Some(MenuRole::Quit)),
+            ],
+            icon: None,
+            symbol: None,
+            inline: false,
+        }]
+    }
+
+    #[test]
+    fn macos_completes_the_menu_with_the_app_edit_and_window_menus() {
+        use super::{MenuItem, MenuLabels, MenuRole as R};
+        let out = outline(&MenuItem::with_standard_menus(
+            &file_menu(),
+            true,
+            &MenuLabels::default(),
+        ));
+        let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(titles, ["App", "File", "Edit", "Window"]);
+        assert!(out[0].1.contains(&Some(R::Quit)));
+        // The cross-platform Exit moved to the app menu, with its separator.
+        assert_eq!(out[1].1, [None]);
+        assert!(out[2].1.contains(&Some(R::Copy)));
+        assert!(out[3].1.contains(&Some(R::Minimize)));
+        // Complete already: nothing more.
+        let done = MenuItem::with_standard_menus(&file_menu(), true, &MenuLabels::default());
+        assert_eq!(
+            MenuItem::with_standard_menus(&done, true, &MenuLabels::default()),
+            done
+        );
+    }
+
+    #[test]
+    fn windows_and_linux_add_the_edit_menu_and_exit() {
+        use super::{MenuItem, MenuLabels, MenuRole as R};
+        let labels = MenuLabels {
+            edit_menu: Some("编辑".into()),
+            ..MenuLabels::default()
+        };
+        let out = outline(&MenuItem::with_standard_menus(&file_menu(), false, &labels));
+        let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(titles, ["File", "编辑"]);
+        // The app's own Exit stays, once.
+        assert_eq!(out[0].1.iter().filter(|r| **r == Some(R::Quit)).count(), 1);
+        let mut bare = file_menu();
+        if let MenuItem::Submenu { items, .. } = &mut bare[0] {
+            items.truncate(1);
+        }
+        let out = outline(&MenuItem::with_standard_menus(&bare, false, &labels));
+        assert_eq!(out[0].1.last(), Some(&Some(R::Quit)));
+        assert!(MenuItem::with_standard_menus(&[], false, &labels).is_empty());
+    }
+
     #[test]
     fn the_application_block_reads_the_quit_mode() {
         let read = |json: &str| {

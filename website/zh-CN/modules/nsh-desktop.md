@@ -894,6 +894,10 @@ const Menu: {
 
 再次调用 `setApplicationMenu` 即可修改菜单。放在 `effect` 里时，它会跟随读取的 signal：依赖应用状态的勾选或可用状态始终保持最新。
 
+### 标准菜单
+
+每个应用菜单都会补上平台的标准菜单，应用只需列出自己的菜单：macOS 上，最前面是应用菜单（关于、隐藏、隐藏其他、全部显示、退出），应用第一个菜单之后是编辑菜单，最后是窗口菜单（最小化、缩放、全屏、关闭）；Windows 和 Linux 上，第一个菜单之后是编辑菜单，第一个菜单末尾是退出。编辑角色把撤销、重做、剪切、复制、粘贴和全选交给获得焦点的文本框，补上的菜单项由平台按应用语言显示标签。菜单已有的部分保持不变：任意位置有编辑角色就不再添加编辑菜单，第一个菜单含关于或隐藏就作为应用菜单，有窗口角色就作为窗口菜单。在 macOS 上，其他菜单中的 `quit` 角色（跨平台 File 菜单里的退出）会移到应用菜单。不调用 `setApplicationMenu` 时，macOS 显示标准菜单栏，Windows 和 Linux 不显示菜单栏。
+
 ### 菜单项
 
 ```ts
@@ -965,30 +969,20 @@ Role：
 
 ```tsx tabs
 import { effect, signal } from "nsh";
-import { platform } from "nsh";
 import { Menu } from "nsh/desktop";
 
-const mac = platform.os === "macos";
 const wrap = signal(true);
 
+// The app's own menus only: NSH adds the app menu, Edit and Window on
+// macOS, and Edit and Exit on Windows and Linux.
 effect(() => {
   Menu.setApplicationMenu([
-    mac && {
-      label: "My App",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }],
-    },
     {
       label: "File",
       submenu: [
         { label: "New", shortcut: "mod+n", onSelect: () => createDocument() },
         { label: "Open…", shortcut: "mod+o", onSelect: () => openDocument() },
-        !mac && { type: "separator" },
-        !mac && { role: "quit", label: "Exit" },
       ],
-    },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }],
     },
     {
       label: "View",
@@ -1005,50 +999,25 @@ effect(() => {
 use nsh_core::{
     desktop::MenuRole,
     element::desktop::{MenuItem, set_application_menu},
-    platform::Os,
     prelude::*,
 };
 
 #[component]
 fn AppMenu() -> impl IntoElement {
-    let mac = os() == Os::MacOs;
     let wrap = signal(true);
     effect(move || {
-        let mut menus = Vec::new();
-        if mac {
-            menus.push(MenuItem::submenu("My App", [
-                MenuItem::role(MenuRole::About),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Hide),
-                MenuItem::role(MenuRole::HideOthers),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ]));
-        }
-        let mut file = vec![
-            MenuItem::new("New").shortcut("mod+n").on_select(create_document),
-            MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
-        ];
-        if !mac {
-            file.push(MenuItem::separator());
-            file.push(MenuItem::role(MenuRole::Quit).label("Exit"));
-        }
-        menus.push(MenuItem::submenu("File", file));
-        menus.push(MenuItem::submenu("Edit", [
-            MenuItem::role(MenuRole::Undo),
-            MenuItem::role(MenuRole::Redo),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Cut),
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        ]));
-        menus.push(MenuItem::submenu("View", [
-            MenuItem::new("Word Wrap")
-                .checked(wrap.get())
-                .on_select(move || wrap.update(|w| *w = !*w)),
-            MenuItem::role(MenuRole::ToggleFullScreen),
-        ]));
-        set_application_menu(menus);
+        set_application_menu(vec![
+            MenuItem::submenu("File", [
+                MenuItem::new("New").shortcut("mod+n").on_select(create_document),
+                MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
+            ]),
+            MenuItem::submenu("View", [
+                MenuItem::new("Word Wrap")
+                    .checked(wrap.get())
+                    .on_select(move || wrap.update(|w| *w = !*w)),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ]),
+        ]);
     });
     view()
 }

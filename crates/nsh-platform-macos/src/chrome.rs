@@ -1702,6 +1702,9 @@ fn menu_bar(
     Option<Retained<NSMenu>>,
     Vec<crate::image::Load>,
 ) {
+    // The app's menu, completed with the standard app, Edit and Window
+    // menus the app left out.
+    let items = &MenuItem::with_standard_menus(items, true, &surface.chrome.labels.borrow());
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
     let window_menu = MenuItem::window_menu(items);
