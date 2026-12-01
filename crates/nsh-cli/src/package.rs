@@ -1682,6 +1682,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
     let has_crates = crate::rust_app::current().is_some();
+    // A TSX app's own runner registers only the parts of `nsh/base` its
+    // bundle imports, as a prebuilt runner linked for it has
+    // (`link_macos_runner`): set before `trimmed_runner` writes it.
+    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+        crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+        ));
+    }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
