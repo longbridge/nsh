@@ -41,7 +41,6 @@ const UNDEFINED: JsValue = qjs::JS_UNDEFINED;
 /// Menu items' functions: (id, owned function).
 type Functions = Vec<(u32, JsValue)>;
 
-/// The menus' part of a context's state.
 /// Whose functions an entry of [`Menus::header`] keeps, for one node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Handlers {
@@ -53,6 +52,7 @@ pub(crate) enum Handlers {
     SelectionMenu,
 }
 
+/// The menus' part of a context's state.
 pub(crate) struct Menus {
     /// The application menu's functions (id, owned function).
     app: RefCell<Vec<(u32, JsValue)>>,
