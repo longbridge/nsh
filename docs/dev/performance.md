@@ -135,7 +135,7 @@ commits between the two bases); every mount item is the same:
 1,280,800 for 400 and 1,600 rows before, sixteen times).
 
 RichEditor inline node views kept across edits (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
-`b2da957cb` and from the change, headless `nsh test examples/bench/RichEditorNodeViews.tsx --trace`, six presses of
+`5e4d55ba8` and from the change, headless `nsh test examples/bench/RichEditorNodeViews.tsx --trace`, six presses of
 `id:edit`): a textblock's spans were one `dynamic`, so every edit in the block made all its inline leaves again, and
 each app (JS) node view's element with them, though no tag changed. The spans are now an `each` keyed by a leaf's order
 among the block's leaves and its node (text runs are still made again: they are runs of one native text), and a kept
