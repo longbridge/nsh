@@ -267,6 +267,24 @@ either way (`fading_words_typeset_the_paragraph_only_for_new_words` keeps both).
 each arrival, fading or not: reading the Markdown again and one typesetting of the whole paragraph. Where a
 platform's cost of a fading frame grows with the paragraph, it is its drawing, not the engine.
 
+An edit of Markdown with link or footnote definitions (`text_view/markdown/incremental.rs`, 2026-12-01, Linux
+x86_64, Intel Core Ultra 7 270K Plus, release): a 40 KB document of sections that use `[docs]` and `[^a]`, with both
+definitions at its end, and four characters replaced near its start, middle and end. Before, any replacement in a
+text with definitions read the whole source again; now the reader keeps the source span of every top-level block,
+reads only the blocks around the change together with the document's definitions, and reuses the rest. It still
+reads the whole text when the change touches a definition, a heading's text or the order of footnote references.
+`cargo test --release -p nsh-base --lib bench_edit -- --ignored --nocapture`, mean ms of 30 runs:
+
+| Change | Whole source (before) | Around the change (after) |
+|---|---:|---:|
+| near the start | 7.29 | 0.13 |
+| in the middle | 7.17 | 0.17 |
+| near the end | 7.27 | 0.22 |
+
+The same 40 KB case in `examples/bench/MarkdownDefinitions.tsx` measured 6.7–8.5 ms a commit on macOS (nightly
+b36c783); the parse was most of it. `edits_of_texts_with_definitions` and `edits_parse_around_the_change` keep the
+blocks read in step with the change and the result equal to a whole read.
+
 Out-of-line rare attributes (`core/element/builder.rs`, 2026-11-18, macOS arm64, release `bench_components`
 and `size_of` on the same machine, `main` against the change): `Attrs` keeps its common
 fields inline and boxes eighteen rare ones (`src`, `drawing`, `element_ref`, `animated`, `bound`, `inset_*`,
