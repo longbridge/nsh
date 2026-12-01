@@ -154,15 +154,14 @@ component's own props and events as `[props] <Component>.<name>`, `[events] <Com
 `ios.<name>`, ...). Commit the record in `nsh-compat` and open a pull request there; once it is merged, the release
 is frozen. The first release recorded starts the contract.
 
-Before the first record, two things land in NSH:
+Before the first record, the target lands in NSH:
 
-- **Stability.** An item is stable or experimental, marked where it is declared (the export's spec, `#[prop]`,
-  `style_keys!`, a component's derives); declarations say `@experimental`, the bundler warns when an app uses one and
-  `nsh publish` refuses it unless the app opts in, binding the package to the runtime it was built for. A release
-  freezes only stable items, and only they must be covered.
 - **The target.** The compiler emits the release an app was built for into its bundle (a `target` call of `nsh:rt`),
   the runtime keeps it per VM, and a behavior change applies to apps built for the release that makes it, so rule 4
   no longer forces every change behind an opt-in. A bundle without it is the first compatible release's.
+
+There is no experimental marking: the first release recorded (0.9.0) freezes its whole surface, and every part of it
+must be covered. An API lands only once its shape is ready to freeze.
 
 ### A claim is verified
 
