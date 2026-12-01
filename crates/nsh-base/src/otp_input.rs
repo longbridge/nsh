@@ -483,9 +483,13 @@ pub fn OtpInput(props: OtpInputProps, cx: Scope<OtpInputEvent>) -> impl IntoElem
                 .on_change(move |text: &str| changed(text))
                 .on_selection_change(move |selection: &Selection| {
                     // The caret stays at the end: nothing is edited in the
-                    // middle.
+                    // middle. A caret past the end is at the end of an
+                    // edit not reported yet (AppKit tells of the caret
+                    // before the text): taking it back would put the next
+                    // key before this one.
                     let end = utf16_len(&field.get_untracked());
-                    if (selection.start, selection.end) != (end, end) {
+                    let ahead = selection.start == selection.end && selection.start > end;
+                    if !ahead && (selection.start, selection.end) != (end, end) {
                         field_ref.set_selection(end, end);
                     }
                 })
