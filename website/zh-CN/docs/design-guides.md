@@ -580,7 +580,7 @@ fn form_actions(cancel: impl Fn() + 'static, create: impl Fn() + 'static) -> imp
 - **状态是每个变体的 token。** 每个变体（default、primary、secondary、danger、ghost、outline）在主题中都有常态、hover 和按下颜色（`primary`、`primary-hover`、`primary-active`）；着色和 ghost 变体使用同一色相的递增强度，静止约 10%、hover 20%、按下 40%。选中的按钮与菜单打开中的按钮共用一种样式。禁用时没有 hover 和按下反馈；加载时控件略微变暗并保持尺寸。
 - **组合控件读作一个整体。** 分体按钮或分段组中，hover 其中一部分时其他部分以一半强度显示 hover；只有外侧的角是圆的。
 - **一种弹层界面。** Popover、菜单、select、combobox 和日期选择器共享一种样式：popover 背景、ring 加阴影的边缘、主题圆角。新的锚定界面复用它。
-- **焦点环画在边框外。** 焦点环绘制在控件外侧（圆角为控件圆角加环宽），半透明背景保持完整；祖先会裁切时给它留出空间。
+- **焦点环画在边框外。** 焦点环绘制在控件外侧（圆角为控件圆角加环宽），半透明背景保持完整；祖先会裁切时给它留出空间（会被裁掉的焦点环由 NSH 改画在控件内侧，但不如外侧醒目）。
 - **输入框与列表共享 padding。** 文本输入框、select 以及它们展开的列表在同一尺寸下使用相同的水平 padding，让输入框和下拉列表中的文字从同一条线开始。
 
 ## 交互状态
