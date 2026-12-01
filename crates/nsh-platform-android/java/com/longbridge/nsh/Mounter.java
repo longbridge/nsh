@@ -1719,6 +1719,15 @@ final class Mounter {
         v.setRotationX(d.rotateX);
         v.setRotationY(back * d.rotateY);
         setPerspective(v, d.perspective);
+        // A sticky cell's translation is where its scroll view pins it: pin it
+        // again over the style's. The first batch sets a cell's style after
+        // its sticky range, and a later style change (a header that changes
+        // its color while pinned) would put it back in the flow until the
+        // next scroll.
+        if (!stickyHosts.isEmpty() && v instanceof Node) {
+            ScrollBox host = stickyHosts.get(((Node) v).nodeId());
+            if (host != null) host.pinSticky();
+        }
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
