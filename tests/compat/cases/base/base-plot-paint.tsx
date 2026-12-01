@@ -4,9 +4,11 @@
 // `y`, `curve`), colored by its rows' category through the plot's
 // `colorScale` (`color`); an `Area` of its own rows (`data`, `x`, `y1`,
 // `curve`, `color`); an `Arc` between its own angles and radii
-// (`startAngle`, `endAngle`, `innerRadius`, `outerRadius`).
+// (`startAngle`, `endAngle`, `innerRadius`, `outerRadius`); a `Bar` with
+// rounded corners (`cornerRadii`) filled by `backgroundStyle`; a `Pie`
+// slice colored through the colorScale (`color`) and inset by `padAngle`.
 import { View } from "nsh";
-import { Arc, Area, Line, Plot } from "nsh/base/plot";
+import { Arc, Area, Bar, Line, Pie, Plot } from "nsh/base/plot";
 
 type P = { a: number; b: number; k: string };
 const ROWS: P[] = [
@@ -30,6 +32,23 @@ function App() {
       </Plot>
       <Plot data={[{ v: 1 }]} interactive={false} style={{ width: 100, height: 100 }}>
         <Arc testID="paint-arc" startAngle={0} endAngle={Math.PI / 2} innerRadius={10} outerRadius={40} />
+      </Plot>
+      <Plot
+        data={[{ k: "p", v: 4 }, { k: "q", v: 6 }]}
+        xScale={{ type: "band", domain: ["p", "q"] }}
+        yScale={{ type: "linear", domain: [0, 10] }}
+        interactive={false}
+        style={{ width: 100, height: 100 }}
+      >
+        <Bar testID="paint-bar" x="k" value="v" cornerRadii={3} backgroundStyle={{ backgroundColor: "#00ffff" }} />
+      </Plot>
+      <Plot
+        data={[{ k: "hot", v: 1 }, { k: "cold", v: 1 }]}
+        colorScale={{ type: "ordinal", domain: ["hot", "cold"], range: ["#ff0000", "#0000ff"] }}
+        interactive={false}
+        style={{ width: 100, height: 100 }}
+      >
+        <Pie testID="paint-pie" value="v" color="k" padAngle={0.2} />
       </Plot>
     </View>
   );
