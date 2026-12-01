@@ -1751,3 +1751,36 @@ either way; paint and frame times are what it resolves.
 Every process runs in its own group and is killed with its descendants (SIGTERM, then SIGKILL) after each sample;
 timeouts, exits and leaked processes stay in the samples and the summary counts them apart. Tests:
 `python3 examples/gallery/tools/bench_test.py`. Compare optimizations with alternating A/B runs on the same machine.
+
+## macOS runtime size
+
+`nsh-macos-app`, stripped (`strip -o`), arm64. Measured on a Mac mini with the repo's release profile (fat LTO, one
+codegen unit) against `bcb84f154`, so before and after differ only by the change; the shipped runner is built
+differently (below). "Code" is `__text`, attributed by crate from `nm -n` sizes and `c++filt` (Rust v0 names).
+
+| Build | Before | After | Change | Code before → after |
+| --- | --- | --- | --- | --- |
+| Default features | 44.86 MB | 43.50 MB | −1.35 MB (−3.0%) | 32.78 → 31.48 MB |
+| `--no-default-features --features js,svg` | 25.38 MB | 24.59 MB | −0.79 MB (−3.1%) | 19.40 → 18.63 MB |
+
+Where the code went: `nsh_base` −553 KB and `nsh_core` −180 KB (one copy each of `Owner::run`, `create_root`,
+`batch` and `untracked` instead of one per closure); `naga` −206 KB, `usvg` −91 KB, `rustls` −79 KB, `tiny_skia`
+−42 KB and the image decoders −68 KB (`opt-level = "s"`); `curve25519_dalek` and its siblings exist once
+(ed25519-dalek 3 only).
+
+What is left, by crate, with default features: `nsh_core` 7.2 MB (`element` 4.5 MB: closures made per component and
+inlined into their reactive wrappers, `reactive::erased` ×1496 and `Compute::run` ×1084 about 1 MB each), `nsh_base`
+5.6 MB (`rich_editor` 1.8 MB, `editor` 0.7 MB, `text_view` 0.5 MB, `plot` 0.4 MB), `core`/`alloc`/`std`/`hashbrown`
+4.3 MB, the JS engine and its standard library 2.9 MB, `naga` and `wgpu` 1.6 MB. Outside `__text`: `__eh_frame`
+2.9 MB and `__gcc_except_tab` 1.5 MB (unwinding is kept: the JS bridge catches panics), `__const` 4.4 MB.
+
+The shipped runner differs from these builds: `cargo xtask dist` builds it without LTO and with 16 codegen units, so
+`nsh package` can link it again from its link kit with only what an app imports (#1644). The nightly `b36c783` runner
+is 53.72 MB (`__text` 37.5 MB, `__eh_frame` 4.8 MB): the fat-LTO build of a nearby commit (`bcb84f154`, above) is 8.9 MB smaller, but
+leaves no per-crate objects for the kit.
+
+`examples/counter`, packaged by the nightly `b36c783` CLI (`nsh package --target macos`, built from source with the
+features the app imports, no link kit installed): 31.05 MB stripped, `__text` 22.2 MB. The editor, plots, shaders and
+math are gone; `nsh_core` (5.7 MB), `nsh_base` (2.1 MB), the JS engine (2.4 MB) and fonts/shaping/SVG stay, and so do
+`html5ever` (0.14 MB) and `markdown` (0.17 MB), although `TextView` itself is not linked: they are not optional
+dependencies of `nsh-base`, and a path outside the gated parts still reaches them (not traced yet).
