@@ -2866,7 +2866,7 @@ impl ShownRuns {
     fn show(&self, from: usize) {
         let run = self.run(from);
         self.owner.run(|| {
-            let _ = request_animation_frame(move |_| run.set(true));
+            request_animation_frame(move |_| run.set(true));
         });
     }
 }
