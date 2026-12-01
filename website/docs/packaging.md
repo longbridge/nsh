@@ -215,6 +215,12 @@ yourself, for example `--abi arm64-v8a` for 64-bit phones only, the smallest APK
 nsh package --target android --abi arm64-v8a
 ```
 
+Each ABI carries its own copy of the native runtime, so an APK with two is about twice the size of one. The APK
+compresses its native libraries, which Android extracts when it installs the app: a download about the size of a
+desktop app's zipped package for each ABI. An app on Google Play goes up as an App Bundle (`--format aab`), which
+keeps them uncompressed: Google Play compresses the download itself and builds each device an APK of its own ABI
+alone.
+
 ### Signing for release
 
 Without `--keystore`, the APK is signed with the standard debug key (`~/.android/debug.keystore`, created if missing),
@@ -302,7 +308,7 @@ repositories with what it depends on (`nsh-maven add com.google.firebase:firebas
 files into the app and lists them here; with `--crate` it lists them in an nshm crate's `Cargo.toml`.
 
 An Android library (`.aar`) brings more than its classes, which go the jars' way: its native libraries
-(`jni/<abi>/*.so`) go in for the ABIs the package has, stored uncompressed like NSH's own; its assets join the app's
+(`jni/<abi>/*.so`) go in for the ABIs the package has, stored like NSH's own; its assets join the app's
 own; its resources (`res/`) join the package's, and its code reads them through its `R` class as it was built to; and
 its manifest's permissions, features, `<queries>` and components join the app's manifest, its relative class
 names (`.PushService`) completed with its package and `${applicationId}` filled in with the app's. Components that
@@ -1370,7 +1376,7 @@ assets it imports, next to the prebuilt runtime:
 | Target | Runtime | A TSX app |
 |---|---|---|
 | iOS | the `nsh-ios-app` executable | `<Name>.app/nsh/bundle.nshc`, `nsh/assets/…` |
-| Android | `classes.dex`, `lib/<abi>/libnsh.so` (without symbols, stored uncompressed, 16 KB aligned) | `assets/nsh/bundle.nshc`, `assets/nsh/assets/…` |
+| Android | `classes.dex`, `lib/<abi>/libnsh.so` (without symbols; compressed in an APK, stored and 16 KB aligned in an App Bundle) | `assets/nsh/bundle.nshc`, `assets/nsh/assets/…` |
 | macOS | the `nsh-macos-app` executable, renamed `<Name>` | `<Name>.app/Contents/Resources/nsh/bundle.nshc`, `nsh/assets/…` |
 | Linux | the `nsh-linux-app` executable, renamed `<Name>` | `<Name>/nsh/bundle.nshc`, `nsh/assets/…` |
 | Windows | the `nsh-windows-app.exe` executable, renamed `<Name>.exe` | `<Name>\nsh\bundle.nshc`, `nsh\assets\…` |

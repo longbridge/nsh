@@ -604,6 +604,21 @@ pub fn specs() -> Vec<Arc<ComponentSpec>> {
 
 #[cfg(test)]
 mod tests {
+    /// A `ToggleGroup` may leave its axis out, keeping both pairs of arrow
+    /// keys and no orientation: the generated declaration says so.
+    #[test]
+    fn a_toggle_group_declares_an_optional_axis() {
+        let declarations = nsh_core::element::declarations(&super::registry(), &[]);
+        let props = declarations
+            .split_once("export interface ToggleGroupProps")
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0;
+        assert!(props.contains("axis?: Axis | null;"), "{props}");
+    }
+
     #[test]
     fn press_controls_declare_optional_accessibility_hints() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);

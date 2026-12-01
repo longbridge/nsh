@@ -393,6 +393,10 @@ pub(crate) struct Live {
     commit_at: f64,
     /// A bounds-commit task is scheduled.
     commit_armed: bool,
+    /// Sticky cells pinned while the offset shows as a layer transform:
+    /// their layers moved, their `NSView` frames wait for the bounds
+    /// commit ([`pin_sticky`], [`place_shifted`]).
+    shifted: Shifted,
     /// Since when the armed commit found the view at rest (ms): it waits
     /// for the display link to rest at most [`REST_WAIT`] from then.
     rested_at: Option<f64>,
@@ -1280,6 +1284,31 @@ fn arm_commit(surface: &Rc<Surface>, view: &NshView) {
         (surface.key(), state.id)
     };
     later(COMMIT_MS, move || commit(key, id));
+}
+
+/// Views whose layers show a sticky shift their `NSView` frames do not
+/// have yet ([`Live::shifted`]).
+#[derive(Default, Clone)]
+pub(crate) struct Shifted(Vec<NshView>);
+
+impl std::fmt::Debug for Shifted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shifted({})", self.0.len())
+    }
+}
+
+/// Gives the sticky cells of `view` pinned by their layers alone
+/// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
+/// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
+/// conversions and accessibility read the frames.
+pub(crate) fn place_shifted(view: &NshView) {
+    let cells = match view.state_mut().scroll.as_mut() {
+        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
+        _ => return,
+    };
+    for cell in cells {
+        cell.place();
+    }
 }
 
 /// The longest a bounds commit waits for the display link to rest once the
@@ -2205,22 +2234,28 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, offset, horizontal) = {
+    let (cells, offset, horizontal, layered) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        // While the offset shows as a layer transform (`apply_offset`), the
+        // cells move by their layers too: an `NSView` frame change makes
+        // AppKit walk the window's views at the next commit, several ms a
+        // frame on a long page. Their frames follow with the bounds.
+        let layered = s.live.commit_armed;
         let lead = if s.horizontal {
             s.behavior.content_inset.left.0
         } else {
             s.behavior.content_inset.top.0
         };
-        (s.sticky.clone(), main(s) - lead, s.horizontal)
+        (s.sticky.clone(), main(s) - lead, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
+    let mut shifted = Vec::new();
     for c in &cells {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
@@ -2230,10 +2265,24 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
             };
-            if changed {
+            if changed && layered {
+                cell.shift_layer();
+                shifted.push(cell.clone());
+            } else if changed {
                 cell.place();
             }
         });
+    }
+    drop(anim);
+    if !shifted.is_empty() {
+        let mut state = view.state_mut();
+        if let Some(s) = state.scroll.as_mut() {
+            for cell in shifted {
+                if !s.live.shifted.0.contains(&cell) {
+                    s.live.shifted.0.push(cell);
+                }
+            }
+        }
     }
 }
 
