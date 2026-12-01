@@ -71,6 +71,14 @@
 //! costs more than its length does, a read from the boundary on what its
 //! tail's does. A text the boundary cannot cross is read about as one parse
 //! reads it, and one that may define a link or a footnote is read whole.
+//! The exception is a strict GFM pipe table: unindented, explicit leading
+//! pipes at the start of every row, no other block after it, no `$` or
+//! private marker
+//! characters, and no plugins. GFM reads a body row as a row of the same
+//! table wherever it is, so bounded groups of rows are parsed with the same
+//! header and delimiter and stitched; rows that ended are kept while the
+//! table grows. A lazy row, a changed delimiter, a definition, trailing
+//! Markdown or anything else outside those rules takes the general parse.
 //!
 //! Plugins are shown what one parse shows them: the whole text as parsed
 //! (`ParseContext::source`) and positions in it, in the order one parse
@@ -91,7 +99,7 @@ use super::{
 use crate::text_view::{
     Parser,
     common::Slugger,
-    document::{Block, Document, Footnote},
+    document::{Block, ColumnAlign, Document, Footnote, Table, TableCell},
     extension::ConversionId,
 };
 
@@ -312,86 +320,204 @@ fn same(a: &Parser, b: &Parser) -> bool {
     a.options == b.options && a.extensions == b.extensions && a.plugins == b.plugins
 }
 
-/// The canonical source and parsed cells through the last complete row. The
-/// normal streaming repair and TeX rewrite still run before this comparison:
-/// a repair reaching back into an earlier row invalidates the cached prefix.
+/// A large strict table is read in fragments of at most this many rows (and
+/// about this many bytes), so the table parser's nonlinear growth in one
+/// fragment stays bounded. Each fragment has the same header and delimiter
+/// row; GFM parses every body row as a row of that table, independent of the
+/// rows before and after it.
+const TABLE_CHUNK_ROWS: usize = 128;
+const TABLE_CHUNK_BYTES: usize = 8 * 1024;
+
+/// The canonical source and parsed cells through the last complete row of a
+/// strict pipe table. The normal streaming repair and TeX rewrite still run
+/// before this comparison: a repair reaching back into an earlier row
+/// invalidates the cached prefix.
 struct TablePrefix {
     source: String,
     header_end: usize,
-    rows: Vec<Vec<crate::text_view::TableCell>>,
+    align: Vec<ColumnAlign>,
+    head: Vec<TableCell>,
+    rows: Vec<Vec<TableCell>>,
 }
 
 impl TablePrefix {
-    fn from_read(source: &str, table: &crate::text_view::Table) -> Option<Self> {
-        let source = source.trim_start_matches('\n');
+    /// `source` read as one strict pipe table, and the rows of it that are
+    /// complete. `None` when the general parser must read it (the type's
+    /// safety rules below).
+    fn parse(parser: &Parser, conversion: ConversionId, source: &str) -> Option<(Table, Self)> {
+        if !Self::local(source) {
+            return None;
+        }
+        let (header_end, row_count) = Self::shape(source)?;
+        let body = &source[header_end..];
+        let table = Self::parse_rows(parser, conversion, &source[..header_end], body)?;
+        // This is not a shortcut row grammar: every line after the
+        // delimiter must be a body row of the same table, exactly as the
+        // GFM parser reads it. Anything else is for the general parser.
+        if table.rows.len() != row_count {
+            return None;
+        }
+        let complete = Self::complete_lines(body);
+        let cached = source.rfind('\n').map_or(0, |at| at + 1);
+        let cache = Self {
+            source: source[..cached].to_owned(),
+            header_end,
+            align: table.align.clone(),
+            head: table.head.clone(),
+            rows: table.rows[..complete].to_vec(),
+        };
+        Some((table, cache))
+    }
+
+    /// The end of the header of a strict pipe table and how many body lines
+    /// it has: an unindented header and delimiter with explicit leading pipes,
+    /// then only lines with an explicit leading pipe to the end of the
+    /// source. Tables with lazy rows, indentation, trailing blocks or even a
+    /// trailing blank line are valid Markdown but not this shape; the general
+    /// parser reads them.
+    fn shape(source: &str) -> Option<(usize, usize)> {
         let mut lines = source.split_inclusive('\n');
         let head = lines.next()?;
         let rule = lines.next()?;
-        // Only an actual, unindented top-level GFM grid, with an explicit
-        // pipe at each row. Other Markdown (and embedded HTML) stays on the
-        // normal parser. Never elide source that can affect whole-tree math
-        // or the converter's private character offsets.
         if !head.starts_with('|')
+            || !rule.starts_with('|')
             || !rule.ends_with('\n')
             || !rule.contains('-')
             || !rule
                 .trim()
                 .bytes()
                 .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
-            || !Self::local(source)
-            || !lines.clone().all(|line| line.starts_with('|'))
-            || lines.clone().count() != table.rows.len()
         {
             return None;
         }
-        let count = lines.filter(|line| line.ends_with('\n')).count();
-        if count == 0 {
-            return None;
+        let mut rows = 0;
+        for line in lines {
+            if !line.starts_with('|') {
+                return None;
+            }
+            rows += 1;
         }
-        Some(Self {
-            source: source[..=source.rfind('\n')?].to_owned(),
-            header_end: head.len() + rule.len(),
-            rows: table.rows[..count].to_vec(),
-        })
+        Some((head.len() + rule.len(), rows))
     }
 
+    /// Never elide source that can affect whole-tree math or the converter's
+    /// private character offsets.
     fn local(text: &str) -> bool {
         !text.contains(['$', super::cjk::MARK, super::autolink::END])
     }
 
-    fn append(
-        &mut self,
+    /// `rows` of the table whose header (with its delimiter row) is `header`,
+    /// parsed in bounded fragments and stitched together.
+    fn parse_rows(
         parser: &Parser,
         conversion: ConversionId,
-        source: &str,
-    ) -> Option<crate::text_view::Table> {
-        let suffix = source.trim_start_matches('\n').strip_prefix(&self.source)?;
-        if !Self::local(suffix) || !suffix.lines().all(|line| line.starts_with('|')) {
-            return None;
+        header: &str,
+        rows: &str,
+    ) -> Option<Table> {
+        let mut merged: Option<Table> = None;
+        let mut start = 0;
+        loop {
+            let end = if start == rows.len() {
+                start
+            } else {
+                Self::chunk_end(rows, start)
+            };
+            let part = Self::parse_fragment(parser, conversion, header, &rows[start..end])?;
+            if let Some(table) = &mut merged {
+                // The same header and delimiter are given to every fragment.
+                // A difference would mean the rows did not all belong to one
+                // table; do not guess which one is right.
+                if table.align != part.align || table.head != part.head {
+                    return None;
+                }
+                table.rows.extend(part.rows);
+            } else {
+                merged = Some(part);
+            }
+            if end == rows.len() {
+                return merged;
+            }
+            start = end;
         }
-        // The GFM parser still decides the inline content, escaped pipes and
-        // short/long rows. Give it the same header and just the mutable tail.
-        let fragment = [&self.source[..self.header_end], suffix].concat();
-        let tree = tree(parser, &fragment, true);
+    }
+
+    /// The end of the fragment starting at `start`: at most
+    /// [`TABLE_CHUNK_ROWS`] row lines and about [`TABLE_CHUNK_BYTES`] bytes,
+    /// always at a line end (or the end of the rows).
+    fn chunk_end(rows: &str, start: usize) -> usize {
+        let mut end = start;
+        let mut count = 0;
+        while end < rows.len() && count < TABLE_CHUNK_ROWS {
+            let next = rows[end..].find('\n').map_or(rows.len(), |i| end + i + 1);
+            if count > 0 && next - start > TABLE_CHUNK_BYTES {
+                break;
+            }
+            end = next;
+            count += 1;
+            if end - start >= TABLE_CHUNK_BYTES {
+                break;
+            }
+        }
+        end
+    }
+
+    /// `header` and `rows` parsed as one GFM table. The same parser still
+    /// decides the delimiter's validity, the cells, escaped pipes, inline
+    /// code and short or long rows; this fast path only bounds how much of an
+    /// append-only row sequence one parse sees.
+    fn parse_fragment(
+        parser: &Parser,
+        conversion: ConversionId,
+        header: &str,
+        rows: &str,
+    ) -> Option<Table> {
+        let fragment = [header, rows].concat();
+        let tree = tree(parser, &fragment, false);
         let [Node::Table(grid)] = tree.root.children()?.as_slice() else {
             return None;
         };
         let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
-        converter.source = &fragment;
-        let Block::Table(mut table) = converter.table(grid) else {
+        converter.source = tree.source;
+        let Block::Table(table) = converter.table(grid) else {
             return None;
         };
-        if table.rows.len() != suffix.lines().count() {
+        Some(table)
+    }
+
+    fn complete_lines(lines: &str) -> usize {
+        lines
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .count()
+    }
+
+    /// The table grown to `source`, reusing the rows completed before. The
+    /// mutable suffix is still parsed by the GFM parser; only rows ending in
+    /// a newline enter the checkpoint, and any change to the canonical prefix
+    /// (including one made by streaming repair) rejects the reuse.
+    fn append(&mut self, parser: &Parser, conversion: ConversionId, source: &str) -> Option<Table> {
+        let suffix = source.strip_prefix(&self.source)?;
+        if !Self::local(suffix) || !suffix.lines().all(|line| line.starts_with('|')) {
             return None;
         }
-        let tail = std::mem::replace(&mut table.rows, self.rows.clone());
-        if let Some(end) = suffix.rfind('\n') {
-            let complete = suffix[..=end].lines().count();
-            self.rows.extend_from_slice(&tail[..complete]);
-            self.source.push_str(&suffix[..=end]);
+        let parsed = Self::parse_rows(parser, conversion, &self.source[..self.header_end], suffix)?;
+        if parsed.align != self.align
+            || parsed.head != self.head
+            || parsed.rows.len() != suffix.lines().count()
+        {
+            return None;
         }
-        table.rows.extend(tail);
-        Some(table)
+        let complete = Self::complete_lines(suffix);
+        let complete_bytes = suffix.rfind('\n').map_or(0, |at| at + 1);
+        self.rows.extend_from_slice(&parsed.rows[..complete]);
+        self.source.push_str(&suffix[..complete_bytes]);
+        let mut rows = self.rows.clone();
+        rows.extend_from_slice(&parsed.rows[complete..]);
+        Some(Table {
+            align: self.align.clone(),
+            head: self.head.clone(),
+            rows,
+        })
     }
 }
 
@@ -450,8 +576,11 @@ impl Prefix {
         while !self.whole {
             // A read ends where a boundary may: after a line that follows
             // a blank line. Lines with none between them (a long list, a
-            // table, code) are not read for nothing.
-            let Some(next) = after_blank(text, to) else {
+            // table, code) are not read for nothing. When there is no such
+            // line ahead, still take one behind the step: prose before one
+            // long block is final, and the block's own reader may be able
+            // to keep what it reads (a strict table is).
+            let Some(next) = after_blank(text, to).or_else(|| after_blank(text, cut)) else {
                 return;
             };
             if text.len() - next < step {
@@ -528,16 +657,23 @@ impl Prefix {
             *self = Self::default();
             return self.settle(parser, conversion, text, whole, open);
         }
-        let mut cached_table = self.table.take();
-        if let Some(cache) = &mut cached_table
-            && let Some(table) = cache.append(parser, conversion, &source)
-        {
-            self.table = cached_table;
-            return Some(Read::Open(if open {
-                vec![Block::Table(table)]
-            } else {
-                Vec::new()
-            }));
+        // A strict pipe table is the one large block whose rows can be read
+        // independently with confidence: its delimiter is fixed, every row
+        // is one line with an explicit leading pipe, no other block follows,
+        // and no definition or plugin can change what a row means. Anything
+        // outside that shape falls through to the tree of the whole tail.
+        if open && parser.plugins.is_empty() {
+            let mut cached_table = self.table.take();
+            if let Some(cache) = &mut cached_table
+                && let Some(table) = cache.append(parser, conversion, &source)
+            {
+                self.table = cached_table;
+                return Some(Read::Open(vec![Block::Table(table)]));
+            }
+            if let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
+                self.table = Some(cache);
+                return Some(Read::Open(vec![Block::Table(table)]));
+            }
         }
         let mut tree = tree(parser, &source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
@@ -623,12 +759,6 @@ impl Prefix {
             converter.slugger.mark();
             converter.blocks_into(&nodes[count..], &mut after);
             converter.slugger.rewind();
-        }
-        if parser.options.streaming
-            && parser.plugins.is_empty()
-            && let [Block::Table(table)] = after.as_slice()
-        {
-            self.table = TablePrefix::from_read(&source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
@@ -1250,6 +1380,51 @@ mod tests {
         })
     }
 
+    /// `source` arriving `step` bytes at a time, checked against one full
+    /// parse of every prefix (not the optimized public entry point).
+    #[track_caller]
+    fn grow_whole(parser: &Parser, source: &str, step: usize) -> Incremental {
+        let mut incremental = Incremental::default();
+        let mut end = 0;
+        while end < source.len() {
+            end = (end + step).min(source.len());
+            while !source.is_char_boundary(end) {
+                end += 1;
+            }
+            let text = &source[..end];
+            assert_eq!(
+                incremental.parse(parser, &shared(text)).document(),
+                parse_whole(parser, text),
+                "after {end} bytes of {} in steps of {step}: {text:?}",
+                source.len()
+            );
+        }
+        incremental
+    }
+
+    /// A strict pipe table whose rows exercise inline constructs, escaped
+    /// pipes, missing and extra cells, references and CJK preprocessing.
+    fn varied_pipe_table(rows: usize) -> String {
+        let mut source = String::from("| Name | Detail | Notes |\n|:---|---:|---|\n");
+        for n in 0..rows {
+            match n % 8 {
+                0 => source.push_str(&format!("| `code_{n}` | a \\| b | **bold {n}** |\n")),
+                1 => source.push_str(&format!(
+                    "| [missing_{n}] | [link](https://example.com/{n} \"title\") | `a\\|b` |\n"
+                )),
+                2 => source.push_str(&format!("| short {n} |\n")),
+                3 => source.push_str(&format!("| extra {n} | cells | here | beyond |\n")),
+                4 => source.push_str(&format!(
+                    "| 中文 **重点：** | https://example.com。下一句{n} | &vert; |\n"
+                )),
+                5 => source.push_str(&format!("| <em>html</em> | [^{n}] | *emphasis {n}* |\n")),
+                6 => source.push_str(&format!("| `raw | pipe` | x {n} | y |\n")),
+                _ => source.push_str(&format!("|| empty {n} ||\n")),
+            }
+        }
+        source
+    }
+
     #[test]
     fn table_row_appends_match_fresh_parses() {
         let p = parser(true);
@@ -1282,6 +1457,125 @@ mod tests {
                 assert_eq!(
                     read.parse(&p, &shared(replacement)).document(),
                     parse_whole(&p, replacement)
+                );
+            }
+        }
+    }
+
+    /// A table of more than one row chunk has the document of the full
+    /// parse, byte for byte in its cells (through their owned inline nodes).
+    #[test]
+    fn chunked_pipe_tables_match_whole_parses() {
+        let source = varied_pipe_table(TABLE_CHUNK_ROWS * 2 + 17);
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert!(read.prefix.table.is_some());
+        }
+    }
+
+    /// A strict pipe table is checked against full reparses while it grows
+    /// byte by byte and in larger chunks, including the starts of rows.
+    #[test]
+    fn streaming_pipe_tables_match_whole_parses() {
+        let source = format!("Earlier **paragraph**.\n\n{}", varied_pipe_table(14));
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            for step in [1, 7, 24] {
+                let read = grow_whole(&parser, &source, step);
+                assert!(read.prefix.table.is_some(), "streaming {streaming}");
+                grow(&parser.clone().plugin(Where), &source, step);
+            }
+        }
+    }
+
+    /// A long strict table after prose is still a strict table: the first
+    /// boundary before its header is enough for the row chunks, even when
+    /// the table itself has no blank line for the usual boundary scan.
+    #[test]
+    fn long_pipe_tables_after_prose_use_row_chunks() {
+        let source = table(2_000);
+        let table_at = source.find('|').unwrap();
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert_eq!(read.boundary(), table_at, "streaming {streaming}");
+            assert!(read.prefix.table.is_some(), "streaming {streaming}");
+        }
+    }
+
+    /// Valid GFM shapes outside the strict fast path (lazy rows, blocks
+    /// after the table, nesting, definitions and math) fall back to the
+    /// general parser. The document is the full parse's either way.
+    #[test]
+    fn pipe_table_fallbacks_match_whole_parses() {
+        let base = varied_pipe_table(8);
+        let indented = base.replacen('|', " |", 1);
+        let mismatched = base.replacen("|:---|---:|---|", "|:---|", 1);
+        let with_math = format!("{base}| math | $x^2$ | **fallback** |\n");
+        let cases = [
+            format!("{base}still a row without pipes\n"),
+            format!("{base}\nAfter the table.\n"),
+            format!("{base}\n# After the table\n"),
+            format!("{base}\n[docs]: /guide\n\nAfter [docs].\n"),
+            format!("> A quote.\n\n{base}"),
+            format!("- an item\n\n{base}"),
+            "> | a | b |\n> |---|---|\n> | 1 | 2 |\n".to_owned(),
+            "- | a | b |\n  |---|---|\n  | 1 | 2 |\n".to_owned(),
+            format!("<details>\n\n{base}\n</details>\n"),
+            "[docs]: /guide\n\n| Name |\n|---|\n| [docs] |\n".to_owned(),
+            indented,
+            mismatched,
+            with_math,
+        ];
+        for source in cases {
+            for streaming in [false, true] {
+                grow_whole(&parser(streaming), &source, 13);
+            }
+        }
+    }
+
+    /// Replacing the header, the delimiter or an old row is not an append:
+    /// the checkpoint is dropped and the replacement is read as a whole.
+    #[test]
+    fn pipe_table_edits_match_whole_parses() {
+        let original = varied_pipe_table(40);
+        let replacements = [
+            original.replacen("| Name |", "| Renamed |", 1),
+            original.replacen("|:---|---:|---|", "|---|:---:|---|", 1),
+            original.replacen("`code_8`", "`changed`", 1),
+            original.replacen("| short 10 |", "| short 10 | edited |", 1),
+            "plain text".to_owned(),
+        ];
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&original)).document(),
+                parse_whole(&parser, &original)
+            );
+            assert!(read.prefix.table.is_some());
+            for replacement in &replacements {
+                assert_eq!(
+                    read.parse(&parser, &shared(replacement)).document(),
+                    parse_whole(&parser, replacement),
+                    "streaming {streaming}: {replacement:?}"
+                );
+                let appended = format!("{replacement}| after | edit | row |\n");
+                assert_eq!(
+                    read.parse(&parser, &shared(&appended)).document(),
+                    parse_whole(&parser, &appended),
+                    "streaming {streaming}: {appended:?}"
                 );
             }
         }
