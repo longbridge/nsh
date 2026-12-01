@@ -741,7 +741,6 @@ password required right after sleep) to run tests that way.
   in-process fallback screenshots (`renderInContext:` and `cacheDisplayInRect:`) do not.
 - **Inputs**: content types / autofill, keyboard types, autocapitalization; input accessory views are never shown
   (there is no software keyboard); `keyboardShouldPersistTaps` is ignored.
-- **Accessibility**: `accessibilityActions`.
 - **No desktop equivalent**: the status bar, haptics; the safe area and keyboard height are 0.
 - **Signing**: the development host and packaged apps are signed ad hoc unless given a signing identity: both
   take the same `--sign`, which keeps the app's signature, and so its keychain access, the same across rebuilds.

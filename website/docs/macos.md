@@ -405,7 +405,6 @@ Not supported, or different:
 - **`WebView`'s `scrollable={false}`** keeps the mouse wheel and the trackpad from scrolling the page: they scroll
   the app's scroll views around it, as on iOS. The page still scrolls with its keyboard (Space, the arrows) and its own
   scripts, and trackpad swipes between its pages (`allowsBackForwardNavigationGestures`) stop as well.
-- **Accessibility**: custom `accessibilityActions`.
 - **The status bar** and **haptics** (no desktop equivalent).
 
 ## See also

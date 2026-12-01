@@ -1038,6 +1038,47 @@ define_class!(
             })
         }
 
+        // `AXIncrement` / `AXDecrement`: the actions of an adjustable
+        // element (`accessibilityActions`), when it declares them.
+        #[unsafe(method(accessibilityPerformIncrement))]
+        fn accessibility_perform_increment(&self) -> bool {
+            crate::access::perform_named(&NshView(self.retain()), "increment")
+        }
+
+        #[unsafe(method(accessibilityPerformDecrement))]
+        fn accessibility_perform_decrement(&self) -> bool {
+            crate::access::perform_named(&NshView(self.retain()), "decrement")
+        }
+
+        // Actions AppKit dispatches by name, including the legacy
+        // `AXIncrement` / `AXDecrement` / `AXPress` path.
+        #[unsafe(method(accessibilityPerformAction:))]
+        fn accessibility_perform_action(&self, action: &NSString) {
+            let view = NshView(self.retain());
+            // SAFETY: immutable AppKit action names.
+            let (increment, decrement, press) = unsafe {
+                (
+                    objc2_app_kit::NSAccessibilityIncrementAction,
+                    objc2_app_kit::NSAccessibilityDecrementAction,
+                    objc2_app_kit::NSAccessibilityPressAction,
+                )
+            };
+            let handled = if action.isEqualToString(increment) {
+                crate::access::perform_named(&view, "increment")
+            } else if action.isEqualToString(decrement) {
+                crate::access::perform_named(&view, "decrement")
+            } else if action.isEqualToString(press) {
+                crate::access::perform_named(&view, "activate")
+            } else {
+                false
+            };
+            if !handled {
+                // SAFETY: NSView's own handling of other actions, and of
+                // `AXPress` on a view that only presses.
+                let _: () = unsafe { msg_send![super(self), accessibilityPerformAction: action] };
+            }
+        }
+
         // AppKit offers `AXPress` and `AXShowMenu` on every view that
         // implements them: only on the views they act on.
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -1055,6 +1096,10 @@ define_class!(
                             &NshView(self.retain()),
                         )
                     })
+            } else if selector == sel!(accessibilityPerformIncrement) {
+                crate::access::offers(&NshView(self.retain()), "increment")
+            } else if selector == sel!(accessibilityPerformDecrement) {
+                crate::access::offers(&NshView(self.retain()), "decrement")
             } else if let Some(allowed) = crate::access::table::allows(&NshView(self.retain()), selector) {
                 allowed
             } else if let Some(allowed) = crate::access::text_spans::allows_selection(&NshView(self.retain()), selector) {
@@ -1234,6 +1279,26 @@ define_class!(
                 crate::access::content_value(&NshView(self.retain()))
                     .map(|name| Retained::into_super(Retained::into_super(NSString::from_str(&name))))
             })
+        }
+
+        // The app's custom actions ([`crate::access::custom_actions`]),
+        // VoiceOver's actions rotor.
+        #[unsafe(method_id(accessibilityCustomActions))]
+        fn accessibility_custom_actions(
+            &self,
+        ) -> Option<Retained<NSArray<objc2_app_kit::NSAccessibilityCustomAction>>> {
+            crate::access::custom_actions(&NshView(self.retain()))
+        }
+
+        // AppKit's action names, with the standard actions the view
+        // declares ([`crate::access::action_names`]).
+        #[unsafe(method_id(accessibilityActionNames))]
+        fn accessibility_action_names(&self) -> Retained<NSArray<NSString>> {
+            // SAFETY: NSView's own action names, from its role and
+            // accessibility properties.
+            let names: Retained<NSArray<NSString>> =
+                unsafe { msg_send![super(self), accessibilityActionNames] };
+            crate::access::action_names(&NshView(self.retain()), names)
         }
 
         // A scroll area's bar on its axis ([`crate::access::scroll_bar`]).
