@@ -1155,18 +1155,20 @@ function AppMenuBar() {
   const open = signal<string | null>(null);
   return (
     <Toolbar accessibilityLabel="Menu bar" style={{ flexDirection: "row", gap: 2, marginStart: 2 }}>
-      <Each of={appMenuItems()}>
-        {(menu) => (
+      {/* Keyed by title: a checked item changing rebuilds the entries, and
+          the open menu must stay the same Menu so it reports its close. */}
+      <Each of={appMenuItems().map((menu) => menu.label)}>
+        {(label) => (
           <Menu
             offset={4}
             {...menuPopup({ minWidth: 220 })}
             onOpenChange={(e) => {
-              if (e.open) open.set(menu().label);
-              else if (untracked(open) === menu().label) open.set(null);
+              if (e.open) open.set(label());
+              else if (untracked(open) === label()) open.set(null);
             }}
-            trigger={<MenuBarTitle label={menu().label} open={open() === menu().label} />}
+            trigger={<MenuBarTitle label={label()} open={open() === label()} />}
           >
-            <MenuBarEntries entries={menu().submenu} />
+            <MenuBarEntries entries={appMenuItems().find((menu) => menu.label === label())?.submenu ?? []} />
           </Menu>
         )}
       </Each>
