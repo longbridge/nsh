@@ -64,7 +64,7 @@ TSX app adds its entry (`nsh package App.tsx --target …`).
 
 `nsh.json` also holds `rust` and `root` (the app's crates and its root component, [Building with Rust](./rust.md)),
 `theme` and `appearance`, `tailwind` (see [Tailwind](./tailwind.md)), `capabilities` (see
-[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `usesCleartextTraffic`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
+[Sandbox and capabilities](./sandbox-and-capabilities.md)), `android` (`targetSdk`, `usesCleartextTraffic`, `allowBackup`, `permissions`, `libraries`, `manifestPlaceholders`, `queries` and `application`, [below](#target-api-level)), `ios` and `macos` (the `Info.plist` keys and entitlements
 of their packages, [below](#infoplist-keys-and-entitlements); `ios.extensions` and `macos.extensions`, [iOS app extensions](#app-extensions) and [macOS app extensions](#macos-app-extensions); `macos.activationPolicy`, a [menu bar app](./macos.md#menu-bar-apps)) and `updater`, which makes desktop packages update themselves
 (see [App Updates](./app-updates.md)) and every native package take [OTA updates](./ota-updates.md); [Project structure](./project-structure.md#nshjson) lists
 every key. A key or value NSH cannot read is reported as a warning and left out, so an app written for a newer NSH
@@ -260,6 +260,24 @@ Packaged apps make requests over HTTPS. For servers without TLS, such as one on 
 ```
 
 Development builds (`nsh run --target android`) always allow plain HTTP: they load the app from the dev server over it.
+
+### Backups
+
+Android puts an app's private data in cloud backups and moves it to a new device by default. An app that keeps
+sensitive data, such as a sign-in, can set `android.allowBackup` to `false` to keep its data on the device:
+
+```json
+{
+  "android": { "allowBackup": false }
+}
+```
+
+The manifest then declares [`android:allowBackup="false"`](https://developer.android.com/guide/topics/manifest/application-element#allowbackup),
+which keeps the data out of cloud backups and `adb backup`. On Android 12 and later some devices move an app's data to
+a new device whatever that attribute says, so an app that targets Android 12 or later (`targetSdk` 31 and up) also gets
+[data extraction rules](https://developer.android.com/identity/data/autobackup) that leave
+all of its data out of both cloud backups and device-to-device transfers. The default, `true`, is Android's own
+behavior.
 
 ### Permissions
 
