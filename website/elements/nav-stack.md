@@ -279,7 +279,7 @@ go into the system header on iOS and Android.
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn profile(edit: impl Fn() + 'static) -> Screen {
+fn profile(edit: impl Fn() + 'static) -> NavPage {
     nav_page()
         .title("Profile")
         .header(profile_bar())
@@ -344,7 +344,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<u32>>) -> Screen {
+fn edit_note(routes: Signal<Vec<u32>>) -> NavPage {
     let note = signal(String::new());
     let confirm = move || {
         spawn(async move {

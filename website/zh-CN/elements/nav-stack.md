@@ -268,7 +268,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn profile(edit: impl Fn() + 'static) -> Screen {
+fn profile(edit: impl Fn() + 'static) -> NavPage {
     nav_page()
         .title("Profile")
         .header(profile_bar())
@@ -331,7 +331,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<u32>>) -> Screen {
+fn edit_note(routes: Signal<Vec<u32>>) -> NavPage {
     let note = signal(String::new());
     let confirm = move || {
         spawn(async move {

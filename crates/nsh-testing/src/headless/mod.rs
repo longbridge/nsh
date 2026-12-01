@@ -63,9 +63,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
-    ApproxTextEngine, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, MountBatch,
-    MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size, SubmitBehavior,
-    TextEngine,
+    AlertDialogRequest, ApproxTextEngine, Command, DialogButtonStyle, EventKind, EventPayload,
+    MountBatch, MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size,
+    SubmitBehavior, TextEngine,
     geometry::{point, px},
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
@@ -246,7 +246,7 @@ where
 type Observer = Box<dyn FnMut(&str, &MountBatch) + Send>;
 
 /// Answers a dialog ([`Headless::on_dialog`]).
-type DialogHandler = Box<dyn FnMut(&Dialog) -> DialogAnswer + Send>;
+type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 
 /// Takes the app's `nsh/host` calls ([`Headless::on_host_call`]): their
 /// id, the host's function and its argument.
@@ -963,7 +963,10 @@ impl Headless {
 
     /// Answers the dialogs steps show with `handler`, instead of
     /// [`default_answer`].
-    pub fn on_dialog(&mut self, handler: impl FnMut(&Dialog) -> DialogAnswer + Send + 'static) {
+    pub fn on_dialog(
+        &mut self,
+        handler: impl FnMut(&AlertDialogRequest) -> DialogAnswer + Send + 'static,
+    ) {
         self.dialogs = Dialogs::Handler(Box::new(handler));
     }
 
@@ -975,7 +978,7 @@ impl Headless {
     }
 
     /// The oldest dialog shown and not answered yet.
-    pub fn pending_dialog(&self) -> Option<&Dialog> {
+    pub fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.screen.pending_dialog()
     }
 
@@ -2995,7 +2998,7 @@ fn no_windows() -> String {
 /// out does: its cancel button, else closed when it can be; a dialog that
 /// can only be answered by one of its other buttons needs the test's
 /// answer ([`Headless::on_dialog`]).
-pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
+pub fn default_answer(dialog: &AlertDialogRequest) -> Result<DialogAnswer, String> {
     if let Some(cancel) = dialog
         .buttons
         .iter()
@@ -3013,7 +3016,7 @@ pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
 }
 
 /// A dialog, as errors name it: its title, else its message.
-fn describe(dialog: &Dialog) -> String {
+fn describe(dialog: &AlertDialogRequest) -> String {
     format!(
         "{:?}",
         dialog
