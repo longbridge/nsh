@@ -5243,3 +5243,9 @@ covers [props] accessibilityActions
 covers [props] accessibilityDescribedBy
 covers [props] importantForAccessibility
 covers [events] onAccessibilityAction
+
+# base-host-focusable
+# A component's host takes `focusable`, as a view does.
+tap id:case-base-host-focusable
+prop id:focus-skipped focusable false
+prop id:focus-switch focusable false

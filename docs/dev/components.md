@@ -842,7 +842,7 @@ element: at the view's first mount, before the host's native view is sent, the c
 (`Core::retag`: a text, a screen, a modal, a list), so the root's props and children apply to it; a root that is a
 region goes in the host view. Besides the component's own props, JS sets a view's props on the host
 (`nsh_core::element::HOST_PROPS`, declared as `ComponentHostProps`): classes, styles, `testID`, its
-accessibility, `tooltip`,
+accessibility, `tooltip`, `focusable`,
 `onLayout`, the desktop file drops (`onFileDragEnter`, `onFileDragLeave`, `onFileDrop`), the mouse over it
 (`onMouseEnter`, `onMouseMove`, `onMouseLeave`, `onMouseUp`), `onContextMenu` and the actions assistive
 technologies perform (`onAccessibilityAction`), so a component is a drop

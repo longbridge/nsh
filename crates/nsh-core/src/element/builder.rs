@@ -3204,7 +3204,10 @@ impl IntoElement for Children {
 /// controlled element) go on that root's node as its test id does, over
 /// the root's own; given along a chain of components whose views' roots
 /// are components, the outer wins (accessibility actions add up: one
-/// named as the root's own replaces it). The element a
+/// named as the root's own replaces it). A component whose props have one
+/// of these names keeps its own: the prop's setter comes before the method
+/// (as TSX gives the component, not its root, a prop it declares), and
+/// nothing of that name goes on the root. The element a
 /// `#[component]`'s constructor makes (`button()`) wraps one
 /// ([`ComponentBuilder`]).
 pub struct ComponentElement<C: Component> {
