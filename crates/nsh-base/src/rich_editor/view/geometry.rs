@@ -454,7 +454,7 @@ impl Geometry {
             }
         }
         // The textblock nearest vertically (then horizontally).
-        let mut best: Option<(f32, f32, u64)> = None;
+        let mut best: Option<(f32, f32, u64, Option<Points>)> = None;
         for (id, text) in &self.texts {
             if !within(text.start) {
                 continue;
@@ -466,6 +466,16 @@ impl Geometry {
                 (Some(a), Some(b)) => (origin.y + a.y, origin.y + b.y + b.height),
                 _ => (origin.y, origin.y + geo.frame.size.height.max(px(1.0))),
             };
+            // A height-limited block can retain the layout of its hidden
+            // lines. Those lines must not take presses from the next block.
+            let clip_bottom = self
+                .frames
+                .get(&geo.owner.unwrap_or(*id))
+                .and_then(|(_, frame)| {
+                    let edge = origin.y - geo.frame.origin.y + frame.size.height;
+                    (edge > top && edge < bottom).then_some(edge)
+                });
+            let bottom = clip_bottom.unwrap_or(bottom);
             let dy = if p.y < top {
                 (top - p.y).0
             } else if p.y >= bottom {
@@ -481,13 +491,14 @@ impl Geometry {
             } else {
                 0.0
             };
-            if best.is_none_or(|(by, bx, _)| dy < by || (dy == by && dx < bx)) {
-                best = Some((dy, dx, *id));
+            if best.is_none_or(|(by, bx, _, _)| dy < by || (dy == by && dx < bx)) {
+                best = Some((dy, dx, *id, clip_bottom));
             }
         }
-        let (_, _, id) = best?;
+        let (_, _, id, clip_bottom) = best?;
         let (origin, geo) = self.text_box(id)?;
-        let local = Point::new(p.x - origin.x, p.y - origin.y);
+        let y = clip_bottom.map_or(p.y, |bottom| p.y.min(bottom - px(0.001)));
+        let local = Point::new(p.x - origin.x, y - origin.y);
         if geo.lines.is_empty() {
             return Some(Hit::Text(geo.start, Affinity::Downstream));
         }
@@ -697,6 +708,50 @@ mod tests {
         // The item's text, the margin beside it, and a block without a
         // holder are not.
         assert!(!on(34.0, 50.0) && !on(9.0, 50.0) && !on(20.0, 70.0));
+    }
+
+    #[test]
+    fn height_limited_text_does_not_take_clicks_from_the_next_block() {
+        let mut geo = Geometry::default();
+        let frame = |x, y, width, height| {
+            Bounds::new(Point::new(px(x), px(y)), Size::new(px(width), px(height)))
+        };
+        let line = |y| TextLine {
+            y: px(y),
+            height: px(20.0),
+            ..TextLine::default()
+        };
+
+        geo.frames
+            .insert(1, (Some(DOC), frame(0.0, 0.0, 120.0, 20.0)));
+        geo.texts.insert(
+            1,
+            TextGeo {
+                start: 1,
+                frame: frame(0.0, 0.0, 120.0, 40.0),
+                lines: vec![line(0.0), line(20.0)],
+                ..TextGeo::default()
+            },
+        );
+        geo.frames
+            .insert(2, (Some(DOC), frame(20.0, 25.0, 120.0, 20.0)));
+        geo.texts.insert(
+            2,
+            TextGeo {
+                start: 100,
+                frame: frame(0.0, 0.0, 120.0, 20.0),
+                lines: vec![line(0.0)],
+                ..TextGeo::default()
+            },
+        );
+        assert!(matches!(
+            geo.hit(Point::new(px(10.0), px(30.0))),
+            Some(Hit::Text(100, _))
+        ));
+        assert!(matches!(
+            geo.hit(Point::new(px(10.0), px(10.0))),
+            Some(Hit::Text(1, _))
+        ));
     }
 
     fn map() -> InlineMap {
