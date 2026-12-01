@@ -2120,7 +2120,38 @@ fn package_linux(
         id,
         executable,
     } = *app;
-    let runner = runtime::file(Platform::Linux, true)?;
+    let mut runner = runtime::file(Platform::Linux, true)?;
+    // A prebuilt runner with a link kit is linked again with only the
+    // parts the app imports; a failure leaves the prebuilt one, with all.
+    if crate::rust_app::current().is_none()
+        && let Some(uses) = built.native_use.as_ref()
+        && let Some(kit) = crate::runner_link::kit_for(&runner)
+    {
+        let gates =
+            crate::native_features::part_gates(Some(uses), &config.features, Default::default());
+        if let Err(e) = crate::runner_link::ensure_linker(&kit) {
+            ui::warn(format!("could not add the runner's linker: {e:#}"));
+        }
+        fs::create_dir_all(options.out)?;
+        let linked = options.out.join("nsh-linux-app.linked");
+        let step = ui::Step::start("linking the runner with the parts the app imports");
+        match crate::runner_link::link(&kit, &gates, &linked) {
+            Ok(left_out) => {
+                step.done(format!(
+                    "linked the runner without {} parts",
+                    left_out.len()
+                ));
+                ui::debug(format!("left out: {}", left_out.join(", ")));
+                runner = linked;
+            }
+            Err(e) => {
+                step.done("kept the prebuilt runner");
+                ui::warn(format!(
+                    "the app's own runner did not link, so it has the prebuilt one, with every part: {e:#}"
+                ));
+            }
+        }
+    }
     let dir = options.out.join(name);
     let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
     if dir.exists() {
@@ -2130,6 +2161,9 @@ fn package_linux(
     fs::create_dir_all(&resources)?;
     fs::copy(&runner, dir.join(executable))
         .with_context(|| format!("copy {}", runner.display()))?;
+    if runner.starts_with(options.out) {
+        let _ = fs::remove_file(&runner);
+    }
     // A Rust app has no bundle: the runner mounts its root.
     if !built.rust_root {
         fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
