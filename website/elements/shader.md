@@ -10,7 +10,7 @@ demo: el-shader
 
 A shader is a view whose box a GPU program draws: gradients that flow, noise and grain, plasma, aurora, holographic
 foil, ripples that follow a tap. You write one WGSL function, `shade`, that gives the color of each point of the box;
-the platform runs it on the GPU at the screen's resolution, over the view's background and under its children.
+the platform runs it on the GPU at the screen's resolution by default, over the view's background and under its children.
 Animated values move it natively, frame by frame, with no work in the app's code. TSX makes one with `<Shader>` from
 `nsh`, Rust with `shader().source(program)`.
 
@@ -173,7 +173,7 @@ fn ripple(program: Shader) -> impl IntoElement {
 ## Pausing
 
 `paused` stops the shader's clock: `nsh.time` keeps its value and the shader holds its picture. Setting it back to
-`false` starts the clock from where it stopped. Uniforms and size changes still draw a paused shader.
+`false` starts the clock from where it stopped. Uniforms, size and resolution changes still draw a paused shader.
 
 ```tsx
 const paused = signal(false);
@@ -181,7 +181,15 @@ const paused = signal(false);
 <Shader source={AURORA} paused={paused()} style={{ height: 200 }} onPress={() => paused.set(!paused())} />;
 ```
 
-A shader that does not read `nsh.time` draws when its size or its uniforms change, and holds its picture in between.
+A shader that does not read `nsh.time` draws when its size, resolution or uniforms change, and holds its picture in between.
+
+## Resolution
+
+For soft backgrounds such as skies, clouds and blurred gradients, set `resolution={0.5}` (Rust: `.resolution(0.5)`)
+to shade a quarter as many pixels at half the screen's scale. The platform stretches the frame over the same box
+with linear filtering. `nsh.size` stays in points, `nsh.scale` reflects the frame's reduced pixels per point, and
+a `Shader`'s children stay at their original resolution. Effects and transitions may use the same prop to reduce
+the resolution of their composited output.
 
 ## Children and clipping
 
@@ -294,6 +302,7 @@ A shader takes the props of a [view](./view.md) plus:
 | `source` | `.source(program)` | `string` | The WGSL source defining `fn shade(uv: vec2f) -> vec4f`. Rust compiles it with `Shader::compile(source)`. |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | The values of the members of `struct Uniforms`, by name: numbers, colors, animated values and lists of them. |
 | `paused` | `.paused(bool)` | `boolean` | Stops the clock of `nsh.time`. Default `false`. |
+| `resolution` | `.resolution(n)` | `number` | Fraction of the screen's scale for the shader's frame (greater than 0, at most 1). Default 1. |
 
 `ShaderEffect` and `ScreenEffect` take those (`source` optional) plus:
 
@@ -302,7 +311,7 @@ A shader takes the props of a [view](./view.md) plus:
 | `progress` | `.progress(n)`, `.animated_progress(&value)` | `number \| AnimatedNode` | `nsh.progress`. Default 0. |
 | `maxSampleOffset` | `.max_sample_offset(px(n))` | `number` | How far beyond the box, in points, the shader draws and its pictures reach (`ShaderEffect` and `ShaderTransition`). Default 0. |
 
-`ShaderTransition` and `ScreenTransition` take `source`, `uniforms` and `paused` plus:
+`ShaderTransition` and `ScreenTransition` take `source`, `uniforms`, `paused` and `resolution` plus:
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
@@ -336,6 +345,7 @@ Each source compiles once: views that share a source, and a source set again, us
   constants, structs and `var<private>` variables; NSH supplies the entry points and the bindings.
 - The source is at most 64 KiB.
 - `struct Uniforms` takes at most 4096 bytes, with members of the types in the table above.
+- `resolution` is greater than 0 and at most 1. Out-of-range and nonfinite values use 1 and log a warning.
 - A frame is at most 4096 pixels a side: a larger view draws its shader at a lower scale.
 
 For noise, hash the integer cell a point is in (`bitcast<vec2u>(vec2i(floor(p)))` mixed with multiplies and
@@ -345,8 +355,8 @@ computed, so value noise stays seamless on every GPU. The gallery's shaders show
 ## Platforms
 
 On iOS, Android, macOS, Windows and Linux, and in GPUI apps, NSH renders shaders on the GPU with wgpu (Metal on Apple
-platforms, Vulkan, Direct3D 12 or OpenGL elsewhere) at the screen's scale, and shows each frame under the view's
-children. Rendering runs alongside the UI: a frame appears one or two display frames after it is drawn, and the UI
+platforms, Vulkan, Direct3D 12 or OpenGL elsewhere) at the requested fraction of the screen's scale, and shows each
+frame under the view's children. Rendering runs alongside the UI: a frame appears one or two display frames after it is drawn, and the UI
 stays responsive while the GPU works. On the web, NSH translates the shader to GLSL and draws it with WebGL 2.
 
 Shaders draw at most once per display frame, and only when what they show changes: a shader with fixed uniforms draws

@@ -4834,7 +4834,7 @@ class Player {
     // A transition draws through its shader only while one runs.
     if ((role === 2 || role === 4) && !s.running) return;
     const [w, h, m] = box;
-    let ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el));
+    let ratio = (devicePixelRatio || 1) * Math.min(4, this.zoomOf(el)) * (s.layer.resolution ?? 1);
     ratio = Math.min(ratio, 4096 / Math.max(w + 2 * m, h + 2 * m, 1));
     const pw = Math.max(1, Math.round((w + 2 * m) * ratio));
     const ph = Math.max(1, Math.round((h + 2 * m) * ratio));

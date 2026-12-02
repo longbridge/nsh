@@ -23,11 +23,12 @@ function App() {
         source={SOURCE}
         uniforms={{ level: 0.8, tint: "#3366ff", center: [0.5, 0.5], glow }}
         paused={false}
+        resolution={0.5}
         style={{ width: 200, height: 100, borderRadius: 12, padding: 10 }}
       >
         <Text testID="label">Over the shader</Text>
       </Shader>
-      <Shader testID="still" source={SOURCE} paused style={{ width: 50, height: 50 }} />
+      <Shader testID="still" source={SOURCE} paused resolution={0} style={{ width: 50, height: 50 }} />
     </View>
   );
 }

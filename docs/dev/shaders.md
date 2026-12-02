@@ -68,7 +68,9 @@ in what calls `shade`, then with them. Errors (`ShaderError`) carry the 1-based 
 `Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global): only
 those draw every frame.
 
-Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale. A GPU
+A shader element's `resolution` multiplies the platform scale before the frame limit is applied. Each frame is at
+most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale. The frame stretches
+over the same box with linear filtering; `nsh.size` remains in points and `nsh.scale` reflects the frame's scale. A GPU
 program that never ends is stopped by the operating system's GPU watchdog (the browser's on the web).
 
 ## The core: props, the compile cache and the mount item
@@ -76,14 +78,15 @@ program that never ends is stopped by the operating system's GPU watchdog (the b
 `Tag::Shader` is a `Kind::Shader` node whose native view is a plain view (`ViewKind::View`), so it takes every view
 prop and has children. Its own props (`ops.rs`): `ShaderSource` (`source`), `Shader` (a compiled program, Rust's),
 `Uniforms` (`uniforms`, `ShaderUniforms`: names and `UniformValue`s) and `ShaderPaused` (`paused`, shared with
-videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`.
+videos' `paused`) and `ShaderResolution` (`resolution`, default 1). `Core::set_shader_prop` keeps them in the node's
+`ShaderNode`.
 
 - **Compile cache.** `Core::shaders` maps `source_hash` to the compiled program or its error, so an app setting the
   same source again (another view, a list row, a hot reload) compiles once. It is bounded: at 64 entries it is
   cleared. A source that fails logs a warning (target `js`, `the shader of node N: line:column: message`) and the
   node shows no layer.
 - **The layer.** Each prop change makes a new `ShaderLayer` (`ShaderLayer::new`): the program, the uniform words as
-  the app set them, the animated slots and their animation nodes, `paused`. A uniform name the struct lacks, or a
+  the app set them, the animated slots and their animation nodes, `paused` and `resolution`. A uniform name the struct lacks, or a
   value that does not fit its type, is left out with a warning. When the layer equals the previous one nothing is
   sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
@@ -259,12 +262,12 @@ translates the validated module with naga's GLSL back end to GLSL ES 3.00 once p
 and fragment shaders and the names of the built-ins' and uniforms' uniform blocks (bound to 0 and 1). Bounds checks
 are `Restrict`, so out-of-range indices read in range as they do under wgpu. `nsh-platform-web/src/shader.rs`
 encodes the layer for `nsh.js`'s `op_sh` as JSON: the program's key (its hash), both shaders, the block names, the
-words, the slots as `[word, kind]`, `animated` and `paused`.
+words, the slots as `[word, kind]`, `animated`, `paused` and `resolution`.
 
 `nsh.js` draws every shader view with one shared WebGL 2 context (`shaderGl`, on an `OffscreenCanvas` where there is
 one), since a page gets few contexts: programs are cached by key (`shaderProgram`), each view renders into the top-left
-corner of the shared canvas at its size times the device pixel ratio and zoom (at most 4096 a side), and the picture
-is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
+corner of the shared canvas at its size times the device pixel ratio, zoom and `resolution` (at most 4096 a side),
+and the picture is copied on the GPU into the view's own `<canvas class="nsh-shader">` (`drawImage` of that corner), which is inserted
 first among the view's children and inherits its `border-radius`. The shared canvas fits the largest view that draws
 (`sharedCanvas`): setting a canvas's size reallocates its drawing buffer, and a canvas resized to each view in turn
 (a screen effect drawn among small shaders: twice a frame) costs more than the frames. It shrinks to the views that

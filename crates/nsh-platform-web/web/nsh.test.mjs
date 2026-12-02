@@ -2273,12 +2273,23 @@ test("a plain Shader uploads the whole built-ins block, progress and overflow at
   globalThis.devicePixelRatio = 2;
   try {
     player.renderShader(el, 0);
+    assert.deepEqual([el._shaderCanvas.width, el._shaderCanvas.height], [200, 100]);
+    el._shader.layer.resolution = 0.5;
+    player.renderShader(el, 0);
+    assert.deepEqual([el._shaderCanvas.width, el._shaderCanvas.height], [100, 50]);
+    el._frame = [0, 0, 6000, 3000];
+    player.renderShader(el, 0);
+    assert.deepEqual([el._shaderCanvas.width, el._shaderCanvas.height], [4096, 2048]);
   } finally {
     globalThis.devicePixelRatio = saved;
   }
   // `struct Nsh`, 32 bytes as core's `shader::builtins` lays it out: size,
   // time, scale, progress, overflow and padding.
-  assert.deepEqual(uploads, [["uniform", [100, 50, 1.5, 2, 0, 0, 0, 0]]]);
+  assert.deepEqual(uploads, [
+    ["uniform", [100, 50, 1.5, 2, 0, 0, 0, 0]],
+    ["uniform", [100, 50, 1.5, 1, 0, 0, 0, 0]],
+    ["uniform", [6000, 3000, 1.5, Math.fround(4096 / 6000), 0, 0, 0, 0]],
+  ]);
 });
 
 /** A player whose shaders draw with `gl` and `program(layer)` (`null`: none), and the view they go on. */

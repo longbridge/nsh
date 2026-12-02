@@ -641,6 +641,12 @@ impl ShaderView {
         self.bind_prop(paused, Prop::ShaderPaused)
     }
 
+    /// Draws at a fraction of the screen's scale (greater than 0, at
+    /// most 1, the default), without changing the view's layout.
+    pub fn resolution(self, resolution: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(resolution, Prop::ShaderResolution)
+    }
+
     /// An effect's `nsh.progress`, a fraction (a bound one sets it again
     /// when it changes).
     pub fn progress(self, progress: impl IntoReactive<Percentage>) -> Self {

@@ -517,6 +517,7 @@ struct ShaderNode {
     shader: Option<crate::shader::Shader>,
     uniforms: crate::shader::ShaderUniforms,
     paused: bool,
+    resolution: Option<f32>,
     /// What the layer draws: the element it is (`Shader`, `ShaderEffect`, ...).
     role: crate::shader::ShaderRole,
     /// `progress` (effects).
@@ -6206,6 +6207,12 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Uniforms(uniforms) => state.uniforms = uniforms,
             Prop::ShaderPaused(paused) => state.paused = paused,
+            Prop::ShaderResolution(resolution) => {
+                if !(resolution > 0.0 && resolution <= 1.0) {
+                    log::warn!(target: "js", "the shader of node {id}: resolution must be greater than 0 and at most 1; using 1");
+                }
+                state.resolution = Some(resolution);
+            }
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
             Prop::TransitionValue(value) => state.value = value,
@@ -6233,6 +6240,7 @@ impl<M: TextEngine> Core<M> {
             };
             let layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
                 .with_paused(state.paused)
+                .with_resolution(state.resolution.unwrap_or(1.0))
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
@@ -6362,6 +6370,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::Shader(_)
         | Prop::Uniforms(_)
         | Prop::ShaderPaused(_)
+        | Prop::ShaderResolution(_)
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
         | Prop::TransitionValue(_)

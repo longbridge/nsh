@@ -8,7 +8,7 @@ demo: el-shader
 
 # Shader
 
-shader 是一个由 GPU 程序绘制其区域的视图：流动的渐变、噪点与颗粒、等离子、极光、全息箔、跟随点按扩散的波纹。你只需编写一个 WGSL 函数 `shade`，给出区域内每个点的颜色；平台以屏幕分辨率在 GPU 上运行它，绘制在视图背景之上、子元素之下。动画值逐帧在原生侧驱动它，应用代码无需参与。TSX 用从 `nsh` 导入的 `<Shader>` 创建，Rust 用 `shader().source(program)`。
+shader 是一个由 GPU 程序绘制其区域的视图：流动的渐变、噪点与颗粒、等离子、极光、全息箔、跟随点按扩散的波纹。你只需编写一个 WGSL 函数 `shade`，给出区域内每个点的颜色；平台默认以屏幕分辨率在 GPU 上运行它，绘制在视图背景之上、子元素之下。动画值逐帧在原生侧驱动它，应用代码无需参与。TSX 用从 `nsh` 导入的 `<Shader>` 创建，Rust 用 `shader().source(program)`。
 
 ```tsx tabs
 import { mount, Shader } from "nsh";
@@ -159,7 +159,7 @@ fn ripple(program: Shader) -> impl IntoElement {
 
 ## 暂停
 
-`paused` 让 shader 的时钟停下：`nsh.time` 保持当前值，shader 保持当前画面。设回 `false` 后时钟从停下的地方继续。暂停的 shader 在 uniform 或尺寸变化时仍会重新绘制。
+`paused` 让 shader 的时钟停下：`nsh.time` 保持当前值，shader 保持当前画面。设回 `false` 后时钟从停下的地方继续。暂停的 shader 在 uniform、尺寸或分辨率变化时仍会重新绘制。
 
 ```tsx
 const paused = signal(false);
@@ -167,7 +167,11 @@ const paused = signal(false);
 <Shader source={AURORA} paused={paused()} style={{ height: 200 }} onPress={() => paused.set(!paused())} />;
 ```
 
-不读取 `nsh.time` 的 shader 在尺寸或 uniform 变化时绘制，其余时间保持画面。
+不读取 `nsh.time` 的 shader 在尺寸、分辨率或 uniform 变化时绘制，其余时间保持画面。
+
+## 分辨率
+
+天空、云朵和模糊渐变等柔和背景适合设置 `resolution={0.5}`（Rust：`.resolution(0.5)`），以屏幕缩放的一半绘制，仅需计算四分之一的像素。平台使用线性过滤将画面拉伸至原本的区域。`nsh.size` 仍为以点表示的视图大小，`nsh.scale` 反映画面降低后的每点像素数，`Shader` 的子元素仍以原分辨率绘制。效果和过渡也可以通过此属性降低合成画面的分辨率。
 
 ## 子元素与裁剪
 
@@ -258,6 +262,7 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `source` | `.source(program)` | `string` | 定义 `fn shade(uv: vec2f) -> vec4f` 的 WGSL 源码。Rust 用 `Shader::compile(source)` 编译。 |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | `struct Uniforms` 各成员的值，按名称：数、颜色、动画值以及它们的列表。 |
 | `paused` | `.paused(bool)` | `boolean` | 停止 `nsh.time` 的时钟。默认 `false`。 |
+| `resolution` | `.resolution(n)` | `number` | shader 画面相对于屏幕缩放的比例（大于 0，最大为 1）。默认 1。 |
 
 `ShaderEffect` 和 `ScreenEffect` 接受上述属性（`source` 可省略），另外还有：
 
@@ -266,7 +271,7 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `progress` | `.progress(n)`、`.animated_progress(&value)` | `number \| AnimatedNode` | `nsh.progress`。默认 0。 |
 | `maxSampleOffset` | `.max_sample_offset(px(n))` | `number` | shader 超出区域绘制、画面延伸的距离（点）（`ShaderEffect` 和 `ShaderTransition`）。默认 0。 |
 
-`ShaderTransition` 和 `ScreenTransition` 接受 `source`、`uniforms` 和 `paused`，另外还有：
+`ShaderTransition` 和 `ScreenTransition` 接受 `source`、`uniforms`、`paused` 和 `resolution`，另外还有：
 
 | 属性 | Rust | 类型 | 说明 |
 |---|---|---|---|
@@ -297,13 +302,14 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。
 - 源码最多 64 KiB。
 - `struct Uniforms` 最多 4096 字节，成员类型为上表中的类型。
+- `resolution` 大于 0，最大为 1。超出范围或非有限的值按 1 处理，并输出警告。
 - 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader。
 
 生成噪声时，对点所在的整数格子做哈希（`bitcast<vec2u>(vec2i(floor(p)))` 再配合乘法和异或移位），而不是 `fract(sin(…) * 43758.5)`：整数哈希在每处计算同一格子时得到相同的值，因此值噪声在每种 GPU 上都无缝。示例库的 shader 中有一个这样的实现。
 
 ## 平台
 
-在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上以屏幕缩放渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
+在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上按指定的屏幕缩放比例渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
 
 shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
 

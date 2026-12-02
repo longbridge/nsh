@@ -3630,6 +3630,10 @@ pub enum Prop {
     /// `paused` (shaders): its clock (`nsh.time`) stands still.
     #[prop(js = "paused", on = SHADER, shared)]
     ShaderPaused(bool),
+    /// Fraction of the screen's scale at which a shader draws (greater
+    /// than 0, at most 1). Default 1.
+    #[prop(js = "resolution", default = 1.0, on = SHADER)]
+    ShaderResolution(f32),
     /// `progress` (shader effects): `nsh.progress`, a number or an animated
     /// value, which moves it natively.
     #[prop(js = "progress", on = EFFECT)]

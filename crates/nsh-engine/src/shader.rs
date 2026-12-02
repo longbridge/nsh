@@ -1277,12 +1277,22 @@ impl ShaderView {
         }
         let grow = 2.0 * self.overflow().0;
         let (w, h) = (self.size.width.0 + grow, self.size.height.0 + grow);
-        let mut scale = self.scale.max(0.0);
+        let resolution = self.layer.as_ref().map_or(1.0, |l| l.resolution);
+        let mut scale = self.scale.max(0.0) * resolution;
         let side = w.max(h) * scale;
         if side > MAX_SIDE as f32 {
             scale *= MAX_SIDE as f32 / side;
         }
-        ((w * scale).round() as u32, (h * scale).round() as u32)
+        // A reduced resolution may round a nonempty view to zero pixels.
+        let min = if resolution < 1.0 && self.scale > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
+        (
+            (w * scale).round().max(min) as u32,
+            (h * scale).round().max(min) as u32,
+        )
     }
 }
 
@@ -1464,6 +1474,45 @@ mod tests {
         view.set_slot(0, AnimationValue::Color(0x00ff00ff));
         let f = frame(&mut view, &renderer);
         assert_eq!(pixel(&f, 3, 1), [0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn resolution_combines_with_the_frame_limit() {
+        let mut view = ShaderView::default();
+        let layer = layer("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }", &[]);
+        view.set_size(size(px(3000.0), px(1500.0)), 3.0);
+        view.set_layer(Some(layer.clone()));
+        assert_eq!(view.pixels(), (4096, 2048));
+        view.set_layer(Some(Arc::new((*layer).clone().with_resolution(0.5))));
+        assert_eq!(view.pixels(), (4096, 2048));
+        view.set_layer(Some(Arc::new((*layer).clone().with_resolution(0.25))));
+        assert_eq!(view.pixels(), (2250, 1125));
+        view.set_layer(Some(Arc::new((*layer).clone().with_resolution(0.000001))));
+        assert_eq!(view.pixels(), (1, 1));
+        view.set_size(size(px(0.0), px(1500.0)), 3.0);
+        assert_eq!(view.pixels(), (0, 0));
+    }
+
+    #[test]
+    fn reduced_resolution_keeps_the_size_in_points() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(8.0), px(4.0)), 2.0);
+        let layer = layer(
+            "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.size / 8.0, nsh.scale / 2.0, 1.0); }",
+            &[],
+        );
+        view.set_layer(Some(layer.clone()));
+        let full = frame(&mut view, &renderer);
+        assert_eq!((full.width, full.height), (16, 8));
+        assert_eq!(pixel(&full, 0, 0), [255, 128, 255, 255]);
+        view.set_layer(Some(Arc::new((*layer).clone().with_resolution(0.5))));
+        let reduced = frame(&mut view, &renderer);
+        assert_eq!((reduced.width, reduced.height), (8, 4));
+        assert_eq!(pixel(&reduced, 0, 0), [255, 128, 128, 255]);
     }
 
     #[test]

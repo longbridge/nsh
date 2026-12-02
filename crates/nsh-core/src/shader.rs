@@ -1191,6 +1191,8 @@ pub struct ShaderLayer {
     pub nodes: Vec<NodeId>,
     /// Its clock stands still (`nsh.time` keeps its value).
     pub paused: bool,
+    /// Fraction of the screen's scale at which the frame is drawn.
+    pub resolution: f32,
     /// What it draws ([`ShaderRole`]).
     pub role: ShaderRole,
     /// How far beyond the box it draws and its pictures reach, in points
@@ -1240,10 +1242,22 @@ impl ShaderLayer {
             slots,
             nodes,
             paused: false,
+            resolution: 1.0,
             role: ShaderRole::Fill,
             overflow: Points::ZERO,
             progress: Percentage(0.0),
         }
+    }
+
+    /// The same layer drawing at a fraction of the screen's scale.
+    /// Nonpositive or nonfinite values use 1; values above 1 clamp to 1.
+    pub fn with_resolution(mut self, resolution: f32) -> Self {
+        self.resolution = if resolution.is_finite() && resolution > 0.0 {
+            resolution.min(1.0)
+        } else {
+            1.0
+        };
+        self
     }
 
     /// The same layer drawing as `role`.
@@ -1594,6 +1608,17 @@ fn shade(uv: vec2f) -> vec4f {
             "var<private> seed: f32 = 0.5;\nfn shade(uv: vec2f) -> vec4f { return vec4f(seed); }",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn resolution_is_a_positive_fraction() {
+        let shader = Shader::compile(GRADIENT).unwrap();
+        let layer = ShaderLayer::new(shader, &[], &mut Vec::new());
+        assert_eq!(layer.resolution, 1.0);
+        for invalid in [0.0, -0.5, 2.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(layer.clone().with_resolution(invalid).resolution, 1.0);
+        }
+        assert_eq!(layer.with_resolution(0.5).resolution, 0.5);
     }
 
     #[test]

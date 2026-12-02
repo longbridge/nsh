@@ -88,6 +88,32 @@ fn uniforms_are_packed_and_animated_ones_bound() {
 }
 
 #[test]
+fn resolution_changes_and_resets_without_replacing_the_program() {
+    let (_engine, rx) = start(
+        r##"import { mount, signal, Shader } from "nsh";
+const resolution = signal<number | undefined>(undefined);
+setTimeout(() => resolution.set(0.5), 100);
+setTimeout(() => resolution.set(undefined), 200);
+mount(() => (
+  <Shader
+    source="fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }"
+    resolution={resolution()}
+    style={{ width: 100, height: 50 }}
+  />
+));
+"##,
+    );
+    let (layers, _) = layers(&rx, 3);
+    assert_eq!(layers.len(), 3);
+    let layers: Vec<_> = layers.iter().map(|l| l.as_ref().unwrap()).collect();
+    assert_eq!(
+        layers.iter().map(|l| l.resolution).collect::<Vec<_>>(),
+        [1.0, 0.5, 1.0]
+    );
+    assert!(layers.iter().all(|l| l.shader == layers[0].shader));
+}
+
+#[test]
 fn a_program_that_does_not_compile_draws_nothing() {
     let (_engine, rx) = start(
         r##"import { mount, Shader } from "nsh";
