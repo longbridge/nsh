@@ -622,17 +622,71 @@ fn a_month_picked_with_the_keyboard_hands_the_focus_to_the_days() {
     });
     app.press("text:M10/2026").unwrap();
     see(&mut app, "m10*");
-    // The month toggle, Next, then the months (the press left the focus
-    // before the toggle).
-    for _ in 0..5 {
+    // The toggles, then the months: one stop, on the shown month (the
+    // press left the focus before the toggle).
+    for _ in 0..3 {
         app.press_key("tab").unwrap();
     }
+    see(&mut app, "m10*^");
+    // Up a row from October is July, Home the row's first, Left the month
+    // before; Left past January goes nowhere.
+    app.press_key("up").unwrap();
+    see(&mut app, "m7^");
+    app.press_key("end").unwrap();
+    see(&mut app, "m9^");
+    app.press_key("home").unwrap();
+    see(&mut app, "m7^");
+    app.press_key("up").unwrap();
+    app.press_key("up").unwrap();
+    see(&mut app, "m1^");
+    app.press_key("left").unwrap();
+    see(&mut app, "m1^");
+    app.press_key("down").unwrap();
+    app.press_key("right").unwrap();
+    app.press_key("right").unwrap();
+    see(&mut app, "m6^");
+    app.press_key("left").unwrap();
+    app.press_key("left").unwrap();
+    app.press_key("left").unwrap();
     app.press_key("space").unwrap();
     see(&mut app, "M3/2026");
     // The days' stop has the keyboard: the arrows move it.
     see(&mut app, "3-1^");
     app.press_key("right").unwrap();
     see(&mut app, "3-2^");
+}
+
+#[test]
+fn the_years_are_one_stop_whose_keys_turn_the_pages() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 30).into(),
+        ..props()
+    });
+    app.press("text:Y2026").unwrap();
+    see(&mut app, "y2026*");
+    // Previous, the toggles, Next, then the years: one stop, on the shown
+    // year (the press left the focus at the start).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+    // Rows of five from 2016: Down is 2031, past the page's last row the
+    // next page shows.
+    app.press_key("down").unwrap();
+    see(&mut app, "y2031^");
+    app.press_key("down").unwrap();
+    see(&mut app, "y2036^");
+    assert!(!app.shows("y2035"));
+    app.press_key("pageup").unwrap();
+    see(&mut app, "y2016^");
+    app.press_key("end").unwrap();
+    see(&mut app, "y2020^");
+    app.press_key("pagedown").unwrap();
+    see(&mut app, "y2040^");
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2040");
+    // The days' stop has the keyboard.
+    see(&mut app, "10-1^");
 }
 
 #[test]
