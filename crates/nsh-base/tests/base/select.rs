@@ -1206,6 +1206,16 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+/// Titles a US key does not type: accented and Cyrillic.
+fn worldly() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("apple", "Apple"),
+        SelectItem::new("eclair", "Éclair"),
+        SelectItem::new("borscht", "Борщ"),
+        SelectItem::new("ice", "Ice"),
+    ]
+}
+
 fn places() -> Vec<SelectItem> {
     vec![
         SelectItem::new("nl", "Netherlands"),
@@ -1213,6 +1223,35 @@ fn places() -> Vec<SelectItem> {
         SelectItem::new("nz", "New Zealand"),
         SelectItem::new("no", "Norway"),
     ]
+}
+
+#[test]
+fn typeahead_takes_the_characters_a_key_types() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Shift's capital is typed text, as the lower case letter is.
+    app.key("shift+i");
+    app.see_row(">Ice");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    // A French layout's key types `é`, a Russian one's `б`: no keystroke
+    // names them.
+    app.press_char("é").unwrap();
+    app.see_row(">Éclair");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.press_char("Б").unwrap();
+    app.see_row(">Борщ");
+}
+
+#[test]
+fn a_shortcut_with_command_or_control_is_not_typed() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("ctrl+i");
+    app.key("cmd+i");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Apple"));
 }
 
 #[test]

@@ -69,7 +69,8 @@ pub enum ButtonEvent {
 /// style it, its states with `active:`, `hover:`, `focus-visible:` (the
 /// keyboard's ring), `selected:` and `disabled:` classes or `activeStyle`,
 /// `hoverStyle`, `focusVisibleStyle`, `selectedStyle` and `disabledStyle`,
-/// and its children are its content.
+/// and its children are its content: a string among them
+/// (`<Button>Save</Button>`) shows as a text, in the button's color.
 /// `hitSlop` widens where presses count past its bounds, as a view's does.
 /// In a `Toolbar` (or a `ToggleGroup`), it is one of the toolbar's items:
 /// a stop of the keyboard focus only while it is the item Tab enters the
@@ -93,5 +94,13 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
         .on_press(move |_: &()| cx.emit(ButtonEvent::Press))
         .on_press_down(move |_: &()| cx.emit(ButtonEvent::PressDown))
         .on_press_up(move |_: &()| cx.emit(ButtonEvent::PressUp))
-        .child(props.children)
+        // A string (`<Button>Apply</Button>`) goes in a text, where it
+        // shows; anything else (a `Text`, an icon) as it is.
+        .children_each(props.children, |child, _| {
+            if child.__is_string() {
+                text("").child(child).into_element()
+            } else {
+                child.into_element()
+            }
+        })
 }

@@ -292,7 +292,7 @@ pub use crate::{
         locale_settings, log_file, measure_text, motion, move_to_trash, network,
         next_app_url_change, next_frame, next_notification_press, next_open_files,
         next_second_instance, next_url_scheme_open, next_url_scheme_open_for,
-        notification_permission, on_back_press, on_back_progress, on_key, on_key_with, open_path,
+        notification_permission, on_back_press, on_back_progress, on_key, on_key_char, on_key_with, open_path,
         open_url, os, os_version, perf_stats, pick_files, pick_images, pick_paths, pick_save_path,
         pick_screen_color, pixel_ratio, platform_name, prefetch_image, provide_context,
         reads_active_descendants, reduce_motion, register_font, request_animation_frame,
