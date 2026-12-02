@@ -151,8 +151,13 @@ frame, and scrolling while they tick holds 143 of 144 frames, ~3 ms a frame.
 The table is one stop of Tab, as gpui-component's (a `tab_stop` focus handle): its hit layer's content box, whose
 `onFocus` / `onBlur` set the table's focus (`Dt::set_focus`), which binds its keys; its rows, titles and sort buttons
 are `focusable(false)`, and so are its columns' resize handles in a terminal, where a lone `ResizeHandle` is a stop
-(`PointerOnly`, provided around them: resizing is the mouse's, as gpui-component's). While it has the keyboard Tab moves the selection, as gpui-component's, and Escape gives it
-back; Enter / Return activates the selection's row (`onRowActivate`), bound like a list's (`for_focus`) and not while a
+(`PointerOnly`, provided around them: resizing is the mouse's, as gpui-component's). While it has the keyboard Tab and Shift+Tab move the selection when cells select, along the row and on to the next
+(or previous) row as a spreadsheet's (`Nav::tab`, which `loopSelection` does not wrap); past the last cell, before the
+first, and with only rows or columns selectable they are not bound (`Dt::tab_edges`) and move the focus out,
+WAI-ARIA's grid. Escape clears the selection, then gives the keyboard back and blurs the hit layer, so
+`focus-within:` styles follow; Enter /
+Return activates the selection's row (`onRowActivate`), or sorts a selected sortable column as its sort button does
+(Space too), bound like a list's (`for_focus`) and not while a
 text input edits or a control inside the table has the focus; a terminal binds them the same (`docs/dev/tui.md`
 "Interaction"). A press,
 `focus()` and `blur()` set the same flag. Tab stops at pressables and `focusable(true)` views on macOS and the web
