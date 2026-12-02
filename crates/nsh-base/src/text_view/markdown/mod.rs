@@ -275,11 +275,16 @@ thread_local! {
     /// The longest text one `markdown-rs` parse read on this thread: a long
     /// text read in parts is never parsed whole.
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many bytes `markdown-rs` parses read on this thread, in all.
+    static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     #[cfg(test)]
-    LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+    {
+        LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+        PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
+    }
     let mdx = parser.options.mdx;
     match markdown::to_mdast(text, &options(parser, first, mdx)) {
         Ok(root) => root,
