@@ -30,8 +30,9 @@ use std::{
 
 use futures_channel::mpsc::{UnboundedSender, unbounded};
 use gpui::{
-    AnyElement, App as GpuiApp, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px, rgba,
+    AnyElement, App as GpuiApp, Context, FocusHandle, FontWeight, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled,
+    accesskit::Role, div, px, rgba,
 };
 use nsh_dev::{
     DevClient, DevEvent, HostInfo,
@@ -180,6 +181,8 @@ pub(crate) struct DevSession {
     shown: u64,
     /// A build waits for the developer: the update prompt shows.
     prompt: bool,
+    /// The update prompt's Tab stop.
+    prompt_focus: FocusHandle,
     error: Option<DevError>,
     /// A hot update threw part way: the modules it did not run keep their
     /// old code, and later updates (only what changed since) never run
@@ -303,6 +306,7 @@ pub(crate) fn start(this: &AppView, url: String, held: bool, cx: &mut Context<Ap
         status: None,
         shown: 0,
         prompt: false,
+        prompt_focus: cx.focus_handle().tab_stop(true),
         error: None,
         partial: false,
         errored: false,
@@ -720,7 +724,11 @@ pub(crate) fn wrap(view: &AppView, surface: AnyElement, cx: &mut Context<AppView
     if let Some((text, _)) = &dev.status {
         root = root.child(status_line(text));
     } else if dev.prompt {
-        root = root.child(update_prompt(crate::system::dark(view.surface()), cx));
+        root = root.child(update_prompt(
+            crate::system::dark(view.surface()),
+            &dev.prompt_focus,
+            cx,
+        ));
     }
     root.into_any_element()
 }
@@ -730,12 +738,20 @@ const PROMPT_TITLE: &str = "Update ready · Reload";
 
 /// The update prompt: a small pill at the top center, clear of the
 /// window's corners, in the app's light or dark colors, with hover and
-/// pressed states; a click applies the build that waits.
-fn update_prompt(dark: bool, cx: &mut Context<AppView>) -> impl IntoElement {
+/// pressed states and a focus ring; a click, or Enter or Space while
+/// it has focus, applies the build that waits. Screen readers read it as
+/// a button.
+fn update_prompt(dark: bool, focus: &FocusHandle, cx: &mut Context<AppView>) -> impl IntoElement {
     let (fill, hover, pressed, border, text) = if dark {
         (0x2c2c2eff, 0x3a3a3cff, 0x464648ff, 0xffffff26, 0xffffffff)
     } else {
         (0xffffffff, 0xf0f0f2ff, 0xe0e0e2ff, 0x00000026, 0x1c1c1eff)
+    };
+    let ring = if dark { 0x0a84ffff } else { 0x007affff };
+    let reload = |view: &mut AppView| {
+        if let Some(dev) = view.dev.borrow().as_ref() {
+            let _ = dev.tx.unbounded_send(Msg::Reload);
+        }
     };
     div()
         .absolute()
@@ -747,6 +763,9 @@ fn update_prompt(dark: bool, cx: &mut Context<AppView>) -> impl IntoElement {
         .child(
             div()
                 .id("nsh-dev-reload")
+                .track_focus(focus)
+                .role(Role::Button)
+                .aria_label("Update ready, Reload")
                 .flex()
                 .items_center()
                 .gap(px(6.0))
@@ -763,9 +782,13 @@ fn update_prompt(dark: bool, cx: &mut Context<AppView>) -> impl IntoElement {
                 .whitespace_nowrap()
                 .hover(move |style| style.bg(rgba(hover)))
                 .active(move |style| style.bg(rgba(pressed)))
-                .on_click(cx.listener(|view, _, _, _| {
-                    if let Some(dev) = view.dev.borrow().as_ref() {
-                        let _ = dev.tx.unbounded_send(Msg::Reload);
+                .focus_visible(move |style| style.border_color(rgba(ring)))
+                .on_click(cx.listener(move |view, _, _, _| reload(view)))
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if (key == "enter" || key == "space") && !event.is_held {
+                        reload(view);
+                        cx.stop_propagation();
                     }
                 }))
                 // The refresh arrow, drawn as text: no icon asset here.
