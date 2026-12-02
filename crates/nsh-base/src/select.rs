@@ -42,8 +42,10 @@
 //!   which goes on to what is under the pointer, or by Tab), the keyboard
 //!   focus returns to the trigger on the desktops.
 //!
-//! Typeahead binds one key per character, `a`–`z` and `0`–`9`: the
-//! letters and digits of a US layout, without input methods.
+//! Typeahead binds one key per character, `a`–`z` (with Shift too) and
+//! `0`–`9`: the letters and digits of a US layout, without input methods.
+//! While a string is being typed, Space goes on it rather than opening or
+//! choosing (`listbox::bind_typeahead`).
 
 use std::rc::Rc;
 
