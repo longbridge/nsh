@@ -4727,6 +4727,9 @@ covers [events] Editor.onSearchChange
 covers [events] Editor.onFindWithSelection
 covers [props] Editor.minRows
 covers [props] Editor.maxRows
+covers [props] Editor.softWrap
+covers [props] Editor.scrollBeyondLastLine
+covers [props] Editor.classes
 covers [props] Editor.showWhitespaces
 covers [props] Editor.foldRanges
 covers [events] Editor.onFoldChange
@@ -4769,6 +4772,48 @@ tap id:measure
 expect Rows: 80 130
 covers [props] Editor.blocks
 covers [props] Editor.renderBlock
+
+# base-editor-props
+tap id:case-base-editor-props
+# The first editor's text is in the app's font, its rows the app's
+# height, and it has no gutter: no line numbers, nothing folds.
+expect fn main() {
+style text:"fn main() {" fontFamily Courier
+style text:"fn main() {" fontSize 16
+tap id:measure
+expect Read: caret 24 folds 0
+absent 3
+# The second editor's line numbers report the line pressed.
+tap text:2
+expect Numbered: 1
+# Without auto close a bracket stays alone; without auto indent a new
+# line after it starts at the left.
+event label:Plain onFocus
+type label:Plain {
+expect Plain: "{"
+key enter
+expect Plain: "{\n"
+# Tab indents two columns, or with a tab.
+event label:Indent onFocus
+key tab
+expect Indented: "  "
+event label:Tabs onFocus
+key tab
+expect Tabbed: "\t"
+# Moving the caret down keeps two rows below it in view.
+tap id:surround
+expect Read: scroll 160
+covers [props] Editor.fontFamily
+covers [props] Editor.fontSize
+covers [props] Editor.lineHeight
+covers [props] Editor.lineNumbers
+covers [props] Editor.folding
+covers [events] Editor.onLineNumberPress
+covers [props] Editor.autoClose
+covers [props] Editor.autoIndent
+covers [props] Editor.tabSize
+covers [props] Editor.hardTabs
+covers [props] Editor.cursorSurroundingLines
 
 # base-diff
 tap id:case-base-diff
@@ -5302,6 +5347,8 @@ event label:ReadonlyNotes onCompositionChange composing=false text=""
 expect Heard: 2
 expect Doc: Notes
 covers [events] RichEditor.onReadonlyInput
+covers [props] RichEditor.editable
+covers [props] RichEditor.editor
 
 # base-rich-editor-accessory
 tap id:case-base-rich-editor-accessory
