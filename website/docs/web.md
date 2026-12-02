@@ -228,7 +228,8 @@ Without the flag each app gets its own runtime, trimmed to what it uses, which i
 An app with Rust components of its own has its own runtime, and `--shared-runtime` fails for it.
 
 An app's own UI set made of parts ([A set in parts](./rust.md#a-set-in-parts)) is linked the same way: the parts the
-first screen imports are in `nsh.<digest>.wasm`, and those only other screens import come with them.
+first screen imports, and those of the set as a whole, are in `nsh.<digest>.wasm`, and those only other screens
+import come with them.
 
 ### Deploy it
 

@@ -214,7 +214,7 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 
 不加这个参数时，每个应用都有自己的运行时，只包含用到的部分，站点只有一个应用时更小。应用带有自己的 Rust 组件时使用自己的运行时，`--shared-runtime` 会对它报错。
 
-应用自己的 UI set 分成 part 时（[分成 part 的 UI set](./rust.md#分成-part-的-ui-set)）也按同样的方式链接：首屏导入的 part 在 `nsh.<digest>.wasm` 里，只有其他页面导入的 part 随这些页面一起下载。
+应用自己的 UI 集合分成多个部分时（[分成多个部分的 UI 集合](./rust.md#分成多个部分的-ui-集合)）也按同样的方式链接：首屏导入的部分以及为整个集合注册的部分在 `nsh.<digest>.wasm` 里，只有其他页面导入的部分随这些页面一起下载。
 
 ### 部署
 

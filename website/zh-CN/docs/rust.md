@@ -628,31 +628,42 @@ crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
 
-## 分成 part 的 UI set
+## 分成多个部分的 UI 集合
 
-组件很多的 crate 可以把 `#[native_module]` 写在一个内联模块上，而不是函数上。模块中每个接收 `registry: &mut Registry`
-的 `pub fn` 都是 set 的一个 part，其他函数是辅助函数。整个 set 就是按顺序排列的所有 part，`registry()` 仍然是整个 set：
+组件很多的 crate 可以把 `#[native_module]` 写在一个内联模块上，而不是函数上。模块中每个标记了 `#[part]` 的函数都是集合的一个部分，
+以函数名命名；其他函数是普通的辅助函数。部分的签名是 `fn name(registry: &mut Registry)`，可见性不限，也可以放在 `#[cfg]` 下。
+整个集合就是按顺序排列的所有部分，`registry()` 仍然是整个集合：
 
 ```rust
 #[native_module("acme/ui")]
 mod native {
     use super::*;
 
-    /// `button.rs`。
-    pub fn button(registry: &mut Registry) {
+    /// `Button`。
+    #[part]
+    fn button(registry: &mut Registry) {
         registry.register::<Button>();
     }
 
-    /// `date_picker.rs`。
-    pub fn date_picker(registry: &mut Registry) {
+    /// `DatePicker` 及其系列组件。
+    #[part]
+    fn date_picker(registry: &mut Registry) {
         registry.register::<DatePicker>().register::<DateRangePicker>();
+    }
+
+    /// 集合的主题：只要应用导入了这个集合就会保留。
+    #[part]
+    fn theme(registry: &mut Registry) {
+        registry.tokens_from(read_tokens);
     }
 }
 ```
 
-在 Web 上，TSX 应用的运行时只链接代码导入了其导出的 part，所以只用一个组件的应用不会带上整个组件库；只有
-`import()` 加载的代码才用到的 part，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。原生运行器以及 Rust
-应用的根组件（`"root"`）链接全部 part。每个组件文件对应一个 part，拆分方式最容易理解。
+在 Web 上，TSX 应用的运行时链接代码导入了其导出的部分，所以只用一个组件的应用不会带上整个组件库；只有 `import()`
+加载的代码才用到的部分，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。为整个集合注册内容的部分（setup、文件、
+token、滚动条、GPU 渲染器、fake 或子模块），只要应用导入了这个集合就会链接，只为副作用导入也一样。原生运行器以及 Rust
+应用的根组件（`"root"`）链接全部部分。Rust 代码按名字创建的组件（`ComponentElement::by_name`）要和这段代码放在同一个部分，
+或者放在为整个集合注册的部分里。每个组件文件对应一个部分，拆分方式最容易理解。
 
 ## 在 Web 上使用浏览器 API
 

@@ -1066,10 +1066,38 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
+    /// The parts it was registered in ([`Registry::part`]), in order.
+    parts: Arc<Vec<PartRecord>>,
+    /// Whether a part is registering: what is registered is the last
+    /// part's.
+    in_part: bool,
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
 type Setup = Arc<dyn Fn() + Send + Sync>;
+
+/// A part of a UI set: what registers it into the set's registry
+/// ([`Registry::part`]).
+pub type Part = fn(&mut Registry);
+
+/// What a part of a set registered ([`Registry::part`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PartRecord {
+    /// Its name.
+    pub(crate) name: &'static str,
+    /// The names of the components it registered
+    /// ([`ComponentSpec::name`]).
+    pub(crate) components: Vec<&'static str>,
+    /// The names JS imports of the rest of what it registered: its
+    /// modules', classes' and values'.
+    pub(crate) names: Vec<&'static str>,
+    /// The specifiers of the sets it serves under its set's
+    /// ([`Registry::submodule`]).
+    pub(crate) submodules: Vec<&'static str>,
+    /// Whether it registered for the set as a whole: a setup, files,
+    /// tokens, scroll bars, a GPU renderer, a fake or a submodule.
+    pub(crate) set_level: bool,
+}
 
 impl fmt::Debug for Registry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1132,6 +1160,7 @@ impl Registry {
                 of_set(self.ui_set.or(self.namespace)),
             );
         }
+        let name = spec.name;
         types.insert(
             spec.name,
             ComponentType {
@@ -1140,6 +1169,9 @@ impl Registry {
                 id,
             },
         );
+        if let Some(part) = self.part_registering() {
+            part.components.push(name);
+        }
         self.classes_named(refs)
     }
 
@@ -1179,6 +1211,9 @@ impl Registry {
                 type_name,
             },
         );
+        if let Some(part) = self.part_registering() {
+            part.names.push(M::NAME);
+        }
         let mut refs = Vec::new();
         for f in M::FUNCTIONS {
             (f.refs)(&mut refs);
@@ -1239,6 +1274,9 @@ impl Registry {
                 type_name,
             },
         );
+        if let Some(part) = self.part_registering() {
+            part.names.push(def.name);
+        }
         // What its members name, in turn (it is registered: a cycle ends).
         let mut refs = Vec::new();
         for m in def.members {
@@ -1253,6 +1291,9 @@ impl Registry {
         let r = Arc::make_mut(&mut self.reexports);
         r.0.extend_from_slice(values);
         r.1.extend_from_slice(types);
+        if let Some(part) = self.part_registering() {
+            part.names.extend_from_slice(values);
+        }
         self
     }
 
@@ -1297,6 +1338,64 @@ impl Registry {
             }
         }
         out
+    }
+
+    /// Registers part `name` of the set: runs `register` on it and records
+    /// what that adds, which the set's description lists
+    /// ([`SetDescription::parts`](super::description::SetDescription::parts)):
+    /// the exports, and whether the part registers for the set as a whole
+    /// (a setup, files, tokens, scroll bars, a GPU renderer, a fake or a
+    /// submodule). A web runtime made for a TSX app links the parts whose
+    /// exports the app imports, and those of the set as a whole whenever it
+    /// imports the set. `#[native_module]` on a module calls it for each of
+    /// its `#[part]` functions, in order.
+    ///
+    /// # Panics
+    ///
+    /// When the set has a part of that name already, or a part registers
+    /// another.
+    #[track_caller]
+    pub fn part(&mut self, name: &'static str, register: Part) -> &mut Self {
+        assert!(
+            !self.in_part,
+            "part `{name}` is registered from another part{}: register parts one after another",
+            of_set(self.ui_set.or(self.namespace))
+        );
+        assert!(
+            self.parts.iter().all(|p| p.name != name),
+            "two parts are named `{name}`{}",
+            of_set(self.ui_set.or(self.namespace))
+        );
+        Arc::make_mut(&mut self.parts).push(PartRecord {
+            name,
+            ..PartRecord::default()
+        });
+        self.in_part = true;
+        register(self);
+        self.in_part = false;
+        self
+    }
+
+    /// The part registering now ([`Registry::part`]), if one is.
+    fn part_registering(&mut self) -> Option<&mut PartRecord> {
+        if !self.in_part {
+            return None;
+        }
+        Arc::make_mut(&mut self.parts).last_mut()
+    }
+
+    /// Records that the part registering now, if one is, registers for the
+    /// set as a whole ([`Registry::part`]).
+    fn set_level(&mut self) -> &mut Self {
+        if let Some(part) = self.part_registering() {
+            part.set_level = true;
+        }
+        self
+    }
+
+    /// The parts the set was registered in ([`Registry::part`]), in order.
+    pub(crate) fn part_records(&self) -> &[PartRecord] {
+        &self.parts
     }
 
     /// The registry of a UI set apps import as `specifier`
@@ -1345,7 +1444,12 @@ impl Registry {
             "a submodule is a UI set under a path of its set's specifier: {:?} under {:?}",
             set.ui_set, self.ui_set
         );
+        let specifier = set.ui_set;
         Arc::make_mut(&mut self.submodules).push(set);
+        if let Some(part) = self.part_registering() {
+            part.submodules.extend(specifier);
+            part.set_level = true;
+        }
         self
     }
 
@@ -1364,6 +1468,9 @@ impl Registry {
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {
         Arc::make_mut(&mut self.native_values).extend_from_slice(values);
+        if let Some(part) = self.part_registering() {
+            part.names.extend_from_slice(values);
+        }
         self
     }
 
@@ -1387,14 +1494,14 @@ impl Registry {
         files: &'static [super::AssetFile],
     ) -> &mut Self {
         Arc::make_mut(&mut self.assets).push((targets, files));
-        self
+        self.set_level()
     }
 
     /// Makes the design tokens of the app's theme file, and the defaults
     /// (`nsh-base`'s theme): the core reads `nsh.json`'s `"theme"` with it.
     pub fn tokens_from(&mut self, source: super::TokenSource) -> &mut Self {
         self.tokens = Some(source);
-        self
+        self.set_level()
     }
 
     /// Makes the built-in bar of the scroll views and lists that show one
@@ -1403,7 +1510,7 @@ impl Registry {
     /// serves, the first that has one makes them.
     pub fn scrollbars_from(&mut self, source: ScrollbarSource) -> &mut Self {
         self.scrollbars = Some(source);
-        self
+        self.set_level()
     }
 
     /// How the set makes the views' built-in scroll bars
@@ -1421,7 +1528,7 @@ impl Registry {
     /// `#[native_module]` function.
     pub fn setup(&mut self, f: impl Fn() + Send + Sync + 'static) -> &mut Self {
         Arc::make_mut(&mut self.setups).push(Arc::new(f));
-        self
+        self.set_level()
     }
 
     /// Registers `source` as the renderer of GPU views named `name`
@@ -1437,7 +1544,7 @@ impl Registry {
         let renderers = Arc::make_mut(&mut self.gpu_renderers);
         renderers.retain(|(n, _)| *n != name);
         renderers.push((name, source));
-        self
+        self.set_level()
     }
 
     /// The renderer registered as `name` ([`Self::gpu_renderer_source`]).
@@ -1467,7 +1574,7 @@ impl Registry {
             of_set(self.ui_set.or(self.namespace))
         );
         Arc::make_mut(&mut self.fakes).push((name, fake));
-        self
+        self.set_level()
     }
 
     /// The fakes [`Registry::fake`] gave the set and the sets served under

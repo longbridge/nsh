@@ -1,10 +1,15 @@
 //! The app's UI sets as their gates add them (`src/app_sets.rs`): the
-//! parts of one set make up one set, each part registers once, and a part
-//! added after the app started grows the set it belongs to.
+//! parts of one set make up one set in the set's order, each part
+//! registers once, and a part added after the app started grows the set it
+//! belongs to.
 
 use nsh_core::element::Registry;
 
 use crate::app_sets::AppSets;
+
+fn theme(registry: &mut Registry) {
+    registry.native_values(&["Theme"]);
+}
 
 fn button(registry: &mut Registry) {
     registry.native_values(&["Button"]);
@@ -14,7 +19,7 @@ fn dialog(registry: &mut Registry) {
     registry.native_values(&["Dialog"]);
 }
 
-fn names(sets: &AppSets) -> Vec<(Option<&str>, Vec<&str>)> {
+fn names(sets: &mut AppSets) -> Vec<(Option<&'static str>, Vec<&'static str>)> {
     sets.sets()
         .iter()
         .map(|s| (s.specifier(), s.native_value_names().to_vec()))
@@ -24,40 +29,70 @@ fn names(sets: &AppSets) -> Vec<(Option<&str>, Vec<&str>)> {
 #[test]
 fn the_parts_of_a_set_make_up_one_set() {
     let mut sets = AppSets::new();
-    assert!(sets.add_part("app/ui", "button", button));
-    assert!(sets.add_part("app/ui", "dialog", dialog));
-    assert_eq!(names(&sets), [(Some("app/ui"), vec!["Button", "Dialog"])]);
+    assert!(sets.add_part("app/ui", "button", 1, button));
+    assert!(sets.add_part("app/ui", "dialog", 2, dialog));
+    assert_eq!(
+        names(&mut sets),
+        [(Some("app/ui"), vec!["Button", "Dialog"])]
+    );
+}
+
+/// The page calls the gates of its main module in no order of the set's:
+/// the set registers its parts in its own order, as native runners do, so
+/// what a later part sets over an earlier one (tokens, a GPU renderer of
+/// the same name) is the same everywhere.
+#[test]
+fn the_parts_of_a_set_register_in_the_set_s_order() {
+    let mut sets = AppSets::new();
+    sets.add_part("app/ui", "dialog", 2, dialog);
+    sets.add_part("app/ui", "theme", 0, theme);
+    sets.add_part("app/ui", "button", 1, button);
+    assert_eq!(
+        names(&mut sets),
+        [(Some("app/ui"), vec!["Theme", "Button", "Dialog"])]
+    );
+    // Its parts, as described.
+    let set = &sets.sets()[0];
+    let description = nsh_core::element::description::SetDescription::of(set).unwrap();
+    let parts: Vec<&str> = description.parts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(parts, ["theme", "button", "dialog"]);
 }
 
 #[test]
 fn a_part_added_again_registers_nothing() {
     let mut sets = AppSets::new();
-    assert!(sets.add_part("app/ui", "button", button));
-    assert!(!sets.add_part("app/ui", "button", button));
-    assert_eq!(names(&sets), [(Some("app/ui"), vec!["Button"])]);
+    assert!(sets.add_part("app/ui", "button", 0, button));
+    assert!(!sets.add_part("app/ui", "button", 0, button));
+    assert_eq!(names(&mut sets), [(Some("app/ui"), vec!["Button"])]);
     // The same name in another set is another part.
-    assert!(sets.add_part("app/charts", "button", button));
+    assert!(sets.add_part("app/charts", "button", 0, button));
     assert_eq!(sets.sets().len(), 2);
 }
 
 #[test]
 fn a_part_added_later_grows_its_set_beside_the_others() {
     let mut sets = AppSets::new();
-    sets.add_part("app/ui", "button", button);
+    sets.add_part("app/ui", "theme", 0, theme);
+    sets.add_part("app/ui", "dialog", 2, dialog);
     let mut whole = Registry::ui_set("app/storage");
     whole.native_values(&["Storage"]);
     sets.add(whole);
-    // A side module's gate, once the app runs: the set of the parts grows,
-    // in its place; the set added whole stays as it was.
-    sets.add_part("app/ui", "dialog", dialog);
     assert_eq!(
-        names(&sets),
+        names(&mut sets)[0],
+        (Some("app/ui"), vec!["Theme", "Dialog"])
+    );
+    // A side module's gate, once the app runs: the set of the parts grows,
+    // in its place and in the set's order; the set added whole stays as it
+    // was.
+    sets.add_part("app/ui", "button", 1, button);
+    assert_eq!(
+        names(&mut sets),
         [
-            (Some("app/ui"), vec!["Button", "Dialog"]),
+            (Some("app/ui"), vec!["Theme", "Button", "Dialog"]),
             (Some("app/storage"), vec!["Storage"]),
         ]
     );
     // A set added whole again replaces nothing.
     sets.add(Registry::ui_set("app/storage"));
-    assert_eq!(names(&sets)[1], (Some("app/storage"), vec!["Storage"]));
+    assert_eq!(names(&mut sets)[1], (Some("app/storage"), vec!["Storage"]));
 }

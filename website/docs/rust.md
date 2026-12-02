@@ -699,31 +699,43 @@ crate they depend on by path, rebuilds the app and restarts it.
 
 ## A set in parts
 
-A crate with many components can give `#[native_module]` an inline module instead of a function. Each `pub fn` in it
-that takes `registry: &mut Registry` is a part of the set; its other functions are helpers. The set is every part, in
-order, and `registry()` is still the whole set:
+A crate with many components can give `#[native_module]` an inline module instead of a function. Each function in it
+marked `#[part]` is a part of the set, named after the function; its other functions are ordinary helpers. A part is
+`fn name(registry: &mut Registry)`, of any visibility, and may sit under `#[cfg]`. The set is every part, in order,
+and `registry()` is still the whole set:
 
 ```rust
 #[native_module("acme/ui")]
 mod native {
     use super::*;
 
-    /// `button.rs`.
-    pub fn button(registry: &mut Registry) {
+    /// `Button`.
+    #[part]
+    fn button(registry: &mut Registry) {
         registry.register::<Button>();
     }
 
-    /// `date_picker.rs`.
-    pub fn date_picker(registry: &mut Registry) {
+    /// `DatePicker` and its family.
+    #[part]
+    fn date_picker(registry: &mut Registry) {
         registry.register::<DatePicker>().register::<DateRangePicker>();
+    }
+
+    /// The set's theme: kept whenever the app imports the set.
+    #[part]
+    fn theme(registry: &mut Registry) {
+        registry.tokens_from(read_tokens);
     }
 }
 ```
 
-On the web, a TSX app's runtime links only the parts whose exports its code imports, so an app that uses one
-component does not ship the whole library, and the parts that only code loaded with `import()` uses are downloaded
-with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link every
-part. A part per file of components keeps the split easy to follow.
+On the web, a TSX app's runtime links the parts whose exports its code imports, so an app that uses one component
+does not ship the whole library, and the parts that only code loaded with `import()` uses are downloaded with that
+code ([Split bundles](./web.md#split-bundles)). A part that registers for the set as a whole (a setup, files, tokens,
+scroll bars, a GPU renderer, a fake or a submodule) is linked whenever the app imports the set, even for its effects
+only. Native runners, and a Rust app's root (`"root"`), link every part. A component that Rust code makes by name
+(`ComponentElement::by_name`) belongs in the same part as that code, or in a part of the set as a whole. A part per
+file of components keeps the split easy to follow.
 
 ## Browser APIs on the web
 

@@ -1652,28 +1652,37 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
-/// On an inline module instead, every `pub fn name(registry: &mut
-/// Registry)` in it is a part of the set, named after the function, and
-/// the set is its parts in order: a web runtime made for a TSX app keeps
-/// the parts whose exports the app imports and loads those of code it
-/// imports later on demand; native runners and a Rust app's root link every
-/// part. The module's other items, its other functions included, are its
-/// own. It also makes `registry()`, the whole set.
+/// On an inline module instead, each function in it marked `#[part]`
+/// is a part of the set, named after the function (`r#type`: `type`), and
+/// the set is its parts in order (`Registry::part`): a web runtime made for
+/// a TSX app keeps the parts whose exports the app imports, and those that
+/// register for the set as a whole (a setup, files, tokens, scroll bars, a
+/// GPU renderer, a fake, a submodule) whenever it imports the set; it loads
+/// the parts of code imported later on demand. Native runners and a Rust
+/// app's root link every part. A part is `fn name(registry: &mut
+/// Registry)`, of any visibility, and keeps its `#[cfg]`s; the module's
+/// other items, its other functions included, are its own. It also makes
+/// `registry()`, the whole set.
 ///
 /// ```ignore
 /// #[native_module("gallery/native")]
 /// mod native {
 ///     use super::*;
 ///
-///     pub fn charts(registry: &mut Registry) {
+///     #[part]
+///     fn charts(registry: &mut Registry) {
 ///         registry.register::<Chart>();
 ///     }
 ///
-///     pub fn maps(registry: &mut Registry) {
+///     #[part]
+///     fn maps(registry: &mut Registry) {
 ///         registry.register::<Map>().register::<MapPin>();
 ///     }
 /// }
 /// ```
+///
+/// A component a part makes by name (`ComponentElement::by_name`) is in
+/// the same part, or in one registering for the set as a whole.
 ///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,

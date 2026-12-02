@@ -4,7 +4,9 @@
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{quote, quote_spanned};
-use syn::{FnArg, Item, ItemFn, ItemMod, LitStr, ReturnType, Visibility, spanned::Spanned};
+use syn::{
+    Attribute, FnArg, Item, ItemFn, ItemMod, LitStr, ReturnType, ext::IdentExt, spanned::Spanned,
+};
 
 /// The entry the generated workspace calls
 /// (`app_<package>::__nsh_native_module()`); keep in sync with
@@ -16,15 +18,16 @@ const ENTRY: &str = "__nsh_native_module";
 /// `nsh_base::registry()`).
 const PUBLIC: &str = "registry";
 
-/// The hidden module of the parts of a set made from a module: each part's
-/// function, by its name, which nsh's generated web runtime gates one by
-/// one (`app::__nsh_native_parts::charts`); keep in sync with `rust_app.rs`.
+/// The hidden module of the parts of a set made from a module: a function
+/// per part that calls it, by the part's name, which nsh's generated web
+/// runtime gates one by one (`app::__nsh_native_parts::charts`), so a gate
+/// links only its part's code; keep in sync with `rust_app.rs`. It is made
+/// in the module, where the parts are visible whatever their visibility,
+/// and re-exported at the crate's root.
 const PARTS: &str = "__nsh_native_parts";
 
-/// The hidden function that lists the parts of a set made from a module,
-/// `(name, function)` in order, for nsh's describe program; keep in sync
-/// with `rust_app.rs`.
-const PART_TABLE: &str = "__nsh_native_part_table";
+/// The helper attribute that marks a part in the module.
+const PART: &str = "part";
 
 pub(crate) fn expand(specifier: LitStr, item: Item) -> syn::Result<TokenStream2> {
     check_specifier(&specifier.value()).map_err(|e| syn::Error::new(specifier.span(), e))?;
@@ -33,7 +36,7 @@ pub(crate) fn expand(specifier: LitStr, item: Item) -> syn::Result<TokenStream2>
         Item::Mod(item) => expand_mod(specifier, item),
         other => Err(syn::Error::new(
             other.span(),
-            "`#[native_module]` goes on `fn native(registry: &mut Registry)` or on an inline module of such functions, one per part",
+            "`#[native_module]` goes on `fn native(registry: &mut Registry)` or on an inline module of such functions marked `#[part]`",
         )),
     }
 }
@@ -99,36 +102,97 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     })
 }
 
-/// The set of a module: one part per `pub fn` of it, in order. Besides the
-/// entries of [`expand_fn`], it makes [`PARTS`], which re-exports each
-/// part's function so that generated code can name one part alone (a web
-/// runtime's gate links only its part's code), and [`PART_TABLE`].
-fn expand_mod(specifier: LitStr, item: ItemMod) -> syn::Result<TokenStream2> {
-    let Some((_, content)) = &item.content else {
+/// The set of a module: one part per function of it marked `#[part]`, in
+/// order, registered with `Registry::part` under its name (`r#type`:
+/// `type`). Besides the entries of [`expand_fn`], it makes [`PARTS`].
+fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2> {
+    let Some((_, content)) = &mut item.content else {
         return Err(syn::Error::new(
             item.span(),
-            "`#[native_module]` goes on an inline module (`mod native { ... }`), whose `pub fn`s are the set's parts",
+            "`#[native_module]` goes on an inline module (`mod native { ... }`), whose functions marked `#[part]` are the set's parts",
         ));
     };
-    let module = &item.ident;
+    let module = item.ident.clone();
+    let span = Span::call_site();
+    let ui = quote!(::nsh_core::element);
+    let parts_mod = syn::Ident::new(PARTS, span);
+    // Each part: its function, its name and the `cfg`s it is under, which
+    // what is made for it copies.
     let mut parts = Vec::new();
-    for inner in content {
-        if let Item::Fn(f) = inner
-            && matches!(f.vis, Visibility::Public(_))
-        {
-            check_signature(&f.sig)?;
-            parts.push(f.sig.ident.clone());
-        }
+    for inner in content.iter_mut() {
+        let attrs = match inner {
+            Item::Fn(f) => &mut f.attrs,
+            Item::Const(i) => &mut i.attrs,
+            Item::Static(i) => &mut i.attrs,
+            Item::Struct(i) => &mut i.attrs,
+            Item::Enum(i) => &mut i.attrs,
+            Item::Mod(i) => &mut i.attrs,
+            Item::Impl(i) => &mut i.attrs,
+            Item::Type(i) => &mut i.attrs,
+            Item::Use(i) => &mut i.attrs,
+            _ => continue,
+        };
+        let Some(at) = attrs.iter().position(|a| a.path().is_ident(PART)) else {
+            continue;
+        };
+        let attr = attrs.remove(at);
+        attr.meta.require_path_only().map_err(|_| {
+            syn::Error::new(
+                attr.span(),
+                "`#[part]` takes no arguments: the part is named after its function",
+            )
+        })?;
+        let Item::Fn(f) = inner else {
+            return Err(syn::Error::new(
+                attr.span(),
+                "`#[part]` goes on a function of the module: `fn name(registry: &mut Registry)`",
+            ));
+        };
+        check_part(&f.sig)?;
+        let cfgs: Vec<Attribute> = f
+            .attrs
+            .iter()
+            .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+            .cloned()
+            .collect();
+        parts.push((f.sig.ident.clone(), cfgs));
     }
     if parts.is_empty() {
         return Err(syn::Error::new(
             item.span(),
-            "`#[native_module]`'s module has no part: each `pub fn name(registry: &mut Registry)` in it is one",
+            "`#[native_module]`'s module has no part: mark each `fn name(registry: &mut Registry)` that is one `#[part]`",
         ));
     }
-    let span = Span::call_site();
-    let ui = quote!(::nsh_core::element);
-    let calls = quote!(#(#module::#parts(&mut registry);)*);
+    let calls: Vec<TokenStream2> = parts
+        .iter()
+        .map(|(ident, cfgs)| {
+            let name = ident.unraw().to_string();
+            quote!(#(#cfgs)* registry.part(#name, #module::#parts_mod::#ident);)
+        })
+        .collect();
+    let wrappers = parts.iter().map(|(ident, cfgs)| {
+        let doc = format!(
+            " Registers the part `{}` of the crate's UI set.",
+            ident.unraw()
+        );
+        quote! {
+            #[doc = #doc]
+            #(#cfgs)*
+            #[inline]
+            pub fn #ident(registry: &mut #ui::Registry) {
+                super::#ident(registry)
+            }
+        }
+    });
+    content.push(syn::parse_quote! {
+        /// The parts of the crate's UI set, each on its own: nsh's generated
+        /// web runtime gates them one by one (`#[native_module]`).
+        #[doc(hidden)]
+        pub mod #parts_mod {
+            #(#wrappers)*
+        }
+    });
+    let calls = quote!(#(#calls)*);
     let doc = format!(
         " The crate's UI set: what TSX imports as `{}` (`#[native_module]` on `mod {module}`, \
          every part), as `nsh` serves it: what tests run next to nsh's own sets \
@@ -136,27 +200,30 @@ fn expand_mod(specifier: LitStr, item: ItemMod) -> syn::Result<TokenStream2> {
         specifier.value()
     );
     let entries = entries(&specifier, &doc, calls);
-    let parts_mod = syn::Ident::new(PARTS, span);
-    let table = syn::Ident::new(PART_TABLE, span);
-    let names: Vec<String> = parts.iter().map(|p| p.to_string()).collect();
     Ok(quote! {
         #item
         #entries
 
-        /// The parts of the crate's UI set, each on its own: nsh's generated
-        /// web runtime gates them one by one (`#[native_module]`).
         #[doc(hidden)]
-        pub mod #parts_mod {
-            pub use super::#module::{#(#parts),*};
-        }
-
-        /// The parts of the crate's UI set by name, in order, for nsh's
-        /// describe program (`#[native_module]`).
-        #[doc(hidden)]
-        pub fn #table() -> ::std::vec::Vec<(&'static str, fn(&mut #ui::Registry))> {
-            ::std::vec![#((#names, #module::#parts as fn(&mut #ui::Registry))),*]
-        }
+        pub use #module::#parts_mod;
     })
+}
+
+/// Checks that a part's `sig` is `fn name(registry: &mut Registry)`, as
+/// [`check_signature`], and a safe Rust function besides.
+fn check_part(sig: &syn::Signature) -> syn::Result<()> {
+    if let Some(span) = sig
+        .unsafety
+        .map(|t| t.span())
+        .or(sig.abi.as_ref().map(|a| a.span()))
+        .or(sig.variadic.as_ref().map(|v| v.span()))
+    {
+        return Err(syn::Error::new(
+            span,
+            "`#[native_module]` takes a plain `fn(registry: &mut Registry)`",
+        ));
+    }
+    check_signature(sig)
 }
 
 /// What both forms make: `registry()`, the entry nsh's generated workspace
@@ -259,85 +326,22 @@ mod tests {
 
     use super::{Item, check_specifier, expand};
 
-    /// What `#[native_module("app/ui")]` on `item` makes, or its error.
-    fn expanded(item: Item) -> Result<String, String> {
+    /// The error `#[native_module("app/ui")]` on `item` gives, if any.
+    fn error(item: Item) -> Option<String> {
         expand(parse_quote!("app/ui"), item)
-            .map(|code| code.to_string())
-            .map_err(|e| e.to_string())
+            .err()
+            .map(|e| e.to_string())
     }
 
-    #[test]
-    fn a_module_makes_a_part_of_each_public_function() {
-        let code = expanded(parse_quote! {
-            mod native {
-                use super::*;
-
-                pub fn button(registry: &mut Registry) {
-                    registry.register::<Button>();
-                    helper(registry);
-                }
-
-                /// A helper of any shape: not public, not a part.
-                fn helper(registry: &mut Registry) -> usize {
-                    0
-                }
-
-                pub(crate) fn shared() {}
-
-                pub struct Button;
-
-                pub fn dialog(registry: &mut Registry) {}
-            }
-        })
-        .unwrap();
-        // The whole set calls every part, in order.
-        assert!(
-            code.contains(
-                "native :: button (& mut registry) ; native :: dialog (& mut registry) ;"
-            ),
-            "{code}"
-        );
-        assert!(
-            code.contains(
-                "pub mod __nsh_native_parts { pub use super :: native :: { button , dialog } ; }"
-            ),
-            "{code}"
-        );
-        assert!(
-            code.contains("(\"button\" , native :: button as fn"),
-            "{code}"
-        );
-        assert!(
-            code.contains("(\"dialog\" , native :: dialog as fn"),
-            "{code}"
-        );
-        for helper in [
-            "\"helper\"",
-            "\"shared\"",
-            "native :: helper (",
-            "native :: shared (",
-        ] {
-            assert!(!code.contains(helper), "{helper} in {code}");
-        }
-    }
-
-    #[test]
-    fn a_function_makes_no_parts() {
-        let code = expanded(parse_quote! {
-            fn native(registry: &mut Registry) {}
-        })
-        .unwrap();
-        assert!(code.contains("native (& mut registry) ;"), "{code}");
-        assert!(!code.contains("__nsh_native_parts"), "{code}");
-        assert!(!code.contains("__nsh_native_part_table"), "{code}");
-    }
+    // What the module form makes is tested as it runs, in
+    // `tests/macros/native_module.rs`; here are its errors.
 
     #[test]
     fn a_part_has_the_signature_of_the_set_s_function() {
-        for (part, error) in [
+        for (part, wanted) in [
             (
                 parse_quote!(
-                    pub fn part(registry: &mut Registry) -> bool {
+                    fn part(registry: &mut Registry) -> bool {
                         true
                     }
                 ),
@@ -345,65 +349,133 @@ mod tests {
             ),
             (
                 parse_quote!(
-                    pub fn part(registry: &mut Registry, more: u8) {}
+                    fn part(registry: &mut Registry, more: u8) {}
                 ),
                 "takes one parameter",
             ),
             (
                 parse_quote!(
-                    pub fn part() {}
+                    fn part() {}
                 ),
                 "takes one parameter",
             ),
             (
                 parse_quote!(
-                    pub async fn part(registry: &mut Registry) {}
+                    async fn part(registry: &mut Registry) {}
                 ),
                 "a plain `fn(registry: &mut Registry)`",
             ),
             (
                 parse_quote!(
-                    pub const fn part(registry: &mut Registry) {}
+                    const fn part(registry: &mut Registry) {}
                 ),
                 "a plain `fn(registry: &mut Registry)`",
             ),
             (
                 parse_quote!(
-                    pub fn part<R>(registry: &mut R) {}
+                    unsafe fn part(registry: &mut Registry) {}
+                ),
+                "a plain `fn(registry: &mut Registry)`",
+            ),
+            (
+                parse_quote!(
+                    extern "C" fn part(registry: &mut Registry) {}
+                ),
+                "a plain `fn(registry: &mut Registry)`",
+            ),
+            (
+                parse_quote!(
+                    unsafe extern "C" fn part(registry: &mut Registry, ...) {}
+                ),
+                "a plain `fn(registry: &mut Registry)`",
+            ),
+            (
+                parse_quote!(
+                    fn part<R>(registry: &mut R) {}
                 ),
                 "is not generic",
             ),
         ] {
             let part: syn::ItemFn = part;
-            let e = expanded(parse_quote!(
+            let e = error(parse_quote!(
                 mod native {
+                    #[part]
                     #part
                 }
             ))
-            .unwrap_err();
-            assert!(e.contains(error), "{e}");
+            .unwrap_or_else(|| panic!("no error for {}", quote::quote!(#part)));
+            assert!(e.contains(wanted), "{e}");
         }
+    }
+
+    /// A function not marked `#[part]` is the module's own, of any shape
+    /// and visibility.
+    #[test]
+    fn only_a_function_marked_part_is_a_part() {
+        assert_eq!(
+            error(parse_quote!(
+                mod native {
+                    #[part]
+                    fn button(registry: &mut Registry) {
+                        helper(registry);
+                    }
+
+                    pub fn helper(registry: &mut Registry) -> usize {
+                        0
+                    }
+
+                    pub async fn load(url: &str) {}
+                }
+            )),
+            None
+        );
     }
 
     #[test]
     fn a_module_has_a_part_and_its_items_inline() {
-        let e = expanded(parse_quote!(
-            mod native {
-                fn helper(registry: &mut Registry) {}
-            }
-        ))
-        .unwrap_err();
-        assert!(e.contains("has no part"), "{e}");
-        let e = expanded(parse_quote!(
-            mod native;
-        ))
-        .unwrap_err();
-        assert!(e.contains("an inline module"), "{e}");
-        let e = expanded(parse_quote!(
-            struct Native;
-        ))
-        .unwrap_err();
-        assert!(e.contains("or on an inline module"), "{e}");
+        for (item, wanted) in [
+            (
+                parse_quote!(
+                    mod native {
+                        pub fn helper(registry: &mut Registry) {}
+                    }
+                ),
+                "has no part",
+            ),
+            (
+                parse_quote!(
+                    mod native;
+                ),
+                "an inline module",
+            ),
+            (
+                parse_quote!(
+                    struct Native;
+                ),
+                "or on an inline module",
+            ),
+            (
+                parse_quote!(
+                    mod native {
+                        #[part]
+                        struct Button;
+                    }
+                ),
+                "`#[part]` goes on a function",
+            ),
+            (
+                parse_quote!(
+                    mod native {
+                        #[part(name = "b")]
+                        fn button(registry: &mut Registry) {}
+                    }
+                ),
+                "`#[part]` takes no arguments",
+            ),
+        ] {
+            let e = error(item).unwrap();
+            assert!(e.contains(wanted), "{e}");
+        }
     }
 
     #[test]

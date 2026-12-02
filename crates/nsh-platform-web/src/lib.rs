@@ -128,14 +128,21 @@ pub fn add_ui_set(set: Registry) {
     APP_SETS.with(|s| s.borrow_mut().add(set));
 }
 
-/// Adds part `part` of the app's UI set imported as `specifier` (one made
-/// of parts, `#[native_module]` on a module) to the apps started from now
-/// on ([`ui_set_part!`]'s gate calls it): `register` registers it into the
-/// set of that specifier, which the parts added so far make up. A part
-/// added again adds nothing.
-pub fn add_ui_set_part(specifier: &'static str, part: &'static str, register: fn(&mut Registry)) {
+/// Adds part `part` of the app's UI set imported as `specifier` (one
+/// registered in parts, `#[native_module]` on a module), the set's
+/// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
+/// calls it): `register` registers it into the set of that specifier
+/// ([`Registry::part`]), which the parts added so far make up in the set's
+/// order, whichever order their gates run in. A part added again adds
+/// nothing.
+pub fn add_ui_set_part(
+    specifier: &'static str,
+    part: &'static str,
+    index: u32,
+    register: nsh_core::element::Part,
+) {
     APP_SETS.with(|s| {
-        s.borrow_mut().add_part(specifier, part, register);
+        s.borrow_mut().add_part(specifier, part, index, register);
     });
 }
 
@@ -153,7 +160,7 @@ fn ui_sets() -> Vec<Registry> {
             let mut sets = Vec::new();
             #[cfg(not(feature = "rust-parts"))]
             let mut sets = vec![base_set()];
-            APP_SETS.with(|a| sets.extend(a.borrow().sets().iter().cloned()));
+            APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
         })
 }
@@ -356,19 +363,20 @@ macro_rules! ui_set {
 }
 
 /// Exports `$export`, the gate of part `$part` of the app's UI set
-/// imported as `$specifier` (`#[native_module]` on a module): `$register`
-/// is the part's function, named on its own so that the runtime links,
-/// and `nsh package` splits off, only its part's code. `nsh.js` calls it
-/// as it calls [`ui_set!`]'s gates; the parts of one set make up one set
-/// ([`add_ui_set_part`]). `nsh` names it `nsh_ui_set_<specifier>__<part>`.
+/// imported as `$specifier` (`#[native_module]` on a module), the set's
+/// `$index`th: `$register` is the part's function, named on its own so
+/// that the runtime links, and `nsh package` splits off, only its part's
+/// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of
+/// one set make up one set ([`add_ui_set_part`]). `nsh` names it
+/// `nsh_ui_set_<specifier>__<part>`.
 #[macro_export]
 macro_rules! ui_set_part {
-    ($export:ident, $specifier:literal, $part:literal, $register:path) => {
+    ($export:ident, $specifier:literal, $part:literal, $index:literal, $register:path) => {
         /// Adds this part of one of the app's UI sets to the apps started
         /// from now on.
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
-            $crate::add_ui_set_part($specifier, $part, $register);
+            $crate::add_ui_set_part($specifier, $part, $index, $register);
         }
     };
 }

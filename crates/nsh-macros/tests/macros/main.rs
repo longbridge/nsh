@@ -33,23 +33,41 @@ fn components(components: &RefCell<Vec<&'static str>>) {
     components.borrow_mut().push("ios");
 }
 
-// `#[native_module]` on a module, as an app's crate has it at its root: each
-// `pub fn` is a part of the set (`native_module`'s tests).
+// `#[native_module]` on a module, as an app's crate has it at its root:
+// each function marked `#[part]` is a part of the set, whatever its
+// visibility (`native_module`'s tests).
 #[nsh_core::element::native_module("macros-test/ui")]
 mod native {
     use nsh_core::element::Registry;
 
     /// The first part.
-    pub fn first(registry: &mut Registry) {
+    #[part]
+    fn first(registry: &mut Registry) {
         registry.native_values(&["First"]);
     }
 
-    /// The second part.
-    pub fn second(registry: &mut Registry) {
-        registry.native_values(&["Second"]);
+    /// A part left out of this build: nothing is made for it.
+    #[part]
+    #[cfg(any())]
+    fn never(registry: &mut Registry) {
+        registry.native_values(&["Never"]);
+    }
+
+    /// A part named by a raw identifier: `type`.
+    #[part]
+    pub(crate) fn r#type(registry: &mut Registry) {
+        registry.native_values(&["Type"]);
         helper();
     }
 
-    /// Not a part: not public.
-    fn helper() {}
+    /// A part that registers for the set as a whole.
+    #[part]
+    pub(super) fn setup(registry: &mut Registry) {
+        registry.setup(|| {});
+    }
+
+    /// Not a part: not marked, of any shape.
+    pub(crate) fn helper() -> usize {
+        0
+    }
 }

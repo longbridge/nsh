@@ -18,8 +18,9 @@ use serde_json::{Map, Value, json};
 
 use super::Registry;
 
-/// The version of the JSON format of a [`Description`]: bumped whenever
-/// what it holds or means changes.
+/// The version of the JSON format of a [`Description`]: bumped when a
+/// reader of the previous format would misread it. What such a reader
+/// can skip, an optional key, does not bump it.
 pub const FORMAT: u32 = 2;
 
 /// The version of nsh-core that writes descriptions: the version of nsh
@@ -90,20 +91,26 @@ pub struct AssetDescription {
     pub targets: Vec<crate::platform::Os>,
 }
 
-/// A part of a UI set made from a module (`#[native_module]` on `mod`):
-/// what one of its functions registers, which a web runtime made for an
-/// app gates on its own.
+/// A part of a UI set ([`Registry::part`]; `#[native_module]` on a
+/// module): what it registers, which a web runtime made for an app links
+/// on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartDescription {
-    /// Its name: its function's.
+    /// Its name (`#[native_module]`: its function's).
     pub name: String,
     /// The names of the exports it registers.
     pub exports: Vec<String>,
+    /// Whether it registers for the set as a whole, beyond exports: a
+    /// setup, files, tokens, scroll bars, a GPU renderer, a fake or a
+    /// submodule. An app that imports the set, or one of its submodules,
+    /// in any way needs it.
+    pub set_level: bool,
+    /// The specifiers of the sets it serves under its set's
+    /// ([`Registry::submodule`]): what an app imports from them is this
+    /// part's.
+    pub submodules: Vec<String>,
 }
-
-/// A part's function, by its name (`#[native_module]`'s part table).
-pub type Part = (&'static str, fn(&mut Registry));
 
 /// A UI set as data: everything the toolchain reads from a [`Registry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,8 +134,8 @@ pub struct SetDescription {
     /// The exports TS sees without a doc comment ([`Registry::undocumented`]),
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
-    /// Its parts, when it is made of some ([`Description::with_parts`]);
-    /// none: the set is one part.
+    /// Its parts, in order, when it was registered in some
+    /// ([`Registry::part`]); none: the set is one part.
     pub parts: Vec<PartDescription>,
 }
 
@@ -175,6 +182,16 @@ impl SetDescription {
             add(value, ExportKind::Value);
         }
         let strings = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        let parts = registry
+            .part_records()
+            .iter()
+            .map(|part| PartDescription {
+                name: part.name.to_owned(),
+                exports: part_exports(&exports, &specs, &modules, part),
+                set_level: part.set_level,
+                submodules: strings(&part.submodules),
+            })
+            .collect();
         Some(SetDescription {
             specifier: specifier.to_owned(),
             exports,
@@ -198,7 +215,7 @@ impl SetDescription {
                 })
                 .collect(),
             undocumented: registry.undocumented(),
-            parts: Vec::new(),
+            parts,
         })
     }
 
@@ -211,7 +228,7 @@ impl SetDescription {
     }
 
     fn to_value(&self) -> Value {
-        json!({
+        let mut set = json!({
             "specifier": self.specifier,
             "exports": self.exports.iter().map(|e| json!({
                 "name": e.name,
@@ -229,11 +246,23 @@ impl SetDescription {
                 "targets": a.targets.iter().map(|t| t.name()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "undocumented": self.undocumented,
-            "parts": self.parts.iter().map(|p| json!({
-                "name": p.name,
-                "exports": p.exports,
-            })).collect::<Vec<_>>(),
-        })
+        });
+        // A set of one part is written as before parts were described.
+        if !self.parts.is_empty() {
+            set["parts"] = self
+                .parts
+                .iter()
+                .map(|p| {
+                    json!({
+                        "name": p.name,
+                        "exports": p.exports,
+                        "set_level": p.set_level,
+                        "submodules": p.submodules,
+                    })
+                })
+                .collect();
+        }
+        set
     }
 
     fn from_value(value: &Value, at: &str) -> Result<SetDescription, String> {
@@ -299,6 +328,16 @@ impl SetDescription {
                     Ok(PartDescription {
                         name: string(p, "name", &at)?,
                         exports: strings(p, "exports", &at)?,
+                        set_level: match p.get("set_level") {
+                            None => false,
+                            Some(v) => v
+                                .as_bool()
+                                .ok_or_else(|| format!("{at}.set_level is not a boolean"))?,
+                        },
+                        submodules: match p.get("submodules") {
+                            None => Vec::new(),
+                            Some(_) => strings(p, "submodules", &at)?,
+                        },
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,
@@ -390,34 +429,6 @@ impl Description {
         }
     }
 
-    /// Adds to the description of each of `sets` the parts `parts` lists
-    /// for it (in the same order; none for a set of one part): each part
-    /// registered alone, its exports.
-    pub fn with_parts(mut self, sets: &[Registry], parts: &[Vec<Part>]) -> Description {
-        for (set, parts) in sets.iter().zip(parts) {
-            let Some(specifier) = set.specifier() else {
-                continue;
-            };
-            let Some(described) = self.sets.iter_mut().find(|s| s.specifier == specifier) else {
-                continue;
-            };
-            described.parts = parts
-                .iter()
-                .map(|(name, part)| {
-                    let mut registry = Registry::ui_set(specifier);
-                    part(&mut registry);
-                    PartDescription {
-                        name: (*name).to_owned(),
-                        exports: SetDescription::of(&registry)
-                            .map(|s| s.exports.into_iter().map(|e| e.name).collect())
-                            .unwrap_or_default(),
-                    }
-                })
-                .collect();
-        }
-        self
-    }
-
     /// The document as JSON.
     pub fn to_json(&self) -> String {
         json!({
@@ -453,6 +464,35 @@ impl Description {
             sets,
         })
     }
+}
+
+/// The exports of `exports` (a set's, of components `specs` and modules
+/// `modules`) that `part` registered: its components' exports, what is
+/// named as one of its modules, classes and values, and the functions of
+/// its flat modules.
+fn part_exports(
+    exports: &[ExportDescription],
+    specs: &[std::sync::Arc<super::ComponentSpec>],
+    modules: &[std::sync::Arc<super::ModuleSpec>],
+    part: &super::component::PartRecord,
+) -> Vec<String> {
+    let names = &part.names;
+    exports
+        .iter()
+        .filter(|e| {
+            names.contains(&e.name.as_str())
+                || specs
+                    .iter()
+                    .any(|s| s.export == e.name && part.components.contains(&s.name))
+                || (e.kind == ExportKind::Function
+                    && modules.iter().any(|m| {
+                        m.flat
+                            && names.contains(&m.name)
+                            && m.functions.iter().any(|f| f.name == e.name)
+                    }))
+        })
+        .map(|e| e.name.clone())
+        .collect()
 }
 
 fn object<'v>(value: &'v Value, at: &str) -> Result<&'v Map<String, Value>, String> {
@@ -567,11 +607,12 @@ mod tests {
         assert_eq!(description.nsh, VERSION);
     }
 
-    /// A set made of parts (`#[native_module]` on a module) is described
-    /// with each part's exports, registered alone; a set of one part, or
-    /// one described without the key, has none.
+    /// A set registered in parts ([`Registry::part`]) is described with
+    /// what each part registered: its exports, and whether it registers
+    /// for the set as a whole; a set of one part has none, and is written
+    /// without the key.
     #[test]
-    fn the_parts_of_a_set_are_described_by_their_exports() {
+    fn the_parts_of_a_set_are_described_by_what_they_register() {
         fn badges(r: &mut Registry) {
             r.register::<Badge>();
         }
@@ -579,34 +620,83 @@ mod tests {
             r.native_values(&["Stack"]);
             r.reexport(&["safeArea"], &["Insets"]);
         }
-        let mut whole = Registry::ui_set("test/parts");
-        badges(&mut whole);
-        values(&mut whole);
-        let sets = [whole, Registry::ui_set("test/one")];
-        let parts: Vec<Vec<Part>> = vec![vec![("badges", badges), ("values", values)], Vec::new()];
-        let description = Description::of(&sets).with_parts(&sets, &parts);
+        fn setup(r: &mut Registry) {
+            r.setup(|| {});
+        }
+        fn charts(r: &mut Registry) {
+            let mut charts = Registry::ui_set("test/parts/charts");
+            charts.register::<Plain>();
+            r.submodule(charts);
+        }
+        let mut parted = Registry::ui_set("test/parts");
+        parted
+            .part("badges", badges)
+            .part("values", values)
+            .part("setup", setup)
+            .part("charts", charts);
+        // The parts register into the set as its functions would.
+        assert_eq!(parted.native_value_names(), ["Stack"]);
+        assert_eq!(parted.sets().len(), 2);
+        let sets = [parted, Registry::ui_set("test/one")];
+        let description = Description::of(&sets);
+        let part =
+            |name: &str, exports: &[&str], set_level: bool, submodules: &[&str]| PartDescription {
+                name: name.into(),
+                exports: exports.iter().map(|e| (*e).to_owned()).collect(),
+                set_level,
+                submodules: submodules.iter().map(|e| (*e).to_owned()).collect(),
+            };
         assert_eq!(
             description.sets[0].parts,
             [
-                PartDescription {
-                    name: "badges".into(),
-                    exports: vec!["Badge".into()],
-                },
-                PartDescription {
-                    name: "values".into(),
-                    // Its values; types are not imported at run time.
-                    exports: vec!["safeArea".into(), "Stack".into()],
-                },
+                part("badges", &["Badge"], false, &[]),
+                // Its values; types are not imported at run time.
+                part("values", &["safeArea", "Stack"], false, &[]),
+                part("setup", &[], true, &[]),
+                part("charts", &[], true, &["test/parts/charts"]),
             ]
         );
+        // The submodule and the set of one part have none.
+        assert_eq!(description.sets[1].specifier, "test/parts/charts");
         assert!(description.sets[1].parts.is_empty());
+        assert!(description.sets[2].parts.is_empty());
         let json = description.to_json();
         assert_eq!(Description::from_json(&json).unwrap(), description);
-        // Without the key: one part.
-        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        value["sets"][0].as_object_mut().unwrap().remove("parts");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(value["sets"][0].get("parts").is_some());
+        assert!(value["sets"][2].get("parts").is_none(), "{json}");
+        // A part written without what a later format added reads as one
+        // with no set-level registration.
+        let mut value = value;
+        let first = &mut value["sets"][0]["parts"][0];
+        first.as_object_mut().unwrap().remove("set_level");
+        first.as_object_mut().unwrap().remove("submodules");
         let read = Description::from_json(&value.to_string()).unwrap();
-        assert!(read.sets[0].parts.is_empty());
+        assert_eq!(
+            read.sets[0].parts[0],
+            part("badges", &["Badge"], false, &[])
+        );
+    }
+
+    /// A component registered outside any part, and a class a part's
+    /// component brings, are attributed to no part and to that part.
+    #[test]
+    fn what_a_set_registers_outside_its_parts_is_no_part_s() {
+        let mut set = Registry::ui_set("test/parts");
+        set.register::<Plain>();
+        set.part("badges", |r| {
+            r.register::<Badge>();
+        });
+        let description = Description::of(&[set]);
+        assert_eq!(description.sets[0].parts.len(), 1);
+        assert_eq!(description.sets[0].parts[0].exports, ["Badge"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "two parts are named `badges` in `test/parts`")]
+    fn two_parts_of_a_set_have_two_names() {
+        let mut set = Registry::ui_set("test/parts");
+        set.part("badges", |_| {}).part("badges", |_| {});
     }
 
     /// A description from before `assets_for` has no `targets`: its files

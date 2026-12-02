@@ -113,7 +113,9 @@ go elsewhere under these rules rather than into them.
   responder events keep React Native's `locationX` / `pageX`.
 - **Sides and runs**: which side of something a thing goes on is a `placement` (`Popover`'s, the tray's
   `titlePlacement`: `"right"` / `"left"`), never a `position`, which is a `Point`. Text in one style is a *run*
-  (GPUI's `TextRun`: `TrayTitleRun { text, color? }`, `TerminalRun`); a *part* is a component's part.
+  (GPUI's `TextRun`: `TrayTitleRun { text, color? }`, `TerminalRun`); a *part* is a component's part, and a *part of
+  a UI set* (`nsh_base::parts`, `Registry::part`, `#[part]` in `#[native_module]` on a module) is what a web runtime
+  links on its own; prose names the second in full the first time.
 - **Units**: one unit per quantity, everywhere, React Native's modules included. A length is points, an image's or a
   video's own size pixels (`PixelSize`, never `Size`: `onLoad`, `Image.getSize`, the clipboard's and the picker's
   images), a time milliseconds (`duration`, `delay`, `timeout`, `keyboardFrame().duration`), a velocity points per

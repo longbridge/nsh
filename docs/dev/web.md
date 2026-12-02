@@ -291,10 +291,12 @@ named …"). The macro checks at compile time that it lists every part, so a new
 there.
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
-for a set made of a module (`#[native_module]` on `mod`, `ui_set_part!`), named after the specifier and the part.
-The parts and their exports come from the app's description (`SetDescription::parts`), so the runtime's library is
-written after the app is described; the gates the app's imports reach are kept as `nsh/base`'s are, and the parts
-of one set gated before or after the app starts make up one set (`src/app_sets.rs`).
+for a set made of a module (`#[native_module]` on `mod`, its `#[part]` functions, `ui_set_part!`), named after the
+specifier and the part. Each part is registered with `Registry::part`, which records what it adds; the app's
+description carries that (`SetDescription::parts`), so the runtime's library is written after the app is described.
+The gates the app's imports reach are kept as `nsh/base`'s are, parts that register for the set as a whole are kept
+whenever the set is imported, and the parts of one set gated before or after the app starts make up one set in the
+set's order (`src/app_sets.rs`).
 
 ### Historical QuickJS package sizes
 
