@@ -1,6 +1,6 @@
 //! nshm (NSH modules): packages that extend Native Shell apps, as crates
 //! extend Rust programs. An app lists them in `nsh.json` `"dependencies"`
-//! by package name; `nsh add`, `nsh remove`, `nsh update` and `nsh upgrade` edit that
+//! by package name; `nsh add`, `nsh remove` and `nsh update` edit that
 //! list:
 //!
 //! ```json
@@ -668,12 +668,12 @@ pub(crate) fn remove(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     result
 }
 
-/// `nsh upgrade`: raises the requirements in `nsh.json` that the nshm
-/// `names` (every one when empty) have outgrown, then updates them as
-/// [`update`] does. nsh's own nshm ([`rust_app::OWN_NSHM`], which come with
-/// nsh) are asked for at this nsh's version (`"^0.8"` for nsh 0.8.x) when
-/// their requirement does not accept it.
-pub(crate) fn upgrade(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
+/// `nsh update`: first raises the requirements in `nsh.json` of nsh's own
+/// nshm ([`rust_app::OWN_NSHM`], which come with nsh, so only this nsh's
+/// version can be taken) to this nsh's version (`"^0.8"` for nsh 0.8.x) when
+/// they do not accept it, then [`relock`]s the nshm `names` (every one when
+/// empty). `nsh.json` is restored when that fails.
+pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     let mut app = App::open(cwd)?;
     let mut deps = dep::read_all(&app.config)?;
     let version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
@@ -694,12 +694,12 @@ pub(crate) fn upgrade(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
         }
     }
     if raised.is_empty() {
-        return update(cwd, names);
+        return relock(cwd, names);
     }
     let config = app.dir.join("nsh.json");
     let original = fs::read(&config)?;
     app.write_dependencies(&deps)?;
-    let result = update(cwd, names);
+    let result = relock(cwd, names);
     if result.is_err() {
         fs::write(&config, original)?;
     } else {
@@ -710,10 +710,10 @@ pub(crate) fn upgrade(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     result
 }
 
-/// `nsh update`: resolves the nshm `names` (every one when empty) anew,
-/// to the newest versions the app's and the nshm's requirements accept,
-/// and locks them, as `cargo update` does; `nsh.json` stays as it is.
-pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
+/// Resolves the nshm `names` (every one when empty) anew, to the newest
+/// versions the app's and the nshm's requirements accept, and locks them,
+/// as `cargo update` does; `nsh.json` stays as it is.
+fn relock(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     let app = App::open(cwd)?;
     let mut backup = Backup::of(&[app.dir.join(LOCK)]);
     let result = (|| {

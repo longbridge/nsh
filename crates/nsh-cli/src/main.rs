@@ -441,16 +441,11 @@ enum Command {
     },
     /// Update the app's nshm to the newest versions their requirements in
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
-    /// those named), as `cargo update` does.
+    /// those named), as `cargo update` does. A requirement on nsh's own
+    /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
+    /// to this nsh's version, as that is the only one to take.
     Update {
         /// The nshm to update, by package name (default: all).
-        names: Vec<String>,
-    },
-    /// Raise the app's requirements in `nsh.json` that this nsh has
-    /// outgrown (nsh's own nshm, such as nsh-extra, to this nsh's version),
-    /// then update as `nsh update` does.
-    Upgrade {
-        /// The nshm to upgrade, by package name (default: all).
         names: Vec<String>,
     },
     /// Add, remove or list the runtimes installed beside this nsh: those
@@ -864,7 +859,6 @@ impl Command {
             | Command::Component { .. }
             | Command::Add { .. }
             | Command::Remove { .. }
-            | Command::Upgrade { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
             | Command::Verify { .. }
@@ -1432,7 +1426,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
         ),
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
         Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
-        Command::Upgrade { names } => nshm::upgrade(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
             ComponentAction::List => component::list(),
             ComponentAction::Add { names } => component::add_named(&names),

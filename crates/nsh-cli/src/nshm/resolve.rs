@@ -452,7 +452,7 @@ impl Search<'_> {
             crate::ui::warn(format!(
                 "{by} asks for {name} {req}, but {name} comes with nsh, and this app builds \
                  with nsh {version}: building with its {name} {version} anyway; run \
-                 `nsh upgrade` to ask for {name} \"^{}.{}\"",
+                 `nsh update` to ask for {name} \"^{}.{}\"",
                 version.major, version.minor,
             ));
         }

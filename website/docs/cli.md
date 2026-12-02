@@ -290,18 +290,12 @@ Build scripts and procedural macros of an nshm run when the app builds, and its 
 
 ## nsh update
 
-Updates the app's nshm to the newest versions their requirements in `nsh.json` accept, all of them or those named, and pins them in `nsh.lock`, as `cargo update` does; a Rust nshm's dependency in the app's crate follows. `nsh.json` stays as it is.
+Updates the app's nshm to the newest versions their requirements in `nsh.json` accept, all of them or those named, and pins them in `nsh.lock`, as `cargo update` does; a Rust nshm's dependency in the app's crate follows.
+
+`nsh.json` stays as it is, except for a requirement the running `nsh` has outgrown on an nshm that comes with nsh (`nsh-extra`): there is no other version to take, so it is raised to the running nsh's version first (`"^0.7.0"` becomes `"^0.8"` under nsh 0.8). To move past another requirement, change it in `nsh.json` or run `nsh add` with the new one.
 
 ```sh
 nsh update [NAME]...
-```
-
-## nsh upgrade
-
-Does what `nsh update` does after raising the requirements in `nsh.json` that the running `nsh` has outgrown: an nshm that comes with nsh (`nsh-extra`) is asked for at its version, so `"^0.7.0"` becomes `"^0.8"` under nsh 0.8. To move past another requirement, change it in `nsh.json` or run `nsh add` with the new one.
-
-```sh
-nsh upgrade [NAME]...
 ```
 
 ## nsh remove

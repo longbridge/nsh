@@ -285,18 +285,12 @@ nshm 的构建脚本和过程宏会在应用构建时执行，它的代码以应
 
 ## nsh update
 
-把应用的 nshm（全部或指定的几个）更新到 `nsh.json` 中要求接受的最新版本，并锁定在 `nsh.lock`，与 `cargo update` 一致；Rust nshm 在应用 crate 中的依赖随之更新。`nsh.json` 保持不变。
+把应用的 nshm（全部或指定的几个）更新到 `nsh.json` 中要求接受的最新版本，并锁定在 `nsh.lock`，与 `cargo update` 一致；Rust nshm 在应用 crate 中的依赖随之更新。
+
+`nsh.json` 保持不变，只有一种情况例外：随 nsh 发布的 nshm（`nsh-extra`）的版本要求已被当前 `nsh` 超出时，没有别的版本可选，会先改为要求当前 nsh 的版本（nsh 0.8 下 `"^0.7.0"` 变成 `"^0.8"`）。要越过其他要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
 
 ```sh
 nsh update [NAME]...
-```
-
-## nsh upgrade
-
-先提高 `nsh.json` 中当前 `nsh` 已超出的版本要求，再做 `nsh update` 的事：随 nsh 发布的 nshm（`nsh-extra`）改为要求当前 nsh 的版本，nsh 0.8 下 `"^0.7.0"` 变成 `"^0.8"`。要越过其他要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
-
-```sh
-nsh upgrade [NAME]...
 ```
 
 ## nsh remove

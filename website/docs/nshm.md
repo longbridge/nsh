@@ -113,9 +113,8 @@ It lists the nshm in `nsh.json` `"dependencies"` by its package name, as `Cargo.
 NSH resolves one version of each nshm the app reaches, including the nshm its nshm depend on: the newest version every requirement accepts. It pins them in `nsh.lock` beside `nsh.json` (commit both with the app), and every command builds with the locked versions, so the app builds the same on every machine until you change them:
 
 ```sh
-nsh update                 # every nshm to the newest version its requirement accepts
+nsh update                 # every nshm to the newest version its requirement accepts (nsh-extra to this nsh's)
 nsh update nsh-omarchy     # only this one
-nsh upgrade                # also raise requirements this nsh has outgrown (nsh-extra to its version)
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
@@ -123,7 +122,7 @@ Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves 
 
 A Rust nshm is also added to the `[dependencies]` of the app's own crate when it has one, so the app's Rust uses it directly. An app whose nshm include a Rust one gets hosts built with it, as an app with a crate of its own does, so its development machine and CI need the Rust toolchain ([Building with Rust](./rust.md)). An app whose nshm are all TSX builds with `nsh` alone.
 
-The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A version requirement that nsh's version does not meet (`"^0.7"` under nsh 0.8) is a warning, not an error: the app still builds with the `nsh-extra` of its nsh, as there is no other one to take; `nsh upgrade` moves the requirement to that version. A `"path"`, `"github"` or `"git"` entry for it is used as written.
+The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A version requirement that nsh's version does not meet (`"^0.7"` under nsh 0.8) is a warning, not an error: the app still builds with the `nsh-extra` of its nsh, as there is no other one to take; `nsh update` moves the requirement to that version. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
 An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. One listed in `"dependencies"` too is linked once.
 
@@ -168,7 +167,7 @@ linked one depends on is linked whatever the app's entry for it says.
 
 An app listing them in the older `"modules"` array still builds; the next `nsh add` rewrites it as `"dependencies"`, keeping each requirement (a bare name becomes `"*"`) and what `nsh.lock` pinned.
 
-[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh update](./cli.md#nsh-update), [nsh upgrade](./cli.md#nsh-upgrade) and [nsh remove](./cli.md#nsh-remove) the others.
+[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh update](./cli.md#nsh-update) and [nsh remove](./cli.md#nsh-remove) the others.
 
 ## nsh-extra
 
