@@ -1119,7 +1119,7 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 `nsh build` no longer does.
 
 
-### nshm (`nsh.json` `"dependencies"`, `nsh add`, `nsh upgrade`, `nsh remove`)
+### nshm (`nsh.json` `"dependencies"`, `nsh add`, `nsh update`, `nsh remove`)
 
 `crates/nsh-cli/src/nshm/` resolves, installs and locks; `crates/nsh-bundler/src/nshm.rs` reads the lock for TSX.
 
@@ -1129,7 +1129,11 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 - `manifest.rs`: an nshm's own description. A Rust nshm's name and version are its `Cargo.toml`'s and it needs a
   `#[native_module]` at its root; an `nsh.json` beside it (or alone, for a TSX nshm) adds `"exports"` (specifier →
   TSX entry inside the nshm, the specifier being the package name or `name/...`), `"dependencies"`, `"nsh"` (a
-  requirement on this CLI's version, as is the crate's `nsh-core` requirement) and `"platform"` (Rust only). An
+  requirement on this CLI's version) and `"platform"` (Rust only). The crate's `nsh-core` requirement, inline or as
+  `[dependencies.nsh-core]` (the form crates.io publishes), refuses the nshm only when it needs a later NSH: one
+  written for an earlier NSH is retargeted to this one when it builds, so nshm keep working across NSH releases
+  without releases of their own. Likewise an app's requirement on an nshm that comes with nsh (`nsh-extra` `"^0.7"`
+  with nsh 0.8) takes the one of the nsh it builds with; only one for a later nsh stops with "update nsh". An
   `nsh.json` counts as a manifest only with `"exports"` or `"platform"`, or without a `Cargo.toml`. A version or an
   `nsh-core` requirement inherited from the workspace (`version.workspace = true`, `nsh-core.workspace = true`) is read
   from `workspace_manifest`, the nearest manifest from the crate's directory up with a `[workspace]`, so a root package
@@ -1149,7 +1153,7 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 - `mod.rs`: `crates` (called by `rust_app::of` for every command) resolves when the lock no longer fits, installs
   what is missing and returns the Rust nshm as `AppCrate`s with the app's features; the generated workspace
   patches crates.io / Git dependencies on them to the installed copies (`patch_table`), so the app's crates and other
-  nshm link one copy. A pure TSX app with TSX nshm stays without Rust. `add`, `remove` and `upgrade` edit `nsh.json`,
+  nshm link one copy. A pure TSX app with TSX nshm stays without Rust. `add`, `remove` and `update` edit `nsh.json`,
   `nsh.lock` and the app crate's `[dependencies]` (`cargo_toml.rs`), restoring them on error. `platform_program`
   builds a platform nshm's `nsh-platform-<name>` from a copy in the app's `.nsh/platforms/<name>` (so Cargo writes
   nothing into the shared installation), as a workspace of its own (`own_workspace`: a Rust app's `Cargo.toml` is a
@@ -1241,7 +1245,7 @@ In an installed distribution, a runtime other than this machine's own is a compo
 when the runtime is missing, `runtime.rs` asks `component::ensure` to download the component's archive from the
 CLI's own release (`v<version>`, or `nightly`), check its `.sha256` and its record (`components/<name>.json`, the
 version and commit it was built at, which must be the CLI's), and move its paths into place; `nsh component
-list|add|remove` does the same by hand, and `nsh update` adds the installed components again after replacing the
+list|add|remove` does the same by hand, and `nsh upgrade` adds the installed components again after replacing the
 directory. A checkout's build never downloads: it builds its runtimes with cargo.
 
 The terminal Development host uses `runtime/tui/nsh-tui-host[.exe]` in a prebuilt runtime tree. In a checkout it
@@ -1311,7 +1315,7 @@ How users get it (`website/docs/installation.md`):
   user's `PATH`. The CLI resolves its own symlink (`runtime::cli_exe`) to find `bin/../runtime`: macOS reports
   `current_exe` as it was run.
 - `install.sh --nightly` installs the `nightly` release the same way (`NSH_VERSION=nightly` does too).
-- `nsh update [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
+- `nsh upgrade [stable|nightly]` (`crates/nsh-cli/src/self_update.rs`) replaces the installed
   distribution in place: the directory holding `bin/nsh` with a `runtime/` beside it, never a checkout's build or
   what Homebrew, Scoop or mise installed (it names their command). It stays on the channel stamped at build time
   unless one is named (as `rustup update nightly`); the stable channel reads the latest tag from the redirect of `releases/latest`, the
