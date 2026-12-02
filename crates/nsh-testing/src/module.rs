@@ -959,10 +959,6 @@ pub enum Platform {
     Web,
 }
 
-/// The platform a headless app is opened as.
-#[deprecated(note = "use `Platform`, which has the desktops too")]
-pub type MobilePlatform = Platform;
-
 /// A dialog the app showed (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct Dialog {

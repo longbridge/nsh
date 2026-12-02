@@ -77,9 +77,6 @@ pub use self::headless::{
     StubHandler, StubNetwork, StubReply, StubResponse, StubRoute, WAIT, default_answer,
     print_batch, start,
 };
-#[cfg(feature = "js")]
-#[allow(deprecated)]
-pub use self::module::MobilePlatform;
 pub use self::{
     drag::DragOptions,
     failure::{SCREEN_TEXT_LIMIT, screen_texts},

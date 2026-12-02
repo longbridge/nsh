@@ -2759,6 +2759,82 @@ covers [props] DatePicker.header
 covers [props] DatePicker.footer
 covers [props] DatePicker.open
 
+# base-date-picker-parts
+tap id:case-base-date-picker-parts
+# Open at first (`defaultOpen`), heard as it opens (`onOpen`).
+expect Life: open
+expect PartsTime
+expect LaunchDay
+expect S09
+# The sheet and its backdrop, each in the app's look.
+style parent:parent:parent:label:Launch backgroundColor #060606ff
+style parent:parent:parent:label:Launch opacity 0.95
+style below:parent:parent:parent:label:Launch backgroundColor #050505ff
+style below:parent:parent:parent:label:Launch opacity 0.4
+# The presets' column, a preset and its description.
+style parent:label:Launch backgroundColor #020202ff
+style label:Launch backgroundColor #030303ff
+style text:LaunchDay backgroundColor #040404ff
+# The calendar and its parts: header, body, month, row.
+style parent:parent:label:PartsPrev backgroundColor #070707ff
+style parent:parent:label:PartsPrev opacity 0.85
+style parent:label:PartsPrev backgroundColor #080808ff
+style parent:label:PartsPrev opacity 0.75
+style parent:parent:parent:label:2026-10-12 backgroundColor #090909ff
+style parent:parent:parent:label:2026-10-12 opacity 0.65
+style parent:parent:label:2026-10-12 backgroundColor #0a0a0aff
+style parent:parent:label:2026-10-12 opacity 0.55
+style parent:label:2026-10-12 backgroundColor #0b0b0bff
+style parent:label:2026-10-12 opacity 0.45
+# The time's row, its field, a segment and `:`.
+style parent:parent:text:":" backgroundColor #0c0c0cff
+style parent:parent:text:":" opacity 0.35
+style parent:text:":" backgroundColor #0d0d0dff
+style parent:text:":" opacity 0.25
+style parent:parent:parent:text:S09 backgroundColor #0e0e0eff
+style text:":" backgroundColor #0f0f0fff
+style text:":" opacity 0.15
+# Escape or back is heard (`onCancel`); the sheet closes (`onClose`).
+event label:Launch onCancel
+absent PartsTime
+expect Life: open, cancel, close
+# The clear button, in the app's look, while there is a value.
+style label:ClearParts backgroundColor #010101ff
+# A day picked without a value takes the app's time (`defaultTime`).
+tap id:alarm
+tap text:Day15
+expect Alarm: T08:15
+covers [props] DatePicker.defaultOpen
+covers [props] DatePicker.defaultTime
+covers [props] DatePicker.popupClass
+covers [props] DatePicker.popupStyle
+covers [props] DatePicker.backdropClass
+covers [props] DatePicker.backdropStyle
+covers [props] DatePicker.presetsClass
+covers [props] DatePicker.presetClass
+covers [props] DatePicker.presetDescriptionClass
+covers [props] DatePicker.calendarClass
+covers [props] DatePicker.calendarStyle
+covers [props] DatePicker.headerClass
+covers [props] DatePicker.headerStyle
+covers [props] DatePicker.bodyClass
+covers [props] DatePicker.bodyStyle
+covers [props] DatePicker.monthClass
+covers [props] DatePicker.monthStyle
+covers [props] DatePicker.rowClass
+covers [props] DatePicker.rowStyle
+covers [props] DatePicker.timeClass
+covers [props] DatePicker.timeStyle
+covers [props] DatePicker.timeFieldClass
+covers [props] DatePicker.timeFieldStyle
+covers [props] DatePicker.segmentClass
+covers [props] DatePicker.separatorClass
+covers [props] DatePicker.separatorStyle
+covers [props] DatePicker.clearButtonClass
+covers [events] DatePicker.onOpen
+covers [events] DatePicker.onCancel
+covers [events] DatePicker.onClose
+
 # base-calendar
 tap id:case-base-calendar
 # The app's range, every day of it selected for screen readers.
@@ -5236,6 +5312,39 @@ covers [props] accessibilityLabel
 covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
+
+# base-terminal-props
+tap id:case-base-terminal-props
+# What the keyboard composes reaches the program as it changes.
+event label:"Live shell" onCompositionChange composing=true text=h
+event label:"Live shell" onChange text=h
+expect Live [h]
+# A program's bell is reported.
+tap id:term-fill
+expect Bells 1
+# Two lines scrolled off the top are kept: the screen's 6 rows and 2.
+tap id:term-read
+expect Kept 8 l3
+covers [props] Terminal.sendComposing
+covers [events] Terminal.onBell
+covers [props] Terminal.scrollback
+
+# base-diff-props
+tap id:case-base-diff-props
+expect Stats +1 -1 1
+# Classic signs, in the app's class and style; no line numbers.
+expect +
+style text:+ color #00ff00ff
+style text:− opacity 0.5
+absent 2
+# The added line's row in the app's row height.
+frame id:diff-line:new:2 0 0 22 30
+covers [events] DiffView.onStatsChange
+covers [props] DiffView.indicators
+covers [props] DiffView.classes
+covers [props] DiffView.styles
+covers [props] DiffView.lineNumbers
+covers [props] DiffView.lineHeight
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
