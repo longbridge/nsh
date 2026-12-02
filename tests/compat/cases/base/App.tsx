@@ -65,6 +65,7 @@ import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
 import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
+import BasePlotPaint from "./base-plot-paint";
 import BaseDataTableProps from "./base-data-table-props";
 import BaseDataTableRows from "./base-data-table-rows";
 import BaseTerminalProps from "./base-terminal-props";
@@ -166,6 +167,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-combobox": BaseCombobox,
   "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
+  "base-plot-paint": BasePlotPaint,
   "base-data-table-props": BaseDataTableProps,
   "base-data-table-rows": BaseDataTableRows,
   "base-terminal-props": BaseTerminalProps,
