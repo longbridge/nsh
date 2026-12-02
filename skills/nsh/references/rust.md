@@ -769,6 +769,15 @@ them. `cleanup(|| ..)` is for what NSH does not own, such as a socket or a handl
 **Do not make owned things in a loop of a long-lived owner.** A `spawn` from a listener lives until the owner goes, or
 until it ends by itself. A task that never ends started per press is a leak; hold it and cancel it, as above.
 
+## App files
+
+`nsh_core::data_dir()` returns the NSH app's directory for persistent files and matches
+`nsh_core::prelude::data_dir()` in components. `nsh_core::cache_dir()` returns the app's directory for files
+it can regenerate. Android defaults to `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
+Read the paths on the engine thread and move the owned paths into background work. Handle `None`
+when a directory is unavailable, including on the web or when disk caching is disabled for the cache path.
+Create the directory before writing.
+
 ## Desktop
 
 Do not guess these APIs; read the doc first.

@@ -949,6 +949,7 @@ public class NshView extends FrameLayout {
         // A modal holding the keyboard owns the inset: this window's own ime is
         // zero while a dialog has the focus, and reporting that would take the
         // app's fields back under the keys.
+        boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
             // Nothing to do when the app asked the system to pan the window instead. The keyboard's top on the
@@ -957,7 +958,7 @@ public class NshView extends FrameLayout {
             int[] at = new int[2], rootAt = new int[2];
             getLocationOnScreen(at);
             getRootView().getLocationInWindow(rootAt);
-            mounter.keyboard(ime > 0 && !systemPans()
+            settle = mounter.keyboard(ime > 0 && !systemPans()
                     ? at[1] - rootAt[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
         }
         // The host's own floating UI (setAdditionalSafeAreaInsets), on top of
@@ -997,6 +998,8 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+        // What the keyboard covers is measured once the app answered its height.
+        if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
@@ -1373,6 +1376,13 @@ public class NshView extends FrameLayout {
     void submit(byte[] ops, Object[] objects, long seq) {
         main.post(() -> {
             if (handle != 0) mounter.apply(ops, objects, seq);
+        });
+    }
+
+    /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
+    void keyboardSettled() {
+        main.post(() -> {
+            if (handle != 0) mounter.keyboardSettled();
         });
     }
 

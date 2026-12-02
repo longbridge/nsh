@@ -918,6 +918,11 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
+        // The app's design tokens, for the platform's own controls: here
+        // the menus are Win32's and the dialogs keep Windows 11's colors
+        // and the system's accent (`Palette`); the app's views already
+        // have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("windows", &other),
     }
 }

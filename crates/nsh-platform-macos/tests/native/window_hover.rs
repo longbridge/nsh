@@ -34,10 +34,20 @@ static ENTERS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LEAVES: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static BOX_NONE: AtomicBool = AtomicBool::new(false);
 static SHIFTED: AtomicBool = AtomicBool::new(false);
+static OWN_HIDDEN: AtomicBool = AtomicBool::new(false);
+static MAIN_PULSE: AtomicBool = AtomicBool::new(false);
 static MAIN_MOVES: AtomicUsize = AtomicUsize::new(0);
+static MAIN_CMD_MOVES: AtomicUsize = AtomicUsize::new(0);
 static PRESS_DOWNS: AtomicUsize = AtomicUsize::new(0);
 
-const CASES: [&str; 2] = ["ignored", "leave"];
+const CASES: [&str; 6] = [
+    "ignored",
+    "stale_exit",
+    "hide_clears",
+    "drag_exit_hide",
+    "miniaturize_clears",
+    "leave",
+];
 
 fn target() -> View {
     view()
@@ -103,14 +113,26 @@ fn regression_target() -> impl IntoElement {
 #[component]
 fn HoverRegressionWindows() -> impl IntoElement {
     let box_none = signal(false);
+    let pulse = signal(false);
     set_interval(Duration::from_millis(5), move || {
         box_none.set(BOX_NONE.load(Ordering::SeqCst));
+        pulse.set(MAIN_PULSE.load(Ordering::SeqCst));
     });
     let main = target()
         .left(px(100.0))
+        .bg(move || {
+            if pulse.get() {
+                rgb(0xbfdbfe)
+            } else {
+                rgb(0xdbeafe)
+            }
+        })
         .cursor(Cursor::Text)
-        .on_mouse_move(|_: &MouseEvent| {
+        .on_mouse_move(|e: &MouseEvent| {
             MAIN_MOVES.fetch_add(1, Ordering::SeqCst);
+            if e.modifiers.cmd {
+                MAIN_CMD_MOVES.fetch_add(1, Ordering::SeqCst);
+            }
         });
     view().size_full().child(observe_hover(0, main)).child(
         desktop::window()
@@ -127,6 +149,18 @@ fn HoverRegressionWindows() -> impl IntoElement {
                 a
             })
             .content(|| {
+                let win = desktop::current_window();
+                let was_hidden = std::cell::Cell::new(false);
+                set_interval(Duration::from_millis(5), move || {
+                    let hidden = OWN_HIDDEN.load(Ordering::SeqCst);
+                    if hidden != was_hidden.replace(hidden) {
+                        if hidden {
+                            win.hide();
+                        } else {
+                            win.show();
+                        }
+                    }
+                });
                 view()
                     .size_full()
                     .pointer_events(PointerEvents::BoxNone)
@@ -247,7 +281,23 @@ fn main_move(window: &NSWindow, root: &NSView, at: NSPoint) {
     });
 }
 
-fn check(main: &NSWindow, own: &NSWindow, case: &str) {
+fn flags_changed(window: &NSWindow, flags: NSEventModifierFlags) -> Retained<NSEvent> {
+    NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+        NSEventType::FlagsChanged,
+        NSPoint::new(0.0, 0.0),
+        flags,
+        NSProcessInfo::processInfo().systemUptime(),
+        window.windowNumber(),
+        None,
+        &NSString::new(),
+        &NSString::new(),
+        false,
+        55, // Left Command
+    )
+    .expect("synthetic flagsChanged event")
+}
+
+fn check(app: &NSApplication, main: &NSWindow, own: &NSWindow, case: &str) {
     let a = tracking_root(own);
     let b = tracking_root(main);
     let a_on = center(own);
@@ -278,6 +328,137 @@ fn check(main: &NSWindow, own: &NSWindow, case: &str) {
             );
             assert_eq!(cursor_after, cursor, "ignored window changed the cursor");
             own.setIgnoresMouseEvents(false);
+        }
+        "stale_exit" => {
+            let own_enters = ENTERS[1].load(Ordering::SeqCst);
+            send_move(own, &a, a_on);
+            until("the secondary view hovered", || {
+                ENTERS[1].load(Ordering::SeqCst) > own_enters
+            });
+            a.cursorUpdate(&mouse(own, NSEventType::MouseMoved, a_on));
+            assert_eq!(
+                NSCursor::currentCursor(),
+                NSCursor::pointingHandCursor(),
+                "secondary target should show pointer cursor"
+            );
+            let own_leaves = LEAVES[1].load(Ordering::SeqCst);
+            let main_enters = ENTERS[0].load(Ordering::SeqCst);
+            b.mouseEntered(&crossing(main, NSEventType::MouseEntered, b_on));
+            main_move(main, &b, b_on);
+            until("the main view hovered", || {
+                ENTERS[0].load(Ordering::SeqCst) > main_enters
+            });
+            until("the secondary view left on cross-window enter", || {
+                LEAVES[1].load(Ordering::SeqCst) > own_leaves
+            });
+            b.cursorUpdate(&mouse(main, NSEventType::MouseMoved, b_on));
+            assert_eq!(
+                NSCursor::currentCursor(),
+                NSCursor::IBeamCursor(),
+                "main target should show text cursor after crossing"
+            );
+            // A delayed exit from the old window must not clear the new window's hover,
+            // cursor, or Command-modifier hover updates.
+            let main_leaves = LEAVES[0].load(Ordering::SeqCst);
+            let cmd_moves = MAIN_CMD_MOVES.load(Ordering::SeqCst);
+            a.mouseExited(&crossing(own, NSEventType::MouseExited, a_on));
+            dispatch(50);
+            assert_eq!(
+                LEAVES[0].load(Ordering::SeqCst),
+                main_leaves,
+                "delayed exit from the old window cleared the new window's hover"
+            );
+            b.cursorUpdate(&mouse(main, NSEventType::MouseMoved, b_on));
+            assert_eq!(
+                NSCursor::currentCursor(),
+                NSCursor::IBeamCursor(),
+                "delayed exit must preserve the new window's cursor"
+            );
+            app.sendEvent(&flags_changed(main, NSEventModifierFlags::Command));
+            until(
+                "Command flagsChanged updated hover on the surviving window",
+                || MAIN_CMD_MOVES.load(Ordering::SeqCst) > cmd_moves,
+            );
+            app.sendEvent(&flags_changed(main, NSEventModifierFlags::empty()));
+        }
+        "hide_clears" => {
+            let own_enters = ENTERS[1].load(Ordering::SeqCst);
+            let main_enters = ENTERS[0].load(Ordering::SeqCst);
+            send_move(own, &a, a_on);
+            until("the secondary view hovered", || {
+                ENTERS[1].load(Ordering::SeqCst) > own_enters
+            });
+            let own_leaves = LEAVES[1].load(Ordering::SeqCst);
+            OWN_HIDDEN.store(true, Ordering::SeqCst);
+            until("hiding the secondary window ended its hover", || {
+                LEAVES[1].load(Ordering::SeqCst) > own_leaves
+            });
+            // A commit in the main window must not repick the hidden window's saved point.
+            MAIN_PULSE.store(true, Ordering::SeqCst);
+            dispatch(250);
+            assert_eq!(
+                ENTERS[0].load(Ordering::SeqCst),
+                main_enters,
+                "a repick after hiding the secondary window hovered the main window"
+            );
+            OWN_HIDDEN.store(false, Ordering::SeqCst);
+            MAIN_PULSE.store(false, Ordering::SeqCst);
+            until("the secondary window returned", || own.isVisible());
+        }
+        "drag_exit_hide" => {
+            let own_enters = ENTERS[1].load(Ordering::SeqCst);
+            send_move(own, &a, a_on);
+            until("the secondary view hovered", || {
+                ENTERS[1].load(Ordering::SeqCst) > own_enters
+            });
+            let downs = PRESS_DOWNS.load(Ordering::SeqCst);
+            a.mouseDown(&mouse(own, NSEventType::LeftMouseDown, a_on));
+            until("the secondary view took the press", || {
+                PRESS_DOWNS.load(Ordering::SeqCst) > downs
+            });
+            // Exit during active capture clears saved pointer coordinates while keeping hover.
+            let own_leaves = LEAVES[1].load(Ordering::SeqCst);
+            a.mouseExited(&crossing(own, NSEventType::MouseExited, a_on));
+            dispatch(30);
+            assert_eq!(
+                LEAVES[1].load(Ordering::SeqCst),
+                own_leaves,
+                "exit during capture must keep hover until hide"
+            );
+            // Hiding the window must still clear the retained hover even though `last` is None.
+            OWN_HIDDEN.store(true, Ordering::SeqCst);
+            until("hiding after drag exit ended hover", || {
+                LEAVES[1].load(Ordering::SeqCst) > own_leaves
+            });
+            a.mouseUp(&mouse(own, NSEventType::LeftMouseUp, a_on));
+            OWN_HIDDEN.store(false, Ordering::SeqCst);
+            until("the secondary window returned", || own.isVisible());
+        }
+        "miniaturize_clears" => {
+            let own_enters = ENTERS[1].load(Ordering::SeqCst);
+            let main_enters = ENTERS[0].load(Ordering::SeqCst);
+            send_move(own, &a, a_on);
+            until("the secondary view hovered", || {
+                ENTERS[1].load(Ordering::SeqCst) > own_enters
+            });
+            let own_leaves = LEAVES[1].load(Ordering::SeqCst);
+            // Minimize natively via NSWindow (same path as title-bar button / menu / double-click).
+            own.miniaturize(None);
+            until("miniaturizing ended hover", || {
+                LEAVES[1].load(Ordering::SeqCst) > own_leaves
+            });
+            MAIN_PULSE.store(true, Ordering::SeqCst);
+            dispatch(250);
+            assert_eq!(
+                ENTERS[0].load(Ordering::SeqCst),
+                main_enters,
+                "a repick after miniaturizing hovered the main window"
+            );
+            MAIN_PULSE.store(false, Ordering::SeqCst);
+            own.deminiaturize(None);
+            until("the secondary window deminiaturized", || {
+                !own.isMiniaturized()
+            });
         }
         "leave" => {
             let enters = ENTERS[1].load(Ordering::SeqCst);
@@ -377,6 +558,8 @@ fn mount(
 fn regressions(app: &NSApplication, cases: &[&str]) {
     BOX_NONE.store(false, Ordering::SeqCst);
     SHIFTED.store(false, Ordering::SeqCst);
+    OWN_HIDDEN.store(false, Ordering::SeqCst);
+    MAIN_PULSE.store(false, Ordering::SeqCst);
     // Click-through windows require an explicit overlay grant.
     let mut windows = WindowsGrant::default();
     windows.overlay = true;
@@ -389,7 +572,7 @@ fn regressions(app: &NSApplication, cases: &[&str]) {
         #[allow(deprecated)]
         app.activateIgnoringOtherApps(true);
         move_mouse(&main, NSPoint::new(10.0, 10.0));
-        check(&main, &own, case);
+        check(app, &main, &own, case);
         println!("window hover {case}: ok");
     }
     surface.stop();

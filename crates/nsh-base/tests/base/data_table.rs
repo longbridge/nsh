@@ -9,8 +9,9 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableApi, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSelection,
-    DataTableSort, DataTableSortDirection, data_table, resize_handle,
+    DataTableApi, DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableColumnGroup,
+    DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection, data_table,
+    resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size,
@@ -518,6 +519,106 @@ fn a_terminals_titles_show_their_sort_in_one_glyph_and_no_lines_between() {
     );
 }
 
+#[component]
+fn CopyRange() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    let mut middle = column("middle");
+    middle.selectable = Some(false);
+    let rows = DataTableRows::new(100_001)
+        .texts(
+            "first",
+            ["A3", "A4", "A5"]
+                .into_iter()
+                .chain(std::iter::repeat_n("", 99_995))
+                .chain(["last copied", "after limit"]),
+        )
+        .texts("middle", ["line\nbreak", "tab\tcell", "quoted \"value\""])
+        .numbers("last", (1..=100_001).map(f64::from));
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(68.0))
+                .cell_selectable(true)
+                .row_count(100_004u32)
+                .data_start(3)
+                .columns(vec![
+                    column("outside"),
+                    column("first"),
+                    last,
+                    hidden,
+                    middle,
+                ])
+                .data(rows),
+        )
+        .child(
+            view()
+                .test_id("select-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(5, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.focus();
+                }),
+        )
+        .child(view().test_id("copy-range").h(px(20.0)).on_press(move || {
+            table.api::<DataTableApi>().unwrap().copy();
+        }))
+        .child(
+            view()
+                .test_id("copy-large-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(100_003, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.copy();
+                }),
+        )
+}
+
+#[test]
+fn copy_uses_the_whole_range_in_display_order() {
+    let mut app = start::<CopyRange>();
+    app.press("id:select-range").unwrap();
+    app.wait_for("A5").unwrap();
+    assert!(!app.shows("A3"));
+    let expected =
+        Some("\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3");
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+    app.set_clipboard(None);
+    app.press("id:copy-range").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+}
+
+#[test]
+fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
+    let mut app = start::<CopyRange>();
+    app.set_clipboard(Some("previous text".to_owned()));
+    app.press("id:copy-large-range").unwrap();
+
+    let screen = app.screen();
+    let text = screen.clipboard().unwrap();
+    assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
+    assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
+    // There are 99,999 row separators and one newline inside a quoted cell.
+    assert_eq!(text.matches('\n').count(), 100_000);
+}
+
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
 /// is written under it, then a view Tab stops at.
 #[component]
@@ -582,11 +683,12 @@ fn a_terminals_tab_moves_between_cells_and_escape_lets_it_leave() {
     app.wait_for("Chosen Some(0):Some(0) next false").unwrap();
     app.press_key("tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
-    // Escape clears the selection, then gives up the keyboard: Tab moves
-    // the focus on, out of the table.
+    // Escape clears the selection, then gives up the keyboard and the
+    // focus. Were the focus still on the table, Shift+Tab would choose its
+    // last cell; it goes back from nothing, around to the last stop.
     app.press_key("escape").unwrap();
     app.press_key("escape").unwrap();
-    app.press_key("tab").unwrap();
+    app.press_key("shift+tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next true").unwrap();
 }
 
@@ -595,6 +697,40 @@ fn a_desktops_tab_moves_the_chosen_cell_to_the_next_column() {
     let mut app = tab_out_on(Idiom::Desktop);
     app.press_key("tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+}
+
+#[test]
+fn tab_goes_on_to_the_next_row_and_leaves_after_the_last_cell() {
+    let mut app = tab_out_on(Idiom::Terminal);
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+    // At a row's end Tab goes on to the next row's first cell.
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(0) next false").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next false").unwrap();
+    // Past the last cell it is not a move: the focus leaves the table.
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next true").unwrap();
+}
+
+#[test]
+fn shift_tab_leaves_before_the_first_cell() {
+    let mut app = tab_out_on(Idiom::Terminal);
+    app.press_key("right").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next false").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(0) next false").unwrap();
+    // At a row's start Shift+Tab goes back to the previous row's last cell.
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(0) next false").unwrap();
+    // Before the first cell the focus leaves the table (backwards, around
+    // to the last stop).
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(0) next true").unwrap();
 }
 
 /// [`Quotes`] whose rows activate on Enter / Return: the activated row is
@@ -1321,4 +1457,114 @@ fn typed_styles_of_parts_the_state_adds_apply_when_it_adds_them() {
     assert_ne!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
     app.press("text:Sort").unwrap();
     assert_eq!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+}
+
+/// A table whose rows alone select, then a view Tab stops at.
+#[component]
+fn RowTabOut() -> impl IntoElement {
+    let rows = DataTableRows::new(2)
+        .texts("symbol", ["AAPL", "MSFT"])
+        .numbers("last", [231.5, 412.0]);
+    let chosen = signal(String::from("none"));
+    let next = signal(false);
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .column_selectable(false)
+                .columns(vec![column("symbol"), column("last")])
+                .data(rows)
+                .on_selection_change(move |s: &Option<nsh_base::DataTableSelection>| {
+                    if let Some(s) = s {
+                        chosen.set(format!("{:?}", s.row));
+                    }
+                }),
+        )
+        .child(
+            view()
+                .focusable(true)
+                .on_press(|| {})
+                .on_focus(move || next.set(true))
+                .child(text("Next")),
+        )
+        .child(text(move || {
+            format!("Row {} next {}", chosen.get(), next.get())
+        }))
+}
+
+fn desktop(config: EngineConfig) -> Headless {
+    on(config, Idiom::Desktop)
+}
+
+fn on(config: EngineConfig, idiom: Idiom) -> Headless {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let config = EngineConfig {
+        viewport,
+        environment: Environment {
+            window: viewport,
+            os: Os::Linux,
+            idiom,
+            ..Environment::default()
+        },
+        ..config
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    app
+}
+
+#[test]
+fn tab_leaves_a_table_whose_rows_alone_select() {
+    // A terminal's Tab moves the focus between stops headless, as
+    // `a_terminals_tab_moves_between_cells_and_escape_lets_it_leave`.
+    let mut app = on(
+        EngineConfig::new(nsh_testing::windowed_root::<RowTabOut>()),
+        Idiom::Terminal,
+    );
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Row Some(0) next false").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Row Some(1) next false").unwrap();
+    // Tab is not a move here: it goes on to the next stop.
+    app.press_key("tab").unwrap();
+    app.wait_for("Row Some(1) next true").unwrap();
+}
+
+/// A table with a sortable column, the sort written under it.
+#[component]
+fn KeySort() -> impl IntoElement {
+    let rows = DataTableRows::new(2)
+        .texts("symbol", ["AAPL", "MSFT"])
+        .numbers("last", [231.5, 412.0]);
+    let sorted = signal(String::from("none"));
+    let sort = signal(None::<DataTableSort>);
+    let mut symbol = column("symbol");
+    symbol.sortable = true;
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(vec![symbol, column("last")])
+                .data(rows)
+                .sort(move || sort.get())
+                .on_sort_change(move |s: &Option<DataTableSort>| {
+                    sort.set(s.clone());
+                    sorted.set(match s {
+                        Some(s) => format!("{} {:?}", s.key, s.direction),
+                        None => String::from("none"),
+                    });
+                }),
+        )
+        .child(text(move || format!("Sorted {}", sorted.get())))
+}
+
+#[test]
+fn enter_and_space_sort_a_selected_column() {
+    let mut app = desktop(EngineConfig::new(nsh_testing::windowed_root::<KeySort>()));
+    // A press on a title selects its column and gives the table the keyboard.
+    app.press("text:symbol").unwrap();
+    app.press_key("enter").unwrap();
+    app.wait_for("Sorted symbol Ascending").unwrap();
+    app.press_key("space").unwrap();
+    app.wait_for("Sorted symbol Descending").unwrap();
 }
