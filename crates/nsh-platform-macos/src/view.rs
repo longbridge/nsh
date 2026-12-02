@@ -543,7 +543,12 @@ define_class!(
             };
             // Core Animation's own backing store takes the layer's whole
             // picture (redraws of a part wait until it holds it).
-            view.ivars().rastered.set(false);
+            // A text shown from an atlas showed only its place in it.
+            if view.ivars().rastered.replace(false)
+                && layer.contentsRect() != crate::text::UNIT_RECT
+            {
+                layer.setContentsRect(crate::text::UNIT_RECT);
+            }
             let c = Some(cx);
             CGContext::save_g_state(c);
             // The layer's space, in points, is the context's base space:

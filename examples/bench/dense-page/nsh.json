@@ -1,5 +1,5 @@
 {
   "name": "Dense page bench",
   "id": "com.example.dense-page-bench",
-  "capabilities": { "windows": true, "application": true }
+  "capabilities": { "windows": true, "application": true, "fs": { "write": ["/Users/jason/.noop/work/T-J0337-shots"] } }
 }
