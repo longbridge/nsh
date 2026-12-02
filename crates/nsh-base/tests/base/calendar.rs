@@ -658,19 +658,21 @@ fn the_months_are_one_stop_of_tab() {
         ..props()
     });
     app.press("text:M10/2026").unwrap();
+    // The toggles, then the months.
     for _ in 0..3 {
         app.press_key("tab").unwrap();
     }
-    app.press_key("down").unwrap();
-    see(&mut app, "m1^");
+    see(&mut app, "m10*^");
     // Past the last row: nowhere.
     app.press_key("down").unwrap();
-    see(&mut app, "m1^");
+    see(&mut app, "m10*^");
+    app.press_key("up").unwrap();
+    see(&mut app, "m7^");
     // Tab leaves the months, which forget where the keyboard was: back,
     // the stop is on the shown month again.
     app.press_key("tab").unwrap();
-    see(&mut app, "m1");
-    see(&mut app, "m2");
+    see(&mut app, "m7");
+    see(&mut app, "m10*");
     app.press_key("shift+tab").unwrap();
     see(&mut app, "m10*^");
     // Return picks.
