@@ -1194,6 +1194,82 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+/// Titles a US key does not type: accented and Cyrillic, and two with a
+/// space.
+fn worldly() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("apple", "Apple"),
+        SelectItem::new("eclair", "Éclair"),
+        SelectItem::new("borscht", "Борщ"),
+        SelectItem::new("ice", "Ice"),
+        SelectItem::new("ice-cream", "Ice cream"),
+        SelectItem::new("icing", "Icing"),
+    ]
+}
+
+#[test]
+fn typeahead_takes_the_characters_a_key_types() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Shift's capital is typed text, as the lower case letter is.
+    app.key("shift+i");
+    app.see_row(">Ice");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    // A French layout's key types `é`, a Russian one's `б`: no keystroke
+    // names them.
+    app.press_char("é").unwrap();
+    app.see_row(">Éclair");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.press_char("Б").unwrap();
+    app.see_row(">Борщ");
+}
+
+#[test]
+fn space_in_a_typeahead_string_is_typed_not_chosen() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("i");
+    app.see_row(">Ice");
+    app.key("c");
+    app.key("e");
+    app.key("space");
+    app.key("c");
+    app.see_row(">Ice cream");
+    assert!(app.shows("Icing"), "the list stays open");
+    assert_eq!(app.log(), "");
+    // After the pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.wait_until("ice cream chosen", Duration::from_secs(5), |s| {
+        s.shows("Value: ice-cream")
+    })
+    .unwrap();
+}
+
+#[test]
+fn space_on_the_closed_trigger_adds_to_a_typeahead_string() {
+    let mut app = focused(props(worldly()));
+    app.key("i");
+    app.see("Value: ice");
+    app.key("space");
+    app.key("c");
+    app.see("Value: ice-cream");
+    assert!(!app.shows("Icing"), "Space did not open the list");
+}
+
+#[test]
+fn a_shortcut_with_command_or_control_is_not_typed() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("ctrl+i");
+    app.key("cmd+i");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Apple"));
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]

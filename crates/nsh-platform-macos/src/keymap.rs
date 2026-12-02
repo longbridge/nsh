@@ -93,11 +93,11 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     // Return and Space on a focused control fire only the focus' own
     // bindings; else the control takes them (`input::key`).
     let control = crate::input::control_activation_target(surface, event).is_some();
-    let Some(keystroke) = keystroke(event) else {
-        return false;
-    };
+    // A key another layout types no US key for (`keystroke` is none) can
+    // still type text.
+    let stroke = keystroke(event);
     // The dev host's Cmd+R reloads, whatever the app binds.
-    if cfg!(feature = "dev") && keystroke.reloads(Os::MacOs) {
+    if cfg!(feature = "dev") && stroke.is_some_and(|k| k.reloads(Os::MacOs)) {
         return false;
     }
     // Only the bindings of the window the key is in (and JS's) take it.
@@ -107,13 +107,32 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     focus.editing = editing;
     focus.control = control;
     focus.covered = crate::input::focus_covered(surface);
-    let found = table.find_with(window_root, keystroke, focus, event.isARepeat());
+    let repeat = event.isARepeat();
+    let found = match stroke {
+        Some(keystroke) => table.find_with(window_root, keystroke, focus, repeat),
+        None => nsh_core::keymap::KeyMatch::None,
+    };
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(id as f64)),
         );
+    }
+    if found == nsh_core::keymap::KeyMatch::None && table.takes_typed() {
+        // What the key types on the layout in use, in its case (Option's
+        // characters too); a dead key types none yet.
+        let text = event.characters().map(|t| t.to_string()).unwrap_or_default();
+        let modifiers = crate::input::modifiers(event.modifierFlags());
+        let typed = table.find_typed(window_root, &text, modifiers, focus, repeat, true);
+        if let Some(id) = typed.fired() {
+            surface.event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, &text),
+            );
+        }
+        return typed.consumed();
     }
     found.consumed()
 }

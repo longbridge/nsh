@@ -940,38 +940,74 @@ impl Listbox {
     }
 }
 
-/// The keys typeahead takes: letters and digits.
-const TYPEAHEAD_KEYS: [&str; 36] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
-    "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-];
-
-/// Binds typeahead's keys (when no text input edits) while `active`
-/// holds, to `typed` with the character: bound once for as long as it
-/// holds, so a trigger's typeahead and its open list's (one `active`)
-/// bind nothing again as the list opens and closes.
+/// Takes typed characters while `active` holds, to `typed` with each
+/// character: what a key types on the layout in use, in its case (Shift's
+/// capitals, a French layout's `é`, a Russian one's `ж`), not while a text
+/// input edits or an input method composes (`on_key_char`). Bound once
+/// for as long as it holds, so a trigger's typeahead and its open list's
+/// (one `active`) bind nothing again as the list opens and closes. While a
+/// typeahead string is in progress (a character came less than the
+/// typeahead pause ago), Space adds a space to it instead of choosing or
+/// opening.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
     let active = computed(active);
-    effect(move || {
-        if !active.get() {
-            return;
-        }
-        for key in TYPEAHEAD_KEYS {
-            let typed = typed.clone();
-            on_key_with(
-                key,
+    let typing = signal(false);
+    let pause: Rc<std::cell::RefCell<Option<Spawned<()>>>> = Rc::default();
+    // Each character typed keeps the string going for another pause.
+    let keep_typing = {
+        let pause = pause.clone();
+        Rc::new(move || {
+            typing.set(true);
+            let ended = set_timeout(TYPEAHEAD_RESET, move || typing.set(false));
+            if let Some(last) = pause.borrow_mut().replace(ended) {
+                last.cancel();
+            }
+        })
+    };
+    {
+        let (typed, keep_typing) = (typed.clone(), keep_typing.clone());
+        effect(move || {
+            if !active.get() {
+                untracked(|| typing.set(false));
+                return;
+            }
+            let (typed, keep_typing) = (typed.clone(), keep_typing.clone());
+            on_key_char(
                 KeyOptions {
-                    when: When::NotEditing,
                     repeat: false,
                     ..Default::default()
                 },
-                move |key| {
-                    if let Some(c) = key.chars().next() {
+                move |text| {
+                    for c in text.chars() {
                         typed(c);
                     }
+                    keep_typing();
                 },
             );
+        });
+    }
+    effect(move || {
+        if !(active.get() && typing.get()) {
+            return;
         }
+        let (typed, keep_typing) = (typed.clone(), keep_typing.clone());
+        // The newest binding of Space, the focus' own, taking it over a
+        // focus a pointer gave too: a trigger's Space opening its list and
+        // a list's choosing give way while it is bound.
+        on_key_with(
+            "space",
+            KeyOptions {
+                when: When::NotEditing,
+                repeat: false,
+                for_focus: true,
+                over_focused: nsh_core::keymap::OverFocused::Pointer,
+                ..Default::default()
+            },
+            move |_| {
+                typed(' ');
+                keep_typing();
+            },
+        );
     });
 }
 

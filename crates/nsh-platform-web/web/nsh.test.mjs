@@ -1771,6 +1771,51 @@ test("a captured release cancels the press an uncaptured Space armed", () => {
   }
 });
 
+test("a key no binding took types its text for the bindings of typed characters", () => {
+  const { player, calls } = keyPlayer();
+  try {
+    keyFocus(player, ["keyDown"]);
+    const asked = [];
+    const fired = [];
+    player.wasm.nsh_key_takes_typed = () => 1;
+    player.wasm.nsh_key_typed = (text, len, mods, focus, repeat, apple) => {
+      asked.push({ text: text.slice(0, len), mods, focus });
+      return text === "ö" ? -1 : 4;
+    };
+    player.wasm.nsh_key_typed_command = (id, text, len) => fired.push([id, text.slice(0, len)]);
+    const press = (fields) => {
+      let prevented = false;
+      player.keyDown(keyEvent({ preventDefault() { prevented = true; }, stopPropagation() {}, ...fields }));
+      return prevented;
+    };
+    // Shift's capital and another layout's letter, in their case.
+    assert.equal(press({ key: "A", code: "KeyA", shiftKey: true }), true);
+    assert.equal(press({ key: "ж", code: "KeyF" }), true);
+    assert.deepEqual(fired, [[4, "A"], [4, "ж"]]);
+    assert.equal(asked[0].mods, 4);
+    // AltGr is reported as such.
+    press({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, getModifierState: (m) => m === "AltGraph" });
+    assert.equal(asked[asked.length - 1].mods, 1 | 2 | 16);
+    // Named keys, composing keys and IME's 229 never ask.
+    const before = asked.length;
+    press({ key: "Enter", code: "Enter" });
+    press({ key: "a", code: "KeyA", isComposing: true });
+    press({ key: "Process", code: "KeyA", keyCode: 229 });
+    press({ key: "Dead", code: "Quote" });
+    assert.equal(asked.length, before);
+    // Text no binding takes goes on as a raw key.
+    const raw = calls.length;
+    assert.equal(press({ key: "ö", code: "Semicolon" }), false);
+    assert.equal(calls.length, raw + 1);
+    // Without bindings of typed characters, nothing is asked.
+    player.wasm.nsh_key_takes_typed = () => 0;
+    press({ key: "b", code: "KeyB" });
+    assert.equal(asked.length, before + 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("native editors keep their keys, and shortcuts come before raw events", () => {
   const { player, calls, asked } = keyPlayer({ capture: () => true });
   const view = keyFocus(player, ["onKeyDown"]);

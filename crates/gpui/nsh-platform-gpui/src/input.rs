@@ -1412,7 +1412,13 @@ pub(crate) fn key_now_raw(
     let editing = crate::text_input::focused(surface).is_some();
     let mut handled = shortcut
         || crate::system::key(surface, &event)
-        || crate::keymap::key_stroke(surface, &event, editing, source);
+        || crate::keymap::key_stroke(
+            surface,
+            &event,
+            editing,
+            source,
+            raw.as_ref().and_then(|r| r.typed()),
+        );
     // The focused view hears the key as the source reported it, and a
     // capture rule over it runs no native default. A text field or a
     // native component owns its keys: its ancestors hear none of them.
@@ -1585,7 +1591,7 @@ pub(crate) fn component_key(
         crate::text_input::disarm(surface);
     }
     let handled = surface.shortcuts.borrow().iter().any(|f| f(&event))
-        || crate::keymap::key_stroke(surface, &event, true, source)
+        || crate::keymap::key_stroke(surface, &event, true, source, raw.and_then(|r| r.typed()))
         || crate::chrome::shortcut(surface, &event);
     if handled && event.modifiers.alt {
         surface.input.alt_combo.set(true);

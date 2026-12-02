@@ -1718,7 +1718,7 @@ mod tests {
         };
         // The dialog's binding takes Return, and the covered button is not
         // pressed.
-        assert!(crate::keymap::key_stroke(&surface, &key, false, None));
+        assert!(crate::keymap::key_stroke(&surface, &key, false, None, None));
         assert!(!crate::key_focus::key(&surface, &key));
         crate::key_focus::forget(&surface);
     }

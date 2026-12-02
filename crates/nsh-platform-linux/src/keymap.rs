@@ -20,6 +20,11 @@
 //! it (an exact match before a Latin-group layout fallback), and its
 //! shortcut's action does not report the same press again. Other views
 //! keep the controller's path unchanged.
+//!
+//! A key no binding takes is typed text for the bindings of typed
+//! characters (a list's typeahead, [`Keymap::find_typed`]): the character
+//! of the keyval the event carries, as the layout in use types it
+//! ([`typed`]).
 
 use std::{
     cell::{Cell, RefCell},
@@ -30,7 +35,7 @@ use std::{
 use gtk4::{self as gtk, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    keymap::{Key, KeyBinding, Keymap, Keystroke},
+    keymap::{Key, KeyBinding, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
 
@@ -320,6 +325,77 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
         EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
     );
     fired
+}
+
+/// Runs the bindings of typed characters for a key the window's key
+/// controller hears that no binding takes where the focus is (none of
+/// their triggers matches, a passing one's either): its text is the
+/// character of the event's keyval (Shift's capital, a French layout's
+/// `é`, a Russian one's `ж`). An input method composes only in a text
+/// input, whose focus is editing: no binding takes typed text there.
+/// Reports the binding it fires; whether one took the key.
+pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> bool {
+    let keymap = surface.keymap.keymap.borrow().clone();
+    let Some(keymap) = keymap.filter(|k| k.takes_typed()) else {
+        return false;
+    };
+    let Some(key) = event.downcast_ref::<gtk::gdk::KeyEvent>() else {
+        return false;
+    };
+    let Some(text) = typed_text(key.keyval()) else {
+        return false;
+    };
+    // The root view of the window the key is in.
+    let root = event
+        .surface()
+        .and_then(|s| crate::window::root_at(surface, &s))
+        .unwrap_or_else(|| surface.root.clone());
+    let fires = fires(surface, &root);
+    let bound = surface.keymap.triggers.borrow().iter().any(|claim| {
+        claim.trigger.trigger(event, false) != gtk::gdk::KeyMatch::None && fires(&claim.binding)
+    });
+    if bound {
+        return false;
+    }
+    let focus = KeyFocus {
+        editing: root
+            .root()
+            .and_then(|r| r.focus())
+            .is_some_and(|focus| !focus.is::<NshView>()),
+        ..KeyFocus::default()
+    };
+    let modifiers = typed_modifiers(key.modifier_state(), key.consumed_modifiers());
+    match keymap.find_typed(root.id(), &text, modifiers, focus, repeat, false) {
+        KeyMatch::Fire(id) => {
+            surface.event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, &text),
+            );
+            true
+        }
+        found => found.consumed(),
+    }
+}
+
+/// The text `keyval` types: none for a key that types no character or a
+/// control character (Return, Tab).
+fn typed_text(keyval: gtk::gdk::Key) -> Option<String> {
+    keyval
+        .to_unicode()
+        .filter(|c| !c.is_control())
+        .map(String::from)
+}
+
+/// The modifiers of typed text held as `state`: AltGr typed it when the
+/// layout consumed Control or Alt in making the keyval (`consumed`). The
+/// AltGr key itself is a level shift GDK does not report as either.
+fn typed_modifiers(state: gtk::gdk::ModifierType, consumed: gtk::gdk::ModifierType) -> Modifiers {
+    use gtk::gdk::ModifierType as M;
+    Modifiers {
+        alt_graph: consumed.intersects(M::CONTROL_MASK | M::ALT_MASK),
+        ..crate::input::modifiers(state)
+    }
 }
 
 /// The binding of `claims` (newest first) whose window is `window`, whose
@@ -718,6 +794,37 @@ mod tests {
             assert_eq!(fired, super::RawFire::Passed, "the newest passes it on");
             assert_eq!(binding.map(|binding| binding.id), Some(4));
         });
+    }
+
+    /// A keyval's text keeps its case and layout; control characters and
+    /// keys that type none are none.
+    #[test]
+    fn typed_text() {
+        use gtk::gdk::Key;
+        assert_eq!(super::typed_text(Key::A).as_deref(), Some("A"));
+        assert_eq!(super::typed_text(Key::a).as_deref(), Some("a"));
+        assert_eq!(super::typed_text(Key::eacute).as_deref(), Some("\u{e9}"));
+        assert_eq!(
+            super::typed_text(Key::Cyrillic_zhe).as_deref(),
+            Some("\u{436}")
+        );
+        assert_eq!(super::typed_text(Key::Return), None);
+        assert_eq!(super::typed_text(Key::Tab), None);
+        assert_eq!(super::typed_text(Key::Shift_L), None);
+    }
+
+    /// Control or Alt the layout consumed is AltGr; held for a shortcut,
+    /// they stay Control and Alt.
+    #[test]
+    fn typed_modifiers() {
+        use gtk::gdk::ModifierType as M;
+        let held = M::CONTROL_MASK | M::ALT_MASK;
+        let altgr = super::typed_modifiers(held, M::ALT_MASK | M::CONTROL_MASK);
+        assert!(altgr.alt_graph && altgr.ctrl && altgr.alt);
+        let shortcut = super::typed_modifiers(M::CONTROL_MASK, M::empty());
+        assert!(shortcut.ctrl && !shortcut.alt_graph);
+        let shift = super::typed_modifiers(M::SHIFT_MASK, M::SHIFT_MASK);
+        assert!(shift.shift && !shift.alt_graph);
     }
 
     #[test]
