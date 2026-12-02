@@ -23,8 +23,9 @@
 //! and a first play take tens of milliseconds more). The engine is made
 //! with the first sound's decode, and starts at the first play and again
 //! after the system stopped it (a device change): an output that goes away
-//! is silence, never an error the app sees. On iOS the audio session is `ambient` (mixes with
-//! other apps' audio, follows the silent switch), set at the first sound.
+//! is silence, never an error the app sees. On iOS the first sound changes
+//! the default `soloAmbient` session to `ambient` (mixes with other apps'
+//! audio, follows the silent switch) and leaves non-default categories alone.
 
 use std::{
     cell::{Cell, RefCell},
@@ -571,7 +572,7 @@ impl Voice {
     }
 }
 
-/// On iOS, the audio session plays sound as `ambient` (once).
+/// On iOS, prefer `ambient` for an otherwise unconfigured session.
 fn session() {
     #[cfg(target_os = "ios")]
     {
@@ -584,12 +585,22 @@ fn session() {
             // value of `AVAudioSessionCategoryAmbient`.
             unsafe {
                 let session: Retained<AnyObject> = msg_send![cls, sharedInstance];
+                let current: Retained<NSString> = msg_send![&session, category];
+                // Do not replace a host's or video's playback category.
+                if !should_set_ambient(&current) {
+                    return;
+                }
                 let category = NSString::from_str("AVAudioSessionCategoryAmbient");
                 let mut error: *mut AnyObject = ptr::null_mut();
                 let _: Bool = msg_send![&session, setCategory: &*category, error: &mut error];
             }
         });
     }
+}
+
+#[cfg(any(target_os = "ios", test))]
+fn should_set_ambient(category: &NSString) -> bool {
+    category.isEqualToString(&NSString::from_str("AVAudioSessionCategorySoloAmbient"))
 }
 
 // --- Players -----------------------------------------------------------------
@@ -1025,6 +1036,22 @@ mod tests {
         assert_eq!(extension("data:audio/mpeg;base64,AA"), "mp3");
         assert_eq!(extension("data:audio/wav,%00"), "wav");
         assert_eq!(extension("click"), "wav");
+    }
+
+    #[test]
+    fn sounds_only_change_the_default_audio_category() {
+        assert!(should_set_ambient(&NSString::from_str(
+            "AVAudioSessionCategorySoloAmbient"
+        )));
+        for category in [
+            "AVAudioSessionCategoryAmbient",
+            "AVAudioSessionCategoryPlayback",
+            "AVAudioSessionCategoryPlayAndRecord",
+            "AVAudioSessionCategoryMultiRoute",
+            "AVAudioSessionCategoryRecord",
+        ] {
+            assert!(!should_set_ambient(&NSString::from_str(category)));
+        }
     }
 
     fn standard_format(rate: f64, channels: u32) -> Retained<AnyObject> {

@@ -89,7 +89,7 @@ nsh component remove gpui
 | `macos-linker` | macOS 上的同一链接器（`nsh package --target macos`） | macOS arm64 |
 | `linux-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target linux`） | Linux x86_64 |
 
-组件总是来自与 CLI 相同的构建。`nsh update` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh update`。
+组件总是来自与 CLI 相同的构建。`nsh upgrade` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh upgrade`。
 
 ## 用 Rust 编写的应用
 
@@ -179,10 +179,10 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 
 ## 更新
 
-`nsh update` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh update nightly` 切换到 `main` 的 nightly 构建，`nsh update stable` 回到最新正式版。
+`nsh upgrade` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh upgrade nightly` 切换到 `main` 的 nightly 构建，`nsh upgrade stable` 回到最新正式版。
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
 它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
