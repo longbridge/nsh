@@ -294,8 +294,7 @@ reasons: `reactive-components.md`.
   signal), effects never run, cleanups run at once (a task spawned there is cancelled), animated values and refs do
   nothing. An owner put back after a nested run that was disposed meanwhile is `DISPOSED` too
   (`Graph::enter_owner` / `leave_owner` keep its generation).
-- **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`; `If::new`, deprecated, is
-  the same) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
+- **What comes and goes is a region** (`element/flow.rs`): `when(cond, || el).otherwise(|| el)` (TSX `<If when={..} else={..}>`) makes a branch when the condition flips to it and drops the other; `dynamic(move || ..)` (an element, an `Option`, a `Vec` or an array) is made
   again whenever what it read changes (a component in it is a new one: it runs once per element made, as in TSX);
   `each(items, |item| key, |item, index| row)` makes a row when its key comes and keeps it, its `item` and
   `index` signals updated, while the key stays; `catch_error(|| view, |error,
@@ -1293,7 +1292,7 @@ default there), and the card's press outside closes it without a backdrop, so th
 `Select` root leaves it to `gpui-component`'s styled `SearchableList` (`api-naming.md`): the rows for the query
 (search: a case-insensitive substring of the titles; adjacent items of one `group` under a header, a section with no
 match dropped), the highlight (Up / Down around the ends over the enabled items, Home / End, Page Up / Down by the
-rows wholly in view, typeahead from `a`–`z` and `0`–`9` keys, the pointer when it moved), revealing the highlighted
+rows wholly in view, typeahead from `a`–`z` (Shift too) and `0`–`9` keys and Space while a string is being typed, the pointer when it moved), revealing the highlighted
 row once per move and only when it is not wholly in view (`scrollToIndex` to the nearer edge, from the list's
 viewability report at 99.5%), and where the highlight goes when the items change (its value, else the first enabled
 item). The keys are bound while it is open (`When::Always` while the search field edits; Home and End stay the

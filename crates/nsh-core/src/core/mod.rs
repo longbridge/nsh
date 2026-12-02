@@ -156,6 +156,9 @@ struct RootState {
     screen: ScreenConfig,
     /// Modal options (modals).
     modal: ModalConfig,
+    /// `autoFocus={false}` (modals): opening it focuses no control in it
+    /// ([`Core::focus_opened_modals`]).
+    keeps_focus: bool,
     /// `transitionShader` (screens and modals), as the platform gets it.
     nav_shader: Option<crate::NavShader>,
     /// Where a header item goes (header items).
@@ -2304,8 +2307,8 @@ impl<M: TextEngine> Core<M> {
             .set_storage(crate::storage::Store::new(backend));
     }
 
-    /// The app's own data directory, what [`crate::element::data_dir`]
-    /// gives; `None`: it has none.
+    /// The app's data directory used by core services such as updates and
+    /// WebView downloads. Use `None` when the core has no data directory.
     pub fn set_data_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.components.runtime.set_data_dir(dir);
     }
@@ -3052,7 +3055,12 @@ impl<M: TextEngine> Core<M> {
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
                     let relink = node.inline && (pressable(before) || pressable(node.events));
+                    let overlay_listeners = node.is_overlay()
+                        && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
+                    if overlay_listeners {
+                        self.dirty_overlay_listeners();
+                    }
                     if key_events {
                         self.key_ancestry_dirty = true;
                     }
@@ -3321,10 +3329,16 @@ impl<M: TextEngine> Core<M> {
                 let options = &mut open.options;
                 // `Window.open` checked it already and threw; this guards
                 // every other way in.
+                // NSH's own windows (the update prompt) are not the app's:
+                // they neither need the grant nor count toward its `max`.
                 let open_now = self
                     .window_ids
                     .values()
-                    .filter(|(node, _)| *node != id && self.key(*node).is_ok())
+                    .filter(|(node, _)| {
+                        *node != id
+                            && self.key(*node).is_ok()
+                            && !self.windows.get(node).is_some_and(|w| w.builtin)
+                    })
                     .count();
                 // The first app window of the run inherits nsh.json's
                 // `"window"` launch defaults and the host's size: the host is
@@ -3365,6 +3379,7 @@ impl<M: TextEngine> Core<M> {
                 // A released app's implicit first window is the main window
                 // it always had, not one of its own: no grant to check.
                 if !open.implicit
+                    && !options.builtin
                     && let Err(message) =
                         self.access
                             .check_window(options.kind, &options.attributes, open_now)
@@ -3396,7 +3411,12 @@ impl<M: TextEngine> Core<M> {
                     .or(options.default_size);
                 self.windows.insert(
                     id,
-                    WindowRecord::opened(options.attributes.clone(), size, open.implicit),
+                    WindowRecord::opened(
+                        options.attributes.clone(),
+                        size,
+                        open.implicit,
+                        options.builtin,
+                    ),
                 );
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
@@ -4306,6 +4326,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.nodes.insert(Node::new(id, kind)) as Key;
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this id for the first time.
+        self.dirty_overlay_listeners();
         Ok(key)
     }
 
@@ -4321,6 +4343,8 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(alias));
         }
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this alias for the first time.
+        self.dirty_overlay_listeners();
         Ok(())
     }
 
@@ -4333,6 +4357,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.dirty_overlay_listeners();
         }
     }
 
@@ -4705,6 +4730,7 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5064,6 +5090,9 @@ impl<M: TextEngine> Core<M> {
             has_logical,
             rtl,
         } = record;
+        let hid_before = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.sticky.as_deref() != sticky.as_ref() {
@@ -5236,6 +5265,12 @@ impl<M: TextEngine> Core<M> {
             if padded && node.inline {
                 self.mark_text_block(key);
             }
+        }
+        let hid_after = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
+        if hid_before != hid_after {
+            self.dirty_overlays();
         }
         let mut flags = 0;
         if view_changed {
@@ -7193,6 +7228,11 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        // The core's alone: no platform reads it.
+                        ModalProp::AutoFocus(v) => {
+                            root.keeps_focus = !v;
+                            return Ok(());
+                        }
                     }
                     flags |= dirty::MODAL;
                 }
@@ -7698,6 +7738,7 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         self.nodes[parent as usize].children.insert(pos, child);
+        self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.rank_noted(child);
@@ -7860,6 +7901,7 @@ impl<M: TextEngine> Core<M> {
             self.queue_positions(parent);
         }
         self.nodes[key as usize].parent = NO_KEY;
+        self.dirty_overlays();
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -8015,6 +8057,10 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
+        if self.nodes[key as usize].is_overlay() {
+            self.dirty_overlays();
+        }
+        self.dirty_overlay_listeners();
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -8056,7 +8102,7 @@ impl<M: TextEngine> Core<M> {
             self.roots.retain(|&k| k != key);
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper);
+            self.overlay_released(key, state.wrapper, state.host.is_some());
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -8276,8 +8322,9 @@ impl<M: TextEngine> Core<M> {
     /// A dialog opening gives the keyboard focus to its first control, as
     /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
     /// is already inside it or goes there in this commit (`autoFocus`, the
-    /// app's `focus()`). Desktops and the web only: a phone would raise
-    /// its keyboard for a field.
+    /// app's `focus()`), or the dialog says not to (its `autoFocus={false}`).
+    /// Desktops and the web only: a phone would raise its keyboard for a
+    /// field.
     fn focus_opened_modals(&mut self) {
         let opened = std::mem::take(&mut self.modals_opened);
         if !self.has_window() {
@@ -8294,6 +8341,7 @@ impl<M: TextEngine> Core<M> {
                 || !self.displayed_in_tree(modal)
                 // A window of the app's own is no dialog.
                 || self.window_ids.values().any(|(root, _)| *root == node.id)
+                || node.root.as_ref().is_some_and(|r| r.keeps_focus)
             {
                 continue;
             }
@@ -8330,11 +8378,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The first view under `key` (depth first) the keyboard focus can go
-    /// to: an enabled input, or an enabled view that takes presses or is
-    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// The first view under modal `key` (depth first) the keyboard focus
+    /// can go to: an enabled input, or an enabled view that takes presses
+    /// or is `focusable`. Not in a hidden subtree, another modal or an
+    /// overlay shown elsewhere (or not at all). An overlay shown in this
+    /// modal's own root view counts where the app put it, as in the Tab
+    /// order: a dialog may draw its panel in one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let host = self.nodes[key as usize].id;
         let mut found = None;
         let mut stack: Vec<Key> = self.nodes[key as usize]
             .children
@@ -8344,7 +8396,10 @@ impl<M: TextEngine> Core<M> {
             .collect();
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+            let shown_elsewhere =
+                node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
+            if node.kind == Kind::Modal
+                || shown_elsewhere
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
             {
                 continue;
@@ -8547,38 +8602,40 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.inline = inline;
-        if node.kind != Kind::Text {
-            // Other elements inside text are not supported; they are ignored.
-            return;
-        }
-        if inline {
-            // Block -> span: spans have no layout node or native view; the
-            // span keeps the style for when it is a block again.
-            if let Some(l) = node.layout.take() {
-                if node.base_layout.is_none() {
-                    node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+        if node.kind == Kind::Text {
+            if inline {
+                // Block -> span: spans have no layout node or native view; the
+                // span keeps the style for when it is a block again.
+                if let Some(l) = node.layout.take() {
+                    if node.base_layout.is_none() {
+                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    }
+                    self.layout.remove(l);
                 }
-                self.layout.remove(l);
-            }
-            if node.created {
-                node.created = false;
-                self.mount.push(MountItem::Delete { id: node.id });
-            }
-        } else {
-            // A fixed text keeps its style: the layout node takes it with
-            // the position it is fixed at ([`Self::sync_layout_style`]).
-            let style = if node.fixed_view {
-                node.base_layout.as_deref().cloned()
+                if node.created {
+                    node.created = false;
+                    self.mount.push(MountItem::Delete { id: node.id });
+                }
             } else {
-                node.base_layout.take().map(|b| *b)
+                // A fixed text keeps its style: the layout node takes it with
+                // the position it is fixed at ([`Self::sync_layout_style`]).
+                let style = if node.fixed_view {
+                    node.base_layout.as_deref().cloned()
+                } else {
+                    node.base_layout.take().map(|b| *b)
+                }
+                .unwrap_or_default();
+                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let layout = self.layout.new_leaf_with_context(style, cx);
+                self.layout.set_tag(layout, key);
+                node.layout = Some(layout);
+                self.mark(key, dirty::TEXT_BUILD);
             }
-            .unwrap_or_default();
-            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
-            let layout = self.layout.new_leaf_with_context(style, cx);
-            self.layout.set_tag(layout, key);
-            node.layout = Some(layout);
-            self.mark(key, dirty::TEXT_BUILD);
         }
+        // Other elements inside text are not supported; they are ignored. A
+        // watched span changing its inline context can change the block that
+        // listens for its hint.
+        self.dirty_overlay_listeners();
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -8703,6 +8760,7 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
+        self.dirty_overlays();
         if !kind.is_container() {
             return;
         }
@@ -10120,6 +10178,7 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            self.dirty_overlays();
             self.needs_layout = true;
         }
     }
@@ -11630,6 +11689,23 @@ impl<M: TextEngine> Core<M> {
             .expect("list")
             .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
         let mut anchor = 0.0;
+        // Extras first: a footer that shrank moves the content's end, and
+        // rows measured after it are judged against the offset the
+        // shrunk content allows (#3925).
+        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
+            .into_iter()
+            .zip(extras)
+        {
+            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured_extra(kind, size);
+            }
+        }
+
         for &(index, cell) in &ready {
             // Waiting for JS's render: it keeps its estimate (or the size
             // measured last) until the holder arrives and lays it out
@@ -11642,19 +11718,6 @@ impl<M: TextEngine> Core<M> {
                 let size = main_of(self.rounded_layout(cell_layout).size);
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
                 anchor += list.measured(index, size);
-            }
-        }
-        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
-            .into_iter()
-            .zip(extras)
-        {
-            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured_extra(kind, size);
             }
         }
 

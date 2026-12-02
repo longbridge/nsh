@@ -32,7 +32,7 @@ its own windows still open) as the user resizes or moves it, and the host's
 only while it shows none. On Linux the FPS panel (`--fps`) shows in that
 window too, and counts its frames, as it does on macOS (#2866). **`defaultVisible`**
 no longer applies: the host never shows, and an app that starts without a
-window opens none; the key is still parsed but has no effect.
+window opens none; the key is ignored with a build warning.
 
 Rust app roots have no implicit window: a Rust root that returns a plain
 view renders into the hidden host, invisible on the desktops, and
@@ -307,7 +307,7 @@ Events:
   a window. The app declares the window explicitly.
 - An app can start with zero visible windows (macOS), one window, or several
   windows created from app-level code.
-- `defaultVisible` is retired: it is still parsed but has no effect. The host
+- `defaultVisible` is retired: it is ignored with a build warning. The host
   is never visible, and an app that starts without a window opens none.
 
 ## Window registry and focus

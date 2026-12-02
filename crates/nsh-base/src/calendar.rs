@@ -1647,6 +1647,7 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
         role: AccessibilityRole::Button,
     };
     let key: SharedString = format!("{}-{at}", if is_month { "month" } else { "year" }).into();
+    let focused = stored(false);
     item(
         grid,
         move || key.clone(),
@@ -1663,8 +1664,19 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
     .when(grid.terminal && is_month, |v| {
         v.min_w(cells(DAY_CELLS)).items_end()
     })
+    // The pressed item goes with its view: a keyboard pick (or a press
+    // where presses take the focus) hands the focus on to the days' stop,
+    // with the modality of the pick; a press that left the focus elsewhere
+    // (macOS, iOS) leaves it there.
+    .on_focus(move || {
+        focused.replace(true);
+    })
+    .on_blur(move || {
+        focused.replace(false);
+    })
     .on_press(move || {
         let value = untracked(value);
+        let refocus = focused.get();
         grid.page.update(|p| {
             let (year, month) = if is_month {
                 (p.year(), value as u32)
@@ -1674,6 +1686,9 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
             *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
         });
         grid.view.set(Mode::Day);
+        if refocus {
+            grid.focus_days();
+        }
     })
     .into_element()
 }

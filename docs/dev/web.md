@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
@@ -646,15 +653,18 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser (canvas
-`measureText` through imports, cached). Each line's pieces then take their Unicode bidi (UAX #9) visual positions;
-runs and hit parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs'
-visual positions. Runs are drawn at those positions so the baseline lands where layout put it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
-font's advances depend on the ratio; the caches are cleared when the ratio changes. Text with numeric variants (`tabular-nums`, ...) and color emoji are measured against what the DOM draws, since
-canvas measures them differently. The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with
-CJK punctuation's line start and end rules) depend on nothing of the browser and are tested on the host
-(`tests/text`); the layout, per-line bidi order and hit positions have host tests with stubbed measurements in
-`tests/text_engine`, and `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
+Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser
+(through imports, cached). Each line's pieces then take their Unicode bidi (UAX #9) visual positions; runs and hit
+parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs' visual
+positions. Runs are drawn at those positions so the baseline lands where layout put it. Widths are measured on a
+hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas `measureText` measures
+some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical sizes). Figures (digits and
+the signs numbers are written with) are measured by their characters and pairs, so a live value does not lay the
+hidden run out on every update; the caches are cleared when the pixel ratio changes. The CSS of runs
+(`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and end rules) depend
+on nothing of the browser and are tested on the host (`tests/text`); the layout, per-line bidi order and hit
+positions have host tests with stubbed measurements in `tests/text_engine`, and `web/text-browser.test.mjs` checks
+measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
 
@@ -1018,8 +1028,8 @@ browsers' touches into what phones report:
 
 ## Fonts
 
-`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, `measureText` measures
-with a fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
+`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, text is measured with a
+fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.

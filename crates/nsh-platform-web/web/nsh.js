@@ -265,7 +265,7 @@ const KEYFRAMES = `
    overflow is clipped, never hidden, so that the browser cannot scroll a
    box the core laid out to show a focused field. */
 .nsh-root { position: relative; width: 100%; height: 100%; overflow: clip; -webkit-user-select: none; user-select: none;
-  -webkit-font-smoothing: antialiased; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
   touch-action: none; }
 .nsh-root * { box-sizing: border-box; }
 .nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; }
@@ -959,69 +959,65 @@ function measureContext() {
 }
 
 /**
- * The width of `text` in CSS `font` as the DOM draws it, measured in `cx`.
- * Canvas text places glyphs as at a pixel ratio of 1, the DOM at the page's:
- * a hinted font rounds its advances to device pixels, so at 1.25 or 1.5 the
- * DOM draws it narrower or wider than canvas measures it (NSimSun, Chrome's
- * `monospace` on Chinese Windows, at 13px: 6.5 against 7 per character).
- * Laid out at canvas widths, its runs then stand apart or overlap. At the
- * ratio's font size, and scaled back, canvas measures the DOM's width.
+ * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
+ * as the DOM draws it: measured on a hidden run where there is a document,
+ * in `cx` where there is none. Canvas `measureText` measures some text
+ * other than as the DOM draws it, and runs laid out at its widths overflow
+ * their boxes or stand apart: it has no numeric variants (tabular digits
+ * are wider than the proportional ones it measures), places glyphs as at a
+ * pixel ratio of 1 (a hinted font and color emoji draw narrower or wider
+ * at other ratios), and a font with optical sizes (the system font on
+ * Apple platforms) can draw at a different optical size than canvas
+ * measures it at. The run's layout is forced for each string; the engine
+ * caches the widths and measures figures by their characters.
  */
-function measureWidth(cx, font, text) {
-  const ratio = typeof devicePixelRatio === "number" && devicePixelRatio > 0 ? devicePixelRatio : 1;
-  if (ratio === 1) {
-    cx.font = font;
-    return cx.measureText(text).width;
-  }
-  // `css_font` puts the size first: `[italic ]<weight> <size>px <family>`.
-  cx.font = font.replace(/(\d*\.?\d+)px/, (_, size) => `${size * ratio}px`);
-  return cx.measureText(text).width / ratio;
+function measureWidth(cx, font, text, numeric = "normal") {
+  const width = measureDrawnText(font, numeric, text);
+  if (width != null) return width;
+  cx.font = font;
+  return cx.measureText(text).width;
 }
 
-/** The span `measureNumericText` measures in (one for the page's players). */
-let numericSpan = null;
+/** The span `measureDrawnText` measures in (one for the page's players). */
+let measureSpan = null;
 
 /**
- * The width of `text` in CSS `font` with `font-variant-numeric: numeric`
- * (`tabular-nums`, ...). Canvas text cannot have numeric variants: its
- * `font` takes only `small-caps`, and the context has `fontVariantCaps`
- * but no `fontVariantNumeric`, so `measureText` measures proportional
- * digits, narrower than the tabular ones the run is drawn with. A hidden
- * span with the run's CSS measures what the DOM draws (font-variant-numeric:
- * Chrome 52, Firefox 34, Safari 9.1). Its layout is forced, so the engine
- * asks only for text with a numeric variant, and caches the answers.
+ * The width of `text` in CSS `font` with `font-variant-numeric` `numeric`
+ * (`normal`, `tabular-nums`, ...), measured on a hidden span with a run's
+ * CSS (font-variant-numeric: Chrome 52, Firefox 34, Safari 9.1), or null
+ * without a document to measure in.
  */
-function measureNumericText(font, numeric, text) {
+function measureDrawnText(font, numeric, text) {
   if (typeof document === "undefined" || !document.body) return null;
-  if (!numericSpan?.isConnected) {
+  if (!measureSpan?.isConnected) {
     const box = document.createElement("div");
     box.setAttribute("aria-hidden", "true");
     box.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;overflow:hidden;"
       + "visibility:hidden;pointer-events:none;contain:strict";
-    numericSpan = document.createElement("span");
-    numericSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
+    measureSpan = document.createElement("span");
+    measureSpan.style.cssText = "position:absolute;left:0;top:0;white-space:pre;"
       + "letter-spacing:normal;word-spacing:normal;text-transform:none;font-kerning:auto;"
       + "font-feature-settings:normal";
-    box.append(numericSpan);
+    box.append(measureSpan);
     document.body.append(box);
   }
   // `font` resets the variant: set it first, as the run's CSS does.
-  numericSpan.style.letterSpacing = "normal";
-  numericSpan.style.font = font;
-  numericSpan.style.fontVariantNumeric = numeric;
-  numericSpan.textContent = text;
-  return numericSpan.getBoundingClientRect().width;
+  measureSpan.style.letterSpacing = "normal";
+  measureSpan.style.font = font;
+  measureSpan.style.fontVariantNumeric = numeric;
+  measureSpan.textContent = text;
+  return measureSpan.getBoundingClientRect().width;
 }
 
 /** Cluster rectangles in a complete drawn run. Reuse the measuring span;
  * range queries keep shaping and bidi ordering exactly as the DOM draws them.
  * Only the first hit test of a layout pays for these measurements. */
 function textClusterBoxes(font, numeric, spacing, text, ranges) {
-  measureNumericText(font, numeric || "normal", text);
-  numericSpan.style.direction = "ltr";
-  numericSpan.style.letterSpacing = `${spacing}px`;
-  const origin = numericSpan.getBoundingClientRect().left;
-  const node = numericSpan.firstChild;
+  measureDrawnText(font, numeric || "normal", text);
+  measureSpan.style.direction = "ltr";
+  measureSpan.style.letterSpacing = `${spacing}px`;
+  const origin = measureSpan.getBoundingClientRect().left;
+  const node = measureSpan.firstChild;
   const range = document.createRange();
   return ranges.map(([start, end]) => {
     range.setStart(node, start);
@@ -1324,6 +1320,7 @@ class Player {
           return zone.length;
         },
         measure_text: (fp, fl, tp, tl) => {
+          // Without a document, text is measured on canvas (`measureWidth`):
           // Blink keeps every shaped string in the measuring context's
           // PlainTextPainter (a FrameShapeCache keyed by font), and drops it
           // only under critical memory pressure: an app that measures strings
@@ -1338,12 +1335,8 @@ class Player {
           }
           return measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl));
         },
-        measure_numeric_text: (fp, fl, np, nl, tp, tl) => {
-          const font = this.str(fp, fl), text = this.str(tp, tl);
-          const width = measureNumericText(font, this.str(np, nl), text);
-          if (width != null) return width;
-          return measureWidth(this.measure, font, text);
-        },
+        measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
+          measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
           const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);

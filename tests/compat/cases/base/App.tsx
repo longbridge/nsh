@@ -28,6 +28,7 @@ import BaseSplitView from "./base-split-view";
 import BaseEditor from "./base-editor";
 import BaseEditorFonts from "./base-editor-fonts";
 import BaseEditorBlocks from "./base-editor-blocks";
+import BaseEditorProps from "./base-editor-props";
 import BaseHoverCard from "./base-hover-card";
 import BaseHostAccessibility from "./base-host-accessibility";
 import BaseHostProps from "./base-host-props";
@@ -63,10 +64,22 @@ import BaseRichEditorTableFullWidth from "./base-rich-editor-table-full-width";
 import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
+import BaseComboboxParts from "./base-combobox-parts";
 import BaseCalendar from "./base-calendar";
+import BaseCalendarParts from "./base-calendar-parts";
+import BasePlotPaint from "./base-plot-paint";
+import BaseDataTableProps from "./base-data-table-props";
+import BaseDataTableRows from "./base-data-table-rows";
+import BaseTerminalProps from "./base-terminal-props";
+import BaseDiffProps from "./base-diff-props";
 import BaseCommand from "./base-command";
+import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
+import BaseTimeFieldParts from "./base-time-field-parts";
+import BaseCalendarYears from "./base-calendar-years";
+import BaseDatePickerParts from "./base-date-picker-parts";
 import BaseEmojiPicker from "./base-emoji-picker";
+import BaseEmojiPickerParts from "./base-emoji-picker-parts";
 import BaseScrollbar from "./base-scrollbar";
 import BaseSelect from "./base-select";
 import BaseSelectableView from "./base-selectable-view";
@@ -108,6 +121,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-editor": BaseEditor,
   "base-editor-fonts": BaseEditorFonts,
   "base-editor-blocks": BaseEditorBlocks,
+  "base-editor-props": BaseEditorProps,
   "base-hover-card": BaseHoverCard,
   "base-host-accessibility": BaseHostAccessibility,
   "base-host-props": BaseHostProps,
@@ -156,10 +170,22 @@ const cases: Record<string, () => JSX.Element> = {
   "base-progress": BaseProgress,
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
+  "base-combobox-parts": BaseComboboxParts,
   "base-calendar": BaseCalendar,
+  "base-calendar-parts": BaseCalendarParts,
+  "base-plot-paint": BasePlotPaint,
+  "base-data-table-props": BaseDataTableProps,
+  "base-data-table-rows": BaseDataTableRows,
+  "base-terminal-props": BaseTerminalProps,
+  "base-diff-props": BaseDiffProps,
   "base-command": BaseCommand,
+  "base-command-parts": BaseCommandParts,
   "base-date-picker": BaseDatePicker,
+  "base-time-field-parts": BaseTimeFieldParts,
+  "base-calendar-years": BaseCalendarYears,
+  "base-date-picker-parts": BaseDatePickerParts,
   "base-emoji-picker": BaseEmojiPicker,
+  "base-emoji-picker-parts": BaseEmojiPickerParts,
   "base-scrollbar": BaseScrollbar,
   "base-select": BaseSelect,
   "base-slider": BaseSlider,

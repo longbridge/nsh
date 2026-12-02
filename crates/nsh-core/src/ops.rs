@@ -2620,6 +2620,12 @@ pub enum ModalProp {
     /// natively (default true); either way it calls `onCancel`.
     #[prop(js = "closeOnSwipe", default = true, on = MODAL)]
     CloseOnSwipe(bool),
+    /// `autoFocus`: opening it gives the keyboard focus to its first
+    /// control (default true; desktops and the web). With `false` no
+    /// control in it has the focus until Tab moves it in; Tab still goes
+    /// round inside it, and closing gives the focus back as before.
+    #[prop(js = "autoFocus", default = true, on = MODAL, shared)]
+    AutoFocus(bool),
     /// `detents`: the heights an iOS sheet (`presentation` `"pageSheet"` /
     /// `"formSheet"`) rests at (none by default: the system's full height).
     /// The user drags it between them, the system way; past the smallest
@@ -3826,7 +3832,7 @@ pub enum Prop {
     #[prop(js = "pasteMaxSize", on = INPUT)]
     PasteMaxSize(Option<u64>),
     /// `autoFocus`: focused when it appears.
-    #[prop(js = "autoFocus", on = INPUT)]
+    #[prop(js = "autoFocus", on = INPUT, shared)]
     AutoFocus(bool),
     /// `selectTextOnFocus`: the whole text is selected when the input takes
     /// the focus (a click, Tab, `focus()`, `autoFocus`). Decided natively as

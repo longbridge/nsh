@@ -70,6 +70,9 @@ pub(crate) struct Ambient {
     /// What the performance monitor measured last, as the engine reports
     /// it ([`perf_stats`]).
     perf_stats: Option<Signal<Option<crate::platform::PerfStats>>>,
+    /// What the user last gave the surface input with, as the platform
+    /// reports it ([`input_modality`]).
+    input_modality: Option<Signal<Option<crate::platform::InputModality>>>,
     /// The main window's close presses: how many, and the last one's
     /// reason ([`crate::element::desktop::WindowRef::on_close_press`]).
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
@@ -255,6 +258,16 @@ impl super::Runtime {
         let signal = perf_stats_signal();
         if signal.get_untracked() != stats {
             signal.set(stats);
+        }
+    }
+
+    /// What the user last gave the surface input with: what read it runs
+    /// again.
+    pub(crate) fn set_input_modality(&self, modality: crate::platform::InputModality) {
+        let _entered = self.enter();
+        let signal = input_modality_signal();
+        if signal.get_untracked() != Some(modality) {
+            signal.set(Some(modality));
         }
     }
 
@@ -725,15 +738,17 @@ pub(crate) fn with_storage<R>(f: impl FnOnce(&crate::storage::Store) -> R) -> R 
     f(&storage)
 }
 
-/// The app's own data directory (TS: `process.dataDir`): where its files
-/// are kept, `<data_dir>/<app id>` of the engine, beside its
-/// `storage.json`, on every platform. `None` when the host keeps no files
-/// for the app (the web). The directory may not exist yet: create it
-/// before writing.
+/// The NSH app's data directory, also reported by `process.dataDir` in TSX.
+/// By default, NSH keeps the app's `storage.json` here. Returns `None` when
+/// the host has no data directory, such as on the web. Create the directory
+/// before writing to it.
 ///
-/// ```ignore
-/// let db = data_dir().map(|dir| dir.join("app.sqlite"));
-/// ```
+/// [`crate::data_dir`] gives the same path in native module calls outside
+/// the reactive runtime.
+///
+/// # Panics
+///
+/// Panics when called outside the reactive runtime.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     with_data(|d| d.ambient.data_dir.clone())
 }
@@ -2204,6 +2219,42 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
     }
     let signal = Owner::detached().run(|| super::signal(None));
     with_data(|d| d.ambient.perf_stats = Some(signal));
+    signal
+}
+
+/// What the user last gave the surface input with (TS: `inputModality()`):
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
+/// down, `None` before either. It is the input `focus-visible:` follows.
+/// Reading it in a binding subscribes it, and it changes only when the
+/// user switches between the two.
+///
+/// The platform reports each input before it acts on it, so a handler
+/// reads the input that caused its event: a press reads `Pointer`, the
+/// Return or Space that pressed a focused control `Keyboard`. A menu that
+/// closes on a choice can give the focus back by it: to its trigger when
+/// the keyboard chose (WAI-ARIA's menu button pattern), wherever the app
+/// wants it when a pointer did.
+///
+/// On phones and tablets a finger is a pointer and a hardware keyboard's
+/// keys are the keyboard. Typing on an on-screen keyboard is not a choice
+/// of the keyboard: whether its keys count is the platform's (a browser
+/// counts every `keydown` it reports), so do not rely on either value
+/// while the user types there.
+///
+/// [`InputModality::Keyboard`]: crate::platform::InputModality::Keyboard
+/// [`InputModality::Pointer`]: crate::platform::InputModality::Pointer
+pub fn input_modality() -> Option<crate::platform::InputModality> {
+    input_modality_signal().get()
+}
+
+/// The input modality's signal, `None` until the platform reports one.
+fn input_modality_signal() -> Signal<Option<crate::platform::InputModality>> {
+    if let Some(signal) = with_data(|d| d.ambient.input_modality) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(None));
+    with_data(|d| d.ambient.input_modality = Some(signal));
     signal
 }
 
