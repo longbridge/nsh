@@ -652,12 +652,16 @@ impl Session {
         // Off the network unless the test asks: requests no route answers
         // fail, and so do sockets and WebSockets.
         let live = matches!(launch.network, NetworkSetup::Live);
-        let inner: Arc<dyn nsh_engine::Network> = match launch.network {
-            NetworkSetup::Live => Arc::new(UreqNetwork::new()),
+        let stub = match launch.network {
+            NetworkSetup::Live => None,
             NetworkSetup::Stub(routes) => {
-                Arc::new(StubNetwork::new(routes).with_clock(clock.clone()))
+                Some(Arc::new(StubNetwork::new(routes).with_clock(clock.clone())))
             }
-            NetworkSetup::None => Arc::new(StubNetwork::default()),
+            NetworkSetup::None => Some(Arc::new(StubNetwork::default())),
+        };
+        let inner: Arc<dyn nsh_engine::Network> = match &stub {
+            Some(stub) => stub.clone(),
+            None => Arc::new(UreqNetwork::new()),
         };
         let requests = RecordingNetwork::new(inner);
         let locale = match &launch.locale {
@@ -736,6 +740,9 @@ impl Session {
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
+        if let Some(stub) = &stub {
+            app.watch_stub(stub);
+        }
         if let Some(host) = page_host {
             host.attach(app.engine().control());
             let poster = host.clone();

@@ -94,6 +94,49 @@ pub(crate) struct Env {
     /// The header of the verified package the bundle came from
     /// ([`set_package_app_info`]): its known fields win over the build's.
     package: RefCell<Option<nsh_core::platform::AppInfo>>,
+    /// The release the bundle was built for ([`set_target`]); `None`: a
+    /// bundle that names none, the first compatible release's.
+    target: Cell<Option<Release>>,
+}
+
+/// A release of NSH: what a bundle is built for (`target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Release(pub u32, pub u32, pub u32);
+
+impl Release {
+    /// The first compatible release: what a bundle that names no target
+    /// is built for (docs/dev/compatibility.md).
+    pub const FIRST_COMPATIBLE: Release = Release(0, 9, 0);
+
+    /// `major.minor.patch`, a pre-release or build suffix left out.
+    pub fn parse(text: &str) -> Option<Release> {
+        let core = text.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let release = Release(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(release)
+    }
+}
+
+/// The release the VM's bundle was built for.
+pub(crate) fn target(cx: *mut JsContext) -> Release {
+    env(cx).target.get().unwrap_or(Release::FIRST_COMPATIBLE)
+}
+
+/// `target(release)` of `nsh:rt`: the release the bundle was built for, as
+/// its compiler writes it before any module of the app runs. One this
+/// runtime cannot read is left out (the first compatible release's).
+pub(crate) unsafe extern "C" fn set_target(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let release = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    match release.as_deref().and_then(Release::parse) {
+        Some(release) => env(cx).target.set(Some(release)),
+        None => log::warn!("target: {release:?} is no release, ignored"),
+    }
+    UNDEFINED
 }
 
 /// The app as it was built (`appInfo()`), from the JSON the bundler writes.
@@ -123,6 +166,7 @@ impl Default for Env {
             displays: RefCell::default(),
             app: RefCell::default(),
             package: RefCell::default(),
+            target: Cell::new(None),
         }
     }
 }
