@@ -1,0 +1,10 @@
+[
+  {
+    "context": "Editor",
+    "bindings": {
+      "f2": "editor::Rename",
+      "cmd+z": "editor::Undo",
+      "cmd+shift+z": "editor::Redo"
+    }
+  }
+]
