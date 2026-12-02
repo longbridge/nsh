@@ -26,12 +26,14 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     ffi::c_void,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use nsh_core::{
@@ -1090,9 +1092,10 @@ struct Indented {
     /// The original offset of each offset of [`Self::text`] (empty: the
     /// same).
     map: Vec<u32>,
-    /// The margins (zero-height inline objects), where they are in
-    /// [`Self::text`].
-    indents: Vec<(u32, IDWriteInlineObject)>,
+    /// Where the leading margins are in [`Self::text`].
+    indent_at: Vec<u32>,
+    /// Width of each leading margin (points).
+    indent_width: f32,
 }
 
 impl Indented {
@@ -1102,18 +1105,37 @@ impl Indented {
             text: Vec::new(),
             pieces: vec![(0, len, 0)],
             map: Vec::new(),
-            indents: Vec::new(),
+            indent_at: Vec::new(),
+            indent_width: 0.0,
         }
     }
 
     /// The text a layout is made of: `text` itself unless margins were
     /// added.
     fn laid<'a>(&'a self, text: &'a [u16]) -> &'a [u16] {
-        if self.indents.is_empty() {
+        if self.indent_at.is_empty() {
             text
         } else {
             &self.text
         }
+    }
+
+    /// Builds the zero-height DirectWrite inline objects for every leading
+    /// margin on demand.
+    fn inline_objects(&self) -> Vec<(u32, IDWriteInlineObject)> {
+        self.indent_at
+            .iter()
+            .map(|&at| {
+                (
+                    at,
+                    Placeholder {
+                        width: self.indent_width,
+                        height: 0.0,
+                    }
+                    .into(),
+                )
+            })
+            .collect()
     }
 }
 
@@ -1138,20 +1160,13 @@ struct Block<'a> {
 fn indented(text: &[u16], indent: f32) -> Indented {
     let mut laid: Vec<u16> = Vec::with_capacity(text.len() + 8);
     let mut pieces = Vec::new();
-    let mut indents = Vec::new();
+    let mut indent_at = Vec::new();
     for (start, content_end, end) in paragraphs(text) {
         let margin = start < content_end;
         if margin {
             let at = laid.len() as u32;
             laid.push(0xFFFC);
-            indents.push((
-                at,
-                Placeholder {
-                    width: indent,
-                    height: 0.0,
-                }
-                .into(),
-            ));
+            indent_at.push(at);
         }
         let at = laid.len() as u32;
         laid.extend_from_slice(&text[start as usize..end as usize]);
@@ -1162,7 +1177,8 @@ fn indented(text: &[u16], indent: f32) -> Indented {
         text: laid,
         pieces,
         map,
-        indents,
+        indent_at,
+        indent_width: indent,
     }
 }
 
@@ -1212,18 +1228,179 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
     buf.truncate(count as usize);
 }
 
+/// Maximum number of recently width-reflowed text nodes allowed to keep their
+/// DirectWrite shaping state resident across live-resize / split-view drag
+/// frames. Static initial layouts and same-width re-layouts release
+/// immediately; hot entries also expire after [`HOT_REFLOW_TTL`] of quiet.
+const MAX_HOT_REFLOW: usize = 128;
+const HOT_REFLOW_TTL: Duration = Duration::from_secs(2);
+
+/// Transient DirectWrite resources for measuring and laying out a
+/// [`Prepared`] text: built lazily on first `measure` / `layout`, released
+/// once static `layout` finishes recording glyph runs into [`WinLayout`], and
+/// retained in the engine's bounded [`HotReflowCache`] while the node is
+/// actively reflowing across width changes.
+struct DWriteState {
+    layout: IDWriteTextLayout,
+    format: IDWriteTextFormat,
+    placeholders: Vec<IDWriteInlineObject>,
+    indents: Vec<(u32, IDWriteInlineObject)>,
+    /// The width of an ellipsis at the end of a paragraph (0: none).
+    ellipsis_width: f32,
+}
+
+/// Engine-thread-only transient shaping state shared weakly with
+/// [`HotReflowCache`] so LRU eviction or idle expiry can release COM layouts
+/// and line-metrics capacity without holding strong references to [`Prepared`].
+struct PreparedTransient {
+    dwrite: RefCell<Option<DWriteState>>,
+    /// Line metrics of the last configuration (a reused buffer).
+    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    /// Latest sequence token registered in [`HotReflowCache`], or `0` when
+    /// not tracked there.
+    hot_seq: Cell<u64>,
+}
+
+impl PreparedTransient {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            dwrite: RefCell::new(None),
+            lines: RefCell::new(Vec::new()),
+            hot_seq: Cell::new(0),
+        })
+    }
+
+    fn release(&self) {
+        *self.dwrite.borrow_mut() = None;
+        let mut lines = self.lines.borrow_mut();
+        lines.clear();
+        lines.shrink_to_fit();
+        self.hot_seq.set(0);
+    }
+}
+
+struct HotReflowEntry {
+    seq: u64,
+    touched_at: Instant,
+    slot: Weak<PreparedTransient>,
+}
+
+/// Bounded LRU + idle-TTL cache of recently width-reflowed [`Prepared`] nodes
+/// so live window resize / split-view drag reuses `IDWriteTextLayout` without
+/// paying per-frame COM reconstruction while resting text keeps zero layouts.
+#[derive(Default)]
+struct HotReflowCache {
+    next_seq: u64,
+    ring: VecDeque<HotReflowEntry>,
+}
+
+impl HotReflowCache {
+    fn touch(&mut self, slot: &Rc<PreparedTransient>, now: Instant) {
+        self.sweep_expired(now);
+        let current = slot.hot_seq.get();
+        if current != 0
+            && let Some(back) = self.ring.back_mut()
+            && back.seq == current
+        {
+            back.touched_at = now;
+            return;
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if self.next_seq == 0 {
+            self.next_seq = 1;
+        }
+        let seq = self.next_seq;
+        slot.hot_seq.set(seq);
+        self.ring.push_back(HotReflowEntry {
+            seq,
+            touched_at: now,
+            slot: Rc::downgrade(slot),
+        });
+        if self.ring.len() > MAX_HOT_REFLOW {
+            self.compact();
+            while self.ring.len() > MAX_HOT_REFLOW {
+                if let Some(entry) = self.ring.pop_front()
+                    && let Some(old) = entry.slot.upgrade()
+                    && old.hot_seq.get() == entry.seq
+                {
+                    old.release();
+                }
+            }
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        while let Some(front) = self.ring.front() {
+            match front.slot.upgrade() {
+                None => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if slot.hot_seq.get() != front.seq => {
+                    self.ring.pop_front();
+                }
+                Some(slot) if now.saturating_duration_since(front.touched_at) >= HOT_REFLOW_TTL => {
+                    self.ring.pop_front();
+                    slot.release();
+                }
+                Some(_) => break,
+            }
+        }
+    }
+
+    fn compact(&mut self) {
+        self.ring.retain(|entry| {
+            entry
+                .slot
+                .upgrade()
+                .is_some_and(|slot| slot.hot_seq.get() == entry.seq)
+        });
+    }
+
+    fn clear(&mut self) {
+        while let Some(entry) = self.ring.pop_front() {
+            if let Some(slot) = entry.slot.upgrade()
+                && slot.hot_seq.get() == entry.seq
+            {
+                slot.release();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReleasePolicy {
+    /// Keep DirectWrite state resident without updating reflow width history
+    /// (used by `first_baseline` so the following `layout` reuses it).
+    Keep,
+    /// Release immediately on initial layout or same-width re-layout; keep in
+    /// the bounded [`HotReflowCache`] on width-changing reflows.
+    Adaptive,
+}
+
+fn width_bits(w: f32) -> u32 {
+    if w == 0.0 { 0 } else { w.to_bits() }
+}
+
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
     /// The text a layout is made of: the block's own, with a leading margin
     /// in front of every non-empty paragraph when it has a `textIndent`.
     indented: Indented,
-    /// The layout every measurement re-breaks (engine thread only).
-    layout: Option<IDWriteTextLayout>,
-    /// Its format (cut layouts of `head` / `middle` ellipses).
-    format: Option<IDWriteTextFormat>,
-    /// The attachments' inline objects, in order.
-    placeholders: Vec<IDWriteInlineObject>,
+    rtl: bool,
+    paragraphs: bool,
+    ellipsis: bool,
+    /// Lazily created DirectWrite layout/format and line-metrics buffer
+    /// (engine thread only).
+    transient: Rc<PreparedTransient>,
+    /// Most recent `max_width` constraint passed to [`TextEngine::measure`]
+    /// prior to [`TextEngine::layout`].
+    pending_measure_width: Cell<Option<u32>>,
+    /// `(layout_width_bits, measure_width_bits)` of the most recent
+    /// [`TextEngine::layout`] call, used to distinguish static / same-width
+    /// layouts from active width reflows (even when a short line's measured
+    /// intrinsic width stays constant while the container width changes).
+    last_layout_key: Cell<Option<(u32, Option<u32>)>>,
     spans: Vec<SpanBox>,
     /// The line box empty text falls back to: the root font's natural box,
     /// or its strut box with a fixed `lineHeight`.
@@ -1237,14 +1414,11 @@ pub struct Prepared {
     max_lines: u32,
     /// `head` / `middle` ellipses are made by cutting the text (one line).
     cut: bool,
-    /// The content, for cut layouts.
-    attributed: Option<Box<AttributedText>>,
-    /// Line metrics of the last configuration (a reused buffer).
-    lines: RefCell<Vec<DWRITE_LINE_METRICS>>,
+    /// The content, kept to build DirectWrite state lazily on demand (and
+    /// rebuild after `layout` releases it, e.g. on resize) and for cut layouts.
+    attributed: Box<AttributedText>,
     /// The base style's size (lines without runs).
     base_size: f32,
-    /// The width of an ellipsis at the end of a paragraph (0: none).
-    ellipsis_width: f32,
 }
 
 impl Prepared {
@@ -1260,6 +1434,16 @@ impl Prepared {
             .get(laid as usize)
             .copied()
             .unwrap_or(laid)
+    }
+
+    #[cfg(test)]
+    fn has_dwrite(&self) -> bool {
+        self.transient.dwrite.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    fn lines_capacity(&self) -> usize {
+        self.transient.lines.borrow().capacity()
     }
 }
 
@@ -1280,6 +1464,8 @@ pub struct DWriteTextEngine {
     typographies: RefCell<FxHashMap<u8, IDWriteTypography>>,
     /// The registered fonts as of [`FONT_GENERATION`].
     custom: RefCell<(u64, Option<IDWriteFontCollection>)>,
+    /// Bounded LRU/TTL retention set for nodes currently reflowing width.
+    hot_reflow: RefCell<HotReflowCache>,
 }
 
 /// The first strong direction of `s`: right to left for Hebrew and Arabic
@@ -1352,7 +1538,19 @@ impl DWriteTextEngine {
             fonts: RefCell::default(),
             typographies: RefCell::default(),
             custom: RefCell::new((u64::MAX, None)),
+            hot_reflow: RefCell::default(),
         }
+    }
+
+    fn sweep_hot_reflow(&self) {
+        if !self.hot_reflow.borrow().ring.is_empty() {
+            self.hot_reflow.borrow_mut().sweep_expired(Instant::now());
+        }
+    }
+
+    #[cfg(test)]
+    fn sweep_hot_reflow_at(&self, now: Instant) {
+        self.hot_reflow.borrow_mut().sweep_expired(now);
     }
 
     /// The height of a line in `style` when it sets no line height, as this
@@ -1371,6 +1569,7 @@ impl DWriteTextEngine {
             *custom = (generation, custom_collection());
             // Families resolve differently now (one may have been missing).
             self.faces.borrow_mut().clear();
+            self.hot_reflow.borrow_mut().clear();
         }
         custom.1.clone()
     }
@@ -1616,11 +1815,65 @@ impl DWriteTextEngine {
         }
     }
 
-    /// Sets `p`'s layout up for `width` (`None`: unbounded) and returns
-    /// how many of its lines show; their metrics are in `p.lines`.
-    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
-        let Some(layout) = &p.layout else { return 0 };
-        let mut lines = p.lines.borrow_mut();
+    /// Builds `p`'s DirectWrite layout and format on demand if not currently
+    /// resident; false when DirectWrite cannot create them.
+    fn ensure_dwrite(&self, p: &Prepared) -> bool {
+        if p.transient.dwrite.borrow().is_some() {
+            return true;
+        }
+        let t = &p.attributed;
+        let Some(format) = self.format(t, p.rtl) else {
+            return false;
+        };
+        let placeholders: Vec<IDWriteInlineObject> = t
+            .attachments
+            .iter()
+            .map(|a| {
+                Placeholder {
+                    width: a.width.0,
+                    height: a.height.0,
+                }
+                .into()
+            })
+            .collect();
+        let indents = p.indented.inline_objects();
+        let Some(layout) = self.build(
+            t,
+            &format,
+            &Block {
+                text: p.laid(),
+                pieces: &p.indented.pieces,
+                ellipsis: None,
+                placeholders: &placeholders,
+                indents: &indents,
+            },
+        ) else {
+            return false;
+        };
+        let ellipsis_width = if p.ellipsis && p.paragraphs {
+            self.ellipsis_width(&format)
+        } else {
+            0.0
+        };
+        *p.transient.dwrite.borrow_mut() = Some(DWriteState {
+            layout,
+            format,
+            placeholders,
+            indents,
+            ellipsis_width,
+        });
+        true
+    }
+
+    /// Sets `layout` up for `width` (`None`: unbounded) and returns
+    /// how many of its lines show; their metrics are in `p.transient.lines`.
+    fn configure_layout(
+        &self,
+        p: &Prepared,
+        layout: &IDWriteTextLayout,
+        width: Option<f32>,
+    ) -> usize {
+        let mut lines = p.transient.lines.borrow_mut();
         // SAFETY: COM calls on the engine thread's layout.
         unsafe {
             let _ = layout.SetMaxWidth(width.map_or(UNBOUNDED_WIDTH, |w| w.max(0.0)));
@@ -1634,6 +1887,18 @@ impl DWriteTextEngine {
             0 => lines.len(),
             n => lines.len().min(n as usize),
         }
+    }
+
+    #[cfg(test)]
+    fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
+        if !self.ensure_dwrite(p) {
+            return 0;
+        }
+        let dwrite = p.transient.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
+            return 0;
+        };
+        self.configure_layout(p, &dw.layout, width)
     }
 
     /// The width of an ellipsis in `format`'s font.
@@ -1655,9 +1920,9 @@ impl DWriteTextEngine {
     /// True when the last of `shown` configured lines of `p` ends a
     /// paragraph that lines after it continue: it gets an ellipsis of its
     /// own ([`DWriteTextEngine::paragraph_cut`]).
-    fn ends_paragraph(p: &Prepared, shown: usize) -> bool {
-        let lines = p.lines.borrow();
-        p.ellipsis_width > 0.0
+    fn ends_paragraph(p: &Prepared, ellipsis_width: f32, shown: usize) -> bool {
+        let lines = p.transient.lines.borrow();
+        ellipsis_width > 0.0
             && lines.len() > shown
             && shown > 0
             && lines[shown - 1].newlineLength > 0
@@ -1712,9 +1977,8 @@ impl DWriteTextEngine {
 
     /// The width of the first `shown` lines of `p`'s configured layout,
     /// the last one `extra` wider.
-    fn lines_width(p: &Prepared, shown: usize, extra: f32) -> f32 {
-        let Some(layout) = &p.layout else { return 0.0 };
-        let lines = p.lines.borrow();
+    fn lines_width(p: &Prepared, layout: &IDWriteTextLayout, shown: usize, extra: f32) -> f32 {
+        let lines = p.transient.lines.borrow();
         let mut buf = [DWRITE_HIT_TEST_METRICS::default(); 16];
         let mut width = 0.0f32;
         let mut start = 0;
@@ -1885,9 +2149,16 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s text up to `end` (the end of the paragraph its
     /// last shown line ends) with an ellipsis, `shown` lines high.
-    fn paragraph_cut(&self, p: &Prepared, end: u32, width: f32, shown: usize) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
+    fn paragraph_cut(
+        &self,
+        p: &Prepared,
+        dw: &DWriteState,
+        end: u32,
+        width: f32,
+        shown: usize,
+    ) -> Option<Cut> {
+        let t = &p.attributed;
+        let format = &dw.format;
         // The piece the cut ends in, and where it ends in the layout's
         // text (the piece's paragraphs' margins come first).
         let k = p
@@ -1903,8 +2174,7 @@ impl DWriteTextEngine {
         // line break.
         let mut pieces = p.indented.pieces[..=k].to_vec();
         pieces[k].1 = end;
-        let indents: Vec<(u32, IDWriteInlineObject)> = p
-            .indented
+        let indents: Vec<(u32, IDWriteInlineObject)> = dw
             .indents
             .iter()
             .take_while(|(at, _)| *at < laid_end)
@@ -1952,12 +2222,12 @@ impl DWriteTextEngine {
 
     /// A layout of `p`'s single line with its middle or head cut out for
     /// an ellipsis, as wide as fits in `width`; the pieces it is made of.
-    fn cut(&self, p: &Prepared, width: f32) -> Option<Cut> {
-        let t = p.attributed.as_deref()?;
-        let format = p.format.as_ref()?;
+    fn cut(&self, p: &Prepared, dw: &DWriteState, width: f32) -> Option<Cut> {
+        let t = &p.attributed;
+        let format = &dw.format;
         let head = t.ellipsize == EllipsizeMode::Head;
         // The leading margin the layout starts with (`textIndent`).
-        let shift = u32::from(p.indented.indents.first().is_some_and(|&(at, _)| at == 0));
+        let shift = u32::from(dw.indents.first().is_some_and(|&(at, _)| at == 0));
         // Character boundaries (UTF-16).
         let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
         let mut at = 0u32;
@@ -2000,7 +2270,7 @@ impl DWriteTextEngine {
             }
             let first_cut = from_cut(&pieces, ellipsis_at);
             let indents: Vec<(u32, IDWriteInlineObject)> = match shift {
-                1 => vec![(0, p.indented.indents[0].1.clone())],
+                1 => vec![(0, dw.indents[0].1.clone())],
                 _ => Vec::new(),
             };
             let placeholders: Vec<IDWriteInlineObject> = t
@@ -2063,6 +2333,262 @@ impl DWriteTextEngine {
         }
         make(lo).map(|(cut, _)| cut)
     }
+
+    fn layout_inner(&self, p: &Prepared, size: Size<Points>, policy: ReleasePolicy) -> TextLayout {
+        if !self.ensure_dwrite(p) {
+            return TextLayout(Arc::new(WinLayout::default()));
+        }
+        let out = {
+            let dwrite = p.transient.dwrite.borrow();
+            let Some(dw) = dwrite.as_ref() else {
+                return TextLayout(Arc::new(WinLayout::default()));
+            };
+            let layout = &dw.layout;
+            let shown = self.configure_layout(p, layout, Some(size.width.0));
+            let metrics: Vec<DWRITE_LINE_METRICS> = p.transient.lines.borrow()[..shown].to_vec();
+            let cut = if p.cut {
+                metrics
+                    .first()
+                    .is_some_and(|l| l.isTrimmed.as_bool())
+                    .then(|| self.cut(p, dw, size.width.0))
+                    .flatten()
+            } else if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                // DirectWrite (as Pango) only trims a line its paragraph goes
+                // on past: one that ends a paragraph gets the ellipsis instead
+                // of the line break.
+                let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
+                    - metrics.last().map_or(0, |l| l.newlineLength);
+                self.paragraph_cut(p, dw, p.orig(laid_end), size.width.0, shown)
+            } else {
+                None
+            };
+            let (drawn, recording, text) = match &cut {
+                Some(c) => (
+                    &c.layout,
+                    Self::record(&c.layout, &c.placeholders, &c.indents),
+                    &c.text[..],
+                ),
+                None => (
+                    layout,
+                    Self::record(layout, &dw.placeholders, &dw.indents),
+                    p.laid(),
+                ),
+            };
+            // The original offset of each offset of the drawn text (the same
+            // offsets when nothing stands in it). A cut has a text of its own,
+            // whose offsets are not the layout's.
+            let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
+                Some(c) => offset_map(&c.pieces, c.text.len()).into(),
+                None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
+                _ => (&[][..]).into(),
+            };
+            let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
+            // Where each line's trailing whitespace and line break start, in
+            // the drawn layout's text (a cut one has its own).
+            let mut ends = Vec::new();
+            line_metrics(drawn, &mut ends);
+            let mut at = 0;
+            let ends: Vec<(u32, u32)> = ends
+                .iter()
+                .map(|l| {
+                    at += l.length;
+                    (at - l.trailingWhitespaceLength, at - l.newlineLength)
+                })
+                .collect();
+            // The lines stacked from their spans, and their ranges in the
+            // original text.
+            let mut tops = Vec::with_capacity(shown);
+            let mut origins = Vec::with_capacity(shown);
+            let mut y = 0.0;
+            let mut start = 0;
+            for l in &metrics {
+                let end = start + l.length;
+                // The line's range in the original text: its layout offsets
+                // leave out the margins a cut may have removed.
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
+                // A line ends before its line break, as Pango's.
+                tops.push((start, end - l.newlineLength, y, a, d));
+                origins.push((p.orig(start), p.orig(end - l.newlineLength)));
+                y += a + d;
+                start = end;
+            }
+            let line_of = |dwrite_baseline: f32| {
+                ((dwrite_baseline - PITCH_BASELINE) / PITCH)
+                    .round()
+                    .max(0.0) as usize
+            };
+            // Runs by line, with the extent of their glyphs that are not
+            // trailing whitespace.
+            let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
+            for mut raw in recording.runs {
+                let line = line_of(raw.y);
+                let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
+                    continue;
+                };
+                let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
+                if !raw.sign {
+                    // Line breaks have glyphs too, at the end in text order.
+                    let keep = raw
+                        .indices
+                        .iter()
+                        .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
+                        .map_or(0, |k| k + 1);
+                    if keep == 0 {
+                        continue;
+                    }
+                    raw.glyphs.truncate(keep);
+                    raw.advances.truncate(keep);
+                    raw.offsets.truncate(keep);
+                    raw.indices.truncate(keep);
+                }
+                let font = self.font_info(&raw.face, raw.size);
+                let layers = if font.color {
+                    self.color_layers(&raw)
+                } else {
+                    None
+                };
+                let ink = {
+                    let rtl = raw.bidi % 2 == 1;
+                    let mut pen = 0.0;
+                    let mut ink: Option<(f32, f32)> = None;
+                    for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
+                        let x = if rtl { raw.x - pen - w } else { raw.x + pen };
+                        pen += w;
+                        if raw.sign || i < blank {
+                            ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
+                        }
+                    }
+                    ink
+                };
+                let indices: Box<[u32]> = if drawn_map.is_empty() {
+                    raw.indices.into()
+                } else {
+                    raw.indices.iter().map(|&i| drawn_orig(i)).collect()
+                };
+                runs.push((
+                    line,
+                    Run {
+                        font,
+                        x: raw.x,
+                        baseline: top + ascent,
+                        bidi: raw.bidi,
+                        glyphs: raw.glyphs.into(),
+                        advances: raw.advances.into(),
+                        offsets: raw.offsets.into(),
+                        indices,
+                        layers,
+                        sign: raw.sign,
+                    },
+                    ink,
+                ));
+            }
+            runs.sort_by_key(|(line, _, _)| *line);
+            let mut out = WinLayout {
+                attachments: vec![None; p.attachments.len()],
+                ..WinLayout::default()
+            };
+            let mut objects = vec![None; p.attachments.len()];
+            for &(n, x, oy) in &recording.objects {
+                let Some(a) = p.attachments.get(n) else {
+                    continue;
+                };
+                // The placeholder stands on DirectWrite's baseline (its
+                // `GetMetrics`); the lines are stacked from their boxes.
+                let line = line_of(oy + a.height);
+                if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
+                    out.attachments[n] = Some((x, top + ascent - a.top));
+                    out.inline.push(Inline {
+                        index: a.index,
+                        x,
+                        width: a.width,
+                    });
+                    objects[n] = Some((line, x));
+                }
+            }
+            let mut runs = runs.into_iter().peekable();
+            for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
+                tops.iter().zip(&origins).enumerate()
+            {
+                let first = out.runs.len();
+                let mut left = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                let mut em = 0.0f32;
+                let mut cap_x = None;
+                while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
+                    if let Some((a, b)) = ink {
+                        left = left.min(a);
+                        right = right.max(b);
+                    }
+                    if run.font.size > em {
+                        em = run.font.size;
+                        cap_x = Some(run.font.cap_x);
+                    }
+                    out.runs.push(run);
+                }
+                for (i, o) in objects.iter().enumerate() {
+                    if let Some((line, x)) = o
+                        && *line == k
+                    {
+                        let w = p.attachments.get(i).map_or(0.0, |a| a.width);
+                        left = left.min(*x);
+                        right = right.max(*x + w);
+                    }
+                }
+                if left > right {
+                    let (mut px, mut py) = (0.0, 0.0);
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    // SAFETY: a COM call with local out values.
+                    let _ = unsafe {
+                        layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m)
+                    };
+                    (left, right) = (px, px);
+                }
+                let (cap_height, x_height) =
+                    cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
+                out.lines.push(Line {
+                    info: TextLine {
+                        text: String::new(),
+                        start: source,
+                        end: source_end,
+                        x: Points(left),
+                        y: Points(top),
+                        width: Points(right - left),
+                        height: Points(ascent + descent),
+                        ascender: Points(ascent),
+                        descender: Points(descent),
+                        cap_height: Points(cap_height),
+                        x_height: Points(x_height),
+                    },
+                    runs: first..out.runs.len(),
+                });
+            }
+            out
+        };
+        match policy {
+            ReleasePolicy::Keep => {}
+            ReleasePolicy::Adaptive => {
+                let key = (width_bits(size.width.0), p.pending_measure_width.get());
+                let prev = p.last_layout_key.replace(Some(key));
+                if prev.is_some_and(|old| old != key) {
+                    // Either the laid-out width or the container's measure
+                    // constraint changed since the previous layout (live window
+                    // resize or split-view drag): retain DirectWrite state in
+                    // the bounded hot-reflow cache so subsequent drag frames
+                    // reuse the COM layout without rebuilding it.
+                    self.hot_reflow
+                        .borrow_mut()
+                        .touch(&p.transient, Instant::now());
+                } else {
+                    // Initial static layout or same-width re-layout: glyph runs
+                    // and line metrics are now in `WinLayout`, so drop COM
+                    // state immediately and sweep any idle hot-reflow entries.
+                    p.transient.release();
+                    self.sweep_hot_reflow();
+                }
+            }
+        }
+        TextLayout(Arc::new(out))
+    }
 }
 
 impl Default for DWriteTextEngine {
@@ -2114,18 +2640,6 @@ impl DWriteTextEngine {
             }
         };
         let strut = (root_strut.line_height.0 > 0.0).then_some(base);
-        let placeholders: Vec<IDWriteInlineObject> = t
-            .attachments
-            .iter()
-            .map(|a| {
-                Placeholder {
-                    width: a.width.0,
-                    height: a.height.0,
-                }
-                .into()
-            })
-            .collect();
-        let format = self.format(t, rtl);
         let len = text.len() as u32;
         // `textIndent`: a leading margin before every non-empty paragraph,
         // which DirectWrite breaks and justifies the first line within.
@@ -2136,35 +2650,22 @@ impl DWriteTextEngine {
         } else {
             Indented::plain(len)
         };
-        let layout = format.as_ref().and_then(|f| {
-            self.build(
-                t,
-                f,
-                &Block {
-                    text: indented.laid(&text),
-                    pieces: &indented.pieces,
-                    ellipsis: None,
-                    placeholders: &placeholders,
-                    indents: &indented.indents,
-                },
-            )
-        });
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
         let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
             && t.max_lines > 0
             && (t.max_lines == 1 || t.no_wrap)
             && !paragraphs;
-        let ellipsis_width = match &format {
-            Some(f) if ellipsis && paragraphs => self.ellipsis_width(f),
-            _ => 0.0,
-        };
+        self.sweep_hot_reflow();
         Prepared {
             text,
             indented,
-            layout,
-            format,
-            placeholders,
+            rtl,
+            paragraphs,
+            ellipsis,
+            transient: PreparedTransient::new(),
+            pending_measure_width: Cell::new(None),
+            last_layout_key: Cell::new(None),
             spans,
             base,
             strut,
@@ -2200,10 +2701,8 @@ impl DWriteTextEngine {
             no_wrap: t.no_wrap,
             max_lines: t.max_lines,
             cut,
-            attributed: (cut || ellipsis && paragraphs).then(|| Box::new(t.clone())),
-            lines: RefCell::default(),
+            attributed: Box::new(t.clone()),
             base_size: root_strut.font_size.0,
-            ellipsis_width,
         }
     }
 }
@@ -2239,14 +2738,20 @@ impl TextEngine for DWriteTextEngine {
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
-        let shown = self.configure(p, max_width);
-        let Some(layout) = &p.layout else {
+        p.pending_measure_width.set(max_width.map(width_bits));
+        if !self.ensure_dwrite(p) {
+            return Size::new(px(0.0), px(0.0));
+        }
+        let dwrite = p.transient.dwrite.borrow();
+        let Some(dw) = dwrite.as_ref() else {
             return Size::new(px(0.0), px(0.0));
         };
+        let layout = &dw.layout;
+        let shown = self.configure_layout(p, layout, max_width);
         let mut height = 0.0;
         let mut start = 0;
         let total = {
-            let lines = p.lines.borrow();
+            let lines = p.transient.lines.borrow();
             for l in &lines[..shown] {
                 let end = start + l.length;
                 let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
@@ -2256,12 +2761,12 @@ impl TextEngine for DWriteTextEngine {
             lines.len()
         };
         let mut width = if shown < total {
-            let extra = if Self::ends_paragraph(p, shown) {
-                p.ellipsis_width
+            let extra = if Self::ends_paragraph(p, dw.ellipsis_width, shown) {
+                dw.ellipsis_width
             } else {
                 0.0
             };
-            Self::lines_width(p, shown, extra)
+            Self::lines_width(p, layout, shown, extra)
         } else {
             let mut m = DWRITE_TEXT_METRICS::default();
             // SAFETY: a COM call with a local out value.
@@ -2280,235 +2785,16 @@ impl TextEngine for DWriteTextEngine {
         // Typeset at the size it measures `width` wide, as the text is laid
         // out: the baseline of its first line (a run's is the same `top +
         // ascent`; the line, as a line of only a break or an attachment has
-        // no runs).
-        let layout = self.layout(p, self.measure(p, Some(width)));
+        // no runs). Keep DirectWrite state alive for the subsequent `layout`.
+        let measured = self.measure(p, Some(width));
+        let layout = self.layout_inner(p, measured, ReleasePolicy::Keep);
         let layout = layout.downcast::<WinLayout>()?;
         let first = &layout.lines.first()?.info;
         Some(first.y + first.ascender)
     }
 
     fn layout(&self, p: &Prepared, size: Size<Points>) -> TextLayout {
-        let shown = self.configure(p, Some(size.width.0));
-        let Some(layout) = &p.layout else {
-            return TextLayout(Arc::new(WinLayout::default()));
-        };
-        let metrics: Vec<DWRITE_LINE_METRICS> = p.lines.borrow()[..shown].to_vec();
-        let cut = if p.cut {
-            metrics
-                .first()
-                .is_some_and(|l| l.isTrimmed.as_bool())
-                .then(|| self.cut(p, size.width.0))
-                .flatten()
-        } else if Self::ends_paragraph(p, shown) {
-            // DirectWrite (as Pango) only trims a line its paragraph goes
-            // on past: one that ends a paragraph gets the ellipsis instead
-            // of the line break.
-            let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
-                - metrics.last().map_or(0, |l| l.newlineLength);
-            self.paragraph_cut(p, p.orig(laid_end), size.width.0, shown)
-        } else {
-            None
-        };
-        let (drawn, recording, text) = match &cut {
-            Some(c) => (
-                &c.layout,
-                Self::record(&c.layout, &c.placeholders, &c.indents),
-                &c.text[..],
-            ),
-            None => (
-                layout,
-                Self::record(layout, &p.placeholders, &p.indented.indents),
-                p.laid(),
-            ),
-        };
-        // The original offset of each offset of the drawn text (the same
-        // offsets when nothing stands in it). A cut has a text of its own,
-        // whose offsets are not the layout's.
-        let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
-            Some(c) => offset_map(&c.pieces, c.text.len()).into(),
-            None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
-            _ => (&[][..]).into(),
-        };
-        let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
-        // Where each line's trailing whitespace and line break start, in
-        // the drawn layout's text (a cut one has its own).
-        let mut ends = Vec::new();
-        line_metrics(drawn, &mut ends);
-        let mut at = 0;
-        let ends: Vec<(u32, u32)> = ends
-            .iter()
-            .map(|l| {
-                at += l.length;
-                (at - l.trailingWhitespaceLength, at - l.newlineLength)
-            })
-            .collect();
-        // The lines stacked from their spans, and their ranges in the
-        // original text.
-        let mut tops = Vec::with_capacity(shown);
-        let mut origins = Vec::with_capacity(shown);
-        let mut y = 0.0;
-        let mut start = 0;
-        for l in &metrics {
-            let end = start + l.length;
-            // The line's range in the original text: its layout offsets
-            // leave out the margins a cut may have removed.
-            let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
-            // A line ends before its line break, as Pango's.
-            tops.push((start, end - l.newlineLength, y, a, d));
-            origins.push((p.orig(start), p.orig(end - l.newlineLength)));
-            y += a + d;
-            start = end;
-        }
-        let line_of = |dwrite_baseline: f32| {
-            ((dwrite_baseline - PITCH_BASELINE) / PITCH)
-                .round()
-                .max(0.0) as usize
-        };
-        // Runs by line, with the extent of their glyphs that are not
-        // trailing whitespace.
-        let mut runs: Vec<(usize, Run, Ink)> = Vec::with_capacity(recording.runs.len());
-        for mut raw in recording.runs {
-            let line = line_of(raw.y);
-            let Some(&(_, _, top, ascent, _)) = tops.get(line) else {
-                continue;
-            };
-            let (blank, newline) = ends.get(line).copied().unwrap_or((u32::MAX, u32::MAX));
-            if !raw.sign {
-                // Line breaks have glyphs too, at the end in text order.
-                let keep = raw
-                    .indices
-                    .iter()
-                    .rposition(|&i| i < newline && !is_break(text.get(i as usize)))
-                    .map_or(0, |k| k + 1);
-                if keep == 0 {
-                    continue;
-                }
-                raw.glyphs.truncate(keep);
-                raw.advances.truncate(keep);
-                raw.offsets.truncate(keep);
-                raw.indices.truncate(keep);
-            }
-            let font = self.font_info(&raw.face, raw.size);
-            let layers = if font.color {
-                self.color_layers(&raw)
-            } else {
-                None
-            };
-            let ink = {
-                let rtl = raw.bidi % 2 == 1;
-                let mut pen = 0.0;
-                let mut ink: Option<(f32, f32)> = None;
-                for (&w, &i) in raw.advances.iter().zip(&raw.indices) {
-                    let x = if rtl { raw.x - pen - w } else { raw.x + pen };
-                    pen += w;
-                    if raw.sign || i < blank {
-                        ink = Some(ink.map_or((x, x + w), |(a, b)| (a.min(x), b.max(x + w))));
-                    }
-                }
-                ink
-            };
-            let indices: Box<[u32]> = if drawn_map.is_empty() {
-                raw.indices.into()
-            } else {
-                raw.indices.iter().map(|&i| drawn_orig(i)).collect()
-            };
-            runs.push((
-                line,
-                Run {
-                    font,
-                    x: raw.x,
-                    baseline: top + ascent,
-                    bidi: raw.bidi,
-                    glyphs: raw.glyphs.into(),
-                    advances: raw.advances.into(),
-                    offsets: raw.offsets.into(),
-                    indices,
-                    layers,
-                    sign: raw.sign,
-                },
-                ink,
-            ));
-        }
-        runs.sort_by_key(|(line, _, _)| *line);
-        let mut out = WinLayout {
-            attachments: vec![None; p.attachments.len()],
-            ..WinLayout::default()
-        };
-        let mut objects = vec![None; p.attachments.len()];
-        for &(n, x, oy) in &recording.objects {
-            let Some(a) = p.attachments.get(n) else {
-                continue;
-            };
-            // The placeholder stands on DirectWrite's baseline (its
-            // `GetMetrics`); the lines are stacked from their boxes.
-            let line = line_of(oy + a.height);
-            if let Some(&(_, _, top, ascent, _)) = tops.get(line) {
-                out.attachments[n] = Some((x, top + ascent - a.top));
-                out.inline.push(Inline {
-                    index: a.index,
-                    x,
-                    width: a.width,
-                });
-                objects[n] = Some((line, x));
-            }
-        }
-        let mut runs = runs.into_iter().peekable();
-        for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
-            tops.iter().zip(&origins).enumerate()
-        {
-            let first = out.runs.len();
-            let mut left = f32::INFINITY;
-            let mut right = f32::NEG_INFINITY;
-            let mut em = 0.0f32;
-            let mut cap_x = None;
-            while let Some((_, run, ink)) = runs.next_if(|(line, _, _)| *line == k) {
-                if let Some((a, b)) = ink {
-                    left = left.min(a);
-                    right = right.max(b);
-                }
-                if run.font.size > em {
-                    em = run.font.size;
-                    cap_x = Some(run.font.cap_x);
-                }
-                out.runs.push(run);
-            }
-            for (i, o) in objects.iter().enumerate() {
-                if let Some((line, x)) = o
-                    && *line == k
-                {
-                    let w = p.attachments.get(i).map_or(0.0, |a| a.width);
-                    left = left.min(*x);
-                    right = right.max(*x + w);
-                }
-            }
-            if left > right {
-                let (mut px, mut py) = (0.0, 0.0);
-                let mut m = DWRITE_HIT_TEST_METRICS::default();
-                // SAFETY: a COM call with local out values.
-                let _ =
-                    unsafe { layout.HitTestTextPosition(start, false, &mut px, &mut py, &mut m) };
-                (left, right) = (px, px);
-            }
-            let (cap_height, x_height) =
-                cap_x.unwrap_or((p.base_size * CAP_HEIGHT, p.base_size * X_HEIGHT));
-            out.lines.push(Line {
-                info: TextLine {
-                    text: String::new(),
-                    start: source,
-                    end: source_end,
-                    x: Points(left),
-                    y: Points(top),
-                    width: Points(right - left),
-                    height: Points(ascent + descent),
-                    ascender: Points(ascent),
-                    descender: Points(descent),
-                    cap_height: Points(cap_height),
-                    x_height: Points(x_height),
-                },
-                runs: first..out.runs.len(),
-            });
-        }
-        TextLayout(Arc::new(out))
+        self.layout_inner(p, size, ReleasePolicy::Adaptive)
     }
 
     fn lines(&self, layout: &TextLayout) -> Vec<TextLine> {
@@ -5237,5 +5523,305 @@ mod tests {
             assert_eq!(a, b, "scale={scale} +0.2px should snap identically");
             assert_eq!(a, c, "scale={scale} -0.2px should snap identically");
         }
+    }
+
+    #[test]
+    fn prepared_lazily_builds_and_releases_dwrite_state_after_layout() {
+        let engine = engine();
+        let t = text(&[(
+            "Lazy DirectWrite state should not sit on resting text nodes",
+            plain(14.0),
+        )]);
+        let prepared = engine.prepare(&t);
+        assert!(
+            !prepared.has_dwrite(),
+            "prepare must not eagerly allocate DirectWrite layout"
+        );
+        let size = engine.measure(&prepared, Some(px(160.0)));
+        assert!(
+            prepared.has_dwrite(),
+            "measure populates DirectWrite state for subsequent baseline/layout"
+        );
+        assert!(engine.first_baseline(&prepared, size.width).is_some());
+        assert!(
+            prepared.has_dwrite(),
+            "first_baseline keeps DirectWrite state alive for layout"
+        );
+        let first = engine.layout(&prepared, size);
+        assert!(
+            !prepared.has_dwrite(),
+            "initial static layout must release DirectWrite COM state once glyph runs are recorded"
+        );
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Width-changing reflow retains DirectWrite state in the hot-reflow
+        // cache so live resize frames avoid rebuilding COM layouts.
+        let wider = engine.measure(&prepared, Some(px(320.0)));
+        assert!(prepared.has_dwrite());
+        let second = engine.layout(&prepared, wider);
+        assert!(
+            prepared.has_dwrite(),
+            "width-changing reflow keeps DirectWrite state resident for consecutive resize frames"
+        );
+        assert!(engine.lines(&first).len() >= engine.lines(&second).len());
+
+        // Re-laying out at the same width (resting) releases immediately.
+        let _ = engine.layout(&prepared, wider);
+        assert!(
+            !prepared.has_dwrite(),
+            "same-width re-layout must release DirectWrite state"
+        );
+        assert_eq!(prepared.lines_capacity(), 0);
+
+        // Short single-line text whose measured intrinsic width stays constant
+        // while container `max_width` changes across live-resize steps must
+        // still stay cached in the hot-reflow set.
+        let short = engine.prepare(&text(&[("Status OK", plain(14.0))]));
+        let s0 = engine.measure(&short, Some(px(240.0)));
+        let _ = engine.layout(&short, s0);
+        assert!(
+            !short.has_dwrite(),
+            "initial layout of short label releases"
+        );
+        let s1 = engine.measure(&short, Some(px(320.0)));
+        assert_eq!(s0.width, s1.width);
+        let _ = engine.layout(&short, s1);
+        assert!(
+            short.has_dwrite(),
+            "changing measure max_width keeps short label cached during live resize"
+        );
+        let s2 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s2);
+        assert!(short.has_dwrite());
+        let s3 = engine.measure(&short, Some(px(400.0)));
+        let _ = engine.layout(&short, s3);
+        assert!(
+            !short.has_dwrite(),
+            "repeating the same measure and layout widths releases again"
+        );
+
+        // Indented paragraphs (`textIndent`) also defer COM inline objects and release them.
+        let mut options = nsh_core::TextOptions::default();
+        options.indent = Some(px(24.0));
+        let indented = engine.prepare_with(
+            &text(&[(
+                "First indented paragraph wraps across multiple lines.\nSecond indented paragraph.",
+                plain(14.0),
+            )]),
+            &nsh_core::AttachmentAlignments::default(),
+            &options,
+        );
+        assert!(!indented.has_dwrite());
+        let indented_size = engine.measure(&indented, Some(px(180.0)));
+        assert!(indented.has_dwrite());
+        let laid = engine.layout(&indented, indented_size);
+        assert!(!indented.has_dwrite());
+        let laid_lines = engine.lines(&laid);
+        assert!(laid_lines.len() >= 2);
+        assert!(laid_lines[0].x.0 >= 23.0);
+    }
+
+    #[test]
+    fn hot_reflow_cache_bounds_capacity_and_expires_after_idle() {
+        let engine = engine();
+        let style = plain(14.0);
+        let total = MAX_HOT_REFLOW + 24;
+        let nodes: Vec<Prepared> = (0..total)
+            .map(|i| {
+                let s = format!("Node #{i:03} — Live resize bounded DirectWrite retention test");
+                engine.prepare(&text(&[(&s, style)]))
+            })
+            .collect();
+
+        // Initial static layout leaves zero DirectWrite layouts resident.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(180.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(nodes.iter().filter(|p| p.has_dwrite()).count(), 0);
+
+        // Width-changing reflow retains at most `MAX_HOT_REFLOW` most recent nodes.
+        for p in &nodes {
+            let m = engine.measure(p, Some(px(300.0)));
+            let _ = engine.layout(p, m);
+        }
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            MAX_HOT_REFLOW,
+            "hot-reflow cache must strictly cap resident DirectWrite layouts at MAX_HOT_REFLOW"
+        );
+        assert!(
+            nodes[..24].iter().all(|p| !p.has_dwrite()),
+            "oldest evicted nodes must have released DirectWrite state"
+        );
+        assert!(
+            nodes[24..].iter().all(|p| p.has_dwrite()),
+            "most recently reflowed nodes stay resident during live resize"
+        );
+
+        // Once quiet past `HOT_REFLOW_TTL`, sweeping releases all remaining layouts.
+        engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+        assert_eq!(
+            nodes.iter().filter(|p| p.has_dwrite()).count(),
+            0,
+            "idle expiry must drop hot-reflow layouts back to zero"
+        );
+        assert!(nodes.iter().all(|p| p.lines_capacity() == 0));
+    }
+
+    /// Microbenchmark measuring repeated text reflow (`measure` + `layout`
+    /// across cycling widths on mixed CJK/ASCII strings) comparing the
+    /// adaptive lazy-release + hot-reflow policy (`ReleasePolicy::Adaptive`)
+    /// against always retaining DirectWrite COM state (`ReleasePolicy::Keep`),
+    /// plus resting node footprint.
+    #[test]
+    #[ignore = "microbenchmark; run with cargo test --release -p nsh-platform-windows --lib bench_text_reflow_lazy_release_vs_retained -- --ignored --nocapture"]
+    fn bench_text_reflow_lazy_release_vs_retained() {
+        use std::hint::black_box;
+
+        let engine = engine();
+        let style = plain(14.0);
+
+        let short_t = text(&[("Order Summary #2026-0418 — Status Confirmed", style)]);
+        let medium_t = text(&[(
+            "Release checklist v2.4: verify layout wrapping, mixed English and 中文 typography, font fallback metrics, and line trimming across narrow and wide desktop containers.",
+            style,
+        )]);
+        let long_t = text(&[(
+            "1. Overview: desktop forms and scrollable lists often mount hundreds of static text labels whose DirectWrite layouts are only needed during measure and layout.\n\
+             2. Scope: cover single-line labels, wrapped multi-line fields, multi-paragraph notes with mixed CJK/ASCII runs, and tail-ellipsized summaries.\n\
+             3. Trade-off: compare repeated container reflow latency when releasing COM layouts at rest while keeping hot-reflow nodes cached versus retaining every layout forever.",
+            style,
+        )]);
+        let mut ellipsized_t = medium_t.clone();
+        ellipsized_t.max_lines = 2;
+        ellipsized_t.ellipsize = EllipsizeMode::Tail;
+
+        let profiles: [(&str, &AttributedText); 4] = [
+            ("short_label", &short_t),
+            ("medium_field_cjk_ascii", &medium_t),
+            ("long_note_3para", &long_t),
+            ("ellipsized_2line", &ellipsized_t),
+        ];
+        let widths = [
+            140.0f32, 180.0, 220.0, 260.0, 320.0, 400.0, 480.0, 360.0, 280.0, 200.0,
+        ];
+        const REFLOWS: usize = 1000;
+
+        eprintln!("\n=== High-Frequency Text Reflow Benchmark ({REFLOWS} reflows/profile) ===");
+        for (name, sample) in profiles {
+            let p_rel = engine.prepare(sample);
+            let p_keep = engine.prepare(sample);
+
+            let w0 = engine.measure(&p_rel, Some(px(widths[0])));
+            black_box(engine.layout(&p_rel, w0));
+            let w0k = engine.measure(&p_keep, Some(px(widths[0])));
+            black_box(engine.layout_inner(&p_keep, w0k, ReleasePolicy::Keep));
+
+            let mut rel_measure_ns = 0u128;
+            let mut rel_layout_ns = 0u128;
+            let t_rel = Instant::now();
+            for i in 0..REFLOWS {
+                let w = px(widths[i % widths.len()]);
+                let tm = Instant::now();
+                let measured = engine.measure(&p_rel, Some(w));
+                rel_measure_ns += tm.elapsed().as_nanos();
+                let tl = Instant::now();
+                black_box(engine.layout(&p_rel, measured));
+                rel_layout_ns += tl.elapsed().as_nanos();
+            }
+            let rel_total = t_rel.elapsed();
+
+            let mut keep_measure_ns = 0u128;
+            let mut keep_layout_ns = 0u128;
+            let t_keep = Instant::now();
+            for i in 0..REFLOWS {
+                let w = px(widths[i % widths.len()]);
+                let tm = Instant::now();
+                let measured = engine.measure(&p_keep, Some(w));
+                keep_measure_ns += tm.elapsed().as_nanos();
+                let tl = Instant::now();
+                black_box(engine.layout_inner(&p_keep, measured, ReleasePolicy::Keep));
+                keep_layout_ns += tl.elapsed().as_nanos();
+            }
+            let keep_total = t_keep.elapsed();
+
+            let rel_us = rel_total.as_secs_f64() * 1e6 / REFLOWS as f64;
+            let keep_us = keep_total.as_secs_f64() * 1e6 / REFLOWS as f64;
+            let rel_m_us = rel_measure_ns as f64 / 1e3 / REFLOWS as f64;
+            let rel_l_us = rel_layout_ns as f64 / 1e3 / REFLOWS as f64;
+            let keep_m_us = keep_measure_ns as f64 / 1e3 / REFLOWS as f64;
+            let keep_l_us = keep_layout_ns as f64 / 1e3 / REFLOWS as f64;
+
+            eprintln!(
+                "  {name:26} | adaptive     : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | always_keep  : {:>6.1} us/reflow (measure={:>5.1} layout={:>5.1}) | overhead={:+.1} us ({:.2}x)",
+                rel_us,
+                rel_m_us,
+                rel_l_us,
+                keep_us,
+                keep_m_us,
+                keep_l_us,
+                rel_us - keep_us,
+                rel_us / keep_us.max(0.001),
+            );
+            assert!(p_rel.has_dwrite(), "hot reflow keeps layout resident");
+            engine.sweep_hot_reflow_at(Instant::now() + HOT_REFLOW_TTL + Duration::from_millis(1));
+            assert!(!p_rel.has_dwrite(), "idle sweep drops layout back to 0");
+            assert_eq!(p_rel.lines_capacity(), 0);
+            assert!(p_keep.has_dwrite());
+        }
+
+        const NODES: usize = 1000;
+        let samples: Vec<AttributedText> = (0..NODES)
+            .map(|i| {
+                let s = format!("Item #{i:04} — Standard Widget Component / 列表行 {i:03}");
+                text(&[(&s, style)])
+            })
+            .collect();
+
+        let t_prep = Instant::now();
+        let prepared_rel: Vec<Prepared> = samples.iter().map(|s| engine.prepare(s)).collect();
+        let prep_ms = t_prep.elapsed().as_secs_f64() * 1e3;
+        let resident_after_prepare = prepared_rel.iter().filter(|p| p.has_dwrite()).count();
+
+        let t_lay_rel = Instant::now();
+        for p in &prepared_rel {
+            let m = engine.measure(p, Some(px(260.0)));
+            black_box(engine.layout(p, m));
+        }
+        let lay_rel_ms = t_lay_rel.elapsed().as_secs_f64() * 1e3;
+        let resident_rel = prepared_rel.iter().filter(|p| p.has_dwrite()).count();
+        let lines_bytes_rel: usize = prepared_rel
+            .iter()
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .sum();
+
+        let prepared_keep: Vec<Prepared> = samples.iter().map(|s| engine.prepare(s)).collect();
+        let t_lay_keep = Instant::now();
+        for p in &prepared_keep {
+            let m = engine.measure(p, Some(px(260.0)));
+            black_box(engine.layout_inner(p, m, ReleasePolicy::Keep));
+        }
+        let lay_keep_ms = t_lay_keep.elapsed().as_secs_f64() * 1e3;
+        let resident_keep = prepared_keep.iter().filter(|p| p.has_dwrite()).count();
+        let lines_bytes_keep: usize = prepared_keep
+            .iter()
+            .map(|p| p.lines_capacity() * std::mem::size_of::<DWRITE_LINE_METRICS>())
+            .sum();
+
+        eprintln!("\n=== Resting Static Text Nodes ({NODES} distinct cells) ===");
+        eprintln!(
+            "  prepare_only (display:none): {prep_ms:.2} ms | resident_dwrite={resident_after_prepare}/{NODES}"
+        );
+        eprintln!(
+            "  initial_layout adaptive    : {lay_rel_ms:.2} ms | resident_dwrite={resident_rel}/{NODES} | lines_vec_bytes={lines_bytes_rel}"
+        );
+        eprintln!(
+            "  initial_layout always_keep : {lay_keep_ms:.2} ms | resident_dwrite={resident_keep}/{NODES} | lines_vec_bytes={lines_bytes_keep}"
+        );
+        assert_eq!(resident_after_prepare, 0);
+        assert_eq!(resident_rel, 0);
+        assert_eq!(lines_bytes_rel, 0);
+        assert_eq!(resident_keep, NODES);
     }
 }
