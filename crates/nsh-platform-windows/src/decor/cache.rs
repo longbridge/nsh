@@ -162,7 +162,8 @@ pub(crate) fn reset_limits() {
     LIMITS.with(|limits| limits.set((MAX_BYTES, LOW_BYTES)));
 }
 
-#[cfg(test)]
+/// Drops every cached decoration bitmap (e.g. when trimming resources while
+/// all windows are hidden or minimized).
 pub(crate) fn clear() {
     CACHE.with(|cell| {
         *cell.borrow_mut() = Cache {

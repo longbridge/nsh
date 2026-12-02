@@ -1067,6 +1067,16 @@ fn a_menu_sheet_opened_with_the_keyboard_up_is_above_it() {
 /// and a stop after it all, logging the focus they take.
 #[component]
 fn FocusSheet() -> impl IntoElement {
+    settings_sheet(true)
+}
+
+/// [`FocusSheet`] focusing nothing as it opens.
+#[component]
+fn QuietFocusSheet() -> impl IntoElement {
+    settings_sheet(false)
+}
+
+fn settings_sheet(auto_focus: bool) -> impl IntoElement {
     let open = signal(false);
     let closes = signal(0);
     let log = signal(String::from("focus"));
@@ -1086,6 +1096,7 @@ fn FocusSheet() -> impl IntoElement {
         .child(
             sheet()
                 .open(move || Some(open.get()))
+                .auto_focus(auto_focus)
                 .accessibility_label("Settings")
                 .on_open_change(move |e: &nsh_base::SheetEvent| {
                     if let nsh_base::SheetEvent::OpenChange(next, _) = e {
@@ -1150,12 +1161,15 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
         let mut app = start_on::<FocusSheet>(os);
         app.press_key("tab").unwrap();
         app.wait_for("text:focus open").unwrap();
-        // Opened from the keyboard: the focus leaves the button under it,
-        // and Tab goes round the panel's stops, never out to the rest.
+        // Opened from the keyboard: the focus goes from the button under it
+        // to the panel's first stop, as a dialog's does, and Tab goes round
+        // the panel's stops, never out to the rest.
         app.press_key("enter").unwrap();
         app.wait_for("first").unwrap();
+        app.wait_for("text:focus open first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         app.wait(std::time::Duration::from_millis(400)).unwrap();
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.press_key("tab").unwrap();
         }
         app.wait_for("text:focus open first second first")
@@ -1168,6 +1182,35 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         // Escape asked to close it once.
         app.wait_for("text:closes:1")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+    }
+}
+
+#[test]
+fn a_sheet_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+    use nsh_core::platform::Os;
+
+    for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+        let mut app = start_on::<QuietFocusSheet>(os);
+        app.press_key("tab").unwrap();
+        app.wait_for("text:focus open").unwrap();
+        // Opened from the keyboard: no stop of the panel takes the focus
+        // until Tab, which goes round the panel's stops, never out to the
+        // rest.
+        app.press_key("enter").unwrap();
+        app.wait_for("first").unwrap();
+        app.wait(std::time::Duration::from_millis(400)).unwrap();
+        assert_eq!(app.screen().count("text:focus open"), Ok(1), "{os:?}");
+        for _ in 0..3 {
+            app.press_key("tab").unwrap();
+        }
+        app.wait_for("text:focus open first second first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        // Escape closes it, and the focus is the button's again.
+        app.press_key("escape").unwrap();
+        app.wait_for_gone("first", std::time::Duration::from_secs(2))
+            .unwrap();
+        app.wait_for("text:focus open first second first open")
             .unwrap_or_else(|e| panic!("{os:?}: {e}"));
     }
 }

@@ -29,7 +29,7 @@ use super::{
     },
 };
 use crate::{
-    Command, Dialog, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
+    AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
@@ -70,6 +70,9 @@ pub(crate) struct Ambient {
     /// What the performance monitor measured last, as the engine reports
     /// it ([`perf_stats`]).
     perf_stats: Option<Signal<Option<crate::platform::PerfStats>>>,
+    /// What the user last gave the surface input with, as the platform
+    /// reports it ([`input_modality`]).
+    input_modality: Option<Signal<Option<crate::platform::InputModality>>>,
     /// The main window's close presses: how many, and the last one's
     /// reason ([`crate::element::desktop::WindowRef::on_close_press`]).
     main_close_press: Option<Signal<(u64, crate::desktop::CloseReason)>>,
@@ -255,6 +258,16 @@ impl super::Runtime {
         let signal = perf_stats_signal();
         if signal.get_untracked() != stats {
             signal.set(stats);
+        }
+    }
+
+    /// What the user last gave the surface input with: what read it runs
+    /// again.
+    pub(crate) fn set_input_modality(&self, modality: crate::platform::InputModality) {
+        let _entered = self.enter();
+        let signal = input_modality_signal();
+        if signal.get_untracked() != Some(modality) {
+            signal.set(Some(modality));
         }
     }
 
@@ -681,7 +694,7 @@ pub(crate) fn insets_of(host: NodeId) -> EdgeInsets {
 ///
 /// The core's part of `nsh_base::alert_dialog`, which apps use.
 #[doc(hidden)]
-pub fn dialog(dialog: Dialog) -> DialogAnswer {
+pub fn dialog(dialog: AlertDialogRequest) -> DialogAnswer {
     let (answer, slot) = DialogAnswer::new();
     act(Action::Dialog(dialog, slot));
     answer
@@ -725,15 +738,17 @@ pub(crate) fn with_storage<R>(f: impl FnOnce(&crate::storage::Store) -> R) -> R 
     f(&storage)
 }
 
-/// The app's own data directory (TS: `process.dataDir`): where its files
-/// are kept, `<data_dir>/<app id>` of the engine, beside its
-/// `storage.json`, on every platform. `None` when the host keeps no files
-/// for the app (the web). The directory may not exist yet: create it
-/// before writing.
+/// The NSH app's data directory, also reported by `process.dataDir` in TSX.
+/// By default, NSH keeps the app's `storage.json` here. Returns `None` when
+/// the host has no data directory, such as on the web. Create the directory
+/// before writing to it.
 ///
-/// ```ignore
-/// let db = data_dir().map(|dir| dir.join("app.sqlite"));
-/// ```
+/// [`crate::data_dir`] gives the same path in native module calls outside
+/// the reactive runtime.
+///
+/// # Panics
+///
+/// Panics when called outside the reactive runtime.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     with_data(|d| d.ambient.data_dir.clone())
 }
@@ -1277,7 +1292,7 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS) and the app's capabilities grant
+/// the platform delivers it (macOS, Windows) and the app's capabilities grant
 /// `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
@@ -1927,6 +1942,61 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         window,
         app,
         owner,
+        false,
+    );
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove(id);
+            drop(removed);
+        }
+    });
+}
+
+/// Runs `handler` with the characters a key types while no text input
+/// edits and the current owner lives: what the key types on the layout in
+/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
+/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
+/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
+/// list's typeahead takes them, which no keystroke can name.
+///
+/// Only text comes: a key a binding of [`on_key`] takes goes there; Space
+/// alone, named keys and control characters do not come; nor a key typed
+/// with Command, or with Control or Alt unless AltGr typed it (Option,
+/// which types characters on Apple platforms, does); nor anything while an
+/// input method composes or a text input has the focus. The key is
+/// consumed. The newest binding of the window takes it, as with `on_key`;
+/// `options` say which window ([`KeyOptions::scope`]) and whether a held
+/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
+/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
+/// platforms and browsers deliver it; elsewhere it is kept but nothing
+/// comes.
+pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    // Its keystroke is not matched: any stands in.
+    let stroke = crate::keymap::Keystroke {
+        modifiers: crate::keymap::Modifiers::default(),
+        key: crate::keymap::Key::Char(' '),
+    };
+    let keys = executor().keys.clone();
+    let id = keys.borrow_mut().add(
+        |id| {
+            crate::keymap::KeyBinding::new(id, stroke, crate::keymap::When::NotEditing, options.repeat)
+        },
+        "".into(),
+        handler,
+        window,
+        app,
+        owner,
+        true,
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {
@@ -2204,6 +2274,42 @@ fn perf_stats_signal() -> Signal<Option<crate::platform::PerfStats>> {
     }
     let signal = Owner::detached().run(|| super::signal(None));
     with_data(|d| d.ambient.perf_stats = Some(signal));
+    signal
+}
+
+/// What the user last gave the surface input with (TS: `inputModality()`):
+/// [`InputModality::Keyboard`] after a key that is not a modifier alone,
+/// [`InputModality::Pointer`] after a mouse button, a pen or a finger went
+/// down, `None` before either. It is the input `focus-visible:` follows.
+/// Reading it in a binding subscribes it, and it changes only when the
+/// user switches between the two.
+///
+/// The platform reports each input before it acts on it, so a handler
+/// reads the input that caused its event: a press reads `Pointer`, the
+/// Return or Space that pressed a focused control `Keyboard`. A menu that
+/// closes on a choice can give the focus back by it: to its trigger when
+/// the keyboard chose (WAI-ARIA's menu button pattern), wherever the app
+/// wants it when a pointer did.
+///
+/// On phones and tablets a finger is a pointer and a hardware keyboard's
+/// keys are the keyboard. Typing on an on-screen keyboard is not a choice
+/// of the keyboard: whether its keys count is the platform's (a browser
+/// counts every `keydown` it reports), so do not rely on either value
+/// while the user types there.
+///
+/// [`InputModality::Keyboard`]: crate::platform::InputModality::Keyboard
+/// [`InputModality::Pointer`]: crate::platform::InputModality::Pointer
+pub fn input_modality() -> Option<crate::platform::InputModality> {
+    input_modality_signal().get()
+}
+
+/// The input modality's signal, `None` until the platform reports one.
+fn input_modality_signal() -> Signal<Option<crate::platform::InputModality>> {
+    if let Some(signal) = with_data(|d| d.ambient.input_modality) {
+        return signal;
+    }
+    let signal = Owner::detached().run(|| super::signal(None));
+    with_data(|d| d.ambient.input_modality = Some(signal));
     signal
 }
 

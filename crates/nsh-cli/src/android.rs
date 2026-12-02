@@ -63,17 +63,37 @@ impl Sdk {
     }
 
     /// The platform an app targeting `level` compiles against: in
-    /// `platforms/android-<level>`, or in `android-<level>.0`, the
-    /// directory of a package `sdkmanager` names so (`platforms;android-37.0`).
+    /// `platforms/android-<level>`, or the newest `android-<level>.<minor>`
+    /// directory that `sdkmanager` creates for minor SDK releases (such as
+    /// `platforms;android-37.0` or `platforms;android-37.2`).
     fn android_jar(&self, level: u32) -> anyhow::Result<PathBuf> {
-        let dirs = [format!("android-{level}"), format!("android-{level}.0")];
-        let jars = dirs.map(|dir| self.root.join("platforms").join(dir).join("android.jar"));
-        match jars.iter().find(|jar| jar.exists()) {
-            Some(jar) => Ok(jar.clone()),
+        let platforms = self.root.join("platforms");
+        let exact = platforms
+            .join(format!("android-{level}"))
+            .join("android.jar");
+        if exact.exists() {
+            return Ok(exact);
+        }
+        let prefix = format!("android-{level}.");
+        let minor = fs::read_dir(&platforms)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let minor = name.to_str()?.strip_prefix(&prefix)?.parse::<u32>().ok()?;
+                let jar = entry.path().join("android.jar");
+                jar.exists().then_some((minor, jar))
+            })
+            .max_by_key(|(minor, _)| *minor)
+            .map(|(_, jar)| jar);
+        match minor {
+            Some(jar) => Ok(jar),
             None => bail!(
                 "{} missing: install it with `sdkmanager \"platforms;android-{level}\"` \
                  (`\"platforms;android-{level}.0\"` in SDKs that name it so, as they do API level 37)",
-                jars[0].display()
+                exact.display()
             ),
         }
     }
@@ -97,6 +117,9 @@ impl Sdk {
             other => other,
         };
         let clang = bin.join(format!("{clang_target}{MIN_SDK}-clang{script}"));
+        // cc-rs otherwise looks for `<triple>-clang++`, which the NDK does not
+        // ship, so the C++ build scripts of dependencies (oboe-sys) fail.
+        let clangxx = bin.join(format!("{clang_target}{MIN_SDK}-clang++{script}"));
         let env_triple = triple.replace('-', "_");
         // New NDKs keep the C standard headers their clang carries (stdbool.h
         // &c.) out of the sysroot: whatever libclang bindgen of the C
@@ -128,6 +151,7 @@ impl Sdk {
         }
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.env(format!("CC_{env_triple}"), &clang)
+            .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
             .env(
                 format!("CARGO_TARGET_{}_LINKER", env_triple.to_uppercase()),
@@ -2504,7 +2528,14 @@ mod tests {
     fn a_platform_is_found_under_either_name_sdkmanager_gives_it() {
         let root = std::env::temp_dir().join(format!("nsh-cli-platforms-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["android-35", "android-37.0"] {
+        for dir in [
+            "android-35",
+            "android-37.0",
+            "android-37.2",
+            "android-37.10",
+            "android-37-ext18",
+            "android-38.2",
+        ] {
             let dir = root.join("platforms").join(dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("android.jar"), b"").unwrap();
@@ -2519,7 +2550,11 @@ mod tests {
         );
         assert_eq!(
             sdk.android_jar(37).unwrap(),
-            root.join("platforms/android-37.0/android.jar")
+            root.join("platforms/android-37.10/android.jar")
+        );
+        assert_eq!(
+            sdk.android_jar(38).unwrap(),
+            root.join("platforms/android-38.2/android.jar")
         );
         let error = sdk.android_jar(36).unwrap_err().to_string();
         assert!(

@@ -6,15 +6,18 @@
 //! [`Languages::add`] registers per VM. A language without data resolves
 //! to the next requested one, then the device's, then `en-US`.
 //!
-//! A file holds a language's `numbers`, `dates` and `lists` (the patterns
-//! `Intl.ListFormat` joins with), every field present, and `regions`: by
-//! region (`"CH"`; `""` for a tag without one) the fields of `numbers` and
-//! `dates` that differ there, each replacing the language's.
+//! A file holds a language's `numbers`, `dates`, `lists` (the patterns
+//! `Intl.ListFormat` joins with) and `relative` time patterns, every field
+//! present, and `regions`: by region (`"CH"`; `""` for a tag without one)
+//! the fields of `numbers` and `dates` that differ there, each replacing
+//! the language's.
 
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
+
+use super::relative::Relative;
 
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
@@ -129,6 +132,7 @@ pub(crate) struct Locale {
     pub(crate) numbers: Rc<Numbers>,
     pub(crate) dates: Rc<Dates>,
     pub(crate) lists: Rc<Lists>,
+    pub(crate) relative: Rc<Relative>,
 }
 
 /// English's data, built into the runtime.
@@ -214,7 +218,7 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates, lists) = read(value, &region)
+        let (numbers, dates, lists, relative) = read(value, &region)
             .or_else(|_| read(english(), &region))
             .expect("English data");
         let locale = Locale {
@@ -222,15 +226,19 @@ impl Languages {
             numbers: Rc::new(numbers),
             dates: Rc::new(dates),
             lists: Rc::new(lists),
+            relative: Rc::new(relative),
         };
         self.cache.insert(tag, locale.clone());
         locale
     }
 }
 
-/// `data`'s numbers, dates and lists in `region`: the language's, with the
-/// region's fields over the numbers and dates.
-fn read(data: &Value, region: &str) -> Result<(Numbers, Dates, Lists), serde_json::Error> {
+/// `data`'s numbers, dates, lists and relative time patterns in `region`:
+/// the language's, with the region's fields over the numbers and dates.
+fn read(
+    data: &Value,
+    region: &str,
+) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
     let over = data.get("regions").and_then(|r| r.get(region));
     let merged = |key: &str| {
         let mut base = data.get(key).cloned().unwrap_or(Value::Null);
@@ -249,7 +257,8 @@ fn read(data: &Value, region: &str) -> Result<(Numbers, Dates, Lists), serde_jso
     }
     let dates = Dates::deserialize(merged("dates"))?;
     let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
-    Ok((numbers, dates, lists))
+    let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
+    Ok((numbers, dates, lists, relative))
 }
 
 fn language(tag: &str) -> String {

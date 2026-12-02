@@ -59,6 +59,24 @@ impl Cell {
             Cell::Text(s) => out.push_str(s),
         }
     }
+
+    /// Writes one field of a tab-separated cell range.
+    pub(crate) fn write_tsv(&self, out: &mut String) {
+        if let Self::Text(text) = self
+            && text.contains(['\t', '\r', '\n', '"'])
+        {
+            out.push('"');
+            for ch in text.chars() {
+                out.push(ch);
+                if ch == '"' {
+                    out.push('"');
+                }
+            }
+            out.push('"');
+        } else {
+            self.write_to(out);
+        }
+    }
 }
 
 fn format_number(n: f64) -> String {

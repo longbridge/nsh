@@ -296,6 +296,9 @@ stays as written. Once the reply ends (`streaming` off), the text is read as wri
 blocks that are complete are read once and keep their views, and each update reads and makes again only the block
 being written, so a long reply stays cheap to update.
 
+When a reply appends rows to a regular Markdown table, the default graphical view keeps the
+completed cells mounted. Column widths adjust as the current row grows or is edited.
+
 `streamingCaret` follows the end of the document: inline at the end of the last text, wherever the last block ends (a
 paragraph, a list item, a code block, a table's last cell), else on a line of its own after the last block (a rule,
 content of a render function). Remove it when the reply is done.
@@ -345,8 +348,8 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal Tab reaches each link and footnote reference in turn, and Return presses the focused
-one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
+`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
+presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 
@@ -791,6 +794,10 @@ Rust views use the same component from the `nsh-base` crate, with the examples a
 are Rust's own: an app's highlighter, typed styles by part and Markdown plugins, each given to every `TextView` below
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
+
+To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
+module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
 
 ### Syntax highlighting
 

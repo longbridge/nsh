@@ -525,7 +525,12 @@ define_class!(
                 return;
             };
             let Ok(state) = view.ivars().state.try_borrow() else {
-                view.ivars().dropped_draw.set(true);
+                // Core Animation keeps the cleared backing store it handed
+                // over: the layer shows nothing until it draws again, which
+                // a text that does not change never would (#3944).
+                if !view.ivars().dropped_draw.replace(true) {
+                    redraw_dropped(&view, layer);
+                }
                 return;
             };
             // Core Animation's own backing store takes the layer's whole
@@ -601,6 +606,32 @@ define_class!(
         }
     }
 );
+
+/// Draws `layer`, `view`'s content layer whose `drawLayer:inContext:` returned
+/// while `view`'s state was borrowed, again on the main queue, once the
+/// borrow is over: unless something drew the view since (a canvas's
+/// animated values consume the flag, [`NshView::take_dropped_draw`]).
+fn redraw_dropped(view: &ViewObj, layer: &CALayer) {
+    let mtm = view.mtm();
+    let weak = objc2::rc::Weak::from(view);
+    let pending = dispatch2::MainThreadBound::new((weak, layer.retain()), mtm);
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let mtm = MainThreadMarker::new().expect("main queue");
+        let (weak, layer) = pending.into_inner(mtm);
+        let Some(view) = weak.load() else {
+            return;
+        };
+        let view = NshView(view);
+        if view.take_dropped_draw() {
+            log::debug!(
+                "view: a dropped draw of {:?}'s content is drawn again",
+                view.id()
+            );
+            view.clear_canvas_painted();
+            layer.setNeedsDisplay();
+        }
+    });
+}
 
 define_class!(
     /// The AppKit class of [`NshView`].
@@ -3603,14 +3634,20 @@ impl NshView {
         Some(out)
     }
 
-    /// Whether its children can be leaves: a plain view with no child views
-    /// and no hosted native views (which stack above children).
+    /// Whether its children can be leaves: a plain view with no child views,
+    /// no hosted native views (which stack above children) and no backdrop
+    /// (glass, a material or a blur).
     fn takes_leaves(&self) -> bool {
         // Plain views only: scroll views, stacks and the like order or
         // measure their children's views (sticky cells, screens).
         (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
             && self.kind() == ViewKind::View
             && self.state().natives.is_empty()
+            // A backdrop is a subview: AppKit draws a view's subviews over
+            // its own layer's sublayers in process (the scripts'
+            // screenshots), where glass hid a lone text leaf and a blur
+            // veiled it; a text view stacks above the backdrop.
+            && !self.has_backdrop()
             // Cell leaves may be among child views ([`Ivars::kids_order`]).
             && ((self.has_leaves() && self.ivars().kids_order.borrow().is_empty())
                 || !self
@@ -3618,6 +3655,15 @@ impl NshView {
                     .subviews()
                     .iter()
                     .any(|v| NshView::from_ns(&v).is_some()))
+    }
+
+    /// Whether a backdrop view (glass, a material or a blur) is among its
+    /// subviews.
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.ns()
+            .subviews()
+            .iter()
+            .any(|v| crate::visual::is_backdrop(&v))
     }
 
     /// Its box ([`Ivars::cell_box`]), made at its size if it has none,
@@ -3722,7 +3768,7 @@ impl NshView {
 
     /// Whether it has leaves: its list holds more than those that left it
     /// (a move within it makes one leave and come back).
-    fn has_leaves(&self) -> bool {
+    pub(crate) fn has_leaves(&self) -> bool {
         self.ivars().leaves.borrow().len() > self.ivars().gone_leaves.get()
     }
 

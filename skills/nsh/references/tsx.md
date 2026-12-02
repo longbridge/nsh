@@ -565,7 +565,8 @@ async function confirmDelete(title: string) {
 ```
 
 - **Focus:** an opening dialog focuses its first control, and closing returns focus to the trigger. Do not add
-  `autoFocus` or a `focus()` effect for that.
+  `autoFocus` or a `focus()` effect for that. `autoFocus={false}` on the dialog leaves its controls unfocused until
+  Tab: for a confirmation that content the user does not control can open (a page's script asking to open a link).
 - **Closing:** Escape, the backdrop and a phone's back or swipe close it and call `onOpenChange`; keep `open` in sync
   there. Cancel closes it the same way. Return in the last field submits (`onSubmit`). To ask before discarding edits,
   set the `closeOn*` flags to `false` and handle `onCancel`.

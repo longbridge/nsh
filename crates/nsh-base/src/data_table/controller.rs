@@ -35,7 +35,7 @@ const MAX_WIDTH: f32 = 1200.0;
 pub(crate) const SORT_WIDTH: f32 = 20.0;
 /// Rows around the view that fitting a column measures, at most.
 const FIT_ROWS: usize = 500;
-/// Rows copied from a selected column, at most.
+/// Rows copied from a column or a rectangular range, at most.
 const COPY_ROWS: usize = 100_000;
 /// A drag of a title moves its column once the pointer is this far from
 /// where it went down.
@@ -137,6 +137,11 @@ pub(crate) struct Dt {
     pub(crate) rows_width: Signal<Option<Points>>,
     pub(crate) hover: Signal<Option<usize>>,
     pub(crate) focused: Signal<bool>,
+    /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
+    /// they are left unbound and move the focus out of the table.
+    pub(crate) tab_edges: Signal<(bool, bool)>,
+    /// The hit layer: the view that holds the platform focus.
+    pub(crate) hit: ElementRef,
     pub(crate) column_drag: Signal<Option<MoveDrag>>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
@@ -271,6 +276,8 @@ impl Dt {
             rows_width: signal(None),
             hover: signal(None),
             focused: signal(false),
+            tab_edges: signal((true, true)),
+            hit: element_ref(),
             column_drag: signal(None),
             vscroll: element_ref(),
             hscroll: element_ref(),
@@ -864,6 +871,7 @@ impl Dt {
         };
         if changed {
             self.bump_data();
+            self.update_tab_edges();
             if report {
                 self.cx
                     .emit(DataTableEvent::SelectionChange(to_public(next)));
@@ -923,54 +931,116 @@ impl Dt {
         ((g.y.viewport / g.row_height as f64).floor() as usize).max(1)
     }
 
+    /// What the keys move the selection with, given the selectable columns.
+    fn nav<'a>(&self, columns: &'a [usize]) -> Nav<'a> {
+        Nav {
+            selectable: untracked(|| self.selectable_kinds()),
+            rows: self.row_count(),
+            columns,
+            page: self.page_rows(),
+            wrap: self.props.loop_selection.get_untracked(),
+        }
+    }
+
     /// Moves the selection by a key.
     fn key_move(&self, movement: Move) {
         let columns = self.selectable_columns();
-        let nav = Nav {
-            selectable: untracked(|| self.selectable_kinds()),
-            rows: self.row_count(),
-            columns: &columns,
-            page: self.page_rows(),
-            wrap: self.props.loop_selection.get_untracked(),
-        };
         let from = self.st.borrow().selection;
-        if let Some(next) = nav.step(from, movement) {
+        if let Some(next) = self.nav(&columns).step(from, movement) {
             self.set_selection(next, true);
             self.reveal_selection();
         }
     }
 
-    /// The row Enter / Return activates: the selection's row, when it has
-    /// one (`onRowActivate`). A selected column has no row, so the key does
-    /// nothing.
+    /// Tab (`forward`) or Shift+Tab: the next or previous cell.
+    fn tab_move(&self, forward: bool) {
+        let columns = self.selectable_columns();
+        let from = self.st.borrow().selection;
+        if let Some(next) = self.nav(&columns).tab(from, forward) {
+            self.set_selection(next, true);
+            self.reveal_selection();
+        }
+    }
+
+    /// Recomputes `tab_edges` for the current selection.
+    pub(crate) fn update_tab_edges(&self) {
+        let columns = self.selectable_columns();
+        let from = self.st.borrow().selection;
+        let nav = self.nav(&columns);
+        let edges = (
+            nav.tab(from, true).is_none(),
+            nav.tab(from, false).is_none(),
+        );
+        if self.tab_edges.get_untracked() != edges {
+            self.tab_edges.set(edges);
+        }
+    }
+
+    /// Enter / Return: activates the selection's row, when it has one
+    /// (`onRowActivate`), or sorts a selected sortable column, as a press on
+    /// its sort button does.
     fn activate_row(&self) {
-        let row = self.st.borrow().selection.row();
-        if let Some(row) = row {
+        let sel = self.st.borrow().selection;
+        if let Some(row) = sel.row() {
             self.cx.emit(DataTableEvent::RowActivate(row as u32));
+        } else {
+            self.sort_selected_column();
+        }
+    }
+
+    /// Sorts the selected column, when a whole column is selected and it is
+    /// sortable.
+    fn sort_selected_column(&self) {
+        let def = match self.st.borrow().selection {
+            Selection::Column(def) => def,
+            _ => return,
+        };
+        let sortable = self.st.borrow().defs.get(def).is_some_and(|c| c.sortable);
+        if sortable {
+            self.sort_next(def);
         }
     }
 
     fn bind_keys(&self) {
         let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
-        // a spreadsheet's does; Escape (with nothing selected) gives up the
-        // keyboard, and Tab then moves the focus on.
+        // a spreadsheet's does (along the row, then on to the next), when
+        // cells select; past the last cell, before the first, and when cells
+        // do not select it is not bound and moves the focus out of the table
+        // (WAI-ARIA's grid: the arrows move inside, Tab moves out). Escape
+        // (with nothing selected) gives up the keyboard and the focus.
         effect(move || {
             if !dt.focused.get() {
                 return;
             }
+            let _ = dt.props.cell_selectable.get();
+            untracked(|| dt.update_tab_edges());
+            let (tab_end, tab_start) = dt.tab_edges.get();
             let moves = [
                 ("up", Move::Up, true),
                 ("down", Move::Down, true),
                 ("left", Move::Left, true),
                 ("right", Move::Right, true),
-                ("shift+tab", Move::Left, false),
-                ("tab", Move::Right, false),
                 ("pageup", Move::PageUp, true),
                 ("pagedown", Move::PageDown, true),
                 ("home", Move::First, true),
                 ("end", Move::Last, true),
             ];
+            for (keys, forward, edge) in [("tab", true, tab_end), ("shift+tab", false, tab_start)] {
+                if edge {
+                    continue;
+                }
+                let dt = dt.clone();
+                on_key_with(
+                    keys,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                    move |_| dt.tab_move(forward),
+                );
+            }
             for (keys, movement, repeat) in moves {
                 let dt = dt.clone();
                 on_key_with(
@@ -984,11 +1054,13 @@ impl Dt {
                 );
             }
             // Escape clears the selection, and with nothing selected gives
-            // up the keyboard.
+            // up the keyboard and the platform focus, so what follows the
+            // focus (`focus-within:` styles) agrees with what the keys do.
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
                     esc.set_focus(false);
+                    esc.hit.blur();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }
@@ -1016,6 +1088,18 @@ impl Dt {
                     ..Default::default()
                 },
                 move |_| activate.activate_row(),
+            );
+            // Space sorts a selected column, as Enter / Return does.
+            let sort = dt.clone();
+            on_key_with(
+                "space",
+                KeyOptions {
+                    when: When::NotEditing,
+                    repeat: false,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| sort.sort_selected_column(),
             );
         });
     }
@@ -2027,20 +2111,52 @@ impl Dt {
         DataTableDump { headers, rows }
     }
 
-    /// The text of the selection: a row's cells with tabs, a column's with
-    /// line breaks, a cell's.
+    /// The rectangle's fields in display order, including rows outside the viewport.
+    fn range_text(&self, range: DataTableCellRange) -> Option<String> {
+        if range.start == range.end {
+            let mut text = String::new();
+            self.write_cell(
+                range.start.row as usize,
+                range.start.column as usize,
+                &mut text,
+            );
+            return Some(text);
+        }
+        let columns = untracked(|| self.range_columns(range))?;
+        let start = self.props.data_start.get_untracked();
+        let st = self.st.borrow();
+        let columns = &st.columns.order()[columns];
+        let mut text = String::new();
+        self.props.data.with_untracked(|data| {
+            for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
+                if i > 0 {
+                    text.push('\n');
+                }
+                let at = row.checked_sub(start);
+                for (j, &def) in columns.iter().enumerate() {
+                    if j > 0 {
+                        text.push('\t');
+                    }
+                    if let Some(at) = at {
+                        data.cell(at as usize, &st.defs[def].key, def)
+                            .write_tsv(&mut text);
+                    }
+                }
+            }
+        });
+        Some(text)
+    }
+
+    /// The text of the selection, with tabs between columns and line breaks between rows.
     pub(crate) fn selection_text(&self) -> Option<String> {
         let sel = self.st.borrow().selection;
-        let order: Vec<usize> = self.st.borrow().columns.order().to_vec();
         let mut text = String::new();
         match sel {
             Selection::None => return None,
             Selection::Cell(row, def) => self.write_cell(row, def, &mut text),
-            Selection::Range(range) => {
-                let active = range.active_cell();
-                self.write_cell(active.row as usize, active.column as usize, &mut text);
-            }
+            Selection::Range(range) => return self.range_text(range),
             Selection::Row(row) => {
+                let order = self.st.borrow().columns.order().to_vec();
                 for (i, &def) in order.iter().enumerate() {
                     if i > 0 {
                         text.push('\t');

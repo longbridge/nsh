@@ -1432,7 +1432,7 @@ fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
 }
 
 fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
-    if !view.is_visible() || !view.can_target() {
+    if !takes_pointer(view.upcast_ref()) {
         return None;
     }
     let (pe, in_slop, children) = {
@@ -1467,7 +1467,7 @@ fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
         let mut child = view.last_child();
         while let Some(widget) = child {
             child = widget.prev_sibling();
-            if !widget.is_visible() || !widget.can_target() {
+            if !takes_pointer(&widget) {
                 continue;
             }
             let Some(cp) = view.compute_point(&widget, &p) else {
@@ -1491,6 +1491,16 @@ fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
         }
     }
     own()
+}
+
+/// Whether `widget` can be under the pointer: shown and targetable. A
+/// widget GTK keeps but does not draw (`child-visible` off: a stack's
+/// screens under its top, a page's header items it does not show, a hosted
+/// widget with no size) is not: GTK's own picking skips it, and taking a
+/// press on it would hand the press to a page that is not on screen (its
+/// `windowDrag` swallowing a click meant for the field shown there).
+fn takes_pointer(widget: &gtk::Widget) -> bool {
+    widget.is_visible() && widget.is_child_visible() && widget.can_target()
 }
 
 fn hit(view: &NshView, native: Option<gtk::Widget>) -> Hit {
@@ -1518,7 +1528,7 @@ fn rects_in(
     mut limit: Option<graphene::Rect>,
     out: &mut Vec<graphene::Rect>,
 ) {
-    if !view.is_visible() || !view.can_target() {
+    if !takes_pointer(view.upcast_ref()) {
         return;
     }
     let Some(to_root) = view.compute_transform(root) else {
@@ -1604,8 +1614,7 @@ fn rects_in(
             Some(child) => rects_in(child, root, limit, out),
             // A hosted native widget.
             None => {
-                if widget.is_visible()
-                    && widget.can_target()
+                if takes_pointer(&widget)
                     && let Some(b) = widget.compute_bounds(root)
                     && let Some(r) = within(b, limit)
                 {
@@ -1796,6 +1805,8 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         })
     {
         crate::text_input::blur_in(event_root(surface).upcast_ref());
+    } else if !native {
+        crate::text_input::flush_in(event_root(surface).upcast_ref());
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
@@ -3548,6 +3559,64 @@ mod tests {
                  area; not outside a box-only view, on a hidden or a none view \
                  or the container"
             );
+        });
+    }
+
+    /// A view GTK keeps but does not draw (`child-visible` off, as the
+    /// navigation leaves a stack's screens under its top and the header
+    /// items a page does not show) takes no press: the view shown under it
+    /// does. Picking it made a hidden page's `windowDrag` area swallow
+    /// clicks meant for a field on the page shown (a click lost after page switches on GNOME).
+    #[test]
+    fn a_view_gtk_does_not_draw_takes_no_press() {
+        use nsh_core::MountItem;
+
+        use crate::gtk_test::{apply, frame, run, show, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mut items = Vec::new();
+            // The page shown (2), and a page over it that the navigation
+            // hid (4) with a drag area (6) where the shown page has its
+            // content.
+            for (id, parent, (x, y, w, h)) in [
+                (2, ROOT_ID, (0.0, 0.0, 200.0, 200.0)),
+                (4, ROOT_ID, (0.0, 0.0, 200.0, 200.0)),
+                (6, 4, (0.0, 0.0, 200.0, 100.0)),
+            ] {
+                items.push(MountItem::Create {
+                    id,
+                    kind: ViewKind::View,
+                });
+                items.push(MountItem::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                });
+                items.push(MountItem::Frame {
+                    id,
+                    frame: frame(x, y, w, h),
+                });
+            }
+            apply(&surface, &items);
+            let v = |id| view(&surface, id);
+            v(6).state_mut().props.window_drag = Some(true);
+            let window = show(&surface);
+            assert!(wait_until(|| v(6).is_mapped() && v(6).width() > 0));
+            let root = surface.root.clone();
+            let shown = pick(&root, 50.0, 50.0).map(|hit| hit.view);
+            let dragged = window_drag(&surface, 50.0, 50.0);
+            // Hidden as `navigation::hide` does.
+            v(4).set_child_visible(false);
+            let hidden = pick(&root, 50.0, 50.0).map(|hit| hit.view);
+            let dragged_hidden = window_drag(&surface, 50.0, 50.0);
+            let rects_hidden = pointer_rects(&root).len();
+            window.destroy();
+            assert_eq!(shown, Some(v(6)), "while shown, the drag area takes it");
+            assert!(dragged);
+            assert_eq!(hidden, Some(v(2)), "hidden, the page under it does");
+            assert!(!dragged_hidden, "and the press is not a window drag");
+            assert_eq!(rects_hidden, 1, "only the shown page takes the pointer");
         });
     }
 }

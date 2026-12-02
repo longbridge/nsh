@@ -4,6 +4,74 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
+against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
+every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of
+every block moves, a table's cells and their paragraphs included, so a scroll that mounted a few tables recomputed it
+for each of their cells. It now follows `doc_frames_rev`, which only top-level blocks' frames move.
+`examples/bench/RichEditorWideTables.tsx` (130 sections, about 1,200 blocks) on the web, headless Chrome, 40 wheel
+steps of 1,500 pt 16 ms apart, the web profile without stripping, three runs each:
+
+| Tables | Before: long tasks (total) | Before: frame gap p95 | After: long tasks (total) | After: frame gap p95 |
+|---|---:|---:|---:|---:|
+| `fullWidth` | 19–28 (1,159–1,664 ms) | 68–71 ms | 9–12 (526–711 ms) | 59–62 ms |
+| not `fullWidth` | 5–7 (321–441 ms) | 55–57 ms | 4–5 (241–314 ms) | 50–51 ms |
+
+Screenshots after the scroll settles, at five offsets with and without `fullWidth`, are identical before and after.
+On macOS (`nsh test --target macos --fps`, debug, scrolling the bench by 3,000 pt for 6 s, before and after
+alternated three times each), the js time of a commit that mounts new blocks went from 25–43 ms to 9–13 ms; the
+core's time per commit (21–54 ms) and the main thread's frames did not change. `examples/bench/jank/jank.py`, which
+has no RichEditor, measured the same before and after (startup 668–681 ms, scroll frame p95 4.1–4.6 ms).
+The first commit (`echo 'await app.wait(100)' | nsh test examples/bench/RichEditorWideTables.tsx --trace`, debug,
+three runs each): 201–225 ms (list js 52–57 ms) before, 158–189 ms (list js 19–21 ms) after, both 15,369 mount items
+and 975 nodes. `a_long_document_is_as_high_before_it_scrolls_as_after` keeps the window following the top-level
+frames as they are first measured, and `a_long_document_of_tables_mounts_the_blocks_scrolled_to` keeps it following
+the scroll.
+
+Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
+macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
+again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated
+and rewatched the overlay and hint listener lists. The tree, kind, configuration, hint and visibility changes those
+states are built from now only set two O(1) flags; inserting, moving or releasing a large subtree never scans that
+subtree once per node. A commit that raised a flag runs one pass over the overlays: depths are precomputed once,
+the stable ordering puts outer overlays before inner ones, and the listener lists are rebuilt only when their inputs
+changed. Commits that raised neither flag skip both passes in O(1), and a count of shown overlays skips the placement
+pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200
+commits that change nothing, tooltips twelve views deep):
+
+| Tooltips | Desktop before | Desktop after | Phone before | Phone after |
+|---:|---:|---:|---:|---:|
+| 250 | 13.191 µs | 0.239 µs | 11.726 µs | 0.241 µs |
+| 1,000 | 64.911 µs | 1.721 µs | 53.469 µs | 1.731 µs |
+| 2,000 | 141.652 µs | 4.032 µs | 129.513 µs | 3.896 µs |
+| 4,000 | 308.486 µs | 8.330 µs | 283.148 µs | 8.577 µs |
+
+`bench_overlay_tree_mount_and_move` (`core/tests.rs`, release, the best of five; one unrelated tooltip, rows six
+views deep, the move one commit reinserting every row under another parent):
+
+| Rows | Mount before | Mount after | Move before | Move after |
+|---:|---:|---:|---:|---:|
+| 2,000 | 8.382 ms | 8.432 ms | 1.221 ms | 1.290 ms |
+| 4,000 | 15.653 ms | 15.924 ms | 3.468 ms | 3.400 ms |
+
+`a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
+`hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
+
+Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
+release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
+with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-
+aligned fragments of at most 128 rows and about 8 KB, each with the same header and delimiter and still by
+markdown-rs. Completed rows are reused while the table streams; anything outside the strict shape falls back to
+the general parser. In `cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture
+--test-threads=1`, `one table, 20,000 rows` read in parts without a plugin went from 9918.5 ms to 157.4 ms
+(one parse was 9915.0 ms before and 10431.2 ms after, the same work within load noise). With a plugin the table
+still reads from its start, 9904.0 → 10611.7 ms, because plugins are shown the whole source and positions in it.
+Sections, typical replies, the list and the code block stayed within their run-to-run spread. In three repeats
+of `cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-row table's kept parse was 54.5 / 0.127, 51.8 / 0.125 and 54.8 / 0.154 ms total over the stream / average of
+the last ten updates (57.8 / 0.170 before); kept parse and both memos were 56.8 / 0.134, 54.1 / 0.131 and
+57.1 / 0.161 ms (60.3 / 0.182 before).
+
 Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 9 7950X, release, against
 `0a68d7456`): a Rust element's static styles lower once into the rules the core keeps by those styles
 (`Components::lowered`), but a style's hash took the value of only 9 of the 65 kinds (`PropertyValue::hash`): not
@@ -635,6 +703,20 @@ commits with the same ops, mount items and nodes in each (56 down to 1 items, 37
 most), and every mount item of every step is the same; the presses' commits average
 1796 → 1101 µs.
 
+Streaming GFM table rows in OpenBitFun FlowChat (M4 Max, 60 Hz macOS window, 1440 × 900).
+The same release build of the 0.7.2 host ran the shared UI with a mock backend before and after the
+row cache. The transcript starts with two columns, then receives 110 rows at 45 ms intervals with
+stream smoothing enabled. Ranges are the final four one-second FPS samples during delivery.
+
+| Initial rows | FPS before | FPS after | Mean core time per commit before | After |
+|---|---:|---:|---:|---:|
+| 400 | 45–57 | 59–60 | 7.67–9.02 ms | 1.55–2.28 ms |
+| 800 | 22–26 | 59 | 21.56–22.00 ms | 2.61–2.76 ms |
+
+A separate `nsh test --target macos --release --trace --fps` run of the 800-row case recorded a
+median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
+contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
@@ -725,8 +807,9 @@ text repeated. ms, one parse / in parts:
 A plugin costs about nothing next to the parse; until plugins were read in parts, a text read
 with one took the one-parse column. A text up to twice the part's size, and one read whole
 (definitions, plugins that turn a construct on or off, containers, MDX), is parsed once as before.
-A text the boundary cannot cross costs what one parse does: the table, list and code block are
-within noise. The table's own parse still grows with the square of its rows, inside `markdown-rs`.
+A text the boundary cannot cross costs what one parse does: the list and code block are within noise.
+Before strict pipe tables were read in row fragments (above), the table was too: its own parse grew with the
+square of its rows, inside `markdown-rs`.
 
 Terminal `TextView` tables (2026-11-08, Linux x86_64, debug hosts,
 `nsh test <entry> --target tui --trace`, against `71aeb06a`, seven alternating runs per version, medians):
@@ -1135,6 +1218,16 @@ scroll's p95 frame cost at about 10 ms and failed the 8.3 ms budget, against 2.2
 Not covered yet: the Rust app's startup (the #3365 probe, a Rust app whose window content is in the commit that
 opens it, timed 783 ms median after the fix against 962 ms before it on the same host, debug), and p99: the monitor's
 line gives each second's p50 / p95 / max, so the worst p95 and the max stand in for it.
+
+## Settled TextView lists in scrolling replies
+
+On macOS arm64, a 60 Hz release host scrolled into a completed reply with 350 formatted
+list items in an 80-turn transcript. With identical upward wheel input, two runs of each
+mode in the same binary gave peak frame processing of 34.3 / 36.7 ms with eager items
+and 5.5 / 4.0 ms with the runs deferred (now the default for settled lists of 96 items or more). Returning to the tail was measured separately.
+A 640 × 480 headless `nsh test --trace` of 350 numbered items reduced first-commit mount
+items from 5,979 to 910 and nodes from 1,757 to 237. The renderer and its selection
+behavior are described in [TextView](text-view.md).
 
 ## Views made over frames (all platforms)
 
@@ -1776,7 +1869,8 @@ either way; paint and frame times are what it resolves.
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,
-`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`) and `memory.py` (smaps by file):
+`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`), `android_perf.py` (per-page
+`gfxinfo` frames, `am start -W` and `meminfo` of the packaged gallery on an Android device) and `memory.py` (smaps by file):
 
 - `startup --runs 10`: one new process per run; `window_ms` is when the compositor maps a window of the process tree
   (Hyprland), never a test handshake. First presented frame and interactive are `null`: nothing outside the app

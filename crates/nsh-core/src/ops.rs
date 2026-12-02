@@ -243,8 +243,8 @@ events! {
     FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
-    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChangeText` of the committed text).",
-    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pageX`, `pageY`; raised by the core).",
+    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
+    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pagePosition`, in the root view; raised by the core).",
     Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core).",
     Position = "onPosition": "The core placed an overlay (payload: `placement`, the side it went on, `x`, `y`, `width`, `height` in the root view, `availableWidth`, `availableHeight`: the room on that side).",
     Host = "onHost": "The embedding host answered a [`Command::HostCall`] or sent an event to `host`'s listeners (`nsh`) (root only; payload: [`EventPayload::Json`], `{ type: \"reply\", id, ok, value?, error? }` or `{ type: \"event\", event, payload }`).",
@@ -2330,6 +2330,14 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// elsewhere): the opaque background in the window's color under the
+    /// page's content, which hides the page below it. Off, the page has no
+    /// background but its own, so what is under the stack (a window's glass
+    /// or backdrop material) shows through it, and so does the page below
+    /// while a transition runs.
+    #[prop(js = "contentBackground", default = true, on = SCREEN)]
+    ContentBackground(bool),
     /// `headerLargeTitle` (iOS: the system header; ignored elsewhere): a
     /// large title; the content scrolls under the header.
     #[prop(js = "headerLargeTitle", on = SCREEN)]
@@ -2620,6 +2628,12 @@ pub enum ModalProp {
     /// natively (default true); either way it calls `onCancel`.
     #[prop(js = "closeOnSwipe", default = true, on = MODAL)]
     CloseOnSwipe(bool),
+    /// `autoFocus`: opening it gives the keyboard focus to its first
+    /// control (default true; desktops and the web). With `false` no
+    /// control in it has the focus until Tab moves it in; Tab still goes
+    /// round inside it, and closing gives the focus back as before.
+    #[prop(js = "autoFocus", default = true, on = MODAL, shared)]
+    AutoFocus(bool),
     /// `detents`: the heights an iOS sheet (`presentation` `"pageSheet"` /
     /// `"formSheet"`) rests at (none by default: the system's full height).
     /// The user drags it between them, the system way; past the smallest
@@ -2986,7 +3000,7 @@ pub enum Command {
     SetStatusBar(StatusBarSetting),
     /// Show an alert or action sheet (on the root); the answer comes back
     /// as [`EventKind::Dialog`].
-    Dialog(Box<Dialog>),
+    Dialog(Box<AlertDialogRequest>),
     /// Close the dialog [`Command::Dialog`] showed with this id (on the
     /// root), as if dismissed, without reporting an answer: the app no
     /// longer wants one, and the core has already answered it.
@@ -3486,7 +3500,7 @@ pub struct DialogButton {
 
 /// An alert, or with `sheet` an action sheet.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Dialog {
+pub struct AlertDialogRequest {
     /// Echoed in the answer.
     pub id: u32,
     /// Title.
@@ -3632,6 +3646,12 @@ pub enum Prop {
     /// the box, in points, the shader draws and its pictures reach.
     #[prop(js = "maxSampleOffset", on = EFFECT | TRANSITION)]
     MaxSampleOffset(Points),
+    /// `renderScale` (`<Shader>`): the fraction of the device's pixels per
+    /// point its frames are rendered at (above 0, at most 1; 1 by default),
+    /// stretched over the box. Layout, presses and the children are as
+    /// they are.
+    #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
+    ShaderRenderScale(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]
@@ -3826,7 +3846,7 @@ pub enum Prop {
     #[prop(js = "pasteMaxSize", on = INPUT)]
     PasteMaxSize(Option<u64>),
     /// `autoFocus`: focused when it appears.
-    #[prop(js = "autoFocus", on = INPUT)]
+    #[prop(js = "autoFocus", on = INPUT, shared)]
     AutoFocus(bool),
     /// `selectTextOnFocus`: the whole text is selected when the input takes
     /// the focus (a click, Tab, `focus()`, `autoFocus`). Decided natively as

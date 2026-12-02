@@ -104,6 +104,11 @@ pub(crate) struct AppWindow {
     prepared_size: Cell<Option<(u32, u32)>>,
     /// A `WM_PAINT` is asked for.
     invalid: Cell<bool>,
+    /// A frame is being drawn ([`paint`]).
+    painting: Cell<bool>,
+    /// A release arrived while a frame was being drawn and will run once the
+    /// frame exits if the window is still hidden or minimized.
+    pending_release: Cell<bool>,
     /// What changed since its last frame: the next frame draws only that.
     damage: crate::surface::Damage,
     /// It was sized and placed as the app opened it ([`place`]): until
@@ -413,6 +418,8 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         scale: Cell::new(1.0),
         prepared_size: Cell::new(None),
         invalid: Cell::new(false),
+        painting: Cell::new(false),
+        pending_release: Cell::new(false),
         damage: Default::default(),
         positioned: Cell::new(false),
         reported: Cell::new(None),
@@ -616,9 +623,83 @@ pub(crate) fn invalidate_area(
 
 /// Asks for a `WM_PAINT` of `window`, which draws what changed.
 fn request_paint(window: &AppWindow) {
+    if !crate::window::is_paintable(window.hwnd) {
+        return;
+    }
     if !window.invalid.replace(true) {
         crate::window::invalidate(window.hwnd);
     }
+}
+
+/// True when any app window of `surface` is visible and not minimized.
+pub(crate) fn any_paintable(surface: &Surface) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.iter().any(|w| crate::window::is_paintable(w.hwnd)))
+}
+
+/// True when any app window of `surface` is currently mid-frame.
+pub(crate) fn any_painting(surface: &Surface) -> bool {
+    surface
+        .windows
+        .try_borrow()
+        .is_ok_and(|windows| windows.iter().any(|w| w.painting.get()))
+}
+
+/// Releases swap chains of opened app windows that are currently hidden or
+/// minimized, and schedules a repaint for opened paintable windows whose swap
+/// chain was dropped while hidden.
+pub(crate) fn sync_visibility(surface: &Surface) {
+    let Ok(windows) = surface.windows.try_borrow() else {
+        return;
+    };
+    let mut to_release = Vec::new();
+    let mut to_invalidate = Vec::new();
+    for w in windows.iter() {
+        if !w.opened.get() {
+            continue;
+        }
+        let paintable = crate::window::is_paintable(w.hwnd);
+        let may_have_swap = w.painting.get() || w.swap.try_borrow().map_or(true, |s| s.is_some());
+        if !paintable && may_have_swap {
+            to_release.push(w.clone());
+        } else if paintable && !may_have_swap {
+            to_invalidate.push(w.clone());
+        }
+    }
+    drop(windows);
+    for window in to_release {
+        release_surface(&window);
+    }
+    for window in to_invalidate {
+        invalidate(&window);
+    }
+}
+
+/// Drops `window`'s swap chain and detaches its composition surfaces while it
+/// is hidden or minimized. Defers transactionally when a frame currently owns
+/// the swap chain.
+fn release_surface(window: &AppWindow) {
+    if window.painting.get() {
+        window.pending_release.set(true);
+        return;
+    }
+    let Ok(mut swap) = window.swap.try_borrow_mut() else {
+        window.pending_release.set(true);
+        return;
+    };
+    swap.take();
+    drop(swap);
+    if let Some(c) = window.composition.as_ref() {
+        c.release_surfaces();
+    }
+    if let Some(web) = window.web.borrow().upgrade() {
+        web.release_surfaces();
+    }
+    window.prepared_size.set(None);
+    window.damage.whole();
+    window.invalid.set(false);
 }
 
 /// Asks for every window of the app's own to be drawn again (the theme
@@ -762,29 +843,49 @@ pub(crate) fn prepare_resize(surface: &Rc<Surface>, id: NodeId, rect: RECT) {
     }
 }
 
+struct PaintingGuard<'a>(&'a Cell<bool>);
+
+impl Drop for PaintingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 /// Draws `window` (`WM_PAINT`, and at once when resized).
 fn paint(surface: &Rc<Surface>, window: &AppWindow) {
+    if window.painting.get() {
+        return;
+    }
     window.invalid.set(false);
-    let web = window.web.borrow().upgrade();
-    // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
-    // `invalid` stays set (no second `WM_PAINT` meanwhile).
-    let deferred = crate::render::window_frame(
-        surface,
-        crate::render::WindowFrame {
-            root: &window.view,
-            hwnd: window.hwnd,
-            base: window.composition.as_deref(),
-            composition: web.as_deref(),
-            swap: &mut window.swap.borrow_mut(),
-            target_scale: &window.target_scale,
-            size: window.pixels.get(),
-            scale: window.scale.get(),
-            placed: &window.placed,
-            composed: &window.composed,
-            damage: &window.damage,
-        },
-    );
-    if deferred {
+    let deferred = {
+        window.painting.set(true);
+        let _guard = PaintingGuard(&window.painting);
+        let web = window.web.borrow().upgrade();
+        // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
+        // `invalid` stays set (no second `WM_PAINT` meanwhile).
+        crate::render::window_frame(
+            surface,
+            crate::render::WindowFrame {
+                root: &window.view,
+                hwnd: window.hwnd,
+                base: window.composition.as_deref(),
+                composition: web.as_deref(),
+                swap: &mut window.swap.borrow_mut(),
+                target_scale: &window.target_scale,
+                size: window.pixels.get(),
+                scale: window.scale.get(),
+                placed: &window.placed,
+                composed: &window.composed,
+                damage: &window.damage,
+            },
+        )
+    };
+    if window.pending_release.replace(false) && !crate::window::is_paintable(window.hwnd) {
+        release_surface(window);
+        surface.visibility_changed();
+        return;
+    }
+    if deferred && crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
         window.invalid.set(true);
     }
 }
@@ -957,6 +1058,18 @@ pub(crate) fn title_bar_changed(surface: &Surface, id: NodeId, area: Edges<Point
     }
 }
 
+/// The content view of the app's first top-level `<Window>`, if it opened
+/// one.
+#[cfg(feature = "dev")]
+pub(crate) fn main_content(surface: &Surface) -> Option<NshView> {
+    let windows = surface.windows.borrow();
+    windows
+        .iter()
+        .filter(|w| w.owner.is_none())
+        .min_by_key(|w| w.id)
+        .map(|w| w.view.clone())
+}
+
 /// What window `id` is now, as the app reads it (the test agent).
 #[cfg(feature = "dev")]
 pub(crate) fn state(surface: &Surface, id: NodeId) -> Option<WindowState> {
@@ -982,7 +1095,9 @@ pub(crate) fn handle(
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: paired Begin / EndPaint on this window.
             unsafe { BeginPaint(hwnd, &mut ps) };
-            if let Some(window) = &window {
+            if let Some(window) = &window
+                && crate::window::is_paintable(hwnd)
+            {
                 paint(surface, window);
             }
             // SAFETY: as above.
@@ -994,7 +1109,9 @@ pub(crate) fn handle(
             // again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { windows::Win32::Graphics::Gdi::ValidateRect(Some(hwnd), None) };
-            if let Some(window) = &window {
+            if let Some(window) = &window
+                && crate::window::is_paintable(hwnd)
+            {
                 paint(surface, window);
             }
             Some(Some(LRESULT(0)))
@@ -1016,19 +1133,31 @@ pub(crate) fn handle(
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
             if let Some(window) = &window {
+                let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+                let paintable = !minimized && crate::window::is_paintable(hwnd);
                 let pixels = client_pixels(hwnd);
-                if window.prepared_size.take() == Some(pixels)
+                if paintable
+                    && window.prepared_size.take() == Some(pixels)
                     && window.scale.get() == crate::window::dpi(hwnd) as f32 / 96.0
                 {
+                    surface.visibility_changed();
                     return Some(Some(LRESULT(0)));
                 }
                 // What DWM shows past the last frame meanwhile, as the main
                 // window's.
-                fill_background(surface, id, hwnd);
+                if paintable {
+                    fill_background(surface, id, hwnd);
+                }
                 resize_to(surface, window, pixels);
-                // Drawn now, so that it never shows stretched or stale
-                // pixels while it is resized.
-                paint(surface, window);
+                if minimized {
+                    release_surface(window);
+                    surface.visibility_changed();
+                } else if paintable {
+                    // Drawn now, so that it never shows stretched or stale
+                    // pixels while it is resized or restored from minimize.
+                    paint(surface, window);
+                    surface.visibility_changed();
+                }
             }
             Some(Some(LRESULT(0)))
         }
@@ -1192,7 +1321,7 @@ fn destroy(surface: &Surface, window: &AppWindow) {
     crate::native::window_closing(surface, window.hwnd);
     window.placed.borrow_mut().clear();
     window.composed.borrow_mut().clear();
-    window.swap.borrow_mut().take();
+    release_surface(window);
     crate::file_drop::window_closing(surface, window.hwnd);
     crate::box_none::forget(window.hwnd);
     // SAFETY: plain calls on a window of this thread, if it is still there
@@ -1253,6 +1382,8 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
             damage: Default::default(),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -1336,6 +1467,8 @@ mod tests {
                 scale: Cell::new(1.0),
                 prepared_size: Cell::new(None),
                 invalid: Cell::new(false),
+                painting: Cell::new(false),
+                pending_release: Cell::new(false),
                 damage: Default::default(),
                 positioned: Cell::new(true),
                 reported: Cell::new(None),
@@ -1557,6 +1690,8 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
             damage: Default::default(),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -1610,6 +1745,8 @@ mod tests {
             scale: Cell::new(1.0),
             prepared_size: Cell::new(None),
             invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
             damage: Default::default(),
             positioned: Cell::new(true),
             reported: Cell::new(None),
@@ -2231,5 +2368,125 @@ mod tests {
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
         assert!(scrolled, "End found no scroll view in the window");
+    }
+
+    /// Minimizing an `AppWindow` releases its swap chain on `WM_SIZE(SIZE_MINIMIZED)`,
+    /// and restoring via `ShowWindow(SW_RESTORE)` synchronously recreates the swap
+    /// chain and presents a frame inside `WM_SIZE(SIZE_RESTORED)` before any
+    /// asynchronous `WM_PAINT` is pumped.
+    #[test]
+    fn minimized_app_window_releases_swap_and_restores_synchronously_in_wm_size() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_MINIMIZE, SW_RESTORE,
+            SW_SHOWNOACTIVATE, TranslateMessage,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let pump = || {
+            let mut msg = MSG::default();
+            // SAFETY: pumps this thread's test messages.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let id: NodeId = 41;
+        let view = NshView::new(id, ViewKind::Modal);
+        let attributes = WindowAttributes::default();
+        let hwnd = crate::window::create_app_window(
+            surface,
+            id,
+            WindowKind::Normal,
+            &attributes,
+            None,
+            false,
+        )
+        .unwrap();
+        let window = Rc::new(AppWindow {
+            id,
+            hwnd,
+            view,
+            owner: None,
+            modal: false,
+            composition: None,
+            web: RefCell::default(),
+            placed: RefCell::default(),
+            composed: RefCell::default(),
+            swap: RefCell::new(None),
+            target_scale: Cell::new(0.0),
+            pixels: Cell::new((320, 240)),
+            scale: Cell::new(1.0),
+            prepared_size: Cell::new(None),
+            invalid: Cell::new(false),
+            painting: Cell::new(false),
+            pending_release: Cell::new(false),
+            damage: Default::default(),
+            positioned: Cell::new(true),
+            reported: Cell::new(None),
+            opened: Cell::new(true),
+            closed: Cell::new(false),
+            hidden: Cell::new(false),
+            state: Cell::new(None),
+        });
+        surface.windows.borrow_mut().push(window.clone());
+
+        // SAFETY: show and position the test window on screen without activation.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                120,
+                120,
+                320,
+                240,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        paint(surface, &window);
+        assert!(
+            window.swap.borrow().is_some(),
+            "visible app window must allocate its swap chain"
+        );
+
+        // Minimize -> `WM_SIZE(SIZE_MINIMIZED)` releases the swap chain.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        pump();
+        assert!(
+            window.swap.borrow().is_none(),
+            "minimizing app window must release its swap chain"
+        );
+
+        // Restore via `SW_RESTORE` (dispatches `WM_SIZE(SIZE_RESTORED)`
+        // synchronously, without sending `WM_SHOWWINDOW`). Check BEFORE
+        // pumping `WM_PAINT` that the swap chain is already recreated and has
+        // presented a frame.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        assert!(
+            window
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame()),
+            "SW_RESTORE must recreate swap chain and present synchronously inside WM_SIZE before WM_PAINT"
+        );
+
+        close_all(surface);
+        // SAFETY: the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

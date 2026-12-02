@@ -499,7 +499,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     let window_rv = rv.clone();
     let window = computed(move || {
         window_rv.doc_rev.get();
-        window_rv.layout_rev.get();
+        window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
         let tree = window_rv.tree.borrow();
         let items = tree
@@ -1124,6 +1124,7 @@ fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
     rv.decorations
         .borrow()
         .iter()
+        .flat_map(|set| set.find(Some(pos), Some(pos)))
         .filter(|d| d.from == pos && d.to == end)
         .filter_map(|d| match &d.kind {
             DecorationKind::Node { attrs } => class_of(attrs),
@@ -2243,6 +2244,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     let moved = rv.clone();
     let text = rv.clone();
     let value = rv.sink_value;
+    let doc_text = Rc::new(RefCell::new(DocText::default()));
     input()
         .element_ref(&rv.input)
         .absolute()
@@ -2273,8 +2275,9 @@ fn sink(rv: Rv) -> impl IntoElement {
         .role(AccessibilityRole::Textbox)
         .accessibility_value(move || {
             text.doc_rev.get();
+            let doc = text.session.state().doc().clone();
             Some(AccessibilityValue {
-                text: Some(text.session.state().doc().text_content().into()),
+                text: Some(doc_text.borrow_mut().of(&doc)),
                 ..Default::default()
             })
         })
@@ -2332,8 +2335,11 @@ impl Rv {
         if geo.frames.get(&id) == Some(&(parent, frame)) {
             return;
         }
-        geo.frames.insert(id, (parent, frame));
+        let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
+        if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
+            self.doc_frames_rev.update(|r| *r += 1);
+        }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
     }
@@ -2424,6 +2430,23 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::extensions::starter;
+
+    #[test]
+    fn the_documents_text_is_made_again_from_the_changed_blocks() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let mut cache = DocText::default();
+        let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
+        let first = doc(blocks.clone());
+        assert_eq!(&*cache.of(&first), first.text_content());
+        let mut edited = blocks.clone();
+        edited[10] = p("typed");
+        edited.splice(20..22, [p("one"), p("two"), p("three")]);
+        edited.remove(0);
+        edited.push(p("last"));
+        for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
+            assert_eq!(&*cache.of(&d), d.text_content());
+        }
+    }
 
     #[test]
     fn an_image_takes_the_sides_it_leaves_out_from_its_natural_size() {
@@ -2540,5 +2563,58 @@ mod marker_tests {
         assert_eq!(alpha(28), "ab");
         assert_eq!(roman(4), "iv");
         assert_eq!(roman(14), "xiv");
+    }
+}
+
+/// The document's text (its `text_content`), the editor's accessibility
+/// value: kept for the last document, and made again from the text of
+/// its top-level blocks, of which only the changed ones are read again.
+/// The value is read on every edit, and the whole document's text of a
+/// long one takes milliseconds (#3950).
+#[derive(Default)]
+struct DocText {
+    doc: Option<Node>,
+    text: Option<Arc<str>>,
+    blocks: Vec<(Node, String)>,
+}
+
+impl DocText {
+    fn of(&mut self, doc: &Node) -> Arc<str> {
+        if let (Some(last), Some(text)) = (&self.doc, &self.text)
+            && last.ptr_eq(doc)
+        {
+            return text.clone();
+        }
+        let content = doc.content();
+        let (old, new_len) = (std::mem::take(&mut self.blocks), content.child_count());
+        let old_len = old.len();
+        let mut head = 0;
+        while head < old_len.min(new_len) && old[head].0.ptr_eq(content.child(head)) {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < (old_len - head).min(new_len - head)
+            && old[old_len - 1 - tail]
+                .0
+                .ptr_eq(content.child(new_len - 1 - tail))
+        {
+            tail += 1;
+        }
+        let mut old = old.into_iter();
+        let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
+        for i in head..new_len - tail {
+            let child = content.child(i);
+            blocks.push((child.clone(), child.text_content()));
+        }
+        blocks.extend(old.skip(old_len - tail - head));
+        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len()).sum());
+        for (_, t) in &blocks {
+            text.push_str(t);
+        }
+        let text: Arc<str> = text.into();
+        self.blocks = blocks;
+        self.doc = Some(doc.clone());
+        self.text = Some(text.clone());
+        text
     }
 }
