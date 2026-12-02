@@ -8330,11 +8330,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The first view under `key` (depth first) the keyboard focus can go
-    /// to: an enabled input, or an enabled view that takes presses or is
-    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// The first view under modal `key` (depth first) the keyboard focus
+    /// can go to: an enabled input, or an enabled view that takes presses
+    /// or is `focusable`. Not in a hidden subtree, another modal or an
+    /// overlay shown elsewhere (or not at all). An overlay shown in this
+    /// modal's own root view counts where the app put it, as in the Tab
+    /// order: a dialog may draw its panel in one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let host = self.nodes[key as usize].id;
         let mut found = None;
         let mut stack: Vec<Key> = self.nodes[key as usize]
             .children
@@ -8344,7 +8348,10 @@ impl<M: TextEngine> Core<M> {
             .collect();
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+            let shown_elsewhere =
+                node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
+            if node.kind == Kind::Modal
+                || shown_elsewhere
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
             {
                 continue;
@@ -11630,6 +11637,23 @@ impl<M: TextEngine> Core<M> {
             .expect("list")
             .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
         let mut anchor = 0.0;
+        // Extras first: a footer that shrank moves the content's end, and
+        // rows measured after it are judged against the offset the
+        // shrunk content allows (#3925).
+        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
+            .into_iter()
+            .zip(extras)
+        {
+            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured_extra(kind, size);
+            }
+        }
+
         for &(index, cell) in &ready {
             // Waiting for JS's render: it keeps its estimate (or the size
             // measured last) until the holder arrives and lays it out
@@ -11642,19 +11666,6 @@ impl<M: TextEngine> Core<M> {
                 let size = main_of(self.rounded_layout(cell_layout).size);
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
                 anchor += list.measured(index, size);
-            }
-        }
-        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
-            .into_iter()
-            .zip(extras)
-        {
-            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured_extra(kind, size);
             }
         }
 

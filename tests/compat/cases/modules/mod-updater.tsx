@@ -9,6 +9,8 @@ import {
   checkForPackage,
   checkForUpdate,
   downloadPackage,
+  downloadUpdate,
+  installAndRestart,
   installOnQuit,
   promptForUpdate,
   restartToPackage,
@@ -23,6 +25,8 @@ function App() {
   const download = signal("pending");
   const restart = signal("pending");
   const onQuit = signal("pending");
+  const downloadApp = signal("pending");
+  const installApp = signal("pending");
   const prompt = signal("pending");
   const running = runningPackage();
   const shell = shellInfo();
@@ -50,6 +54,14 @@ function App() {
     () => onQuit.set("resolved"),
     () => onQuit.set("rejected"),
   );
+  downloadUpdate(() => {}).then(
+    () => downloadApp.set("resolved"),
+    () => downloadApp.set("rejected"),
+  );
+  installAndRestart().then(
+    () => installApp.set("resolved"),
+    () => installApp.set("rejected"),
+  );
   promptForUpdate({ quiet: true }).then(
     () => prompt.set("resolved"),
     () => prompt.set("rejected"),
@@ -66,6 +78,8 @@ function App() {
       <Text>{`Restart: ${restart()}`}</Text>
       <Text>{`Install on quit: ${onQuit()}`}</Text>
       <Text>{`Prompt: ${prompt()}`}</Text>
+      <Text>{`Download update: ${downloadApp()}`}</Text>
+      <Text>{`Install and restart: ${installApp()}`}</Text>
     </View>
   );
 }

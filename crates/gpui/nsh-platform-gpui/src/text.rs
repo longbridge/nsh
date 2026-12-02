@@ -4146,9 +4146,11 @@ pub(crate) mod tests {
             (indented[0].x.0 - 30.0).abs() < 0.5,
             "the first line starts 30 in: {indented:?}"
         );
-        // The first line holds less text, and the line it wraps onto
-        // starts at the box's edge.
-        assert!(indented[0].end < plain[0].end);
+        // The first line fits what the indent leaves (whether that drops a
+        // word depends on the font), and the line it wraps onto starts at
+        // the box's edge.
+        assert!(indented[0].end <= plain[0].end);
+        assert!(indented[0].width.0 <= 190.0 + 0.5, "{indented:?}");
         assert!(indented[1].x.0 < 0.5, "a wrapped line: {indented:?}");
         // The second paragraph's first line starts in too.
         let paragraph = t.text.find('\n').map_or(0, |at| at as u32 + 1);
@@ -4160,14 +4162,13 @@ pub(crate) mod tests {
             (indented[second].x.0 - 30.0).abs() < 0.5,
             "the second paragraph's first line: {indented:?}"
         );
-        // Unwrapped, the indent is the width it adds.
-        let (flush, indented) = (lines(0.0, None), lines(30.0, None));
-        let width = |lines: &[TextLine]| lines.iter().map(|l| l.width.0).fold(0.0f32, f32::max);
+        // Unwrapped, the indent is the width it adds to the measure (a
+        // line's own width is its glyphs; its `x` carries the indent).
+        let measured = |indent: f32| engine.measure(&prepared(indent), None).width.0;
+        let (flush, indented) = (measured(0.0), measured(30.0));
         assert!(
-            (width(&indented) - width(&flush) - 30.0).abs() < 0.5,
-            "{} wide indented, {} flush",
-            width(&indented),
-            width(&flush)
+            (indented - flush - 30.0).abs() < 0.5,
+            "{indented} wide indented, {flush} flush"
         );
     }
 

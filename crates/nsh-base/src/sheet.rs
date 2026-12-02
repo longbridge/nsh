@@ -201,9 +201,9 @@ fn action(name: &str) -> AccessibilityActionDef {
 ///
 /// It is a modal dialog, as [`crate::dialog`] is, on every platform: screen
 /// readers hear a dialog named by `accessibilityLabel` and keep to it, the
-/// keyboard focus leaves what is under it and Tab goes round its stops
-/// (where the keyboard moves between views), and the focus goes back where
-/// it was as it goes.
+/// keyboard focus goes to the first control in its panel on the desktops
+/// and the web, Tab goes round its stops (where the keyboard moves between
+/// views), and the focus goes back where it was as it goes.
 #[component]
 pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
     let open = OpenState::new(props.open, props.default_open);
