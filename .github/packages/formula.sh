@@ -9,7 +9,7 @@ root=$(pwd)
 mkdir -p formula/sums
 args=()
 if [[ -n "${1:-}" ]]; then args+=("$1"); fi
-gh release view "${args[@]}" -R "$GITHUB_REPOSITORY" \
+gh release view ${args[@]+"${args[@]}"} -R "$GITHUB_REPOSITORY" \
   --json tagName,isDraft,isPrerelease > formula/release.json
 tag=$(jq -r .tagName formula/release.json)
 gh release download "$tag" -R "$GITHUB_REPOSITORY" -D formula/sums \
