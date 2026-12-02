@@ -8022,10 +8022,22 @@ impl<M: TextEngine> Core<M> {
             }
             // A view's shortcut runs here; JS's go to JS.
             EventKind::KeyCommand if id == crate::ROOT_ID => {
-                let EventPayload::Value(crate::PayloadValue::Number(binding)) = payload else {
-                    return false;
+                // A binding of typed characters comes with the text typed.
+                let (binding, typed) = match payload {
+                    EventPayload::Value(crate::PayloadValue::Number(binding)) => (*binding, None),
+                    EventPayload::Map(fields) => {
+                        let field = |name| fields.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+                        match (field("id"), field("text")) {
+                            (
+                                Some(crate::PayloadValue::Number(binding)),
+                                Some(crate::PayloadValue::Str(text)),
+                            ) => (*binding, Some(text.clone())),
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
                 };
-                let binding = *binding as u32;
+                let binding = binding as u32;
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
@@ -8036,6 +8048,7 @@ impl<M: TextEngine> Core<M> {
                 let found = self.components.executor.keys.borrow().handler(binding);
                 // A binding removed since the platform matched it.
                 if let Some((text, handler)) = found {
+                    let text = typed.map_or(text, Rc::from);
                     let result = caught(|| handler(&text));
                     self.apply_actions();
                     if let Err(message) = result {
@@ -8529,7 +8542,7 @@ impl<M: TextEngine> Core<M> {
             keys.unplaced = false;
             return self.components.js_keymap.clone();
         }
-        let views = {
+        let (views, typed) = {
             let _entered = self.components.runtime.enter();
             // Bindings share a few owners (a component's effect binds many):
             // each is looked up once.
@@ -8558,7 +8571,7 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .chain(overlay)
             .collect();
-        Arc::new(crate::keymap::Keymap::new(bindings))
+        Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }
 
     /// The insets where `host` renders: its screen's or modal's, else the

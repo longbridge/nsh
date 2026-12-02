@@ -111,6 +111,54 @@ impl Headless {
         self.done()
     }
 
+    /// The step `keyboard.type(<text>)`: presses a key that types `text`
+    /// on the layout in use with no modifiers (a French layout's `é`, a
+    /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
+    /// binding of typed characters takes it (`on_key_char`) while no text
+    /// input edits, as the platforms deliver the text a key types; with
+    /// none, the key does nothing here.
+    pub fn press_char(&mut self, text: &str) -> Result<(), String> {
+        self.step(format!("keyboard.type({text})"));
+        self.input_with(nsh_core::platform::InputModality::Keyboard);
+        let window = self
+            .windows
+            .as_ref()
+            .and_then(|w| w.focused())
+            .unwrap_or(ROOT_ID);
+        let mut focus = KeyFocus::default();
+        focus.editing = self
+            .screen
+            .focused()
+            .is_some_and(|view| self.screen.in_focus_scope(view));
+        self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+        self.done()
+    }
+
+    /// Reports `text`, typed with `modifiers` in `window`, to the binding
+    /// of typed characters that takes it; whether one did (the key is
+    /// consumed).
+    fn send_typed(
+        &mut self,
+        window: nsh_core::NodeId,
+        text: &str,
+        modifiers: nsh_core::keymap::Modifiers,
+        focus: KeyFocus,
+    ) -> bool {
+        let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+        let found = match self.screen.keymap() {
+            Some(keymap) => keymap.find_typed(window, text, modifiers, focus, false, apple),
+            None => KeyMatch::None,
+        };
+        if let Some(id) = found.fired() {
+            self.engine.control().dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, text),
+            );
+        }
+        found.consumed()
+    }
+
     /// Sends key `keys` without settling, except a Back transition must
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
@@ -170,6 +218,21 @@ impl Headless {
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(f64::from(id))),
             );
+        }
+        // A key no binding took types its character on the US layout
+        // (Shift's too) for a binding of typed characters, as the platforms
+        // give the layout's.
+        if found == KeyMatch::None
+            && let nsh_core::keymap::Key::Char(c) = stroke.key
+        {
+            let typed = if stroke.modifiers.shift {
+                nsh_core::keymap::shifted(c)
+            } else {
+                c
+            };
+            if self.send_typed(window, &typed.to_string(), stroke.modifiers, focus) {
+                return Ok(false);
+            }
         }
         // A binding passing the key through leaves it to what follows, as a
         // platform does: on the screen as it is when the key comes.
