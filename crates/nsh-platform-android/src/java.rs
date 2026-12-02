@@ -66,6 +66,9 @@ pub(crate) struct Java {
     /// `runMainThreadTasks()`: posts `Native.runMainThreadTasks` to the UI
     /// thread, after the batches before it.
     pub(crate) view_run_main_thread_tasks: JMethodID,
+    /// `keyboardSettled()`: posts the keyboard's settling to the UI thread,
+    /// after the batches before it.
+    pub(crate) view_keyboard_settled: JMethodID,
     /// `nativeView(int)`: the view of a node, or null (UI thread;
     /// [`crate::native_view`]).
     pub(crate) view_native_view: JMethodID,
@@ -225,6 +228,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         view_read_asset: env.get_method_id(view_class, "readAsset", "(Ljava/lang/String;)[B")?,
         view_request_frame: env.get_method_id(view_class, "requestJsFrame", "()V")?,
         view_run_main_thread_tasks: env.get_method_id(view_class, "runMainThreadTasks", "()V")?,
+        view_keyboard_settled: env.get_method_id(view_class, "keyboardSettled", "()V")?,
         view_native_view: env.get_method_id(view_class, "nativeView", "(I)Landroid/view/View;")?,
         view_presenting_activity: env.get_method_id(
             view_class,
