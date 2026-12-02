@@ -65,7 +65,7 @@ impl Lock {
             Some(LOCK_VERSION) => serde_json::from_value(value)
                 .with_context(|| format!("{} is not valid", super::LOCK)),
             Some(v) if v > LOCK_VERSION => bail!(
-                "{} is of a newer nsh (format {v}): update nsh (`nsh update`)",
+                "{} is of a newer nsh (format {v}): update nsh (`nsh upgrade`)",
                 super::LOCK
             ),
             _ => Ok(Lock::default()),
@@ -419,7 +419,7 @@ impl Search<'_> {
                 if needs_later(&req, &version) {
                     bail!(
                         "{} asks for {name} {}, but {name} comes with nsh, and this app builds \
-                         with nsh {version}: update nsh",
+                         with nsh {version}: update nsh (`nsh upgrade`)",
                         r.by,
                         r.dep.req.as_deref().unwrap_or("*"),
                     );
@@ -1248,7 +1248,7 @@ mod tests {
         assert!(
             err.contains(&format!("nsh.json asks for nsh-extra {other}"))
                 && err.contains(&format!("builds with nsh {VERSION}"))
-                && err.contains("update nsh"),
+                && err.contains("update nsh (`nsh upgrade`)"),
             "{err}"
         );
         // A checkout's crate of another version is a dead end naming both.
