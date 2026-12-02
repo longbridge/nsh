@@ -1277,8 +1277,18 @@ final class Mounter {
             });
             if (running != null) running.cancel();
             layoutAnimators.put(id, a);
+            f.mover = a;
+            f.toTop = to[1];
+            f.toBottom = to[3];
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (f.mover == animation) f.mover = null;
+                }
+            });
             start(a, t);
         } else {
+            f.mover = null;
             f.left = to[0];
             f.top = to[1];
             f.right = to[2];
@@ -3418,40 +3428,95 @@ final class Mounter {
      * keyboard is up: it shrinks as the window lays out above the keyboard.
      */
     private int shrinking = -1;
+    /**
+     * The keyboard's top edge on the screen, while what it covers in the
+     * surface's window waits for the app's layout ({@link #keyboardSettled}).
+     */
+    private int keyboardTop = Integer.MAX_VALUE;
+    private boolean keyboardSettling;
 
     /**
      * The software keyboard's top edge moved, in screen coordinates
-     * ({@code Integer.MAX_VALUE} when hidden): pads the scroll view around
-     * the focused input of the surface so it can clear the keyboard. A
-     * modal window lays its content out above the keyboard instead
+     * ({@code Integer.MAX_VALUE} when hidden). The scroll view around the
+     * focused input of the surface gets a bottom padding as high as what the
+     * keyboard covers of it once the app laid out for the keyboard's height:
+     * returns whether to wait for that ({@link #keyboardSettled}). A modal
+     * window lays its content out above the keyboard instead
      * ({@link ModalHost}), after this: its scroll view gets no padding and
      * reveals the input once it has shrunk ({@link #scrollShrank}).
      */
-    void keyboard(int screenTop) {
+    boolean keyboard(int screenTop) {
         ScrollBox scroll = focused == null ? null : scrollAround(focused);
         boolean hidden = screenTop == Integer.MAX_VALUE;
         if (avoided >= 0) {
             View previous = views.get(avoided);
             if (previous instanceof ScrollBox && (previous != scroll || hidden)) {
                 ((ScrollBox) previous).setContentPaddingBottom(0);
+                avoided = -1;
             }
-            avoided = -1;
         }
         shrinking = -1;
-        if (scroll == null || hidden) return;
+        keyboardSettling = false;
+        keyboardTop = screenTop;
+        if (scroll == null || hidden) return false;
         // Measured now, before the modal window's layout, the padding would
         // be what the keyboard covers of the content where it was, and it
         // would stay under the content once that is above the keyboard.
         if (scroll.getRootView() != host.getRootView()) {
             shrinking = scroll.id;
-            return;
+            return false;
         }
+        // The app may make room for the keyboard itself, in the batch it
+        // answers the keyboard's height with (a page padded by it): measured
+        // before that batch, the padding would be as high as the keyboard and
+        // stay once the scroll view is above it, room for the keyboard twice.
+        keyboardSettling = true;
+        return true;
+    }
+
+    /**
+     * The engine handled the keyboard's move in the surface's window, and the
+     * batch the app answered with, if any, is applied: pads the scroll view
+     * around the focused input by what the keyboard still covers of it where
+     * the app's layout puts it, and reveals the input.
+     */
+    void keyboardSettled() {
+        if (!keyboardSettling) return;
+        keyboardSettling = false;
+        ScrollBox scroll = focused == null ? null : scrollAround(focused);
+        if (scroll == null || scroll.getRootView() != host.getRootView()) return;
         int[] at = new int[2];
         scroll.getLocationOnScreen(at);
-        int covered = Math.max(0, at[1] + scroll.getHeight() - screenTop);
+        int covered = Math.max(0, at[1] + laidOutOffset(scroll) + laidOutHeight(scroll) - keyboardTop);
         scroll.setContentPaddingBottom(covered);
         avoided = scroll.id;
-        host.post(this::revealFocused);
+        revealFocused();
+    }
+
+    /**
+     * How far down the layout animations running now move {@code v} on the
+     * screen by the time they end (its own and its ancestors').
+     */
+    private static int laidOutOffset(View v) {
+        int dy = 0;
+        for (Object p = v; p instanceof View; p = ((View) p).getParent()) {
+            ViewGroup.LayoutParams lp = ((View) p).getLayoutParams();
+            if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+                Box.Frame f = (Box.Frame) lp;
+                dy += f.toTop - f.top;
+            }
+        }
+        return dy;
+    }
+
+    /** The height of {@code v} once its layout animation ends: the one the layout gave it. */
+    private static int laidOutHeight(View v) {
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+            Box.Frame f = (Box.Frame) lp;
+            return f.toBottom - f.toTop;
+        }
+        return v.getHeight();
     }
 
     /**
@@ -3472,7 +3537,9 @@ final class Mounter {
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(keyboardDuration);
             a.setInterpolator(keyboardInterpolator);
-            if (scroll.reveal(focused, margin, a)) {
+            // Where the layout puts the scroll view: it may still be
+            // moving there with the keyboard.
+            if (scroll.reveal(focused, margin, laidOutHeight(scroll) - scroll.getHeight(), a)) {
                 a.start();
                 keyboardAligned(a);
             }

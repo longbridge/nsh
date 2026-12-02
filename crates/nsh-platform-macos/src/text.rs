@@ -2523,6 +2523,23 @@ pub(crate) fn caret_at(state: &crate::view::ViewState, x: f32, y: f32) -> u32 {
         .offset
 }
 
+/// Where a selecting drag at `(x, y)` (view coordinates) puts the caret:
+/// above the text its start, below it its end, as a browser selects when
+/// the pointer leaves a text up or down; beside it, on the nearest line
+/// ([`caret_at`]: past a line's end, its end).
+fn drag_caret_at(state: &crate::view::ViewState, x: f32, y: f32) -> u32 {
+    if let Some(drawn) = state.text.as_ref() {
+        let content = drawn.content;
+        if y < content.top().0 {
+            return 0;
+        }
+        if y >= content.bottom().0 {
+            return drawn.text.text.encode_utf16().count() as u32;
+        }
+    }
+    caret_at(state, x, y)
+}
+
 /// The rectangles (view coordinates) the characters `start..end` of the
 /// text view with `state` cover, one per line (the box of a selectable
 /// view's selection, the test agent's spans).
@@ -2764,7 +2781,7 @@ pub(crate) fn selection_drag(
     }
     let range = {
         let state = view.state();
-        let caret = caret_at(&state, x, y);
+        let caret = drag_caret_at(&state, x, y);
         with_selection(view, |s, drawn| {
             extend(&drawn.text.text, s.anchor.get(), caret, s.unit.get())
         })

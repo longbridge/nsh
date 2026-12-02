@@ -116,7 +116,7 @@ pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
-    builder::{ElKind, PlaceFn},
+    builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
@@ -218,6 +218,8 @@ pub use self::{
     virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
     watch::OrderWatch,
 };
+#[doc(hidden)]
+pub use crate::app_dirs::AppDirs;
 /// The geometry Rust components style with (`crate::geometry`).
 pub use crate::geometry::{
     AbsoluteLength, Bounds, Corners, DefiniteLength, DevicePixels, Edges, Length, Percentage,

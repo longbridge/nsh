@@ -439,8 +439,10 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
         // canonical stroke, and reaches the focused view; a key with a code
         // keeps the code's meaning. Only the keymap or a listener needs it.
         let vk = crate::keys::vk_of(&e.keystroke.key);
-        let wants_raw =
-            crate::input::hears_keys(&s) || (vk.is_none() && crate::keymap::mounted(&s));
+        // A binding of typed characters needs the text the key types.
+        let wants_raw = crate::input::hears_keys(&s)
+            || (vk.is_none() && crate::keymap::mounted(&s))
+            || crate::keymap::takes_typed(&s);
         let raw = wants_raw.then(|| crate::keys::RawKey::down(&e.keystroke, e.is_held));
         let event = KeyEvent {
             vk: vk.unwrap_or(0),
