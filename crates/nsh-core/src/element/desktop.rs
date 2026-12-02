@@ -895,6 +895,8 @@ struct OpenedWindows(Vec<Opened>);
 #[derive(Clone)]
 struct Opened {
     id: Rc<str>,
+    /// One of NSH's own windows ([`open_builtin_window`]).
+    builtin: bool,
     window: Rc<RefCell<Option<Window>>>,
     owner: Owner,
 }
@@ -903,6 +905,23 @@ impl PartialEq for Opened {
     fn eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.window, &other.window)
     }
+}
+
+thread_local!(static BUILTIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+/// Runs `f`, in which [`open_window`] opens NSH's own windows rather than
+/// the app's: the update prompt `nsh-base` shows for `promptForUpdate`.
+/// They need no `capabilities.windows` grant and do not count toward its
+/// `max`: the app did not ask for them, and most apps declare no windows.
+pub(crate) fn open_builtin_window<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BUILTIN.set(self.0);
+        }
+    }
+    let _reset = Reset(BUILTIN.replace(true));
+    f()
 }
 
 /// Opens `window` (made with [`window`]) from anywhere: an event handler, a
@@ -932,6 +951,7 @@ impl PartialEq for Opened {
 /// inspector.set_mode(WindowMode::Normal);
 /// ```
 pub fn open_window(mut window: Window) -> Option<WindowRef> {
+    window.options.builtin = BUILTIN.get();
     if !super::os().is_desktop() || super::idiom() == crate::platform::Idiom::Terminal {
         log::warn!("open_window: windows of the app's own open on the desktops only");
         return None;
@@ -961,22 +981,31 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
         open.focus();
         return Some(open);
     }
-    let access = super::global::<WindowAccess>().get_untracked().0;
+    let access = super::global::<WindowAccess>()
+        .get_untracked()
+        .0
+        .filter(|_| !window.options.builtin);
     if let Some(access) = access {
-        let pending = opened.with_untracked(|o| {
-            o.0.iter()
-                .filter(|w| LiveWindows::get(&w.id).is_none())
-                .count()
+        // Opened and not yet rendered count, NSH's own windows do not.
+        let (pending, builtin) = opened.with_untracked(|o| {
+            o.0.iter().fold((0, 0), |(pending, builtin), w| {
+                match (LiveWindows::get(&w.id).is_some(), w.builtin) {
+                    (false, false) => (pending + 1, builtin),
+                    (true, true) => (pending, builtin + 1),
+                    _ => (pending, builtin),
+                }
+            })
         });
         if let Err(message) = access.check_window(
             window.options.kind,
             &window.options.attributes,
-            LiveWindows::count() + pending,
+            (LiveWindows::count() + pending).saturating_sub(builtin),
         ) {
             log::warn!("open_window: {message}: the window does not open");
             return None;
         }
     }
+    let builtin = window.options.builtin;
     let user = window.on_open_change.take();
     let on_open_change: OpenChangeFn = {
         let id = id.clone();
@@ -1012,6 +1041,7 @@ pub fn open_window(mut window: Window) -> Option<WindowRef> {
     opened.update(|o| {
         o.0.push(Opened {
             id,
+            builtin,
             window: Rc::new(RefCell::new(Some(window))),
             owner,
         })

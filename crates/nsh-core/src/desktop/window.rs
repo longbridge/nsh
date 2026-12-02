@@ -687,6 +687,10 @@ pub struct WindowOptions {
     pub restore_bounds: bool,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
+    /// One of NSH's own windows (the update prompt of `nsh/updater`), not
+    /// the app's: `capabilities.windows` neither grants nor counts it. Set
+    /// only by [`crate::element::desktop::open_builtin_window`].
+    pub(crate) builtin: bool,
 }
 
 impl WindowOptions {
@@ -1126,6 +1130,9 @@ pub(crate) struct WindowRecord {
     /// Whether this window is the implicit first window created by `mount`
     /// for a plain root that declared no `<Window>` scenes.
     pub(crate) implicit: bool,
+    /// Whether this is one of NSH's own windows
+    /// ([`WindowOptions::builtin`]).
+    pub(crate) builtin: bool,
 }
 
 impl WindowRecord {
@@ -1134,6 +1141,7 @@ impl WindowRecord {
         attributes: WindowAttributes,
         size: Option<Size<Points>>,
         implicit: bool,
+        builtin: bool,
     ) -> WindowRecord {
         WindowRecord {
             sent: attributes,
@@ -1141,6 +1149,7 @@ impl WindowRecord {
             fitted: None,
             size,
             implicit,
+            builtin,
         }
     }
 
@@ -1304,6 +1313,7 @@ mod tests {
         let mut record = WindowRecord::opened(
             WindowAttributes::resolve(WindowKind::Normal, &Default::default()),
             None,
+            false,
             false,
         );
         // Setting what it has sends nothing.

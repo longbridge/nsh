@@ -48,7 +48,8 @@ Checks for a newer version as [`checkForUpdate`](#checkforupdate) does (`channel
 asks the user in NSH's built-in prompt, as macOS apps' Sparkle does: the new version, its release notes, "Skip This
 Version", "Remind Me Later" and "Install Update", then the download's progress and "Install and Relaunch" or "Install on
 Quit". On the desktops it is a small window of its own; on iOS and Android, where `canInstall` is false, it is the
-system's alert, and "Update" opens the update's `url`. Its look is fixed.
+system's alert, and "Update" opens the update's `url`. Its look is fixed. The window is NSH's, not the app's: it needs
+no `capabilities.windows` in `nsh.json` and does not count toward its `max`.
 
 The prompt keeps the user's "Skip This Version" and "Automatically download and install updates in the future" in the
 app's data directory. With `quiet: true`, for a check at startup or in the background, nothing shows when the app is up

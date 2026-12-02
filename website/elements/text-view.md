@@ -795,6 +795,10 @@ are Rust's own: an app's highlighter, typed styles by part and Markdown plugins,
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
 
+To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
+module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
+
 ### Syntax highlighting
 
 `TextView` highlights code with syntect in Allsum's code palette (`nsh-base`'s feature `highlight`, on by default);

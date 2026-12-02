@@ -1129,7 +1129,11 @@ for the release runner in both. The test runner links QuickJS, so the first `nsh
 - `manifest.rs`: an nshm's own description. A Rust nshm's name and version are its `Cargo.toml`'s and it needs a
   `#[native_module]` at its root; an `nsh.json` beside it (or alone, for a TSX nshm) adds `"exports"` (specifier →
   TSX entry inside the nshm, the specifier being the package name or `name/...`), `"dependencies"`, `"nsh"` (a
-  requirement on this CLI's version, as is the crate's `nsh-core` requirement) and `"platform"` (Rust only). An
+  requirement on this CLI's version) and `"platform"` (Rust only). The crate's `nsh-core` requirement, inline or as
+  `[dependencies.nsh-core]` (the form crates.io publishes), refuses the nshm only when it needs a later NSH: one
+  written for an earlier NSH is retargeted to this one when it builds, so nshm keep working across NSH releases
+  without releases of their own. Likewise an app's requirement on an nshm that comes with nsh (`nsh-extra` `"^0.7"`
+  with nsh 0.8) takes the one of the nsh it builds with; only one for a later nsh stops with "update nsh". An
   `nsh.json` counts as a manifest only with `"exports"` or `"platform"`, or without a `Cargo.toml`. A version or an
   `nsh-core` requirement inherited from the workspace (`version.workspace = true`, `nsh-core.workspace = true`) is read
   from `workspace_manifest`, the nearest manifest from the crate's directory up with a `[workspace]`, so a root package
@@ -1323,8 +1327,10 @@ How users get it (`website/docs/installation.md`):
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
 - Homebrew: publishing a stable release runs `.github/workflows/packages.yml`, which fills in
   `.github/packages/nsh.rb` with the archives' checksums and pushes it to `longbridge/homebrew-tap` as
-  `Formula/nsh.rb`. It validates the tag and checksum sidecars, downloads and verifies both archives, then installs
-  and tests the formula on Apple silicon before updating the tap. The formula supports Apple-silicon macOS and
+  `Formula/nsh.rb`. It validates the tag and checksum sidecars (`.github/packages/formula.sh`), downloads and
+  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap, in one job
+  that does not wait for the Apple-silicon install check running alongside it: every job queues behind pull request
+  CI for GitHub's runners, and waiting for two in turn left the tap up to two hours behind the release. The formula supports Apple-silicon macOS and
   x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
   Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
@@ -1384,7 +1390,9 @@ the update, a rejected push can be retried with a fresh run. Use a new dispatch 
 old release: rerunning an old failed run keeps that run's original workflow revision.
 
 For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages` PR
-check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test.
+check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
+Apple silicon, and installs and tests it on x86_64 Linux. If the Apple-silicon check fails after a release, the tap
+already has the new formula: fix it, then dispatch **Packages** again.
 
 ## Entries and `cargo run`
 

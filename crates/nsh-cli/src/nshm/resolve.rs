@@ -27,7 +27,7 @@ use super::{
     NshOf,
     dep::{Dep, Origin, Ref},
     fetch::{Candidate, Fetch},
-    manifest::Manifest,
+    manifest::{Manifest, needs_later},
     relative,
 };
 use crate::rust_app::{NSH_REPOSITORY, Nsh, OWN_NSHM, VERSION};
@@ -187,8 +187,6 @@ pub(crate) fn resolve(
         nsh,
         found: None,
         own: BTreeSet::new(),
-        asked: BTreeMap::new(),
-        warned: BTreeSet::new(),
         fetch,
         dead_end: None,
         tries: 0,
@@ -272,11 +270,6 @@ struct Search<'a> {
     found: Option<Nsh>,
     /// nsh's own nshm taken from it.
     own: BTreeSet<String>,
-    /// What the app asks of nsh's own nshm, by name: `(by, requirement)`,
-    /// which their versions need not fit ([`Self::take_own`]).
-    asked: BTreeMap<String, Vec<(String, String)>>,
-    /// The warnings given, not to repeat them as the search goes on.
-    warned: BTreeSet<String>,
     fetch: &'a mut dyn Fetch,
     /// The first dead end met: the error when every way ends in one.
     dead_end: Option<String>,
@@ -389,14 +382,11 @@ impl Search<'_> {
         })
     }
 
-    /// Sends the requirements on nsh's own nshm (from crates.io, as
-    /// written) to the nsh the app builds with ([`Self::own_origin`]),
+    /// Sends the requirements by version on nsh's own nshm (from crates.io,
+    /// as written) to the nsh the app builds with ([`Self::own_origin`]),
     /// where the app does not say otherwise: one from crates.io is that
-    /// nsh's version. There is only that one version to take, so a
-    /// requirement it does not fit (`^0.7` on nsh 0.8) is not a dead end:
-    /// it is kept in `asked` for a warning ([`Self::choose`]) and the
-    /// version the nsh comes with is taken, as nsh-compat keeps older apps
-    /// building with a warning rather than stopping them.
+    /// nsh's version. A requirement for an earlier nsh takes this one's; one
+    /// for a later nsh stops the resolution.
     fn take_own(
         &mut self,
         required: &mut BTreeMap<String, Vec<Requirement>>,
@@ -415,13 +405,32 @@ impl Search<'_> {
                 continue;
             }
             self.own.insert(name.clone());
-            let asked: Vec<(String, String)> = reqs
-                .iter_mut()
-                .filter_map(|r| Some((r.by.clone(), r.dep.req.take()?)))
-                .collect();
-            self.asked.insert(name.clone(), asked);
-            // From crates.io, it is this nsh's version; from Git or a
-            // checkout, the crate there is.
+            // It comes with this nsh: a requirement written for an earlier
+            // nsh (`"^0.7"` with nsh 0.8) takes this nsh's, as an nshm's
+            // crate written for one builds against this one. Only one
+            // for a later nsh stops the resolution.
+            let mut version = semver::Version::parse(VERSION).context("nsh's own version")?;
+            version.pre = semver::Prerelease::EMPTY;
+            for r in reqs.iter_mut() {
+                let req = r.dep.version_req();
+                if req.matches(&version) {
+                    continue;
+                }
+                if needs_later(&req, &version) {
+                    bail!(
+                        "{} asks for {name} {}, but {name} comes with nsh, and this app builds \
+                         with nsh {version}: update nsh (`nsh self update`)",
+                        r.by,
+                        r.dep.req.as_deref().unwrap_or("*"),
+                    );
+                }
+                r.dep.req = None;
+            }
+            // From crates.io or Git, it is this nsh's version; a checkout's
+            // crate says its own.
+            if matches!(origin, Origin::Path(_)) {
+                continue;
+            }
             if origin == Origin::Registry {
                 reqs.push(Requirement {
                     by: format!("nsh {VERSION}"),
@@ -438,26 +447,6 @@ impl Search<'_> {
         Ok(())
     }
 
-    /// Warns, once, that the app asks for nsh's own nshm `name` at a
-    /// version other than `version`, the one its nsh comes with.
-    fn warn_own(&mut self, name: &str, version: &semver::Version) {
-        let Some(asked) = self.asked.get(name) else {
-            return;
-        };
-        for (by, req) in asked {
-            let fits = semver::VersionReq::parse(req).is_ok_and(|r| r.matches(version));
-            if fits || !self.warned.insert(format!("{name} {req}")) {
-                continue;
-            }
-            crate::ui::warn(format!(
-                "{by} asks for {name} {req}, but {name} comes with nsh, and this app builds \
-                 with nsh {version}: building with its {name} {version} anyway; run \
-                 `nsh update` to ask for {name} \"^{}.{}\"",
-                version.major, version.minor,
-            ));
-        }
-    }
-
     /// Tries `resolved` for `name`, and the rest after it.
     fn choose(
         &mut self,
@@ -467,9 +456,6 @@ impl Search<'_> {
         chosen: &mut BTreeMap<String, Resolved>,
     ) -> anyhow::Result<bool> {
         resolved.own = self.own.contains(name);
-        if resolved.own {
-            self.warn_own(name, &resolved.manifest.version);
-        }
         self.tries += 1;
         if self.tries > MAX_TRIES {
             bail!(
@@ -1223,33 +1209,60 @@ mod tests {
         fs::remove_dir_all(&f.root).unwrap();
     }
 
-    /// An app asking for nsh's own nshm at another version than its nsh
-    /// comes with (`^0.7` on nsh 0.8) still builds, with that nsh's one.
+    /// An app written for an earlier nsh (`"^0.7"` with nsh 0.8) takes the
+    /// nsh-extra of the nsh it builds with, without changing its nsh.json.
     #[test]
-    fn nsh_extra_of_another_version_than_its_nsh_builds_with_its_nsh() {
+    fn nsh_extra_asked_for_an_earlier_nsh_is_the_one_of_its_nsh() {
+        let mut f = nshs("earlier");
+        let app = f.root.join("app");
+        fs::create_dir_all(&app).unwrap();
+        let this = semver::Version::parse(VERSION).unwrap();
+        let earlier = if this.minor > 0 {
+            format!("^{}.{}", this.major, this.minor - 1)
+        } else {
+            "^0.0.1".to_owned()
+        };
+        let deps = [dep("nsh-extra", &earlier)];
+        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &registry, &mut f).unwrap();
+        assert_eq!(versions(&r), [format!("nsh-extra@{VERSION}")]);
+        assert!(r[0].own);
+        let checkout = f.root.join("nsh");
+        nsh_checkout(&checkout, VERSION);
+        let source = || Ok(Nsh::Source(checkout.clone()));
+        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &source, &mut f).unwrap();
+        assert_eq!(r[0].locked.path.as_deref(), Some("../nsh/crates/nsh-extra"));
+        fs::remove_dir_all(&f.root).unwrap();
+    }
+
+    #[test]
+    fn nsh_extra_of_another_version_than_its_nsh_names_both() {
         let mut f = nshs("mismatch");
         let app = f.root.join("app");
         fs::create_dir_all(&app).unwrap();
         let this = semver::Version::parse(VERSION).unwrap();
-        let other = format!("^{}.{}", this.major, this.minor + 1);
+        let other = format!("^{}", this.major + 1);
         let deps = [dep("nsh-extra", &other)];
-        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &registry, &mut f).unwrap();
-        assert_eq!(versions(&r), [format!("nsh-extra@{VERSION}")]);
-        assert_eq!(r[0].locked.source.as_deref(), Some("crates.io"));
-        assert!(r[0].own);
-        // Its lock is taken again as it is.
-        let lock = Lock::of(&r);
-        let again = resolve(&app, &deps, &lock, &|_| false, &registry, &mut f).unwrap();
-        assert_eq!(Lock::of(&again), lock);
-
-        // A checkout's crate of another version: that crate.
+        let err = resolve(&app, &deps, &Lock::default(), &|_| false, &registry, &mut f)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("nsh.json asks for nsh-extra {other}"))
+                && err.contains(&format!("builds with nsh {VERSION}"))
+                && err.contains("update nsh"),
+            "{err}"
+        );
+        // A checkout's crate of another version is a dead end naming both.
         let checkout = f.root.join("nsh");
         nsh_checkout(&checkout, "9.9.9");
         let source = || Ok(Nsh::Source(checkout.clone()));
         let deps = [dep("nsh-extra", &this_minor())];
-        let r = resolve(&app, &deps, &Lock::default(), &|_| false, &source, &mut f).unwrap();
-        assert_eq!(versions(&r), ["nsh-extra@9.9.9"]);
-        assert!(r[0].own);
+        let err = resolve(&app, &deps, &Lock::default(), &|_| false, &source, &mut f)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("9.9.9") && err.contains(&this_minor()),
+            "{err}"
+        );
         fs::remove_dir_all(&f.root).unwrap();
     }
 
