@@ -3228,7 +3228,7 @@ impl NshView {
 
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
-    fn layer_origin(&self) -> NSPoint {
+    pub(crate) fn layer_origin(&self) -> NSPoint {
         if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
