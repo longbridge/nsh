@@ -38,7 +38,7 @@ interface UpdatePromptOptions {
 }
 ```
 
-像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。
+像 [`checkForUpdate`](#checkforupdate) 一样检查新版本（`channel` 和 `locale` 与它的选项相同），然后用 NSH 内置的提示询问用户，就像 macOS 应用的 Sparkle：新版本、更新说明、「Skip This Version」「Remind Me Later」和「Install Update」，接着是下载进度和「Install and Relaunch」或「Install on Quit」。桌面上它是一个独立的小窗口；iOS 和 Android 上 `canInstall` 为 false，用系统提示框，「Update」打开更新的 `url`。样式固定。这个窗口属于 NSH，不属于应用：不需要 `nsh.json` 声明 `capabilities.windows`，也不计入它的 `max`。
 
 提示把用户选择的「跳过这个版本」和「以后自动下载并安装更新」保存在应用的数据目录。传 `quiet: true`（启动时或后台检查）时，已是最新版本、检查失败或用户跳过了这个版本都不显示任何东西；用户选择自动更新后，更新会在后台下载，并在应用退出时安装，不再询问。不传时（「检查更新…」菜单项），用户也会看到已是最新版本或检查失败的提示。提示显示后或没有需要显示的内容时 resolve，从不 reject。
 

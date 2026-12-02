@@ -146,7 +146,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -186,6 +186,25 @@ test("contexts and untracked reads keep their owner across callbacks", { skip: !
   });
   assert.equal(read(), "provided");
   assert.equal(Context(), "default");
+  dispose();
+  close();
+});
+
+test("providers reach functions among their children: nested, alone and wrapped", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Group = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const item = id => () => `${id}:${Group()}`;
+  let dispose, nested, alone, wrapped;
+  api.root(stop => {
+    dispose = stop;
+    nested = Group.Provider({ value: "A", get children() { return [item("a0"), () => ["x", "y"].map(id => item(`a-${id}`))]; } });
+    alone = Group.Provider({ value: "B", get children() { return () => ["x", "y"].map(id => item(`b-${id}`)); } });
+    wrapped = Group.Provider({ value: "C", get children() { return [[item("c0"), [item("c-x")]]]; } });
+  });
+  assert.deepEqual(read(nested), ["a0:A", "a-x:A", "a-y:A"]);
+  assert.deepEqual(read(alone), ["b-x:B", "b-y:B"]);
+  assert.deepEqual(read(wrapped), ["c0:C", "c-x:C"]);
   dispose();
   close();
 });
@@ -378,6 +397,36 @@ test("a Rust stop function runs once and goes with its owner", { skip: !path }, 
   dispose();
   assert.equal(Box.listening(), 0);
   modules.dispose();
+  f.close();
+});
+
+test("a value Rust mirrors to JS reads, tracks and follows its writer", { skip: !path }, async () => {
+  const f = await fixture();
+  const [read, write] = f.newSignal();
+  const seen = [];
+  let dispose;
+  f.api.root(stop => { dispose = stop; f.api.effect(() => seen.push(read())); });
+  assert.deepEqual(seen, [1]);
+  assert.equal(write(2), true);
+  assert.equal(read(), 2);
+  assert.deepEqual(seen, [1, 2]);
+  dispose();
+  f.close();
+  assert.equal(write(3), false);
+});
+
+test("a Rust value's writer keeps nothing alive and says false once JS let the accessor go", { skip: !path || !global.gc }, async () => {
+  const f = await fixture();
+  let write;
+  // Only the writer leaves this scope.
+  (() => {
+    const [read, writer] = f.newSignal();
+    write = writer;
+    assert.equal(write(2), true);
+    assert.equal(read(), 2);
+  })();
+  for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); }
+  assert.equal(write(3), false);
   f.close();
 });
 

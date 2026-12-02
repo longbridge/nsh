@@ -122,6 +122,8 @@ pub(crate) fn root() -> PathBuf {
 pub(crate) fn build(release: bool, dev: bool, abis: &[String]) -> anyhow::Result<PathBuf> {
     let sdk = Sdk::find()?;
     let profile = if release { "release" } else { "debug" };
+    // The checkout's `target/`, wherever Cargo builds: a checkout's `nsh`
+    // looks for it next to its own profile directory there.
     let out = root().join("target/android").join(if dev {
         format!("{profile}-dev")
     } else {
@@ -354,8 +356,7 @@ fn cargo_lib(
     }
     term::cargo(&mut cmd, &format!("libnsh.so for {abi}"))?;
     let profile = if release { "release" } else { "debug" };
-    Ok(root()
-        .join("target")
+    Ok(crate::cargo::target_dir()?
         .join(triple)
         .join(profile)
         .join("libnsh.so"))

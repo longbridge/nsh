@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
@@ -646,12 +653,14 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (canvas `measureText`
-through imports, cached), and runs are drawn at the positions computed here so the baseline lands where layout put
-it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
-font's advances depend on the ratio; the caches are cleared when the ratio changes. Text with numeric variants (`tabular-nums`, ...) and color emoji are measured against what the DOM draws, since
-canvas measures them differently. The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with
-CJK punctuation's line start and end rules) depend on nothing of the browser and are tested on the host
+Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (through imports,
+cached), and runs are drawn at the positions computed here so the baseline lands where layout put it. Widths are
+measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas
+`measureText` measures some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical
+sizes). Figures (digits and the signs numbers are written with) are measured by their characters and pairs, so a
+live value does not lay the hidden run out on every update; the caches are cleared when the pixel ratio changes.
+The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and
+end rules) depend on nothing of the browser and are tested on the host
 (`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
@@ -1016,8 +1025,8 @@ browsers' touches into what phones report:
 
 ## Fonts
 
-`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, `measureText` measures
-with a fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
+`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, text is measured with a
+fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
@@ -1200,12 +1209,15 @@ backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
-is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, href]`)
+is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, stop, href]`)
 when its address is one a browser opens from a page (`textLinkAddress`: `http:`, `https:`, `mailto:`, `tel:` and
 paths, under the site's base as a `Link`'s `href`, `linkHref`); an `#anchor` of the document and any other scheme (an
 app's own routes, `javascript:`) stay a span, pressed as before. The `a` keeps its run's shaping, bidi order, color
 and decoration (a rule of the runtime's stylesheet takes the browser's off `a.nsh-link`), is not draggable (a drag
-selects its characters) and keeps `tabindex="-1"`, as Tab passes the web's links of text. Its clicks are a `Link`'s
+selects its characters). A link that is a stop of Tab (`stop`, `TextLink::focus_stop`) is one after its text, its
+first element the stop (`linkStops`); a span drawing one is read as a link. The keyboard focus there is the link's
+(`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
+again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.

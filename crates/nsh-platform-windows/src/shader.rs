@@ -108,6 +108,10 @@ pub(crate) struct ShaderState {
     view: ShaderView,
     /// Its frame client runs.
     ticking: bool,
+    /// Generation counter for active frame-client registrations so starting a
+    /// finite transition replaces any drawing-only client with a deadline-aware
+    /// registration.
+    tick_gen: u64,
     /// Out of sight with a frame to render ([`reveal`]).
     hidden: bool,
     /// The bitmap of the last frame (made while drawing, which only sees
@@ -674,6 +678,12 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
         let now = Instant::now();
         shader.view.start_transition(duration, now);
         shader.until = Some(now + duration);
+        shader.hidden = false;
+        // Register a fresh frame client carrying `Next::At(deadline)` so the
+        // finite deadline is kept even if the shader was already ticking as
+        // drawing-only while all windows are hidden.
+        shader.tick_gen = shader.tick_gen.wrapping_add(1);
+        shader.ticking = false;
         shader.given[ShaderInput::To.index()] = None;
         shader.pictured = None;
     }
@@ -720,62 +730,111 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, base: Mat4) {
 }
 
 /// Starts rendering the view on its surface's frame ticker if it has a
-/// frame to render.
+/// frame to render or a finite transition deadline to keep.
 fn tick(view: &NshView) {
-    let surface = {
+    let (surface, initial_deadline, tick_gen) = {
         let mut state = view.state_mut();
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
+        let has_deadline = shader.until.is_some();
         if shader.ticking
-            || shader.hidden
+            || (shader.hidden && !has_deadline)
             || shader.renderer.is_none()
-            || !shader.view.wants_frame()
+            || (!shader.view.wants_frame() && !has_deadline)
         {
             return;
         }
         let Some(surface) = shader.surface.upgrade() else {
             return;
         };
+        if has_deadline {
+            shader.hidden = false;
+        }
         shader.ticking = true;
-        surface
+        let tick_gen = shader.tick_gen;
+        let initial_deadline = shader.until.map(|u| surface.clock_at(u));
+        (surface, initial_deadline, tick_gen)
     };
     let id = view.id();
-    surface.on_draw_frame(move |surface, _now| {
+    surface.on_frame_at(initial_deadline, move |surface, _now| {
         let Some(view) = surface.view(id) else {
-            return false;
+            return crate::surface::Next::Done;
         };
-        let go_on = frame(surface, &view);
-        if !go_on && let Some(shader) = view.state_mut().shader.as_mut() {
+        let stale = view
+            .state()
+            .shader
+            .as_ref()
+            .is_none_or(|s| s.tick_gen != tick_gen);
+        if stale {
+            return crate::surface::Next::Done;
+        }
+        let next = frame(surface, &view);
+        if next == crate::surface::Next::Done
+            && let Some(shader) = view.state_mut().shader.as_mut()
+            && shader.tick_gen == tick_gen
+        {
             shader.ticking = false;
         }
-        go_on
+        next
     });
 }
 
-/// One frame of the ticker: renders, collects; whether to tick again.
-fn frame(surface: &Rc<Surface>, view: &NshView) -> bool {
-    if !in_sight(view) {
-        let mut state = view.state_mut();
-        let Some(shader) = state.shader.as_mut() else {
-            return false;
+/// One frame of the ticker: renders, collects; returns [`Next::At`] while a
+/// finite shader deadline is active, [`Next::Frame`] for drawing-only work, or
+/// [`Next::Done`] when stopped or paused into `HIDDEN`.
+fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
+    use crate::surface::Next;
+
+    if !in_sight_on(surface, view) {
+        let ended = {
+            let mut state = view.state_mut();
+            let Some(shader) = state.shader.as_mut() else {
+                return Next::Done;
+            };
+            let now = Instant::now();
+            match shader.until {
+                Some(until) if now < until => {
+                    // Preserve the finite deadline with the scheduler without
+                    // burning GPU frames while hidden.
+                    return Next::At(surface.clock_at(until));
+                }
+                Some(_) => {
+                    // Finite transition expired while hidden: release the
+                    // deadline and retained start picture on schedule.
+                    shader.until = None;
+                    shader.start = None;
+                    if shader.view.wants_frame() && !shader.hidden {
+                        shader.hidden = true;
+                        let id = state.id;
+                        HIDDEN.with(|h| h.borrow_mut().push((Rc::downgrade(surface), id)));
+                    }
+                    true
+                }
+                None => {
+                    if !shader.hidden {
+                        shader.hidden = true;
+                        let id = state.id;
+                        HIDDEN.with(|h| h.borrow_mut().push((Rc::downgrade(surface), id)));
+                    }
+                    return Next::Done;
+                }
+            }
         };
-        if !shader.hidden {
-            shader.hidden = true;
-            let id = state.id;
-            HIDDEN.with(|h| h.borrow_mut().push((Rc::downgrade(surface), id)));
+        if ended {
+            view.redraw();
         }
-        return false;
+        return Next::Done;
     }
     let scale = surface.scale();
     let draw = {
         let mut state = view.state_mut();
         let frame_size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
-            return false;
+            return Next::Done;
         };
         let Some(renderer) = shader.renderer.clone() else {
-            return false;
+            return Next::Done;
         };
         shader.view.set_size(
             size(Points(frame_size.width.0), Points(frame_size.height.0)),
@@ -794,10 +853,17 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> bool {
     if draw {
         view.redraw();
     }
-    view.state()
-        .shader
-        .as_ref()
-        .is_some_and(|s| s.view.wants_frame() || s.until.is_some())
+    let state = view.state();
+    let Some(shader) = state.shader.as_ref() else {
+        return Next::Done;
+    };
+    if let Some(until) = shader.until {
+        Next::At(surface.clock_at(until))
+    } else if shader.view.wants_frame() {
+        Next::Frame
+    } else {
+        Next::Done
+    }
 }
 
 /// Whether `view` may show: attached to its surface, with neither it nor
@@ -817,6 +883,20 @@ fn in_sight(view: &NshView) -> bool {
         at = v.parent_view();
     }
     true
+}
+
+/// Whether `view` may show in `surface`: attached with visible ancestors, and
+/// its owning native window (if any) is currently visible, unminimized,
+/// uncloaked, and on a seen display.
+fn in_sight_on(surface: &Surface, view: &NshView) -> bool {
+    if !in_sight(view) {
+        return false;
+    }
+    if surface.testing() {
+        return true;
+    }
+    let hwnd = crate::app_window::hwnd_showing(surface, view);
+    hwnd.is_invalid() || (crate::system::window_shown(hwnd) && crate::presence::screen_seen())
 }
 
 /// Starts the shader views that came into sight (before every frame of a
@@ -845,13 +925,20 @@ pub(crate) fn reveal() {
     let shown: Vec<NshView> = HIDDEN.with(|h| {
         let mut shown = Vec::new();
         h.borrow_mut().retain(|(surface, id)| {
-            let Some(view) = surface.upgrade().and_then(|s| s.view(*id)) else {
+            let Some(surface) = surface.upgrade() else {
                 return false;
             };
-            if !view.state().shader.as_ref().is_some_and(|s| s.hidden) {
+            let Some(view) = surface.view(*id) else {
+                return false;
+            };
+            let Some(state) = view.try_state() else {
+                return true;
+            };
+            if !state.shader.as_ref().is_some_and(|s| s.hidden) {
                 return false;
             }
-            if !in_sight(&view) {
+            drop(state);
+            if !in_sight_on(&surface, &view) {
                 return true;
             }
             shown.push(view);
@@ -1059,18 +1146,34 @@ fn give(view: &NshView, input: ShaderInput, pixels: &Pixels) {
 /// this frame's, never its own output of an earlier frame that the rest
 /// of the back buffer still holds. Views that no longer read it leave
 /// the surface's list.
+/// Where every view in `surface` whose shader reads what is behind it draws,
+/// in DIPs. Views that no longer read it leave the surface's list.
 pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
     let mut areas = Vec::new();
     surface.backdrop_readers.borrow_mut().retain(|&id| {
         let Some(view) = surface.view(id) else {
             return false;
         };
-        let reads = view
-            .state()
-            .shader
-            .as_ref()
-            .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
-        if reads && let Some(area) = backdrop_area(&view) {
+        let (shader, filter) = {
+            let s = view.state();
+            let shader = s
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
+            // A `backdropFilter` reads what is behind the view and the
+            // blur's reach around it: drawn again only in part, it would
+            // read its own earlier output there and draw over it twice.
+            let filter = s.style.effects.as_deref().map_or(0.0, |e| {
+                if crate::decor::layer::filters_visible(&e.backdrop_filters) {
+                    crate::decor::layer::filters_outset(&e.backdrop_filters).max(f32::MIN_POSITIVE)
+                } else {
+                    0.0
+                }
+            });
+            (shader, filter)
+        };
+        let reads = shader || filter > 0.0;
+        if reads && let Some(area) = backdrop_area(&view, filter) {
             areas.push(area);
         }
         reads
@@ -1078,11 +1181,11 @@ pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
     areas
 }
 
-/// Where `view` reads what is behind it: its box and overflow in the
-/// window's DIPs, a point out for the pixels the read rounds to. `None`
-/// when it reads nothing (out of sight, or drawn offscreen under a
-/// projective transform).
-fn backdrop_area(view: &NshView) -> Option<D2D_RECT_F> {
+/// Where `view` reads what is behind it: its box and overflow (and `reach`
+/// points more for a backdrop filter) in the window's DIPs, a point out for
+/// the pixels the read rounds to. `None` when it reads nothing (out of
+/// sight, or drawn offscreen under a projective transform).
+fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     if !in_sight(view) {
         return None;
     }
@@ -1091,7 +1194,7 @@ fn backdrop_area(view: &NshView) -> Option<D2D_RECT_F> {
         return None;
     }
     let s = view.state();
-    let o = overflow(&s) + 1.0;
+    let o = overflow(&s).max(reach) + 1.0;
     let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
     Some(crate::compose::map_bounds(
         &world.to_3x2(),
@@ -1551,11 +1654,40 @@ mod tests {
         panel.state_mut().frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
         set(&surface, &panel, Some(Arc::new(layer)));
         assert!(surface.backdrop_readers.borrow().contains(&2));
-        let a = backdrop_area(&panel).expect("in sight");
+        let a = backdrop_area(&panel, 0.0).expect("in sight");
         assert_eq!((a.left, a.top, a.right, a.bottom), (5.0, 15.0, 45.0, 65.0));
         panel.state_mut().style.hidden = true;
-        assert!(backdrop_area(&panel).is_none(), "hidden: it reads nothing");
+        assert!(
+            backdrop_area(&panel, 0.0).is_none(),
+            "hidden: it reads nothing"
+        );
         // Without a GPU device nothing is read: it leaves the list.
+        assert!(backdrop_areas(&surface).is_empty());
+        assert!(surface.backdrop_readers.borrow().is_empty());
+    }
+
+    /// A view with a backdrop filter reads what is behind it and the blur's
+    /// reach: a partial frame that meets it draws all of that again, or
+    /// the filter reads its own earlier output and draws over it twice.
+    #[test]
+    fn a_backdrop_filter_reads_its_box_and_the_blur_reach() {
+        let surface = surface();
+        let panel = mount(&surface, 2, ShaderRole::Fill);
+        {
+            let mut s = panel.state_mut();
+            s.frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
+            s.style.effects = Some(Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(2.0))],
+                ..Default::default()
+            }));
+        }
+        surface.backdrop_readers.borrow_mut().push(2);
+        let areas = backdrop_areas(&surface);
+        // 3 x the blur radius, and a point for rounding.
+        let a = areas.first().expect("read");
+        assert_eq!((a.left, a.top, a.right, a.bottom), (3.0, 13.0, 47.0, 67.0));
+        // Without the filter it reads nothing and leaves the list.
+        panel.state_mut().style.effects = None;
         assert!(backdrop_areas(&surface).is_empty());
         assert!(surface.backdrop_readers.borrow().is_empty());
     }
@@ -1665,5 +1797,204 @@ mod tests {
         surface.invalidate();
         assert!(picture(&fx), "the whole window draws again");
         assert!(!picture(&fx));
+    }
+
+    /// A finite shader run (`until: Some(deadline)`) registers
+    /// `Next::At(deadline)` with the surface scheduler rather than
+    /// `Next::Frame`, and releases both `until` and the retained `start`
+    /// picture on schedule even when all windows are hidden.
+    #[test]
+    fn finite_shader_registers_next_at_and_clears_until_and_start_while_hidden() {
+        let surface = Surface::new(Default::default());
+        let hwnd = crate::window::create(
+            &surface,
+            "NSH hidden finite shader",
+            (160, 120),
+            None,
+            false,
+        )
+        .unwrap();
+        // Window stays hidden -> `!in_sight_on(&surface, &view)`.
+        let view = mount(&surface, 4, ShaderRole::Transition);
+        let until = Instant::now() + Duration::from_millis(250);
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("shader state");
+            shader.until = Some(until);
+            shader.set_start(Pixels {
+                width: 1,
+                height: 1,
+                data: vec![1, 2, 3, 255],
+            });
+        }
+
+        // Step while hidden before deadline: must return `Next::At`, NOT `Next::Frame`.
+        let next = frame(&surface, &view);
+        assert!(
+            matches!(next, crate::surface::Next::At(at) if at > 0.0),
+            "finite shader run must return Next::At(deadline), got {next:?}"
+        );
+        // When a GPU shader renderer is available, also verify `tick(&view)`
+        // registers a real deadline with the surface scheduler.
+        if view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(|s| s.renderer.is_some())
+        {
+            {
+                let mut s = view.state_mut();
+                let shader = s.shader.as_mut().unwrap();
+                shader.ticking = false;
+                shader.hidden = false;
+            }
+            tick(&view);
+            assert!(
+                surface.has_frame_deadline_for_test(),
+                "finite shader must register a non-None deadline with the surface scheduler"
+            );
+        }
+
+        // Advance past deadline while still hidden: `frame` must clear BOTH
+        // `until` and the retained `start` picture and return `Next::Done`.
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().unwrap();
+            shader.until = Some(Instant::now() - Duration::from_millis(1));
+        }
+        assert_eq!(frame(&surface, &view), crate::surface::Next::Done);
+        {
+            let s = view.state();
+            let shader = s.shader.as_ref().unwrap();
+            assert!(
+                shader.until.is_none(),
+                "expired finite shader must clear `until` while hidden"
+            );
+            assert!(
+                shader.start.is_none(),
+                "expired finite shader must release retained `start` picture while hidden"
+            );
+        }
+
+        // SAFETY: destroying the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd) };
+    }
+
+    /// When a visible window becomes unseen via session lock (retaining its
+    /// swap chain) or resumes via session unlock / committed shell uncloak
+    /// without DWM sending `WM_PAINT`, `visibility_changed` must reveal and
+    /// resume the paused `HIDDEN` drawing-only shader through the real
+    /// `presence::screen_seen()` and `handle_cloak_event` paths.
+    #[test]
+    fn unseen_and_uncloaked_shader_window_resumes_without_wm_paint() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+        };
+
+        struct UnlockOnDrop(Rc<Surface>);
+        impl Drop for UnlockOnDrop {
+            fn drop(&mut self) {
+                crate::presence::session_changed(&self.0, WTS_SESSION_UNLOCK);
+            }
+        }
+
+        let surface = Surface::new(Default::default());
+        let hwnd =
+            crate::window::create(&surface, "NSH uncloak shader", (200, 140), None, false).unwrap();
+        // SAFETY: show the test's own window without activation.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        surface.paint();
+
+        let time_shader = Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f {\n    return vec4f(uv, sin(nsh.time), 1.0);\n}\n",
+        )
+        .expect("valid time shader");
+        let layer = Arc::new(ShaderLayer::new(time_shader, &[], &mut Vec::new()));
+        apply(
+            &surface,
+            &[
+                MountItem::Create {
+                    id: 12,
+                    kind: ViewKind::View,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 12,
+                    before: None,
+                },
+                MountItem::Shader {
+                    id: 12,
+                    layer: Some(layer),
+                },
+            ],
+        );
+        let view = surface.view(12).expect("shader view");
+        let has_renderer = view
+            .state()
+            .shader
+            .as_ref()
+            .is_some_and(|s| s.renderer.is_some());
+
+        // 1. Exercise real `presence::screen_seen()` path: locking the session
+        // keeps the window `WS_VISIBLE` with its swap chain intact while
+        // `in_sight_on` becomes false and moves the shader into `HIDDEN`.
+        let _unlock = UnlockOnDrop(surface.clone());
+        crate::presence::session_changed(&surface, WTS_SESSION_LOCK);
+        assert_eq!(frame(&surface, &view), crate::surface::Next::Done);
+        if let Some(s) = view.state_mut().shader.as_mut() {
+            s.ticking = false;
+        }
+        assert!(
+            view.state().shader.as_ref().is_some_and(|s| s.hidden),
+            "unseen drawing-only shader must move to HIDDEN"
+        );
+        if crate::gfx::get().is_ok() {
+            assert!(
+                surface.swap.borrow().is_some(),
+                "visible window on locked screen keeps its swap chain"
+            );
+        }
+
+        // Unlocking the session sends no `WM_PAINT`: `visibility_changed` must
+        // call `shader::reveal()`, clearing `hidden` and resuming ticking.
+        crate::presence::session_changed(&surface, WTS_SESSION_UNLOCK);
+        assert!(
+            !view.state().shader.as_ref().is_some_and(|s| s.hidden),
+            "session unlock must reveal paused HIDDEN shader without WM_PAINT"
+        );
+        if has_renderer {
+            assert!(
+                view.state().shader.as_ref().is_some_and(|s| s.ticking),
+                "revealed drawing-only shader must resume ticking immediately"
+            );
+        }
+
+        // 2. Exercise `EVENT_OBJECT_UNCLOAKED` -> `handle_cloak_event` ->
+        // `lifecycle_changed` -> `visibility_changed` -> `shader::reveal()`
+        // without `WM_PAINT` (and without any `cfg!(test)` branch in `cloaked`).
+        view.state_mut().style.hidden = true;
+        assert_eq!(frame(&surface, &view), crate::surface::Next::Done);
+        if let Some(s) = view.state_mut().shader.as_mut() {
+            s.ticking = false;
+        }
+        assert!(view.state().shader.as_ref().is_some_and(|s| s.hidden));
+        view.state_mut().style.hidden = false;
+        crate::presence::notify_cloak_event_for_test(hwnd);
+        assert!(
+            !view.state().shader.as_ref().is_some_and(|s| s.hidden),
+            "committed shell uncloak notification must reveal paused HIDDEN shader without WM_PAINT"
+        );
+        if has_renderer {
+            assert!(
+                view.state().shader.as_ref().is_some_and(|s| s.ticking),
+                "uncloak-revealed shader must resume ticking immediately"
+            );
+        }
+
+        drop(_unlock);
+        // SAFETY: destroying the test's own window.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

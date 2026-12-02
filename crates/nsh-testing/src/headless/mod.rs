@@ -63,9 +63,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
-    ApproxTextEngine, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, MountBatch,
-    MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size, SubmitBehavior,
-    TextEngine,
+    AlertDialogRequest, ApproxTextEngine, Command, DialogButtonStyle, EventKind, EventPayload,
+    MountBatch, MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size,
+    SubmitBehavior, TextEngine,
     geometry::{point, px},
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
@@ -246,7 +246,7 @@ where
 type Observer = Box<dyn FnMut(&str, &MountBatch) + Send>;
 
 /// Answers a dialog ([`Headless::on_dialog`]).
-type DialogHandler = Box<dyn FnMut(&Dialog) -> DialogAnswer + Send>;
+type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 
 /// Takes the app's `nsh/host` calls ([`Headless::on_host_call`]): their
 /// id, the host's function and its argument.
@@ -300,7 +300,8 @@ enum Dialogs {
 
 /// What [`Headless::pump`] saw.
 enum Pumped {
-    /// A batch, applied.
+    /// A batch, applied, or a stub route's function answered: something
+    /// came, so the caller looks again.
     Batch,
     /// The app threw.
     Error,
@@ -357,6 +358,9 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// app with fakes must not start one with others: it would wait for itself.
 pub struct Headless {
     engine: Engine,
+    /// The stub network's answers still to come, and its route functions'
+    /// answers as they come ([`Headless::watch_stub`]).
+    stub: Option<(Arc<stub::Awaited>, Receiver<()>)>,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
     /// The app's errors seen while waiting, for the next check.
@@ -622,6 +626,7 @@ impl Headless {
             screen.set_window_hidden(ROOT_ID, true);
         }
         Ok(Headless {
+            stub: None,
             engine,
             batches,
             errors,
@@ -963,7 +968,10 @@ impl Headless {
 
     /// Answers the dialogs steps show with `handler`, instead of
     /// [`default_answer`].
-    pub fn on_dialog(&mut self, handler: impl FnMut(&Dialog) -> DialogAnswer + Send + 'static) {
+    pub fn on_dialog(
+        &mut self,
+        handler: impl FnMut(&AlertDialogRequest) -> DialogAnswer + Send + 'static,
+    ) {
         self.dialogs = Dialogs::Handler(Box::new(handler));
     }
 
@@ -975,7 +983,7 @@ impl Headless {
     }
 
     /// The oldest dialog shown and not answered yet.
-    pub fn pending_dialog(&self) -> Option<&Dialog> {
+    pub fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.screen.pending_dialog()
     }
 
@@ -1511,6 +1519,9 @@ impl Headless {
                     }
                     Err(_) => return Pumped::Timeout,
                 },
+                recv(self.stub.as_ref().map_or(&crossbeam_channel::never(), |(_, rx)| rx)) -> _ => {
+                    return Pumped::Batch;
+                }
                 default(timeout) => {}
             }
             if framed {
@@ -1610,6 +1621,13 @@ impl Headless {
                 }
                 return true;
             }
+            // The stub network's answers all wait for the clock to move:
+            // waiting in real time brings none of them.
+            if self.host.calls_in_flight() == 0
+                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+            {
+                return true;
+            }
             // What comes from elsewhere comes in real time.
             match self.pump((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
@@ -1618,6 +1636,15 @@ impl Headless {
                 Pumped::Timeout => return Instant::now() < end,
             }
         }
+    }
+
+    /// Settles steps by `network`'s answers still to come: on a manual
+    /// clock a step does not wait in real time for answers that wait for
+    /// the clock, and a route function's answer ends a wait at once.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn watch_stub(&mut self, network: &StubNetwork) {
+        let rx = network.awaited.subscribe();
+        self.stub = Some((network.awaited.clone(), rx));
     }
 
     /// Applies batches until the app is done with a step, or for 2 s at
@@ -2995,7 +3022,7 @@ fn no_windows() -> String {
 /// out does: its cancel button, else closed when it can be; a dialog that
 /// can only be answered by one of its other buttons needs the test's
 /// answer ([`Headless::on_dialog`]).
-pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
+pub fn default_answer(dialog: &AlertDialogRequest) -> Result<DialogAnswer, String> {
     if let Some(cancel) = dialog
         .buttons
         .iter()
@@ -3013,7 +3040,7 @@ pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
 }
 
 /// A dialog, as errors name it: its title, else its message.
-fn describe(dialog: &Dialog) -> String {
+fn describe(dialog: &AlertDialogRequest) -> String {
     format!(
         "{:?}",
         dialog
@@ -3547,6 +3574,88 @@ mod tests {
         // `QUIET` each at least.
         let took = started.elapsed();
         assert!(took < QUIET * STEPS, "{took:?}");
+    }
+
+    /// A press that fetches `https://api.test/x`, showing the answer.
+    #[component]
+    fn Fetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            let answer = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set(answer.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Go")),
+            )
+            .child(view().on_press(|| {}).child(text("Noop")))
+    }
+
+    /// `Fetcher` on a manual clock, its requests answered by `route`.
+    fn fetcher_on_stub(route: StubRoute) -> Headless {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_due_on_the_clock() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(StubResponse {
+            body: b"done".to_vec(),
+            delay: Duration::from_secs(10),
+            ..StubResponse::default()
+        }));
+        let started = Instant::now();
+        app.press("Go").unwrap();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Waiting in real time brings no response the clock holds back:
+        // no step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        app.wait(Duration::from_secs(10)).unwrap();
+        assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_route_function_answer_ends_the_step() {
+        const STEPS: u32 = 20;
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, a little later.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                reply.send(StubResponse {
+                    body: b"done".to_vec(),
+                    ..StubResponse::default()
+                });
+            });
+        });
+        let mut app = fetcher_on_stub(StubRoute::Handler(handler));
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Go").unwrap();
+            assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+        }
+        // Each step ended once the answer came, not a quiet window later
+        // (the answers after the first change nothing on screen).
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
     }
 
     /// An avatar that falls back to initials when its picture fails, and a
@@ -4459,6 +4568,86 @@ mod tests {
                 // closed.
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
+        }
+    }
+
+    /// A page with a button before the one that opens a dialog that
+    /// focuses nothing as it opens; the dialog counts its confirmations
+    /// and closes on Escape.
+    #[component]
+    fn QuietDialogFromButton() -> impl IntoElement {
+        let open = signal(false);
+        let confirms = signal(0);
+        let button = move |id: &'static str| {
+            view()
+                .test_id(id)
+                .on_press(move || match id {
+                    "confirm" => confirms.update(|n| *n += 1),
+                    _ => open.set(id == "open"),
+                })
+                .child(text(id))
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("confirms {}", confirms.get())))
+            .child(button("other"))
+            .child(button("open"))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .auto_focus(false)
+                        .close_on_escape(true)
+                        .on_close(move || open.set(false))
+                        .child(button("confirm"))
+                        .child(button("close"))
+                })
+            }))
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+        for os in [Os::MacOs, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<QuietDialogFromButton>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let id = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap())
+            {
+                crate::screen::Pick::One(id) => id,
+                _ => panic!("{s} is shown"),
+            };
+            let opener = id(&app, "id:open");
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            // No control of the dialog has the focus: a second Return,
+            // the key the user was pressing, confirms nothing.
+            let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
+            let focus = app.screen().key_focus();
+            assert!(
+                focus != Some(confirm) && focus != Some(closer),
+                "{os:?}: {focus:?}"
+            );
+            app.press_key("return").unwrap();
+            app.wait(Duration::from_millis(100)).unwrap();
+            assert_eq!(app.screen().count("text:confirms 0"), Ok(1), "{os:?}");
+            // Tab goes into the dialog and round inside it.
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("shift+tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            // Closed, the button that opened it has the focus again.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
         }
     }
 

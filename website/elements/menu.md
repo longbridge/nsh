@@ -37,7 +37,7 @@ the first, a view at a time, stopping at the ends (a `MenuList` the same, see [L
 it the keyboard focus, so the keys go on from the item under the pointer; style an item's `focus:` state as its
 `hover:` one. In a popup a letter or digit moves the focus to the next enabled item whose text (or
 `accessibilityLabel`) starts with it, as `Select`'s list does: the same letter again moves on among those items, and
-letters typed in quick succession match a prefix. They act on the menu or submenu the focus is in, a text field in the
+letters typed in quick succession match a prefix, a Space between them included. They act on the menu or submenu the focus is in, a text field in the
 menu keeps them, and an item out of view scrolls into it.
 In a popup and in a terminal, Right, Return or Space on a `Submenu`'s item opens it with the keyboard focus on
 its first enabled item; Left on one of its items, or Escape, closes it and puts the focus back on its item. A submenu

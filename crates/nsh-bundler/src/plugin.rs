@@ -83,6 +83,10 @@ pub(crate) struct ThemeSetup {
 pub(crate) const APP_MODULE: &str = "virtual:nsh-app";
 const APP_ID: &str = "\0nsh-app";
 
+/// The release apps are built for: this NSH's. The app module hands it to the
+/// runtime (`target` of `nsh:rt`), which applies the behavior of that release.
+pub(crate) const TARGET: &str = env!("CARGO_PKG_VERSION");
+
 /// The module that hands the runtime the app's translations and language
 /// data, imported first by the entry so that it runs before any other
 /// module's code.
@@ -621,9 +625,12 @@ impl Plugin for NshPlugin {
             }));
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
-            // `setup`'s fifth argument; a runtime that predates it ignores it.
+            // The release the app is built for (`target`) comes first, before
+            // any module of the app runs; `setup`'s fifth argument hands over
+            // the app's information. A runtime that predates either ignores it.
             let code = format!(
-                "import {{ setup }} from \"nsh:rt\";\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nrt.target?.({:?});\nrt.setup(null, null, null, null, {});",
+                TARGET,
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -894,6 +901,14 @@ mod tests {
             ..Default::default()
         };
         let development = info(&bundle(&options(true)).unwrap().code);
+        // The release the app is built for comes before anything else.
+        for development in [true, false] {
+            let code = bundle(&options(development)).unwrap().code;
+            // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
+            let target = code.find(".target?.(").expect(&code);
+            assert_eq!(&code[target + 11..][..TARGET.len()], TARGET, "{code}");
+            assert!(target < code.find("setup(").expect(&code), "{code}");
+        }
         assert_eq!(
             development,
             serde_json::json!({

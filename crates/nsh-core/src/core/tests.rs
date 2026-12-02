@@ -9476,6 +9476,29 @@ fn zoomable_decodes_per_element() {
 }
 
 #[test]
+fn auto_focus_decodes_per_element() {
+    use crate::{
+        ModalProp,
+        js::host::{HostCx, HostProps},
+    };
+    // Inputs and dialogs share the name: each element decodes it as its own
+    // prop.
+    let decode = |tag: Tag| {
+        let mut cx = HostCx::for_element(tag);
+        <Prop as HostProps>::decode("autoFocus", &HostTestValue::Bool(false), &mut cx)
+            .expect("an autoFocus prop")
+            .expect("a value")
+    };
+    assert_eq!(decode(Tag::Input), Prop::AutoFocus(false));
+    assert_eq!(decode(Tag::Modal), Prop::Modal(ModalProp::AutoFocus(false)));
+    // Cleared from JS, a dialog focuses its first control again.
+    assert_eq!(
+        Prop::Modal(ModalProp::AutoFocus(false)).reset(),
+        Some(Prop::Modal(ModalProp::AutoFocus(true)))
+    );
+}
+
+#[test]
 fn supported_orientations_decode_per_element() {
     use crate::{
         ModalConfig, ModalProp, ScreenProp,
@@ -13180,6 +13203,36 @@ fn the_input_modality_alone_sends_nothing() {
     assert!(c.commit().is_none_or(|b| b.items.is_empty()));
     c.set_input_modality(InputModality::Pointer);
     assert!(c.commit().is_none_or(|b| b.items.is_empty()));
+}
+
+#[test]
+fn components_read_the_input_modality_the_shown_focus_follows() {
+    use crate::{element::input_modality, platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    let read = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        input_modality()
+    };
+    // Before any input there is none.
+    assert_eq!(read(&c), None);
+    // A press that focuses the view: the pointer's, its focus not shown.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(!focus_visible(&c, 2));
+    // A key: the keyboard's, and the focus shows.
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Keyboard));
+    assert!(focus_visible(&c, 2));
+    // A pointer again: read at once, the shown focus kept until it moves.
+    c.set_input_modality(InputModality::Pointer);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(focus_visible(&c, 2));
 }
 
 #[test]
@@ -18210,6 +18263,34 @@ mod components {
         );
         assert!(view_style_of(&batch, 4).is_none());
         assert!(view_style_of(&batch, 6).is_none());
+    }
+
+    #[test]
+    fn an_unknown_token_substitution_recovers_when_its_value_becomes_valid() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens.clone());
+        view_with_classes(&mut c, 2, "w-(--width)");
+        let batch = c.commit().unwrap();
+        let before = frame_of(&batch, 2).expect("the view is framed").size.width;
+        assert_ne!(before, px(4.0));
+        let key = c.key(2).unwrap();
+        assert_ne!(
+            c.nodes[key as usize].classes.as_ref().unwrap().deps() & crate::tailwind::deps::THEME,
+            0
+        );
+
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 2)
+                .expect("the valid token restyles the view")
+                .size
+                .width,
+            px(4.0)
+        );
     }
 
     #[test]
@@ -32519,6 +32600,60 @@ mod rust_windows {
         assert!(c.commit().is_none_or(|b| window_commands(&b).is_empty()));
     }
 
+    #[test]
+    fn builtin_windows_need_no_window_grant_and_do_not_count_toward_max() {
+        use crate::element::desktop::{open_builtin_window, open_window};
+        let app = |windows: Option<crate::access::WindowsGrant>| {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            let mut access = crate::access::Access::all();
+            access.declared.windows = windows;
+            c.set_access(std::sync::Arc::new(access));
+            c.mount_root(&Root::of::<Empty>());
+            let _ = c.commit().unwrap();
+            c
+        };
+        // No `capabilities.windows` (most apps): the update prompt still
+        // opens, and the app's own windows still do not.
+        let mut c = app(None);
+        {
+            let _entered = c.components.runtime.enter();
+            let prompt = open_builtin_window(|| open_window(window().id("nsh-updater")));
+            assert!(prompt.is_some(), "NSH's own window opens without the grant");
+            assert!(open_window(window().id("doc")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("only the prompt opens: {commands:?}");
+        };
+        assert_eq!(open.options.id, "nsh-updater");
+        // `max: 1` with the prompt open: the app's one window still opens.
+        let mut c = app(Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        }));
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_builtin_window(|| open_window(window().id("nsh-updater"))).is_some());
+        }
+        let _ = c.commit().unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_window(window().id("doc")).is_some());
+            assert!(open_window(window().id("other")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("the app's window opens beside the prompt: {commands:?}");
+        };
+        assert_eq!(open.options.id, "doc");
+    }
+
     thread_local! {
         static PRESSES: RefCell<Vec<(String, crate::desktop::CloseReason)>> =
             const { RefCell::new(Vec::new()) };
@@ -33517,6 +33652,117 @@ mod rust_windows {
         }
     }
 
+    /// A dialog that draws its panel in an overlay of its own root view,
+    /// next to a popover of the page holding a control.
+    #[component]
+    fn OverlayFocusDialog() -> impl IntoElement {
+        view()
+            .child(overlay().child(view().on_press(|| {}).child(text("page"))))
+            .child(
+                modal().child(
+                    overlay()
+                        .child(text("title"))
+                        .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                        .child(view().on_press(|| {}).child(text("ok")))
+                        .child(input()),
+                ),
+            )
+    }
+
+    /// A dialog whose only control is after a hidden overlay of its own
+    /// holding another.
+    #[component]
+    fn HiddenOverlayFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(
+                    overlay()
+                        .hidden()
+                        .child(view().on_press(|| {}).child(text("hidden"))),
+                )
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// The view holding text `label` in `batch`.
+    fn text_parent(batch: &MountBatch, label: &str) -> Option<NodeId> {
+        let id = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == label => Some(*id),
+            _ => None,
+        })?;
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_dialog_drawn_in_its_own_overlay_focuses_its_first_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<OverlayFocusDialog>());
+            let batch = c.commit().unwrap();
+            let ok = text_parent(&batch, "ok").expect("the ok button");
+            assert_eq!(focus_commands(&batch), [ok], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_passes_over_its_hidden_overlays() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&Root::of::<HiddenOverlayFocusDialog>());
+        let batch = c.commit().unwrap();
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    /// A dialog that leaves the keyboard focus where it is as it opens.
+    #[component]
+    fn QuietFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .auto_focus(false)
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input()),
+        )
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_moves_no_focus_as_it_opens() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<QuietFocusDialog>());
+            let batch = c.commit().unwrap();
+            assert!(text_parent(&batch, "ok").is_some(), "{os:?}: the ok button");
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
@@ -33564,13 +33810,12 @@ mod rust_windows {
                 ..Default::default()
             });
         };
-        // Hidden since launch (`defaultVisible: false`), in Normal mode
+        // Hidden since launch, in Normal mode
         // until it shows in the mode it opens in: nothing kept yet, so the
         // placement of the last run stays.
         report(&mut c, state(0.0, WindowMode::Normal, false));
         c.set_main_window(&MainWindowOptions {
             restore_bounds: true,
-            default_visible: Some(false),
             ..Default::default()
         });
         report(&mut c, state(10.0, WindowMode::Normal, false));
@@ -36452,6 +36697,695 @@ fn overlay_prop(id: NodeId, prop: crate::OverlayProp) -> Op {
 }
 
 #[test]
+fn hint_open_changes_sync_the_overlay_once() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 0);
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::Open(Some(true)))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(inserts(&batch).contains(&(ROOT_ID, 4, None)));
+    assert_eq!(c.overlay_state.shown, 1);
+
+    // A commit changing nothing does not take the shown hint out and put it
+    // back, nor work out its host again.
+    assert!(!c.overlay_state.hosts_dirty);
+    assert!(!c.overlay_state.listeners_dirty);
+    assert!(c.commit().is_none(), "no overlay work and no mount batch");
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::Open(Some(false)))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id: 4 }))
+    );
+    assert_eq!(c.overlay_state.shown, 0);
+}
+
+#[test]
+fn an_overlay_released_before_sync_leaves_no_dirty_flags() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    c.commit();
+    assert!(!c.overlay_state.hosts_dirty);
+    assert!(!c.overlay_state.listeners_dirty);
+}
+
+#[test]
+fn nested_overlays_follow_their_overlay_ancestors_host() {
+    let mut c = core();
+    add(&mut c, 4, Tag::Overlay, ROOT_ID, &[]);
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let batch = c.commit().unwrap();
+    assert!(inserts(&batch).contains(&(ROOT_ID, 4, None)));
+    assert!(inserts(&batch).contains(&(ROOT_ID, 6, None)));
+    assert_eq!(c.overlay_state.shown, 2);
+
+    // Out of the tree, both leave their native host; back in, the outer
+    // one is in before the inner one that follows its host.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    for id in [4, 6] {
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id: at } if *at == id)),
+            "missing Remove for {id}"
+        );
+    }
+    assert_eq!(c.overlay_state.shown, 0);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let at = batch.items.iter().filter_map(|i| match i {
+        MountItem::Insert { child, .. } => Some(*child),
+        _ => None,
+    });
+    let position = |id| at.clone().position(|child| child == id);
+    assert!(position(4).is_some());
+    assert!(position(6).is_some());
+    assert!(position(4) < position(6));
+    assert_eq!(c.overlay_state.shown, 2);
+}
+
+#[test]
+fn depth_ordered_overlay_sync_covers_independent_overlays() {
+    let mut c = core();
+    // A depth-two hint inside two shown overlays.
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 14,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                14,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            Op::Insert {
+                parent: 4,
+                child: 14,
+                before: None,
+            },
+            // A detached chain, its inner overlay created first: the sync's
+            // depth order, not creation order, opens the outer one first.
+            Op::Create {
+                id: 22,
+                tag: Tag::Overlay,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(14, crate::OverlayProp::Open(Some(true))),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let inserts: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Insert { child, .. } if matches!(child, 14 | 20 | 22) => Some(*child),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inserts, [20, 22, 14]);
+}
+
+#[test]
+fn a_late_created_explicit_hint_anchor_starts_listening() {
+    let mut c = toolbar_core(&[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(20)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(hint_watched(&c, &[20]).is_empty());
+
+    add(
+        &mut c,
+        20,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[20]), [20]);
+}
+
+#[test]
+fn creating_an_explicit_hint_anchor_marks_overlay_listeners_dirty() {
+    let mut c = toolbar_core(&[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(20)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(!c.overlay_state.listeners_dirty);
+
+    apply(
+        &mut c,
+        vec![Op::Create {
+            id: 20,
+            tag: Tag::View,
+        }],
+    );
+    assert!(c.overlay_state.listeners_dirty);
+    assert!(!c.overlay_state.hosts_dirty);
+
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 20,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[20]), [20]);
+}
+
+#[test]
+fn an_off_tree_hint_sharing_an_anchor_takes_no_hover() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = toolbar_core(&[10]);
+    for id in [20, 30] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    id,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    id,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Listen {
+                    id,
+                    event: EventKind::Dismiss,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 30,
+        }],
+    );
+    c.commit();
+    assert!(c.overlay(c.key(20).unwrap()).is_some_and(|s| s.in_view));
+    assert!(c.overlay(c.key(30).unwrap()).is_some_and(|s| !s.in_view));
+    js_events(&mut c);
+
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    c.component_event(10, EventKind::MouseEnter, &mouse);
+    clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+    c.run_component_tasks();
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+        "the hint in the view shows: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 30 && matches!(kind, EventKind::Show | EventKind::Dismiss)),
+        "the off-tree hint takes no hover: {events:?}"
+    );
+
+    c.component_event(10, EventKind::MouseLeave, &mouse);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Dismiss),
+        "the hint in the view hides: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 30 && matches!(kind, EventKind::Show | EventKind::Dismiss)),
+        "the off-tree hint reports nothing: {events:?}"
+    );
+}
+
+#[test]
+fn an_off_tree_hint_sharing_an_anchor_takes_no_keyboard_focus() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        let mut c = core_on(os);
+        add(&mut c, 8, Tag::View, ROOT_ID, &[]);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        for id in [20, 30] {
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id,
+                        tag: Tag::Overlay,
+                    },
+                    overlay_prop(
+                        id,
+                        crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                    ),
+                    overlay_prop(
+                        id,
+                        crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                    ),
+                    Op::Listen {
+                        id,
+                        event: EventKind::Show,
+                        enabled: true,
+                    },
+                    Op::Listen {
+                        id,
+                        event: EventKind::Dismiss,
+                        enabled: true,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 30,
+            }],
+        );
+        c.commit();
+        js_events(&mut c);
+
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+            "{os:?}: the hint in the view shows: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 30),
+            "{os:?}: the off-tree hint takes no focus: {events:?}"
+        );
+
+        c.set_states(8, FOCUSED);
+        c.set_states(10, 0);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Dismiss),
+            "{os:?}: the hint in the view hides: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 30),
+            "{os:?}: the off-tree hint reports nothing: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_and_tree_changes_in_one_commit_use_the_current_in_view_state() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+
+    fn core_with_hint(os: crate::platform::Os) -> Core<FakeEngine> {
+        let mut c = core_on(os);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 20,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    20,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    20,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id: 20,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c
+    }
+
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        // Out in the last commit, back in and focused in this one: Show.
+        let mut c = core_with_hint(os);
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 20,
+            }],
+        );
+        c.commit();
+        js_events(&mut c);
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            }],
+        );
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+            "{os:?}: reinserted and focused in one commit: {events:?}"
+        );
+
+        // In during the last commit, out and focused in this one: no Show.
+        let mut c = core_with_hint(os);
+        js_events(&mut c);
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 20,
+            }],
+        );
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 20),
+            "{os:?}: removed and focused in one commit: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_focus_and_tree_changes_in_one_commit_use_live_in_view_state() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+
+    fn core_with_nested_hint() -> Core<FakeEngine> {
+        let mut c = core_on(crate::platform::Os::Windows);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 40,
+                    tag: Tag::Overlay,
+                },
+                Op::Create {
+                    id: 50,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    50,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    50,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id: 50,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: 40,
+                    child: 50,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 40,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c
+    }
+
+    // Out in the last commit, back in and focused in this one: Show.
+    let mut c = core_with_nested_hint();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 40,
+        }],
+    );
+    c.commit();
+    js_events(&mut c);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 40,
+            before: None,
+        }],
+    );
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(10, FOCUSED);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Show),
+        "nested overlay reinserted and focused in one commit: {events:?}"
+    );
+
+    // In during the last commit, out and focused in this one: no Show.
+    let mut c = core_with_nested_hint();
+    js_events(&mut c);
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 40,
+        }],
+    );
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(10, FOCUSED);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        !events.iter().any(|(id, ..)| *id == 50),
+        "nested overlay removed and focused in one commit: {events:?}"
+    );
+}
+
+#[test]
+fn hiding_the_last_anchored_overlay_clears_its_native_anchor() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Overlay,
+        ROOT_ID,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(
+            4,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )],
+    );
+    c.commit();
+    let key = c.key(4).unwrap();
+    assert!(c.overlay(key).is_some_and(|s| s.native_anchor.is_some()));
+    assert_eq!(c.overlay_state.shown, 1);
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(c.overlay_state.shown, 0);
+    assert!(c.overlay(key).is_some_and(|s| s.native_anchor.is_none()));
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == 4 && props.overlay_anchor.is_none()
+        )),
+        "the clearing props go out before the overlay is removed"
+    );
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == 4)),
+        "the hidden overlay leaves its host"
+    );
+}
+
+#[test]
 fn fixed_views_are_laid_out_in_their_root_view() {
     let mut c = core();
     // A padded box below another; a `fixed` bar inside it.
@@ -38920,6 +39854,175 @@ fn hint_anchors_listen_while_their_hints_are_in_the_view() {
     );
 }
 
+/// A hint anchored explicitly to a span listens through the text block the
+/// span is in now, after the span moves to another block.
+#[test]
+fn moving_a_hint_watched_span_rewatches_its_new_text_block() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                20,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(14)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14]), [10, 14]);
+
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 10,
+                child: 14,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 14,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14]), [12, 14]);
+}
+
+/// Moving a span that only contains a hint's anchor still moves the
+/// anchor's watch to the text block it is in now.
+#[test]
+fn moving_a_parent_span_rewatches_its_nested_hint_anchor_block() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 16,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 16,
+                before: None,
+            },
+            Op::Insert {
+                parent: 16,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                20,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(14)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14, 16]), [10, 14]);
+
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 10,
+                child: 16,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 16,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14, 16]), [12, 14]);
+}
+
 /// What telling the anchors of `n` tooltips in the view which listen
 /// looked at over two commits, one changing none of them and one hiding
 /// one ([`Components::watch_work`]).
@@ -39007,6 +40110,87 @@ fn bench_hint_overlays_per_commit() {
                 c.overlay_state.hinting.len(),
             );
         }
+    }
+}
+
+/// The ops attaching `rows` chains of `depth` views below `parent`, deepest
+/// first as a reconciler builds a subtree and attaches it upward.
+fn deep_rows_ops(rows: u32, depth: u32, parent: NodeId, first: NodeId) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for row in 0..rows {
+        let base = first + row * depth;
+        for level in 0..depth {
+            ops.push(Op::Create {
+                id: base + level,
+                tag: Tag::View,
+            });
+        }
+        for level in (1..depth).rev() {
+            ops.push(Op::Insert {
+                parent: base + level - 1,
+                child: base + level,
+                before: None,
+            });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: base,
+            before: None,
+        });
+    }
+    ops
+}
+
+/// One unrelated tooltip beside a large tree: the tree's mount and moves
+/// must not scan its subtrees once per node only because the tooltip exists.
+/// `cargo test --release -p nsh-core --lib bench_overlay_tree_mount_and_move
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_overlay_tree_mount_and_move() {
+    const DEPTH: u32 = 6;
+    const CONTAINER: NodeId = 900_000;
+    const MOVED_TO: NodeId = 900_002;
+    const FIRST: NodeId = 100_000;
+    for rows in [2_000u32, 4_000] {
+        let mut mounts = Vec::new();
+        let mut moves = Vec::new();
+        for _ in 0..5 {
+            let mut c = toolbar_core(&[2]);
+            give_tooltip(&mut c, 2, 4, "Unrelated");
+            add(&mut c, CONTAINER, Tag::View, ROOT_ID, &[]);
+            add(&mut c, MOVED_TO, Tag::View, ROOT_ID, &[]);
+            c.commit();
+
+            let ops = deep_rows_ops(rows, DEPTH, CONTAINER, FIRST);
+            let start = std::time::Instant::now();
+            apply(&mut c, ops);
+            c.commit().unwrap();
+            mounts.push(start.elapsed());
+
+            let mut moving = Vec::new();
+            for row in 0..rows {
+                let id = FIRST + row * DEPTH;
+                moving.push(Op::Remove {
+                    parent: CONTAINER,
+                    child: id,
+                });
+                moving.push(Op::Insert {
+                    parent: MOVED_TO,
+                    child: id,
+                    before: None,
+                });
+            }
+            let start = std::time::Instant::now();
+            apply(&mut c, moving);
+            c.commit().unwrap();
+            moves.push(start.elapsed());
+        }
+        eprintln!(
+            "{rows} rows x depth {DEPTH}, one tooltip: mount {:?}, move {:?}",
+            mounts.iter().min().unwrap(),
+            moves.iter().min().unwrap()
+        );
     }
 }
 
