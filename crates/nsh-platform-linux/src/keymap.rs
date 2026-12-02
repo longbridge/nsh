@@ -357,13 +357,11 @@ pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) ->
     if bound {
         return false;
     }
-    let focus = KeyFocus {
-        editing: root
-            .root()
-            .and_then(|r| r.focus())
-            .is_some_and(|focus| !focus.is::<NshView>()),
-        ..KeyFocus::default()
-    };
+    let mut focus = KeyFocus::default();
+    focus.editing = root
+        .root()
+        .and_then(|r| r.focus())
+        .is_some_and(|focus| !focus.is::<NshView>());
     let modifiers = typed_modifiers(key.modifier_state(), key.consumed_modifiers());
     match keymap.find_typed(root.id(), &text, modifiers, focus, repeat, false) {
         KeyMatch::Fire(id) => {

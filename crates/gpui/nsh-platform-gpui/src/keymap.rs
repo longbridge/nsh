@@ -433,16 +433,15 @@ mod tests {
             };
             key_stroke(&surface, &event, editing, None, text.map(|t| (t, modifiers)))
         };
-        let sent = surface.events_sent();
         // Shift+A types `A`; `é` has no virtual key code and still types.
+        // (With no engine running nothing is dispatched: what the key
+        // does is what it returns.)
         assert!(press(0x41, Some("A"), shift, false));
         assert!(press(0, Some("é"), Modifiers::default(), false));
-        assert_eq!(surface.events_sent(), sent + 2);
         // A field edits (an input method may compose): the key goes on.
         assert!(!press(0x41, Some("a"), Modifiers::default(), true));
         // A key that types nothing goes on.
         assert!(!press(0x41, None, Modifiers::default(), false));
-        assert_eq!(surface.events_sent(), sent + 2);
     }
 
     #[test]

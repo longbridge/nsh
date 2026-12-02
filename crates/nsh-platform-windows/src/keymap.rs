@@ -125,10 +125,8 @@ fn typed(
     else {
         return KeyMatch::None;
     };
-    let focus = KeyFocus {
-        editing,
-        ..KeyFocus::default()
-    };
+    let mut focus = KeyFocus::default();
+    focus.editing = editing;
     let found = table.find_typed(
         window,
         &text,
