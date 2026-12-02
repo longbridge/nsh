@@ -1320,6 +1320,7 @@ pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
         .unwrap_or(true)
     };
     if now {
+        crate::input::window_hidden(surface, id);
         window.orderOut(None);
         lost_key(surface, window);
     }
@@ -1335,6 +1336,7 @@ pub(crate) fn hidden_after_full_screen(surface: &Surface, target: Target) {
     let Some(window) = window_of(surface, id) else {
         return;
     };
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     report(surface, id);
@@ -2272,6 +2274,7 @@ fn dismiss(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
     }
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     for child in children(surface, id) {
