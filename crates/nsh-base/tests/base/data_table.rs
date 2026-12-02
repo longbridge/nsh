@@ -9,8 +9,9 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableApi, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSelection,
-    DataTableSort, DataTableSortDirection, data_table, resize_handle,
+    DataTableApi, DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableColumnGroup,
+    DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection, data_table,
+    resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size,
@@ -516,6 +517,106 @@ fn a_terminals_titles_show_their_sort_in_one_glyph_and_no_lines_between() {
         !app.screen().texts().iter().any(|t| t.contains('│')),
         "no column line between the titles"
     );
+}
+
+#[component]
+fn CopyRange() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    let mut last = column("last");
+    last.fixed = nsh_base::data_table::ColumnFixed::Right;
+    let mut hidden = column("hidden");
+    hidden.hidden = true;
+    let mut middle = column("middle");
+    middle.selectable = Some(false);
+    let rows = DataTableRows::new(33_334)
+        .texts(
+            "first",
+            ["A3", "A4", "A5"]
+                .into_iter()
+                .chain(std::iter::repeat_n("", 33_329))
+                .chain(["last copied", "after limit"]),
+        )
+        .texts("middle", ["line\nbreak", "tab\tcell", "quoted \"value\""])
+        .numbers("last", (1..=33_334).map(f64::from));
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(68.0))
+                .cell_selectable(true)
+                .row_count(33_337u32)
+                .data_start(3)
+                .columns(vec![
+                    column("outside"),
+                    column("first"),
+                    last,
+                    hidden,
+                    middle,
+                ])
+                .data(rows),
+        )
+        .child(
+            view()
+                .test_id("select-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(5, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.focus();
+                }),
+        )
+        .child(view().test_id("copy-range").h(px(20.0)).on_press(move || {
+            table.api::<DataTableApi>().unwrap().copy();
+        }))
+        .child(
+            view()
+                .test_id("copy-large-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(33_336, 2),
+                        DataTableCellPosition::new(2, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.copy();
+                }),
+        )
+}
+
+#[test]
+fn copy_uses_the_whole_range_in_display_order() {
+    let mut app = start::<CopyRange>();
+    app.press("id:select-range").unwrap();
+    app.wait_for("A5").unwrap();
+    assert!(!app.shows("A3"));
+    let expected =
+        Some("\t\t\nA3\t\"line\nbreak\"\t1\nA4\t\"tab\tcell\"\t2\nA5\t\"quoted \"\"value\"\"\"\t3");
+    app.press_key("mod+c").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+    app.set_clipboard(None);
+    app.press("id:copy-range").unwrap();
+    assert_eq!(app.screen().clipboard(), expected);
+}
+
+#[test]
+fn copying_a_range_over_the_cell_limit_stops_partway_through_the_last_row() {
+    let mut app = start::<CopyRange>();
+    app.set_clipboard(Some("previous text".to_owned()));
+    app.press("id:copy-large-range").unwrap();
+
+    let screen = app.screen();
+    let text = screen.clipboard().unwrap();
+    assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
+    assert!(text.ends_with("\t\t33332\nlast copied"));
+    // Lines and tabs inside quoted fields are part of the cell values.
+    assert_eq!(text.matches('\n').count(), 33_334);
 }
 
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus

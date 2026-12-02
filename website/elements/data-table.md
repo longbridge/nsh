@@ -86,7 +86,7 @@ booleans and strings show as text. Rust gives the rows a field at a time, each o
 | `sortable` | Its title has a sort button that asks for a sort (see [Sorting](#sorting)). |
 | `fixed` | Where it stays while the other columns scroll under it: `true` or `"left"` at the left, leading the others; `"right"` at the right, after them (right after the scrolling columns while they fit, at the table's right edge once they overflow it). Fixed columns keep their order. |
 | `resizable`, `movable` | Whether a drag of its edge resizes it and a drag of its title moves it. Default the table's `resizableColumns` and `movableColumns`. |
-| `selectable` | Whether it takes part in selection. A column of buttons or checkboxes sets `false`. Default `true`. |
+| `selectable` | Whether presses and keys can select the column or its cells. A column of buttons or checkboxes sets `false`. Default `true`. |
 | `hidden` | Leaves the column out: no title, cells or width, and no part in selection. Its width and place stay, so showing it again restores them (`columnWidths()` still reports its width); group spans count the columns shown. Default `false`. |
 | `cellClass` | Classes of the column's cells, after the `cell` part's: paddings or alignment of one column. |
 | `headerClass` | Classes of the column's title, after the `headerCell` part's. |
@@ -169,8 +169,9 @@ column reports `onColumnMove`.
 
 `cellClasses` lists classes for individual cells, each by its data row and its index among `columns` (the same
 numbers `onRowPress` reports), drawn after the part's classes and the column's `cellClass`. The cell's text stays
-the table's. A column the app selected takes its look from that column's `headerClass` and `cellClass`. A column
-whose `selectable` is false selects neither itself nor its cells; a press of its title is still reported.
+the table's. A column the app selected takes its look from that column's `headerClass` and `cellClass`. Press and
+keyboard selection skip columns with `selectable: false`, and pressing their titles still reports `onColumnPress`.
+A whole row includes those columns.
 
 ```tsx
 <DataTable
@@ -213,9 +214,15 @@ from the previous anchor. The table scrolls when the pointer reaches an edge dur
 
 `onSelectionChange` and the ref's `selection()` report `{ row, column, range: { start, end, active? } }`.
 The range includes both endpoints, each a zero-based data row and column definition index. The columns between
-them follow their order on screen. `active` defaults to `start`, and the outer `row` and `column` name that
-active cell. Set a range through `selection` or `select()`. Arrow keys move from the active cell, and the copy
-shortcut copies that cell.
+them follow their order on screen, including any `selectable: false` columns the range spans. A mouse-selected
+range starts and ends in selectable columns. `active` defaults to `start`, and the outer `row` and `column` name
+that active cell. Set a range through `selection` or `select()`. Arrow keys move from the active cell.
+
+The copy shortcut and `copy()` copy up to the first 100,000 cells of the rectangle, starting at the top-left and
+reading each row in displayed column order. The last copied row can be partial. Tabs separate cells and line
+breaks separate rows. In a multi-cell range, text containing tabs, line breaks or quotes is quoted for pasting
+into a spreadsheet. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
+are empty fields.
 
 Style the range with `selectionFill` and `selectionOutline`. The table uses `rowHeaderHighlighted` and
 `headerCellSelected` on the row and column headers within the range.
@@ -361,7 +368,7 @@ and logs a warning naming the method and the value; `fitColumn` rejects with a `
 | `setColumnWidth(key, width)` | Sets a column's width, within its limits. |
 | `fitColumn(key)` | Sets a column as wide as its widest text and its title need, among the rows in view and up to a thousand more around them. It returns the width. |
 | `dump(start?, end?)` | The texts of the rows given (default all those held) and of the titles, as shown: `{ headers, rows }`, for export. |
-| `copy()` | Puts the selection's text on the clipboard: a row's cells with tabs between, a column's with line breaks, a cell's text. |
+| `copy()` | Puts the selection's text on the clipboard. Tabs separate columns and line breaks separate rows. |
 | `focus()`, `blur()` | Gives the keyboard to the table or takes it. |
 | `menuTarget()`, `clearMenuTarget()` | What the last context menu was asked for at (`{ row?, column? }`, marked by `cellActive` / `rowActive`), and dropping that mark when the app's menu closes. |
 

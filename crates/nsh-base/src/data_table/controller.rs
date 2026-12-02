@@ -35,8 +35,8 @@ const MAX_WIDTH: f32 = 1200.0;
 pub(crate) const SORT_WIDTH: f32 = 20.0;
 /// Rows around the view that fitting a column measures, at most.
 const FIT_ROWS: usize = 500;
-/// Rows copied from a selected column, at most.
-const COPY_ROWS: usize = 100_000;
+/// Bounds the work of copying a column or a rectangular range.
+const COPY_CELLS: usize = 100_000;
 /// A drag of a title moves its column once the pointer is this far from
 /// where it went down.
 pub(crate) const MOVE_SLOP: f32 = 4.0;
@@ -2027,20 +2027,58 @@ impl Dt {
         DataTableDump { headers, rows }
     }
 
-    /// The text of the selection: a row's cells with tabs, a column's with
-    /// line breaks, a cell's.
+    /// The rectangle's fields in display order, including rows outside the viewport.
+    fn range_text(&self, range: DataTableCellRange) -> Option<String> {
+        if range.start == range.end {
+            let mut text = String::new();
+            self.write_cell(
+                range.start.row as usize,
+                range.start.column as usize,
+                &mut text,
+            );
+            return Some(text);
+        }
+        let columns = untracked(|| self.range_columns(range))?;
+        let start = self.props.data_start.get_untracked();
+        let st = self.st.borrow();
+        let columns = &st.columns.order()[columns];
+        let mut text = String::new();
+        self.props.data.with_untracked(|data| {
+            let mut remaining = COPY_CELLS;
+            for (i, row) in range.rows().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                if i > 0 {
+                    text.push('\n');
+                }
+                let at = row.checked_sub(start);
+                let count = columns.len().min(remaining);
+                for (j, &def) in columns[..count].iter().enumerate() {
+                    if j > 0 {
+                        text.push('\t');
+                    }
+                    if let Some(at) = at {
+                        data.cell(at as usize, &st.defs[def].key, def)
+                            .write_tsv(&mut text);
+                    }
+                }
+                remaining -= count;
+            }
+        });
+        Some(text)
+    }
+
+    /// The text of the selection, with tabs between columns and line breaks between rows.
     pub(crate) fn selection_text(&self) -> Option<String> {
         let sel = self.st.borrow().selection;
-        let order: Vec<usize> = self.st.borrow().columns.order().to_vec();
         let mut text = String::new();
         match sel {
             Selection::None => return None,
             Selection::Cell(row, def) => self.write_cell(row, def, &mut text),
-            Selection::Range(range) => {
-                let active = range.active_cell();
-                self.write_cell(active.row as usize, active.column as usize, &mut text);
-            }
+            Selection::Range(range) => return self.range_text(range),
             Selection::Row(row) => {
+                let order = self.st.borrow().columns.order().to_vec();
                 for (i, &def) in order.iter().enumerate() {
                     if i > 0 {
                         text.push('\t');
@@ -2049,7 +2087,7 @@ impl Dt {
                 }
             }
             Selection::Column(def) => {
-                let rows = self.row_count().min(COPY_ROWS);
+                let rows = self.row_count().min(COPY_CELLS);
                 for row in 0..rows {
                     if row > 0 {
                         text.push('\n');
