@@ -28945,6 +28945,65 @@ mod views {
         assert!(updated.header_background_on_scroll);
     }
 
+    /// A screen whose `contentBackground` follows `CONTENT_BACKGROUND`.
+    #[derive(Default)]
+    struct ContentBackgroundPage;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ContentBackgroundPageProps {}
+
+    thread_local! {
+        static CONTENT_BACKGROUND: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    impl Component for ContentBackgroundPage {
+        type Props = ContentBackgroundPageProps;
+        type Event = NoEvent;
+
+        #[allow(deprecated)]
+        fn view(_: ContentBackgroundPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let on = signal(false);
+            CONTENT_BACKGROUND.with(|s| s.set(Some(on)));
+            stack().flex_1().child(
+                screen()
+                    .title("Page")
+                    .content_background(move || on.get())
+                    .child(view().flex_1()),
+            )
+        }
+    }
+
+    /// A screen's content background is on by default; `contentBackground` turns it off and on.
+    #[test]
+    fn the_content_background_reaches_the_screens_config() {
+        assert!(crate::ScreenConfig::default().content_background);
+        let mut c = core();
+        c.mount_root(&Root::new::<ContentBackgroundPage>(|| {
+            ContentBackgroundPageProps {}
+        }));
+        let config = |batch: &MountBatch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+        };
+        assert!(
+            !config(&c.commit().unwrap())
+                .expect("a screen")
+                .content_background
+        );
+        let on = CONTENT_BACKGROUND.with(Cell::get).expect("mounted");
+        {
+            let _entered = c.components.runtime.enter();
+            on.set(true);
+        }
+        assert!(
+            config(&c.commit().unwrap())
+                .expect("updated")
+                .content_background
+        );
+    }
+
     /// A screen whose trailing header button is UIKit's own.
     #[derive(Default)]
     struct SystemItemPage;
