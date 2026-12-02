@@ -6,15 +6,20 @@ export function createLazy(reactive, live, wake) {
     const loaded = reactive.signal(undefined), failed = reactive.signal(undefined);
     let loading;
     const settle = (state, value) => { if (live()) { state.set([value]); wake(); } };
-    const start = () => loading ??= new Promise(resolve => resolve(load())).then(module => {
-      const component = typeof module === "function" ? module : module?.default;
-      if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
-      settle(loaded, component);
-    }).catch(error => { loading = undefined; settle(failed, error); });
+    // A load starts untracked (what the loader reads is not what the
+    // render around it follows) and clears the failure before it: a render
+    // after a failure (an error boundary's `reset`, the next showing) or a
+    // `preload` loads again, and whatever renders meanwhile shows the
+    // fallback.
+    const start = () => loading ??= reactive.untracked(() => {
+      if (failed()) failed.set(undefined);
+      return new Promise(resolve => resolve(load())).then(module => {
+        const component = typeof module === "function" ? module : module?.default;
+        if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
+        settle(loaded, component);
+      }).catch(error => { loading = undefined; settle(failed, error); });
+    });
     const Lazy = props => {
-      // A render after a failure (an error boundary's `reset`, the next
-      // showing) loads again.
-      reactive.untracked(() => { if (!loading && failed()) failed.set(undefined); });
       start();
       return reactive.computed(() => {
         const component = loaded();

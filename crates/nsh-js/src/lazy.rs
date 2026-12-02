@@ -25,13 +25,15 @@ const SOURCE: &str = r#"(signal, computed, untracked) => function lazy(load, opt
   if (typeof load !== "function") throw new TypeError("lazy: the loader is not a function");
   const loaded = signal(undefined), failed = signal(undefined);
   let loading;
-  const start = () => loading ??= new Promise((resolve) => resolve(load())).then((module) => {
-    const component = typeof module === "function" ? module : module?.default;
-    if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
-    loaded.set([component]);
-  }).catch((error) => { loading = undefined; failed.set([error]); });
+  const start = () => loading ??= untracked(() => {
+    if (failed()) failed.set(undefined);
+    return new Promise((resolve) => resolve(load())).then((module) => {
+      const component = typeof module === "function" ? module : module?.default;
+      if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
+      loaded.set([component]);
+    }).catch((error) => { loading = undefined; failed.set([error]); });
+  });
   const Lazy = (props) => {
-    untracked(() => { if (!loading && failed()) failed.set(undefined); });
     start();
     return computed(() => {
       const component = loaded();

@@ -2252,18 +2252,18 @@
 					wake();
 				}
 			};
-			const start = () => loading ??= new Promise((resolve) => resolve(load())).then((module) => {
-				const component = typeof module === "function" ? module : module?.default;
-				if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
-				settle(loaded, component);
-			}).catch((error) => {
-				loading = void 0;
-				settle(failed, error);
+			const start = () => loading ??= reactive.untracked(() => {
+				if (failed()) failed.set(void 0);
+				return new Promise((resolve) => resolve(load())).then((module) => {
+					const component = typeof module === "function" ? module : module?.default;
+					if (typeof component !== "function") throw new TypeError("lazy: the loader gave no component (a function, or a module with a default export)");
+					settle(loaded, component);
+				}).catch((error) => {
+					loading = void 0;
+					settle(failed, error);
+				});
 			});
 			const Lazy = (props) => {
-				reactive.untracked(() => {
-					if (!loading && failed()) failed.set(void 0);
-				});
 				start();
 				return reactive.computed(() => {
 					const component = loaded();

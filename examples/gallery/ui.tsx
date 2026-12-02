@@ -492,17 +492,34 @@ function deferred(count: number, columns: number, estimate: number, gap: number)
  * bundles hold every module (the import resolves at once); on the web each
  * demo is a chunk of its own, downloaded when opened, so the first load
  * fetches only the index and the demo shown. A load that failed shows why,
- * and the next showing tries again.
+ * and the next showing tries again; what the screen itself throws is not
+ * the load's and goes on as it did.
  */
 export function lazy(load: () => Promise<() => JSX.Element>): () => JSX.Element {
-  const Screen = lazyComponent(load, { fallback: () => <Loading failed="" /> });
+  const Screen = lazyComponent(
+    () =>
+      load().catch((cause) => {
+        throw new LoadFailure(cause);
+      }),
+    { fallback: () => <Loading failed="" /> },
+  );
   return function Lazy() {
     return (
-      <ErrorBoundary fallback={(error) => <Loading failed={String(error)} />}>
+      <ErrorBoundary
+        fallback={(error) => {
+          if (!(error instanceof LoadFailure)) throw error;
+          return <Loading failed={String(error.cause)} />;
+        }}
+      >
         <Screen />
       </ErrorBoundary>
     );
   };
+}
+
+/** Why a screen's module did not load, told apart from what a screen throws. */
+class LoadFailure {
+  constructor(readonly cause: unknown) {}
 }
 
 function Loading(props: { failed: string }) {

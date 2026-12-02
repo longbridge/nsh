@@ -270,7 +270,7 @@ function Feed() {
 
 ```ts
 function lazy<P extends object = {}>(
-  load: () => Promise<Component<P> | { default: Component<P> }>,
+  load: () => Component<P> | { default: Component<P> } | Promise<Component<P> | { default: Component<P> }>,
   options?: LazyOptions,
 ): LazyComponent<P>;
 

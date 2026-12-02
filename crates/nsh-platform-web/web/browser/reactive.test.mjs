@@ -867,6 +867,30 @@ test("lazy shows its fallback until the component loads, and a failed load reach
   assert.equal(calls, 1);
   api.root(stop => { assert.equal(read(Early({})), "early"); stop(); });
   assert.throws(() => lazy({}), /the loader is not a function/);
+  // A `preload` after a failure loads again: a reset meanwhile shows the fallback, not the failure before it.
+  const tries = [];
+  const Flaky = lazy(() => new Promise((resolve, reject) => tries.push({ resolve, reject })), { fallback: () => "loading" });
+  let flaky, again;
+  api.root(() => {
+    flaky = api.ErrorBoundary({
+      fallback(error, retry) { again = retry; return `failed ${error}`; },
+      get children() { return Flaky({}); },
+    });
+  });
+  assert.equal(read(flaky), "loading");
+  tries[0].reject("first"); await settled();
+  assert.equal(read(flaky), "failed first");
+  Flaky.preload(); again();
+  assert.equal(read(flaky), "loading"); assert.equal(tries.length, 2);
+  tries[1].resolve(() => "flaky"); await settled();
+  assert.equal(read(flaky), "flaky");
+  // The loader runs untracked: what it reads does not render the place around the component again.
+  const dependency = api.signal(0);
+  const Reads = lazy(() => { dependency(); return () => "reads"; });
+  let around, renders = 0;
+  api.root(() => { around = api.computed(() => { renders++; return Reads({}); }); });
+  read(around); dependency.set(1); read(around);
+  assert.equal(renders, 1);
   // What settles after the app went changes nothing.
   const Late = lazy(() => new Promise(resolve => loads.push({ resolve })));
   const pending = Late.preload();
