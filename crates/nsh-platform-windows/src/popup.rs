@@ -14,8 +14,10 @@
 //!   thing this module goes by.
 //! - **Where they are**: such an overlay's view stays where the core put it,
 //!   a child of its window's root view at its frame in that root view's
-//!   coordinates, so its focus, keys, hit testing and accessibility are its
-//!   window's as before. Only its drawing moves: the window's pass leaves it
+//!   coordinates, so its focus, keys and hit testing are its window's as
+//!   before; UI Automation exposes it under the popup window, a tree of its
+//!   own beside its window's ([`exposed`], [`overlay_of`]), as a system
+//!   menu's is. Only its drawing moves: the window's pass leaves it
 //!   out and its changes are no damage of the window
 //!   ([`NshView::in_popup`]); a borderless popup window draws it whole
 //!   ([`crate::render::popup_frame`]), see-through elsewhere, when its
@@ -190,6 +192,62 @@ fn any_beyond(surface: &Surface) -> bool {
 /// Whether `hwnd` is the popup window of one of `surface`'s overlays.
 pub(crate) fn is_popup_of(surface: &Surface, hwnd: HWND) -> bool {
     surface.popups.list.borrow().iter().any(|p| p.hwnd == hwnd)
+}
+
+/// An open popup as UI Automation exposes it: a tree of its own under its
+/// popup window ([`crate::access`]).
+pub(crate) struct Exposed {
+    /// The overlay's view: the tree's root.
+    pub(crate) view: NshView,
+    /// The popup window, which hosts the tree.
+    pub(crate) hwnd: HWND,
+    /// The overlay's window: its root view's node (whose keyboard focus the
+    /// overlay's views share), native window and scale, which its views'
+    /// screen rectangles are in.
+    pub(crate) host_root: NodeId,
+    pub(crate) host_hwnd: HWND,
+    pub(crate) host_scale: f32,
+}
+
+/// The open popup of overlay `id`, as UI Automation exposes it.
+pub(crate) fn exposed(surface: &Surface, id: NodeId) -> Option<Exposed> {
+    let list = surface.popups.list.borrow();
+    let popup = list.iter().find(|p| p.view.id() == id)?;
+    Some(Exposed {
+        view: popup.view.clone(),
+        hwnd: popup.hwnd,
+        host_root: popup.host.root,
+        host_hwnd: popup.host.hwnd,
+        host_scale: popup.host.scale(surface),
+    })
+}
+
+/// The overlay whose open popup draws `view` (it, or a view around it),
+/// if one does.
+pub(crate) fn overlay_of(surface: &Surface, view: &NshView) -> Option<NshView> {
+    if !any_open() {
+        return None;
+    }
+    let list = surface.popups.list.borrow();
+    let mut at = Some(view.clone());
+    while let Some(v) = at {
+        if v.state().props.beyond_root && list.iter().any(|p| p.view == v) {
+            return Some(v);
+        }
+        at = v.parent_view();
+    }
+    None
+}
+
+/// The overlay popup window `hwnd` shows, by its node.
+fn overlay_in(surface: &Surface, hwnd: HWND) -> Option<NodeId> {
+    surface
+        .popups
+        .list
+        .borrow()
+        .iter()
+        .find(|p| p.hwnd == hwnd)
+        .map(|p| p.view.id())
 }
 
 /// Opens a popup for each overlay a shown window's root view shows beyond
@@ -760,6 +818,16 @@ unsafe extern "system" fn popup_proc(
                 paint(surface);
             }
             return LRESULT(0);
+        }
+        // UI Automation: the overlay's views, a tree of their own under the
+        // popup, as a system menu's are under its window.
+        WM_GETOBJECT => {
+            if let Some(surface) = &surface
+                && let Some(id) = overlay_in(surface, hwnd)
+                && let Some(result) = crate::access::get_object(surface, id, hwnd, wparam, lparam)
+            {
+                return result;
+            }
         }
         _ => {}
     }
