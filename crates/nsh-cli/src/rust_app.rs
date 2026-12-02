@@ -2360,14 +2360,16 @@ fn is_nsh(dep: &serde_json::Value) -> bool {
         .is_some_and(|name| NSH_CRATES.contains(&name))
 }
 
-/// Whether the app's crates, taking nsh from crates.io, declare a
-/// requirement [`VERSION`] does not satisfy. A direct Git dependency Cargo
-/// resolved to a checkout is decided earlier in [`Nsh::of`]; one Cargo did
-/// not resolve (an optional dependency no feature enables) is not built.
+/// Whether the app's crates declare a crates.io requirement on nsh that
+/// [`VERSION`] does not satisfy: an nshm written for an earlier nsh, which
+/// builds against this one instead (whichever nsh this is: a release, a
+/// nightly or a checkout, whose `[patch.crates-io]` reaches only the
+/// versions its own version satisfies). With nsh from crates.io, any such
+/// requirement. A direct Git dependency Cargo resolved to a checkout is
+/// decided earlier in [`Nsh::of`]; one Cargo did not resolve (an optional
+/// dependency no feature enables) is not built.
 fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
-    if *nsh != Nsh::Registry {
-        return Ok(false);
-    }
+    let registry_only = *nsh != Nsh::Registry;
     let this = semver::Version::parse(VERSION).context("nsh's own version")?;
     for c in crates {
         let package = package_metadata(&c.dir)?;
@@ -2376,6 +2378,13 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
             .into_iter()
             .flatten()
             .filter(|dep| is_nsh(dep) && dep["kind"].as_str() != Some("dev"))
+            .filter(|dep| {
+                !registry_only
+                    || (dep["path"].is_null()
+                        && dep["source"]
+                            .as_str()
+                            .is_none_or(|s| s.starts_with("registry+")))
+            })
             .any(|dep| {
                 !dep["req"]
                     .as_str()
@@ -3722,6 +3731,20 @@ opt-level = \"s\"
         let mut crates_io = String::new();
         let mut git_patches = String::new();
         for (id, package, dir) in &self.modules {
+            // A retargeted build has its crates' manifests at
+            // `app-crates/` (`write_retargeted`), the members the hosts
+            // depend on: an nshm another one depends on comes from there
+            // too, or Cargo finds two packages of one name and version.
+            let dir = if self.retargeted
+                && self
+                    .crates
+                    .iter()
+                    .any(|c| !c.is_fetched() && c.package() == package)
+            {
+                self.workspace.join("app-crates").join(package)
+            } else {
+                dir.clone()
+            };
             let line = format!("{package} = {{ path = {:?} }}\n", dir.to_string_lossy());
             match crate::nshm::patch_table(id) {
                 Some(None) => crates_io.push_str(&line),
