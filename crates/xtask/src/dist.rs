@@ -73,7 +73,7 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     if out.exists() {
         fs::remove_dir_all(&out)?;
     }
-    let release = root.join("target");
+    let release = crate::cargo::target_dir()?.to_owned();
 
     // The GPUI host comes after every other build, `--locked` as they all
     // are: its workspace's lock is checked first, so that a stale one fails
@@ -154,25 +154,26 @@ pub(crate) fn dist() -> anyhow::Result<()> {
     if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
         let package = "nsh-gpui-host";
         // The GPUI backend is a workspace of its own (`crates/gpui`), built
-        // into the same `target/`; huacnlee/cargo ignores `--target-dir`
-        // and puts it in the GPUI workspace's own `target/`. The host is
-        // taken from whichever of the two the build wrote.
+        // into the same target directory; huacnlee/cargo ignores
+        // `--target-dir` and puts it in the GPUI workspace's own `target/`.
+        // The host is taken from whichever of the two the build wrote.
         let built = [release.clone(), root.join("crates/gpui/target")]
             .map(|dir| dir.join("release").join(exe(package)));
         for file in &built {
             remove(file)?;
         }
-        cargo(
-            &[
-                "build",
-                "--release",
-                "--manifest-path",
-                "crates/gpui/Cargo.toml",
-                "--target-dir",
-                "target",
-                "-p",
-                package,
-            ],
+        term::cargo(
+            crate::cargo::command("build")
+                .current_dir(&root)
+                .args([
+                    "--release",
+                    "--manifest-path",
+                    "crates/gpui/Cargo.toml",
+                    "-p",
+                    package,
+                    "--target-dir",
+                ])
+                .arg(&release),
             "the development host for GPUI",
         )?;
         let host = built

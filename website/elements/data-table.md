@@ -229,17 +229,18 @@ Style the range with `selectionFill` and `selectionOutline`. The table uses `row
 ## Keyboard
 
 Pressing the table, or reaching it with Tab (macOS, the web), gives it the keyboard until another press, the focus
-moving elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: inside it Tab moves the
-selection, and Escape gives the keyboard back. Its columns' resize handles take the pointer only, in a terminal too, where a handle shows its line while the pointer is on it and a title's sort is one glyph (`▲`, `▼`, `↕` unsorted).
+moving elsewhere or `blur()`; `focus()` gives it from the app. The table is one stop of Tab: when cells select, Tab moves
+through them and leaves the table after the last one (Shift+Tab before the first); otherwise Tab moves on out of the
+table. Escape gives the keyboard and the focus back. Its columns' resize handles take the pointer only, in a terminal too, where a handle shows its line while the pointer is on it and a title's sort is one glyph (`▲`, `▼`, `↕` unsorted).
 
 | Keys | What they do |
 |---|---|
 | Arrow keys | Move the selection by a row, a column or a cell, scrolling it into view. |
-| Tab, Shift+Tab | Move to the next or the previous column. |
+| Tab, Shift+Tab | With cells selectable, move to the next or the previous cell, on to the next or previous row; past the ends, and otherwise, move the focus out of the table. |
 | Page Up, Page Down | Move by a page of rows. |
 | Home, End | Move to the first or the last. |
 | Enter, Return | Activates the focused row (`onRowActivate({ row })`), unless an input or a control inside the table takes the key. |
-| Escape | Clears the selection, then gives the keyboard back. |
+| Escape | Clears the selection, then gives the keyboard and the focus back. |
 | Copy shortcut | Puts the selection's text on the clipboard (`copy()`). |
 
 `loopSelection` (default `true`) makes the arrow keys go around the ends.
