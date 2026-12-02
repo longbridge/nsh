@@ -28945,6 +28945,65 @@ mod views {
         assert!(updated.header_background_on_scroll);
     }
 
+    /// A screen whose `contentBackground` follows `CONTENT_BACKGROUND`.
+    #[derive(Default)]
+    struct ContentBackgroundPage;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ContentBackgroundPageProps {}
+
+    thread_local! {
+        static CONTENT_BACKGROUND: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    impl Component for ContentBackgroundPage {
+        type Props = ContentBackgroundPageProps;
+        type Event = NoEvent;
+
+        #[allow(deprecated)]
+        fn view(_: ContentBackgroundPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let on = signal(false);
+            CONTENT_BACKGROUND.with(|s| s.set(Some(on)));
+            stack().flex_1().child(
+                screen()
+                    .title("Page")
+                    .content_background(move || on.get())
+                    .child(view().flex_1()),
+            )
+        }
+    }
+
+    /// A screen's content background is on by default; `contentBackground` turns it off and on.
+    #[test]
+    fn the_content_background_reaches_the_screens_config() {
+        assert!(crate::ScreenConfig::default().content_background);
+        let mut c = core();
+        c.mount_root(&Root::new::<ContentBackgroundPage>(|| {
+            ContentBackgroundPageProps {}
+        }));
+        let config = |batch: &MountBatch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+        };
+        assert!(
+            !config(&c.commit().unwrap())
+                .expect("a screen")
+                .content_background
+        );
+        let on = CONTENT_BACKGROUND.with(Cell::get).expect("mounted");
+        {
+            let _entered = c.components.runtime.enter();
+            on.set(true);
+        }
+        assert!(
+            config(&c.commit().unwrap())
+                .expect("updated")
+                .content_background
+        );
+    }
+
     /// A screen whose trailing header button is UIKit's own.
     #[derive(Default)]
     struct SystemItemPage;
@@ -36541,6 +36600,52 @@ mod renders {
         assert_eq!(
             view_style_of(&batch, id).unwrap().background_color,
             Color::from(crate::element::palette::RED.shade(500))
+        );
+    }
+
+    #[component]
+    fn TokenChild() -> impl IntoElement {
+        view().w(px(9.0)).h(px(2.0))
+    }
+
+    #[component]
+    fn TokenParent() -> impl IntoElement {
+        view().child(token_child().app_class(Some(SharedString::from("w-(--width)"))))
+    }
+
+    #[test]
+    fn token_values_restyle_classes_given_to_nested_components() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens);
+        c.mount_root(&Root::of::<TokenParent>());
+        let batch = c.commit().unwrap();
+        let child = c
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.children.is_empty() && node.frame.size.width.0 == 9.0).then_some(node.id)
+            })
+            .expect("the child keeps its own 9pt width");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(9.0),
+            "{:?}",
+            batch.items
+        );
+
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c
+            .commit()
+            .expect("the token value change restyles the child");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(4.0),
+            "{:?}",
+            batch.items
         );
     }
 }
