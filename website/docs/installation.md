@@ -184,7 +184,7 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 nsh upgrade
 ```
 
-It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
 
 ### Updating from 0.7.x on macOS
 
