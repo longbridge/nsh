@@ -109,21 +109,23 @@ use windows::{
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::DEFAULT_CHARSET,
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE, CFM_SPACING,
-                CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO,
-                EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SES_USECTF, TM_MULTICODEPAGE,
-                TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
-                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
-                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
+                CFM_SPACING, CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS,
+                EM_SETSCROLLPOS, EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING,
+                ENM_CHANGE, ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION,
+                IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER,
+                PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -1028,7 +1030,14 @@ impl InputState {
         e.update(
             |p| {
                 let cf = &mut p.char_format;
+                // The character set too: without it RichEdit takes the
+                // system message font's, and when a tool has set that to
+                // GB2312 (noMeiryoUI with a Chinese UI font), GDI maps a
+                // Latin-only face (Consolas, Cascadia Mono) to a font with
+                // GB2312 glyphs instead (#3956). `DEFAULT_CHARSET` lets the
+                // face decide; Chinese text still falls back per run.
                 cf.Base.dwMask = CFM_FACE
+                    | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
                     | CFM_BOLD
@@ -1045,6 +1054,7 @@ impl InputState {
                 cf.Base.crTextColor = colorref(color);
                 cf.sSpacing = (style.letter_spacing.0 * s * twips).round() as i16;
                 copy_face_name(&mut cf.Base.szFaceName, &resolved.gdi_name);
+                cf.Base.bCharSet = DEFAULT_CHARSET;
                 let pf = &mut p.para_format;
                 pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
                 pf.Base.wAlignment = match config.align {
@@ -5259,5 +5269,55 @@ mod tests {
         // SAFETY: destroys the window created above.
         let _ = unsafe { DestroyWindow(hwnd) };
         blur(&view);
+    }
+
+    /// #3956: a system message font set to GB2312 (noMeiryoUI with a Chinese
+    /// UI font) made Consolas inputs draw in another font. The input sets
+    /// `DEFAULT_CHARSET` itself, so the system's character set never applies.
+    #[test]
+    fn latin_face_ignores_a_cjk_system_charset() {
+        use windows::Win32::{
+            Graphics::Gdi::GB2312_CHARSET,
+            UI::Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+        };
+        let surface = Surface::new(Default::default());
+        let (_, plain, _) = make_input_with_family(&surface, 3956, "Consolas", "Il1 0O");
+        let (_, input, _) = make_input_with_family(&surface, 3957, "Consolas", "Il1 0O");
+        let (expected, _) = render_input(&plain);
+
+        // What RichEdit took from such a system without a character set.
+        input.with_editor(|e| {
+            e.update(
+                |p| {
+                    p.char_format.Base.dwMask |= CFM_CHARSET;
+                    p.char_format.Base.bCharSet = GB2312_CHARSET;
+                },
+                TXTBIT_CHARFORMATCHANGE,
+            );
+        });
+        assert_ne!(
+            render_input(&input).0,
+            expected,
+            "GB2312 no longer changes how Consolas draws; the test proves nothing"
+        );
+
+        input.apply_formats();
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+        input.send(
+            EM_GETCHARFORMAT,
+            SCF_SELECTION as usize,
+            &mut cf as *mut _ as isize,
+        );
+        assert_eq!(cf.Base.bCharSet, DEFAULT_CHARSET);
+        assert_eq!(
+            render_input(&input).0,
+            expected,
+            "Consolas drew in another font"
+        );
+
+        // Chinese still falls back to a font that has it.
+        let (_, cjk, _) = make_input_with_family(&surface, 3958, "Consolas", "中文");
+        assert!(render_input(&cjk).1.is_some(), "Chinese drew no ink");
     }
 }
