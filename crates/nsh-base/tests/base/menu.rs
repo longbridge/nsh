@@ -24,6 +24,7 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, context_menu, dialog, input, menu, menu_item,
+    submenu,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
@@ -598,6 +599,67 @@ fn opening_from_the_keyboard_focuses_the_first_enabled_item() {
 fn up_on_the_trigger_focuses_the_last_item() {
     let mut app = open_with_key_and_choose("up");
     app.app.wait_for("text:chose:Quit").unwrap();
+}
+
+/// A Share menu whose one item is a submenu, Mail, with one item. The text
+/// says the item chosen last.
+#[component]
+fn ShareMenu() -> impl IntoElement {
+    let chose = signal("none");
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("share")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Share")),
+                )
+                .child(
+                    submenu().trigger(text("Mail")).child(
+                        menu_item()
+                            .accessibility_label("To a contact")
+                            .on_select(move || chose.set("contact"))
+                            .child(text("To a contact")),
+                    ),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+/// With no plain item among them, a submenu's trigger takes the focus an
+/// opening from the keyboard asks for, once it is laid out: the menu's
+/// items are made after the opening, when nothing is there to focus yet.
+/// On a desktop and in a terminal, which draws the trigger as a row of its
+/// own.
+#[test]
+fn opening_from_the_keyboard_focuses_a_submenu_trigger_as_an_item() {
+    for idiom in [Idiom::Desktop, Idiom::Terminal] {
+        for key in ["enter", "space", "down", "up"] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<ShareMenu>())
+            };
+            config.environment.os = Os::Linux;
+            config.environment.idiom = idiom;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for("Mail").unwrap();
+            // Right opens the submenu of the trigger with the focus, at its
+            // item.
+            app.press_key("right").unwrap();
+            app.wait_for("To a contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+            app.press_key("space").unwrap();
+            app.wait_for("text:chose:contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+        }
+    }
 }
 
 #[test]

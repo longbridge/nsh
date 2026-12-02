@@ -18,6 +18,36 @@ struct FakeEngine {
     colors_at_draw: bool,
 }
 
+/// A text engine that records the options its text blocks ask for
+/// ([`crate::TextOptions`]).
+#[derive(Clone, Default)]
+struct IndentEngine {
+    indent: std::rc::Rc<std::cell::Cell<Option<Option<Points>>>>,
+}
+
+impl TextEngine for IndentEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn prepare_with(
+        &self,
+        _: &AttributedText,
+        _: &crate::AttachmentAlignments,
+        options: &crate::TextOptions,
+    ) {
+        self.indent.set(Some(options.indent));
+    }
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 20.0)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+}
+
 /// [`FakeEngine`]'s layout: the characters laid out and where its
 /// attachments go.
 struct FakeLayout {
@@ -10643,6 +10673,176 @@ fn text_inherits_from_views_and_classes_set_props() {
 }
 
 #[test]
+fn text_indent_reaches_the_engine() {
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            style_op(
+                2,
+                &[
+                    ("fontSize", StyleValue::Number(20.0)),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 3,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // `em` is of the block's font size.
+    assert_eq!(engine.indent.get(), Some(Some(Points(40.0))));
+
+    // A content box inherits the indent of the views around it, and a
+    // change of it reaches the engine again.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("textIndent", StyleValue::Number(12.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(12.0))));
+    // A change of it reaches the engine again.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("textIndent", StyleValue::Number(20.0))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(20.0))));
+
+    // `em` of a font size that is itself relative: 10 × 1.5 × 2.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("fontSize", StyleValue::Number(10.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            style_op(
+                3,
+                &[
+                    ("fontSize", StyleValue::Str("1.5em")),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(30.0))));
+}
+
+#[test]
+fn the_approx_engine_indents_a_paragraphs_first_line() {
+    use crate::text::{ApproxTextEngine, TextOptions};
+    let engine = ApproxTextEngine;
+    let mut text = AttributedText::default();
+    text.push(
+        "abc",
+        ResolvedTextStyle {
+            font_size: Points(10.0),
+            ..Default::default()
+        },
+    );
+    // Three characters 5.5 wide, 12 high.
+    let plain = engine.measure(&engine.prepare(&text), None);
+    assert_eq!(plain, size_pt(16.5, 12.0));
+    let indented = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(7.0)),
+    );
+    let size = engine.measure(&indented, None);
+    assert!((size.width.0 - 23.5).abs() < 0.01, "{size:?}");
+    // The first line holds 13: two characters, and the third wraps.
+    let wrapped = engine.measure(&indented, Some(Points(20.0)));
+    assert_eq!(wrapped.height, Points(24.0));
+    assert!((wrapped.width.0 - 20.0).abs() < 0.01, "{wrapped:?}");
+    // A negative indent is no indent (`TextOptions` drops it).
+    let hanging = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(-7.0)),
+    );
+    assert_eq!(engine.measure(&hanging, None), plain);
+}
+
+#[test]
 fn texts_inherit_white_space_and_user_select_from_views() {
     let mut c = core();
     view_with_classes(&mut c, 2, "whitespace-nowrap select-text");
@@ -16988,6 +17188,64 @@ mod components {
         assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
     }
 
+    #[derive(Clone, Copy, PartialEq, Props)]
+    struct UndescribedTriggerProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Names no description for its trigger, as a select the app gives
+    /// none.
+    #[component]
+    fn UndescribedTrigger(props: UndescribedTriggerProps) -> impl IntoElement {
+        view().child(
+            props.trigger.place(|t| {
+                t.accessibility_described_by_target(None::<crate::element::ElementTarget>)
+            }),
+        )
+    }
+
+    /// A slot's component that names no description leaves the app's
+    /// element the one the app names (its error line).
+    #[test]
+    fn a_slots_element_keeps_the_description_the_app_names() {
+        let mut c = mount_host::<UndescribedTrigger>();
+        let mut ops = fill_trigger();
+        ops.extend([
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 10,
+                text: "Required".into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 8,
+                before: None,
+            },
+            Op::SetProp {
+                id: 6,
+                prop: Prop::Accessibility(crate::AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(8),
+                ))),
+            },
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        let trigger = props_of(&c, 6);
+        assert_eq!(trigger.accessibility.described_by, Some(8));
+        assert_eq!(
+            trigger.accessibility.description.as_deref(),
+            Some("Required")
+        );
+    }
+
     #[derive(Clone, PartialEq, Props)]
     struct AnchoredTriggerProps {
         trigger: crate::element::Prop<Option<Slot>>,
@@ -17952,6 +18210,34 @@ mod components {
         );
         assert!(view_style_of(&batch, 4).is_none());
         assert!(view_style_of(&batch, 6).is_none());
+    }
+
+    #[test]
+    fn an_unknown_token_substitution_recovers_when_its_value_becomes_valid() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens.clone());
+        view_with_classes(&mut c, 2, "w-(--width)");
+        let batch = c.commit().unwrap();
+        let before = frame_of(&batch, 2).expect("the view is framed").size.width;
+        assert_ne!(before, px(4.0));
+        let key = c.key(2).unwrap();
+        assert_ne!(
+            c.nodes[key as usize].classes.as_ref().unwrap().deps() & crate::tailwind::deps::THEME,
+            0
+        );
+
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 2)
+                .expect("the valid token restyles the view")
+                .size
+                .width,
+            px(4.0)
+        );
     }
 
     #[test]
@@ -28910,6 +29196,98 @@ mod views {
         );
     }
 
+    /// Leading `header_left_items` reach the screen's config next to the
+    /// trailing ones, each list with its own handlers: a symbol with a
+    /// title is one button, and pressing either side runs its own handler.
+    #[test]
+    fn leading_header_items_reach_the_screens_config() {
+        use std::cell::Cell;
+
+        use crate::{
+            EventKind, EventPayload, HeaderItemContent, PayloadValue, ROOT_ID,
+            element::header::HeaderItem,
+        };
+
+        thread_local! {
+            static LEFT: Cell<u32> = const { Cell::new(0) };
+            static RIGHT: Cell<u32> = const { Cell::new(0) };
+        }
+        LEFT.with(|c| c.set(0));
+        RIGHT.with(|c| c.set(0));
+
+        #[derive(Default)]
+        struct LeftItemsPage;
+        #[derive(Clone, PartialEq, Props)]
+        struct LeftItemsPageProps {}
+        impl Component for LeftItemsPage {
+            type Props = LeftItemsPageProps;
+            type Event = NoEvent;
+            fn view(_: LeftItemsPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+                stack().flex_1().child(
+                    screen()
+                        .header_left_items(vec![
+                            HeaderItem::symbol("line.3.horizontal")
+                                .label("Chats")
+                                .key("menu"),
+                            HeaderItem::symbol_title("sparkles", "Upgrade")
+                                .key("upgrade")
+                                .shares_background(false)
+                                .on_press(|| LEFT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_right_items(vec![
+                            HeaderItem::symbol("square.and.pencil")
+                                .key("new")
+                                .on_press(|| RIGHT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_left_symbol("line.3.horizontal")
+                        .header_left(view().on_press(|_: &()| {}))
+                        .child(view().flex_1()),
+                )
+            }
+        }
+
+        let mut c = core();
+        c.mount_root(&Root::new::<LeftItemsPage>(|| LeftItemsPageProps {}));
+        let config = c
+            .commit()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+            .expect("a screen");
+        assert_eq!(config.left_items.len(), 2);
+        assert_eq!(config.left_items[0].key.as_deref(), Some("menu"));
+        assert_eq!(config.left_items[0].label.as_deref(), Some("Chats"));
+        assert_eq!(
+            config.left_items[1].content,
+            HeaderItemContent::SymbolTitle {
+                symbol: "sparkles".into(),
+                title: "Upgrade".into()
+            }
+        );
+        assert!(config.left_items[0].shares_background);
+        assert!(!config.left_items[1].shares_background);
+        assert_eq!(
+            config.left_symbol.as_deref(),
+            Some("line.3.horizontal"),
+            "the single symbol stays in the config; the platform prefers the list"
+        );
+        assert_eq!(config.right_items.len(), 1);
+        let menu = |id| EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]);
+        let (left, right) = (
+            config.left_items[1].press_id,
+            config.right_items[0].press_id,
+        );
+        assert!(left != 0 && right != 0 && left != right);
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(left)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 0));
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(right)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 1));
+    }
+
     /// A header button's `on_press` and a menu item's `on_select` run when
     /// the platform reports their ids as the root's `Menu` event; replacing
     /// the items (same keys, so UIKit keeps the buttons) assigns new ids
@@ -29010,7 +29388,7 @@ mod views {
             })
             .expect("updated screen");
         assert!(
-            crate::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+            crate::element::header::same_buttons(&config.right_items, &updated.right_items),
             "identity stays so UIKit keeps the UIBarButtonItems"
         );
         let new_press_id = updated.right_items[0].press_id;
@@ -29949,8 +30327,9 @@ mod views {
         assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
         let batch = c.commit().unwrap();
         let pop = native_parent(&c, text_node(&batch, "pop")).expect("shown");
-        // Below the element (0, 100, 80 × 30), not its 10-point box.
-        assert_eq!(frame_of(&batch, pop), Some(rect(0.0, 134.0, 40.0, 20.0)));
+        // Below the element (0, 100, 80 × 30), not its 10-point box; 8
+        // points off the window's edge (the snap margin).
+        assert_eq!(frame_of(&batch, pop), Some(rect(8.0, 134.0, 40.0, 20.0)));
     }
 
     /// Rows of a list, each with a filled corner, a holder of a text and a
@@ -33213,13 +33592,12 @@ mod rust_windows {
                 ..Default::default()
             });
         };
-        // Hidden since launch (`defaultVisible: false`), in Normal mode
+        // Hidden since launch, in Normal mode
         // until it shows in the mode it opens in: nothing kept yet, so the
         // placement of the last run stays.
         report(&mut c, state(0.0, WindowMode::Normal, false));
         c.set_main_window(&MainWindowOptions {
             restore_bounds: true,
-            default_visible: Some(false),
             ..Default::default()
         });
         report(&mut c, state(10.0, WindowMode::Normal, false));
@@ -36723,6 +37101,8 @@ fn told_room(
 fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A trigger low in a 320 × 480 screen: 56 points below it (less the
     // offset), 376 above.
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(380.0))]);
@@ -37749,6 +38129,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
             ),
             overlay_prop(8, crate::OverlayProp::Align(crate::overlay::Align::Start)),
             overlay_prop(8, crate::OverlayProp::Offset(crate::geometry::px(4.0))),
+            // At the window's top edge: no snap margin to keep.
+            overlay_prop(8, crate::OverlayProp::Margin(crate::geometry::px(0.0))),
         ],
     );
     let batch = c.commit().unwrap();
@@ -37761,6 +38143,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
 fn overlays_anchored_to_content_go_by_what_the_wrapper_draws() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A wrapper the root stretches, around an 80 × 30 trigger.
     add(
         &mut c,
@@ -38438,7 +38822,10 @@ fn the_keyboard_focus_shows_no_tooltip_on_macos_and_ios() {
         c.set_states(8, 0);
         c.commit();
         assert!(focus_visible(&c, 2), "{os:?}");
-        assert!(!tooltip_shown(&c, 2), "{os:?}: the keyboard's focus showed it");
+        assert!(
+            !tooltip_shown(&c, 2),
+            "{os:?}: the keyboard's focus showed it"
+        );
     }
 }
 
@@ -52756,10 +53143,11 @@ fn overlays_with_a_cover_follow_its_size_changing() {
         resize(&mut c, 1904.0, 464.0),
         Some(rect(8.0, 608.0, 1904.0, 464.0))
     );
-    // Taller: its middle on the slot's, kept inside the window.
+    // Taller: its middle on the slot's, kept inside the window and 8
+    // points off its bottom edge (the snap margin).
     assert_eq!(
         resize(&mut c, 1888.0, 720.0),
-        Some(rect(8.0, 360.0, 1888.0, 720.0))
+        Some(rect(8.0, 352.0, 1888.0, 720.0))
     );
     // Back: on the slot again, not where its former height put it.
     assert_eq!(
@@ -60052,6 +60440,48 @@ fn data_image_uses_the_size_in_its_bytes() {
         frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
         Some((100.0, 50.0))
     );
+}
+
+#[test]
+fn overlays_keep_the_snap_margin_from_the_window_unless_they_set_one() {
+    use StyleValue::Number;
+    let place = |margin: Option<f32>, snap: Option<f32>| {
+        let mut c = core();
+        if let Some(snap) = snap {
+            c.set_snap_to_window_margin(crate::geometry::px(snap));
+        }
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            ROOT_ID,
+            &[("width", Number(20.0)), ("height", Number(20.0))],
+        );
+        add(&mut c, 8, Tag::Overlay, ROOT_ID, &[]);
+        add(
+            &mut c,
+            10,
+            Tag::View,
+            8,
+            &[("width", Number(40.0)), ("height", Number(30.0))],
+        );
+        let mut props = vec![overlay_prop(
+            8,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )];
+        if let Some(margin) = margin {
+            props.push(overlay_prop(
+                8,
+                crate::OverlayProp::Margin(crate::geometry::px(margin)),
+            ));
+        }
+        apply(&mut c, props);
+        frame_of(&c.commit().unwrap(), 8).map(|f| f.origin.x.0)
+    };
+    // 8 points by default, the app's default, and an overlay's own margin.
+    assert_eq!(place(None, None), Some(8.0));
+    assert_eq!(place(None, Some(12.0)), Some(12.0));
+    assert_eq!(place(Some(0.0), Some(12.0)), Some(0.0));
 }
 
 /// A clipping parent (`overflow-hidden`, 200×100) holding a focusable view

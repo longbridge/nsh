@@ -411,6 +411,12 @@ pub(crate) struct AndroidConfig {
     /// TLS. Off by default, as Android has it from API 28 on.
     #[serde(default)]
     pub(crate) uses_cleartext_traffic: bool,
+    /// The app's data may leave the device in backups and device-to-device
+    /// transfers. On by default, as Android has it; off writes
+    /// `android:allowBackup="false"` and data extraction rules that leave
+    /// out everything (see [`crate::android::Apk::backup`]). Read through
+    /// [`AndroidConfig::allow_backup`].
+    allow_backup: Option<bool>,
     /// Java libraries the app ships (`"libraries"`: jar, AAR and dex files,
     /// relative to `nsh.json`), before the ones its crates list
     /// ([`crate::module_meta`]): packaged after the runtime's
@@ -450,6 +456,11 @@ pub(crate) struct AndroidConfig {
 }
 
 impl AndroidConfig {
+    /// `allowBackup`: `true` unless the app turns it off.
+    pub(crate) fn allow_backup(&self) -> bool {
+        self.allow_backup.unwrap_or(true)
+    }
+
     /// `permissions`, checked and spelled out in full.
     pub(crate) fn permissions(&self) -> anyhow::Result<Vec<String>> {
         for name in &self.permissions {
@@ -1671,6 +1682,16 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
     // its bundle can reach, and those `nsh.json` keeps. A TSX app does too
     // where cargo is, else it ships the prebuilt runner, which has all.
     let has_crates = crate::rust_app::current().is_some();
+    // A TSX app's own runner registers only the parts of `nsh/base` its
+    // bundle imports, as a prebuilt runner linked for it has
+    // (`link_macos_runner`): set before `trimmed_runner` writes it.
+    if !has_crates && let Some(uses) = built.native_use.as_ref() {
+        crate::rust_app::set_runner_parts(&crate::native_features::part_gates(
+            Some(uses),
+            &config.features,
+            Default::default(),
+        ));
+    }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
         && !crate::rust_app::is_root(&entry)
@@ -2060,6 +2081,7 @@ fn package_android(
             activity: "com.longbridge.nsh.AppActivity",
             dev: options.development,
             cleartext: config.android.uses_cleartext_traffic,
+            backup: config.android.allow_backup(),
             notifications: config.notifications(),
             microphone: config.web_media("microphone"),
             camera: config.web_media("camera"),
@@ -4152,6 +4174,27 @@ mod tests {
         ));
         assert!(cleartext(
             serde_json::json!({ "android": { "usesCleartextTraffic": true } })
+        ));
+    }
+
+    #[test]
+    fn android_backup_is_allowed_unless_turned_off() {
+        let backup = |json: serde_json::Value| {
+            serde_json::from_value::<AppConfig>(json)
+                .unwrap()
+                .android
+                .allow_backup()
+        };
+        assert!(backup(serde_json::json!({})));
+        assert!(AppConfig::default().android.allow_backup());
+        assert!(backup(
+            serde_json::json!({ "android": { "targetSdk": 36 } })
+        ));
+        assert!(backup(
+            serde_json::json!({ "android": { "allowBackup": true } })
+        ));
+        assert!(!backup(
+            serde_json::json!({ "android": { "allowBackup": false } })
         ));
     }
 

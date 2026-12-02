@@ -967,7 +967,7 @@ fn write_screenshots(
                 .and_then(|n| n.to_str())
                 .context("screenshot file name must be UTF-8")?
                 .to_owned();
-            let md5 = format!("{:x}", Md5::digest(&bytes));
+            let md5 = crate::hex(&Md5::digest(&bytes));
             Ok((name, bytes, md5))
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -1266,7 +1266,7 @@ pub(crate) fn publish(args: &Args, platform: ApplePlatform) -> anyhow::Result<()
         }
         digest.update(&buffer[..n]);
     }
-    let checksum = format!("{:x}", digest.finalize());
+    let checksum = crate::hex(&digest.finalize());
     let upload = asc.call("POST", "buildUploads", Some(ipa.upload_request(&app_id)))?;
     let upload_id = resource_id(&upload)?.to_owned();
     ui::note(format!(
@@ -1664,7 +1664,7 @@ mod tests {
             .screenshots
             .insert("phone".into(), vec![shot.clone()]);
         listing.screenshots.insert("desktop".into(), vec![shot]);
-        let md5 = format!("{:x}", Md5::digest(b"PNGDATA"));
+        let md5 = crate::hex(&Md5::digest(b"PNGDATA"));
         let mut fake = Fake::new(vec![
             data(json!([])), // not yet listed
             data(json!([{"id":"b1", "attributes":{"processingState":"PROCESSING"}}])),
@@ -1946,7 +1946,7 @@ mod tests {
             .or_default()
             .screenshots
             .insert("phone".into(), vec![shot]);
-        let md5 = format!("{:x}", Md5::digest(b"SAME"));
+        let md5 = crate::hex(&Md5::digest(b"SAME"));
         let mut fake = Fake::new(vec![
             data(
                 json!([{"id":"b1", "attributes":{"processingState":"VALID", "usesNonExemptEncryption":true}}]),

@@ -4,6 +4,21 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
+release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
+with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-
+aligned fragments of at most 128 rows and about 8 KB, each with the same header and delimiter and still by
+markdown-rs. Completed rows are reused while the table streams; anything outside the strict shape falls back to
+the general parser. In `cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture
+--test-threads=1`, `one table, 20,000 rows` read in parts without a plugin went from 9918.5 ms to 157.4 ms
+(one parse was 9915.0 ms before and 10431.2 ms after, the same work within load noise). With a plugin the table
+still reads from its start, 9904.0 → 10611.7 ms, because plugins are shown the whole source and positions in it.
+Sections, typical replies, the list and the code block stayed within their run-to-run spread. In three repeats
+of `cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-row table's kept parse was 54.5 / 0.127, 51.8 / 0.125 and 54.8 / 0.154 ms total over the stream / average of
+the last ten updates (57.8 / 0.170 before); kept parse and both memos were 56.8 / 0.134, 54.1 / 0.131 and
+57.1 / 0.161 ms (60.3 / 0.182 before).
+
 Rust styles hashed by their values (`style.rs`, 2026-11-30, Linux x86_64, Ryzen 9 7950X, release, against
 `0a68d7456`): a Rust element's static styles lower once into the rules the core keeps by those styles
 (`Components::lowered`), but a style's hash took the value of only 9 of the 65 kinds (`PropertyValue::hash`): not
@@ -133,6 +148,43 @@ commits between the two bases); every mount item is the same:
 
 `positions_are_looked_at_once_per_parent_as_rows_mount` keeps the siblings looked at in step with the rows (80,200 and
 1,280,800 for 400 and 1,600 rows before, sixteen times).
+
+RichEditor inline node views kept across edits (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`5e4d55ba8` and from the change, headless `nsh test examples/bench/RichEditorNodeViews.tsx --trace`, six presses of
+`id:edit`): a textblock's spans were one `dynamic`, so every edit in the block made all its inline leaves again, and
+each app (JS) node view's element with them, though no tag changed. The spans are now an `each` keyed by a leaf's order
+among the block's leaves and its node (text runs are still made again: they are runs of one native text), and a kept
+leaf reads its offset from its row, so `getPos` and the node selection follow the move.
+
+| Per edit (300 inline tags) | Before | After |
+|---|---:|---:|
+| Mount items | 2,104 (300 Create, 300 Delete, 300 Remove, 600 Insert, 602 Frame, 1 Text, 1 Overflow) | 304 (302 Frame, 1 Text, 1 Overflow) |
+| Commit (debug) | 150–223 ms | 23–26 ms |
+| Node views made | 300 | 0 |
+
+The release build of `b36c783` measured 2,104 items and 1.2 ms a commit (T-12373). The 302 frames that remain are
+needed: inserting a character before the tags moves every one of them along the line. The first commit keeps its
+5,167 items and 1,814 nodes. `typing_before_inline_node_views_makes_none_again` counts the views a `NodeView` makes
+while typing before 40 tags (none).
+
+RichEditor edits walk only the blocks they change (2026-12-01, macOS arm64, Mac mini, debug CLI and host built from
+`a6bfa86fb` (#3826) and from the change, headless `nsh test examples/bench/RichEditor.tsx --trace` with its paragraph
+count set to 250, 1,000 and 4,000, eight presses of `id:edit`, the last four): every document change walked the whole
+block tree again, rebuilding each block's position, the position index and every textblock's entry, and the window
+looked up every top-level block's frame several times. The walk now covers the top-level blocks between the unchanged
+ones at the document's start and end; those after the change move by the size it added, in the position list (now a
+sorted vector) and their position, text and atom entries. A change with a table, or the first document, still walks
+everything. The window looks each frame up once and finds the selection's block by binary search.
+
+| Per edit (debug) | 250 before | 250 after | 1,000 before | 1,000 after | 4,000 before | 4,000 after |
+|---|---:|---:|---:|---:|---:|---:|
+| Timers and tasks | 387–545 µs | 120–140 µs | 1,779–2,344 µs | 226–329 µs | 3,995–5,641 µs | 499–694 µs |
+| List JS (commit) | 30–41 µs | 29–35 µs | 307–433 µs | 91–124 µs | 660–881 µs | 191–248 µs |
+
+Mount items stay at 3 per edit. What still grows with the document is cheap per block: finding the unchanged ends
+(pointer comparisons), moving the blocks after the edit (two hash updates each) and the window's one frame lookup per
+top-level block. `an_edit_walks_the_blocks_it_changed` counts the blocks an edit walks (at most 3 for typing, splitting
+and deleting in 250, 1,000 and 4,000 blocks) and checks the tree against a full walk after each edit.
 
 A long RichEditor document with tables (2026-11-21, Linux x86_64, Intel Core Ultra 7 270K Plus, debug, against
 `ca7b8fba3`): every block reports its frame in a layout event of its own, and each event went through all of the
@@ -598,6 +650,20 @@ commits with the same ops, mount items and nodes in each (56 down to 1 items, 37
 most), and every mount item of every step is the same; the presses' commits average
 1796 → 1101 µs.
 
+Streaming GFM table rows in OpenBitFun FlowChat (M4 Max, 60 Hz macOS window, 1440 × 900).
+The same release build of the 0.7.2 host ran the shared UI with a mock backend before and after the
+row cache. The transcript starts with two columns, then receives 110 rows at 45 ms intervals with
+stream smoothing enabled. Ranges are the final four one-second FPS samples during delivery.
+
+| Initial rows | FPS before | FPS after | Mean core time per commit before | After |
+|---|---:|---:|---:|---:|
+| 400 | 45–57 | 59–60 | 7.67–9.02 ms | 1.55–2.28 ms |
+| 800 | 22–26 | 59 | 21.56–22.00 ms | 2.61–2.76 ms |
+
+A separate `nsh test --target macos --release --trace --fps` run of the 800-row case recorded a
+median commit time of 22.93 ms before the change and 2.49 ms after it. The median mount batch
+contained 38 items before and 3 after, over 132 and 304 commits respectively during delivery.
+
 `TextView` definitions (2026-11-16, Linux x86_64, release, against `717b961b`): a text with a
 link or footnote definition read from its start (the first set, a replaced text, a definition
 in the block being written) built its tree, found the definition and parsed the whole text
@@ -688,8 +754,9 @@ text repeated. ms, one parse / in parts:
 A plugin costs about nothing next to the parse; until plugins were read in parts, a text read
 with one took the one-parse column. A text up to twice the part's size, and one read whole
 (definitions, plugins that turn a construct on or off, containers, MDX), is parsed once as before.
-A text the boundary cannot cross costs what one parse does: the table, list and code block are
-within noise. The table's own parse still grows with the square of its rows, inside `markdown-rs`.
+A text the boundary cannot cross costs what one parse does: the list and code block are within noise.
+Before strict pipe tables were read in row fragments (above), the table was too: its own parse grew with the
+square of its rows, inside `markdown-rs`.
 
 Terminal `TextView` tables (2026-11-08, Linux x86_64, debug hosts,
 `nsh test <entry> --target tui --trace`, against `71aeb06a`, seven alternating runs per version, medians):
@@ -1098,6 +1165,16 @@ scroll's p95 frame cost at about 10 ms and failed the 8.3 ms budget, against 2.2
 Not covered yet: the Rust app's startup (the #3365 probe, a Rust app whose window content is in the commit that
 opens it, timed 783 ms median after the fix against 962 ms before it on the same host, debug), and p99: the monitor's
 line gives each second's p50 / p95 / max, so the worst p95 and the max stand in for it.
+
+## Settled TextView lists in scrolling replies
+
+On macOS arm64, a 60 Hz release host scrolled into a completed reply with 350 formatted
+list items in an 80-turn transcript. With identical upward wheel input, two runs of each
+mode in the same binary gave peak frame processing of 34.3 / 36.7 ms with eager items
+and 5.5 / 4.0 ms with the runs deferred (now the default for settled lists of 96 items or more). Returning to the tail was measured separately.
+A 640 × 480 headless `nsh test --trace` of 350 numbered items reduced first-commit mount
+items from 5,979 to 910 and nodes from 1,757 to 237. The renderer and its selection
+behavior are described in [TextView](text-view.md).
 
 ## Views made over frames (all platforms)
 
@@ -1778,6 +1855,13 @@ The shipped runner differs from these builds: `cargo xtask dist` builds it witho
 `nsh package` can link it again from its link kit with only what an app imports (#1644). The nightly `b36c783` runner
 is 53.72 MB (`__text` 37.5 MB, `__eh_frame` 4.8 MB): the fat-LTO build of a nearby commit (`bcb84f154`, above) is 8.9 MB smaller, but
 leaves no per-crate objects for the kit.
+
+That last part does not hold on macOS: the kit of a fat-LTO runner (one codegen unit) is the one object LTO makes, and
+ld64 drops a part an app does not import from it as from per-crate objects, since each function is an atom of its own
+(`.subsections_via_symbols`). `cargo xtask dist` now builds the macOS arm64 runner that way. Measured on a Mac mini
+against `ffedff7ab`, stripped: the runner with every part 53.33 → 43.54 MB (−18.4%), relinked with the core only (what
+`examples/counter` imports) 31.81 → 27.26 MB (−14.3%); the kit 187 → 75 MB; relinking takes about a second either way.
+The relinked fat-LTO runner starts and runs a packaged app. Linux and Windows still build theirs without LTO.
 
 `examples/counter`, packaged by the nightly `b36c783` CLI (`nsh package --target macos`, built from source with the
 features the app imports, no link kit installed): 31.05 MB stripped, `__text` 22.2 MB. The editor, plots, shaders and

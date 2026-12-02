@@ -794,9 +794,9 @@ pub enum TestStep {
         selector: Option<String>,
     },
     /// The dialogs the app showed, in order (`app.dialogs`): a list of
-    /// `nsh_core::Dialog`s.
+    /// `nsh_core::AlertDialogRequest`s.
     Dialogs,
-    /// The oldest dialog not answered yet: an `nsh_core::Dialog`, or null.
+    /// The oldest dialog not answered yet: an `nsh_core::AlertDialogRequest`, or null.
     PendingDialog,
     /// Answers the oldest dialog not answered yet: presses its button
     /// `button`, or closes it without one.

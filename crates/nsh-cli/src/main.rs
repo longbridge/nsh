@@ -48,6 +48,12 @@ mod web;
 mod windows;
 mod xar;
 
+/// `bytes` in lowercase hex: a digest as checksums and manifests write it
+/// (`sha2` 0.11's digests have no `LowerHex`).
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 use std::{
     net::Ipv4Addr,
     path::{Path, PathBuf},
@@ -482,6 +488,8 @@ enum Command {
         #[arg(long)]
         previous: Vec<PathBuf>,
         /// Prefix of the archives' URLs (default: next to the manifest).
+        /// On GitHub, the release's own `releases/download/<tag>`, so a
+        /// newer release cannot move them.
         #[arg(long)]
         base_url: Option<String>,
         /// The directory the manifest is written to.

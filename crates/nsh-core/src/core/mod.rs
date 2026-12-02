@@ -1161,6 +1161,9 @@ impl Node {
 struct TextContext<P> {
     text: Arc<AttributedText>,
     alignments: crate::AttachmentAlignments,
+    /// What the block asks of its engine beyond its characters
+    /// ([`crate::TextOptions`]: `textIndent`).
+    options: crate::TextOptions,
     /// The UTF-16 offsets of the attachments of [`Self::text`] that are
     /// the horizontal padding of a span ([`span_padding`]), not views.
     spacers: Vec<u32>,
@@ -1232,6 +1235,7 @@ impl<P> TextContext<P> {
         Self {
             layout_hash: text.layout_hash(),
             alignments: Default::default(),
+            options: Default::default(),
             spacers: Vec::new(),
             text,
             prepared: None,
@@ -1280,7 +1284,9 @@ const FIELD_SAMPLE: &str = "00000000000000000000";
 
 /// Measured leaves: text blocks and images with a known natural size.
 enum LeafContext<P> {
-    Text(TextContext<P>),
+    /// Boxed: a text's context is far larger than an image's, and a leaf
+    /// slot of every node would carry the difference.
+    Text(Box<TextContext<P>>),
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
@@ -1520,6 +1526,9 @@ pub struct Core<M: TextEngine> {
     /// when the platform shows them beyond the root view
     /// ([`Core::set_overlay_area`]).
     overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// The distance overlays without a `margin` of their own keep from the
+    /// edges of their room ([`Core::set_snap_to_window_margin`]).
+    snap_to_window_margin: Points,
     list_binds: Vec<ListBind>,
     /// The lists keeping items rendered ([`Core::sync_kept`]).
     kept_lists: Vec<Key>,
@@ -1918,6 +1927,7 @@ impl<M: TextEngine> Core<M> {
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
             overlay_bounds: None,
+            snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
             selection_kept: Vec::new(),
@@ -2031,6 +2041,28 @@ impl<M: TextEngine> Core<M> {
         if self.root_overlay_shown() {
             self.needs_layout = true;
         }
+    }
+
+    /// The distance the overlays without a `margin` of their own (menus,
+    /// popovers, tooltips, popups) keep from the edges of the window's
+    /// safe area ([`crate::element::set_snap_to_window_margin`]): they are placed,
+    /// flipped and shrunk within it, so none touches the window's edge.
+    pub fn set_snap_to_window_margin(&mut self, margin: Points) {
+        let margin = Points(margin.0.max(0.0));
+        if self.snap_to_window_margin == margin {
+            return;
+        }
+        self.snap_to_window_margin = margin;
+        for (_, node) in &mut self.nodes {
+            if let Some(root) = node.root.as_mut()
+                && let Some(overlay) = root.overlay.as_mut()
+                && !overlay.margin_set
+            {
+                overlay.placed = None;
+                root.laid_out = None;
+            }
+        }
+        self.needs_layout = true;
     }
 
     /// The platform presents root `id` (a modal) at `size`, with `insets`
@@ -4059,6 +4091,9 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                if id == crate::ROOT_ID {
+                    self.remember_app_menu(desktop);
+                }
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -5551,6 +5586,26 @@ impl<M: TextEngine> Core<M> {
     /// `desktop`'s menu and tray icons as the app may load them
     /// ([`Self::media_source`]): a refused icon is dropped (the item shows
     /// none) and reported.
+    /// Keeps the application menu and its labels where `MenuBar` reads them
+    /// ([`crate::element::desktop::application_menu`]).
+    fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
+        use crate::desktop::DesktopCommand;
+        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+            DesktopCommand::SetMenu(items) => {
+                let items = items.clone();
+                Box::new(move |m| m.items = items)
+            }
+            DesktopCommand::SetMenuLabels(labels) => {
+                let labels = (**labels).clone();
+                Box::new(move |m| m.labels = labels)
+            }
+            _ => return,
+        };
+        let _entered = self.components.runtime.enter();
+        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
+        signal.update(change);
+    }
+
     fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
         use crate::{
             ImageSource,
@@ -6764,6 +6819,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_ui_theme(&json);
                 return Ok(());
             }
+            Prop::SnapToWindowMargin(margin) => {
+                self.set_snap_to_window_margin(margin);
+                return Ok(());
+            }
             Prop::LayoutDirection(rtl) => {
                 // The surface's direction (the root's): the user's language, as
                 // JS or the policy sets it.
@@ -7082,6 +7141,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftSystemItem(v) => c.left_system_item = v,
                         ScreenProp::HeaderLeftSymbol(v) => c.left_symbol = v,
                         ScreenProp::HeaderRightItems(v) => c.right_items = v,
+                        ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
@@ -7160,6 +7220,14 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                 });
+                if matches!(prop, OverlayProp::Margin(_))
+                    && let Some(state) = self.overlay_mut(key)
+                    && !state.margin_set
+                {
+                    state.margin_set = true;
+                    state.placed = None;
+                    self.needs_layout = true;
+                }
                 return Ok(());
             }
             Prop::Tooltip(content) => {
@@ -8505,7 +8573,7 @@ impl<M: TextEngine> Core<M> {
                 node.base_layout.take().map(|b| *b)
             }
             .unwrap_or_default();
-            let cx = LeafContext::Text(TextContext::new(Arc::default()));
+            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
             let layout = self.layout.new_leaf_with_context(style, cx);
             self.layout.set_tag(layout, key);
             node.layout = Some(layout);
@@ -9356,6 +9424,45 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// `textIndent` in effect for `key`: the nearest node that sets it,
+    /// with an `em` value resolved against that node's font size (an
+    /// inherited length does not grow with a child's font, as in CSS).
+    fn inherited_text_indent(&self, key: Key) -> Option<Points> {
+        let mut k = key;
+        while k != NO_KEY {
+            let style = &self.nodes[k as usize].text_style;
+            // A node sets one of the two (`textIndent` clears the other).
+            if let Some(em) = style.text_indent_em {
+                return Some(Points(self.font_size_at(k) * em));
+            }
+            if let Some(points) = style.text_indent {
+                return Some(points);
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        None
+    }
+
+    /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
+    /// percentage of the inherited one), else the one it inherits.
+    fn font_size_at(&self, key: Key) -> f32 {
+        let mut em = 1.0f32;
+        let mut k = key;
+        loop {
+            let style = &self.nodes[k as usize].text_style;
+            if let Some(scale) = style.font_size_em {
+                em *= scale;
+            } else if let Some(size) = style.font_size {
+                return size.0 * em;
+            }
+            let parent = self.nodes[k as usize].parent;
+            if parent == NO_KEY {
+                return self.base_text_style().font_size.0 * em;
+            }
+            k = parent;
+        }
+    }
+
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
@@ -9421,6 +9528,10 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let options = crate::TextOptions::default().indent(
+            self.inherited_text_indent(key)
+                .map(|indent| indent * multiplier),
+        );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
@@ -9456,7 +9567,7 @@ impl<M: TextEngine> Core<M> {
             cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
             cx.laid_out = None;
         }
-        if *cx.text == text && cx.alignments == alignments {
+        if *cx.text == text && cx.alignments == alignments && cx.options == options {
             if inserted {
                 // New attachment views: placed with the next final layout.
                 cx.laid_out = None;
@@ -9466,6 +9577,7 @@ impl<M: TextEngine> Core<M> {
         if !cx.text.metadata_eq(&text)
             && !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && cx.text.rendering_eq(&text)
         {
             cx.text = Arc::new(text);
@@ -9478,6 +9590,7 @@ impl<M: TextEngine> Core<M> {
         // text has a layout of its own text, made again).
         if !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && colors_at_draw
             && cx
                 .laid_out
@@ -9494,8 +9607,10 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
-        let same_layout = cx.text.layout_eq(&text) && cx.alignments == alignments;
+        let same_layout =
+            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
         cx.alignments = alignments;
+        cx.options = options;
         cx.text = Arc::new(text);
         // Platform typesetting state embeds colors too (unless it draws
         // them from the text, above): rebuild it.
@@ -9506,7 +9621,7 @@ impl<M: TextEngine> Core<M> {
             p.0 = f32::NAN;
         }
         if !same_layout {
-            cx.layout_hash = cx.alignments.layout_hash(&cx.text);
+            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
@@ -10478,6 +10593,9 @@ impl<M: TextEngine> Core<M> {
         if !right && !config.right_items.is_empty() {
             room -= config.right_items.len() as f32 * BUTTON;
         }
+        if !left && !config.left_items.is_empty() {
+            room -= config.left_items.len() as f32 * BUTTON;
+        }
         // Not the stack's first screen: a back button leads the bar.
         let first = self.nodes[screen.parent as usize].children.first() == Some(&key);
         if !left && config.back_visible && !first {
@@ -10808,8 +10926,15 @@ impl<M: TextEngine> Core<M> {
                 if matches!(&cx.laid_out, Some(l) if l.content == content) {
                     continue;
                 }
-                let text = Arc::new(fitted(engine, &cx.text, &cx.alignments, size, min));
-                let prepared = engine.prepare_aligned(&text, &cx.alignments);
+                let text = Arc::new(fitted(
+                    engine,
+                    &cx.text,
+                    &cx.alignments,
+                    &cx.options,
+                    size,
+                    min,
+                ));
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
                 cx.laid_out = Some(LaidText {
                     content,
@@ -10851,9 +10976,9 @@ impl<M: TextEngine> Core<M> {
                 // a window's resize does to most text, typeset for nothing.
                 Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
                 _ => {
-                    let prepared = cx
-                        .prepared
-                        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                    let prepared = cx.prepared.get_or_insert_with(|| {
+                        engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
+                    });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
                     if report_lines {
@@ -12422,6 +12547,7 @@ fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
     alignments: &crate::AttachmentAlignments,
+    options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
 ) -> AttributedText {
@@ -12445,10 +12571,16 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
-        let full = engine.measure(&engine.prepare_aligned(&all, alignments), Some(size.width));
+        let full = engine.measure(
+            &engine.prepare_with(&all, alignments, options),
+            Some(size.width),
+        );
         let limited = if t.max_lines > 0 {
             engine
-                .measure(&engine.prepare_aligned(t, alignments), Some(size.width))
+                .measure(
+                    &engine.prepare_with(t, alignments, options),
+                    Some(size.width),
+                )
                 .height
         } else {
             Points(f32::INFINITY)
@@ -12672,7 +12804,7 @@ fn text_baseline<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let baseline = engine.first_baseline(prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
@@ -12913,7 +13045,7 @@ fn measure_text<M: TextEngine>(
             }
             let prepared = cx
                 .prepared
-                .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
             // Round up so rendering never truncates the last glyph, to a
             // device pixel: to a whole point the box grows past the text by
             // up to a point, all of it below the last line.
@@ -12996,7 +13128,7 @@ fn narrower_lines<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -13205,6 +13337,20 @@ fn root_style(viewport: Size<Points>) -> taffy::Style {
     };
     crate::style::resolve_normal_alignment(&mut style);
     style
+}
+
+/// The hash of a text context's content, attachments and options: it keys
+/// the measurement caches.
+fn text_layout_hash(
+    alignments: &crate::AttachmentAlignments,
+    text: &crate::AttributedText,
+    options: &crate::TextOptions,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    alignments.layout_hash(text).hash(&mut h);
+    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// `align` in a layout of direction `rtl`: left and right trade places
@@ -13512,7 +13658,9 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(TextContext::new(Arc::default()))),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
+            Arc::default(),
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,

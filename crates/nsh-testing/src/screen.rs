@@ -13,9 +13,9 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, Bounds, Command, Dialog, EventKind, EventMask,
-    GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch, MountItem,
-    NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
+    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
+    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -175,7 +175,7 @@ pub struct Screen {
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<AlertDialogRequest>,
     answered: usize,
     /// The dialogs the app closed itself (`DialogCloser::close`), by id.
     closed_dialogs: HashSet<u32>,
@@ -289,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -730,6 +733,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -1675,8 +1679,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {
@@ -1968,7 +1974,7 @@ impl Screen {
     }
 
     /// The dialogs shown so far, in order (`AlertDialog.show`, action sheets).
-    pub fn dialogs(&self) -> &[Dialog] {
+    pub fn dialogs(&self) -> &[AlertDialogRequest] {
         &self.dialogs
     }
 
@@ -1985,7 +1991,7 @@ impl Screen {
     }
 
     /// The oldest dialog neither answered nor closed yet.
-    pub(crate) fn pending_dialog(&self) -> Option<&Dialog> {
+    pub(crate) fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.pending_dialog_at().map(|at| &self.dialogs[at])
     }
 
@@ -3463,6 +3469,16 @@ impl Screen {
                 && self
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
+        })
+    }
+
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
         })
     }
 

@@ -520,9 +520,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -739,10 +739,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -1101,10 +1101,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1351,8 +1351,9 @@ pub trait Native: Send + Sync {
     }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -4143,10 +4144,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {

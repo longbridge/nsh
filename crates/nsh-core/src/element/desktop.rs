@@ -1119,6 +1119,68 @@ pub fn cancel_quit_request() {
     super::desktop_command(DesktopCommand::CancelQuitRequest);
 }
 
+/// The application menu as a window's menu bar shows it on Windows and Linux
+/// (TS: `MenuBar` from `nsh/base` draws it): what
+/// [`set_application_menu`] set, completed with the standard menus (an Edit
+/// menu, Quit) and titled in the app's language. Empty while none is set
+/// and on macOS, whose menu bar is the system's. Reactive: a component
+/// reading it follows the menu. Choose an item with
+/// [`choose_application_menu_item`].
+pub fn application_menu() -> Vec<desktop::MenuItem> {
+    if !desktop_os() || super::os() == Os::MacOs {
+        return Vec::new();
+    }
+    let menu = super::menus::app_menu(&super::view_menus()).get();
+    let Some(items) = menu.items else {
+        return Vec::new();
+    };
+    let mut bar = desktop::menu_bar(&items, false);
+    menu.labels.title_menus(&mut bar);
+    // A role's item shows the label and shortcut the platform gives it.
+    fn roles(items: &mut [desktop::MenuItem], labels: &desktop::MenuLabels) {
+        for item in items {
+            match item {
+                desktop::MenuItem::Action(action) => {
+                    if let Some(role) = action.role {
+                        if action.label.is_empty() {
+                            action.label = labels.label(role).to_owned();
+                        }
+                        if action.shortcut.is_none() {
+                            action.shortcut = role.shortcut(false);
+                        }
+                    }
+                }
+                desktop::MenuItem::Submenu { items, .. } => roles(items, labels),
+                desktop::MenuItem::Separator => {}
+            }
+        }
+    }
+    roles(&mut bar, &menu.labels);
+    bar
+}
+
+/// Chooses `item` of [`application_menu`], as the platform's menu bar does:
+/// its role ([`perform_menu_role`]) or its handler (the app's `onSelect`,
+/// in Rust or JS).
+pub fn choose_application_menu_item(item: &desktop::MenuAction) {
+    match item.role {
+        Some(role) => perform_menu_role(role),
+        None if item.id != 0 => super::act(super::task::Action::ChooseMenuItem(item.id)),
+        None => {}
+    }
+}
+
+/// Performs `role` as the application menu's item of that role does: copy,
+/// paste and the other edit roles act on the focused view, window roles on
+/// the focused window, `quit` asks as the Quit item does (TS:
+/// `Menu.perform`). For menus the app draws itself (`MenuBar`). Standalone
+/// apps on macOS, Windows and Linux; elsewhere it does nothing.
+pub fn perform_menu_role(role: crate::desktop::MenuRole) {
+    if desktop_os() {
+        super::desktop_command(DesktopCommand::PerformMenuRole(role));
+    }
+}
+
 pub use super::quit::QUIT_TIMEOUT;
 
 /// Runs `f` as the app quits, for its cleanup (TS: `Application.on("quit",

@@ -406,6 +406,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::OpenWindow(_) => {}
         DesktopCommand::SetQuitOnRequest(quit) => c.intercept_quit.set(!quit),
         DesktopCommand::Quit => quit(surface),
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // The backend for embedding: when the app restarts is the embedding
         // app's to decide.
         DesktopCommand::Restart => {}

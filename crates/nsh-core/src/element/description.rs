@@ -116,7 +116,9 @@ pub struct SetDescription {
 
 impl SetDescription {
     /// The description of `registry`, if it is a set apps import (it has a
-    /// specifier).
+    /// specifier). A file whose path the build did not keep is left out;
+    /// the description to ship files from is `SetDescription::from`, which
+    /// refuses one.
     pub fn of(registry: &Registry) -> Option<SetDescription> {
         let specifier = registry.specifier()?;
         let specs = registry.specs();
@@ -162,12 +164,19 @@ impl SetDescription {
             reexported_values: strings(values),
             reexported_types: strings(types),
             native_values: strings(registry.native_value_names()),
+            // The JSX compiler of the web runtime describes sets in a
+            // release build that keeps no paths and ships no files: what
+            // it reads are the exports, so a file without a path is left
+            // out here. What the toolchain ships files from,
+            // `From<&Registry>` and so `Description::of`, refuses one.
             assets: registry
                 .scoped_asset_files()
-                .map(|(targets, file)| AssetDescription {
-                    path: file.path().to_owned(),
-                    source: file.source.to_owned(),
-                    targets: targets.to_vec(),
+                .filter_map(|(targets, file)| {
+                    Some(AssetDescription {
+                        path: file.path().to_owned(),
+                        source: file.source?.to_owned(),
+                        targets: targets.to_vec(),
+                    })
                 })
                 .collect(),
             undocumented: registry.undocumented(),
@@ -269,14 +278,38 @@ impl SetDescription {
 }
 
 impl From<&Registry> for SetDescription {
-    /// [`SetDescription::of`] a UI set.
+    /// [`SetDescription::of`] a UI set, with every file it ships: the
+    /// description `nsh` serves and packages the files from.
     ///
     /// # Panics
     ///
-    /// When `registry` has no specifier: it is no set apps import.
+    /// When `registry` has no specifier: it is no set apps import. When
+    /// the build kept no path of one of its files ([`AssetFile::source`]
+    /// is `None`, a release build without nsh-core's `declarations`): the
+    /// apps would ship without the file.
+    ///
+    /// [`AssetFile::source`]: super::AssetFile::source
     #[track_caller]
     fn from(registry: &Registry) -> Self {
-        SetDescription::of(registry).expect("a UI set: a registry with a specifier")
+        let set = SetDescription::of(registry).expect("a UI set: a registry with a specifier");
+        let unknown: Vec<&str> = registry
+            .asset_files()
+            .filter(|file| file.source.is_none())
+            .map(|file| file.uri)
+            .collect();
+        assert!(
+            unknown.is_empty(),
+            "{}: this build of UI set {} kept no path of {}; describe UI sets in a \
+             development build or with nsh-core's `declarations` feature",
+            unknown.join(", "),
+            set.specifier,
+            if unknown.len() == 1 {
+                "the file"
+            } else {
+                "these files"
+            },
+        );
+        set
     }
 }
 
@@ -303,7 +336,8 @@ impl Description {
     ///
     /// # Panics
     ///
-    /// When one of `sets` has no specifier (it is no UI set).
+    /// When one of `sets` has no specifier (it is no UI set), or the build
+    /// kept no path of one of their files (`SetDescription::from`).
     #[track_caller]
     pub fn of(sets: &[Registry]) -> Description {
         Description {
@@ -482,18 +516,93 @@ mod tests {
         assert_eq!(parsed, description);
     }
 
+    /// A set with a file whose path the build did not keep (a release
+    /// build without `declarations`).
+    fn set_with_a_file_without_a_path() -> Registry {
+        use super::super::{AssetFile, AssetKind};
+        static FILES: &[AssetFile] = &[
+            AssetFile {
+                uri: "asset:/@app/a.png",
+                source: Some("/app/assets/a.png"),
+                kind: AssetKind::Image,
+            },
+            AssetFile {
+                uri: "asset:/@app/b.png",
+                source: None,
+                kind: AssetKind::Image,
+            },
+        ];
+        let mut registry = Registry::ui_set("test/paths");
+        registry.assets(FILES);
+        registry
+    }
+
+    /// The description the toolchain ships a set's files from refuses a
+    /// file without a path, naming it, rather than leaving it out of the
+    /// app.
+    #[test]
+    fn a_file_without_a_path_fails_the_description() {
+        let registry = set_with_a_file_without_a_path();
+        for describe in [
+            (|r: &Registry| drop(SetDescription::from(r))) as fn(&Registry),
+            |r: &Registry| drop(Description::of(std::slice::from_ref(r))),
+        ] {
+            let panic =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| describe(&registry)))
+                    .unwrap_err();
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or_default();
+            assert!(message.contains("asset:/@app/b.png"), "{message}");
+            assert!(!message.contains("asset:/@app/a.png"), "{message}");
+            assert!(message.contains("`declarations`"), "{message}");
+        }
+    }
+
+    /// Files with their paths are described with them.
+    #[test]
+    fn files_with_a_path_are_described() {
+        use super::super::{AssetFile, AssetKind};
+        static FILES: &[AssetFile] = &[AssetFile {
+            uri: "asset:/@app/a.png",
+            source: Some("/app/assets/a.png"),
+            kind: AssetKind::Image,
+        }];
+        let mut registry = Registry::ui_set("test/paths");
+        registry.assets(FILES);
+        let set = SetDescription::from(&registry);
+        let described: Vec<_> = set
+            .assets
+            .iter()
+            .map(|a| (a.path.as_str(), a.source.as_str()))
+            .collect();
+        assert_eq!(described, [("@app/a.png", "/app/assets/a.png")]);
+    }
+
+    /// [`SetDescription::of`] serves the JSX compiler of the web runtime,
+    /// a release build without paths that ships no files: it describes the
+    /// exports and leaves such files out.
+    #[test]
+    fn the_compilers_description_leaves_out_files_without_a_path() {
+        let set = SetDescription::of(&set_with_a_file_without_a_path()).unwrap();
+        let described: Vec<_> = set.assets.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(described, ["@app/a.png"]);
+    }
+
     #[test]
     fn assets_for_scopes_files_to_targets() {
         use super::super::{AssetFile, AssetKind};
         use crate::platform::Os;
         static ALL: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/a.png",
-            source: "/app/assets/a.png",
+            source: Some("/app/assets/a.png"),
             kind: AssetKind::Image,
         }];
         static WEB: &[AssetFile] = &[AssetFile {
             uri: "asset:/@app/zh-CN.json",
-            source: "/app/assets/zh-CN.json",
+            source: Some("/app/assets/zh-CN.json"),
             kind: AssetKind::File,
         }];
         let mut registry = Registry::ui_set("test/assets");

@@ -1272,6 +1272,34 @@ test("a touch whose press focused a field leaves the focus there", () => {
   delete globalThis.window;
 });
 
+test("a click outside a field ends its editing, unless in an input or a focusable={false} view", () => {
+  const { player } = fakePlayer();
+  player.editable = () => false;
+  globalThis.window = { focus() {} };
+  // Whether a left click on a view in `chain` (innermost first) blurs a
+  // focused field.
+  const blurs = (chain) => {
+    let blurred = false;
+    const field = { classList: { contains: (c) => c === "nsh-field" }, blur: () => (blurred = true) };
+    const target = {};
+    globalThis.document = { activeElement: field, hasFocus: () => true };
+    player.lastPointer = "mouse";
+    player.pressFocus = null;
+    player.viewOf = (el) => (el === target ? chain[0] : el === field ? { _kind: "input" } : null);
+    player.ancestors = () => chain;
+    player.mouseDown({ target, button: 0, preventDefault() {} });
+    return blurred;
+  };
+  try {
+    assert.equal(blurs([{ _props: {} }, { _props: {} }]), true, "a row");
+    assert.equal(blurs([{ _props: {} }, { _kind: "input", _props: {} }]), false, "the input's own view");
+    assert.equal(blurs([{ _props: {} }, { _props: { focusable: false } }]), false, "a completion list");
+  } finally {
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
   const { player } = fakePlayer();
   Object.assign(player, {
@@ -5494,3 +5522,91 @@ test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancesto
   }
 });
 
+
+test("a registered native component fills its view, takes props and commands and emits events", () => {
+  const log = [];
+  let made;
+  const { player, sent } = fakePlayer();
+  player.registerComponent("lb.livePlayer", (ctx) => {
+    made = ctx;
+    log.push(["made"]);
+    return {
+      element: { classList: { add: (c) => log.push(["class", c]) }, remove: () => log.push(["removed"]) },
+      setProp: (name, value) => log.push(["prop", name, value]),
+      command: (name, args) => {
+        log.push(["command", name, args]);
+        ctx.emit("state", { playing: true });
+        ctx.setSize(320, 180);
+      },
+      destroy: () => log.push(["destroyed"]),
+    };
+  });
+  const sizes = [];
+  player.wasm.nsh_component_size = (id, w, h) => { sizes.push([id, w, h]); return -1; };
+  const children = [];
+  const el = { _id: 7, append: (child) => children.push(child) };
+  player.view = (id) => (id === 7 ? el : null);
+
+  player.op_comp(["comp", 7, "lb.livePlayer"]);
+  assert.equal(children.length, 1);
+  player.op_cprops(["cprops", 7, [["flvUrl", "https://cdn.test/a.flv"], ["muted"]]]);
+  player.op_cmd(["cmd", 7, "native", "play", { at: 3 }]);
+  assert.deepEqual(log, [
+    ["made"],
+    ["class", "nsh-fill"],
+    ["prop", "flvUrl", "https://cdn.test/a.flv"],
+    ["prop", "muted", undefined],
+    ["command", "play", { at: 3 }],
+  ]);
+  assert.deepEqual(sent, [["onNativeEvent", { name: "state", data: { playing: true } }]]);
+  assert.deepEqual(sizes, [[7, 320, 180]]);
+
+  // The view going (`op_d`) or the app stopping takes it down; it emits
+  // no more.
+  log.length = 0;
+  player.dropComponent(el);
+  assert.deepEqual(log, [["destroyed"], ["removed"]]);
+  assert.equal(el._component, null);
+  assert.equal(player.componentViews.size, 0);
+  made.emit("state", { playing: false });
+  made.setSize(1, 1);
+  assert.equal(sent.length, 1);
+  assert.equal(sizes.length, 1);
+});
+
+test("a native component the page did not register leaves its view empty, said once", () => {
+  const logs = [];
+  const { player } = fakePlayer({ onLog: (level, m) => logs.push([level, m]) });
+  const el = { _id: 3, append: () => assert.fail("nothing is mounted") };
+  player.view = () => el;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    player.op_comp(["comp", 3, "lb.unknown"]);
+    player.op_comp(["comp", 3, "lb.unknown"]);
+    // Inherited object keys are no components.
+    player.op_comp(["comp", 3, "toString"]);
+  } finally {
+    console.warn = warn;
+  }
+  assert.equal(logs.length, 2);
+  assert.match(logs[0][1], /lb\.unknown/);
+});
+
+test("registering replaces a component of that name and refuses NSH's own names", () => {
+  const made = [];
+  const { player } = fakePlayer();
+  const el = { _id: 4, append() {} };
+  player.view = () => el;
+  const component = (tag) => () => {
+    made.push(tag);
+    return { element: { classList: { add() {} } }, setProp() {} };
+  };
+  player.registerComponent("embed.map", component("first"));
+  player.registerComponent("embed.map", component("second"));
+  player.op_comp(["comp", 4, "embed.map"]);
+  assert.deepEqual(made, ["second"]);
+  // `nsh/` names are NSH's own: a page cannot supply them.
+  assert.throws(() => player.registerComponent("nsh/mobile.tabBar", () => ({})), /cannot register/);
+  assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
+});

@@ -85,7 +85,8 @@ cd website && bun run dev                                                       
 host it is an empty crate, so always run clippy on platform code with the Catalyst target. That target is for
 compiling; to run an app on macOS use the default AppKit host, and `--target catalyst` only for Catalyst-specific work. Likewise
 `nsh-platform-android` is empty off Android: check it with `cargo xtask android` (which sets up the NDK linker, `CC`,
-`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. `nsh-platform-linux` and its hosts are empty off Linux:
+`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
+Java runtime with its tests, on pull requests that touch the crates they build. `nsh-platform-linux` and its hosts are empty off Linux:
 check them on Linux, with the GTK 4 (≥ 4.14) and GStreamer (core and base plug-ins, for sounds) development packages
 installed. `nsh-platform-macos` and its hosts are
 empty off macOS (`target_os = "macos"`, not Catalyst). `nsh-platform-windows` and its hosts are empty off Windows:

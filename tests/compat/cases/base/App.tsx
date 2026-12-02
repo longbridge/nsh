@@ -64,8 +64,11 @@ import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
 import BaseCalendar from "./base-calendar";
+import BaseTerminalProps from "./base-terminal-props";
+import BaseDiffProps from "./base-diff-props";
 import BaseCommand from "./base-command";
 import BaseDatePicker from "./base-date-picker";
+import BaseDatePickerParts from "./base-date-picker-parts";
 import BaseEmojiPicker from "./base-emoji-picker";
 import BaseScrollbar from "./base-scrollbar";
 import BaseSelect from "./base-select";
@@ -85,6 +88,7 @@ import BaseTreeSlots from "./base-tree-slots";
 import BaseToken from "./base-token";
 import BaseSetTheme from "./base-set-theme";
 import BaseTransitionShader from "./base-transition-shader";
+import BaseFieldDescribedBy from "./base-field-described-by";
 
 const cases: Record<string, () => JSX.Element> = {
   "base-status-bar": BaseStatusBar,
@@ -156,8 +160,11 @@ const cases: Record<string, () => JSX.Element> = {
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
   "base-calendar": BaseCalendar,
+  "base-terminal-props": BaseTerminalProps,
+  "base-diff-props": BaseDiffProps,
   "base-command": BaseCommand,
   "base-date-picker": BaseDatePicker,
+  "base-date-picker-parts": BaseDatePickerParts,
   "base-emoji-picker": BaseEmojiPicker,
   "base-scrollbar": BaseScrollbar,
   "base-select": BaseSelect,
@@ -168,6 +175,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-token": BaseToken,
   "base-set-theme": BaseSetTheme,
   "base-transition-shader": BaseTransitionShader,
+  "base-field-described-by": BaseFieldDescribedBy,
 };
 const shown = signal("");
 

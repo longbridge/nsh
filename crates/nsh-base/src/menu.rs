@@ -3495,12 +3495,17 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         Rc::new(move |_: &MouseEvent| items.unpoint(item_key, anchor))
     };
     let (hovered, pressed) = (open_by.clone(), open_by);
+    // Laid out, the trigger focuses what an opening from the keyboard asked
+    // for, as an item does: the items are made after the opening, and a
+    // menu whose items are all submenus has no other item to do it.
+    let laid_out = menu.items.clone();
     let trigger = match is_terminal() {
         // The terminal's item: the trigger's content, then ` ›` at the
         // row's end, one item.
         true => view()
             .flex_row()
             .element_ref(&anchor)
+            .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
             .role(AccessibilityRole::Menuitem)
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(sub_open.get()),
@@ -3519,7 +3524,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         false => props.trigger.place(move |t| {
             let (pointed, unpointed) = (pointed.clone(), unpointed.clone());
             let (hovered, pressed) = (hovered.clone(), pressed.clone());
+            let laid_out = laid_out.clone();
             t.element_ref(&anchor)
+                .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
                 .role(AccessibilityRole::Menuitem)
                 .accessibility_state(move || AccessibilityState {
                     expanded: Some(sub_open.get()),

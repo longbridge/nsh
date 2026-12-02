@@ -983,6 +983,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Restart => crate::app::restart_app(),
         DesktopCommand::SetMenu(items) => set_menu(surface, items.clone()),
         DesktopCommand::SetMenuLabels(labels) => relabel(surface, labels),
+        DesktopCommand::PerformMenuRole(role) => perform(*role),
         // The menu bar is the system's.
         DesktopCommand::SetMenuBar(_) => {}
         DesktopCommand::PopupMenu { items, at } => {
@@ -1244,6 +1245,19 @@ fn target(surface: &Surface) -> Retained<MenuTarget> {
 /// them as it validates the menu.
 pub(crate) fn disabled() -> Sel {
     sel!(nshMenuItemDisabled:)
+}
+
+/// Sends `role`'s action down the responder chain, as its menu item does.
+fn perform(role: MenuRole) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: a standard action with no target goes to the first responder
+    // that takes it, as the menu item's does.
+    unsafe {
+        app.sendAction_to_from(role_action(role), None, None);
+    }
 }
 
 /// The standard action of a role (sent down the responder chain).
@@ -1702,6 +1716,11 @@ fn menu_bar(
     Option<Retained<NSMenu>>,
     Vec<crate::image::Load>,
 ) {
+    // The app's menu, completed with the standard app, Edit and Window
+    // menus the app left out.
+    let mut menus = nsh_core::desktop::menu_bar(items, true);
+    surface.chrome.labels.borrow().title_menus(&mut menus);
+    let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
     let window_menu = MenuItem::window_menu(items);

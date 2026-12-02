@@ -9,9 +9,10 @@ use crate::{
     terminal::{is_terminal, mark_view, radio_mark},
 };
 
-/// What a [`Radio`] finds of its [`RadioGroup`] through context.
+/// What a [`Radio`] finds of its [`RadioGroup`] through context: the set
+/// it moves in, and the element that describes the set.
 #[derive(Clone)]
-struct RadioGroupContext(Roving);
+struct RadioGroupContext(Roving, Prop<Option<nsh_core::element::ElementTarget>>);
 
 /// The props of [`Radio`].
 #[derive(Debug, Clone, PartialEq, Props)]
@@ -78,7 +79,9 @@ pub fn Radio(props: RadioProps, cx: Scope<RadioEvent>) -> impl IntoElement {
     let checked = props.checked;
     let terminal = is_terminal();
     let node = element_ref();
-    let set = use_context::<RadioGroupContext>().map(|RadioGroupContext(set)| {
+    let group = use_context::<RadioGroupContext>();
+    let described_by = group.as_ref().map(|RadioGroupContext(_, d)| *d);
+    let set = group.map(|RadioGroupContext(set, _)| {
         set.register(node, checked, props.disabled, move || {
             if !checked.get_untracked() {
                 cx.emit(RadioEvent::Change(true));
@@ -89,6 +92,7 @@ pub fn Radio(props: RadioProps, cx: Scope<RadioEvent>) -> impl IntoElement {
         .disabled(props.disabled)
         .role(AccessibilityRole::Radio)
         .optional_label(props.accessibility_label)
+        .when_some(described_by, |v, d| v.accessibility_described_by_target(d))
         .accessibility_state(move || {
             let on = checked.get();
             // Checked and selected both: some screen readers read one,
@@ -128,6 +132,11 @@ pub struct RadioGroupProps {
     /// What screen readers call the set ("Plan", "Sort by"), said as they
     /// enter it; its radios stay elements of their own.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the set for screen readers (its
+    /// error or help line), read after each radio's name as it is focused
+    /// (the radios take the focus, not the set), as a view's
+    /// `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The radios of the set, and whatever the app lays out between them.
     pub children: Prop<Children>,
 }
@@ -152,7 +161,10 @@ pub struct RadioGroupProps {
 #[component]
 pub fn RadioGroup(props: RadioGroupProps, _cx: Scope<NoEvent>) -> impl IntoElement {
     let axis = props.axis.get_untracked();
-    provide_context(RadioGroupContext(Roving::new(Pattern::Radios(axis))));
+    provide_context(RadioGroupContext(
+        Roving::new(Pattern::Radios(axis)),
+        props.accessibility_described_by,
+    ));
     view()
         .role(AccessibilityRole::Radiogroup)
         .optional_label(props.accessibility_label)

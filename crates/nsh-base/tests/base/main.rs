@@ -30,6 +30,7 @@ mod focus_within;
 mod hover_card;
 mod link;
 mod menu;
+mod menu_bar;
 mod menu_list;
 mod menu_presentation;
 mod menu_room;

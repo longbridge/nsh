@@ -49,6 +49,16 @@
 // (JSON; it throws when the payload is not); events sent before the app
 // runs are delivered, in order, once it starts.
 //
+// `player.registerComponent(name, factory)` registers a native component
+// (`nativeComponent(name)` in the app) before the app runs, as a page's
+// host module (`createHost(player)`) does: a factory gets
+// `ctx.emit(name, data)`, which reaches the app's `on<Name>`, and
+// `ctx.setSize(width, height)`, the size its style leaves open, and
+// returns `{ element, setProp(name, value), command?(name, args),
+// destroy?() }`: `element` fills the view, `setProp` gets each prop as it
+// changes, `undefined` for one removed. Names starting with `nsh/` are
+// NSH's own.
+//
 // A split bundle (`nsh build --split`) loads its chunks on demand: from
 // `chunks[id]` when given (`app.<digest>.js` on a CDN), else `id` relative
 // to the entry:
@@ -2177,6 +2187,7 @@ class Player {
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
     this.fileOperations.clear();
+    for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
@@ -2908,6 +2919,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
+    this.dropComponent(el);
     if (el._video) {
       this.leftPlaying?.delete(el);
       // A removed media element keeps playing until it is collected.
@@ -7891,6 +7903,15 @@ class Player {
       case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
+      // `ref.command(name, args)` of a registered native component.
+      case "native": {
+        try {
+          el?._component?.command?.(args[0], args[1]);
+        } catch (error) {
+          this.componentFailed(args[0], error);
+        }
+        break;
+      }
       case "imageInfo": this.imageInfo(args[0], args[1]); break;
       case "back": this.defaultBack(); break;
       case "setAppUrl": this.setPageUrl(args[0]); break;
@@ -9266,13 +9287,98 @@ class Player {
     return !!this.reducedMotion?.matches;
   }
 
-  /** Registered native components are the native apps' own: the web has none, so the box stays empty (said once per name). */
-  op_comp([, , name]) {
+  /**
+   * Registers native component `name` (`nativeComponent(name)` in the app)
+   * for elements created from then on, replacing one of that name: a
+   * page's host module (`createHost(player)`) registers its components so,
+   * before the app runs. Names starting with `nsh/` are NSH's own and are
+   * refused.
+   */
+  registerComponent(name, factory) {
+    if (typeof name !== "string" || !name || name.startsWith("nsh/")) throw new Error(`cannot register native component "${name}"`);
+    if (typeof factory !== "function") throw new Error(`native component "${name}": the factory is not a function`);
+    (this.registeredComponents ??= new Map()).set(name, factory);
+    this.missingComponents?.delete(name);
+  }
+
+  /** The factory `registerComponent` registered for `name`. */
+  componentFactory(name) {
+    return this.registeredComponents?.get(name);
+  }
+
+  /**
+   * A registered native component (`registerComponent`) in view
+   * `id`: its element fills the view. Without one of that name, or when its
+   * factory throws, the box stays empty (said once per name).
+   */
+  op_comp([, id, name]) {
+    const el = this.view(id);
+    const factory = this.componentFactory(name);
+    if (el && factory) {
+      const ctx = {
+        emit: (event, data = null) => {
+          if (el._component === component) this.event(id, "onNativeEvent", { name: event, data });
+        },
+        setSize: (width, height) => {
+          if (el._component === component) this.call((w) => w.nsh_component_size(id, width, height));
+        },
+      };
+      let component;
+      try {
+        component = factory(ctx);
+      } catch (error) {
+        this.componentFailed(name, error);
+        return;
+      }
+      if (!component?.element) {
+        this.componentFailed(name, new Error("its factory returned no element"));
+        return;
+      }
+      this.dropComponent(el);
+      component.element.classList.add("nsh-fill");
+      el.append(component.element);
+      el._component = component;
+      (this.componentViews ??= new Set()).add(el);
+      return;
+    }
     if (this.missingComponents?.has(name)) return;
     (this.missingComponents ??= new Set()).add(name);
     const message = `native component "${name}" is not available on the web: its view stays empty`;
     console.warn("[nsh]", message);
     this.options.onLog?.("warn", message);
+  }
+
+  /** Props of view `id`'s component that changed: `[name, value]`, `[name]` for one removed. */
+  op_cprops([, id, props]) {
+    const component = this.view(id)?._component;
+    if (!component) return;
+    for (const [name, value] of props) {
+      try {
+        component.setProp?.(name, value);
+      } catch (error) {
+        this.componentFailed(name, error);
+      }
+    }
+  }
+
+  /** Takes down the component in `el` (its view is removed, or the app stops). */
+  dropComponent(el) {
+    const component = el._component;
+    if (!component) return;
+    el._component = null;
+    this.componentViews?.delete(el);
+    try {
+      component.destroy?.();
+    } catch (error) {
+      this.componentFailed("destroy", error);
+    }
+    component.element?.remove();
+  }
+
+  componentFailed(what, error) {
+    const message = `native component ${what} failed: ${error?.message ?? error}`;
+    console.error("[nsh]", message);
+    this.options.onLog?.("error", message);
   }
 
   // Input ---------------------------------------------------------------
@@ -10628,8 +10734,8 @@ class Player {
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_touch(p, l)));
   }
 
-  /** A click leaves the keyboard focus where it is (in a field, too) and
-   * selects nothing, as in native apps; fields, selectable text and hosted
+  /** A click moves no keyboard focus to what it presses and selects
+   * nothing, as in native apps, but ends a field's editing; fields, selectable text and hosted
    * pages and videos take it as usual. A touch moves the focus as the
    * browser does (a tap outside a field leaves it, and the keyboard
    * closes), unless its own press put the focus in a field (an editor's
@@ -10659,6 +10765,16 @@ class Player {
     }
     if (this.lastPointer === "touch" && !(this.pressFocus && this.pressFocus === document.activeElement)) return;
     e.preventDefault();
+    // A click anywhere else ends a field's editing, as on the desktops and
+    // on a web page: a list's keys then reach the list, not the field. A
+    // click in a `focusable={false}` view (a completion list, a format
+    // toolbar) keeps it.
+    const focus = document.activeElement;
+    const view = this.viewOf(e.target);
+    if (e.button === 0 && view && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
+        && !this.ancestors(view).some((v) => v._kind === "input" || v._props?.focusable === false)) {
+      focus.blur();
+    }
     // Which would also keep the keys from an app in an iframe.
     if (!document.hasFocus()) window.focus();
   }

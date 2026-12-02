@@ -90,6 +90,7 @@ impl ScrollHost for Host<'_> {
     fn moved(&self, offset: Point<Points>) {
         self.view.moved();
         pin_sticky(self.surface, self.view);
+        crate::text_input::focused_scrolled(self.surface);
         let scrolled =
             self.surface
                 .anim

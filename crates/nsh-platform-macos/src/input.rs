@@ -2000,18 +2000,38 @@ fn down(
     // other desktops' widgets and browsers do. A control, a view that
     // takes presses (a button, a select's trigger, a slider), takes no
     // focus from a pointer, as AppKit's and Safari's do, so Return and
-    // Space stay the app's shortcuts. A field that edits keeps the focus
-    // (the root refuses the first responder during a press,
-    // `NshView::acceptsFirstResponder`), and a press on a view that is not
-    // focusable leaves it where it is.
+    // Space stay the app's shortcuts.
+    //
+    // A press anywhere else in the window ends the editing of a field, as
+    // a click outside a field does on Windows and in browsers: a list's
+    // keys then reach the list, not the field. A press that starts a text
+    // selection keeps the field (Cmd+C copies the selection around a
+    // chat's composer), and so does a press in a `focusable={false}` view
+    // (a completion list, a format toolbar).
     if hit.native.is_none()
-        && let Some(window) = hit.view.ns().window()
-        && let Some(target) = chain(&hit.view)
-            .into_iter()
-            .take_while(|view| !view.state().events.contains(EventKind::Press))
-            .find(explicitly_focusable)
+        && let Some(window) = event_root(surface).ns().window()
     {
-        window.makeFirstResponder(Some(target.ns()));
+        let views = chain(&hit.view);
+        let target = views
+            .iter()
+            .take_while(|view| !view.state().events.contains(EventKind::Press))
+            .find(|view| explicitly_focusable(view));
+        let leaves_field = crate::text_input::editing(surface)
+            && selecting.is_none()
+            && !views.iter().any(|view| {
+                let state = view.state();
+                state.kind == ViewKind::Input || state.props.focusable == Some(false)
+            });
+        if leaves_field {
+            // The window first: a focusable view under an editing field
+            // would refuse it (`NshView::acceptsFirstResponder`).
+            window.makeFirstResponder(None);
+        }
+        if let Some(target) = target {
+            window.makeFirstResponder(Some(target.ns()));
+        } else if leaves_field {
+            window.makeFirstResponder(Some(root_in(surface, &window).ns()));
+        }
     }
     let input = &surface.input;
     input.js_block.set(false);

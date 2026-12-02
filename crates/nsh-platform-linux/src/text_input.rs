@@ -1689,14 +1689,18 @@ pub(crate) fn blur_all(surface: &Rc<Surface>) {
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
     for root in roots {
-        let root = root.upcast_ref::<gtk::Widget>();
-        if let Some(window) = root.root()
-            && let Some(focus) = window.focus()
-            && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
-            && focus.is_ancestor(root)
-        {
-            window.set_focus(None::<&gtk::Widget>);
-        }
+        blur_in(root.upcast_ref());
+    }
+}
+
+/// Unfocuses the input under `root` that has its window's focus, if any.
+pub(crate) fn blur_in(root: &gtk::Widget) {
+    if let Some(window) = root.root()
+        && let Some(focus) = window.focus()
+        && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
+        && focus.is_ancestor(root)
+    {
+        window.set_focus(None::<&gtk::Widget>);
     }
 }
 

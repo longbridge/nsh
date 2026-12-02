@@ -205,6 +205,9 @@ pub(crate) struct Surface {
     invalid: Cell<bool>,
     /// A frame is being drawn ([`Surface::paint`]).
     painting: Cell<bool>,
+    /// A release arrived while a frame was being drawn and will run once the
+    /// frame exits if the window is still hidden or minimized.
+    pending_release: Cell<bool>,
     /// A paint was requested while a frame was drawn: asked for again
     /// once it is done (the request made inside `WM_PAINT` does not come
     /// back as another `WM_PAINT`).
@@ -239,9 +242,14 @@ pub(crate) struct Surface {
     /// The deadline the scheduled timer waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
-    /// The model of a test session's app (`nsh test --target windows`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target windows`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Whether a test drives the app (`nsh test --target windows`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
@@ -339,6 +347,7 @@ impl Surface {
             target_scale: Cell::new(0.0),
             invalid: Cell::new(false),
             painting: Cell::new(false),
+            pending_release: Cell::new(false),
             repaint: Cell::new(false),
             // The first frame draws everything.
             damage: Damage::default(),
@@ -353,6 +362,8 @@ impl Surface {
             keeper: Cell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             now: Cell::new(0.0),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
@@ -827,8 +838,101 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
+        let hwnd = self.hwnd();
+        if !crate::window::is_paintable(hwnd) {
+            return;
+        }
         if !self.invalid.replace(true) {
-            crate::window::invalidate(self.hwnd());
+            crate::window::invalidate(hwnd);
+        }
+    }
+
+    /// Drops the main window's swap chain and detaches composition surfaces
+    /// while the window is hidden or minimized. Defers transactionally when a
+    /// frame currently owns the swap chain so visuals are never detached while
+    /// a retained swap chain remains live.
+    pub(crate) fn release_surface(&self) {
+        if self.painting.get() {
+            self.pending_release.set(true);
+            return;
+        }
+        let Ok(mut swap) = self.swap.try_borrow_mut() else {
+            self.pending_release.set(true);
+            return;
+        };
+        swap.take();
+        drop(swap);
+        if let Some(base) = self.base.borrow().as_ref() {
+            base.release_surfaces();
+        }
+        if let Some(c) = self.composition() {
+            c.release_surfaces();
+        }
+        self.damage.whole();
+        self.invalid.set(false);
+        self.repaint.set(false);
+    }
+
+    /// Whether any window of this surface is currently shown and composited
+    /// (or running under automated tests).
+    pub(crate) fn composing(&self) -> bool {
+        self.testing() || crate::system::is_shown(self)
+    }
+
+    /// Whether any window of this surface is visible and not minimized.
+    pub(crate) fn has_paintable_window(&self) -> bool {
+        crate::window::is_paintable(self.hwnd()) || crate::app_window::any_paintable(self)
+    }
+
+    /// Whether this surface or any of its app windows is mid-frame.
+    pub(crate) fn is_painting(&self) -> bool {
+        self.painting.get() || crate::app_window::any_painting(self)
+    }
+
+    /// Reacts to a window hiding, minimizing, showing, or restoring: drops
+    /// hidden/minimized swap chains, pauses or resumes the frame ticker and
+    /// caret blink timer, and trims thread-local Direct2D/DXGI resources once
+    /// no window on this thread is paintable or mid-frame.
+    pub(crate) fn visibility_changed(self: &Rc<Self>) {
+        let hwnd = self.hwnd();
+        let paintable = crate::window::is_paintable(hwnd);
+        // Treat an actively borrowed/painting swap as resident so a hide
+        // arriving mid-frame still queues `pending_release` instead of leaking
+        // the swap chain once the frame exits.
+        let may_have_swap =
+            self.painting.get() || self.swap.try_borrow().map_or(true, |s| s.is_some());
+        if !paintable && may_have_swap {
+            self.release_surface();
+        } else if paintable && !may_have_swap {
+            self.request_paint();
+        }
+        crate::app_window::sync_visibility(self);
+        crate::text_input::update_blink();
+        // Re-evaluate hidden shaders whenever visibility, uncloak, session, or
+        // display state changes — a shell-uncloaked window still holds its
+        // swap chain and may receive no `WM_PAINT` from DWM.
+        if !self.is_painting() {
+            crate::shader::reveal();
+        }
+        if self.composing() {
+            self.ensure_ticking();
+        } else {
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
+            self.keep_deadline();
+        }
+        let (any_paintable, any_painting) = SURFACES.with(|s| {
+            let mut paintable = false;
+            let mut painting = false;
+            for surface in s.borrow().values().filter_map(Weak::upgrade) {
+                paintable |= surface.has_paintable_window();
+                painting |= surface.is_painting();
+            }
+            (paintable, painting)
+        });
+        if !any_paintable && !any_painting {
+            crate::gfx::trim();
         }
     }
 
@@ -849,15 +953,34 @@ impl Surface {
 
     /// Draws the window (`WM_PAINT`).
     pub(crate) fn paint(self: &Rc<Self>) {
+        if self.painting.get() {
+            self.repaint.set(true);
+            return;
+        }
+        struct PaintingGuard<'a>(&'a Cell<bool>);
+        impl Drop for PaintingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         self.invalid.set(false);
-        self.painting.set(true);
-        // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
-        // `invalid` stays set (no second `WM_PAINT` meanwhile).
-        let deferred = crate::render::frame(self);
-        self.painting.set(false);
+        let deferred = {
+            self.painting.set(true);
+            let _guard = PaintingGuard(&self.painting);
+            // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
+            // `invalid` stays set (no second `WM_PAINT` meanwhile).
+            crate::render::frame(self)
+        };
+        if self.pending_release.replace(false) && !crate::window::is_paintable(self.hwnd()) {
+            self.release_surface();
+            self.visibility_changed();
+            return;
+        }
         if deferred {
-            self.invalid.set(true);
-        } else if self.repaint.replace(false) {
+            if crate::window::is_paintable(self.hwnd()) && self.swap.borrow().is_some() {
+                self.invalid.set(true);
+            }
+        } else if self.repaint.replace(false) && crate::window::is_paintable(self.hwnd()) {
             // What changed while the frame was drawn (a text field's text
             // services laying out as they draw) is drawn by the next one.
             self.invalid.set(true);
@@ -1115,10 +1238,27 @@ impl Surface {
     /// by now even while no frames are ticked.
     pub(crate) fn on_frame(self: &Rc<Self>, f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static) {
         let now = self.clock();
+        self.on_frame_at(Some(now), f);
+    }
+
+    /// Calls `f` on every frame with an explicit initial deadline (`None` for
+    /// drawing-only clients, `Some(at)` for finite runs that must still finish
+    /// while hidden).
+    pub(crate) fn on_frame_at(
+        self: &Rc<Self>,
+        deadline: Option<f64>,
+        f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
+    ) {
         self.frame_clients
             .borrow_mut()
-            .push((Box::new(f), Some(now)));
+            .push((Box::new(f), deadline));
         self.ensure_ticking();
+    }
+
+    /// Converts an [`Instant`](std::time::Instant) into this surface's clock
+    /// seconds since startup.
+    pub(crate) fn clock_at(&self, instant: std::time::Instant) -> f64 {
+        instant.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     /// Calls `f` on every frame while it returns true, for what only draws
@@ -1139,11 +1279,18 @@ impl Surface {
         self.anim.borrow().finishing() || !self.frame_clients.borrow().is_empty()
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<std::sync::Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -1154,18 +1301,32 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty()
     }
 
-    /// Runs the frame ticker while animations run or JS wants a frame, and
-    /// keeps their deadlines ([`Surface::keep_deadline`]).
+    /// Runs the frame ticker while animations run or JS wants a frame and at
+    /// least one window is on screen, and always keeps finite deadlines
+    /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
             return;
         }
         self.keep_deadline();
+        if !self.composing() {
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
+            return;
+        }
         let mut ticker = self.ticker.borrow_mut();
         match &*ticker {
             Some(t) => t.resume(),
             None => *ticker = crate::window::Ticker::start(self.hwnd()),
         }
+    }
+
+    /// True when at least one registered frame client carries a finite
+    /// [`Next::At`] deadline (for tests verifying scheduler registration).
+    #[cfg(test)]
+    pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
+        self.deadline(self.clock()).is_some()
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1189,7 +1350,7 @@ impl Surface {
     /// Whether `nsh test --target windows` drives the app.
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
-        return self.test_model.borrow().is_some();
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -1258,7 +1419,7 @@ impl Surface {
     pub(crate) fn tick(self: &Rc<Self>) {
         self.frame(true);
         if let Some(t) = &*self.ticker.borrow() {
-            if self.wants_frames() {
+            if self.wants_frames() && self.composing() {
                 t.ticked();
             } else {
                 t.pause();
@@ -2237,5 +2398,585 @@ mod tests {
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
         assert_eq!(seen, [Some(0.25), Some(0.75)]);
+    }
+
+    fn pump_until(timeout: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            pump();
+            if ready() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Captures `hwnd`'s client area as DWM composes it (including
+    /// DirectComposition visuals and flip-model swap chains) into top-down
+    /// straight RGBA bytes.
+    fn capture_window_rgba(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+            },
+            Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        };
+        // PW_CLIENTONLY | PW_RENDERFULLCONTENT.
+        const FLAGS: u32 = 0x1 | 0x2;
+        let mut rect = RECT::default();
+        // SAFETY: plain GDI/PrintWindow calls on this thread's live window;
+        // every GDI resource is released before returning.
+        unsafe {
+            GetClientRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            if w <= 0 || h <= 0 {
+                return Err("window has empty client area".into());
+            }
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            let result = match bitmap {
+                Ok(bitmap) => {
+                    let old = SelectObject(dc, bitmap.into());
+                    let printed = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(FLAGS)).as_bool();
+                    let mut rgba =
+                        std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize)
+                            .to_vec();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bitmap.into());
+                    if printed {
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                        Ok((rgba, w as u32, h as u32))
+                    } else {
+                        Err("PrintWindow failed".into())
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            result
+        }
+    }
+
+    fn sample_rgb(rgba: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+        let i = ((y * width + x) * 4) as usize;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    }
+
+    fn is_blue((r, g, b): (u8, u8, u8)) -> bool {
+        b >= 180 && r <= 60 && g <= 60
+    }
+
+    fn is_red((r, g, b): (u8, u8, u8)) -> bool {
+        r >= 180 && g <= 60 && b <= 60
+    }
+
+    /// Waits for DWM to latch the window's newly presented frame (observed via
+    /// the base swap chain's blue corner pixel) after flushing DirectComposition.
+    /// Returns `None` only when DWM composition is unavailable (headless session).
+    fn capture_latched_frame(
+        hwnd: HWND,
+        composition: Option<&crate::compose::Composition>,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        use windows::Win32::Graphics::Dwm::DwmFlush;
+
+        if let Some(c) = composition {
+            c.wait_for_commit_for_test();
+        }
+        // SAFETY: queries compositor cadence; fails in headless sessions.
+        if unsafe { DwmFlush() }.is_err() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if let Some(c) = composition {
+                c.wait_for_commit_for_test();
+            }
+            // SAFETY: waits for DWM to present committed composition visuals.
+            let _ = unsafe { DwmFlush() };
+            pump();
+            let captured = capture_window_rgba(hwnd);
+            match captured {
+                Ok((rgba, w, h)) => {
+                    let corner = sample_rgb(&rgba, w, w / 10, h / 10);
+                    if is_blue(corner) || std::time::Instant::now() >= deadline {
+                        return Some((rgba, w, h));
+                    }
+                }
+                Err(err) if std::time::Instant::now() >= deadline => {
+                    panic!("PrintWindow failed while DWM composition is active: {err}");
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn hidden_window_releases_swapchain_pauses_ticker_and_trims() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH hidden trim", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        pump();
+        // A newly created hidden window must not allocate a swap chain.
+        assert!(surface.swap.borrow().is_none());
+
+        // Showing and painting allocates the swap chain and runs the ticker.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        surface.paint();
+        assert!(surface.swap.borrow().is_some());
+        surface
+            .frame_clients
+            .borrow_mut()
+            .push((Box::new(|_, _| Next::Frame), None));
+        surface.ensure_ticking();
+        if surface.composing() {
+            assert!(
+                surface
+                    .ticker
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| t.running_for_test()),
+                "visible surface with active frame client must run ticker"
+            );
+        }
+
+        // Hiding drops the swap chain, pauses the ticker, and trims Direct2D/DXGI.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "hiding window must release its swap chain"
+        );
+        assert!(
+            !surface
+                .ticker
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.running_for_test()),
+            "hidden window must pause its frame ticker"
+        );
+        assert!(
+            crate::gfx::is_trimmed(),
+            "hiding last paintable window must trim graphics caches"
+        );
+
+        // Showing again restores cleanly via the real message loop (no manual
+        // `surface.paint()` call): `WM_WINDOWPOSCHANGED` -> `visibility_changed`
+        // -> `request_paint` -> `WM_PAINT` allocates a fresh swap chain.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_some(),
+            "restoring hidden window must schedule and paint a fresh swap chain via WM_PAINT"
+        );
+    }
+
+    #[test]
+    fn first_show_preserves_pre_painted_swap_chain() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH first show", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        pump();
+        // Prepare the first frame while hidden (as `show_main` / `first_show` do).
+        surface.paint();
+        let prepared_ptr = surface
+            .swap
+            .borrow()
+            .as_ref()
+            .expect("prepared swap chain")
+            .raw_ptr();
+
+        // Revealing the window sends pre-show `WM_SHOWWINDOW(TRUE)` before
+        // `WS_VISIBLE` is set; that must NOT discard the prepared swap chain.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert_eq!(
+            surface.swap.borrow().as_ref().map(|s| s.raw_ptr()),
+            Some(prepared_ptr),
+            "WM_SHOWWINDOW(TRUE) must preserve the exact pre-painted swap chain"
+        );
+        pump();
+        assert_eq!(
+            surface.swap.borrow().as_ref().map(|s| s.raw_ptr()),
+            Some(prepared_ptr),
+            "prepared swap chain must stay intact through first show"
+        );
+    }
+
+    /// Minimizing the main window releases its swap chain on
+    /// `WM_SIZE(SIZE_MINIMIZED)`, and restoring via `ShowWindow(SW_RESTORE)`
+    /// synchronously recreates the swap chain and presents a frame inside
+    /// `WM_SIZE(SIZE_RESTORED)` before any asynchronous `WM_PAINT` is pumped.
+    #[test]
+    fn minimized_main_window_releases_swap_and_restores_synchronously_in_wm_size() {
+        use nsh_core::{Color, Point, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos, ShowWindow,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH minimize restore", (320, 240), None, false)
+                .unwrap(),
+        );
+        let hwnd = window.0;
+        // SAFETY: position and show the test window on screen without activation.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                100,
+                100,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+
+        let (w, h) = surface.size();
+        let fill = NshView::new(2, ViewKind::View);
+        fill.insert_before(&surface.root, None);
+        {
+            let mut s = fill.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.style.background_color = Color::rgba(20, 40, 230, 255);
+        }
+        surface.invalidate();
+        surface.paint();
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame()),
+            "visible main window must present its initial frame"
+        );
+
+        // Minimize -> `WM_SIZE(SIZE_MINIMIZED)` releases the swap chain and trims.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "minimizing main window must release its swap chain"
+        );
+        assert!(
+            crate::gfx::is_trimmed(),
+            "minimizing last paintable window must trim graphics caches"
+        );
+
+        // Restore via `SW_RESTORE` (sends `WM_SIZE(SIZE_RESTORED)` synchronously,
+        // without `WM_SHOWWINDOW`). Check BEFORE pumping `WM_PAINT` that the
+        // swap chain is already recreated and has presented a frame.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame()),
+            "SW_RESTORE must recreate swap chain and present synchronously inside WM_SIZE before WM_PAINT"
+        );
+
+        if let Some((rgba, cw, ch)) = capture_latched_frame(hwnd, None) {
+            let center = sample_rgb(&rgba, cw, cw / 2, ch / 2);
+            assert!(
+                is_blue(center),
+                "restored main window expected painted blue frame, got RGB {center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn composition_overlay_single_release_and_restore_preserves_visible_pixels() {
+        use nsh_core::{Color, Point, ViewKind};
+        use windows::Win32::{
+            Graphics::DirectComposition::IDCompositionVisual2,
+            UI::WindowsAndMessaging::{
+                SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                ShowWindow,
+            },
+        };
+
+        struct TestComposed {
+            _composition: Rc<crate::compose::Composition>,
+            visual: IDCompositionVisual2,
+        }
+
+        impl Hosted for TestComposed {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn composed(&self) -> bool {
+                true
+            }
+
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.visual.clone())
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+
+        let surface = Surface::new(Environment::default());
+        // Opaque top-level window (`base == None`) so `release_surface()` calls
+        // `composition.release_surfaces()` strictly ONCE on a single hide
+        // (never masked by a duplicate call through `surface.base`).
+        let window = TestWindow(
+            crate::window::create(
+                &surface,
+                "NSH overlay restore pixels",
+                (240, 160),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let hwnd = window.0;
+        // SAFETY: positions the test window on-screen without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                80,
+                80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        pump();
+        assert!(surface.base.borrow().is_none());
+        assert!(surface.swap.borrow().is_none());
+
+        let composition = surface.compose().expect("window composition");
+        // SAFETY: creates a visual on the live DirectComposition device.
+        let visual = unsafe { composition.device().CreateVisual() }.expect("composed visual");
+
+        let (w, h) = surface.size();
+        assert!(w > 40.0 && h > 40.0, "unexpected window size ({w}, {h})");
+
+        // Layer below composed child (base swap chain): solid blue.
+        let underlay = NshView::new(2, ViewKind::View);
+        underlay.insert_before(&surface.root, None);
+        {
+            let mut s = underlay.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.style.background_color = Color::rgba(20, 40, 230, 255);
+        }
+
+        // Composed child splitting the render pass into a DirectComposition
+        // overlay layer above it.
+        let composed_host = NshView::new(3, ViewKind::View);
+        composed_host.insert_before(&surface.root, None);
+        {
+            let mut s = composed_host.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.natives.push(crate::view::Native {
+                item: Rc::new(TestComposed {
+                    _composition: composition.clone(),
+                    visual,
+                }),
+                rect: Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(w), Points(h)),
+                ),
+            });
+        }
+
+        // Overlay painted ABOVE the composed child (into DirectComposition
+        // layer 0): solid red centered box.
+        let overlay = NshView::new(4, ViewKind::View);
+        overlay.insert_before(&surface.root, None);
+        {
+            let mut s = overlay.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(w * 0.25), Points(h * 0.25)),
+                Size::new(Points(w * 0.5), Points(h * 0.5)),
+            );
+            s.style.background_color = Color::rgba(235, 30, 30, 255);
+        }
+
+        // 1. Initial show through the real Win32 message loop (no manual paint).
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(
+            pump_until(std::time::Duration::from_secs(2), || {
+                surface.swap.borrow().is_some()
+                    && composition
+                        .layer_state_for_test(0)
+                        .is_some_and(|(has_target, swap)| has_target && swap.is_some())
+            }),
+            "initial show did not paint base and overlay layer via WM_PAINT"
+        );
+        let initial_layer_swap = composition
+            .layer_state_for_test(0)
+            .and_then(|(_, swap)| swap)
+            .expect("initial overlay layer swap");
+
+        let initial_capture = capture_latched_frame(hwnd, Some(&composition));
+        if let Some((ref rgba, cw, ch)) = initial_capture {
+            let corner = sample_rgb(rgba, cw, cw / 10, ch / 10);
+            let center = sample_rgb(rgba, cw, cw / 2, ch / 2);
+            assert!(
+                is_blue(corner),
+                "initial underlay corner expected blue, got RGB {corner:?}"
+            );
+            assert!(
+                is_red(center),
+                "initial DirectComposition overlay center expected red, got RGB {center:?}"
+            );
+        }
+
+        // 2. Single hide -> single `release_surfaces()` call.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "single hide must drop the base swap chain"
+        );
+        assert_eq!(
+            composition.release_count_for_test(),
+            1,
+            "single hide must call Composition::release_surfaces strictly once"
+        );
+        assert_eq!(
+            composition.layer_state_for_test(0),
+            Some((false, None)),
+            "single release must drop BOTH overlay layer target and swap chain"
+        );
+
+        // 3. Single restore through the real Win32 message loop (no manual paint).
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(
+            pump_until(std::time::Duration::from_secs(2), || {
+                surface.swap.borrow().is_some()
+                    && composition
+                        .layer_state_for_test(0)
+                        .is_some_and(|(has_target, swap)| has_target && swap.is_some())
+            }),
+            "single restore did not repaint base and overlay layer via WM_PAINT"
+        );
+        let restored_layer_swap = composition
+            .layer_state_for_test(0)
+            .and_then(|(_, swap)| swap)
+            .expect("restored overlay layer swap");
+        assert_ne!(
+            restored_layer_swap, initial_layer_swap,
+            "restore must allocate and attach a fresh overlay swap chain"
+        );
+
+        if let Some((initial_rgba, iw, ih)) = initial_capture {
+            let (restored_rgba, rw, rh) = capture_latched_frame(hwnd, Some(&composition))
+                .expect("restored PrintWindow capture after DWM flush");
+            assert_eq!((rw, rh), (iw, ih));
+            let corner = sample_rgb(&restored_rgba, rw, rw / 10, rh / 10);
+            let center = sample_rgb(&restored_rgba, rw, rw / 2, rh / 2);
+            assert!(
+                is_blue(corner),
+                "restored underlay corner expected blue, got RGB {corner:?}"
+            );
+            assert!(
+                is_red(center),
+                "restored DirectComposition overlay center expected red (not invisible/blue), got RGB {center:?}"
+            );
+            // Verify the interior of the overlay matches the initial frame.
+            for y in (rh * 3 / 8)..(rh * 5 / 8) {
+                for x in (rw * 3 / 8)..(rw * 5 / 8) {
+                    let a = sample_rgb(&initial_rgba, iw, x, y);
+                    let b = sample_rgb(&restored_rgba, rw, x, y);
+                    assert!(
+                        a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2 && a.2.abs_diff(b.2) <= 2,
+                        "restored overlay pixel at ({x}, {y}) diverged: initial={a:?} restored={b:?}"
+                    );
+                }
+            }
+
+            // 4. Negative control: detaching the overlay visual while keeping
+            // its swap chain populated must make the center pixel drop back to
+            // the blue underlay in the captured composited output, proving this
+            // test detects detached DirectComposition visuals.
+            composition.detach_layer_visual_for_test(0);
+            let (detached_rgba, dw, dh) = capture_latched_frame(hwnd, Some(&composition))
+                .expect("negative-control PrintWindow capture");
+            let detached_corner = sample_rgb(&detached_rgba, dw, dw / 10, dh / 10);
+            let detached_center = sample_rgb(&detached_rgba, dw, dw / 2, dh / 2);
+            assert!(is_blue(detached_corner));
+            assert!(
+                is_blue(detached_center),
+                "detaching overlay visual must expose blue underlay at center, got RGB {detached_center:?}"
+            );
+        }
     }
 }

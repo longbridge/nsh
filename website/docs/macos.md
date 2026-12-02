@@ -262,8 +262,9 @@ view.load(Bundle::source(code).into());
 (`AssetBase::Directory` or `AssetBase::Http`). Bytecode bundles (`bundle.nshc`) load with
 `unsafe { Bundle::bytecode(bytes) }`: bytecode is trusted input, so only load it from your own app's files.
 For an app that is only an NSH app, `run_app(source, options)` (`AppSource::Rust(root)` or `AppSource::Bundle(bundle)`) opens one `AppView` in a window with a standard menu
-(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close), which the app can replace with
-`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), and runs until the window closes.
+(About, Hide, Quit, Edit, Minimize, Zoom, Enter Full Screen, Close). The app adds its own menus with
+`Menu.setApplicationMenu` ([`nsh/desktop`](../modules/nsh-desktop.md)), which keeps these standard menus
+around them, and runs until the window closes.
 By default, closing the window or choosing Quit stops the engine and returns from `run_app`;
 the caller can then finish cleanup or restart its executable.
 

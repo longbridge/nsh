@@ -705,3 +705,42 @@ fn a_ranges_content_shows_the_focus_of_the_thumb_the_keyboard_is_on() {
     app.wait_for("text:Value 20-65").unwrap();
     assert_eq!(marked(&mut app), ["end-focus"]);
 }
+
+/// A range the app describes by its help line.
+#[component]
+fn DescribedRange() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            slider()
+                .test_id("price")
+                .default_value(SliderValue::Range(20.0, 60.0))
+                .accessibility_label("High")
+                .start_accessibility_label("Low")
+                .accessibility_described_by(help)
+                .track_style(|s| s.w(px(200.0)).h(px(20.0)))
+                .thumb_style(|s| s.size(px(10.0))),
+        )
+        .child(text("Prices in dollars.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_each_thumb() {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedRange>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    let help = screen.id("text:Prices in dollars.").unwrap();
+    for thumb in ["role:adjustable[Low]", "role:adjustable[High]"] {
+        assert_eq!(screen.accessibility_described_by(thumb), Ok(Some(help)));
+        assert_eq!(
+            screen.accessibility_description(thumb),
+            Ok(Some("Prices in dollars.".to_owned()))
+        );
+    }
+    // The thumbs take the focus: the slider around them is not described.
+    assert_eq!(screen.accessibility_described_by("id:price"), Ok(None));
+}

@@ -29,7 +29,7 @@ use super::{
     },
 };
 use crate::{
-    Command, Dialog, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
+    AlertDialogRequest, Command, EdgeInsets, LayoutAnimation, NodeId, Points, Size,
     canvas::CanvasFont,
     color::Hsla,
     platform::{Appearance, Idiom, Lifecycle, Locale, LocaleSettings, Network, Os},
@@ -681,7 +681,7 @@ pub(crate) fn insets_of(host: NodeId) -> EdgeInsets {
 ///
 /// The core's part of `nsh_base::alert_dialog`, which apps use.
 #[doc(hidden)]
-pub fn dialog(dialog: Dialog) -> DialogAnswer {
+pub fn dialog(dialog: AlertDialogRequest) -> DialogAnswer {
     let (answer, slot) = DialogAnswer::new();
     act(Action::Dialog(dialog, slot));
     answer
@@ -1277,7 +1277,7 @@ pub(crate) fn set_app_url_from_js(url: String, history: crate::url_scheme::Histo
 
 /// Whether a web view's ref gives its page trusted input here (TS:
 /// `WebView.inputAvailable()`, [`ElementRef::send_input`](super::ElementRef::send_input)):
-/// the platform delivers it (macOS) and the app's capabilities grant
+/// the platform delivers it (macOS, Windows) and the app's capabilities grant
 /// `webview.input`. Elsewhere `send_input` does nothing. To await in a
 /// task.
 pub fn web_input_available() -> Answer<bool> {
@@ -2247,6 +2247,16 @@ pub(crate) fn desktop_command(command: crate::desktop::DesktopCommand) {
         crate::ROOT_ID,
         Command::Desktop(Box::new(command)),
     ));
+}
+
+/// Sets the distance every overlay without a `margin` of its own (menus,
+/// submenus, popovers, tooltips, hover cards, popups) keeps from the edges
+/// of the window's safe area: placed, flipped and shrunk within it, so
+/// none touches the window's edge. Default
+/// [`crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN`] (8 points); `0` lets them
+/// reach the edges. TS: `setSnapToWindowMargin(points)` from `nsh`.
+pub fn set_snap_to_window_margin(margin: crate::geometry::Points) {
+    act(Action::SnapToWindowMargin(margin));
 }
 
 /// Asks the core whether the app launches at login (`enabled` `None`) or

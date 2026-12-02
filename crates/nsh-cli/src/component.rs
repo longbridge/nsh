@@ -643,7 +643,7 @@ mod tests {
 
     fn sha256(bytes: &[u8]) -> String {
         use sha2::{Digest as _, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
+        crate::hex(&Sha256::digest(bytes))
     }
 
     #[test]

@@ -754,6 +754,9 @@ struct Recording {
 struct Recorder {
     /// The attachments' inline objects (their pointers), in order.
     placeholders: Vec<usize>,
+    /// The leading margins' inline objects (their pointers): they draw
+    /// nothing and are no attachment.
+    indents: Vec<usize>,
     out: RefCell<Recording>,
     /// While an ellipsis sign draws: the offset its glyphs stand for.
     sign: Cell<Option<u32>>,
@@ -901,6 +904,9 @@ impl IDWriteTextRenderer_Impl for Recorder_Impl {
     ) -> windows::core::Result<()> {
         let object = object.ok()?;
         let ptr = object.as_raw() as usize;
+        if self.indents.contains(&ptr) {
+            return Ok(());
+        }
         if let Some(n) = self.placeholders.iter().position(|p| *p == ptr) {
             self.out.borrow_mut().objects.push((n, x, y));
             return Ok(());
@@ -1030,10 +1036,155 @@ type Ink = Option<(f32, f32)>;
 struct Cut {
     layout: IDWriteTextLayout,
     placeholders: Vec<IDWriteInlineObject>,
+    /// Its leading margins, where they are in its text.
+    indents: Vec<(u32, IDWriteInlineObject)>,
     /// The parts of the original text it holds.
     pieces: Vec<Piece>,
     /// Its text.
     text: Vec<u16>,
+}
+
+/// The paragraphs of `text` as `(start, content end, end)` UTF-16 ranges:
+/// `end` includes the break characters that start the next paragraph, and
+/// a paragraph with no content has `start == content end`.
+fn paragraphs(text: &[u16]) -> Vec<(u32, u32, u32)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < text.len() {
+        let break_len = match text[i] {
+            // CR LF is one break.
+            0x0D => {
+                if text.get(i + 1) == Some(&0x0A) {
+                    2
+                } else {
+                    1
+                }
+            }
+            0x0A | 0x2029 => 1,
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let content_end = i;
+        i += break_len;
+        out.push((start as u32, content_end as u32, i as u32));
+        start = i;
+    }
+    if start < text.len() {
+        out.push((start as u32, text.len() as u32, text.len() as u32));
+    }
+    out
+}
+
+/// A text with its leading margins (`textIndent`): what a layout is made of,
+/// the parts of the original in it, the original offset of each of its
+/// offsets, and where its margins are.
+struct Indented {
+    /// The text the layout is made of (empty when there are no margins: the
+    /// original text is then the layout's).
+    text: Vec<u16>,
+    /// The parts of the original text in [`Self::text`].
+    pieces: Vec<Piece>,
+    /// The original offset of each offset of [`Self::text`] (empty: the
+    /// same).
+    map: Vec<u32>,
+    /// The margins (zero-height inline objects), where they are in
+    /// [`Self::text`].
+    indents: Vec<(u32, IDWriteInlineObject)>,
+}
+
+impl Indented {
+    /// A text without margins: layouts are made of the original text itself.
+    fn plain(len: u32) -> Self {
+        Self {
+            text: Vec::new(),
+            pieces: vec![(0, len, 0)],
+            map: Vec::new(),
+            indents: Vec::new(),
+        }
+    }
+
+    /// The text a layout is made of: `text` itself unless margins were
+    /// added.
+    fn laid<'a>(&'a self, text: &'a [u16]) -> &'a [u16] {
+        if self.indents.is_empty() {
+            text
+        } else {
+            &self.text
+        }
+    }
+}
+
+/// What `DWriteTextEngine::build` lays out: the text (a cut's own when it
+/// is one), the parts of the original in it, its ellipsis and its inline
+/// objects.
+struct Block<'a> {
+    /// The text the layout is made of.
+    text: &'a [u16],
+    /// The parts of the original text in it.
+    pieces: &'a [Piece],
+    /// The ellipsis set at its offset, in the style there.
+    ellipsis: Option<(u32, ResolvedTextStyle)>,
+    /// The attachments' inline objects.
+    placeholders: &'a [IDWriteInlineObject],
+    /// The leading margins, where they are in [`Self::text`].
+    indents: &'a [(u32, IDWriteInlineObject)],
+}
+
+/// `text` with a leading margin of `indent` points before every non-empty
+/// paragraph (`textIndent`).
+fn indented(text: &[u16], indent: f32) -> Indented {
+    let mut laid: Vec<u16> = Vec::with_capacity(text.len() + 8);
+    let mut pieces = Vec::new();
+    let mut indents = Vec::new();
+    for (start, content_end, end) in paragraphs(text) {
+        let margin = start < content_end;
+        if margin {
+            let at = laid.len() as u32;
+            laid.push(0xFFFC);
+            indents.push((
+                at,
+                Placeholder {
+                    width: indent,
+                    height: 0.0,
+                }
+                .into(),
+            ));
+        }
+        let at = laid.len() as u32;
+        laid.extend_from_slice(&text[start as usize..end as usize]);
+        pieces.push((start, end, at));
+    }
+    let map = offset_map(&pieces, laid.len());
+    Indented {
+        text: laid,
+        pieces,
+        map,
+        indents,
+    }
+}
+
+/// The original offset of each offset of a layout made of `pieces`: each
+/// piece's own offsets, and the character before it for what stands
+/// between pieces (a margin's paragraph starts right after it, and an
+/// ellipsis stands for the first character it cuts), as [`from_cut`].
+fn offset_map(pieces: &[Piece], len: usize) -> Vec<u32> {
+    let mut map = vec![0u32; len + 1];
+    let mut next = 0usize;
+    let mut before = 0u32;
+    for &(s, e, at) in pieces {
+        let (s, e, at) = (s as usize, e as usize, at as usize);
+        map[next..at].fill(before);
+        for (k, slot) in map[at..at + (e - s)].iter_mut().enumerate() {
+            *slot = (s + k) as u32;
+        }
+        next = at + (e - s);
+        before = e as u32;
+    }
+    map[next.min(len)..].fill(before);
+    map
 }
 
 /// True for the characters that end a line (DirectWrite gives them
@@ -1064,6 +1215,9 @@ fn line_metrics(layout: &IDWriteTextLayout, buf: &mut Vec<DWRITE_LINE_METRICS>) 
 /// What [`DWriteTextEngine::prepare`] makes.
 pub struct Prepared {
     text: Vec<u16>,
+    /// The text a layout is made of: the block's own, with a leading margin
+    /// in front of every non-empty paragraph when it has a `textIndent`.
+    indented: Indented,
     /// The layout every measurement re-breaks (engine thread only).
     layout: Option<IDWriteTextLayout>,
     /// Its format (cut layouts of `head` / `middle` ellipses).
@@ -1091,6 +1245,22 @@ pub struct Prepared {
     base_size: f32,
     /// The width of an ellipsis at the end of a paragraph (0: none).
     ellipsis_width: f32,
+}
+
+impl Prepared {
+    /// The text its layout is made of.
+    fn laid(&self) -> &[u16] {
+        self.indented.laid(&self.text)
+    }
+
+    /// The original offset of the offset `laid` of its layout.
+    fn orig(&self, laid: u32) -> u32 {
+        self.indented
+            .map
+            .get(laid as usize)
+            .copied()
+            .unwrap_or(laid)
+    }
 }
 
 /// What resolves a family: `(fontFamily, weight, italic)`.
@@ -1376,22 +1546,18 @@ impl DWriteTextEngine {
         }
     }
 
-    /// A layout of `text` made of `pieces` of `t` (with an ellipsis set in
-    /// `ellipsis`'s style at its offset).
+    /// A layout of `block`'s text in `format`, with `t`'s spans.
     fn build(
         &self,
-        text: &[u16],
-        format: &IDWriteTextFormat,
         t: &AttributedText,
-        pieces: &[Piece],
-        ellipsis: Option<(u32, ResolvedTextStyle)>,
-        placeholders: &[IDWriteInlineObject],
+        format: &IDWriteTextFormat,
+        block: &Block<'_>,
     ) -> Option<IDWriteTextLayout> {
         // SAFETY: COM calls on live objects with ranges inside the text.
         unsafe {
             let layout = self
                 .factory
-                .CreateTextLayout(text, format, UNBOUNDED_WIDTH, UNBOUNDED)
+                .CreateTextLayout(block.text, format, UNBOUNDED_WIDTH, UNBOUNDED)
                 .ok()?;
             let spacing: Option<IDWriteTextLayout1> = layout.cast().ok();
             let apply = |r: DWRITE_TEXT_RANGE, style: &ResolvedTextStyle| {
@@ -1417,21 +1583,34 @@ impl DWriteTextEngine {
                     let _ = layout.SetTypography(&typography, r);
                 }
             };
-            for span in &t.spans {
-                for &(s, e, at) in pieces {
+            // A merge walk: spans and pieces in order, whatever their
+            // number (an indented text has a piece per paragraph).
+            for &(s, e, at) in block.pieces {
+                let mut i = t.spans.partition_point(|span| span.end <= s);
+                while let Some(span) = t.spans.get(i) {
+                    if span.start >= e {
+                        break;
+                    }
                     let (a, b) = (span.start.max(s), span.end.min(e));
                     if a < b {
                         apply(range(at + a - s, at + b - s), &span.style);
                     }
+                    i += 1;
                 }
             }
-            if let Some((at, style)) = ellipsis {
+            if let Some((at, style)) = block.ellipsis {
                 apply(range(at, at + 1), &style);
             }
-            for (a, object) in t.attachments.iter().zip(placeholders) {
-                if let Some(at) = to_cut(pieces, a.index) {
+            for (a, object) in t.attachments.iter().zip(block.placeholders) {
+                if let Some(at) = to_cut(block.pieces, a.index) {
                     let _ = layout.SetInlineObject(object, range(at, at + 1));
                 }
+            }
+            // The leading margins: a zero-height object that takes the
+            // first line's start, so DirectWrite breaks and justifies the
+            // rest of the line within what it leaves.
+            for (at, object) in block.indents {
+                let _ = layout.SetInlineObject(object, range(*at, *at + 1));
             }
             Some(layout)
         }
@@ -1685,9 +1864,14 @@ impl DWriteTextEngine {
     }
 
     /// Draws `layout` into a recorder.
-    fn record(layout: &IDWriteTextLayout, placeholders: &[IDWriteInlineObject]) -> Recording {
+    fn record(
+        layout: &IDWriteTextLayout,
+        placeholders: &[IDWriteInlineObject],
+        indents: &[(u32, IDWriteInlineObject)],
+    ) -> Recording {
         let recorder = windows_core::ComObject::new(Recorder {
             placeholders: placeholders.iter().map(|p| p.as_raw() as usize).collect(),
+            indents: indents.iter().map(|(_, o)| o.as_raw() as usize).collect(),
             out: RefCell::default(),
             sign: Cell::new(None),
         });
@@ -1704,9 +1888,28 @@ impl DWriteTextEngine {
     fn paragraph_cut(&self, p: &Prepared, end: u32, width: f32, shown: usize) -> Option<Cut> {
         let t = p.attributed.as_deref()?;
         let format = p.format.as_ref()?;
-        let mut text = p.text.get(..end as usize)?.to_vec();
+        // The piece the cut ends in, and where it ends in the layout's
+        // text (the piece's paragraphs' margins come first).
+        let k = p
+            .indented
+            .pieces
+            .partition_point(|&(start, _, _)| start <= end)
+            .checked_sub(1)?;
+        let &(start, _, at) = p.indented.pieces.get(k)?;
+        let laid_end = at + (end - start);
+        let mut text = p.laid().get(..laid_end as usize)?.to_vec();
         text.push(0x2026);
-        let pieces = vec![(0, end, 0)];
+        // The pieces up to the paragraph, the last one cut before its
+        // line break.
+        let mut pieces = p.indented.pieces[..=k].to_vec();
+        pieces[k].1 = end;
+        let indents: Vec<(u32, IDWriteInlineObject)> = p
+            .indented
+            .indents
+            .iter()
+            .take_while(|(at, _)| *at < laid_end)
+            .cloned()
+            .collect();
         let style = t
             .spans
             .get(span_at(&t.spans, end.saturating_sub(1)))
@@ -1722,7 +1925,17 @@ impl DWriteTextEngine {
                 .into()
             })
             .collect();
-        let layout = self.build(&text, format, t, &pieces, Some((end, style)), &placeholders)?;
+        let layout = self.build(
+            t,
+            format,
+            &Block {
+                text: &text,
+                pieces: &pieces,
+                ellipsis: Some((laid_end, style)),
+                placeholders: &placeholders,
+                indents: &indents,
+            },
+        )?;
         // SAFETY: COM calls on a layout of this thread.
         unsafe {
             let _ = layout.SetMaxWidth(width.max(0.0));
@@ -1731,6 +1944,7 @@ impl DWriteTextEngine {
         Some(Cut {
             layout,
             placeholders,
+            indents,
             pieces,
             text,
         })
@@ -1742,6 +1956,8 @@ impl DWriteTextEngine {
         let t = p.attributed.as_deref()?;
         let format = p.format.as_ref()?;
         let head = t.ellipsize == EllipsizeMode::Head;
+        // The leading margin the layout starts with (`textIndent`).
+        let shift = u32::from(p.indented.indents.first().is_some_and(|&(at, _)| at == 0));
         // Character boundaries (UTF-16).
         let mut bounds: Vec<u32> = Vec::with_capacity(t.text.len() + 1);
         let mut at = 0u32;
@@ -1757,7 +1973,7 @@ impl DWriteTextEngine {
                 .map_or_else(ResolvedTextStyle::default, |s| s.style)
         };
         let make = |keep: usize| {
-            let (pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
+            let (mut pieces, ellipsis_at): (Vec<Piece>, u32) = if head {
                 (vec![(bounds[chars - keep], at, 1)], 0)
             } else {
                 let front = keep.div_ceil(2);
@@ -1767,7 +1983,15 @@ impl DWriteTextEngine {
                     a,
                 )
             };
-            let mut text = Vec::with_capacity(keep * 2 + 1);
+            // The margin stands in front of them, one unit.
+            for piece in &mut pieces {
+                piece.2 += shift;
+            }
+            let ellipsis_at = ellipsis_at + shift;
+            let mut text = Vec::with_capacity(keep * 2 + 1 + shift as usize);
+            if shift == 1 {
+                text.push(0xFFFC);
+            }
             for &(s, e, piece_at) in &pieces {
                 if piece_at > text.len() as u32 {
                     text.push(0x2026);
@@ -1775,6 +1999,10 @@ impl DWriteTextEngine {
                 text.extend_from_slice(&p.text[s as usize..e as usize]);
             }
             let first_cut = from_cut(&pieces, ellipsis_at);
+            let indents: Vec<(u32, IDWriteInlineObject)> = match shift {
+                1 => vec![(0, p.indented.indents[0].1.clone())],
+                _ => Vec::new(),
+            };
             let placeholders: Vec<IDWriteInlineObject> = t
                 .attachments
                 .iter()
@@ -1787,12 +2015,15 @@ impl DWriteTextEngine {
                 })
                 .collect();
             let layout = self.build(
-                &text,
-                format,
                 t,
-                &pieces,
-                Some((ellipsis_at, style_at(first_cut))),
-                &placeholders,
+                format,
+                &Block {
+                    text: &text,
+                    pieces: &pieces,
+                    ellipsis: Some((ellipsis_at, style_at(first_cut))),
+                    placeholders: &placeholders,
+                    indents: &indents,
+                },
             )?;
             // SAFETY: COM calls on a layout of this thread.
             let fits = unsafe {
@@ -1814,6 +2045,7 @@ impl DWriteTextEngine {
                 Cut {
                     layout,
                     placeholders,
+                    indents,
                     pieces,
                     text,
                 },
@@ -1841,22 +2073,14 @@ impl Default for DWriteTextEngine {
     }
 }
 
-impl TextEngine for DWriteTextEngine {
-    type Prepared = Prepared;
-
-    fn draws_colors_from_text(&self) -> bool {
-        // Colors and decorations are read from the drawn text's spans.
-        true
-    }
-
-    fn prepare(&self, t: &AttributedText) -> Prepared {
-        self.prepare_aligned(t, &nsh_core::AttachmentAlignments::default())
-    }
-
-    fn prepare_aligned(
+impl DWriteTextEngine {
+    /// The text as `prepare`, with the first line of every paragraph
+    /// `indent` in from its leading edge (`textIndent`).
+    fn prepare_options(
         &self,
         t: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
     ) -> Prepared {
         let text: Vec<u16> = t.text.encode_utf16().collect();
         let rtl = t
@@ -1903,9 +2127,28 @@ impl TextEngine for DWriteTextEngine {
             .collect();
         let format = self.format(t, rtl);
         let len = text.len() as u32;
-        let layout = format
-            .as_ref()
-            .and_then(|f| self.build(&text, f, t, &[(0, len, 0)], None, &placeholders));
+        // `textIndent`: a leading margin before every non-empty paragraph,
+        // which DirectWrite breaks and justifies the first line within.
+        let indent = indent.map_or(0.0, |indent| indent.0);
+        let margin = indent > 0.0 && !text.is_empty();
+        let indented = if margin {
+            indented(&text, indent)
+        } else {
+            Indented::plain(len)
+        };
+        let layout = format.as_ref().and_then(|f| {
+            self.build(
+                t,
+                f,
+                &Block {
+                    text: indented.laid(&text),
+                    pieces: &indented.pieces,
+                    ellipsis: None,
+                    placeholders: &placeholders,
+                    indents: &indented.indents,
+                },
+            )
+        });
         let paragraphs = t.text.contains(['\n', '\r', '\u{2029}']);
         let ellipsis = t.max_lines > 0 && t.ellipsize != EllipsizeMode::Clip;
         let cut = matches!(t.ellipsize, EllipsizeMode::Head | EllipsizeMode::Middle)
@@ -1918,6 +2161,7 @@ impl TextEngine for DWriteTextEngine {
         };
         Prepared {
             text,
+            indented,
             layout,
             format,
             placeholders,
@@ -1962,6 +2206,36 @@ impl TextEngine for DWriteTextEngine {
             ellipsis_width,
         }
     }
+}
+
+impl TextEngine for DWriteTextEngine {
+    type Prepared = Prepared;
+
+    fn draws_colors_from_text(&self) -> bool {
+        // Colors and decorations are read from the drawn text's spans.
+        true
+    }
+
+    fn prepare(&self, t: &AttributedText) -> Prepared {
+        self.prepare_options(t, &nsh_core::AttachmentAlignments::default(), None)
+    }
+
+    fn prepare_aligned(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        self.prepare_options(t, alignments, options.indent)
+    }
 
     fn measure(&self, p: &Prepared, max_width: Option<Points>) -> Size<Points> {
         let max_width = max_width.map(|m| m.0);
@@ -1974,9 +2248,10 @@ impl TextEngine for DWriteTextEngine {
         let total = {
             let lines = p.lines.borrow();
             for l in &lines[..shown] {
-                let (a, d) = Self::line_box(p, start, start + l.length);
+                let end = start + l.length;
+                let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
                 height += a + d;
-                start += l.length;
+                start = end;
             }
             lines.len()
         };
@@ -2028,26 +2303,33 @@ impl TextEngine for DWriteTextEngine {
             // DirectWrite (as Pango) only trims a line its paragraph goes
             // on past: one that ends a paragraph gets the ellipsis instead
             // of the line break.
-            let end = metrics.iter().map(|l| l.length).sum::<u32>()
+            let laid_end = metrics.iter().map(|l| l.length).sum::<u32>()
                 - metrics.last().map_or(0, |l| l.newlineLength);
-            self.paragraph_cut(p, end, size.width.0, shown)
+            self.paragraph_cut(p, p.orig(laid_end), size.width.0, shown)
         } else {
             None
         };
-        let (drawn, recording, pieces, text) = match &cut {
+        let (drawn, recording, text) = match &cut {
             Some(c) => (
                 &c.layout,
-                Self::record(&c.layout, &c.placeholders),
-                Some(&c.pieces[..]),
+                Self::record(&c.layout, &c.placeholders, &c.indents),
                 &c.text[..],
             ),
             None => (
                 layout,
-                Self::record(layout, &p.placeholders),
-                None,
-                &p.text[..],
+                Self::record(layout, &p.placeholders, &p.indented.indents),
+                p.laid(),
             ),
         };
+        // The original offset of each offset of the drawn text (the same
+        // offsets when nothing stands in it). A cut has a text of its own,
+        // whose offsets are not the layout's.
+        let drawn_map: std::borrow::Cow<'_, [u32]> = match &cut {
+            Some(c) => offset_map(&c.pieces, c.text.len()).into(),
+            None if !p.indented.map.is_empty() => p.indented.map.as_slice().into(),
+            _ => (&[][..]).into(),
+        };
+        let drawn_orig = |laid: u32| drawn_map.get(laid as usize).copied().unwrap_or(laid);
         // Where each line's trailing whitespace and line break start, in
         // the drawn layout's text (a cut one has its own).
         let mut ends = Vec::new();
@@ -2060,16 +2342,22 @@ impl TextEngine for DWriteTextEngine {
                 (at - l.trailingWhitespaceLength, at - l.newlineLength)
             })
             .collect();
-        // The lines stacked from their spans.
+        // The lines stacked from their spans, and their ranges in the
+        // original text.
         let mut tops = Vec::with_capacity(shown);
+        let mut origins = Vec::with_capacity(shown);
         let mut y = 0.0;
         let mut start = 0;
         for l in &metrics {
-            let (a, d) = Self::line_box(p, start, start + l.length);
+            let end = start + l.length;
+            // The line's range in the original text: its layout offsets
+            // leave out the margins a cut may have removed.
+            let (a, d) = Self::line_box(p, p.orig(start), p.orig(end));
             // A line ends before its line break, as Pango's.
-            tops.push((start, start + l.length - l.newlineLength, y, a, d));
+            tops.push((start, end - l.newlineLength, y, a, d));
+            origins.push((p.orig(start), p.orig(end - l.newlineLength)));
             y += a + d;
-            start += l.length;
+            start = end;
         }
         let line_of = |dwrite_baseline: f32| {
             ((dwrite_baseline - PITCH_BASELINE) / PITCH)
@@ -2119,9 +2407,10 @@ impl TextEngine for DWriteTextEngine {
                 }
                 ink
             };
-            let indices: Box<[u32]> = match pieces {
-                Some(pieces) => raw.indices.iter().map(|&i| from_cut(pieces, i)).collect(),
-                None => raw.indices.into(),
+            let indices: Box<[u32]> = if drawn_map.is_empty() {
+                raw.indices.into()
+            } else {
+                raw.indices.iter().map(|&i| drawn_orig(i)).collect()
             };
             runs.push((
                 line,
@@ -2164,7 +2453,9 @@ impl TextEngine for DWriteTextEngine {
             }
         }
         let mut runs = runs.into_iter().peekable();
-        for (k, &(start, end, top, ascent, descent)) in tops.iter().enumerate() {
+        for (k, (&(start, _end, top, ascent, descent), &(source, source_end))) in
+            tops.iter().zip(&origins).enumerate()
+        {
             let first = out.runs.len();
             let mut left = f32::INFINITY;
             let mut right = f32::NEG_INFINITY;
@@ -2203,8 +2494,8 @@ impl TextEngine for DWriteTextEngine {
             out.lines.push(Line {
                 info: TextLine {
                     text: String::new(),
-                    start,
-                    end,
+                    start: source,
+                    end: source_end,
                     x: Points(left),
                     y: Points(top),
                     width: Points(right - left),
@@ -3843,6 +4134,18 @@ mod tests {
         assert_eq!(first_strong("123 !"), None);
     }
 
+    /// [`offset_map`] answers what [`from_cut`] does, margins and cuts alike.
+    #[test]
+    fn offset_maps_match_cut_offsets() {
+        let pieces = [(0, 2, 0), (4, 6, 3)];
+        assert_eq!(offset_map(&pieces, 5), [0, 1, 2, 4, 5, 6]);
+        let head = [(4, 6, 1)];
+        assert_eq!(offset_map(&head, 3), [0, 4, 5, 6]);
+        // "ab\u{FFFC}cde": the margin stands for the paragraph's start.
+        let margin = [(0, 2, 0), (2, 5, 3)];
+        assert_eq!(offset_map(&margin, 6), [0, 1, 2, 2, 3, 4, 5]);
+    }
+
     #[test]
     fn cut_offsets() {
         // "ab…ef" from "abcdef": the ellipsis stands for "c".
@@ -4286,6 +4589,128 @@ mod tests {
         assert!(x(&hebrew) > 200.0);
         hebrew.align = TextAlign::Left;
         assert!(x(&hebrew) < 1.0);
+    }
+
+    /// CSS's `text-indent`: the first line of every paragraph starts
+    /// `indent` in from its leading edge, has that much less room, and a
+    /// measure counts it in.
+    #[test]
+    fn text_indent_starts_each_paragraphs_first_line_in() {
+        let engine = engine();
+        let t = text(&[(
+            "one two three four five six seven eight nine ten\n\
+             second paragraph starts here too",
+            plain(16.0),
+        )]);
+        let prepared = |indent: Option<f32>| {
+            let options = nsh_core::TextOptions::default().indent(indent.map(px));
+            engine.prepare_with(&t, &Default::default(), &options)
+        };
+        let lines = |indent: Option<f32>, width: Option<f32>| {
+            let p = prepared(indent);
+            let size = engine.measure(&p, width.map(px));
+            engine.lines(&engine.layout(&p, size))
+        };
+        let flush = lines(None, Some(220.0));
+        let indented = lines(Some(30.0), Some(220.0));
+        assert!(flush[0].x.0 < 0.5, "flush left by default: {flush:?}");
+        assert!(
+            (indented[0].x.0 - 30.0).abs() < 0.5,
+            "the first line starts 30 in: {indented:?}"
+        );
+        // The first line has that much less room: one the box leaves 70
+        // points holds a word where the flush one holds several.
+        let wide = lines(Some(150.0), Some(220.0));
+        assert!(
+            wide[0].end < flush[0].end,
+            "a wider indent holds less text: {wide:?} vs {flush:?}"
+        );
+        // The line it wraps onto starts at the box's edge, and the first
+        // line breaks inside the box the indent leaves it.
+        assert!(indented[1].x.0 < 0.5, "a wrapped line: {indented:?}");
+        assert!(
+            indented[0].x.0 + indented[0].width.0 <= 220.5,
+            "the first line breaks inside the box: {indented:?}"
+        );
+        // The second paragraph's first line starts in too.
+        let second = t.text.find('\n').map_or(0, |at| at as u32 + 1);
+        let at = indented
+            .iter()
+            .position(|l| l.start >= second)
+            .expect("a second paragraph");
+        assert!(
+            (indented[at].x.0 - 30.0).abs() < 0.5,
+            "the second paragraph's first line: {indented:?}"
+        );
+        // The margins stand in the layout's text, not in the text's: no run
+        // reports one, so selection, copying and hit testing see none.
+        let layout = {
+            let p = prepared(Some(30.0));
+            let size = engine.measure(&p, Some(px(220.0)));
+            engine.layout(&p, size)
+        };
+        let shown = drawn(&t, &layout);
+        assert!(!shown.contains('\u{FFFC}'), "{shown:?}");
+        assert_eq!(shown, t.text.replace('\n', ""));
+        // A measure counts the indent in: the box has to hold the margin
+        // beside the line it starts.
+        let measured = |indent: Option<f32>| {
+            let p = prepared(indent);
+            engine.measure(&p, None).width.0
+        };
+        assert!(
+            (measured(Some(30.0)) - measured(None) - 30.0).abs() < 0.5,
+            "{} wide indented, {} flush",
+            measured(Some(30.0)),
+            measured(None)
+        );
+    }
+
+    /// A justified first line fills the box the indent leaves it.
+    #[test]
+    fn a_justified_indented_first_line_fills_the_box() {
+        let engine = engine();
+        let mut t = text(&[(
+            "Justified text spreads the spaces of every line but the last one of a paragraph",
+            plain(16.0),
+        )]);
+        t.align = TextAlign::Justify;
+        let options = nsh_core::TextOptions::default().indent(px(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(px(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!((lines[0].x.0 - 30.0).abs() < 0.5, "{:?}", lines[0]);
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - size.width.0).abs() < 1.0,
+            "{:?} {size:?}",
+            lines[0]
+        );
+    }
+
+    /// A right-to-left first line ends the indent before the box's far
+    /// edge, its leading edge being the right one.
+    #[test]
+    fn a_right_to_left_first_line_ends_before_the_indent() {
+        let engine = engine();
+        let mut t = text(&[(
+            "שלום עולם, זהו טקסט ארוך מאוד בעברית שלא נכנס בשורה אחת",
+            plain(16.0),
+        )]);
+        t.rtl = true;
+        let options = nsh_core::TextOptions::default().indent(px(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(px(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - (size.width.0 - 30.0)).abs() < 0.5,
+            "{:?} {size:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].x.0 + lines[1].width.0 > size.width.0 - 0.5,
+            "{:?}",
+            lines[1]
+        );
     }
 
     /// A `fontFamily` list sets text in its first family the system has,

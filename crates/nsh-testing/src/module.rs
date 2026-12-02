@@ -959,10 +959,6 @@ pub enum Platform {
     Web,
 }
 
-/// The platform a headless app is opened as.
-#[deprecated(note = "use `Platform`, which has the desktops too")]
-pub type MobilePlatform = Platform;
-
 /// A dialog the app showed (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct Dialog {
@@ -1523,8 +1519,8 @@ impl WaitOptions {
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
@@ -2225,8 +2221,8 @@ impl App {
     /// `options.position` in it when given: points from its top left
     /// corner, so a press can land on a part another view does not cover
     /// (a sheet's backdrop around its panel). On iOS, a header button of
-    /// `ios.headerRightItems` is pressed too, by `id:<key>` or its label:
-    /// it presses it, or opens its menu.
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
     pub async fn press(
         this: Instance<Self>,
         selector: String,
