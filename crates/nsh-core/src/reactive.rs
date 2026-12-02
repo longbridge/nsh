@@ -265,6 +265,9 @@ pub struct Graph<H: Host> {
     /// generation of the slots [`Graph::compact`] dropped, so a handle of a
     /// dropped node never names the node made in its place.
     floor: u32,
+    /// Roots disposed with an owner other than the one they were made
+    /// under, by that owner, each with its generation ([`dispose_with`]).
+    companions: rustc_hash::FxHashMap<u32, Vec<(u32, u32)>>,
     /// The host's own state.
     pub data: H::Data,
 }
@@ -283,6 +286,7 @@ impl<H: Host> Graph<H> {
             runs: 0,
             run_seq: 0,
             floor: 1,
+            companions: rustc_hash::FxHashMap::default(),
             data,
         }
     }
@@ -797,6 +801,25 @@ impl<H: Host> Graph<H> {
             n.context = None;
             n.kind = Kind::Free;
         }
+        self.companions.clear();
+    }
+
+    /// Makes live root `root` go with live owner `owner` ([`dispose_with`]).
+    fn add_companion(&mut self, root: u32, owner: u32) {
+        if !self.is_live_owner(root) || !self.is_live_owner(owner) || root == owner {
+            return;
+        }
+        let entry = (root, self.nodes[root as usize].generation);
+        let list = self.companions.entry(owner).or_default();
+        // Those that went on their own are dropped as the list grows.
+        if list.len() == list.capacity() {
+            let nodes = &self.nodes;
+            list.retain(|&(id, generation)| {
+                let n = &nodes[id as usize];
+                n.kind != Kind::Free && n.generation == generation && !n.disposed
+            });
+        }
+        list.push(entry);
     }
 }
 
@@ -1183,6 +1206,17 @@ pub fn read<H: Host>(h: H, id: u32) -> H::Value {
 fn clean_node<H: Host>(h: H, id: u32) {
     let generation = g(h).nodes[id as usize].generation;
     g(h).unlink_sources(id);
+    // The roots that go with it first, the last added first: what they
+    // run as they go (their cleanups) still finds what this one made.
+    if !g(h).companions.is_empty()
+        && let Some(companions) = g(h).companions.remove(&id)
+    {
+        for (c, c_generation) in companions.into_iter().rev() {
+            if !g(h).left(c, c_generation) {
+                dispose(h, c);
+            }
+        }
+    }
     // What runs here may let the node go (a cleanup disposing its owner),
     // and its slot may hold another node by the next step: that node's
     // children and cleanups are not this one's.
@@ -1369,6 +1403,14 @@ pub fn with_root_under<H: Host, R>(h: H, owner: u32, f: impl FnOnce() -> R) -> (
     let r = with_root(h, f);
     g(h).leave_owner(previous);
     r
+}
+
+/// Disposes root `root` with owner `owner` as well, before what `owner`
+/// made: a root made under one owner, whose context it sees, that cannot
+/// outlive another. Nothing when either is gone. The root may still go
+/// first on its own.
+pub(crate) fn dispose_with<H: Host>(h: H, root: u32, owner: u32) {
+    g(h).add_companion(root, owner);
 }
 
 /// Disposes owner `id`, untracked.
