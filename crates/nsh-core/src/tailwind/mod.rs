@@ -1003,6 +1003,7 @@ impl ClassList {
         for rule in &over.rules {
             list.add(rule.clone());
         }
+        list.deps |= over.deps;
         list.groups.extend(over.groups.iter().cloned());
         list.unknown.extend(over.unknown.iter().cloned());
         list.tracked |= over.tracked;
