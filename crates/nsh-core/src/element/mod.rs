@@ -116,7 +116,7 @@ pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
-    builder::{ElKind, PlaceFn},
+    builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,

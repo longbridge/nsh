@@ -1498,6 +1498,10 @@ pub struct Core<M: TextEngine> {
     /// The warning about animated insets of views that are not sticky, or
     /// on the axis their scroll view does not scroll, was logged.
     inset_warned: bool,
+    /// The places a string was put in a view, outside a `Text`, already
+    /// warned about (debug builds: [`Core::warn_text_outside_text`]).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    text_outside_warned: rustc_hash::FxHashSet<Box<str>>,
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
@@ -1920,6 +1924,7 @@ impl<M: TextEngine> Core<M> {
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
+            text_outside_warned: Default::default(),
             shaders: Default::default(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
@@ -7580,6 +7585,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Warns, once per place (the component whose view it is in, else the
+    /// view), that string `child` put in view `parent` is not shown: text
+    /// shows in a `Text`. An empty string (a placeholder JS keeps) is
+    /// fine.
+    #[cfg(debug_assertions)]
+    fn warn_text_outside_text(&mut self, parent: Key, child: Key) {
+        let text = self.nodes[child as usize].text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let component = self.component_name_of(parent_id);
+        let site: Box<str> = match component {
+            Some(name) => name.into(),
+            None => format!("view {parent_id}").into(),
+        };
+        if self.text_outside_warned.contains(&site) {
+            return;
+        }
+        let text: String = text.chars().take(40).collect();
+        match component {
+            Some(name) => log::warn!(
+                target: "js",
+                "\"{text}\" in <{name}> is not shown: <{name}> puts its children in a view, and text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+            None => log::warn!(
+                target: "js",
+                "\"{text}\" in view {parent_id} is not shown: text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+        }
+        self.text_outside_warned.insert(site);
+    }
+
     /// Gives run `id` its node, in its block if it is in one (for any use
     /// other than holding text as a block's only child). Remove it from
     /// `runs` during allocation so the quota counts it only once, and
@@ -7698,6 +7736,15 @@ impl<M: TextEngine> Core<M> {
         // Inside a block or a span (not inside an attachment: its children
         // are its own layout's).
         let inline = p.kind == Kind::Text && !self.nodes[child as usize].fixed_view;
+        // A string in a view shows nothing: said in debug builds, where
+        // it is cheap to look, never in a release.
+        #[cfg(debug_assertions)]
+        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell)
+            && self.nodes[child as usize].kind == Kind::RawText
+        {
+            self.warn_text_outside_text(parent, child);
+        }
+        let p = &self.nodes[parent as usize];
         let pos = match before {
             Some(b) => {
                 let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
