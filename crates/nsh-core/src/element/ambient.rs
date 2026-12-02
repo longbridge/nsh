@@ -1942,6 +1942,61 @@ pub fn on_key_with(keystroke: &str, options: KeyOptions, handler: impl Fn(&str) 
         window,
         app,
         owner,
+        false,
+    );
+    let weak = Rc::downgrade(&keys);
+    cleanup(move || {
+        if let Some(keys) = weak.upgrade() {
+            let removed = keys.borrow_mut().remove(id);
+            drop(removed);
+        }
+    });
+}
+
+/// Runs `handler` with the characters a key types while no text input
+/// edits and the current owner lives: what the key types on the layout in
+/// use, in its case (Shift+A is `"A"`, a French layout's key `"é"`, a
+/// Russian layout's `"ж"`), as the DOM's `key` of a printable key, GPUI's
+/// `key_char`, AppKit's `characters` or Windows' `WM_CHAR` give it. A
+/// list's typeahead takes them, which no keystroke can name.
+///
+/// Only text comes: a key a binding of [`on_key`] takes goes there; Space
+/// alone, named keys and control characters do not come; nor a key typed
+/// with Command, or with Control or Alt unless AltGr typed it (Option,
+/// which types characters on Apple platforms, does); nor anything while an
+/// input method composes or a text input has the focus. The key is
+/// consumed. The newest binding of the window takes it, as with `on_key`;
+/// `options` say which window ([`KeyOptions::scope`]) and whether a held
+/// key's auto-repeats come ([`KeyOptions::repeat`]); its `when`,
+/// `pass_through`, `for_focus` and `over_focused` do not apply. Desktop
+/// platforms and browsers deliver it; elsewhere it is kept but nothing
+/// comes.
+pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
+    let owner = Owner::current();
+    let handler: super::keys::KeyHandler = Rc::new(move |k: &str| owner.run(|| handler(k)));
+    let (window, app) = match options.scope {
+        KeyScope::App => (None, true),
+        KeyScope::Window => (
+            super::use_context::<super::desktop::WindowRef>().and_then(|w| w.dialog_root()),
+            false,
+        ),
+    };
+    // Its keystroke is not matched: any stands in.
+    let stroke = crate::keymap::Keystroke {
+        modifiers: crate::keymap::Modifiers::default(),
+        key: crate::keymap::Key::Char(' '),
+    };
+    let keys = executor().keys.clone();
+    let id = keys.borrow_mut().add(
+        |id| {
+            crate::keymap::KeyBinding::new(id, stroke, crate::keymap::When::NotEditing, options.repeat)
+        },
+        "".into(),
+        handler,
+        window,
+        app,
+        owner,
+        true,
     );
     let weak = Rc::downgrade(&keys);
     cleanup(move || {

@@ -1058,6 +1058,18 @@ pub(crate) fn title_bar_changed(surface: &Surface, id: NodeId, area: Edges<Point
     }
 }
 
+/// The content view of the app's first top-level `<Window>`, if it opened
+/// one.
+#[cfg(feature = "dev")]
+pub(crate) fn main_content(surface: &Surface) -> Option<NshView> {
+    let windows = surface.windows.borrow();
+    windows
+        .iter()
+        .filter(|w| w.owner.is_none())
+        .min_by_key(|w| w.id)
+        .map(|w| w.view.clone())
+}
+
 /// What window `id` is now, as the app reads it (the test agent).
 #[cfg(feature = "dev")]
 pub(crate) fn state(surface: &Surface, id: NodeId) -> Option<WindowState> {

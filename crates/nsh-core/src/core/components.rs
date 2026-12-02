@@ -22,7 +22,7 @@ use crate::{
     element::{
         Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead, ComponentError,
         ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer, ImageSize, IntoElement,
-        JsEvent, JsResult, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn, Position, Posts,
+        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn, Position, Posts,
         Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement, Task, Tokens,
         caught,
         responder::ResponderEl,
@@ -228,8 +228,9 @@ pub(super) struct Instance {
     /// The host's JS children, in order.
     pub(super) js_children: Vec<NodeId>,
     /// Those of `js_children` that are text (a string, a `Text`), which
-    /// `children_each` tells its wrappers ([`Child::is_text`]).
-    js_texts: FxHashSet<NodeId>,
+    /// `children_each` tells its wrappers ([`Child::is_text`]): `true` for
+    /// a string.
+    js_texts: FxHashMap<NodeId, bool>,
     pub(super) children_at: Placement,
     /// Lazy children (`#[prop(lazy)]`): whether JS was told to make them.
     children_wanted: bool,
@@ -255,7 +256,7 @@ pub(super) struct Instance {
     pub(super) bound: FxHashMap<NodeId, Box<super::views::BoundNode>>,
     /// In a view placing its JS children one by one: them, each with
     /// whether it is text, as a signal.
-    pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, bool)>>>,
+    pub(super) js_kids: Option<crate::element::Signal<Vec<(NodeId, JsText)>>>,
     /// A cell of a view's list: the owner of the row it shows.
     cell_owner: Option<crate::element::Owner>,
     /// ... and the index its content reads (its [`Position`]): a cell
@@ -481,7 +482,7 @@ impl Instance {
             given_events: EventMask::default(),
             root: None,
             js_children,
-            js_texts: FxHashSet::default(),
+            js_texts: FxHashMap::default(),
             children_at: Placement::None,
             children_wanted: false,
             slots: Vec::new(),
@@ -523,10 +524,17 @@ impl Instance {
     }
 
     /// Its JS children, each with whether it is text.
-    fn js_kids(&self) -> Vec<(NodeId, bool)> {
+    fn js_kids(&self) -> Vec<(NodeId, JsText)> {
         self.js_children
             .iter()
-            .map(|&c| (c, self.js_texts.contains(&c)))
+            .map(|&c| {
+                let text = match self.js_texts.get(&c) {
+                    None => JsText::No,
+                    Some(false) => JsText::Text,
+                    Some(true) => JsText::String,
+                };
+                (c, text)
+            })
             .collect()
     }
 
@@ -2265,10 +2273,10 @@ impl<M: TextEngine> Core<M> {
             } if self.is_host(parent) => {
                 // A raw text run (`<Button>Open</Button>`) has no node
                 // until a use needs one: the view places it, so it does.
-                let run = self.runs.contains_key(&child);
                 self.materialize_run(child)?;
                 let key = self.key(child)?;
-                let is_text = matches!(self.nodes[key as usize].kind, Kind::Text | Kind::RawText);
+                let kind = self.nodes[key as usize].kind;
+                let is_text = matches!(kind, Kind::Text | Kind::RawText);
                 let inst = self.components.instances.get_mut(&parent).expect("host");
                 let was_empty = inst.js_children.is_empty();
                 let moved = inst.js_children.contains(&child);
@@ -2277,7 +2285,7 @@ impl<M: TextEngine> Core<M> {
                 inst.js_children
                     .insert(at.unwrap_or(inst.js_children.len()), child);
                 if is_text {
-                    inst.js_texts.insert(child);
+                    inst.js_texts.insert(child, kind == Kind::RawText);
                 }
                 let place = inst.children_at;
                 inst.js_children_changed();
@@ -2295,17 +2303,6 @@ impl<M: TextEngine> Core<M> {
                             child,
                             before: at.and(before).or(anchor),
                         })?;
-                        if run
-                            && self
-                                .key(p)
-                                .is_ok_and(|k| self.nodes[k as usize].kind != Kind::Text)
-                        {
-                            let text = self.key(child).map_or("", |k| &self.nodes[k as usize].text);
-                            log::warn!(
-                                target: "js",
-                                "text in a component's children is not shown: text shows in a <Text> (`<Text>{text}</Text>`)"
-                            );
-                        }
                     }
                     Placement::Nested(nested, anchor) => {
                         let anchor = self.anchor_node(anchor);
@@ -4329,7 +4326,7 @@ impl<M: TextEngine> Core<M> {
                     let count = crate::element::computed(move || children.with(Vec::len));
                     let region = crate::element::each(
                         children,
-                        |&(child, _): &(NodeId, bool)| child,
+                        |&(child, _): &(NodeId, JsText)| child,
                         move |child, index| {
                             let at = Position::of(index.node(), count.node());
                             let (child, text) = child.get_untracked();
@@ -6470,6 +6467,15 @@ impl<M: TextEngine> Core<M> {
         (slot_of.is_some() || owner.is_some()) && id % 2 == 1
     }
 
+    /// The JS name of the component whose view has node `id` (`Button`),
+    /// for messages.
+    #[cfg(debug_assertions)]
+    pub(super) fn component_name_of(&self, id: NodeId) -> Option<&str> {
+        let host = self.host_of(id)?;
+        let spec = self.components.instances.get(&host)?.spec.as_ref()?;
+        Some(&spec.export)
+    }
+
     /// The host of the component whose view has node `id` (for a host, the
     /// component whose view makes its node: itself, or its root
     /// component's).
@@ -8022,10 +8028,22 @@ impl<M: TextEngine> Core<M> {
             }
             // A view's shortcut runs here; JS's go to JS.
             EventKind::KeyCommand if id == crate::ROOT_ID => {
-                let EventPayload::Value(crate::PayloadValue::Number(binding)) = payload else {
-                    return false;
+                // A binding of typed characters comes with the text typed.
+                let (binding, typed) = match payload {
+                    EventPayload::Value(crate::PayloadValue::Number(binding)) => (*binding, None),
+                    EventPayload::Map(fields) => {
+                        let field = |name| fields.iter().find(|(n, _)| *n == name).map(|(_, v)| v);
+                        match (field("id"), field("text")) {
+                            (
+                                Some(crate::PayloadValue::Number(binding)),
+                                Some(crate::PayloadValue::Str(text)),
+                            ) => (*binding, Some(text.clone())),
+                            _ => return false,
+                        }
+                    }
+                    _ => return false,
                 };
-                let binding = *binding as u32;
+                let binding = binding as u32;
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
                 }
@@ -8036,6 +8054,7 @@ impl<M: TextEngine> Core<M> {
                 let found = self.components.executor.keys.borrow().handler(binding);
                 // A binding removed since the platform matched it.
                 if let Some((text, handler)) = found {
+                    let text = typed.map_or(text, Rc::from);
                     let result = caught(|| handler(&text));
                     self.apply_actions();
                     if let Err(message) = result {
@@ -8529,7 +8548,7 @@ impl<M: TextEngine> Core<M> {
             keys.unplaced = false;
             return self.components.js_keymap.clone();
         }
-        let views = {
+        let (views, typed) = {
             let _entered = self.components.runtime.enter();
             // Bindings share a few owners (a component's effect binds many):
             // each is looked up once.
@@ -8558,7 +8577,7 @@ impl<M: TextEngine> Core<M> {
             .copied()
             .chain(overlay)
             .collect();
-        Arc::new(crate::keymap::Keymap::new(bindings))
+        Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }
 
     /// The insets where `host` renders: its screen's or modal's, else the
