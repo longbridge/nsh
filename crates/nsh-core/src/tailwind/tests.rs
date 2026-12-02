@@ -2530,6 +2530,21 @@ fn token_values_reparse_previously_unknown_substitutions() {
 }
 
 #[test]
+fn merged_class_lists_keep_their_union_of_dependencies() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let base = tailwind.get("p-4").0;
+    let over = tailwind.get("w-(--width)").0;
+    assert_eq!(over.unknown().len(), 1);
+    assert_ne!(over.deps() & deps::THEME, 0);
+
+    let merged = base.merged(&over);
+    assert_eq!(merged.deps(), base.deps() | over.deps());
+}
+
+#[test]
 fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
     let mut tokens = crate::element::Tokens::default();
     tokens.set_number("width", -1.0);
