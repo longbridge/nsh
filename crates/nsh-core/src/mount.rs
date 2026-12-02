@@ -456,6 +456,9 @@ pub struct ScreenConfig {
     pub header_background_on_scroll: bool,
     /// The system tab bar leaves while this page is on top.
     pub hides_bottom_bar_when_pushed: bool,
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default).
+    pub backdrop: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
     /// Header background.
@@ -522,6 +525,7 @@ impl Default for ScreenConfig {
             title_align: HeaderTitleAlign::Left,
             header_background_on_scroll: false,
             hides_bottom_bar_when_pushed: false,
+            backdrop: true,
             tint_color: None,
             background_color: None,
             title_color: None,

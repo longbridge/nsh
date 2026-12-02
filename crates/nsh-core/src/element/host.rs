@@ -1037,6 +1037,13 @@ impl NavPage {
         })
     }
 
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `backdrop`).
+    pub fn backdrop(self, backdrop: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(backdrop, |v| Prop::Screen(ScreenProp::Backdrop(v)))
+    }
+
     /// The orientations the screen may take while the page is shown (iOS
     /// and Android; default: the app's). Of the pages displayed, the one
     /// shown most recently with a setting decides.

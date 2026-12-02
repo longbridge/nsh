@@ -28892,6 +28892,55 @@ mod views {
         assert!(updated.header_background_on_scroll);
     }
 
+    /// A screen whose `backdrop` follows `BACKDROP`.
+    #[derive(Default)]
+    struct BackdropPage;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct BackdropPageProps {}
+
+    thread_local! {
+        static BACKDROP: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    impl Component for BackdropPage {
+        type Props = BackdropPageProps;
+        type Event = NoEvent;
+
+        #[allow(deprecated)]
+        fn view(_: BackdropPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let on = signal(false);
+            BACKDROP.with(|s| s.set(Some(on)));
+            stack().flex_1().child(
+                screen()
+                    .title("Page")
+                    .backdrop(move || on.get())
+                    .child(view().flex_1()),
+            )
+        }
+    }
+
+    /// A screen's backdrop is on by default; `backdrop` turns it off and on.
+    #[test]
+    fn the_backdrop_reaches_the_screens_config() {
+        assert!(crate::ScreenConfig::default().backdrop);
+        let mut c = core();
+        c.mount_root(&Root::new::<BackdropPage>(|| BackdropPageProps {}));
+        let config = |batch: &MountBatch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+        };
+        assert!(!config(&c.commit().unwrap()).expect("a screen").backdrop);
+        let on = BACKDROP.with(Cell::get).expect("mounted");
+        {
+            let _entered = c.components.runtime.enter();
+            on.set(true);
+        }
+        assert!(config(&c.commit().unwrap()).expect("updated").backdrop);
+    }
+
     /// A screen whose trailing header button is UIKit's own.
     #[derive(Default)]
     struct SystemItemPage;
