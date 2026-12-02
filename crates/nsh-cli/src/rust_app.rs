@@ -3185,7 +3185,7 @@ codegen-units = 1
             self.write_rust_runner(ws, dir, root)?;
         }
         let app = self.dependencies();
-        let sets = self.sets();
+        let sets = self.rust_sets();
         let android = "#[cfg(target_os = \"android\")]\n";
         write(
             &ws.join("rust-android/Cargo.toml"),
@@ -6201,6 +6201,8 @@ mod tests {
         }
         let android = read("rust-android/lib.rs");
         assert!(android.contains("nsh::main!(app_root());"), "{android}");
+        assert!(android.contains("nsh::ui_sets!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"), "{android}");
+        assert!(!android.contains("nsh_base::registry()"), "{android}");
         assert!(read("rust-android/Cargo.toml").contains("default-features = false"));
         // A TSX app's Android library names its features itself: all by
         // default, so `nsh package` can turn off those it does not use.
