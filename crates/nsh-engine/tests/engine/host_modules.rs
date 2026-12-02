@@ -3,7 +3,11 @@
 //! engine through a callback a task keeps (`subscribe`), and gives each
 //! engine its own context, which the set's functions read.
 
-use std::{sync::LazyLock, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use crossbeam_channel::Receiver;
 use nsh_core::{ApproxTextEngine, MountBatch, Size, element::Registry, prelude::*};
@@ -120,6 +124,14 @@ fn start(
     ui_sets: Vec<Registry>,
     context: EngineContext,
 ) -> (Engine, Receiver<MountBatch>) {
+    start_configured(app, ui_sets, |config| config.context = context)
+}
+
+fn start_configured(
+    app: &str,
+    ui_sets: Vec<Registry>,
+    configure: impl FnOnce(&mut EngineConfig),
+) -> (Engine, Receiver<MountBatch>) {
     static APPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "nsh-host-modules-{}-{}",
@@ -139,7 +151,7 @@ fn start(
     .unwrap();
     let bytecode = nsh_js::compile_bytecode_with(&bundle.code, false, &[]).unwrap();
     let (tx, rx) = crossbeam_channel::unbounded();
-    let config = EngineConfig {
+    let mut config = EngineConfig {
         // SAFETY: compiled just now by this runtime.
         app: nsh_engine::App::Js(unsafe { Bundle::bytecode(bytecode) }),
         viewport: Size::new(px(390.0), px(844.0)),
@@ -159,7 +171,7 @@ fn start(
         cache: nsh_engine::CacheOptions::off(),
         storage: None,
         clock: Default::default(),
-        context,
+        context: Default::default(),
         pinned: Default::default(),
         clipboard: None,
         host: Default::default(),
@@ -169,6 +181,7 @@ fn start(
         login_item: None,
         data_dir: None,
     };
+    configure(&mut config);
     (
         Engine::start(config, || ApproxTextEngine, ChannelSink(tx)).unwrap(),
         rx,
@@ -300,6 +313,72 @@ fn each_engine_s_functions_read_the_context_its_host_gave_it() {
     assert_eq!(shown(&a, "done"), "done A A A");
     assert_eq!(shown(&b, "done"), "done B B B");
     assert_eq!(shown(&none, "done"), "done none none none");
+}
+
+#[module]
+pub(crate) struct Directories;
+
+#[module]
+impl Directories {
+    pub(crate) fn now() -> String {
+        directory_paths()
+    }
+
+    pub(crate) async fn later() -> String {
+        timer(Duration::from_millis(5)).await;
+        directory_paths()
+    }
+}
+
+fn directory_paths() -> String {
+    let display =
+        |path: Option<PathBuf>| path.map_or("none".to_owned(), |p| p.display().to_string());
+    format!(
+        "{}|{}",
+        display(nsh_core::data_dir()),
+        display(nsh_core::cache_dir())
+    )
+}
+
+#[test]
+fn native_modules_can_read_their_engines_directories_at_startup_and_in_tasks() {
+    let app = r#"import { mount, signal, Text, nativeModule } from "nsh";
+import process from "process";
+const { Directories } = nativeModule("host/dirs");
+const initial = Directories.now();
+const later = signal(null);
+Directories.later().then((value) => later.set(value));
+mount(() => <Text>{later() === null ? "waiting" : `done ${process.dataDir} ${initial} ${later()}`}</Text>);
+"#;
+    let mut registry = Registry::ui_set("host/dirs");
+    registry.module::<Directories>();
+    let files = Path::new("host/files/nsh");
+    let cache = Path::new("host/cache/nsh");
+    let apps = ["com.example.orders", "com.example.notes"].map(|id| {
+        let (engine, rx) = start_configured(app, vec![registry.clone()], |config| {
+            let nsh_engine::App::Js(bundle) = &mut config.app else {
+                unreachable!("the test starts a JS bundle");
+            };
+            bundle.app_id = Some(id.to_owned());
+            config.environment.os = nsh_engine::Os::Android;
+            config.support_dir = Some(files.to_owned());
+            config.cache =
+                nsh_engine::CacheOptions::at(nsh_engine::CacheLocation::Dir(cache.to_owned()))
+                    .with_images(nsh_engine::CachePolicy::Off);
+        });
+        (id, engine, rx)
+    });
+    for (id, _, rx) in &apps {
+        let data = files.join(id);
+        let cache = cache.join(id);
+        let paths = format!("{}|{}", data.display(), cache.display());
+        assert_eq!(
+            shown(rx, "done"),
+            format!("done {} {paths} {paths}", data.display())
+        );
+    }
+    let (_empty, empty) = start(app, vec![registry], EngineContext::default());
+    assert_eq!(shown(&empty, "done"), "done null none|none none|none");
 }
 
 /// What [`Held::load`] waits for: the test releases it.
