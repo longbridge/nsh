@@ -405,6 +405,9 @@ img.nsh-fill { pointer-events: none; }
    its run's color and decoration, none of the browser's link blue,
    underline or focus ring. */
 a.nsh-link { color: inherit; text-decoration: none; outline: none; }
+/* The keyboard focus on a link of text (linkFocus): the browser's ring
+   around each of its elements, as around a link of a web page. */
+.nsh-link.nsh-link-focus { outline: 2px solid Highlight; outline: -webkit-focus-ring-color auto 1px; outline-offset: 1px; }
 /* With the desktop idiom text is selectable as on a web page unless it is
    set off (selectable={false}) or inside something that takes presses
    or touches (nsh-press). */
@@ -822,7 +825,9 @@ function setTextColor(el, color) {
  * `textLinkAddress`) is an `a`, as a `Link` is: the browser shows where it
  * goes, a click with a modifier key or the middle button opens it there
  * (`LINK_SELECTOR`), and its menu is the browser's link menu
- * (`contextMenu`). Any other link is a span.
+ * (`contextMenu`). Any other link that takes presses is a span read as a
+ * link (`role="link"`). Each link's elements are kept in its `parts`, in
+ * text order: the first is its stop of Tab (`linkStops`).
  */
 function fillRun(run, text, parts, links) {
   if (!parts) {
@@ -837,14 +842,15 @@ function fillRun(run, text, parts, links) {
     const el = document.createElement(presses && link.address ? "a" : "span");
     el.textContent = text.slice(from, to);
     el._link = link;
+    (link.parts ??= []).push(el);
     if (el.localName === "a") {
       el.setAttribute("href", link.address);
-      // A drag selects its characters, as a span's do. Tab passes it, as
-      // it passes every link of text here: the core's stops of links of
-      // text (`TextLink::focus_stop`) come to the web in a change of their
-      // own (docs/dev/elements.md, "Keyboard focus").
+      // A drag selects its characters, as a span's do. Tab reaches only
+      // the link's first element, when the link is a stop (`linkStops`).
       el.draggable = false;
       el.tabIndex = -1;
+    } else if (presses) {
+      el.setAttribute("role", "link");
     }
     // A link's pointer over the I-beam of selectable text, as a browser's
     // `<a>` and the other desktops' link spans.
@@ -2974,6 +2980,7 @@ class Player {
     if (seen !== this.seenByKeys(el)) {
       if (el._pressable || el._props?.focusable || el.matches?.(NATIVE_STOPS)) this.updateFocusable(el);
       if (el._field) this.fieldStop(el);
+      if (el._links) this.linkStops(el);
     }
     this.placeFrame(el);
     this.readingChanged(el.parentNode);
@@ -3246,13 +3253,19 @@ class Player {
         `border-radius:${r}px;background:${color}`;
       frag.append(box);
     }
-    // Nested texts that take presses: `[node, events, href?]`, which runs
-    // name; one that goes somewhere a browser opens is drawn as an `a`.
-    const spans = (links ?? []).map(([node, events, href]) => ({
+    // Nested texts that take presses: `[node, events, stop, href?]`, which
+    // runs name (`stop`: a stop of Tab, `TextLink::focus_stop`); one that
+    // goes somewhere a browser opens is drawn as an `a`.
+    const spans = (links ?? []).map(([node, events, stop, href]) => ({
       node,
       events: new Set(events),
+      stop: !!stop,
       address: this.textLinkAddress(href),
     }));
+    // A link with the focus keeps it as its text is drawn again (a style
+    // of its `focus:` state, new characters): its new element takes it.
+    const active = document.activeElement;
+    const focused = active?._link && el.contains(active) ? active._link.node : null;
     runs.forEach(([x, y, text, style, start, parts, after, height], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
@@ -3268,9 +3281,23 @@ class Player {
       if (el._animation.color) span.style.color = el._animation.color;
       frag.append(span);
     });
-    for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
-    el.insertBefore(frag, el.firstChild);
+    el._relinking = true;
+    try {
+      for (const span of [...el.querySelectorAll(":scope > .nsh-run, :scope > .nsh-run-bg")]) span.remove();
+      el.insertBefore(frag, el.firstChild);
+      el._links = spans.length ? spans : null;
+      this.linkStops(el);
+      const part = focused === null ? null : spans.find((l) => l.node === focused && l.parts?.[0]?.tabIndex === 0)?.parts[0];
+      part?.focus({ preventScroll: true });
+    } finally {
+      el._relinking = false;
+    }
+    // The keyboard focus left with a link that is gone or no stop now.
+    const now = document.activeElement;
+    if (el._focusedLink != null && !(now?._link?.node === el._focusedLink && el.contains(now))) this.linkFocus(el, null);
+    else this.linkRing(el);
     this.lineBreaks(el);
+    if (spans.some((l) => l.stop) && !el._linkFocusListeners) this.installLinkFocus(el);
     if (!el._linkHoverListeners && spans.some((l) => l.events.has("onMouseEnter") || l.events.has("onMouseLeave"))) {
       this.installLinkHover(el);
     }
@@ -3298,6 +3325,98 @@ class Player {
     el.addEventListener("pointerover", follow);
     el.addEventListener("pointermove", follow);
     el.addEventListener("pointerleave", follow);
+  }
+
+  /**
+   * The stops of Tab among the links of text `el` (`TextLink::focus_stop`),
+   * as the core and the other platforms have them: a link that takes
+   * presses comes after its text, in text order, its first element the
+   * stop (a link over two lines is one stop). Not while the text is out of
+   * the keyboard's reach (`seenByKeys`), disabled or hidden.
+   */
+  linkStops(el) {
+    const p = el._props;
+    const reach = this.seenByKeys(el) && !p?.disabled && !p?.hidden;
+    for (const link of el._links ?? []) {
+      const stop = reach && link.stop && PRESS_EVENTS.some((e) => link.events.has(e));
+      link.parts?.forEach((part, i) => {
+        if (stop && i === 0) part.tabIndex = 0;
+        // An `a` is a stop of its own unless told otherwise.
+        else if (part.localName === "a") part.tabIndex = -1;
+        else part.removeAttribute("tabindex");
+      });
+      if (!stop && document.activeElement?._link === link) document.activeElement.blur();
+    }
+  }
+
+  /**
+   * The keyboard focus on the links of text `el`, as on its stops of Tab
+   * (`installFocus`): a link the keyboard (or `focus()`) focused is
+   * `focus:` and hears `onFocus`, then `onBlur` as the focus leaves it,
+   * and shows the focus ring over all its characters (`linkRing`). A link
+   * has no view to hold its states: it is focused or not.
+   */
+  installLinkFocus(el) {
+    el._linkFocusListeners = true;
+    el.addEventListener("focusin", (e) => {
+      const link = e.target._link;
+      if (el._relinking || !link?.stop) return;
+      if (!this.linkFocusCall && !e.target.matches(":focus-visible")) return;
+      this.linkFocus(el, link.node);
+    });
+    el.addEventListener("focusout", (e) => {
+      if (el._relinking || !e.target._link) return;
+      this.linkFocus(el, null);
+    });
+  }
+
+  /** Link `node` of text `el` takes the keyboard focus (`null`: none of
+   * its links has it). */
+  linkFocus(el, node) {
+    const old = el._focusedLink ?? null;
+    if (old === node) return;
+    el._focusedLink = node;
+    this.linkRing(el);
+    if (old !== null) this.call((w) => w.nsh_states(old, 0));
+    if (node !== null) this.call((w) => w.nsh_states(node, FOCUSED));
+    if (old !== null) this.event(old, "onBlur");
+    if (node !== null) this.event(node, "onFocus");
+  }
+
+  /** The focus ring on the elements of text `el`'s focused link. */
+  linkRing(el) {
+    for (const link of el._links ?? []) {
+      for (const part of link.parts ?? []) part.classList.toggle("nsh-link-focus", link.node === el._focusedLink);
+    }
+  }
+
+  /** `focus()` on link `node` of a text: its stop takes the keyboard
+   * focus, as a view's does (`focusPressable`). */
+  focusLink(node) {
+    for (const part of this.root.querySelectorAll(".nsh-link")) {
+      if (part._link.node !== node || part.tabIndex !== 0) continue;
+      const text = this.viewOf(part);
+      if (document.activeElement === part) {
+        if (text) this.linkFocus(text, node);
+        return;
+      }
+      this.linkFocusCall = true;
+      try {
+        part.focus({ focusVisible: true, preventScroll: true });
+      } finally {
+        this.linkFocusCall = false;
+      }
+      return;
+    }
+  }
+
+  /** The press of the link of text whose element `focus` is, when it is a
+   * stop of Tab that takes presses: Return and Space press it, as they
+   * press a view (`keyDown`). */
+  focusedLinkPress(focus) {
+    if (!focus?._link?.stop || focus.tabIndex !== 0) return null;
+    const view = this.viewOf(focus);
+    return view ? this.linkPress(focus, view) : null;
   }
 
 
@@ -3429,6 +3548,7 @@ class Player {
       else el.style.removeProperty("--nsh-slop");
     }
     this.updateFocusable(el);
+    if (el._links) this.linkStops(el);
     this.updateTouchAction(el);
   }
 
@@ -7771,6 +7891,8 @@ class Player {
           el._field.focus();
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
+        // No view: a link of a text (`TextLink`).
+        else this.focusLink(id);
         break;
       case "blur": {
         // A view that is not a field lets go of the focus it holds only: a
@@ -7778,7 +7900,7 @@ class Player {
         // blurs whatever has the focus.
         const active = document.activeElement;
         if (el?._field) el._field.blur();
-        else if (id === ROOT_ID || (el && el.contains(active))) active?.blur?.();
+        else if (id === ROOT_ID || (el && el.contains(active)) || active?._link?.node === id) active?.blur?.();
         break;
       }
       case "clearSelection": {
@@ -9754,7 +9876,9 @@ class Player {
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the
     // shortcuts only); a system dialog over the page keeps its own keys.
-    const control = inRoot && !editing && !!focus._pressable && !this.dialogs?.length;
+    // A link of text with the focus is such a control (`focusedLinkPress`).
+    const link = inRoot && !editing ? this.focusedLinkPress(focus) : null;
+    const control = inRoot && !editing && (!!focus._pressable || !!link) && !this.dialogs?.length;
     // The app's shortcuts first, where the focus is (`nsh/keymap`), then
     // reported. On a control, Return and Space fire only the focus' own.
     const found = this.shortcut(e, editing, control);
@@ -9788,7 +9912,7 @@ class Player {
       e.stopPropagation();
       if (e.repeat) return;
       // Return presses at once, Space when it is released, as buttons do.
-      this.keyPress = { press: focus, states: this.ancestors(focus).filter((v) => v._tracked & PRESSED) };
+      this.keyPress = { press: link ?? focus, states: this.ancestors(focus).filter((v) => v._tracked & PRESSED) };
       this.pressIn(this.keyPress);
       for (const v of this.keyPress.states) this.setState(v, PRESSED, true);
       if (e.key === "Enter") this.keyPressEnd(true);

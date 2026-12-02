@@ -1207,12 +1207,15 @@ backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
-is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, href]`)
+is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, stop, href]`)
 when its address is one a browser opens from a page (`textLinkAddress`: `http:`, `https:`, `mailto:`, `tel:` and
 paths, under the site's base as a `Link`'s `href`, `linkHref`); an `#anchor` of the document and any other scheme (an
 app's own routes, `javascript:`) stay a span, pressed as before. The `a` keeps its run's shaping, bidi order, color
 and decoration (a rule of the runtime's stylesheet takes the browser's off `a.nsh-link`), is not draggable (a drag
-selects its characters) and keeps `tabindex="-1"`, as Tab passes the web's links of text. Its clicks are a `Link`'s
+selects its characters). A link that is a stop of Tab (`stop`, `TextLink::focus_stop`) is one after its text, its
+first element the stop (`linkStops`); a span drawing one is read as a link. The keyboard focus there is the link's
+(`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
+again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.

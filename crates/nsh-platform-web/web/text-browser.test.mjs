@@ -238,6 +238,11 @@ test('a link stays in its run, drawn in its text\'s bidi order', { skip: !chromi
           const drawn = getComputedStyle(link);
           if (drawn.color !== 'rgb(10, 20, 30)') throw Error(tag + ': color ' + drawn.color);
           if (drawn.textDecorationLine !== 'none') throw Error(tag + ': decoration ' + drawn.textDecorationLine);
+          // With the keyboard focus (\`linkFocus\`) it shows the browser's
+          // ring, whatever hides an a's own.
+          if (drawn.outlineStyle !== 'none') throw Error(tag + ': outline without the focus ' + drawn.outlineStyle);
+          link.classList.add('nsh-link-focus');
+          if (getComputedStyle(link).outlineStyle === 'none') throw Error(tag + ': no ring with the focus');
         }
         document.body.dataset.result = 'passed';
       } catch(e) { document.body.dataset.result = 'failed: '+e.message; }
