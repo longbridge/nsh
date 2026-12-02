@@ -562,6 +562,14 @@ impl AppView {
         crate::input::tracked_counts(&self.surface)
     }
 
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.
