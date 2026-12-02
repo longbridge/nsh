@@ -7553,7 +7553,12 @@ panic = \"abort\"
             // `nsh/base`'s core part only.
             let sets = if matches!(
                 dir,
-                "rust-web" | "rust-linux" | "rust-macos" | "rust-windows" | "rust-ios"
+                "rust-web"
+                    | "rust-android"
+                    | "rust-linux"
+                    | "rust-macos"
+                    | "rust-windows"
+                    | "rust-ios"
             ) {
                 "vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part]), set_app_charts(), set_app_app_storage()]"
             } else {
