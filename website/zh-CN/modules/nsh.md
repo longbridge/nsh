@@ -266,6 +266,44 @@ function Feed() {
 }
 ```
 
+## lazy
+
+```ts
+function lazy<P extends object = {}>(
+  load: () => Promise<Component<P> | { default: Component<P> }>,
+  options?: LazyOptions,
+): LazyComponent<P>;
+
+interface LazyOptions {
+  fallback?: () => JSX.Element;
+}
+
+interface LazyComponent<P extends object> {
+  (props: P): JSX.Element;
+  preload(): Promise<void>;
+}
+```
+
+一个在第一次渲染时才加载代码的组件。`load` 是对其模块的 `import()`（模块的默认导出就是组件），也可以直接返回组件。加载期间组件显示 `options.fallback()`，没有提供时不显示内容；加载结束后用收到的 props 渲染加载到的组件。无论组件显示在几处，模块只加载一次；`preload()` 在组件显示之前就开始加载，它返回的 promise 在加载结束时完成，无论成功与否。
+
+加载失败时，失败原因会抛给上层的 [`ErrorBoundary`](#errorboundary)；组件下一次渲染（比如边界的 `reset`）会重新加载。
+
+在 Web 上，每个 `import()` 是一个独立的 chunk，在组件第一次渲染时下载（[拆分 bundle](../docs/web.md#拆分-bundle)）。原生 bundle 包含所有模块，导入会立即完成。
+
+```tsx
+import { ErrorBoundary, lazy, Text } from "nsh";
+
+const Settings = lazy(() => import("./Settings"), { fallback: () => <Text>加载中…</Text> });
+
+function Page() {
+  return (
+    <ErrorBoundary fallback={(error, reset) => <Text onPress={reset}>加载失败，点击重试</Text>}>
+      <Settings />
+    </ErrorBoundary>
+  );
+}
+```
+
 ## token
 
 ```ts

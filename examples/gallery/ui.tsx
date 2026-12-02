@@ -1,7 +1,7 @@
 // Gallery shell and navigation. Reusable components and visual rules live
 // in the repository's internal nsh-gallery-ui layer.
 import type { Bounds, JSX, ScrollProps } from "nsh";
-import { Canvas, computed, Image, Scroll, signal, Text, View } from "nsh";
+import { Canvas, computed, ErrorBoundary, Image, lazy as lazyComponent, Scroll, signal, Text, View } from "nsh";
 import { platform, setColorScheme, windowSize } from "nsh";
 import { alpha, Appear, Button, colors, focusedSection, focusRing, hovered, Icon, type IconName, isDark, Press, radius, TERMINAL_COLUMN, TERMINAL_GAP, TERMINAL_ROW, terminal, Tip } from "../nsh-gallery-ui";
 import { LucideIcon } from "./icons";
@@ -487,38 +487,20 @@ function deferred(count: number, columns: number, estimate: number, gap: number)
 }
 
 /**
- * A screen whose module loads the first time it is shown: `load` is an
- * `import()` of it. Native bundles hold every module (the import resolves
- * at once); on the web each demo is a chunk of its own, downloaded when
- * opened, so the first load fetches only the index and the demo shown.
+ * A screen whose module loads the first time it is shown (`lazy` of `nsh`,
+ * with the gallery's placeholder): `load` is an `import()` of it. Native
+ * bundles hold every module (the import resolves at once); on the web each
+ * demo is a chunk of its own, downloaded when opened, so the first load
+ * fetches only the index and the demo shown. A load that failed shows why,
+ * and the next showing tries again.
  */
 export function lazy(load: () => Promise<() => JSX.Element>): () => JSX.Element {
-  let screen: (() => JSX.Element) | undefined;
-  let loading: Promise<void> | undefined;
-  const ready = signal(false);
-  const failed = signal("");
-  const start = () =>
-    (loading ??= load().then(
-      (loaded) => {
-        screen = loaded;
-        ready.set(true);
-      },
-      (err) => {
-        // The next showing tries again.
-        loading = undefined;
-        failed.set(String(err));
-      },
-    ));
-  function Loaded() {
-    const Page = screen!;
-    return <Page />;
-  }
+  const Screen = lazyComponent(load, { fallback: () => <Loading failed="" /> });
   return function Lazy() {
-    start();
     return (
-      <If when={ready()} else={<Loading failed={failed()} />}>
-        <Loaded />
-      </If>
+      <ErrorBoundary fallback={(error) => <Loading failed={String(error)} />}>
+        <Screen />
+      </ErrorBoundary>
     );
   };
 }

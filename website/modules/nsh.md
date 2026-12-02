@@ -266,6 +266,44 @@ function Feed() {
 }
 ```
 
+## lazy
+
+```ts
+function lazy<P extends object = {}>(
+  load: () => Promise<Component<P> | { default: Component<P> }>,
+  options?: LazyOptions,
+): LazyComponent<P>;
+
+interface LazyOptions {
+  fallback?: () => JSX.Element;
+}
+
+interface LazyComponent<P extends object> {
+  (props: P): JSX.Element;
+  preload(): Promise<void>;
+}
+```
+
+A component whose code loads the first time it renders. `load` is an `import()` of its module, whose default export is the component, or gives the component itself. While the load runs the component shows `options.fallback()`, or nothing without one; once it ends it renders the loaded component with its props. The module loads once, however many places show the component, and `preload()` starts the load before anything shows it; its promise settles when the load ends, loaded or not.
+
+A load that fails throws what it failed with to the [`ErrorBoundary`](#errorboundary) above, and the next render of the component, such as the boundary's `reset`, loads again.
+
+On the web each `import()` is a chunk of its own, downloaded when the component first renders ([Split bundles](../docs/web.md#split-bundles)). Native bundles hold every module, so there the import resolves at once.
+
+```tsx
+import { ErrorBoundary, lazy, Text } from "nsh";
+
+const Settings = lazy(() => import("./Settings"), { fallback: () => <Text>Loading…</Text> });
+
+function Page() {
+  return (
+    <ErrorBoundary fallback={(error, reset) => <Text onPress={reset}>Could not load. Try again</Text>}>
+      <Settings />
+    </ErrorBoundary>
+  );
+}
+```
+
 ## token
 
 ```ts

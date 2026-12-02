@@ -523,11 +523,25 @@ await player.runModule(entry, {
 
 A chunk that cannot be downloaded rejects the `import()` with a `TypeError` naming it; the next `import()` tries again. Chunk names are fixed file names from the bundle: the app cannot make the page download anything else.
 
-The [gallery](/gallery) loads each demo this way: `lazy` (in `examples/gallery/ui.tsx`) makes a component that starts the import the first time it renders, shows a placeholder until it resolves, then renders what it loaded. Its first load is the index and the demo shown first; a font a demo imports comes with that demo's chunk. Native builds hold every module, so there the import resolves at once:
+`lazy` from `nsh` makes a component of such an import: it starts the import the first time it renders, shows `fallback` until the module arrives, then renders the module's default export with the props it was given. The module loads once for every place that shows the component, and `preload()` starts the load earlier, on a hover or once the first screen is idle:
 
 ```tsx
-const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
+import { ErrorBoundary, lazy, Text } from "nsh";
+
+const Settings = lazy(() => import("./Settings"), { fallback: () => <Text>Loading…</Text> });
+
+function Page() {
+  return (
+    <ErrorBoundary fallback={(error, reset) => <Text onPress={reset}>Could not load. Try again</Text>}>
+      <Settings />
+    </ErrorBoundary>
+  );
+}
 ```
+
+A load that fails throws what it failed with to the [error boundary](./reactivity.md#error-boundaries) above, and the next render, such as the boundary's `reset`, loads again. The loader can also give the component itself, for a module without a default export: `lazy(() => import("./demos/Stocks").then((m) => m.Stocks))`. Native builds hold every module, so there the import resolves at once and the same code runs everywhere.
+
+The [gallery](/gallery) loads each demo this way. Its first load is the index and the demo shown first; a font a demo imports comes with that demo's chunk.
 
 ## Search engines
 

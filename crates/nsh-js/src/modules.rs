@@ -183,6 +183,16 @@ const NSH: &[Item] = &[
         ),
     ),
     (
+        "lazy",
+        Export::Value(crate::lazy::export),
+        Ts::function(
+            "A component whose code loads the first time it renders: `load` is an `import()` of its\nmodule (its default export) or gives the component itself. `options.fallback` shows\nmeanwhile; a failed load throws what it failed with to the `ErrorBoundary` above, and\nthe next render (the boundary's `reset`) loads again. Loaded once for every place that\nshows it. Where the bundle holds every module the import resolves at once.",
+            &[
+                "<P extends object = {}>(load: () => Promise<Component<P> | { default: Component<P> }>, options?: LazyOptions): LazyComponent<P>",
+            ],
+        ),
+    ),
+    (
         "context",
         Export::Function(dom::context, 1),
         Ts::function(
@@ -348,6 +358,18 @@ export interface Resource<T> extends Accessor<T | undefined>, ResourceControls<T
 
 /** A resource with an `initialValue`: it always has a value. */
 export interface InitializedResource<T> extends Accessor<T>, ResourceControls<T> {}
+
+export interface LazyOptions {
+  /** What shows while the component loads (nothing by default). */
+  fallback?: () => JSX.Element;
+}
+
+/** A component made by `lazy`. */
+export interface LazyComponent<P extends object> {
+  (props: P): JSX.Element;
+  /** Starts the load before anything shows the component (a hover, an idle moment); settles when the load ends, loaded or not. */
+  preload(): Promise<void>;
+}
 
 /** A value components provide to what they render: `Theme()` reads the nearest one. */
 export interface Context<T> extends Accessor<T> {

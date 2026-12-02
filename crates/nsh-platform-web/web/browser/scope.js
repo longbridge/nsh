@@ -1,6 +1,7 @@
 export { createHost } from "./host.js";
 export { createStandard } from "./standard.js";
 export { createResource } from "./resource.js";
+export { createLazy } from "./lazy.js";
 export { createLists } from "./list.js";
 export { Values } from "./values.js";
 export { createReactive } from "./reactive.js";

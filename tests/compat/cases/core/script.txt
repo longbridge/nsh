@@ -524,6 +524,33 @@ tap id:risky
 expect Caught pressed
 expect Break
 covers [nsh] ErrorBoundary
+# core-lazy
+tap id:case-core-lazy
+# The first render starts the load and shows the fallback.
+expect Loads: 1
+expect Loading screen
+# A failed load reaches the boundary above; its reset loads again.
+tap id:reject
+expect Failed offline
+absent Loading screen
+tap id:retry
+expect Loads: 2
+expect Loading screen
+tap id:resolve
+expect Screen first
+absent Loading screen
+# Another place shows the loaded component at once, with no load.
+tap id:again
+expect Screen second
+expect Loads: 2
+# A module's default export, loaded by `preload` before it is shown.
+absent Imported screen
+tap id:preload
+expect Preloaded: yes
+absent Imported screen
+tap id:show
+expect Imported screen
+covers [nsh] lazy
 # web-load
 tap id:case-web-load
 tap id:load

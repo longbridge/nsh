@@ -233,6 +233,7 @@ export function Clock(props: { running: boolean }) {
 - `cleanup(fn)` runs before the effect runs again, and when the owner goes. Returning a function from the effect does the same.
 - In a component body, `cleanup` runs when the component goes. A component goes when its `If` branch hides, its `Each` row leaves, or its page pops. Everything it created goes with it.
 - `ErrorBoundary` catches what throws in a component's body, a binding, an effect or a listener under it: `fallback={(error, reset) => ...}`.
+- `lazy(() => import("./Screen"), { fallback: () => ... })` makes a component whose module loads the first time it renders (a chunk of its own on the web). A failed load throws to the `ErrorBoundary` above; its `reset` loads again.
 
 ## resource, and stale results
 

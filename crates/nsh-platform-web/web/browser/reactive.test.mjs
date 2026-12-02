@@ -834,6 +834,46 @@ test("resources cancel superseded loads, retain values, and ignore settlement af
   assert.equal(result(), "local"); close();
 });
 
+test("lazy shows its fallback until the component loads, and a failed load reaches the boundary and loads again", { skip: !path }, async () => {
+  const { createLazy } = await import("./lazy.js");
+  const { api, close } = await fixture();
+  let live = true;
+  const lazy = createLazy(api, () => live, () => {});
+  const loads = [], settled = () => new Promise(resolve => setTimeout(resolve));
+  const Screen = lazy(() => new Promise((resolve, reject) => loads.push({ resolve, reject })), { fallback: () => "loading" });
+  const read = value => typeof value === "function" ? read(value()) : value;
+  let output, reset, dispose;
+  assert.equal(loads.length, 0);
+  api.root(stop => {
+    dispose = stop;
+    output = api.ErrorBoundary({
+      fallback(error, retry) { reset = retry; return `failed ${error}`; },
+      get children() { return Screen({ name: "first" }); },
+    });
+  });
+  assert.equal(read(output), "loading"); assert.equal(loads.length, 1);
+  loads[0].reject("offline"); await settled();
+  assert.equal(read(output), "failed offline");
+  reset(); assert.equal(read(output), "loading"); assert.equal(loads.length, 2);
+  loads[1].resolve({ default: props => `screen ${props.name}` }); await settled();
+  assert.equal(read(output), "screen first");
+  // Loaded once for every place that shows it.
+  api.root(stop => { assert.equal(read(Screen({ name: "second" })), "screen second"); stop(); });
+  assert.equal(loads.length, 2);
+  // `preload` starts the load before anything renders; a loader may give the component itself.
+  let calls = 0;
+  const Early = lazy(() => { calls++; return () => "early"; });
+  await Early.preload(); await Early.preload();
+  assert.equal(calls, 1);
+  api.root(stop => { assert.equal(read(Early({})), "early"); stop(); });
+  assert.throws(() => lazy({}), /the loader is not a function/);
+  // What settles after the app went changes nothing.
+  const Late = lazy(() => new Promise(resolve => loads.push({ resolve })));
+  const pending = Late.preload();
+  dispose(); close(); live = false;
+  loads[2].resolve(() => "late"); await pending;
+});
+
 test("list binding continues after a row failure and teardown finishes after cleanup throws", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();

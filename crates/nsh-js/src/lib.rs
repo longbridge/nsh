@@ -27,6 +27,7 @@ mod host_channel;
 mod hot;
 mod i18n;
 mod keymap;
+mod lazy;
 mod list;
 mod modules;
 mod navigation;

@@ -459,11 +459,25 @@ await player.runModule(entry, {
 
 无法下载的 chunk 会让 `import()` 以一个指明该 chunk 的 `TypeError` 拒绝；下一次 `import()` 会重新尝试。chunk 名称是 bundle 中固定的文件名：应用无法让页面下载其他任何东西。
 
-[示例应用](/zh-CN/gallery)就是这样加载每个演示的：`lazy`（位于 `examples/gallery/ui.tsx`）生成一个组件，它在第一次渲染时开始导入，导入完成前显示占位内容，之后渲染导入的组件。首次加载只有索引和最先显示的演示；演示导入的字体随该演示的 chunk 一起加载。原生构建包含所有模块，因此导入会立即完成：
+`nsh` 的 `lazy` 把这样的导入包成一个组件：它在第一次渲染时开始导入，模块到达前显示 `fallback`，之后用收到的 props 渲染模块的默认导出。无论组件显示在几处，模块只加载一次；`preload()` 可以提前开始加载，比如在鼠标悬停时或首屏空闲后：
 
 ```tsx
-const Stocks = lazy(() => import("./demos/Stocks").then((m) => m.Stocks));
+import { ErrorBoundary, lazy, Text } from "nsh";
+
+const Settings = lazy(() => import("./Settings"), { fallback: () => <Text>加载中…</Text> });
+
+function Page() {
+  return (
+    <ErrorBoundary fallback={(error, reset) => <Text onPress={reset}>加载失败，点击重试</Text>}>
+      <Settings />
+    </ErrorBoundary>
+  );
+}
 ```
+
+加载失败时，失败原因会抛给上层的[错误边界](./reactivity.md#错误边界)；下一次渲染（比如边界的 `reset`）会重新加载。模块没有默认导出时，加载函数也可以直接返回组件：`lazy(() => import("./demos/Stocks").then((m) => m.Stocks))`。原生构建包含所有模块，导入会立即完成，同一份代码在各平台都能运行。
+
+[示例应用](/zh-CN/gallery)就是这样加载每个演示的。首次加载只有索引和最先显示的演示；演示导入的字体随该演示的 chunk 一起加载。
 
 ## 搜索引擎
 

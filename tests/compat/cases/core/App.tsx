@@ -12,6 +12,7 @@ import CoreErrorBoundary from "./core-error-boundary";
 import CoreFrameRate from "./core-frame-rate";
 import CoreList from "./core-list";
 import CoreListAnchor from "./core-list-anchor";
+import CoreLazy from "./core-lazy";
 import CoreListInitialEnd from "./core-list-initial-end";
 import CoreListPosition from "./core-list-position";
 import CoreMotion from "./core-motion";
@@ -45,6 +46,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-frame-rate": CoreFrameRate,
   "core-list": CoreList,
   "core-list-anchor": CoreListAnchor,
+  "core-lazy": CoreLazy,
   "core-list-position": CoreListPosition,
   "core-list-initial-end": CoreListInitialEnd,
   "core-motion": CoreMotion,
