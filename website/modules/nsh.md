@@ -2577,6 +2577,7 @@ declare class AudioPlayer {
   on(event: "load", listener: (load: { duration: number }) => void): () => void;
   on(event: "progress", listener: (progress: { currentTime: number; duration: number }) => void): () => void;
   on(event: "buffer", listener: (buffer: { buffering: boolean }) => void): () => void;
+  on(event: "metadata", listener: (metadata: AudioMetadata) => void): () => void;
   on(event: "end", listener: () => void): () => void;
   on(event: "error", listener: (error: { code: AudioErrorCode; message: string }) => void): () => void;
   play(): Promise<void>;
@@ -2590,6 +2591,11 @@ declare class AudioPlayer {
   readonly duration: number;
   readonly state: "idle" | "loading" | "playing" | "paused" | "ended";
   dispose(): void;
+}
+
+interface AudioMetadata {
+  title?: string | null;
+  artist?: string | null;
 }
 
 type AudioErrorCode =
@@ -2643,6 +2649,13 @@ plays and after a seek, `buffer` when it waits for data, `end` when it played to
 again instead). `play()` resolves once it plays and rejects as `error` reports a failure. A player stops with
 `dispose()`, or when what made it goes: keep it as long as it plays.
 
+On macOS and iOS, `metadata` reports the first timed metadata and subsequent changes, including ICY `StreamTitle`
+and timed ID3 song titles and artists. ICY titles are kept as sent (often `Artist - Song`); `artist` is present when
+the stream supplies it separately. Subscribe before `play()` or `preload()` to receive the initial metadata.
+The event comes from the playback connection itself. On the web it also works where the browser supplies in-band
+metadata as WebKit `DataCue`s; cross-origin streams and browsers without this API may supply none. Windows, Linux
+and Android play without metadata events, as do streams without timed metadata.
+
 ```tsx
 import { AudioPlayer, signal } from "nsh";
 
@@ -2676,7 +2689,8 @@ suit players.
 
 An app that embeds NSH and plays sound its own way gives the engine an `AudioBackend` (`nsh_core::audio`,
 `EngineConfig::audio`): it receives every `AudioCommand` with the `AudioSink` of the sound or player it is about,
-which it reports to from any thread. The platform plays nothing then.
+which it reports to from any thread, including `AudioEvent::Metadata(AudioMetadata { title, artist })` for stream
+metadata. The platform plays nothing then.
 
 ### Tests
 

@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    audio::{AudioError, AudioEvent, PlayerSettings, check_rate, check_volume},
+    audio::{AudioError, AudioEvent, AudioMetadata, PlayerSettings, check_rate, check_volume},
     element::{
         AudioFailure, CallCx, Callback, Cleanup, JsError, JsHost, JsIn, JsObject, JsOwned, JsValue,
         Later, PropEnum, PropError, Ret, SoundSource, Stop, System, TsTypes, class, codes,
@@ -253,6 +253,7 @@ pub(crate) enum AudioPlayerEvent {
     Buffer,
     End,
     Error,
+    Metadata,
 }
 
 /// The event a player knows its duration with (`on`'s first overload).
@@ -283,6 +284,12 @@ pub(crate) enum AudioEndEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub(crate) enum AudioErrorEvent {
     Error,
+}
+
+/// The event a player reports timed metadata with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub(crate) enum AudioMetadataEvent {
+    Metadata,
 }
 
 /// A player knows its duration (the `load` event).
@@ -326,16 +333,18 @@ pub(crate) enum Payload {
     Buffer(AudioBuffering),
     End,
     Error(AudioErrorInfo),
+    Metadata(AudioMetadata),
 }
 
 impl JsValue for Payload {
     fn ts_type(types: &mut TsTypes) -> String {
         format!(
-            "{} | {} | {} | {}",
+            "{} | {} | {} | {} | {}",
             <AudioLoad as JsValue>::ts_type(types),
             <AudioProgress as JsValue>::ts_type(types),
             <AudioBuffering as JsValue>::ts_type(types),
-            <AudioErrorInfo as JsValue>::ts_type(types)
+            <AudioErrorInfo as JsValue>::ts_type(types),
+            <AudioMetadata as JsValue>::ts_type(types)
         )
     }
 
@@ -350,6 +359,7 @@ impl JsValue for Payload {
             Payload::Buffer(buffer) => buffer.to_js(host),
             Payload::End => Ret::into_js((), host),
             Payload::Error(error) => error.to_js(host),
+            Payload::Metadata(metadata) => metadata.to_js(host),
         }
     }
 }
@@ -358,7 +368,7 @@ impl JsValue for Payload {
 const MAX_LISTENERS: usize = 64;
 
 /// A player's listeners with their ids, by [`AudioPlayerEvent`].
-type Listeners = [Vec<(u32, Callback<Payload>)>; 5];
+type Listeners = [Vec<(u32, Callback<Payload>)>; 6];
 
 /// What a call made before the task opened the player asks of it.
 #[derive(Debug, Clone, Copy)]
@@ -529,6 +539,9 @@ async fn run(state: Rc<State>, cleanup: Cleanup) {
                         Payload::Buffer(AudioBuffering { buffering }),
                     );
                 }
+                AudioEvent::Metadata(metadata) => {
+                    state.post(AudioPlayerEvent::Metadata, Payload::Metadata(metadata));
+                }
                 AudioEvent::Ended => {
                     state.playing.set(false);
                     state.state.set(Some(AudioPlayerState::Ended));
@@ -624,6 +637,7 @@ impl AudioPlayer {
     /// Calls `listener` in JS's next turn: `load` once it knows its
     /// duration; `progress` about 4 times a second while it plays, and
     /// after a seek; `buffer` when it starts or stops waiting for data;
+    /// `metadata` when timed stream metadata first arrives or changes;
     /// `end` when it played to its end (never while it loops); `error`
     /// when it failed, with a `code` (`not-allowed`, `network`, `decode`,
     /// `not-supported`, `unavailable`, `failed`). Returns a function that
@@ -633,6 +647,7 @@ impl AudioPlayer {
     #[overload(fn(event: AudioBufferEvent, #[args(buffer)] listener: Callback<AudioBuffering>) -> Stop)]
     #[overload(fn(event: AudioEndEvent, listener: Callback<()>) -> Stop)]
     #[overload(fn(event: AudioErrorEvent, #[args(error)] listener: Callback<AudioErrorInfo>) -> Stop)]
+    #[overload(fn(event: AudioMetadataEvent, #[args(metadata)] listener: Callback<AudioMetadata>) -> Stop)]
     pub(crate) fn on(
         &self,
         event: AudioPlayerEvent,

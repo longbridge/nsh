@@ -2440,6 +2440,7 @@ declare class AudioPlayer {
   on(event: "load", listener: (load: { duration: number }) => void): () => void;
   on(event: "progress", listener: (progress: { currentTime: number; duration: number }) => void): () => void;
   on(event: "buffer", listener: (buffer: { buffering: boolean }) => void): () => void;
+  on(event: "metadata", listener: (metadata: AudioMetadata) => void): () => void;
   on(event: "end", listener: () => void): () => void;
   on(event: "error", listener: (error: { code: AudioErrorCode; message: string }) => void): () => void;
   play(): Promise<void>;
@@ -2453,6 +2454,11 @@ declare class AudioPlayer {
   readonly duration: number;
   readonly state: "idle" | "loading" | "playing" | "paused" | "ended";
   dispose(): void;
+}
+
+interface AudioMetadata {
+  title?: string | null;
+  artist?: string | null;
 }
 
 type AudioErrorCode =
@@ -2492,6 +2498,8 @@ function Key(props: { label: string }) {
 
 播放器在 `play()` 或 `preload()` 之前什么都不加载。它的 `state` 和 `currentTime` 跟随平台的报告：知道时长后来一次 `load`（直播流为 `Infinity`），播放期间以及跳转之后约每秒四次 `progress`，等待数据时 `buffer`，播到结尾时 `end`（循环的播放器则从头再播）。`play()` 在开始播放后 resolve，出错时按 `error` 报告的原因 reject。播放器在 `dispose()` 时停止，或在创建它的一方离开时停止：播放期间请一直持有它。
 
+macOS 和 iOS 上，`metadata` 在首次收到定时元数据及其变化时报告，包括 ICY `StreamTitle` 和定时 ID3 的歌曲标题、艺人。ICY 标题保留源数据（通常是 `Artist - Song`）；音频流单独提供艺人时才有 `artist`。在 `play()` 或 `preload()` 前订阅即可收到首条元数据。事件来自实际播放连接。Web 上，浏览器通过 WebKit `DataCue` 提供带内元数据时也会报告；跨域音频流或不具备此 API 的浏览器可能没有元数据。Windows、Linux、Android 和不提供定时元数据的音频流照常播放，不发出此事件。
+
 ```tsx
 import { AudioPlayer, signal } from "nsh";
 
@@ -2522,7 +2530,7 @@ async fn play_message(url: &str) {
 
 ### 嵌入 NSH 的应用
 
-以自己的方式播放声音的宿主应用，给引擎一个 `AudioBackend`（`nsh_core::audio`，`EngineConfig::audio`）：它收到每条 `AudioCommand` 以及对应音效或播放器的 `AudioSink`，可以从任意线程向其报告。此时平台不播放任何声音。
+以自己的方式播放声音的宿主应用，给引擎一个 `AudioBackend`（`nsh_core::audio`，`EngineConfig::audio`）：它收到每条 `AudioCommand` 以及对应音效或播放器的 `AudioSink`，可以从任意线程向其报告，包括通过 `AudioEvent::Metadata(AudioMetadata { title, artist })` 报告音频流的元数据。此时平台不播放任何声音。
 
 ### 测试
 

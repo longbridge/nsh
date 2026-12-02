@@ -245,6 +245,17 @@ impl Default for PlayerSettings {
     }
 }
 
+/// A player's current timed metadata, as supplied by the stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq, crate::element::JsObject)]
+pub struct AudioMetadata {
+    /// The title, or the full ICY StreamTitle when supplied.
+    #[prop(skip_none)]
+    pub title: Option<String>,
+    /// The artist, when provided separately by the stream.
+    #[prop(skip_none)]
+    pub artist: Option<String>,
+}
+
 /// What the platform reports of a sound or a player.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -281,6 +292,8 @@ pub enum AudioEvent {
         /// It waits.
         buffering: bool,
     },
+    /// The first timed metadata, or a change to it.
+    Metadata(AudioMetadata),
     /// A player played to its end (never while it loops).
     Ended,
     /// A sound did not load, or a player failed: it plays nothing more
@@ -356,6 +369,7 @@ pub struct AudioSink {
 #[derive(Default)]
 struct Channel {
     events: VecDeque<AudioEvent>,
+    metadata: Option<AudioMetadata>,
     waker: Option<Waker>,
     closed: bool,
 }
@@ -370,11 +384,22 @@ impl std::fmt::Debug for AudioSink {
 
 impl AudioSink {
     /// Reports `event`; `false` (and nothing reported) once closed.
+    /// Repeated metadata is delivered only when it changes.
     pub fn send(&self, event: AudioEvent) -> bool {
         let waker = {
             let mut channel = self.channel.lock().expect("audio channel");
             if channel.closed {
                 return false;
+            }
+            match &event {
+                AudioEvent::Metadata(metadata) => {
+                    if channel.metadata.as_ref() == Some(metadata) {
+                        return true;
+                    }
+                    channel.metadata = Some(metadata.clone());
+                }
+                AudioEvent::Failed { .. } => channel.metadata = None,
+                _ => {}
             }
             channel.events.push_back(event);
             channel.waker.take()
@@ -550,6 +575,33 @@ mod tests {
             events.poll_next(&mut cx),
             Poll::Ready(Some(AudioEvent::Ended))
         );
+        assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
+    }
+
+    #[test]
+    fn metadata_changes_are_reported_once_per_load() {
+        let (sink, mut events) = channel();
+        let first = AudioEvent::Metadata(AudioMetadata {
+            title: Some("Artist - Song".into()),
+            artist: None,
+        });
+        let next = AudioEvent::Metadata(AudioMetadata {
+            title: Some("Next song".into()),
+            artist: Some("Another artist".into()),
+        });
+        let failed = AudioEvent::Failed {
+            error: AudioError::Network,
+            message: "lost connection".into(),
+        };
+        for event in [&first, &first, &next, &next, &first, &failed, &first] {
+            assert!(sink.send(event.clone()));
+        }
+        sink.close();
+        assert!(!sink.send(next.clone()));
+        let mut cx = Context::from_waker(Waker::noop());
+        for event in [first.clone(), next, first.clone(), failed, first] {
+            assert_eq!(events.poll_next(&mut cx), Poll::Ready(Some(event)));
+        }
         assert_eq!(events.poll_next(&mut cx), Poll::Ready(None));
     }
 

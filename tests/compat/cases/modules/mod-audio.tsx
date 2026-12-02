@@ -7,7 +7,7 @@
 // `RangeError` in the call. An imported audio file is its `asset:/` URL.
 // Its script checks each.
 import { Text, View, signal } from "nsh";
-import { AudioPlayer, Sound } from "nsh";
+import { AudioPlayer, Sound, type AudioMetadata } from "nsh";
 import click from "./sounds/click.wav";
 
 function App() {
@@ -43,6 +43,11 @@ function App() {
             (e: Error & { code?: string }) => fromBytes.set(`rejected ${e.code}`),
           );
           const player = new AudioPlayer("voice.m4a", { loop: true, rate: 1.5 });
+          const stopMetadata = player.on("metadata", ({ title, artist }) => {
+            const metadata: AudioMetadata = { title, artist };
+            played.set(metadata.title ?? metadata.artist ?? "metadata");
+          });
+          stopMetadata();
           let heard = "no error";
           player.on("error", ({ code }) => {
             heard = `error ${code}`;

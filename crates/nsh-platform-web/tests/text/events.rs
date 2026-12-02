@@ -35,6 +35,30 @@ fn open_url_reports_whether_the_browser_opened_it() {
 }
 
 #[test]
+fn audio_metadata_keeps_the_fields_the_browser_supplies() {
+    use nsh_core::audio::{AudioEvent, AudioMetadata};
+
+    let event = payload(
+        EventKind::Audio,
+        json!({
+            "id": 7, "event": "metadata", "title": "Artist - Song"
+        }),
+    )
+    .unwrap();
+    let EventPayload::Audio { id, event } = event else {
+        panic!("not an audio event: {event:?}");
+    };
+    assert_eq!(id, 7);
+    assert_eq!(
+        event,
+        AudioEvent::Metadata(AudioMetadata {
+            title: Some("Artist - Song".into()),
+            artist: None
+        })
+    );
+}
+
+#[test]
 fn every_field_the_page_sends_reaches_the_core() {
     // The object payloads `nsh.js` sends, one per event.
     let sent = [

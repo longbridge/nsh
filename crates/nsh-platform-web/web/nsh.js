@@ -8320,6 +8320,55 @@ class Player {
     this.playerEmit(player, "failed", { error, message });
   }
 
+  playerObserveMetadata(player, el) {
+    // WebKit exposes in-band metadata through DataCue, not loadedmetadata.
+    if (typeof DataCue === "undefined") return;
+    const tracks = el.textTracks;
+    const listeners = new Map();
+    const added = ({ track }) => {
+      if (track.kind !== "metadata" || listeners.has(track)) return;
+      const changed = () => {
+        if (player.failed || player.closed) return;
+        let start = -Infinity;
+        const metadata = {};
+        const cues = track.activeCues;
+        // Some streams leave old cues active indefinitely. Cue order lets us
+        // stop as soon as we have read the newest metadata group.
+        for (let i = (cues?.length ?? 0) - 1; i >= 0; i--) {
+          const cue = cues[i];
+          if (cue.startTime < start) break;
+          const { key, data } = cue.value ?? {};
+          if (typeof data !== "string") continue;
+          const field = cue.type === "org.id3"
+            ? (key === "TIT2" ? "title" : key === "TPE1" ? "artist" : undefined)
+            : !cue.type && key === "StreamTitle" ? "title" : undefined;
+          if (!field) continue;
+          start = cue.startTime;
+          metadata[field] = data;
+        }
+        if (start !== -Infinity) this.playerEmit(player, "metadata", metadata);
+      };
+      listeners.set(track, changed);
+      track.addEventListener("cuechange", changed);
+      track.mode = "hidden";
+      changed();
+    };
+    const removed = ({ track }) => {
+      const listener = listeners.get(track);
+      if (!listener) return;
+      track.removeEventListener("cuechange", listener);
+      listeners.delete(track);
+    };
+    tracks.addEventListener("addtrack", added);
+    tracks.addEventListener("removetrack", removed);
+    for (const track of Array.from(tracks)) added({ track });
+    player.metadataCleanup = () => {
+      tracks.removeEventListener("addtrack", added);
+      tracks.removeEventListener("removetrack", removed);
+      for (const track of listeners.keys()) removed({ track });
+    };
+  }
+
   /** The element of `player`, made (and loading) on first need. */
   playerElement(player) {
     if (player.el) return player.el;
@@ -8357,6 +8406,7 @@ class Player {
       const http = /^https?:/i.test(player.src);
       this.playerFail(player, http ? "network" : "decode", el.error?.message || `media error ${el.error?.code}`);
     });
+    this.playerObserveMetadata(player, el);
     el.src = this.asset(player.src);
     return el;
   }
@@ -8428,6 +8478,7 @@ class Player {
     const player = audio.players.get(id);
     if (!player) return;
     player.closed = true;
+    player.metadataCleanup?.();
     this.playerStopTimer(player);
     audio.players.delete(id);
     const el = player.el;

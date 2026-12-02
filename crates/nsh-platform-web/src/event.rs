@@ -275,11 +275,11 @@ fn mouse_button(name: &str) -> Option<nsh_core::MouseButton> {
 }
 
 /// The payload of an `onAudio` event: `{ id, event, duration?, position?,
-/// bytes?, truncated?, buffering?, error?, message? }`.
+/// bytes?, truncated?, buffering?, title?, artist?, error?, message? }`.
 fn audio_payload(value: &serde_json::Value) -> EventPayload {
     use std::time::Duration;
 
-    use nsh_core::audio::{AudioError, AudioEvent as E};
+    use nsh_core::audio::{AudioError, AudioEvent as E, AudioMetadata};
     let seconds = |k: &str| {
         value
             .get(k)
@@ -315,6 +315,16 @@ fn audio_payload(value: &serde_json::Value) -> EventPayload {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
         },
+        "metadata" => E::Metadata(AudioMetadata {
+            title: value
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            artist: value
+                .get("artist")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        }),
         "ended" => E::Ended,
         "failed" => E::Failed {
             error: value

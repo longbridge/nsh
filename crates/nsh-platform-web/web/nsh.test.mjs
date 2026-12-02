@@ -31,6 +31,34 @@ test("the network is the browser's link, none while it is offline", () => {
   assert.deepEqual(webNetwork(undefined).kind, "unknown");
 });
 
+test("a player's native metadata cues report the latest title and artist until closed", () => {
+  const previous = globalThis.DataCue;
+  globalThis.DataCue = class {};
+  try {
+    const { player, sent } = fakePlayer();
+    const tracks = new EventTarget();
+    const track = Object.assign(new EventTarget(), { kind: "metadata", mode: "disabled", activeCues: [] });
+    const stream = { id: 7, failed: false, closed: false };
+    const cue = (type, key, data, startTime) => ({ type, value: { key, data }, startTime });
+    player.playerObserveMetadata(stream, { textTracks: tracks });
+    tracks.dispatchEvent(Object.assign(new Event("addtrack"), { track }));
+    assert.equal(track.mode, "hidden");
+    track.activeCues = [cue("", "StreamTitle", "Artist - Song", 1)];
+    track.dispatchEvent(new Event("cuechange"));
+    track.activeCues.push(cue("org.id3", "TIT2", "Next song", 2), cue("org.id3", "TPE1", "Another artist", 2));
+    track.dispatchEvent(new Event("cuechange"));
+    stream.metadataCleanup();
+    track.activeCues = [cue("org.id3", "TIT2", "Ignored", 3)];
+    track.dispatchEvent(new Event("cuechange"));
+    assert.deepEqual(sent, [
+      ["onAudio", { id: 7, event: "metadata", title: "Artist - Song" }],
+      ["onAudio", { id: 7, event: "metadata", title: "Next song", artist: "Another artist" }],
+    ]);
+  } finally {
+    globalThis.DataCue = previous;
+  }
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];

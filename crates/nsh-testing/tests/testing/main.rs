@@ -144,6 +144,43 @@ fn a_test_sees_the_notifications_an_app_closes() {
 }
 
 #[test]
+fn audio_metadata_reaches_js_listeners_from_an_embedding_backend() {
+    use std::sync::Arc;
+
+    use nsh_core::audio::{AudioBackend, AudioCommand, AudioEvent, AudioMetadata, AudioSink};
+    use nsh_engine::EngineConfig;
+    use nsh_testing::{Headless, compile_tsx};
+
+    struct Radio;
+    impl AudioBackend for Radio {
+        fn command(&self, command: AudioCommand, events: &AudioSink) {
+            if let AudioCommand::Resume { .. } = command {
+                let first = AudioEvent::Metadata(AudioMetadata {
+                    title: Some("Artist - Song".into()),
+                    artist: None,
+                });
+                events.send(first.clone());
+                events.send(first);
+                events.send(AudioEvent::Metadata(AudioMetadata {
+                    title: Some("Next song".into()),
+                    artist: Some("Another artist".into()),
+                }));
+                events.send(AudioEvent::Playing);
+            }
+        }
+    }
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/audio/App.tsx");
+    let bundle = compile_tsx(entry, &[]).unwrap();
+    let mut config = EngineConfig::new(bundle);
+    config.audio = Some(Arc::new(Radio));
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Play").unwrap();
+    app.press("Play").unwrap();
+    app.wait_for("Artist - Song/none;Next song/Another artist;")
+        .unwrap();
+}
+
+#[test]
 fn headless_runs_play_the_platform_s_part() {
     let run = TestRun {
         ui_sets: vec![nsh_base::registry()],

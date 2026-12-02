@@ -1067,6 +1067,20 @@ declare const text: "export default ignored";
     }
 
     #[test]
+    fn audio_player_declares_the_metadata_event() {
+        let types = type_definitions(&[]);
+        let (_, nsh) = types
+            .iter()
+            .find(|(path, _)| path == "nsh/index.d.ts")
+            .unwrap();
+        assert!(nsh.contains("export interface AudioMetadata {"));
+        assert!(nsh.contains("title?: string | null;"));
+        assert!(nsh.contains("artist?: string | null;"));
+        assert!(nsh.contains("type AudioMetadataEvent = \"metadata\";"));
+        assert!(nsh.contains("on(event: AudioMetadataEvent, listener: (metadata: AudioMetadata) => void): () => void;"));
+    }
+
+    #[test]
     fn paths_are_relative() {
         assert_eq!(relative("nsh/base.d.ts", "nsh/types.d.ts"), "./types");
         assert_eq!(relative("nsh/acme/ui.d.ts", "nsh/types.d.ts"), "../types");

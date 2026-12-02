@@ -45,16 +45,21 @@ use dispatch2::{
 };
 use nsh_core::{
     EventKind, EventPayload, ROOT_ID,
-    audio::{AudioCommand, AudioError, AudioEvent, MAX_VOICES, PROGRESS_INTERVAL, PlayerSettings},
+    audio::{
+        AudioCommand, AudioError, AudioEvent, AudioMetadata, MAX_VOICES, PROGRESS_INTERVAL,
+        PlayerSettings,
+    },
     image::loader::AssetBase,
 };
 use nsh_engine::EngineControl;
 use objc2::{
-    Encode, Encoding, MainThreadMarker, msg_send,
+    DefinedClass, Encode, Encoding, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained, autoreleasepool},
-    runtime::{AnyClass, AnyObject, Bool},
+    runtime::{AnyClass, AnyObject, Bool, NSObject, NSObjectProtocol},
 };
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL,
+};
 
 /// `AVAudioPlayerNodeBufferInterrupts`: a buffer scheduled replaces what
 /// the node was playing.
@@ -645,6 +650,70 @@ impl CMTime {
     }
 }
 
+struct MetadataObserver {
+    output: Retained<AnyObject>,
+    _delegate: Retained<MetadataDelegate>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Weak<Player>]
+    #[name = "NshAudioMetadataDelegate"]
+    struct MetadataDelegate;
+
+    unsafe impl NSObjectProtocol for MetadataDelegate {}
+
+    impl MetadataDelegate {
+        #[unsafe(method(metadataOutput:didOutputTimedMetadataGroups:fromPlayerItemTrack:))]
+        fn metadata(
+            &self,
+            output: &AnyObject,
+            groups: &NSArray<AnyObject>,
+            _track: *mut AnyObject,
+        ) {
+            let Some(player) = self.ivars().upgrade() else { return };
+            // A queued callback from an item replaced after failure is stale.
+            let current = player
+                .metadata_observer
+                .borrow()
+                .as_ref()
+                .is_some_and(|observer| ptr::eq(&*observer.output, output));
+            if player.failed.get() || !current {
+                return;
+            }
+            for group in groups.iter() {
+                // SAFETY: AVTimedMetadataGroup's documented getter.
+                let items: Retained<NSArray<AnyObject>> = unsafe { msg_send![&group, items] };
+                let mut metadata = AudioMetadata::default();
+                for item in items.iter() {
+                    // SAFETY: AVMetadataItem's documented getter.
+                    let identifier: Option<Retained<NSString>> =
+                        unsafe { msg_send![&item, identifier] };
+                    let Some(identifier) = identifier else { continue };
+                    // SAFETY: AVMetadataItem's documented getter.
+                    let value: Option<Retained<NSString>> =
+                        unsafe { msg_send![&item, stringValue] };
+                    if let Some(value) = value {
+                        collect_metadata(&mut metadata, &identifier.to_string(), value.to_string());
+                    }
+                }
+                if metadata.title.is_some() || metadata.artist.is_some() {
+                    player.report(AudioEvent::Metadata(metadata));
+                }
+            }
+        }
+    }
+);
+
+fn collect_metadata(metadata: &mut AudioMetadata, identifier: &str, value: String) {
+    match identifier {
+        "icy/StreamTitle" | "id3/TIT2" | "common/title" => metadata.title = Some(value),
+        "id3/TPE1" | "common/artist" => metadata.artist = Some(value),
+        _ => {}
+    }
+}
+
 /// A player and what it reported.
 struct Player {
     id: u32,
@@ -654,6 +723,7 @@ struct Player {
     /// Made at the first preload or play.
     player: RefCell<Option<Retained<AnyObject>>>,
     time_observer: RefCell<Option<Retained<AnyObject>>>,
+    metadata_observer: RefCell<Option<MetadataObserver>>,
     end_observer: RefCell<
         Option<Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
     >,
@@ -681,6 +751,7 @@ impl Player {
             settings: Cell::new(settings),
             player: RefCell::default(),
             time_observer: RefCell::default(),
+            metadata_observer: RefCell::default(),
             end_observer: RefCell::default(),
             loaded: Cell::new(false),
             failed: Cell::new(false),
@@ -737,6 +808,9 @@ impl Player {
     fn observe(self: &Rc<Self>, player: &Retained<AnyObject>) {
         // SAFETY: AVPlayer's documented API.
         let item: Option<Retained<AnyObject>> = unsafe { msg_send![player, currentItem] };
+        if let Some(item) = &item {
+            self.observe_metadata(item);
+        }
         let weak = Rc::downgrade(self);
         let end = RcBlock::new(move |_: NonNull<NSNotification>| {
             if let Some(this) = weak.upgrade() {
@@ -776,6 +850,28 @@ impl Player {
                 usingBlock: &*tick
             ]
         });
+    }
+
+    fn observe_metadata(self: &Rc<Self>, item: &AnyObject) {
+        let Some(cls) = class(c"AVPlayerItemMetadataOutput") else {
+            return;
+        };
+        let mtm = MainThreadMarker::new().expect("main thread");
+        // SAFETY: AVPlayerItemMetadataOutput delivers its delegate on the main queue.
+        unsafe {
+            let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
+            let output: Retained<AnyObject> =
+                msg_send![alloc, initWithIdentifiers: ptr::null::<AnyObject>()];
+            let delegate = MetadataDelegate::alloc(mtm).set_ivars(Rc::downgrade(self));
+            let delegate: Retained<MetadataDelegate> = msg_send![super(delegate), init];
+            let queue = ptr::from_ref(DispatchQueue::main()).cast::<AnyObject>();
+            let _: () = msg_send![&output, setDelegate: &*delegate, queue: queue];
+            let _: () = msg_send![item, addOutput: &*output];
+            *self.metadata_observer.borrow_mut() = Some(MetadataObserver {
+                output,
+                _delegate: delegate,
+            });
+        }
     }
 
     fn duration(&self) -> Option<Duration> {
@@ -944,6 +1040,22 @@ impl Player {
             // SAFETY: removes the observer this player added.
             let _: () = unsafe { msg_send![player, removeTimeObserver: &*token] };
         }
+        if let Some(observer) = self.metadata_observer.borrow_mut().take() {
+            // SAFETY: Detach the output and its delegate before releasing them.
+            unsafe {
+                let _: () = msg_send![
+                    &observer.output,
+                    setDelegate: ptr::null::<AnyObject>(),
+                    queue: ptr::null::<AnyObject>()
+                ];
+                if let Some(player) = &player {
+                    let item: Option<Retained<AnyObject>> = msg_send![player, currentItem];
+                    if let Some(item) = item {
+                        let _: () = msg_send![&item, removeOutput: &*observer.output];
+                    }
+                }
+            }
+        }
         if let Some(observer) = self.end_observer.borrow_mut().take() {
             // SAFETY: an observer token of the default center.
             unsafe { NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref()) };
@@ -1028,6 +1140,21 @@ fn class(name: &CStr) -> Option<&'static AnyClass> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_metadata_keeps_icy_title_and_reads_id3_fields() {
+        let mut icy = AudioMetadata::default();
+        collect_metadata(&mut icy, "icy/StreamURL", "https://example.com".into());
+        assert_eq!(icy, AudioMetadata::default());
+        collect_metadata(&mut icy, "icy/StreamTitle", "Artist - Song - Live".into());
+        assert_eq!(icy.title.as_deref(), Some("Artist - Song - Live"));
+        assert_eq!(icy.artist, None);
+        let mut id3 = AudioMetadata::default();
+        collect_metadata(&mut id3, "id3/TIT2", "Song".into());
+        collect_metadata(&mut id3, "id3/TPE1", "Artist".into());
+        assert_eq!(id3.title.as_deref(), Some("Song"));
+        assert_eq!(id3.artist.as_deref(), Some("Artist"));
+    }
 
     #[test]
     fn extensions_come_from_names_and_media_types() {

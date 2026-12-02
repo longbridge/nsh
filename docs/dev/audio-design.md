@@ -143,6 +143,7 @@ const player = new AudioPlayer("https://example.com/voice.m4a", { loop: false })
 player.on("load", ({ duration }) => …);
 player.on("progress", ({ currentTime, duration }) => …);   // ~4 per second while playing
 player.on("buffer", ({ buffering }) => …);
+player.on("metadata", ({ title, artist }) => …);
 player.on("end", () => …);
 player.on("error", ({ code, message }) => …);
 await player.play();      // resolves once playing (or rejects: see errors)
@@ -207,7 +208,8 @@ player.dispose();
   event's; apps that draw a scrubber read it from `progress`).
 - `on(event, listener) => () => void` as everywhere (`api-naming.md`
   "Listening"): `load` `{ duration }`, `progress` `{ currentTime, duration }`,
-  `buffer` `{ buffering }`, `end` (once per play through; with `loop` never),
+  `buffer` `{ buffering }`, `metadata` `{ title?: string | null, artist?: string | null }`
+  (first timed metadata and subsequent changes), `end` (once per play through; with `loop` never),
   `error` `{ code, message }`. A listener goes with its owner and with
   `dispose`.
 - `dispose(): void`: stops and releases the engine. Also with the owner and
@@ -219,6 +221,35 @@ player.dispose();
 Errors' `code`s name the Web's `MediaError` and the Speech module's words:
 `not-allowed`, `network`, `decode`, `not-supported`, `quota-exceeded`,
 `unavailable`, `failed`.
+
+### Stream metadata
+
+The player can report the current title and artist from its own stream as
+`AudioEvent::Metadata(AudioMetadata)` through the same `AudioSink` used by
+platform events and embedding `AudioBackend`s. The sink suppresses consecutive
+identical metadata, even between progress events, and forgets it after a
+failure so a reconnect reports its first metadata. The metadata event does
+not change the player state or settle `play()`.
+
+macOS and iOS attach an `AVPlayerItemMetadataOutput` to the existing player
+item, delivering delegate callbacks on the main queue. ICY `StreamTitle` is
+kept whole; timed ID3 `TIT2` / `TPE1` supply the title and artist separately.
+The player owns the delegate (AVFoundation holds it weakly), detaches the
+output on close or retry, and rejects stale callbacks from replaced items.
+No additional fetch or decoder is needed.
+
+The web listens to in-band metadata tracks of its existing `HTMLAudioElement`
+where the browser exposes WebKit `DataCue` values. The latest timed ID3 title
+and artist, or an ICY title when exposed, go through the same event bridge.
+Browsers without this API and streams without accessible cues play as usual.
+
+The other platform players continue to play without metadata events:
+Android uses `MediaPlayer`, which does not expose ICY titles; Linux uses
+`GtkMediaFile`, which does not expose its GStreamer tag messages; Windows
+uses `IMFMediaEngine`, whose metadata-load event is about duration and
+whose timed-text interfaces do not expose ICY titles or decoded ID3 fields.
+Embedding applications can report metadata through their own backend on
+any platform.
 
 ### Rust components
 
