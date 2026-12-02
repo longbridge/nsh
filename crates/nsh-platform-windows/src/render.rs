@@ -965,6 +965,16 @@ fn build_rounded_geometry(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn draw_into_for_test(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    scale: f32,
+) -> windows::core::Result<()> {
+    draw_into(surface, gfx, target, scale, false, None, None, None).map(|_| ())
+}
+
 /// The rounded rectangle `rect` with corner radii clockwise from the top
 /// left (fitted to the box as CSS fits them, [`crate::geom::fit_radii`]), as
 /// a geometry.
@@ -1008,8 +1018,18 @@ pub(crate) fn rounded_geometry(
 /// Draws `view` and its subtree; `parent` is the world transform of the
 /// parent's coordinates and `origin` where the view goes in them.
 pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place: Mat4) {
+    draw_view_inner(cx, view, parent, place, false);
+}
+
+fn draw_view_inner(
+    cx: &mut DrawCx<'_>,
+    view: &NshView,
+    parent: Mat4,
+    place: Mat4,
+    flatten_self: bool,
+) {
     let state = view.state();
-    let opacity = state.opacity();
+    let opacity = if flatten_self { 1.0 } else { state.opacity() };
     if state.style.hidden || state.concealed || opacity <= 0.0 || draws_nothing(view, &state) {
         drop(state);
         if cx.records {
@@ -1017,12 +1037,16 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place
         }
         return;
     }
-    let local = match state.transform() {
-        Some(t) => Mat4::mul(&t, &place),
-        None => place,
+    let local = if flatten_self {
+        place
+    } else {
+        match state.transform() {
+            Some(t) => Mat4::mul(&t, &place),
+            None => place,
+        }
     };
     let world = Mat4::mul(&local, &parent);
-    if crate::decor::backface_away(&state, &world) {
+    if !flatten_self && crate::decor::backface_away(&state, &world) {
         drop(state);
         if cx.records {
             view.forget_painted();
@@ -1061,7 +1085,7 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place
     // is left out whole; otherwise only the children are drawn, each
     // culled the same way, so a long list in a box that does not clip
     // draws only its rows in sight.
-    if cx.window.is_some() && painted.is_none() && state.natives.is_empty() {
+    if cx.window.is_some() && painted.is_none() && !state.has_unclipped_natives() {
         if state.clips()
             || crate::shader::effect(&state)
             || view.with_children(<[NshView]>::is_empty)
@@ -1082,7 +1106,7 @@ pub(crate) fn draw_view(cx: &mut DrawCx<'_>, view: &NshView, parent: Mat4, place
     // it (it clips, or has no children) draws nothing there.
     if let Some(damage) = &cx.damage
         && !damage.iter().any(|d| intersects(&own, d))
-        && state.natives.is_empty()
+        && !state.has_unclipped_natives()
         && (state.clips() || view.with_children(<[NshView]>::is_empty))
     {
         return;
@@ -1158,7 +1182,7 @@ fn own_paint_needed(cx: &DrawCx<'_>, own: &D2D_RECT_F, state: &ViewState, layere
         return true;
     };
     damage.iter().any(|d| intersects(own, d))
-        || !state.natives.is_empty()
+        || state.has_unclipped_natives()
         || layered
         || state.shader.is_some()
 }
@@ -1269,8 +1293,15 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
     if state.clips() {
         return Some(area);
     }
-    if !state.natives.is_empty() {
+    if state.has_unclipped_natives() {
         return None;
+    }
+    for native in &state.natives {
+        let r = native.rect;
+        area = crate::view::union(
+            &area,
+            &rect_f(r.origin.x.0, r.origin.y.0, r.size.width.0, r.size.height.0),
+        );
     }
     view.with_children(|children| {
         for child in children {
@@ -1483,12 +1514,13 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
         return;
     };
     // The subtree as if untransformed, at the bitmap's origin, drawn by
-    // another context: layers pushed on this one stay as they are.
+    // another context: layers pushed on this one stay as they are. Flattening
+    // is applied only to this render traversal so the live view tree's
+    // projected transform stays intact for `view.to_window()` / IME queries.
     let base = Mat4::new().translate(-area.origin.x.0, -area.origin.y.0);
-    let mut flat = view.clone();
     let composed = cx.composed.len();
     let drawn = crate::decor::layer::draw_into(cx, &image, scale, true, |inner| {
-        draw_flat(inner, &mut flat, base);
+        draw_view_inner(inner, view, base, Mat4::new(), true);
     });
     // Web views in it were placed in the bitmap's coordinates, not the
     // window's: they are not shown (a visual takes no perspective).
@@ -1516,31 +1548,6 @@ fn draw_projected(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4, opacity: f32
         );
     }
     cx.set_transform(saved);
-}
-
-/// Draws `view` with its transform replaced by `base` (the inside of
-/// [`draw_projected`]), at full opacity.
-fn draw_flat(cx: &mut DrawCx<'_>, view: &mut NshView, base: Mat4) {
-    let (saved_style_transform, saved_opacity, saved_anim) = {
-        let mut s = view.state_mut();
-        let t = std::mem::take(&mut s.style.transform);
-        let o = std::mem::replace(&mut s.style.opacity, 1.0);
-        // Only the animated opacity and transform: animated colors and
-        // shadows still draw.
-        let a = s.anim;
-        s.anim.opacity = None;
-        s.anim.transform = Default::default();
-        (t, o, a)
-    };
-    let saved_live = view.state_mut().live.take();
-    let saved_fade = std::mem::replace(&mut view.state_mut().fade, 1.0);
-    draw_view(cx, view, base, Mat4::new());
-    let mut s = view.state_mut();
-    s.style.transform = saved_style_transform;
-    s.style.opacity = saved_opacity;
-    s.anim = saved_anim;
-    s.live = saved_live;
-    s.fade = saved_fade;
 }
 
 /// Draws with `f` into `target` (a target bitmap of `scale` pixels per
@@ -4482,5 +4489,53 @@ mod tests {
             );
         }
         clear_geometry_cache();
+    }
+
+    #[test]
+    fn offscreen_clipped_input_is_culled_without_drawing() {
+        use std::cell::Cell;
+
+        struct CountingHosted {
+            draws: Rc<Cell<u32>>,
+        }
+        impl Hosted for CountingHosted {
+            fn draw(&self, _cx: &mut DrawCx<'_>, _size: (f32, f32)) {
+                self.draws.set(self.draws.get() + 1);
+            }
+            fn clips_to_bounds(&self) -> bool {
+                true
+            }
+        }
+
+        let Ok(gfx) = gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((200, 100), 1.0);
+        let offscreen = view(
+            Some(&surface.root),
+            2,
+            ViewKind::Input,
+            rect(0.0, 500.0, 160.0, 32.0),
+        );
+        let draws = Rc::new(Cell::new(0));
+        offscreen.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(CountingHosted {
+                draws: draws.clone(),
+            }),
+            rect: rect(0.0, 0.0, 160.0, 32.0),
+        });
+        let target = target_bitmap(&gfx.dc, (200, 100), 1.0).unwrap();
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(
+            draws.get(),
+            0,
+            "offscreen clipped hosted item must be culled"
+        );
+
+        // Moving it into the viewport draws it once.
+        offscreen.state_mut().frame.origin.y = Points(20.0);
+        draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
+        assert_eq!(draws.get(), 1);
     }
 }

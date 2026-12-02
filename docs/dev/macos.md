@@ -373,7 +373,7 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   it once it is ordered in and no transition animates (`window_state::shown`): the first `show()` / `focus()`, a link
   (`application:openURLs:`) or the Dock's reopen (`window::main_shown`); a window ordered in elsewhere (an embedding
   app's own) enters it on the notification of its order-in (`NSWindowDidChangeOcclusionStateNotification`).
-  `defaultVisible` is parsed but has no effect: the host never shows, and an app that starts without a window opens
+  `defaultVisible` is ignored with a build warning: the host never shows, and an app that starts without a window opens
   none. An error reports through the app; a reload leaves the open windows as they are.
   The standalone event loop follows the app's last-window policy: with the platform default macOS keeps running with
   no windows; `windowWillClose:` closes only that NSWindow. `set_ui_sets`
@@ -583,7 +583,7 @@ The paths below keep their existing behavior:
   root, so Option+Left moves the caret and Cmd+[ does nothing there.
 - **Input method compositions** (`text_input.rs` `Ctx::composition_changed`): the editing view's marked text is
   followed after each change, selection change and unmark, and reported as `onCompositionChange` (as it starts and
-  changes, and as it ends, after the `onChangeText` of the committed text). Leaving the field commits it, as a browser's
+  changes, and as it ends, after the `onChange` of the committed text). Leaving the field commits it, as a browser's
   blur does: as the editor resigns (a text view's `resignFirstResponder`, a field's `textShouldEndEditing:`), the input
   method's session is dropped (`discardMarkedText`) and the marked text inserted as its commit would be
   (`commit_marked`), so the change comes before the end. A value

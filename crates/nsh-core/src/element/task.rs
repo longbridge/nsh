@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle;
 
 use crate::{
-    Command, Dialog, NodeId, ROOT_ID, StatusBarSetting,
+    AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
     time::Instant,
 };
@@ -77,7 +77,7 @@ pub(crate) enum Action {
         to: NodeId,
     },
     /// A dialog; its answer resolves the slot.
-    Dialog(Dialog, Rc<RefCell<Output<DialogReply>>>),
+    Dialog(AlertDialogRequest, Rc<RefCell<Output<DialogReply>>>),
     /// Close the dialog whose answer resolves the slot, answering it as
     /// dismissed ([`DialogCloser::close`]).
     CloseDialog(Rc<RefCell<Output<DialogReply>>>),

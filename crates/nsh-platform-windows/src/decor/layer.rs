@@ -71,6 +71,15 @@ thread_local! {
     };
 }
 
+/// Releases all pooled offscreen device contexts.
+pub(crate) fn clear() {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        p.free.clear();
+        p.free.shrink_to_fit();
+    });
+}
+
 /// Runs `f` with a device context of `gfx`'s device that nobody else is
 /// drawing with (its target unset, no drawing begun).
 pub(crate) fn with_context<R>(gfx: &Gfx, f: impl FnOnce(&ID2D1DeviceContext) -> R) -> Option<R> {
