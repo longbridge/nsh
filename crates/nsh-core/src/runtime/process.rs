@@ -426,13 +426,14 @@ mod native {
         time::{Duration, Instant},
     };
 
+    use crate::image::AssetBase;
+
     use tokio::sync::mpsc as channel;
 
     use super::{Child, ChildEvent, ChildProcess, CommandOutput, ExitResult, Payload};
     use crate::{
         access::{Access, env_names_match},
         element::{CallCx, Held, JsError, Later, System, codes},
-        image::AssetBase,
     };
 
     /// Output one VM holds in flight, and what `run` captures per stream
@@ -1770,11 +1771,9 @@ mod tests {
         use std::sync::Arc;
 
         use super::native::Launch;
-        use crate::{
-            access::{Access, Capabilities},
-            element::{JsError, System},
-            image::AssetBase,
-        };
+        use crate::access::{Access, Capabilities};
+        use crate::element::{JsError, System};
+        use crate::image::AssetBase;
 
         let temp = std::env::temp_dir();
         let assets = temp.join(format!("nsh-asset-run-{}", std::process::id()));

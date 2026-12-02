@@ -5141,10 +5141,10 @@ mod tests {
 
     #[test]
     fn projected_ancestor_paint_preserves_ime_coordinates_in_both_directions() {
-        use windows::Win32::{
-            Foundation::POINT,
-            Graphics::Gdi::ClientToScreen,
-            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
         };
 
         let Ok(gfx) = crate::gfx::get() else {

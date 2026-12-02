@@ -786,9 +786,8 @@ mod wrap_tests {
 
 #[cfg(test)]
 mod text_indent_tests {
-    use nsh_core::ResolvedTextStyle;
-
     use super::*;
+    use nsh_core::ResolvedTextStyle;
 
     /// Two paragraphs of one row each at no width limit.
     fn two_paragraphs() -> AttributedText {
