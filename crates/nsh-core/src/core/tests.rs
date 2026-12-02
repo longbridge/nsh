@@ -9476,6 +9476,29 @@ fn zoomable_decodes_per_element() {
 }
 
 #[test]
+fn auto_focus_decodes_per_element() {
+    use crate::{
+        ModalProp,
+        js::host::{HostCx, HostProps},
+    };
+    // Inputs and dialogs share the name: each element decodes it as its own
+    // prop.
+    let decode = |tag: Tag| {
+        let mut cx = HostCx::for_element(tag);
+        <Prop as HostProps>::decode("autoFocus", &HostTestValue::Bool(false), &mut cx)
+            .expect("an autoFocus prop")
+            .expect("a value")
+    };
+    assert_eq!(decode(Tag::Input), Prop::AutoFocus(false));
+    assert_eq!(decode(Tag::Modal), Prop::Modal(ModalProp::AutoFocus(false)));
+    // Cleared from JS, a dialog focuses its first control again.
+    assert_eq!(
+        Prop::Modal(ModalProp::AutoFocus(false)).reset(),
+        Some(Prop::Modal(ModalProp::AutoFocus(true)))
+    );
+}
+
+#[test]
 fn supported_orientations_decode_per_element() {
     use crate::{
         ModalConfig, ModalProp, ScreenProp,
@@ -33652,6 +33675,38 @@ mod rust_windows {
         let batch = c.commit().unwrap();
         let ok = text_parent(&batch, "ok").expect("the ok button");
         assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    /// A dialog that leaves the keyboard focus where it is as it opens.
+    #[component]
+    fn QuietFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .auto_focus(false)
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input()),
+        )
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_moves_no_focus_as_it_opens() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<QuietFocusDialog>());
+            let batch = c.commit().unwrap();
+            assert!(text_parent(&batch, "ok").is_some(), "{os:?}: the ok button");
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
     }
 
     #[test]
