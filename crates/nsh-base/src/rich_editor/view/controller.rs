@@ -42,8 +42,9 @@ use crate::{
         js::{RichClipboardContent, SliceJson, paste_hooks},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
-            Affinity, ClickEvent, Decoration, EditorState, EditorStateConfig, GapCursor, KeyEvent,
-            NodeSelection, Plugin, Selection, TextSelection, Transaction, TransactionOrigin,
+            Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
+            GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
+            TransactionOrigin,
         },
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
@@ -263,7 +264,9 @@ pub(crate) struct Rv {
     pub(crate) node_views: Rc<RefCell<NodeViews>>,
     pub(crate) tree: Rc<RefCell<Tree>>,
     pub(crate) geo: Rc<RefCell<Geometry>>,
-    pub(crate) decorations: Rc<RefCell<Vec<Decoration>>>,
+    /// The plugins' decoration sets, in the plugins' order, without
+    /// empty ones.
+    pub(crate) decorations: Rc<RefCell<Vec<DecorationSet>>>,
     /// The document changed: the blocks.
     pub(crate) doc_rev: Signal<u64>,
     /// The selection changed.
@@ -833,14 +836,17 @@ impl Rv {
         }
     }
 
-    /// The plugins' decorations of `state`: whether they changed.
+    /// The plugins' decorations of `state`: whether they changed. A
+    /// plugin that hands out the set it keeps gives the same one while
+    /// it is unchanged, which compares by identity; sets are cheap to
+    /// clone, so nothing is copied per decoration.
     fn sync_decorations(&self, state: &EditorState) -> bool {
-        let mut all = Vec::new();
-        for plugin in state.plugins() {
-            if let Some(set) = plugin.decorations(state) {
-                all.extend(set.iter().cloned());
-            }
-        }
+        let all: Vec<DecorationSet> = state
+            .plugins()
+            .iter()
+            .filter_map(|plugin| plugin.decorations(state))
+            .filter(|set| !set.is_empty())
+            .collect();
         let mut current = self.decorations.borrow_mut();
         if *current == all {
             return false;
@@ -900,7 +906,7 @@ impl Rv {
         self.decorations
             .borrow()
             .iter()
-            .filter(|d| d.from <= to && d.to >= from)
+            .flat_map(|set| set.find(Some(from), Some(to)))
             .cloned()
             .collect()
     }
