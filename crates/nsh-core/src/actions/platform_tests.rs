@@ -440,7 +440,9 @@ fn matrix() -> String {
         "# Every default action and its keys: context | action | macOS | Windows | Linux.\n\
          # Written by `NSH_UPDATE_KEYMAP_MATRIX=1 cargo test -p nsh-core defaults_match_the_matrix`.\n",
     );
-    for ((context, action), keys) in rows {
+    for ((context, action), mut keys) in rows {
+        // JSON object order depends on serde_json's features; sort for a stable file.
+        keys.iter_mut().for_each(|k| k.sort());
         let cell = |k: &Vec<String>| {
             if k.is_empty() {
                 "-".to_owned()

@@ -38,7 +38,7 @@ DataTable | data_table::SelectRowEnd | end | end | end
 DataTable | data_table::SelectRowStart | home | home | home
 DataTable | data_table::SelectUp | up | up | up
 Dialog | dialog::Confirm | enter | enter | enter
-Dialog | overlay::Dismiss | escape, cmd+. | escape | escape
+Dialog | overlay::Dismiss | cmd+., escape | escape | escape
 Editor | editor::AddCaretAbove | cmd+alt+up | ctrl+alt+up | ctrl+alt+up
 Editor | editor::AddCaretBelow | cmd+alt+down | ctrl+alt+down | ctrl+alt+down
 Editor | editor::Backspace | backspace, ctrl+h | backspace | backspace
