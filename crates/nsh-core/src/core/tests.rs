@@ -36602,6 +36602,52 @@ mod renders {
             Color::from(crate::element::palette::RED.shade(500))
         );
     }
+
+    #[component]
+    fn TokenChild() -> impl IntoElement {
+        view().w(px(9.0)).h(px(2.0))
+    }
+
+    #[component]
+    fn TokenParent() -> impl IntoElement {
+        view().child(token_child().app_class(Some(SharedString::from("w-(--width)"))))
+    }
+
+    #[test]
+    fn token_values_restyle_classes_given_to_nested_components() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens);
+        c.mount_root(&Root::of::<TokenParent>());
+        let batch = c.commit().unwrap();
+        let child = c
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.children.is_empty() && node.frame.size.width.0 == 9.0).then_some(node.id)
+            })
+            .expect("the child keeps its own 9pt width");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(9.0),
+            "{:?}",
+            batch.items
+        );
+
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c
+            .commit()
+            .expect("the token value change restyles the child");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(4.0),
+            "{:?}",
+            batch.items
+        );
+    }
 }
 
 mod rust_selectable_view {

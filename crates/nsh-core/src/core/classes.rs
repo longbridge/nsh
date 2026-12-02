@@ -1366,6 +1366,20 @@ impl<M: TextEngine> Core<M> {
         for host in hosts {
             self.update_user_class(host);
         }
+        let given: Vec<_> = self
+            .components
+            .instances
+            .iter()
+            .filter_map(|(&host, inst)| {
+                let class = inst.given.as_ref()?.class.as_ref()?;
+                (!class.trim().is_empty()).then_some((host, class.clone()))
+            })
+            .collect();
+        for (host, class) in given {
+            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
+                self.components.mark(host);
+            }
+        }
         // The app's classes on the views' elements (`app_class`).
         let nodes: Vec<_> = self
             .components
