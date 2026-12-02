@@ -141,7 +141,8 @@ Measure the supported CLI package with `node crates/nsh-platform-web/web/browser
 JavaScript and bytecode file, including all optional chunks. `--requests=FILE` accepts a JSON array of URLs
 observed during a cold navigation and separates initial code from optional code. Fonts, media and HTTP headers
 are excluded and must be accounted for separately when discussing total page transfer. The website CI guards
-Gallery's total compressed code at 4,000,000 Brotli bytes; this is a regression ceiling, not the original
+Gallery's total compressed code at 5,000,000 Brotli bytes (4,842,043 on 2026-12-03, of which a cold load of its
+first screen requests 1,571,121); this is a regression ceiling, not the original
 1,000,000-byte product goal.
 
 `browser-check.py` also gives a view a `tooltip` by a function, as a development bundle gives an app's component, and

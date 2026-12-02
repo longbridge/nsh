@@ -135,6 +135,8 @@ mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
+mod window_blur;
+#[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
 mod window_frames;
@@ -298,6 +300,8 @@ fn main() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
+            } else if std::env::var_os("NSH_WINDOW_BLUR_CHECK_ONLY").is_some() {
+                window_blur::run();
             } else if std::env::var_os("NSH_WINDOW_HOVER_CHECK_ONLY").is_some() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
@@ -340,6 +344,7 @@ fn main() {
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
+                window_blur::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
