@@ -1124,6 +1124,7 @@ fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
     rv.decorations
         .borrow()
         .iter()
+        .flat_map(|set| set.find(Some(pos), Some(pos)))
         .filter(|d| d.from == pos && d.to == end)
         .filter_map(|d| match &d.kind {
             DecorationKind::Node { attrs } => class_of(attrs),
