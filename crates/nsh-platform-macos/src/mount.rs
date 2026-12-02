@@ -367,9 +367,16 @@ impl Mounter {
     }
 
     pub(crate) fn apply(&mut self, surface: &Rc<Surface>, item: &MountItem) {
+        thread_local! {
+            static LAZY_LAYER: bool = std::env::var_os("NSH_PROTO_LAZY_LAYER").is_some();
+        }
         match item {
             MountItem::Create { id, kind } => {
-                let view = NshView::new(surface.mtm, *id, *kind);
+                let view = if LAZY_LAYER.with(|l| *l) {
+                    NshView::new_lazy(surface.mtm, *id, *kind)
+                } else {
+                    NshView::new(surface.mtm, *id, *kind)
+                };
                 // The mounter places it by its frame alone. Once its window
                 // lays out with Auto Layout, AppKit gives a view that
                 // translates its autoresizing mask constraints, anchors and
@@ -378,7 +385,10 @@ impl Mounter {
                 // them in `window::open_window`.
                 view.ns()
                     .setTranslatesAutoresizingMaskIntoConstraints(false);
+                let t = std::time::Instant::now();
                 crate::access::created(&view);
+                crate::view::split_add(2, t.elapsed().as_secs_f64() * 1000.0);
+                let t = std::time::Instant::now();
                 match kind {
                     ViewKind::Input => crate::text_input::create(surface, &view),
                     ViewKind::Canvas => crate::canvas::create(&view),
@@ -388,6 +398,7 @@ impl Mounter {
                     }
                     _ => {}
                 }
+                crate::view::split_add(3, t.elapsed().as_secs_f64() * 1000.0);
                 self.views.insert(*id, view);
             }
             MountItem::TrackStates { id, states } => {

@@ -502,6 +502,9 @@ pub(crate) struct Ivars {
     /// hierarchy, holds its leaves and clips them when the view clips.
     /// Kept once made, in its own view's layer while it is a view.
     cell_box: RefCell<Option<Retained<CALayer>>>,
+    /// Prototype (#2066): whether it has its backing layer
+    /// ([`NshView::new_lazy`]).
+    backed: Cell<bool>,
     /// Its children in their order, once a cell leaf went into it: its
     /// layer's sublayers do not keep it among child views, which AppKit
     /// restacks (none until then, as for most views).
@@ -2071,6 +2074,21 @@ pub(crate) fn box_props(props: &nsh_core::ViewProps) -> bool {
     }
 }
 
+thread_local! {
+    /// Local bench (#2066): create sub-phase totals in ms: alloc+init, setup
+    /// (backing layer), access, kind create.
+    pub(crate) static CREATE_SPLIT: Cell<[f64; 4]> = const { Cell::new([0.0; 4]) };
+}
+
+/// Local bench (#2066): adds `ms` to create sub-phase `i`.
+pub(crate) fn split_add(i: usize, ms: f64) {
+    CREATE_SPLIT.with(|c| {
+        let mut v = c.get();
+        v[i] += ms;
+        c.set(v);
+    });
+}
+
 /// Makes `view` layer-backed with the policies every view of ours uses.
 fn setup(view: &NSView) {
     view.setWantsLayer(true);
@@ -2110,6 +2128,41 @@ impl std::ops::Deref for NshView {
 impl NshView {
     /// A new, detached view of node `id`.
     pub(crate) fn new(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, false)
+    }
+
+    /// Prototype (#2066, `NSH_PROTO_LAZY_LAYER`): a plain view made with no
+    /// backing layer, which it gets once it goes into the view hierarchy
+    /// ([`Self::ensure_backed`]); a layer node never needs one.
+    pub(crate) fn new_lazy(mtm: MainThreadMarker, id: NodeId, kind: ViewKind) -> Self {
+        Self::new_with(mtm, id, kind, kind == ViewKind::View)
+    }
+
+    /// Gives it its backing layer if it was made without one, with its
+    /// opacity and decoration written again.
+    pub(crate) fn ensure_backed(&self) {
+        if self.ivars().backed.replace(true) {
+            return;
+        }
+        let t = std::time::Instant::now();
+        setup(self.ns());
+        if let Some(layer) = self.ns().layer() {
+            layer.setOpacity(self.state().opacity().clamp(0.0, 1.0));
+        }
+        crate::decor::redecorate(self);
+        if !self.is_leaf_layer()
+            && let Some(b) = self.ivars().cell_box.borrow().clone()
+            && let Some(host) = self.ns().layer()
+        {
+            b.removeFromSuperlayer();
+            crate::decor::undecorate_box(&b);
+            b.setPosition(CGPoint::new(0.0, 0.0));
+            host.addSublayer(&b);
+        }
+        split_add(1, t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn new_with(mtm: MainThreadMarker, id: NodeId, kind: ViewKind, lazy: bool) -> Self {
         let obj = mtm.alloc::<ViewObj>().set_ivars(Ivars {
             state: RefCell::new(ViewState::new(id, kind)),
             container: RefCell::new(None),
@@ -2140,10 +2193,17 @@ impl NshView {
             listed_by: RefCell::new(None),
             cell_box: RefCell::new(None),
             kids_order: RefCell::new(Vec::new()),
+            backed: Cell::new(!lazy),
         });
         // SAFETY: NSView's designated initializer.
+        let t = std::time::Instant::now();
         let obj: Retained<ViewObj> = unsafe { msg_send![super(obj), initWithFrame: NSRect::ZERO] };
-        setup(&obj);
+        let t1 = std::time::Instant::now();
+        if !lazy {
+            setup(&obj);
+        }
+        split_add(0, (t1 - t).as_secs_f64() * 1000.0);
+        split_add(1, t1.elapsed().as_secs_f64() * 1000.0);
         let view = NshView(obj);
         if kind == ViewKind::Scroll {
             view.ensure_container();
@@ -2686,6 +2746,7 @@ impl NshView {
     /// Puts its content layer back in its view's layer, as a view's, once it
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
+        self.ensure_backed();
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves; its view's layer draws its decoration again.
@@ -3403,6 +3464,7 @@ impl NshView {
     }
 
     fn insert_view(&self, parent: &NshView, before: Option<&NshView>) {
+        self.ensure_backed();
         *self.ivars().parent.borrow_mut() = Some(objc2::rc::Weak::from_retained(&parent.0));
         self.ivars().parent_id.set(Some(parent.id()));
         let container = parent.container();
@@ -3690,6 +3752,11 @@ impl NshView {
     fn leaf_host_layer(&self) -> Option<Retained<CALayer>> {
         if let Some(b) = &*self.ivars().cell_box.borrow() {
             return Some(b.clone());
+        }
+        // Prototype (#2066): a view with no backing layer yet holds its
+        // leaves in its box, which goes in its layer if it becomes a view.
+        if !self.ivars().backed.get() {
+            return Some(self.cell_box_layer());
         }
         self.container().layer()
     }

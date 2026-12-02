@@ -958,6 +958,7 @@ impl Surface {
             && batch.items.iter().filter(|i| matches!(i, MountItem::Create { .. })).count() >= 50;
         let t0 = std::time::Instant::now();
         let mut kinds: [(u32, f64); 6] = [(0, 0.0); 6];
+        crate::view::CREATE_SPLIT.with(|c| c.set([0.0; 4]));
         self.mounter.borrow_mut().begin_batch(&batch.items);
         for item in &batch.items {
             let ti = std::time::Instant::now();
@@ -1005,6 +1006,8 @@ impl Surface {
         let model_ms = tm.elapsed().as_secs_f64() * 1000.0;
         if bench {
             let flush_ms = 0.0;
+            let sp = crate::view::CREATE_SPLIT.with(|c| c.replace([0.0; 4]));
+            log::info!(target: "nsh::bench", "create split init {:.2} setup {:.2} access {:.2} kind {:.2}", sp[0], sp[1], sp[2], sp[3]);
             log::info!(target: "nsh::bench", "after raster {raster_ms:.2} access {access_ms:.2} window {window_ms:.2} test_model {model_ms:.2}");
             let names = ["create", "insert", "text", "frame", "style", "other"];
             let parts: Vec<String> = names
