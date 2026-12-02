@@ -404,11 +404,30 @@ fn woke() {
 /// whether the app is the active one depends on all of its windows.
 pub(crate) fn lifecycle_changed() {
     crate::session::focus_changed(app_focused());
+    let mut background = true;
     for surface in surfaces() {
         let mut env: Environment = surface.environment.get();
         env.lifecycle = lifecycle(&surface);
+        background &= env.lifecycle == Lifecycle::Background;
         surface.set_environment(env);
     }
+    trim(background);
+}
+
+thread_local! {
+    /// Whether the caches were let go since the app last showed.
+    static TRIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Lets go of what is only kept to draw faster (baked shadows, decoded
+/// images no view holds) once the app is in the background, once per
+/// stay there.
+fn trim(background: bool) {
+    if TRIMMED.with(|t| t.replace(background)) || !background {
+        return;
+    }
+    crate::decor::clear_caches();
+    nsh_core::image::budget().clear();
 }
 
 /// The app's state as `surface` sees it: shown while its root shows or,
