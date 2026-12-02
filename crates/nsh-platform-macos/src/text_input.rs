@@ -364,7 +364,8 @@ pub(crate) struct InputState {
     count: Cell<u32>,
     /// A change made here, not by the user, is being applied.
     applying: Cell<bool>,
-    /// A clipped insertion (`maxLength`) is being applied.
+    /// A programmatic editor mutation (clipped `maxLength` insertion or
+    /// clearing marked text on cancel) is running; skip `should_change`.
     clipping: Cell<bool>,
     /// An input method is setting what it composes (the editor's marked
     /// text), which `maxLength` leaves whole: it limits what is committed.
@@ -1006,9 +1007,46 @@ impl Ctx {
             return true;
         }
         if command == sel!(cancelOperation:) {
-            // Escape leaves the field (navigation leaves Escape alone while
-            // a field has the focus).
-            self.key_press("Escape");
+            if text_view.hasMarkedText() || input.composition.borrow().is_some() {
+                if text_view.hasMarkedText() {
+                    let empty = NSString::new();
+                    let replacement = NSRange::new(isize::MAX as usize, 0);
+                    // Suppress `should_change` while clearing preedit so AppKit's
+                    // empty replacement does not emit a synthetic Backspace key.
+                    let was = input.clipping.replace(true);
+                    // SAFETY: NSTextInputClient::setMarkedText with an empty NSString clears the marked range.
+                    let _: () = unsafe {
+                        msg_send![text_view, setMarkedText: &*empty, selectedRange: NSRange::new(0, 0), replacementRange: replacement]
+                    };
+                    text_view.unmarkText();
+                    input.clipping.set(was);
+                }
+                if input.editor.borrow().text() != *input.known.borrow() {
+                    self.changed();
+                } else {
+                    self.composition_changed();
+                }
+                return true;
+            }
+            // AppKit also maps Command+. to `cancelOperation:`; only a bare
+            // Escape reports "Escape" and escalates to window-level dismissal.
+            let surface = self.surface.upgrade();
+            let bare_escape = surface
+                .as_ref()
+                .is_some_and(|surface| crate::navigation::current_bare_escape(surface.mtm));
+            if bare_escape {
+                self.key_press("Escape");
+                // AppKit consumes cancelOperation here instead of bubbling through
+                // NshView's navigation path. Resolve the editor's own window
+                // explicitly rather than mutating input's event_root.
+                if let Some(surface) = surface
+                    && let Some(window) = text_view.window()
+                    && let Some(root) = crate::window::root_in(&surface, &window)
+                    && crate::navigation::escape_focused(&surface, &root)
+                {
+                    return true;
+                }
+            }
             self.unfocus();
             return true;
         }
@@ -1579,8 +1617,10 @@ define_text_view!(
             if let Some(input) = &input {
                 input.key_mods.set(event.modifierFlags());
             }
-            // SAFETY: NSTextView's own method.
-            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSTextView's own method.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
             if let Some(input) = &input {
                 input.key_mods.set(NSEventModifierFlags::empty());
             }
@@ -1993,6 +2033,14 @@ define_text_view!(
                 // SAFETY: NSTextView's own method.
                 None => unsafe { msg_send![super(self), scrollWheel: event] },
             }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSTextView's own method.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
         }
 
         #[unsafe(method(mouseDown:))]

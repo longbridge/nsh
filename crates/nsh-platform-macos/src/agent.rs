@@ -640,15 +640,20 @@ impl Native for MacNative {
     }
 
     fn back(&self) -> Result<(), String> {
-        // Escape, as a user goes back: in a focused field it only leaves
-        // it, so then once more.
+        // Escape, as a user goes back: in a focused field of a window without
+        // `closeOnEscape`, the first Escape only leaves the field, so send a
+        // second one if—and only if—the first actually ended editing (not when
+        // IME composition or a key binding consumed Escape and kept focus).
         self.on_key(|surface, window| {
             // The field of the window the keys go to: the input's window is
             // where the pointer last was (a hover elsewhere included).
-            if crate::text_input::editing_in(&crate::input::root_in(surface, window)) {
+            let root = crate::input::root_in(surface, window);
+            let blur_only = crate::text_input::editing_in(&root)
+                && !crate::window::closes_on_escape(surface, &root);
+            synth::key(surface, window, "Escape");
+            if blur_only && !crate::text_input::editing_in(&root) {
                 synth::key(surface, window, "Escape");
             }
-            synth::key(surface, window, "Escape");
         })
         .ok_or_else(|| "the window is gone".to_owned())
     }
