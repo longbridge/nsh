@@ -565,14 +565,18 @@ impl<M: TextEngine> Core<M> {
     /// for the pointer resting on a view, never for Full Keyboard Access
     /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
     /// `ToolTipService` shows a tooltip for the keyboard's focus and the
-    /// WAI-ARIA tooltip pattern for a focus on its trigger. Even there a
-    /// focus before any input (an `autoFocus` at launch) shows none: the
-    /// user moved nothing.
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. A terminal
+    /// does on every OS: it is keyboard first and has no AppKit tooltip,
+    /// its OS only names the machine it runs on. Even there a focus before
+    /// any input (an `autoFocus` at launch) shows none: the user moved
+    /// nothing.
     fn focus_shows_hints(&self) -> bool {
-        !matches!(
-            self.components.environment.os,
-            crate::platform::Os::MacOs | crate::platform::Os::Ios
-        )
+        let environment = &self.components.environment;
+        environment.idiom == crate::platform::Idiom::Terminal
+            || !matches!(
+                environment.os,
+                crate::platform::Os::MacOs | crate::platform::Os::Ios
+            )
     }
 
     fn keyboard_moves_focus(&self) -> bool {
