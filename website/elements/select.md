@@ -401,8 +401,9 @@ so keep the cap short of what a small window leaves.
 
 On the desktops, Tab reaches the trigger of a select that is not `disabled`. With the list closed, Down, Up, Return
 and Space open it on the chosen item (with none chosen, Up on the last enabled item and the others on the first), and
-letters and digits choose the item whose title starts with what was typed, as a native select does. With the list
-open:
+letters and digits choose the item whose title starts with what was typed, as a native select does; a capital counts
+as its letter, and Space between letters typed in quick succession goes on them (`new z`) instead of opening the list.
+With the list open:
 
 | Key | Action |
 |---|---|
@@ -410,7 +411,7 @@ open:
 | Home, End | The first or last enabled item (the search field's own while it has the keyboard). |
 | Page Down, Page Up | A page of rows on, or back. |
 | Return | Chooses the highlighted item and closes the list. |
-| Space | Chooses the highlighted item (without a search field). |
+| Space | Chooses the highlighted item (without a search field); while letters are being typed, goes on them instead. |
 | Letters, digits | The next item whose title starts with what was typed in the last second (without a search field). |
 | Escape | Closes the list without choosing. |
 | Tab, Shift+Tab | Closes the list (`reason: "focus"`) and moves the focus to the next or previous control. |
