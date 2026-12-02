@@ -51,11 +51,13 @@ use nsh_platform_macos::{
     AppOptions, AppView, ComponentContext, NativeComponent,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSGraphicsContext,
-        NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowOrderingMode,
-        NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
+        NSEventType, NSGraphicsContext, NSUserInterfaceItemIdentification, NSView, NSWindow,
+        NSWindowOrderingMode, NSWindowStyleMask,
     },
-    objc2_foundation::{NSArray, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    },
 };
 use objc2_quartz_core::CALayer;
 
@@ -1224,6 +1226,67 @@ fn leaf_keeps_picture(mtm: MainThreadMarker) {
     println!("mount: leaf picture: ok ({ink:?})");
 }
 
+static MIXED_PRESSES: AtomicUsize = AtomicUsize::new(0);
+
+/// A row of a text cell, a leaf (#3807), and a cell holding a pressable
+/// view: the row has both leaves and child views.
+#[component]
+fn MixedRow() -> impl IntoElement {
+    let cell = || {
+        view()
+            .role(AccessibilityRole::Cell)
+            .w(px(150.0))
+            .h(px(40.0))
+    };
+    view().child(
+        view()
+            .test_id("mixed-row")
+            .flex_row()
+            .child(cell().child(text("Name")))
+            .child(cell().child(view().w(px(100.0)).h(px(30.0)).on_press(|| {
+                MIXED_PRESSES.fetch_add(1, Ordering::SeqCst);
+            }))),
+    )
+}
+
+/// A press on a view beside leaves reaches it: picking goes through all of
+/// a row's children in their order, not only its leaves (#3807).
+fn mixed_press(mtm: MainThreadMarker) {
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<MixedRow>().into());
+    let root = shown.view();
+    until("the row", Duration::from_secs(5), || {
+        find(&root, "mixed-row").is_some_and(|row| !holder(&row).subviews().is_empty())
+    });
+    settle(0.2);
+    let row = find(&root, "mixed-row").expect("the row");
+    assert!(
+        !leaf_layer_list(&row).is_empty(),
+        "the text cell is a leaf beside the pressable cell's view"
+    );
+    // The middle of the pressable view: 200 points in, 15 down from the
+    // top of the 600 point tall window.
+    let at = NSPoint::new(200.0, 585.0);
+    let event = |kind| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at, NSEventModifierFlags::empty(),
+            NSProcessInfo::processInfo().systemUptime(), shown.window.windowNumber(), None, 1, 1, 0.0,
+        )
+        .unwrap()
+    };
+    let target = root.hitTest(at).expect("the input root");
+    target.mouseDown(&event(NSEventType::LeftMouseDown));
+    settle(0.1);
+    target.mouseUp(&event(NSEventType::LeftMouseUp));
+    settle(0.2);
+    assert_eq!(
+        MIXED_PRESSES.load(Ordering::SeqCst),
+        1,
+        "a press on the view beside the leaf reaches it"
+    );
+    println!("mount: mixed row press: ok");
+}
+
 /// The benchmark alone, in a process nothing else ran in: as the former
 /// `tests/mount.rs` ran it with `NSH_MOUNT_BENCH_ONLY`.
 pub(super) fn bench_alone() {
@@ -1240,6 +1303,7 @@ pub(super) fn run() {
     deleted_subtree(mtm);
     leaf_order(mtm);
     leaf_keeps_picture(mtm);
+    mixed_press(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);
     }
