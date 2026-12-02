@@ -68,6 +68,14 @@ A new feature, one NSH does not have in any form, is accepted only when all of t
   "unsupported" errors.
 - **Its cost is measured and justified**: dependencies, binary size, build time and start-up time.
 
+**Code, not configuration.** NSH follows convention over configuration and keeps a small, simple API. `nsh.json`
+holds what every app must declare (identity, version, signing, the few packaging choices that have no sensible
+default); it is not a way to reach every option of a platform's manifest or build system. A request for a new
+configuration key that covers one platform feature (an Android `<meta-data>` entry, an extra Info.plist key, a
+Gradle or Xcode setting) is declined: build it in the app's code or a platform extension, or publish an nshm. Every
+key added becomes a format NSH must document, validate and keep compatible on every platform, and a framework that
+grows one per request ends up as large as the Android or Xcode build systems it wraps.
+
 When a proposal fails these points but the feature is still worth sharing, the answer is an nshm, not a smaller
 version in NSH; reviewers point there instead of reviewing the code.
 
