@@ -139,6 +139,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             SelectItem::new("celery", "Celery"),
         ])
     });
+    on_key("f3", move |_| {
+        items.set(vec![
+            SelectItem::new("apple", "Apple"),
+            SelectItem::new("kiwi", "Kiwi").disabled(true),
+        ])
+    });
+    on_key("f4", move |_| {
+        items.set(vec![
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple").disabled(true),
+        ])
+    });
     let follow = props.follow;
     let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
@@ -1489,6 +1501,41 @@ fn the_trigger_names_the_highlighted_row_as_its_active_descendant() {
         app.screen().accessibility_controls("role:combobox"),
         Ok(None)
     );
+}
+
+#[test]
+fn active_descendant_follows_replacement_row_at_same_index() {
+    // Mount Kiwi first (index 0, disabled) and Apple second (index 1, highlighted).
+    let mut app = reading_active_descendants(props(vec![
+        SelectItem::new("kiwi", "Kiwi").disabled(true),
+        SelectItem::new("apple", "Apple"),
+    ]));
+    app.key("tab");
+    app.key("down");
+    app.see_row(">Apple");
+    let apple = app.screen().id("role:option[Apple]").unwrap();
+    app.wait_until("the trigger naming Apple", Duration::from_secs(5), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(apple))
+    })
+    .unwrap();
+    // F3 moves Apple to index 0 (highlighted) and Kiwi to index 1 (disabled).
+    app.key("f3");
+    app.see_row(">Apple");
+    app.wait_until(
+        "the trigger still naming Apple",
+        Duration::from_secs(2),
+        |s| s.active_descendant("role:combobox") == Ok(Some(apple)),
+    )
+    .unwrap();
+    // F4 swaps them back: Kiwi (mounted first!) claims index 0, then Apple
+    // (mounted second!) loses index 0 and must not wipe Kiwi's active_row.
+    app.key("f4");
+    app.see_row(">Kiwi");
+    let kiwi = app.screen().id("role:option[Kiwi]").unwrap();
+    app.wait_until("the trigger naming Kiwi", Duration::from_secs(1), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(kiwi))
+    })
+    .unwrap();
 }
 
 /// The search field, which takes the keyboard focus while it shows, names
