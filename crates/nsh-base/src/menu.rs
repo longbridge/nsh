@@ -1640,6 +1640,13 @@ fn presented(
         .into_element()
 }
 
+/// Whether a menu's sheet let go after a swipe down `distance` points
+/// (at `velocity` points per second downward) closes: past 30% of its
+/// `height`, or thrown, as `Sheet`'s `closeOnSwipe`.
+fn sheet_swiped_away(cancelled: bool, distance: f32, velocity: f32, height: f32) -> bool {
+    !cancelled && distance > 0.0 && (distance >= height * 0.3 || velocity >= 800.0)
+}
+
 /// The menu while it is open: its popup at `at`, or its sheet without one,
 /// with the context its items read. `change` asks to open or close it.
 fn surface(
@@ -1837,14 +1844,32 @@ fn surface(
             path.set(Vec::new());
             open_sub.set(None);
             let Some(at) = &at else {
-                let dismiss = dismiss.clone();
-                let backdrop = overlay()
-                    .inset_0()
-                    .bind_opacity(&motion.fade)
-                    .focusable(false)
-                    .app_class(parts.backdrop_class)
-                    .inline_style(parts.backdrop_style)
-                    .on_press(move || dismiss(OpenChangeReason::BackdropPress));
+                // A swipe down moves the sheet with the finger (never
+                // above where it rests) and fades its backdrop as `Sheet`'s
+                // `closeOnSwipe` does; let go far enough or fast enough,
+                // it closes, else it comes back.
+                let height = animated_value(1.0);
+                let panel_height = stored(Points(1.0));
+                let progress = motion
+                    .drag_y
+                    .div(&height)
+                    .interpolate(&[0.0, 1.0], &[0.0, 1.0]);
+                let dragged_y = progress.mul(&height).sub(&motion.drag_y).add(&motion.y);
+                let dragged_fade = motion
+                    .fade
+                    .sub(&progress)
+                    .interpolate(&[0.0, 1.0], &[0.0, 1.0]);
+                let backdrop = {
+                    let dismiss = dismiss.clone();
+                    overlay()
+                        .inset_0()
+                        .bind_opacity(&dragged_fade)
+                        .focusable(false)
+                        .app_class(parts.backdrop_class)
+                        .inline_style(parts.backdrop_style)
+                        .on_press(move || dismiss(OpenChangeReason::BackdropPress))
+                };
+                let swiped = dismiss.clone();
                 let panel = overlay()
                     .left_0()
                     .right_0()
@@ -1856,8 +1881,35 @@ fn surface(
                     .element_ref(&panel_ref)
                     .app_class(parts.popup_class)
                     .inline_style(parts.popup_style)
-                    .bind_translate_y(&motion.y)
-                    .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
+                    .bind_translate_y(&dragged_y)
+                    .on_layout(move |frame: &Bounds<Points>| {
+                        panel_height.replace(frame.size.height.max(Points(1.0)));
+                        height.set(frame.size.height.0.max(1.0));
+                        motion.laid_out(frame.size);
+                    })
+                    .pan_values(None, Some(&motion.drag_y))
+                    .pan_enabled(move || open.get() && motion.settled.get())
+                    // The items scroll first; at their top a drag down
+                    // moves the sheet, as a system sheet's list hands off.
+                    .pan_scroll_handoff(|| true)
+                    .on_pan_end(move |e: &PanEvent| {
+                        if !open.get_untracked() {
+                            return;
+                        }
+                        let distance = e.value_y.unwrap_or(0.0).max(0.0);
+                        if sheet_swiped_away(
+                            e.cancelled,
+                            distance,
+                            e.velocity_y,
+                            panel_height.get().0,
+                        ) {
+                            swiped(OpenChangeReason::Swipe);
+                        }
+                        // A controlled menu may refuse to close: it comes back.
+                        if open.get_untracked() {
+                            motion.come_in();
+                        }
+                    })
                     .on_cancel(cancel.clone())
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
