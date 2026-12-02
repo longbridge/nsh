@@ -26,9 +26,14 @@
 
 use std::{
     any::Any,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier};
 use nsh_core::{AttributedText, MountBatch, MountItem, NodeId, Points, Size, TextLayout};
 use objc2::rc::Retained;
 use objc2_core_foundation::{
@@ -39,8 +44,9 @@ use objc2_core_graphics::{
     kCGColorSpaceSRGB,
 };
 use objc2_io_surface::{
-    IOSurfaceLockOptions, IOSurfaceRef, kIOSurfaceBytesPerElement, kIOSurfaceBytesPerRow,
-    kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceWidth,
+    IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef, kIOSurfaceBytesPerElement,
+    kIOSurfaceBytesPerRow, kIOSurfaceColorSpace, kIOSurfaceHeight, kIOSurfacePixelFormat,
+    kIOSurfaceWidth,
 };
 use objc2_quartz_core::CALayer;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -129,6 +135,16 @@ pub(crate) struct State {
 /// same view size are skipped so partial color redraws keep their backing
 /// store.
 pub(crate) fn prerender(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
+    let rasters = paint_batch(batch, scale, state);
+    // The texts the batch replaces or deletes let go of their surfaces once
+    // the main thread has applied it: [`POOL`] looks at them when the
+    // batches keep quiet.
+    POOL.batch(now(), collect_after);
+    rasters
+}
+
+/// [`prerender`]'s painting.
+fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters {
     let mut resized: FxHashSet<NodeId> = FxHashSet::default();
     let mut texts: FxHashMap<NodeId, usize> = FxHashMap::default();
     for (i, item) in batch.items.iter().enumerate() {
@@ -375,6 +391,13 @@ fn surface(w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
 /// once nothing shows them: a recycled list cell paints a text of the same
 /// size as the one it showed, and making an IOSurface is a call into the
 /// kernel that costs more than painting a short text into it.
+///
+/// Once no batch came for [`QUIET`], the kept surfaces nothing shows are
+/// made volatile ([`Pool::collect`]): their memory no longer counts as the
+/// app's, which would otherwise keep the texts of a closed window (up to
+/// [`POOL_BYTES`]), and the system may take it back under memory pressure.
+/// Painting into one again makes it non-volatile first; what the system
+/// took back reads as cleared memory, and [`paint_into`] clears it anyway.
 static POOL: Pool = Pool::new();
 
 /// At most this many surfaces of one size are kept to be reused.
@@ -384,7 +407,23 @@ const POOL_PER_SIZE: usize = 64;
 /// least recently used free ones are let go.
 const POOL_BYTES: usize = 64 << 20;
 
-struct Pool(std::sync::Mutex<PoolState>);
+/// How long no batch comes before the pool marks the surfaces nothing shows
+/// volatile: time for the main thread to apply the last batch and for the
+/// window server to let go of what it replaced. Batches that keep coming
+/// (a list scrolling) paint into the surfaces they free again soon, and
+/// marking those in between would cost two calls into the kernel each.
+const QUIET: Duration = Duration::from_secs(1);
+
+struct Pool {
+    state: std::sync::Mutex<PoolState>,
+    /// Whether a kept surface may not be volatile: a collection has
+    /// something to look at.
+    dirty: AtomicBool,
+    /// When the last batch came ([`now`]).
+    last_batch: AtomicU64,
+    /// Whether a collection is due, so that one is at a time.
+    armed: AtomicBool,
+}
 
 #[derive(Default)]
 struct PoolState {
@@ -397,6 +436,8 @@ struct PoolState {
 struct Pooled {
     surface: CFRetained<IOSurfaceRef>,
     used: u64,
+    /// Whether it is volatile ([`Pool::collect`]).
+    volatile: bool,
 }
 
 // SAFETY: IOSurfaces are shared between threads (and processes); the pool
@@ -410,6 +451,17 @@ impl Pooled {
         self.surface.retain_count() == 1 && !self.surface.is_in_use()
     }
 
+    /// Makes it non-volatile to paint into; whether it is.
+    fn keep(&mut self) -> bool {
+        if self.volatile {
+            self.volatile = !purgeable(
+                &self.surface,
+                IOSurfacePurgeabilityState::PurgeableNonVolatile,
+            );
+        }
+        !self.volatile
+    }
+
     fn bytes(&self) -> usize {
         self.surface.bytes_per_row() * self.surface.height()
     }
@@ -417,11 +469,60 @@ impl Pooled {
 
 impl Pool {
     const fn new() -> Self {
-        Self(std::sync::Mutex::new(PoolState {
-            sizes: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
-            bytes: 0,
-            clock: 0,
-        }))
+        Self {
+            state: std::sync::Mutex::new(PoolState {
+                sizes: FxHashMap::with_hasher(rustc_hash::FxBuildHasher),
+                bytes: 0,
+                clock: 0,
+            }),
+            dirty: AtomicBool::new(false),
+            last_batch: AtomicU64::new(0),
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    /// Notes a batch handed over at `now` ([`now`]): once no other comes for
+    /// [`QUIET`], the surfaces nothing shows are marked volatile. `after`
+    /// looks again after a delay ([`collect_after`]).
+    fn batch(&self, now: u64, after: impl FnOnce(Duration)) {
+        self.last_batch.store(now, Ordering::SeqCst);
+        if self.dirty.load(Ordering::SeqCst) && !self.armed.swap(true, Ordering::SeqCst) {
+            after(QUIET);
+        }
+    }
+
+    /// The collection due at `now`: marks the surfaces nothing shows
+    /// volatile if no batch came for [`QUIET`], else waits for the rest of
+    /// it.
+    fn due(&self, now: u64, after: impl FnOnce(Duration)) {
+        // Disarmed first: a batch noted from here on arms a collection of
+        // its own, and one noted before is seen below.
+        self.armed.store(false, Ordering::SeqCst);
+        let quiet =
+            Duration::from_nanos(now.saturating_sub(self.last_batch.load(Ordering::SeqCst)));
+        if quiet >= QUIET {
+            self.collect();
+        } else if !self.armed.swap(true, Ordering::SeqCst) {
+            after(QUIET - quiet);
+        }
+    }
+
+    /// Marks the kept surfaces nothing shows volatile.
+    fn collect(&self) {
+        let Ok(mut pool) = self.state.lock() else {
+            return;
+        };
+        let mut dirty = false;
+        for pooled in pool.sizes.values_mut().flatten() {
+            if !pooled.volatile && pooled.free() {
+                pooled.volatile = purgeable(
+                    &pooled.surface,
+                    IOSurfacePurgeabilityState::PurgeableVolatile,
+                );
+            }
+            dirty |= !pooled.volatile;
+        }
+        self.dirty.store(dirty, Ordering::SeqCst);
     }
 
     /// A surface of `w` × `h` pixels to paint into: a free pooled one, or a
@@ -433,7 +534,7 @@ impl Pool {
     /// text's size is new, so each take makes one: made under the lock,
     /// the threads would wait on each other's and paint in turn.
     fn take(&self, w: usize, h: usize) -> Option<CFRetained<IOSurfaceRef>> {
-        let Ok(mut pool) = self.0.lock() else {
+        let Ok(mut pool) = self.state.lock() else {
             return surface(w, h);
         };
         pool.clock += 1;
@@ -442,13 +543,15 @@ impl Pool {
             .sizes
             .get_mut(&(w, h))
             .and_then(|list| list.iter_mut().find(|p| p.free()))
+            && pooled.keep()
         {
             pooled.used = clock;
+            self.dirty.store(true, Ordering::SeqCst);
             return Some(pooled.surface.clone());
         }
         drop(pool);
         let surface = surface(w, h)?;
-        let Ok(mut pool) = self.0.lock() else {
+        let Ok(mut pool) = self.state.lock() else {
             return Some(surface);
         };
         let list = pool.sizes.entry((w, h)).or_default();
@@ -458,7 +561,9 @@ impl Pool {
         list.push(Pooled {
             surface: surface.clone(),
             used: clock,
+            volatile: false,
         });
+        self.dirty.store(true, Ordering::SeqCst);
         pool.bytes += surface.bytes_per_row() * surface.height();
         let freed = if pool.bytes > POOL_BYTES {
             pool.trim()
@@ -510,6 +615,33 @@ impl PoolState {
     }
 }
 
+/// Sets `surface`'s purgeability; whether it took.
+fn purgeable(surface: &IOSurfaceRef, state: IOSurfacePurgeabilityState) -> bool {
+    let mut old = 0;
+    // SAFETY: `old` is a place for the state it had.
+    unsafe { surface.set_purgeable(state.0, &mut old) == libc::KERN_SUCCESS }
+}
+
+/// Nanoseconds since the pool first looked at the time.
+fn now() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_nanos() as u64
+}
+
+/// Runs [`POOL`]'s due collection after `delay`, on a queue of the
+/// system's: neither the main thread nor the engine's waits for it.
+fn collect_after(delay: Duration) {
+    let when = DispatchTime::NOW.time(delay.as_nanos().try_into().unwrap_or(i64::MAX));
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Utility,
+    ));
+    if let Err(err) = queue.after(when, || POOL.due(now(), collect_after)) {
+        log::warn!("text: cannot schedule the surface pool's collection: {err:?}");
+        // The next batch tries again.
+        POOL.armed.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Shows `raster` in `layer`, the content layer of a text drawn with
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
@@ -530,7 +662,7 @@ pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, sync::Arc};
+    use std::{cell::RefCell, sync::Arc, time::Duration};
 
     use nsh_core::{
         AttributedText, Bounds, Color, MountBatch, MountItem, Point, Points, ResolvedTextStyle,
@@ -543,10 +675,10 @@ mod tests {
         CGBitmapContextGetBytesPerRow, CGBitmapContextGetData, CGBitmapContextGetHeight,
         CGBitmapContextGetWidth, CGContext, CGImageAlphaInfo, CGImageByteOrderInfo,
     };
-    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfaceRef};
+    use objc2_io_surface::{IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, POOL, Rasters, State, prerender};
+    use super::{super::CoreTextEngine, POOL, Pool, QUIET, Rasters, State, prerender};
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -953,5 +1085,115 @@ mod tests {
         // Another size never gets it.
         let other = POOL.take(w + 1, h).unwrap();
         assert!(!std::ptr::eq(&*other, ptr));
+    }
+
+    /// The purgeability `surface` has.
+    fn purgeability(surface: &IOSurfaceRef) -> IOSurfacePurgeabilityState {
+        let mut state = 0;
+        // SAFETY: `state` is a place for the state it has.
+        let read = unsafe {
+            surface.set_purgeable(
+                IOSurfacePurgeabilityState::PurgeableKeepCurrent.0,
+                &mut state,
+            )
+        };
+        assert_eq!(read, libc::KERN_SUCCESS);
+        IOSurfacePurgeabilityState(state)
+    }
+
+    /// Runs `f` with the surface at `ptr` that `pool` keeps.
+    fn with_kept<R>(
+        pool: &Pool,
+        ptr: *const IOSurfaceRef,
+        f: impl FnOnce(&IOSurfaceRef) -> R,
+    ) -> R {
+        let state = pool.state.lock().unwrap();
+        let pooled = state
+            .sizes
+            .values()
+            .flatten()
+            .find(|p| std::ptr::eq(&*p.surface, ptr))
+            .expect("the pool keeps it");
+        f(&pooled.surface)
+    }
+
+    /// Whether the surface at `ptr` that `pool` keeps is volatile (the
+    /// system may also have taken its memory back already: empty).
+    fn volatile(pool: &Pool, ptr: *const IOSurfaceRef) -> bool {
+        with_kept(pool, ptr, purgeability) != IOSurfacePurgeabilityState::PurgeableNonVolatile
+    }
+
+    #[test]
+    fn a_surface_nothing_shows_is_volatile_until_painted_again() {
+        let pool = Pool::new();
+        let (w, h) = (40, 20);
+        let shown = pool.take(w, h).unwrap();
+        let freed = pool.take(w, h).unwrap();
+        let ptr: *const IOSurfaceRef = &*freed;
+        drop(freed);
+        pool.collect();
+        // What nothing shows no longer counts as the app's memory; what a
+        // layer still shows (as `shown`) stays as it is.
+        assert!(volatile(&pool, ptr));
+        assert_eq!(
+            purgeability(&shown),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+        // Taken again, it is the app's to paint into.
+        let again = pool.take(w, h).unwrap();
+        assert!(std::ptr::eq(&*again, ptr));
+        assert_eq!(
+            purgeability(&again),
+            IOSurfacePurgeabilityState::PurgeableNonVolatile
+        );
+    }
+
+    #[test]
+    fn a_surface_the_window_server_still_shows_is_not_volatile() {
+        let pool = Pool::new();
+        let surface = pool.take(40, 21).unwrap();
+        let ptr: *const IOSurfaceRef = &*surface;
+        // As the window server does while it shows a layer's contents
+        // after the layer let go of them.
+        surface.increment_use_count();
+        drop(surface);
+        pool.collect();
+        assert!(!volatile(&pool, ptr));
+        with_kept(&pool, ptr, IOSurfaceRef::decrement_use_count);
+        pool.collect();
+        assert!(volatile(&pool, ptr));
+    }
+
+    #[test]
+    fn a_collection_waits_for_the_batches_to_keep_quiet() {
+        let ms = |ms: u64| ms * 1_000_000;
+        let pool = Pool::new();
+        let mut due = Vec::new();
+        // Nothing kept, nothing to collect.
+        pool.batch(ms(0), |delay| due.push(delay));
+        assert!(due.is_empty());
+        let shown = pool.take(40, 22).unwrap();
+        let ptr: *const IOSurfaceRef = &*shown;
+        pool.batch(ms(0), |delay| due.push(delay));
+        assert_eq!(due, [QUIET]);
+        // One collection at a time.
+        pool.batch(ms(400), |delay| due.push(delay));
+        assert_eq!(due, [QUIET]);
+        drop(shown);
+        // Due 600ms after the last batch: it waits for the rest.
+        pool.due(ms(1000), |delay| due.push(delay));
+        assert_eq!(due, [QUIET, Duration::from_millis(400)]);
+        assert!(!volatile(&pool, ptr));
+        // Quiet long enough: what nothing shows is marked, and the next
+        // batch has nothing to collect.
+        pool.due(ms(1400), |delay| due.push(delay));
+        assert!(volatile(&pool, ptr));
+        pool.batch(ms(2000), |delay| due.push(delay));
+        assert_eq!(due, [QUIET, Duration::from_millis(400)]);
+        // Painted into again, it is to be collected again.
+        let again = pool.take(40, 22).unwrap();
+        assert!(std::ptr::eq(&*again, ptr));
+        pool.batch(ms(2100), |delay| due.push(delay));
+        assert_eq!(due, [QUIET, Duration::from_millis(400), QUIET]);
     }
 }

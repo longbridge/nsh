@@ -316,7 +316,11 @@ before each redirect and cancels one the grant does not allow, reporting it to t
   `contents` when the text draws (`text::show_raster`), while same-layout updates at the same size keep the partial
   recolor path. Whatever a raster cannot know draws in the commit as before: a layer of another size or density, a
   selection, an animated or transitioning color, and every later redraw. A text out of sight when its batch is
-  applied drops its raster.
+  applied drops its raster. The surfaces come from a pool by pixel size (up to 64 MB; making one is a call into the
+  kernel, and a recycled cell paints at the size it had), painted into again once neither a layer nor the window
+  server holds them. Once no batch came for a second, the kept surfaces nothing shows are made volatile, so a closed
+  window's texts stop counting as the app's memory and the system may take it back under pressure; a surface is made
+  non-volatile again before it is painted into.
 - **Frames**: native animations, JS frame requests, scroll glides and transitions run on one display link per surface
   (`NSView::displayLinkWithTarget_selector`) while something animates, which drives every window of the surface, the
   app's own (`Window.open`) too. AppKit fires a view's link only while some of the view's window shows on a screen
