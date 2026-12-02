@@ -580,3 +580,28 @@ fn tab_moves_on_from_a_menu_a_pointer_opened() {
     app.wait_for_gone("One", WAIT).unwrap();
     app.wait_for("Focus: after").unwrap();
 }
+
+/// A menu a pointer opened whose items never took the focus: Tab and
+/// Shift+Tab close it and move the focus on from its trigger as well,
+/// though the focus was not in it.
+#[test]
+fn tab_moves_on_from_a_pointer_opened_menu_the_focus_never_entered() {
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        for (key, lands) in [("tab", "after"), ("shift+tab", "before")] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+            };
+            config.environment.os = os;
+            config.environment.idiom = Idiom::Desktop;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press("id:file").unwrap();
+            app.wait_for("One").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for_gone("One", WAIT).unwrap();
+            app.wait_for(&format!("Focus: {lands}"))
+                .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
+        }
+    }
+}

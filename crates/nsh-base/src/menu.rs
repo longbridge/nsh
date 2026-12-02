@@ -1878,8 +1878,14 @@ fn surface(
         let tabbed = tabbed.clone();
         presence.focus_back_on_close(
             move || open.get(),
-            move || {
+            move |inside| {
+                // A Tab moves the focus on from the trigger wherever the
+                // focus was: in the menu, or outside it in a menu a
+                // pointer opened that the focus never entered.
                 let tab = tabbed.take();
+                if tab.is_none() && !inside {
+                    return;
+                }
                 if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
                     return;
                 }
