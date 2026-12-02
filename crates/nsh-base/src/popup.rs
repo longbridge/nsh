@@ -438,11 +438,13 @@ impl PopupPresence {
     /// trigger) at once, not once the popup is gone: on its way out the
     /// popup takes no keys, as it takes no presses, so a key pressed
     /// during its exit cannot act in it again. `open` is tracked; `back`
-    /// runs as it turns false while the focus is inside.
+    /// runs as it turns false, told whether the focus is inside: a close
+    /// that says where the focus goes next (a menu's Tab) moves it from
+    /// outside as well.
     pub(crate) fn focus_back_on_close(
         self,
         open: impl Fn() -> bool + 'static,
-        back: impl Fn() + 'static,
+        back: impl Fn(bool) + 'static,
     ) {
         let inside = stored(false);
         self.popup.on_focus_in(move || {
@@ -456,8 +458,9 @@ impl PopupPresence {
             let now = open();
             // Not cleared here: the focus watch says when the focus leaves,
             // the popup part's removal on close included.
-            if was.replace(now) && !now && inside.get() {
-                untracked(&back);
+            if was.replace(now) && !now {
+                let inside = inside.get();
+                untracked(|| back(inside));
             }
         });
     }
