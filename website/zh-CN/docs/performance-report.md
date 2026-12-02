@@ -1,6 +1,6 @@
 ---
 title: 性能报告
-description: NSH 应用的实测数据：NSH 基线中的提交与帧开销，与原生 AppKit 窗口对比的启动、内存和体积，macOS 与 Linux 的引擎基准，以及 gallery 在 Linux、macOS、Windows 和 iOS 上逐页的帧率、CPU 和内存，并附复现方法。
+description: NSH 应用的实测数据：NSH 基线中的提交与帧开销，与原生 AppKit 窗口对比的启动、内存和体积，macOS 与 Linux 的引擎基准，gallery 在 Linux、macOS、Windows 和 iOS 上逐页的帧率、CPU 和内存，以及它在 Android 上的帧、启动时间和内存，并附复现方法。
 order: 62.5
 group: tools
 ---
@@ -600,6 +600,107 @@ Web and video 页打开 WebView2 之后约 390–405 MB（网页运行在 WebVie
 Stocks 每秒提交 20 次（每 50 ms 一次行情），每次在引擎线程上耗时 JS 1.5 ms、core 1.4 ms（p95 为 2.2 和 2.0 ms），
 引擎线程的忙碌占比为 4–6%。
 
+## Android（原生 View）
+
+测量设备是 Pixel 10 Pro（Android 17，1080 × 2410）。屏幕最高 120 Hz，画面变化少时系统会降到 60 Hz。gallery 取自
+2026-12-02 的 main（a43442ad3），由 `nsh package --target android` 打成 arm64 的 release 包。Android 上没有
+`nsh test --fps`，所以由 `examples/gallery/tools/android_perf.py` 通过 `adb` 操作 gallery，读取 Android 自己记录的数据：
+帧来自 `dumpsys gfxinfo`，启动时间来自 `am start -W`，内存来自 `dumpsys meminfo`。
+
+### 启动时间、内存和体积
+
+<div class="data-table">
+
+| 项目 | 数值 |
+|---|---|
+| 冷启动到第一帧（`am start -W`，14 次） | 99–114 ms，中位数 103 ms |
+| 刚启动时停在首页的内存（PSS，3 次） | 247–251 MB |
+| 逛完所有页面回到首页的内存（PSS） | 474 MB |
+| APK | 22.3 MB |
+| `libnsh.so`（运行时、QuickJS 和原生模块） | 解压后 45.1 MB，APK 内 20.7 MB |
+
+</div>
+
+刚启动时的 247–251 MB 里，图形内存占 155–159 MB，包括窗口的缓冲区和已绘制内容的 GPU 纹理。其余是 native 堆 51 MB、
+代码 23 MB、Java 堆 10 MB。
+
+### 逐页测量
+
+工具对首页上的每个页面依次做四件事：点开后测 1.5 s（push 动画和最初几帧），静置 3 s，在 2 s 内快速滑动三次，最后返回（1.5 s）。
+每个阶段从 `gfxinfo` 读三个数：
+
+- *卡顿*：Android 判定为迟到的帧所占比例。
+- *丢失 vsync*：错过了 vsync 的帧数。
+- *p90*：帧耗时的第 90 百分位，单位 ms。
+
+表中是同一构建两轮测量的范围。短横表示这个阶段没有画帧：NSH 只在画面有变化时才绘制。
+
+<div class="data-table">
+
+| 页面 | 打开 | 静置 | 滑动 | 返回 |
+|---|---|---|---|---|
+| Styles | 61–80% / 7–10 / 150–450 ms | — | 4–5% / 13–14 / 11–12 ms | 6% / 0 / 9–20 ms |
+| Carousel | 10–15% / 6–7 / 31–32 ms | 3% / 0 / 13–14 ms | 0.3% / 0 / 10 ms | 8–11% / 0–2 / 19–34 ms |
+| Toolbar | 9–10% / 4–5 / 28–31 ms | — | 0.2–0.4% / 0 / 9 ms | 2% / 0 / 9–12 ms |
+| TextView | 6–9% / 3 / 22–26 ms | — | 0.3% / 0 / 8–9 ms | 6–7% / 0 / 11–14 ms |
+| DiffView | 7% / 1 / 26–31 ms | — | — | 3–6% / 0 / 5–6 ms |
+| Editor | 3–7% / 1–2 / 19–30 ms | — | 0% / 0 / 7–8 ms | 6–7% / 0 / 12–16 ms |
+| Animations | 1–2% / 2–3 / 10 ms | 0% / 0 / 10 ms | 6–8% / 7–10 / 25–26 ms | 2–6% / 0 / 15–17 ms |
+| Shader | 0.6–2% / 0–2 / 14–16 ms | 1% / 0 / 15 ms | 2–3% / 1–2 / 15–16 ms | 7% / 0–1 / 17–20 ms |
+| Stocks | 0.5–1% / 0 / 11 ms | 0.5–1% / 0–2 / 13 ms | 0.2% / 0 / 11 ms | 5% / 1 / 13 ms |
+| Canvas | 0.5–2% / 0–2 / 13 ms | 0% / 0 / 9 ms | 0–0.2% / 0–1 / 11 ms | 0–4% / 0 / 11 ms |
+| DataTable | 2–5% / 1–2 / 14–16 ms | 1–10% / 0 / 13–15 ms | 0.3–0.8% / 0 / 10–12 ms | 5% / 0 / 10–15 ms |
+| Photos | 2–3% / 0–1 / 14–22 ms | — | 0–0.3% / 0 / 7–8 ms | 3–8% / 0 / 10–17 ms |
+| Physics | 2–11% / 0–1 / 15–32 ms | — | — | 6% / 0 / 5–6 ms |
+| Collapsing header | 3–13% / 0 / 17–30 ms | — | 0% / 0 / 7 ms | 2–6% / 0 / 7–17 ms |
+| ColorPicker | 2–6% / 1 / 12–28 ms | — | 0.2–0.6% / 0–2 / 9 ms | 2–7% / 0 / 7–11 ms |
+| Scroll | 3% / 1 / 15–31 ms | — | 0–0.5% / 0 / 9 ms | 6% / 0 / 12–14 ms |
+| WebView | 4–5% / 1 / 17–30 ms | 0% / 0 / 8–11 ms | — | 6–7% / 0 / 6–16 ms |
+
+</div>
+
+Physics 和 Collapsing header 打开时各有一次读到 11% 和 13% 的卡顿，另一轮和后来补测的三次都是 2–3%。
+
+其余 53 个页面在两轮中都没有超出下面的范围：
+
+<div class="data-table">
+
+| 阶段 | 卡顿 | 丢失 vsync | p90 |
+|---|---|---|---|
+| 打开 | ≤ 5% | ≤ 2 | ≤ 21 ms |
+| 静置 | ≤ 1% | ≤ 1 | ≤ 12 ms |
+| 滑动 | ≤ 1.2% | 0 | ≤ 10 ms |
+| 返回 | ≤ 15% | ≤ 1 | ≤ 22 ms |
+
+</div>
+
+静置一行没有算 System：它的定时器 3 s 里只画 3–4 帧，其中 2 帧迟到。
+
+多数页面返回时有 5–7% 的卡顿，来自 pop 动画最开始的几帧。Video 返回时最高，为 13–15%。"Keyboard" 和 "Standard APIs"
+不在手机的首页上。
+
+和 2026-11-27（c3978afe4）相比，变化的页面如下：
+
+<div class="data-table">
+
+| 页面 | 阶段 | 2026-11-27 | 2026-12-02 | 期间的修复 |
+|---|---|---|---|---|
+| Shader | 打开 | 52% / 44 / 53 ms | 0.6–2% / 0–2 / 14–16 ms | 只渲染看得见的 shader 视图（#3472），回读帧按整行复制（#3471） |
+| Shader | 静置 | 55% / 87 / 38 ms | 1% / 0 / 15 ms | |
+| Shader | 滑动 | 79% / 64 / 42 ms | 2–3% / 1–2 / 15–16 ms | |
+| Styles | 打开 | 100% / 7 / 1050 ms | 61–80% / 7–10 / 150–450 ms | 减少离屏图层（#3482、#3489、#3597） |
+| Styles | 滑动 | 85% / 24 / 117 ms | 4–5% / 13–14 / 11–12 ms | |
+| Styles | 返回 | 67% / 0 / 900 ms | 6% / 0 / 9–20 ms | |
+| Animations | 滑动 | 12% / 44 / 42 ms | 6–8% / 7–10 / 25–26 ms | 看不见的视图保持动画外观（#3508） |
+
+</div>
+
+除去多次测量之间的波动，没有页面比 2026-11-27 慢。Carousel 打开时的卡顿在 2026-11-27 读到 10%，现在是 10–15%。
+在同一台手机上把 2026-11-27 的 APK 和现在的 APK 交替安装、各测三次，两者读数相同（卡顿 13–15%，丢失 vsync 4–6，
+p90 27–31 ms）。
+
+Styles 打开仍是最慢的阶段，最慢的一帧要 320–500 ms。这一帧里 UI 线程不到 20 ms，渲染线程约 160 ms。
+
 ## 测量应用
 
 用同样的方式测量一个应用，在 `--target linux`、`macos`、`windows` 或 `ios` 上带上 `--fps` 和 `-v` 运行它的测试或步骤：
@@ -608,5 +709,15 @@ Stocks 每秒提交 20 次（每 50 ms 一次行情），每次在引擎线程�
 cargo build --release -p nsh-cli
 python3 examples/gallery/tools/perf.py --target macos --only Stocks,Canvas   # gallery，逐页测量
 echo 'await app.wait(5000)' | nsh -v test App.tsx --target linux --fps        # 任意应用
+```
+
+在 Android 上，安装 release APK，连上设备后运行 `android_perf.py`：
+
+```sh
+nsh package examples/gallery --target android --abi arm64-v8a -o out
+adb install -r out/Gallery.apk
+python3 examples/gallery/tools/android_perf.py --startup 7 --memory --out main.json   # 所有页面
+python3 examples/gallery/tools/android_perf.py --only Styles,Carousel --out new.json
+python3 examples/gallery/tools/android_perf.py --report main.json new.json            # 对比两次测量
 ```
 
