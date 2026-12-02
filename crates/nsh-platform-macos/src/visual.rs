@@ -1,6 +1,7 @@
 //! Effects beyond classic view styles, as Core Animation layers of a view:
 //! layered and inset box shadows, gradient backgrounds, outlines, a
-//! brightness color matrix, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
+//! brightness veil below 1 and color matrix above 1, `mixBlendMode` and a
+//! backdrop (an `NSVisualEffectView`
 //! blurring what the window shows behind the view: Core Animation's
 //! `backgroundFilters` do nothing in AppKit windows): its material from
 //! `macos={{ backdrop }}`, or core's popover material; or, for
@@ -59,8 +60,9 @@ const SHADOW_Z: CGFloat = -2048.0;
 const GRADIENT_Z: CGFloat = -1024.0 + 0.25;
 /// Inset shadows sit above backgrounds, below borders.
 const INSET_Z: CGFloat = -1024.0 + 0.5;
-/// Outlines are above everything.
+/// Outlines and the brightness veil are above everything.
 const OUTLINE_Z: CGFloat = 2048.0;
+const VEIL_Z: CGFloat = 2049.0;
 
 /// `mixBlendMode` as a Core Animation compositing filter name: `None` for
 /// `normal`, which clears any filter.
@@ -110,7 +112,9 @@ pub(crate) struct Visual {
     insets: Option<(Retained<CALayer>, Vec<Retained<CAShapeLayer>>)>,
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
-    /// The `brightness()` the layer's filter last drew; `None` at 1.
+    /// The black veil `brightness()` below 1 draws.
+    veil: Option<Retained<CALayer>>,
+    /// The `brightness()` the layer's filter last drew; `None` at or below 1.
     brightness: Option<f32>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
@@ -561,6 +565,7 @@ impl Visual {
             insets,
             gradients,
             outline,
+            veil,
             brightness,
             backdrop,
             mask_image,
@@ -570,6 +575,7 @@ impl Visual {
             && insets.is_none()
             && gradients.is_empty()
             && outline.is_none()
+            && veil.is_none()
             && brightness.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
@@ -636,12 +642,15 @@ impl Visual {
         });
         // AppKit applies a layer's Core Image filters only when its view
         // asks it to; a view that never had brightness keeps the default.
-        if brightness != 1.0 && self.brightness.is_none() {
+        // Below 1 the veil is exact and drawn by in-process pictures too,
+        // which ignore the filter.
+        let had_brightness = self.brightness.is_some();
+        if brightness > 1.0 && !had_brightness {
             view.ns().setLayerUsesCoreImageFilters(true);
         }
-        let had_brightness = self.brightness.is_some();
         self.set_brightness(layer, brightness);
-        if brightness == 1.0 && had_brightness {
+        self.set_veil(layer, brightness, local, radii);
+        if brightness <= 1.0 && had_brightness {
             view.ns().setLayerUsesCoreImageFilters(false);
         }
         let blur = effects.map_or(0.0, |e| {
@@ -996,12 +1005,13 @@ impl Visual {
         });
     }
 
-    /// `brightness()` as CSS multiplies it: a Core Image color matrix on the
-    /// view's layer scales each color channel by `brightness` and leaves alpha
-    /// alone. Black stays black at any factor, unlike a veil, which lifts it
-    /// to grey above 1 and lowers contrast.
+    /// `brightness()` above 1 as CSS multiplies it: a Core Image color matrix
+    /// on the view's layer scales each color channel by `brightness` and
+    /// leaves alpha alone. Black stays black at any factor, unlike a veil,
+    /// which lifts it to grey above 1 and lowers contrast. At or below 1 this
+    /// removes the filter; below 1 [`Self::set_veil`] draws instead.
     fn set_brightness(&mut self, layer: &CALayer, brightness: f32) {
-        if brightness == 1.0 {
+        if brightness <= 1.0 {
             if self.brightness.take().is_some() {
                 // SAFETY: clearing the Core Image filters this set.
                 unsafe { layer.setFilters(None) };
@@ -1019,6 +1029,29 @@ impl Visual {
         // SAFETY: the array holds the Core Image filter the layer draws with.
         unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&[filter]))) };
         self.brightness = Some(brightness);
+    }
+
+    /// `brightness()` below 1: a black veil over the view (exact for opaque
+    /// content). Brighter values use the color matrix.
+    fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
+        if brightness >= 1.0 {
+            if let Some(v) = self.veil.take() {
+                v.removeFromSuperlayer();
+            }
+            return;
+        }
+        let v = self.veil.get_or_insert_with(|| {
+            let v = CALayer::new();
+            v.setZPosition(VEIL_Z);
+            v.setBackgroundColor(cg_color(Color::BLACK).as_deref());
+            layer.addSublayer(&v);
+            v
+        });
+        v.setFrame(local);
+        v.setOpacity((1.0 - brightness.max(0.0)).min(1.0));
+        let mask = mask_layer(v);
+        mask.setFrame(local);
+        mask.setPath(Some(&rounded(local, radii)));
     }
 
     /// The `CIColorMatrix` scaling RGB by `brightness` (`CIColorControls`
@@ -1505,6 +1538,12 @@ mod tests {
 
     use super::*;
 
+    /// How many sublayers `layer` has.
+    fn sublayer_count(layer: &CALayer) -> usize {
+        // SAFETY: reading the layer's sublayers, which this test owns.
+        unsafe { layer.sublayers() }.map_or(0, |s| s.count())
+    }
+
     /// A glass keeps the box's size, except while the box's frame animates:
     /// then it takes the largest size of the animation at once and keeps it
     /// until the last frame.
@@ -1575,10 +1614,9 @@ mod tests {
         );
     }
 
-    /// `brightness()` is a Core Image color matrix: every RGB channel is
-    /// scaled, alpha is untouched (so black stays black), and exactly 1
-    /// leaves no filter. A view crossing 1 replaces the filter or removes
-    /// it. The layer carries it without a window.
+    /// `brightness()` above 1 is a Core Image color matrix: every RGB channel
+    /// is scaled, alpha is untouched (so black stays black), and exactly 1
+    /// leaves no filter. The layer carries it without a window.
     #[test]
     fn brightness_is_a_core_image_color_matrix() {
         let layer = CALayer::new();
@@ -1621,14 +1659,6 @@ mod tests {
             ]
         };
 
-        visual.set_brightness(&layer, 0.5);
-        assert_eq!(matrix(&layer), scaled(0.5));
-        assert_eq!(visual.brightness, Some(0.5));
-
-        visual.set_brightness(&layer, 1.0);
-        assert!(layer.filters().is_none(), "exactly 1 leaves no filter");
-        assert_eq!(visual.brightness, None);
-
         visual.set_brightness(&layer, 2.0);
         assert_eq!(matrix(&layer), scaled(2.0));
         assert_eq!(visual.brightness, Some(2.0));
@@ -1639,11 +1669,84 @@ mod tests {
         assert_eq!(output(0.0), 0.0, "black stays black");
         assert_eq!(output(0.5), 1.0, "50% grey clips to white");
 
-        // Across 1 again: the filter is replaced, then removed.
-        visual.set_brightness(&layer, 0.75);
-        assert_eq!(matrix(&layer), scaled(0.75));
+        // Above 1 the filter is replaced, then exactly 1 removes it.
+        visual.set_brightness(&layer, 1.5);
+        assert_eq!(matrix(&layer), scaled(1.5));
         visual.set_brightness(&layer, 1.0);
-        assert!(layer.filters().is_none());
+        assert!(layer.filters().is_none(), "exactly 1 leaves no filter");
+        assert_eq!(visual.brightness, None);
+    }
+
+    /// `brightness()` below 1 is the black sublayer veil main drew: opacity
+    /// `1 - brightness`, and no Core Image filter.
+    #[test]
+    fn brightness_below_one_is_the_veil() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+
+        visual.set_veil(&layer, 0.5, local, radii);
+        let veil = visual.veil.as_ref().expect("a veil");
+        assert_eq!(veil.opacity(), 0.5);
+        assert_eq!(veil.frame(), local);
+        assert!(veil.superlayer().is_some());
+        assert!(layer.filters().is_none(), "no filter below 1");
+        assert_eq!(sublayer_count(&layer), 1);
+
+        visual.set_veil(&layer, 1.0, local, radii);
+        assert!(visual.veil.is_none());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+    }
+
+    /// Crossing 1 in either direction removes the other mechanism: below 1
+    /// only the veil, above 1 only the filter, at exactly 1 neither.
+    #[test]
+    fn brightness_crossings_keep_one_mechanism() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+        let draw = |visual: &mut Visual, brightness: f32| {
+            visual.set_brightness(&layer, brightness);
+            visual.set_veil(&layer, brightness, local, radii);
+        };
+        let veil = |visual: &Visual| visual.veil.as_ref().map(|v| v.opacity());
+        let has_filter = || layer.filters().is_some();
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+
+        draw(&mut visual, 0.5);
+        assert_eq!(veil(&visual), Some(0.5));
+        assert!(!has_filter());
+
+        draw(&mut visual, 2.0);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+
+        draw(&mut visual, 1.0);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
     }
 
     /// `macos={{ backdrop }}` wins over glass and the blur; glass wins over
