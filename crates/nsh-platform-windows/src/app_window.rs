@@ -62,7 +62,7 @@ use crate::{
     compose::Composition,
     input::KeyEvent,
     surface::Surface,
-    view::{Hosted, NshView},
+    view::{Hosted, InvalidateTarget, NshView},
 };
 
 /// The timer that shows a window whose first frame did not come in time.
@@ -457,7 +457,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         invalid: Cell::new(false),
         painting: Cell::new(false),
         pending_release: Cell::new(false),
-        damage: Default::default(),
+        damage: crate::surface::Damage::new_full(id),
         positioned: Cell::new(false),
         reported: Cell::new(None),
         show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -466,13 +466,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         state: Cell::new(None),
     });
     let weak = Rc::downgrade(&window);
-    view.set_invalidate(Rc::new(move |view, rect| {
+    view.set_invalidate(Rc::new(move |target| {
         if let Some(window) = weak.upgrade() {
-            match rect {
-                Some(rect) => window.damage.view_rect(view, rect),
-                None => window.damage.view(view),
+            match target {
+                InvalidateTarget::All => invalidate(&window),
+                InvalidateTarget::View(view) => invalidate_view(&window, view),
+                InvalidateTarget::ViewRect(view, rect) => invalidate_view_rect(&window, view, rect),
+                InvalidateTarget::DetachedRect(rect) => invalidate_detached_rect(&window, rect),
             }
-            request_paint(&window);
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
@@ -662,6 +663,25 @@ fn main_title(surface: &Surface) -> String {
 /// asked before it is).
 fn invalidate(window: &AppWindow) {
     window.damage.whole();
+    request_paint(window);
+}
+
+/// Asks for `view` and its subtree in `window` to be drawn again.
+fn invalidate_view(window: &AppWindow, view: &NshView) {
+    window.damage.view(view);
+    request_paint(window);
+}
+
+/// Asks for `rect` of `view` in `window` to be drawn again.
+fn invalidate_view_rect(window: &AppWindow, view: &NshView, rect: Bounds<Points>) {
+    window.damage.view_rect(view, rect);
+    request_paint(window);
+}
+
+/// Records the previously painted rectangle of a detached subtree in `window`
+/// and schedules a repaint.
+fn invalidate_detached_rect(window: &AppWindow, rect: crate::view::WindowRect) {
+    window.damage.invalidate_detached_rect(rect);
     request_paint(window);
 }
 
@@ -1447,7 +1467,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1503,7 +1523,7 @@ mod tests {
 
         let make_window = |surface: &Rc<Surface>, id: NodeId| -> (HWND, NshView) {
             let view = NshView::new(id, ViewKind::Modal);
-            view.set_invalidate(Rc::new(|_, _| {}));
+            view.set_invalidate(Rc::new(|_| {}));
             let attributes = WindowAttributes::default();
             let hwnd = crate::window::create_app_window(
                 surface,
@@ -1532,7 +1552,7 @@ mod tests {
                 invalid: Cell::new(false),
                 painting: Cell::new(false),
                 pending_release: Cell::new(false),
-                damage: Default::default(),
+                damage: crate::surface::Damage::new_full(id),
                 positioned: Cell::new(true),
                 reported: Cell::new(None),
                 show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1755,7 +1775,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1810,7 +1830,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -2675,7 +2695,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Opened),

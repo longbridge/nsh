@@ -29,7 +29,7 @@ impl Views {
         self.0.borrow_mut().insert(id, view);
     }
 
-    fn remove(&self, id: NodeId) -> Option<NshView> {
+    pub(crate) fn remove(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow_mut().remove(&id)
     }
 
