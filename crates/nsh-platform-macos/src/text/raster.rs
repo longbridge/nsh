@@ -646,6 +646,14 @@ fn collect_after(delay: Duration) {
 /// nothing the raster leaves out; whether it could (the layer's size and
 /// density are those it was painted for).
 pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
+    // Local bench (#2066, `NSH_PROTO_NORASTER`): drawn by the layer in the
+    // commit instead.
+    thread_local! {
+        static NORASTER: bool = std::env::var_os("NSH_PROTO_NORASTER").is_some();
+    }
+    if NORASTER.with(|n| *n) {
+        return false;
+    }
     if layer.bounds().size != raster.size || layer.contentsScale() != raster.scale {
         return false;
     }
@@ -655,6 +663,25 @@ pub(super) fn show(layer: &CALayer, raster: &Raster) -> bool {
     let Some(object) = (unsafe { Retained::retain(ptr) }) else {
         return false;
     };
+    // Local bench (#2066, `NSH_PROTO_NOTEXT`): what the text pictures
+    // cost Core Animation's commit, with none shown.
+    thread_local! {
+        static NOTEXT: bool = std::env::var_os("NSH_PROTO_NOTEXT").is_some();
+    }
+    if NOTEXT.with(|n| *n) {
+        return true;
+    }
+    // Local bench (#2066, `NSH_PROTO_SAMESURF`): every text shows the first
+    // one's surface, stretched (wrong pictures): whether the commit pays
+    // per distinct surface or per layer with contents.
+    thread_local! {
+        static SAME: Option<std::cell::RefCell<Option<Retained<objc2::runtime::AnyObject>>>> =
+            std::env::var_os("NSH_PROTO_SAMESURF").map(|_| Default::default());
+    }
+    let object = SAME.with(|s| match s {
+        Some(cell) => cell.borrow_mut().get_or_insert(object).clone(),
+        None => object,
+    });
     // SAFETY: an IOSurface is a valid `contents` object.
     unsafe { layer.setContents(Some(&object)) };
     true

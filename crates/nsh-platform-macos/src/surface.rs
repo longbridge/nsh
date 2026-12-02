@@ -840,7 +840,8 @@ impl Surface {
             && e.elapsed().as_secs_f64() > 0.002
             && std::env::var_os("NSH_BENCH_MOUNT").is_some()
         {
-            log::info!(target: "nsh::bench", "drain ca_commit {:.2}", e.elapsed().as_secs_f64() * 1000.0);
+            let (n, d) = crate::view::DRAWS.with(|c| c.replace((0, 0.0)));
+            log::info!(target: "nsh::bench", "drain ca_commit {:.2} draws {n}/{d:.2}", e.elapsed().as_secs_f64() * 1000.0);
         }
         if let (Some(monitor), Some(start)) = (monitor, start) {
             // Core Animation's commit (drawing what changed) included.

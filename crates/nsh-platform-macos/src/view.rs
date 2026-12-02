@@ -505,6 +505,10 @@ pub(crate) struct Ivars {
     /// Prototype (#2066): whether it has its backing layer
     /// ([`NshView::new_lazy`]).
     backed: Cell<bool>,
+    /// Prototype (#2066, `NSH_PROTO_FLAT`): a layer node with nothing to
+    /// draw whose box is left out of the layer tree: its one leaf's layer
+    /// is in its nearest host's, offset by its origin.
+    flat: Cell<bool>,
     /// Its children in their order, once a cell leaf went into it: its
     /// layer's sublayers do not keep it among child views, which AppKit
     /// restacks (none until then, as for most views).
@@ -524,6 +528,7 @@ define_class!(
     unsafe impl CALayerDelegate for Drawer {
         #[unsafe(method(drawLayer:inContext:))]
         fn draw_layer(&self, layer: &CALayer, cx: &CGContext) {
+            let _timer = DrawTimer(std::time::Instant::now());
             let Some(view) = self.ivars().load() else {
                 return;
             };
@@ -2074,6 +2079,24 @@ pub(crate) fn box_props(props: &nsh_core::ViewProps) -> bool {
     }
 }
 
+/// Local bench (#2066): adds a `drawLayer:inContext:` to [`DRAWS`].
+pub(crate) struct DrawTimer(pub std::time::Instant);
+
+impl Drop for DrawTimer {
+    fn drop(&mut self) {
+        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
+        DRAWS.with(|d| {
+            let (n, t) = d.get();
+            d.set((n + 1, t + ms));
+        });
+    }
+}
+
+thread_local! {
+    /// Local bench (#2066): layer draws since last read, and their ms.
+    pub(crate) static DRAWS: Cell<(usize, f64)> = const { Cell::new((0, 0.0)) };
+}
+
 thread_local! {
     /// Local bench (#2066): create sub-phase totals in ms: alloc+init, setup
     /// (backing layer), access, kind create.
@@ -2194,6 +2217,7 @@ impl NshView {
             cell_box: RefCell::new(None),
             kids_order: RefCell::new(Vec::new()),
             backed: Cell::new(!lazy),
+            flat: Cell::new(false),
         });
         // SAFETY: NSView's designated initializer.
         let t = std::time::Instant::now();
@@ -2747,6 +2771,16 @@ impl NshView {
     /// is no longer a leaf.
     fn unleaf_content_layer(&self) {
         self.ensure_backed();
+        if self.ivars().flat.replace(false)
+            && let Some(b) = self.ivars().cell_box.borrow().clone()
+        {
+            for leaf in self.leaf_children() {
+                if let Some(l) = leaf.shown_layer() {
+                    b.addSublayer(&l);
+                }
+                leaf.set_layer_geometry();
+            }
+        }
         if let Some(b) = self.ivars().cell_box.borrow().clone() {
             // Back in its own view's layer, at its origin, still holding
             // its leaves; its view's layer draws its decoration again.
@@ -3192,11 +3226,20 @@ impl NshView {
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
     fn layer_origin(&self) -> NSPoint {
-        if self.ivars().layer_shifted.get() {
+        let o = if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
             self.ns().frame().origin
+        };
+        // Prototype (#2066): in a flat layer node's place, offset by it.
+        if self.is_leaf_layer()
+            && let Some(p) = self.parent_view()
+            && p.ivars().flat.get()
+        {
+            let po = p.layer_origin();
+            return NSPoint::new(o.x + po.x, o.y + po.y);
         }
+        o
     }
 
     /// Updates its content layers when the view's box changed size.
@@ -3316,6 +3359,11 @@ impl NshView {
         }
         if rescaled {
             self.sharpen();
+        }
+        if self.ivars().flat.get() {
+            for leaf in self.leaf_children() {
+                leaf.set_layer_geometry();
+            }
         }
     }
 
@@ -3497,7 +3545,13 @@ impl NshView {
         let Some(parent_layer) = parent.leaf_host_layer() else {
             return self.insert_view(parent, before);
         };
-        let layer = self.leaf_content_layer();
+        let mut layer = self.leaf_content_layer();
+        if let Some(inner) = self.flat_inner() {
+            // Prototype (#2066): its box stays out of the tree.
+            self.ivars().flat.set(true);
+            inner.removeFromSuperlayer();
+            layer = inner;
+        }
         // Among its siblings' views and layers, not behind the parent's
         // decoration as in its own view's layer.
         layer.setZPosition(0.0);
@@ -3554,6 +3608,43 @@ impl NshView {
         if parent.ns().window().is_some() {
             self.rescale();
         }
+        if self.ivars().flat.get() {
+            for leaf in self.leaf_children() {
+                leaf.set_layer_geometry();
+            }
+        }
+    }
+
+    /// Prototype (#2066, `NSH_PROTO_FLAT`): the layer of its one leaf when
+    /// it is a layer node whose box draws nothing (no background, border,
+    /// radius, transform or opacity), which then goes in its parent's host
+    /// in place of its box. Its clip is dropped: the bench's leaves lie
+    /// within it.
+    fn flat_inner(&self) -> Option<Retained<CALayer>> {
+        thread_local! {
+            static FLAT: bool = std::env::var_os("NSH_PROTO_FLAT").is_some();
+        }
+        if !FLAT.with(|f| *f) || self.kind() != ViewKind::View {
+            return None;
+        }
+        let b = self.ivars().cell_box.borrow().clone()?;
+        let s = self.state();
+        let plain = s.background().is_transparent()
+            && !s.borders().is_visible()
+            && crate::decor::shared(&s.style.radii()).is_some_and(|r| r <= 0.0)
+            && s.opacity() >= 1.0
+            && s.transform().is_none()
+            && !s.style.hidden;
+        drop(s);
+        if !plain {
+            return None;
+        }
+        let leaves = self.leaf_children();
+        let [leaf] = leaves.as_slice() else {
+            return None;
+        };
+        let l = leaf.shown_layer()?;
+        (l.superlayer().as_deref() == Some(&*b)).then_some(l)
     }
 
     /// Makes this cell leaf a child view of its row, in its place among its
