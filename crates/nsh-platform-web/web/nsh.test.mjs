@@ -5236,14 +5236,14 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     const el = { _animation: {}, querySelectorAll: () => [], insertBefore: (frag) => { inserted = frag; }, addEventListener() {} };
     // One run, five links (`[node, events, stop, href?]`): to a page, to
     // nowhere, to an app's own route, watched for a hint only, and to a path.
-    const text = "the guide this MU hint quote";
+    const text = "the guide this 42 hint about";
     const parts = [[0, 9, 0], [10, 14, 1], [15, 17, 2], [18, 22, 3], [23, 28, 4]];
     player.replaceRuns(el, 0, 0, [[0, 0, text, 0, 0, parts]], [null], null, [
       [10, ["onPressIn", "onPress"], 1, "https://example.com/guide"],
       [11, ["onPress"], 1],
-      [12, ["onPress"], 1, "lbt:stock/ST/US/MU"],
+      [12, ["onPress"], 1, "app:item/42"],
       [13, ["onMouseEnter", "onMouseLeave"], 0, "https://example.com/hint"],
-      [14, ["onPress"], 1, "/zh-CN/quote/MU.US"],
+      [14, ["onPress"], 1, "/docs/about"],
     ]);
     const [run] = inserted.childNodes;
     assert.equal(run.textContent, text, "the run's characters, in their order");
@@ -5252,11 +5252,11 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     assert.deepEqual(drawn, [
       ["a", "the guide", "https://example.com/guide", true, 10],
       ["span", "this", null, true, 11],
-      ["span", "MU", null, true, 12],
+      ["span", "42", null, true, 12],
       // No presses: no link of the browser's, whatever its `href`.
       ["span", "hint", null, false, 13],
       // A path of the app's, under the site's base as a `Link`'s.
-      ["a", "quote", "https://site.test/zh-CN/quote/MU.US", true, 14],
+      ["a", "about", "https://site.test/docs/about", true, 14],
     ]);
     // A drag selects its characters.
     for (const a of links.filter((l) => l.localName === "a")) assert.equal(a.draggable, false);
@@ -5448,21 +5448,21 @@ test("a link of text is an a for web pages, paths of the site, mail and phone", 
     assert.equal(address("http://example.com/"), "http://example.com/");
     assert.equal(address(" https://example.com/b "), "https://example.com/b", "as the browser reads an href");
     assert.equal(address("//cdn.test/x"), "https://cdn.test/x");
-    assert.equal(address("/zh-CN/quote/MU.US"), "https://site.test/zh-CN/quote/MU.US");
+    assert.equal(address("/docs/about"), "https://site.test/docs/about");
     assert.equal(address("notes/1"), "https://site.test/app/notes/1");
     assert.equal(address("mailto:me@example.com"), "mailto:me@example.com");
-    assert.equal(address("tel:+85212345678"), "tel:+85212345678");
+    assert.equal(address("tel:+15550100"), "tel:+15550100");
     // A heading of the text's own document, the app's own routes, scripts
     // and data: spans, the app's to route.
-    for (const href of ["#notes", "lbt:stock/ST/US/MU", "myapp://open", "javascript:alert(1)", "JavaScript:alert(1)",
+    for (const href of ["#notes", "app:item/42", "myapp://open", "javascript:alert(1)", "JavaScript:alert(1)",
       "data:text/html,x", "file:///etc/hosts", undefined, null]) {
       assert.equal(address(href), null, String(href));
     }
     // Without a site base the page's own base resolves it, and the `href`
     // is kept as written, as a `Link`'s.
     player.siteBase = null;
-    assert.equal(address("/zh-CN/quote/MU.US"), "/zh-CN/quote/MU.US");
-    assert.equal(address("lbt:stock/ST/US/MU"), null);
+    assert.equal(address("/docs/about"), "/docs/about");
+    assert.equal(address("app:item/42"), null);
   } finally {
     globalThis.document = savedDocument;
   }
