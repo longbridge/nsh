@@ -2979,13 +2979,13 @@ import { keymap } from "nsh";
 
 keymap.load([
   { bindings: { "mod+k": "workspace::Search" } },
-  { context: "Editor", bindings: { f2: "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
 ]);
 keymap.onAction("workspace::Search", () => openSearch());
 keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // 改绑
-keymap.bind("f2", null, { context: "Editor" }); // 解绑
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // 解绑
 ```
 
 | TS | Rust（`nsh_core::actions`） |
@@ -2995,6 +2995,7 @@ keymap.bind("f2", null, { context: "Editor" }); // 解绑
 | `keymap.onAction(name, handler)` | —（组件上的处理器随组件迁移一起提供） |
 
 - **按平台的默认表。** keymap 先装入当前平台的表（macOS、Windows、Linux；iOS 跟 macOS，Android 跟 Linux，浏览器跟它所在的系统）。例如重做在 macOS 是 `cmd+shift+z`，Windows 是 `ctrl+y`，Linux 是 `ctrl+shift+z`。Rust 用 `ActionKeymap::defaults(os, apple_keyboard)` 取得。
+- **内置上下文。** 默认表覆盖所有内置组件：`Editor`（及 `Editor && completing`）、`TextField`、`RichEditor`、`Slider`、`NumberInput`、`TimeField`、`Tabs`、`Select`、`Combobox`、`Listbox`、`Tree`、`DataTable`、`Calendar`、`EmojiPicker`、`Menu`、`MenuBar`、`CommandPalette`，以及 `Dialog`、`Popover`、`Sheet`、`Tooltip`（Escape 对应 `overlay::Dismiss`，可按上下文解绑）。各平台遵循自己的习惯：macOS 用 Command 与方向键组合（`cmd+left` 到行首，`ctrl+cmd+e` 重命名），不用功能键；Windows 和 Linux 用 `home`、`ctrl+home`、`f2`、`f12`。
 - **覆盖。** 表按顺序加载。后加载的、同一上下文里的同一按键会改绑它；值为 `null` 表示解绑。
 - **上下文。** 每节的 `context` 是一个谓词，从焦点元素开始向外逐个匹配它和祖先的 key context：名字（`Editor`）、`!`、`&&`、`||`、`key == value`、`key != value` 和括号。最内层有该按键绑定的上下文说了算，解绑也一样；没有 `context` 的绑定属于根，最后匹配。
 - **参数。** Action 可以写名字，也可以写 `[name, args]`；处理器收到 `{ action, args, keystroke }`。

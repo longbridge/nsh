@@ -698,7 +698,7 @@ export interface Keymap {
   bind(keystroke: string, action: string | null, options?: { context?: string }): void;
   /** Loads a keymap table (an array, or its JSON text) over the platform's
    * defaults and the tables loaded before: `[{ context?: "Editor",
-   * bindings: { "f2": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1
+   * bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1
    * }], "mod+shift+z": null } }]`. The same keystroke in the same context
    * rebinds it, `null` unbinds it. Throws on an invalid table, keeping none of it. */
   load(table: string | KeymapSection[]): void;

@@ -3138,13 +3138,13 @@ import { keymap } from "nsh";
 
 keymap.load([
   { bindings: { "mod+k": "workspace::Search" } },
-  { context: "Editor", bindings: { f2: "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
 ]);
 keymap.onAction("workspace::Search", () => openSearch());
 keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
 
 keymap.bind("mod+p", "workspace::Search");  // rebind
-keymap.bind("f2", null, { context: "Editor" }); // unbind
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
 ```
 
 | TS | Rust (`nsh_core::actions`) |
@@ -3154,6 +3154,7 @@ keymap.bind("f2", null, { context: "Editor" }); // unbind
 | `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
 
 - **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust.
+- **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
 - **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
 - **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
 - **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.

@@ -21,7 +21,7 @@
 //! [
 //!   { "bindings": { "mod+k": "workspace::OpenSearch" } },
 //!   { "context": "Editor", "bindings": {
-//!       "f2": "editor::Rename",
+//!       "ctrl+cmd+e": "editor::Rename",
 //!       "mod+]": ["editor::Indent", { "levels": 1 }],
 //!       "mod+shift+z": null
 //!   } }
@@ -545,24 +545,112 @@ mod tests {
             resolved(&win, "ctrl+y", Os::Windows, &editor).as_deref(),
             Some("editor::Redo")
         );
-        assert_eq!(resolved(&win, "ctrl+shift+z", Os::Windows, &editor), None);
+        // Windows also keeps ctrl+shift+z, as its own editors do.
+        assert_eq!(
+            resolved(&win, "ctrl+shift+z", Os::Windows, &editor).as_deref(),
+            Some("editor::Redo")
+        );
         assert_eq!(
             resolved(&linux, "ctrl+shift+z", Os::Linux, &editor).as_deref(),
             Some("editor::Redo")
         );
         assert_eq!(resolved(&linux, "ctrl+y", Os::Linux, &editor), None);
-        // Shared defaults are on every platform.
-        for (keymap, os) in [(&mac, Os::MacOs), (&win, Os::Windows), (&linux, Os::Linux)] {
+        // Rename follows each platform: F2 on Windows and Linux, Xcode's
+        // ctrl+cmd+e on macOS, which has no F2 convention.
+        for (keymap, os) in [(&win, Os::Windows), (&linux, Os::Linux)] {
             assert_eq!(
                 resolved(keymap, "f2", os, &editor).as_deref(),
                 Some("editor::Rename")
             );
         }
+        assert_eq!(resolved(&mac, "f2", Os::MacOs, &editor), None);
+        assert_eq!(
+            resolved(&mac, "ctrl+cmd+e", Os::MacOs, &editor).as_deref(),
+            Some("editor::Rename")
+        );
+        // Line and document moves: cmd+arrows on macOS, home/ctrl+home elsewhere.
+        assert_eq!(
+            resolved(&mac, "cmd+left", Os::MacOs, &editor).as_deref(),
+            Some("editor::LineStart")
+        );
+        assert_eq!(
+            resolved(&linux, "ctrl+home", Os::Linux, &editor).as_deref(),
+            Some("editor::DocumentStart")
+        );
         // A browser follows the platform it runs on.
         let web_mac = ActionKeymap::defaults(Os::Web, true);
         assert_eq!(
             resolved(&web_mac, "cmd+shift+z", Os::MacOs, &editor).as_deref(),
             Some("editor::Redo")
+        );
+    }
+
+    /// Every built-in component has default bindings on every platform, and
+    /// the macOS table uses no function keys.
+    #[test]
+    fn defaults_cover_built_in_components() {
+        let contexts = [
+            "Editor",
+            "TextField",
+            "RichEditor",
+            "Slider",
+            "NumberInput",
+            "TimeField",
+            "Tabs",
+            "Select",
+            "Combobox",
+            "Listbox",
+            "Tree",
+            "DataTable",
+            "Calendar",
+            "EmojiPicker",
+            "Menu",
+            "MenuBar",
+            "CommandPalette",
+            "Dialog",
+            "Popover",
+            "Sheet",
+            "Tooltip",
+        ];
+        for (file, json) in [
+            ("macos", include_str!("actions/default-macos.json")),
+            ("windows", include_str!("actions/default-windows.json")),
+            ("linux", include_str!("actions/default-linux.json")),
+        ] {
+            let tables: Vec<Value> = serde_json::from_str(json).unwrap();
+            for context in contexts {
+                assert!(
+                    tables.iter().any(|t| t["context"] == context),
+                    "{file} has no {context} bindings"
+                );
+            }
+            if file == "macos" {
+                for table in &tables {
+                    for keys in table["bindings"].as_object().unwrap().keys() {
+                        let fkey = keys.rsplit('+').next().unwrap();
+                        assert!(
+                            !(fkey.len() > 1
+                                && fkey.starts_with('f')
+                                && fkey[1..].parse::<u8>().is_ok()),
+                            "macOS default {keys} uses a function key"
+                        );
+                    }
+                }
+            }
+        }
+        for os in [Os::MacOs, Os::Windows, Os::Linux] {
+            let keymap = ActionKeymap::defaults(os, false);
+            let dialog = [KeyContext::new("Dialog")];
+            assert_eq!(
+                resolved(&keymap, "escape", os, &dialog).as_deref(),
+                Some("overlay::Dismiss")
+            );
+        }
+        let slider = [KeyContext::new("Slider")];
+        let mac = ActionKeymap::defaults(Os::MacOs, false);
+        assert_eq!(
+            resolved(&mac, "right", Os::MacOs, &slider).as_deref(),
+            Some("slider::Increment")
         );
     }
 
