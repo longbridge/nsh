@@ -1150,12 +1150,15 @@ fn a_sheet_keeps_the_keyboard_focus_while_it_shows_and_gives_it_back() {
         let mut app = start_on::<FocusSheet>(os);
         app.press_key("tab").unwrap();
         app.wait_for("text:focus open").unwrap();
-        // Opened from the keyboard: the focus leaves the button under it,
-        // and Tab goes round the panel's stops, never out to the rest.
+        // Opened from the keyboard: the focus goes from the button under it
+        // to the panel's first stop, as a dialog's does, and Tab goes round
+        // the panel's stops, never out to the rest.
         app.press_key("enter").unwrap();
         app.wait_for("first").unwrap();
+        app.wait_for("text:focus open first")
+            .unwrap_or_else(|e| panic!("{os:?}: {e}"));
         app.wait(std::time::Duration::from_millis(400)).unwrap();
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.press_key("tab").unwrap();
         }
         app.wait_for("text:focus open first second first")

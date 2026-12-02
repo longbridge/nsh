@@ -8330,11 +8330,15 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The first view under `key` (depth first) the keyboard focus can go
-    /// to: an enabled input, or an enabled view that takes presses or is
-    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// The first view under modal `key` (depth first) the keyboard focus
+    /// can go to: an enabled input, or an enabled view that takes presses
+    /// or is `focusable`. Not in a hidden subtree, another modal or an
+    /// overlay shown elsewhere (or not at all). An overlay shown in this
+    /// modal's own root view counts where the app put it, as in the Tab
+    /// order: a dialog may draw its panel in one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let host = self.nodes[key as usize].id;
         let mut found = None;
         let mut stack: Vec<Key> = self.nodes[key as usize]
             .children
@@ -8344,7 +8348,10 @@ impl<M: TextEngine> Core<M> {
             .collect();
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+            let shown_elsewhere =
+                node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
+            if node.kind == Kind::Modal
+                || shown_elsewhere
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
             {
                 continue;
