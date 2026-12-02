@@ -443,6 +443,7 @@ pub(crate) fn fps_follow_any(surface: &Surface) {
 
 /// The content overlay of the app's first top-level `<Window>`, the one
 /// the performance monitor follows too.
+#[cfg(feature = "dev")]
 pub(crate) fn main_content_overlay(surface: &Surface) -> Option<gtk::Overlay> {
     let windows = surface.windows.borrow();
     let mut all: Vec<_> = windows.iter().collect();

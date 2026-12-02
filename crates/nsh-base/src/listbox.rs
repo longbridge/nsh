@@ -980,25 +980,19 @@ impl Listbox {
     }
 }
 
-/// The keys typeahead takes: letters and digits.
-const TYPEAHEAD_KEYS: [char; 36] = [
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-];
-
-/// Binds typeahead's keys (when no text input edits) while `active`
-/// holds, to `typed` with the character: bound once for as long as it
-/// holds, so a trigger's typeahead and its open list's (one `active`)
-/// bind nothing again as the list opens and closes.
+/// Takes typed characters while `active` holds, to `typed` with each
+/// character: what a key types on the layout in use, in its case (Shift's
+/// capitals, a French layout's `é`, a Russian one's `ж`), not while a text
+/// input edits or an input method composes (`on_key_char`). Bound once
+/// for as long as it holds, so a trigger's typeahead and its open list's
+/// (one `active`) bind nothing again as the list opens and closes.
 ///
-/// A letter typed with Shift is the letter (typeahead ignores case, and
-/// `New York` starts with a capital). While a string is being typed (a
-/// key taken less than typeahead's pause ago) Space goes on it too, before
-/// the focused control's or the list's own Space, as WAI-ARIA's typeahead
-/// has it: `new z` reaches `New Zealand` rather than choosing at the
-/// space. What `active` reads changing (the list opening or closing, the
-/// focus moving) ends the string, as the components then start typeahead
-/// again.
+/// While a string is being typed (a character taken less than typeahead's
+/// pause ago) Space goes on it too, before the focused control's or the
+/// list's own Space, as WAI-ARIA's typeahead has it: `new z` reaches
+/// `New Zealand` rather than choosing at the space. What `active` reads
+/// changing (the list opening or closing, the focus moving) ends the
+/// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
     let active = Rc::new(active);
     let typing = signal(false);
@@ -1035,21 +1029,18 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             if !active.get() {
                 return;
             }
-            for c in TYPEAHEAD_KEYS {
-                let shifted = c.is_ascii_alphabetic().then(|| format!("shift+{c}"));
-                for key in [c.to_string()].into_iter().chain(shifted) {
-                    let took = took.clone();
-                    on_key_with(
-                        &key,
-                        KeyOptions {
-                            when: When::NotEditing,
-                            repeat: false,
-                            ..Default::default()
-                        },
-                        move |_| took(c),
-                    );
-                }
-            }
+            let took = took.clone();
+            on_key_char(
+                KeyOptions {
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |text| {
+                    for c in text.chars() {
+                        took(c);
+                    }
+                },
+            );
         });
     }
     effect(move || {
