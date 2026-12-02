@@ -18584,7 +18584,7 @@ mod components {
 
     thread_local! {
         /// What [`Labels`] was told of each child it placed, in order.
-        static TOLD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TOLD: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Wraps each text child in a text of its own (its label) and places
@@ -18597,7 +18597,7 @@ mod components {
     #[component]
     fn Labels(props: LabelsProps) -> impl IntoElement {
         view().children_each(props.children, |child, _| {
-            TOLD.with(|t| t.borrow_mut().push(child.is_text()));
+            TOLD.with(|t| t.borrow_mut().push((child.is_text(), child.__is_string())));
             if child.is_text() {
                 crate::element::text("").child(child).into_element()
             } else {
@@ -18670,8 +18670,12 @@ mod components {
             ],
         );
         let batch = c.commit().unwrap();
-        // The string and the `Text` are text; the view is not.
-        assert_eq!(TOLD.with(|t| t.take()), [true, true, false]);
+        // The string and the `Text` are text (only the string a string);
+        // the view is not.
+        assert_eq!(
+            TOLD.with(|t| t.take()),
+            [(true, true), (true, false), (false, false)]
+        );
         // The view is placed as it is, in the component's view.
         let parent_of = |batch: &MountBatch, id: NodeId| {
             batch.items.iter().find_map(|i| match i {
@@ -18706,8 +18710,105 @@ mod components {
             ],
         );
         let batch = c.commit().unwrap();
-        assert_eq!(TOLD.with(|t| t.take()), [false, true]);
+        assert_eq!(TOLD.with(|t| t.take()), [(false, false), (true, true)]);
         assert_eq!(parent_of(&batch, 12), Some(2));
+    }
+
+    /// Places the app's children as they are, in its view.
+    #[derive(Clone, PartialEq, Props)]
+    struct PlainProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Plain(props: PlainProps) -> impl IntoElement {
+        view().child(props.children)
+    }
+
+    #[test]
+    fn a_string_in_a_view_is_warned_about_once_per_place() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Plain>();
+        c.set_components(registry);
+        // `<Plain>Apply</Plain>`, an empty string beside it, and a string
+        // in a plain view.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Plain>().into()),
+                },
+                Op::CreateText {
+                    id: 4,
+                    text: String::new(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        // An empty string is a placeholder: nothing to say.
+        assert!(c.text_outside_warned.is_empty());
+        apply(
+            &mut c,
+            vec![
+                Op::CreateText {
+                    id: 6,
+                    text: "Apply".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                Op::CreateText {
+                    id: 8,
+                    text: "Cancel".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 8,
+                    before: None,
+                },
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                Op::CreateText {
+                    id: 12,
+                    text: "Loose".into(),
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 12,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        // Once for the component (named), once for the view.
+        let mut warned: Vec<_> = c.text_outside_warned.iter().map(|s| &**s).collect();
+        warned.sort();
+        assert_eq!(warned, ["Plain", "view 10"]);
     }
 
     /// Ticks every 20ms from `start` until 3, then reports it; shows

@@ -3109,12 +3109,23 @@ pub struct Child(ChildRef);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildRef {
     /// A JS child, and whether it is text.
-    Js(NodeId, bool),
+    Js(NodeId, JsText),
     Row,
 }
 
+/// Whether a JS child is text, and which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JsText {
+    /// Not text: a view, an image, a component.
+    No,
+    /// A `Text`.
+    Text,
+    /// A string (`<Button>Save</Button>`).
+    String,
+}
+
 impl Child {
-    pub(crate) fn js(id: NodeId, text: bool) -> Self {
+    pub(crate) fn js(id: NodeId, text: JsText) -> Self {
         Self(ChildRef::Js(id, text))
     }
 
@@ -3130,7 +3141,17 @@ impl Child {
     /// line, as tall as the text's line. A list row's content is never
     /// text.
     pub fn is_text(&self) -> bool {
-        matches!(self.0, ChildRef::Js(_, true))
+        matches!(self.0, ChildRef::Js(_, JsText::Text | JsText::String))
+    }
+
+    /// The child is a string (`<Button>Save</Button>`), not a `Text`: a
+    /// component whose children go in a view, where a string shows
+    /// nothing, wraps it in a text and places a `Text` as it is, a block
+    /// with its own layout. Internal: only the base components (`Button`)
+    /// use it; not part of the public API.
+    #[doc(hidden)]
+    pub fn __is_string(&self) -> bool {
+        matches!(self.0, ChildRef::Js(_, JsText::String))
     }
 }
 
