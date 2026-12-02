@@ -72,7 +72,6 @@ log.workspace = true
 rustc-hash.workspace = true
 skrifa.workspace = true
 unicode-bidi.workspace = true
-unicode-properties.workspace = true
 
 # The text rules (`src/text/css.rs`, `src/text/wrap.rs`), the event
 # payloads (`src/event.rs`) and the bound animated values
@@ -85,4 +84,3 @@ skrifa.workspace = true
 log.workspace = true
 serde_json.workspace = true
 unicode-bidi.workspace = true
-unicode-properties.workspace = true

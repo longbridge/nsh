@@ -582,15 +582,24 @@ In a terminal ([the terminal backend](./tui.md)), `platform.idiom` is `"terminal
 
 ## The app's data directory
 
-`data_dir()` in Rust, `process.dataDir` in TSX, is the directory the app keeps its own files in, such as a SQLite database, beside its `storage.json`, on every native platform, Android and iOS included. By default it is the app's id in the system's directory for apps' data: `~/Library/Application Support/<id>` on macOS, `%APPDATA%\<id>` on Windows, `$XDG_DATA_HOME/<id>` (`~/.local/share/<id>`) on Linux; an app embedded in another keeps it in the embedding app's. A desktop app can name its own with `nsh.json` `dataDir` ([Project structure](./project-structure.md)), and `process.dataDir` and `${dataDir}` follow it. It is `None` (`null`) where the host keeps no files for the app, such as the web. The directory may not exist yet, so create it before writing.
+In TSX, `process.dataDir` is the app's data directory, where NSH keeps `storage.json` by default. On macOS it defaults
+to `~/Library/Application Support/<id>`, on Windows to `%APPDATA%\<id>`, and on Linux to `$XDG_DATA_HOME/<id>`
+(`~/.local/share/<id>`). An embedded app uses the host's support directory. A desktop app can set `dataDir` in
+`nsh.json` to change both `process.dataDir` and `${dataDir}`. In Rust components,
+`nsh_core::prelude::data_dir()` reads this same directory from the reactive runtime.
+See [Project structure](./project-structure.md).
+
+In Rust, `nsh_core::data_dir()` gives the same per-app directory for persistent files such as a SQLite database.
+On Android it defaults to `filesDir/nsh/<app id>`. See [Files and folders](./rust.md#files-and-folders).
+
+When no path is available, such as on the web, both Rust helpers return `None` and `process.dataDir` is `null`.
+Create the directory before writing to it.
 
 A packaged desktop app writes its log lines to `logs/app.log` there: `log_file()` in Rust, `process.logFile` in TSX
 ([Log files and levels on the desktop](./dev-server-and-debugging.md#log-files-and-levels-on-the-desktop)).
 
 ```rust
-use nsh_core::prelude::*;
-
-if let Some(dir) = data_dir() {
+if let Some(dir) = nsh_core::data_dir() {
     std::fs::create_dir_all(&dir)?;
     let db = dir.join("app.sqlite");
 }

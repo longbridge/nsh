@@ -1105,15 +1105,13 @@ Things that were found the hard way. Read the section of the area you change bef
   before `clipboard.write` loses. `writeClipboardImage` (`nsh.js`) starts the write at once with a promise of the
   PNG, the image encoded again when it is another format, and logs a failure with a warning. It decodes a `data:` URI
   itself: the `connect-src` of a published page whose app restricts `network` refuses `fetch` of `data:` URIs.
-- **Canvas `measureText` gives color emoji their 1x advance, the DOM draws them at the screen's pixel ratio**:
-  Apple Color Emoji at 14px measures 18 px on canvas and draws 14 at DPR 2 (16.8 at 1.25; Chrome 156 on macOS;
-  emulating the ratio over the DevTools protocol does not show it, `--force-device-scale-factor` does), so a line of
-  22 emoji was laid out 88 px too wide. Emoji clusters are measured in the DOM (`text.rs`, `emoji_excess`).
-- **Canvas `measureText` hints a font at a pixel ratio of 1, the DOM at the screen's**: a hinted font rounds its
-  advances to device pixels, so at 1.25 or 1.5 the DOM draws it narrower or wider than canvas measures it. NSimSun,
-  Chrome's `monospace` and its fallback for Han on Chinese Windows, measures 7 px per character at 13px and draws 6.5
-  at DPR 1.5 (Chrome 158 on Windows, `--force-device-scale-factor`), so runs of code stood up to 9 px apart. Canvas measures at
-  the font size times the ratio and scales back (`measureWidth` in `nsh.js`), which gives the DOM's width.
+- **Canvas `measureText` measures some text other than as the DOM draws it**: it has no numeric variants, places
+  glyphs as at a pixel ratio of 1 (hinted fonts and color emoji draw narrower or wider at other ratios), and the
+  system font on Apple platforms, which has optical sizes, can draw at a different optical size than canvas measured
+  it at (Chrome on a 2x Mac: lines drawn several percent wider than laid out, their last characters clipped). Text is
+  measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), figures by their characters. A check of this
+  needs a real pixel ratio (`--force-device-scale-factor`, or a Retina screen): emulating it over the DevTools
+  protocol does not show every case.
 - **A field paints an input method's marks on its composing text whatever its colors**: an editor's sink (transparent
   text, no caret, 1 px wide) showed a bar at the caret while composing (Chrome 156, `Input.imeSetComposition`). A
   field that shows nothing is `opacity: 0` (`encode/input.rs`, `shows_nothing`); it keeps the focus and the input
