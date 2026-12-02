@@ -349,6 +349,7 @@ impl ResolveSetup {
                         ignored.push("alias: expected an object".into());
                         continue;
                     };
+                    let alias_base = bundler_path(dir);
                     for (from, to) in map {
                         let to = match to {
                             serde_json::Value::Bool(false) => None,
@@ -356,7 +357,7 @@ impl ResolveSetup {
                             serde_json::Value::String(to)
                                 if to.starts_with("./") || to.starts_with("../") =>
                             {
-                                Some(dir.join(to).to_string_lossy().into_owned())
+                                Some(alias_base.join(to).to_string_lossy().into_owned())
                             }
                             serde_json::Value::String(to) => Some(to.clone()),
                             _ => {
@@ -384,8 +385,10 @@ impl ResolveSetup {
             if self.alias.iter().any(|(from, _)| *from == specifier) {
                 continue;
             }
-            self.alias
-                .push((specifier, vec![Some(file.to_string_lossy().into_owned())]));
+            self.alias.push((
+                specifier,
+                vec![Some(bundler_path(&file).to_string_lossy().into_owned())],
+            ));
         }
         self.nshm_modules = crate::nshm::modules(dir).map_err(BundleError::other)?;
         Ok(self)
@@ -650,6 +653,55 @@ pub fn bundle(options: &BundleOptions) -> Result<Bundle, BundleError> {
         .block_on(bundle_async(options))
 }
 
+/// Path spelling passed into Rolldown / `oxc_resolver` (`InputItem.import`,
+/// `BundlerOptions.cwd`, and file-path aliases). Keeps NSH's own paths
+/// canonical for filesystem ownership checks (`asset_root`, `strip_prefix`),
+/// while avoiding verbatim UNC (`\\?\UNC\...`) spellings whose `?` prefix
+/// Rolldown and `oxc_resolver` misparse as a query separator once proven to
+/// name the same native filesystem target.
+fn bundler_path(path: &std::path::Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(candidate) = ordinary_unc_candidate(path)
+        && let (Ok(actual), Ok(expected)) = (
+            std::fs::canonicalize(&candidate),
+            std::fs::canonicalize(path),
+        )
+        && actual == expected
+    {
+        return candidate;
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn ordinary_unc_candidate(path: &std::path::Path) -> Option<PathBuf> {
+    use std::{
+        ffi::OsString,
+        path::{Component, Prefix},
+    };
+
+    let mut components = path.components();
+    let Component::Prefix(prefix) = components.next()? else {
+        return None;
+    };
+    let Prefix::VerbatimUNC(server, share) = prefix.kind() else {
+        return None;
+    };
+    let mut root = OsString::from(r"\\");
+    root.push(server);
+    root.push(r"\");
+    root.push(share);
+    let mut candidate = PathBuf::from(root);
+    for component in components {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => candidate.push(name),
+            _ => return None,
+        }
+    }
+    Some(candidate)
+}
+
 /// Bundles an app.
 pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError> {
     let start = Instant::now();
@@ -695,12 +747,14 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
     let plugin_error = Arc::new(Mutex::new(None));
     let assets = Arc::new(Mutex::new(Vec::new()));
     let natives = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let entry_import = bundler_path(&entry);
+    let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
         input: Some(vec![InputItem {
-            import: entry.to_string_lossy().into_owned(),
+            import: entry_import.to_string_lossy().into_owned(),
             ..Default::default()
         }]),
-        cwd: Some(cwd),
+        cwd: Some(bundler_cwd),
         // Nothing is written; this only makes source map paths relative
         // to the entry directory (`App.tsx`, not `../App.tsx`).
         dir: Some(".".into()),
@@ -741,12 +795,14 @@ pub async fn bundle_async(options: &BundleOptions) -> Result<Bundle, BundleError
         vec![Pluginable::new_shared(plugin::NshPlugin {
             split: options.split,
             root: cwd_for_errors,
+            bundler_asset_root: bundler_path(&asset_root),
             asset_root: asset_root.clone(),
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: false,
             tailwind,
             entry: entry.clone(),
+            entry_import,
             natives: natives.clone(),
             preloads: None,
             left_out: Arc::new(resolve.left_out(&modules)),
@@ -853,6 +909,7 @@ fn watch_files(bundler: &rolldown::Bundler, dir: &std::path::Path) -> Vec<PathBu
         .iter()
         .map(|path| PathBuf::from(path.key().as_str()))
         .filter(|path| path.is_file())
+        .map(|path| dunce::canonicalize(&path).unwrap_or(path))
         .collect();
     // The app's `nsh.json` itself, which may be above the entry's directory
     // (`"entry"`) and so outside what the development server watches.
@@ -1124,12 +1181,14 @@ pub async fn bundle_hot_async(
     let links = app_links(&app)?;
     let resolve = ResolveSetup::read(&app)?.with_nshm(&app)?;
     let modules = Arc::new(compile::NativeModules::new(ui_sets));
+    let entry_import = bundler_path(&entry);
+    let bundler_cwd = bundler_path(&cwd);
     let mut bundler_options = BundlerOptions {
         input: Some(vec![InputItem {
-            import: entry.to_string_lossy().into_owned(),
+            import: entry_import.to_string_lossy().into_owned(),
             ..Default::default()
         }]),
-        cwd: Some(cwd.clone()),
+        cwd: Some(bundler_cwd),
         dir: Some(".".into()),
         // One CommonJS chunk per module: modules can be replaced one by
         // one, and imports are read at use (`dep.name`), so a module run
@@ -1148,12 +1207,14 @@ pub async fn bundle_hot_async(
         bundler_options,
         vec![Pluginable::new_shared(plugin::NshPlugin {
             root: cwd.clone(),
+            bundler_asset_root: bundler_path(&app),
             asset_root: app.clone(),
             error: plugin_error.clone(),
             assets: assets.clone(),
             hot: true,
             tailwind,
             entry: entry.clone(),
+            entry_import,
             natives: natives.clone(),
             preloads: Some(preloads.clone()),
             left_out: Arc::new(resolve.left_out(&modules)),
@@ -1217,6 +1278,65 @@ pub async fn bundle_hot_async(
         links,
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
+}
+
+#[cfg(all(test, windows))]
+mod windows_bundler_path_tests {
+    use std::{
+        ffi::OsString,
+        os::windows::ffi::{OsStrExt, OsStringExt},
+        path::{Component, Path, Prefix},
+    };
+
+    use super::*;
+
+    #[test]
+    fn ordinary_unc_candidate_preserves_components_without_unicode_conversion() {
+        assert_eq!(
+            ordinary_unc_candidate(Path::new(r"\\?\UNC\server\share\目录\App.tsx")),
+            Some(PathBuf::from(r"\\server\share\目录\App.tsx"))
+        );
+        let name = OsString::from_wide(&[0xd800, b'.' as u16, b't' as u16, b's' as u16]);
+        let mut verbatim = PathBuf::from(r"\\?\UNC\server\share\");
+        verbatim.push(&name);
+        let mut ordinary = PathBuf::from(r"\\server\share\");
+        ordinary.push(name);
+        let candidate = ordinary_unc_candidate(&verbatim).unwrap();
+        assert_eq!(
+            candidate.as_os_str().encode_wide().collect::<Vec<_>>(),
+            ordinary.as_os_str().encode_wide().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn other_path_namespaces_are_not_rewritten() {
+        for path in [
+            r"C:\app\App.tsx",
+            r"\\?\C:\app\App.tsx",
+            r"\\server\share\App.tsx",
+            r"\\.\pipe\fixture",
+            "/tmp/App.tsx",
+        ] {
+            assert!(ordinary_unc_candidate(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
+    #[test]
+    fn bundler_path_retains_the_existing_source_file_identity() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/bundle.rs");
+        let canonical = dunce::canonicalize(&source).unwrap();
+        let import = bundler_path(&canonical);
+        assert_eq!(
+            std::fs::canonicalize(&import).unwrap(),
+            std::fs::canonicalize(&source).unwrap()
+        );
+        if matches!(canonical.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..)))
+        {
+            assert!(
+                matches!(import.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(..)))
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2150,9 +2270,10 @@ mod tests {
             std::fs::create_dir_all(&work).unwrap();
             let file = dir.join("tests/a.test.tsx");
             let entry = work.join("a.test.tsx.run.js");
+            let dir_name = dir.file_name().unwrap().to_string_lossy();
             std::fs::write(
                 &entry,
-                format!("import {:?};\n", file.to_string_lossy().replace('\\', "/")),
+                format!("import '../{dir_name}/tests/a.test.tsx';\n"),
             )
             .unwrap();
             let built = bundle(&BundleOptions {
