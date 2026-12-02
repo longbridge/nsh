@@ -493,11 +493,23 @@ struct Broken {
     /// into characters; the prepared ones otherwise.
     split: Option<Vec<Atom>>,
     lines: Vec<LineBox>,
+    /// The visual runs of its lines, resolved once for the paragraph when
+    /// the text is first laid out.
+    bidi: RefCell<Option<Rc<bidi::BidiLines>>>,
 }
 
 impl Broken {
     fn atoms<'a>(&'a self, p: &'a Prepared) -> &'a [Atom] {
         self.split.as_deref().unwrap_or(&p.atoms)
+    }
+
+    /// The paragraphs' bidi levels and its lines' visual runs, resolved
+    /// once for this line layout.
+    fn bidi(&self, p: &Prepared) -> Rc<bidi::BidiLines> {
+        let mut cache = self.bidi.borrow_mut();
+        Rc::clone(cache.get_or_insert_with(|| {
+            Rc::new(bidi::BidiLines::new(self.atoms(p), p.rtl, &self.lines))
+        }))
     }
 }
 
@@ -962,6 +974,7 @@ impl WebTextEngine {
                 key,
                 split: None,
                 lines: Self::break_atoms(p, max, key),
+                bidi: RefCell::new(None),
             }
         });
         let mut lines = p.lines.borrow_mut();
@@ -1059,6 +1072,7 @@ impl WebTextEngine {
             key,
             split: Some(atoms),
             lines,
+            bidi: RefCell::new(None),
         }
     }
 
@@ -1313,6 +1327,13 @@ impl TextEngine for WebTextEngine {
     fn layout(&self, prepared: &Prepared, size: Size<Points>) -> TextLayout {
         let broken = self.break_lines(prepared, Some(size.width.0));
         let atoms = broken.atoms(prepared);
+        // Plain LTR text keeps its logical order; only text with an RTL
+        // character or bidi control asks for the paragraph's levels.
+        let bidi = if !prepared.rtl && atoms.iter().all(|a| a.text.is_ascii()) {
+            None
+        } else {
+            Some(broken.bidi(prepared))
+        };
         let mut lines = &broken.lines[..];
         let mut truncated = false;
         if prepared.max_lines > 0 && lines.len() > prepared.max_lines as usize {
@@ -1456,7 +1477,15 @@ impl TextEngine for WebTextEngine {
                     attachment_index += 1;
                 }
             }
-            let slices = bidi::visual_slices(&pieces, prepared.rtl);
+            let slices = match &bidi {
+                Some(bidi) if bidi.needed() && !clamped => {
+                    let (start, runs) = bidi.line(n).unwrap_or((0, &[]));
+                    bidi::visual_slices(&pieces, start, runs)
+                }
+                // The clamped line's ellipsis belongs to no paragraph text.
+                Some(bidi) if bidi.needed() => bidi::line_visual_slices(&pieces, prepared.rtl),
+                _ => bidi::whole_pieces(&pieces, unicode_bidi::Level::ltr()),
+            };
             let mut visual = Vec::with_capacity(slices.len());
             for slice in slices {
                 let source = &pieces[slice.piece];

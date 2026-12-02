@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use nsh_core::{
-    AttributedText, Points, ResolvedTextStyle, TextEngine, TextLayout, geometry::point,
+    AttributedText, Points, ResolvedTextStyle, Size, TextEngine, TextLayout, geometry::point,
 };
 
 use crate::text::{WebLayout, WebTextEngine};
@@ -143,6 +143,87 @@ fn pure_rtl_layout_is_unchanged() {
     assert_eq!(
         drawn_runs(&layout),
         [("אב גד".to_owned(), 0.0, 0.0, 50.0, 0..5)]
+    );
+}
+
+/// The run that holds `text`.
+fn run_at(runs: &[(String, f32, f32, f32, Range<u32>)], text: &str) -> (f32, f32) {
+    let (_, x, y, _, _) = runs
+        .iter()
+        .find(|run| run.0.contains(text))
+        .unwrap_or_else(|| panic!("no run holds {text:?}: {runs:?}"));
+    (*x, *y)
+}
+
+#[test]
+fn an_override_spanning_a_wrap_keeps_its_direction_on_the_next_line() {
+    let (engine, layout) = layout_at(&["\u{202E}abc ", "def ", "gh\u{202C}"], false, Some(75.0));
+    assert_eq!(engine.lines(&layout).len(), 2);
+    let runs = drawn_runs(&layout);
+    let def = run_at(&runs, "def");
+    let gh = run_at(&runs, "gh");
+    assert!(gh.0 < def.0, "{runs:?}");
+    assert_hits_own_run(&engine, &layout);
+}
+
+#[test]
+fn an_isolate_spanning_a_wrap_keeps_its_direction_on_the_next_line() {
+    let (engine, layout) = layout_at(&["\u{2067}abc ", "2026", " אב\u{2069}"], false, Some(85.0));
+    assert_eq!(engine.lines(&layout).len(), 2);
+    let runs = drawn_runs(&layout);
+    let number = run_at(&runs, "2026");
+    let hebrew = run_at(&runs, "אב");
+    assert!(hebrew.0 < number.0, "{runs:?}");
+    assert_hits_own_run(&engine, &layout);
+}
+
+#[test]
+fn a_number_after_rtl_text_keeps_its_paragraph_weak_type_on_the_next_line() {
+    let (engine, layout) = layout_at(&["שלום ", "2026", " אב"], false, Some(75.0));
+    assert_eq!(engine.lines(&layout).len(), 2);
+    let runs = drawn_runs(&layout);
+    let number = run_at(&runs, "2026");
+    let hebrew = run_at(&runs, "אב");
+    assert!(hebrew.0 < number.0, "{runs:?}");
+    assert_hits_own_run(&engine, &layout);
+}
+
+/// `cargo test -p nsh-platform-web --release --test text_engine -- --ignored --nocapture`
+#[test]
+#[ignore = "a benchmark: prints paragraph layout timings"]
+fn paragraph_layout_timings() {
+    use std::time::Instant;
+
+    fn layout(s: &str, rounds: usize) -> f64 {
+        let mut times: Vec<_> = (0..rounds)
+            .map(|_| {
+                let mut text = AttributedText::default();
+                text.push(s, ResolvedTextStyle::default());
+                let engine = WebTextEngine::default();
+                let prepared = engine.prepare(&text);
+                let width = Points(600.0);
+                let start = Instant::now();
+                let size = engine.measure(&prepared, Some(width));
+                let _ = engine.first_baseline(&prepared, width);
+                let _ = engine.layout(&prepared, Size::new(width, size.height));
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[times.len() / 2].as_secs_f64() * 1000.0
+    }
+
+    let mixed = "Hello \u{2067}עברית ועוד 2026\u{2069} world, price 1,234.56. ".repeat(100);
+    let ltr = "The quick brown fox jumps over the lazy dog. ".repeat(100);
+    println!(
+        "mixed {} chars: {:.3} ms",
+        mixed.chars().count(),
+        layout(&mixed, 51)
+    );
+    println!(
+        "ltr {} chars: {:.3} ms",
+        ltr.chars().count(),
+        layout(&ltr, 51)
     );
 }
 
