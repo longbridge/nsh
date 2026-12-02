@@ -1061,6 +1061,66 @@ fn the_pointer_leaving_the_items_leaves_none_for_the_keys() {
     app.app.wait_for("text:chose:Open").unwrap();
 }
 
+/// A menu whose middle item, Refresh, keeps it open and makes itself
+/// again when chosen: Open, Refresh, Quit. The texts say the item chosen
+/// last and how often Refresh was made.
+#[component]
+fn RefreshMenu() -> impl IntoElement {
+    let (chose, made) = (signal("none"), signal(0u32));
+    let item = move |label: &'static str| {
+        menu_item()
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(item("Open"))
+                .child(dynamic(move || {
+                    made.get();
+                    vec![
+                        menu_item()
+                            .accessibility_label("Refresh")
+                            .close_on_select(false)
+                            .on_select(move || made.update(|n| *n += 1))
+                            .child(text("Refresh"))
+                            .into_element(),
+                    ]
+                }))
+                .child(item("Quit")),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+        .child(text(move || format!("made:{}", made.get())))
+}
+
+#[test]
+fn an_item_made_again_under_a_still_pointer_leaves_the_keys_a_start() {
+    // The pointer on Refresh, which is made again when chosen: the item
+    // the pointer moved over is gone and the pointer has not moved, so
+    // Down starts from none and goes to the first enabled item, not
+    // nowhere.
+    let mut app = start_with(nsh_testing::windowed_root::<RefreshMenu>());
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.hover("label:Refresh").unwrap();
+    app.app.press("label:Refresh").unwrap();
+    app.app.wait_for("text:made:1").unwrap();
+    assert!(app.app.shows("Refresh"), "still open");
+    app.app.press_key("down").unwrap();
+    app.app.press_key("space").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
 /// A document whose context menu's first item is disabled: New
 /// (disabled), Rename, Delete. The text says the item chosen last and how
 /// the last `onContextMenu` of a plain view beside it came.

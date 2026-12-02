@@ -285,7 +285,7 @@ fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
 
 /// The app's files a command changes, put back when it fails.
 struct Backup {
-    files: Vec<(PathBuf, Option<String>)>,
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
 impl Backup {
@@ -293,22 +293,21 @@ impl Backup {
         Backup {
             files: paths
                 .iter()
-                .map(|p| (p.clone(), fs::read_to_string(p).ok()))
+                .map(|p| (p.clone(), fs::read(p).ok()))
                 .collect(),
         }
     }
 
     fn add(&mut self, path: &Path) {
         if !self.files.iter().any(|(p, _)| p == path) {
-            self.files
-                .push((path.to_owned(), fs::read_to_string(path).ok()));
+            self.files.push((path.to_owned(), fs::read(path).ok()));
         }
     }
 
     fn restore(&self) -> anyhow::Result<()> {
-        for (path, text) in &self.files {
-            match text {
-                Some(text) => fs::write(path, text)?,
+        for (path, bytes) in &self.files {
+            match bytes {
+                Some(bytes) => fs::write(path, bytes)?,
                 None => {
                     let _ = fs::remove_file(path);
                 }
@@ -1039,6 +1038,32 @@ mod tests {
         assert!(err.contains("nsh init"), "{err}");
         assert!(!err.contains("os error"), "{err}");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn failed_remove_preserves_utf16_config() {
+        let app = std::env::temp_dir().join(format!("nsh-remove-utf16-{}", std::process::id()));
+        fs::create_dir_all(&app).unwrap();
+        for little_endian in [true, false] {
+            let config: Vec<u8> = "\u{feff}{ \"name\": \"Demo\" }\n"
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    }
+                })
+                .collect();
+            fs::write(app.join("nsh.json"), &config).unwrap();
+            let err = remove(&app, &["not-installed".into()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not-installed is not a dependency"), "{err}");
+            assert_eq!(fs::read(app.join("nsh.json")).unwrap(), config);
+            assert!(!app.join(LOCK).exists());
+        }
+        fs::remove_dir_all(&app).unwrap();
     }
 
     #[test]
