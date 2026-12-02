@@ -1860,6 +1860,7 @@ impl<M: TextEngine> Core<M> {
             self.components.runtime.set_environment(environment);
         }
         if language_changed {
+            self.dirty_overlay_listeners();
             self.localize_platform();
         }
         // A main window that keeps its placement saves it as it changes.
@@ -7001,7 +7002,7 @@ impl<M: TextEngine> Core<M> {
                     command,
                 });
             }
-            Action::FocusBack { to, from } => self.focus_back = Some((to, from)),
+            Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;

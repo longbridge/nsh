@@ -852,6 +852,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "compat-app-dirs"
+version = "0.8.0"
+dependencies = [
+ "nsh-core",
+]
+
+[[package]]
 name = "concurrent_lru"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4076,7 +4083,6 @@ dependencies = [
  "sha2",
  "skrifa",
  "unicode-bidi",
- "unicode-properties",
  "url",
  "zstd",
 ]
