@@ -300,7 +300,8 @@ enum Dialogs {
 
 /// What [`Headless::pump`] saw.
 enum Pumped {
-    /// A batch, applied.
+    /// A batch, applied, or a stub route's function answered: something
+    /// came, so the caller looks again.
     Batch,
     /// The app threw.
     Error,
@@ -357,6 +358,9 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// app with fakes must not start one with others: it would wait for itself.
 pub struct Headless {
     engine: Engine,
+    /// The stub network's answers still to come, and its route functions'
+    /// answers as they come ([`Headless::watch_stub`]).
+    stub: Option<(Arc<stub::Awaited>, Receiver<()>)>,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
     /// The app's errors seen while waiting, for the next check.
@@ -622,6 +626,7 @@ impl Headless {
             screen.set_window_hidden(ROOT_ID, true);
         }
         Ok(Headless {
+            stub: None,
             engine,
             batches,
             errors,
@@ -1514,6 +1519,9 @@ impl Headless {
                     }
                     Err(_) => return Pumped::Timeout,
                 },
+                recv(self.stub.as_ref().map_or(&crossbeam_channel::never(), |(_, rx)| rx)) -> _ => {
+                    return Pumped::Batch;
+                }
                 default(timeout) => {}
             }
             if framed {
@@ -1613,6 +1621,13 @@ impl Headless {
                 }
                 return true;
             }
+            // The stub network's answers all wait for the clock to move:
+            // waiting in real time brings none of them.
+            if self.host.calls_in_flight() == 0
+                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+            {
+                return true;
+            }
             // What comes from elsewhere comes in real time.
             match self.pump((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
@@ -1621,6 +1636,15 @@ impl Headless {
                 Pumped::Timeout => return Instant::now() < end,
             }
         }
+    }
+
+    /// Settles steps by `network`'s answers still to come: on a manual
+    /// clock a step does not wait in real time for answers that wait for
+    /// the clock, and a route function's answer ends a wait at once.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn watch_stub(&mut self, network: &StubNetwork) {
+        let rx = network.awaited.subscribe();
+        self.stub = Some((network.awaited.clone(), rx));
     }
 
     /// Applies batches until the app is done with a step, or for 2 s at
@@ -3550,6 +3574,88 @@ mod tests {
         // `QUIET` each at least.
         let took = started.elapsed();
         assert!(took < QUIET * STEPS, "{took:?}");
+    }
+
+    /// A press that fetches `https://api.test/x`, showing the answer.
+    #[component]
+    fn Fetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            let answer = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set(answer.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Go")),
+            )
+            .child(view().on_press(|| {}).child(text("Noop")))
+    }
+
+    /// `Fetcher` on a manual clock, its requests answered by `route`.
+    fn fetcher_on_stub(route: StubRoute) -> Headless {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_due_on_the_clock() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(StubResponse {
+            body: b"done".to_vec(),
+            delay: Duration::from_secs(10),
+            ..StubResponse::default()
+        }));
+        let started = Instant::now();
+        app.press("Go").unwrap();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Waiting in real time brings no response the clock holds back:
+        // no step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        app.wait(Duration::from_secs(10)).unwrap();
+        assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_route_function_answer_ends_the_step() {
+        const STEPS: u32 = 20;
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, a little later.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                reply.send(StubResponse {
+                    body: b"done".to_vec(),
+                    ..StubResponse::default()
+                });
+            });
+        });
+        let mut app = fetcher_on_stub(StubRoute::Handler(handler));
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Go").unwrap();
+            assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+        }
+        // Each step ended once the answer came, not a quiet window later
+        // (the answers after the first change nothing on screen).
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
     }
 
     /// An avatar that falls back to initials when its picture fails, and a
