@@ -140,7 +140,7 @@ impl Headless {
         modifiers: nsh_core::keymap::Modifiers,
         focus: KeyFocus,
     ) -> bool {
-        let apple = matches!(self.environment.os, nsh_core::Os::MacOs | nsh_core::Os::Ios);
+        let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
         let found = match self.screen.keymap() {
             Some(keymap) => keymap.find_typed(window, text, modifiers, focus, false, apple),
             None => KeyMatch::None,

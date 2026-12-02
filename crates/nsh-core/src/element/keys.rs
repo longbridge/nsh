@@ -53,6 +53,7 @@ pub(crate) struct ViewKeys {
 
 impl ViewKeys {
     /// Adds a binding; its id.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add(
         &mut self,
         make: impl FnOnce(u32) -> KeyBinding,
