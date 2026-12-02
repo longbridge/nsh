@@ -6883,7 +6883,7 @@ mod tests {
         assert!(!super::retargeted(&new, &nightly).unwrap());
         let out = super::write_retargeted(&dir.join("ws"), &nshm, &source).unwrap();
         let text = std::fs::read_to_string(out.join("Cargo.toml")).unwrap();
-        let core = checkout.join("crates/nsh-core");
+        let core = checkout.join("crates").join("nsh-core");
         assert!(
             text.contains(&format!(
                 "\"nsh-core\" = {{ path = {:?}",
