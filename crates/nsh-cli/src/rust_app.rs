@@ -47,8 +47,10 @@
 //! this `nsh`'s own revision (or, when either revision is unknown, its
 //! version): a mismatch stops the command before it writes a workspace,
 //! instead of silently rewriting the app's manifests. A crates.io
-//! requirement another version does not satisfy is rewritten to this one
-//! ([`write_retargeted`]). It builds in the app's own `target`, as a Cargo
+//! requirement (an nshm's among them) that the version the workspace takes
+//! nsh at does not satisfy, this `nsh`'s or the checkout's, is rewritten to
+//! it ([`write_retargeted`]): a patch would not replace it, and Cargo would
+//! build a second `nsh-core` from crates.io. It builds in the app's own `target`, as a Cargo
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
@@ -2360,15 +2362,22 @@ fn is_nsh(dep: &serde_json::Value) -> bool {
         .is_some_and(|name| NSH_CRATES.contains(&name))
 }
 
-/// Whether the app's crates, taking nsh from crates.io, declare a
-/// requirement [`VERSION`] does not satisfy. A direct Git dependency Cargo
-/// resolved to a checkout is decided earlier in [`Nsh::of`]; one Cargo did
-/// not resolve (an optional dependency no feature enables) is not built.
+/// Whether the app's crates (its nshm among them) declare a crates.io
+/// requirement on nsh that the version the workspace takes nsh's crates at
+/// does not satisfy: [`VERSION`] from crates.io or a nightly, the
+/// checkout's own version built against one. The `[patch.crates-io]` to a
+/// checkout or a nightly only replaces a requirement its version meets:
+/// an nshm asking for `^0.7` of a 0.8 checkout would otherwise build a
+/// second `nsh-core` from crates.io beside it. A direct Git dependency
+/// Cargo resolved to a checkout is decided earlier in [`Nsh::of`]; one
+/// Cargo did not resolve (an optional dependency no feature enables) is
+/// not built.
 fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
-    if *nsh != Nsh::Registry {
-        return Ok(false);
-    }
-    let this = semver::Version::parse(VERSION).context("nsh's own version")?;
+    let this = match nsh.source() {
+        Some(checkout) => checkout_version(checkout)?,
+        None => VERSION.to_owned(),
+    };
+    let this = semver::Version::parse(&this).context("nsh's own version")?;
     for c in crates {
         let package = package_metadata(&c.dir)?;
         let other = package["dependencies"]
@@ -6840,6 +6849,47 @@ mod tests {
         assert!(
             set_manifest.contains("version = \"^0.1.0\""),
             "{set_manifest}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An nshm asking for another version of nsh than the checkout or the
+    /// nightly the workspace builds against is retargeted too: the
+    /// `[patch.crates-io]` to them only replaces a requirement their
+    /// version meets, else Cargo builds a second `nsh-core` from crates.io.
+    #[test]
+    fn another_version_is_retargeted_to_a_checkout_or_a_nightly() {
+        let dir = std::env::temp_dir().join(format!("nsh-retarget-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let checkout =
+            dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let version = super::checkout_version(&checkout).unwrap();
+        let source = Nsh::Source(checkout.clone());
+        let nightly = Nsh::Nightly("0123456789abcdef0123456789abcdef01234567");
+        let nshm = dir.join("nshm");
+        write_crate(&nshm, "old-nshm", "", "nsh-core = \"^0.0.1\"\n");
+        let current = dir.join("current");
+        write_crate(
+            &current,
+            "current-nshm",
+            "",
+            &format!("nsh-core = \"{version}\"\n"),
+        );
+        let old = [AppCrate::new("old-nshm".into(), nshm.clone())];
+        let new = [AppCrate::new("current-nshm".into(), current)];
+        assert!(super::retargeted(&old, &source).unwrap());
+        assert!(super::retargeted(&old, &nightly).unwrap());
+        assert!(!super::retargeted(&new, &source).unwrap());
+        assert!(!super::retargeted(&new, &nightly).unwrap());
+        let out = super::write_retargeted(&dir.join("ws"), &nshm, &source).unwrap();
+        let text = std::fs::read_to_string(out.join("Cargo.toml")).unwrap();
+        let core = checkout.join("crates/nsh-core");
+        assert!(
+            text.contains(&format!(
+                "\"nsh-core\" = {{ path = {:?}",
+                core.to_string_lossy()
+            )),
+            "{text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
