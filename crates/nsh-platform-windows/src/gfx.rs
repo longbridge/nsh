@@ -130,6 +130,7 @@ pub(crate) fn trim() {
 pub(crate) fn lost() {
     log::warn!("the graphics device was lost; recreating it");
     crate::text::invalidate_rendering_params();
+    crate::render::clear_geometry_cache();
     crate::decor::clear_caches();
     GFX.with(|g| g.borrow_mut().take());
     GENERATION.with(|g| g.set(g.get() + 1));
