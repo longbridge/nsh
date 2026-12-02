@@ -316,8 +316,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   A shown overlay's content is in the Tab order where the app put the overlay, not where its native view is (at the
   end of its root view), as WAI-ARIA's non-modal popups have it: a popover's content right after its trigger, so
   Shift+Tab from it goes back to the trigger and Tab past its last stop goes on to what follows the popover. A list
-  of options or a menu (a select's list, a `Menu`) keeps its place: those move the focus with their own keys, and
-  Tab leaves them for the control after their trigger. The core
+  of options or a menu (a select's list, a `Menu`) keeps its place: those move the focus with their own keys. Tab
+  or Shift+Tab in an open `Menu` closes every level and, in the same press, moves the focus to the stop after its
+  trigger (before it, on Shift+Tab), however the menu opened: the key stops at the menu, whose popup is a window of
+  its own on the desktops, and the core focuses the trigger's neighbour in its own tree order
+  (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
   sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
   `MountItem::TreeOrder`, which has overlays there already. On macOS, Linux and the web the toolkit orders Tab
