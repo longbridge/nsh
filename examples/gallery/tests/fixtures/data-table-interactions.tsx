@@ -71,6 +71,11 @@ function App() {
         {button("fixed-moves", () => movable.set(!movable()))}
         {button("own-modifiers", () => modifierSelects.set(false))}
         {button("select-3", () => table.select({ row: 3 }))}
+        {button("select-range", () =>
+          table.select({
+            range: { start: { row: 3, column: 3 }, end: { row: 2, column: 1 } },
+          }),
+        )}
         {button("to-note", () => table.scrollToColumn("note"))}
         {button("to-row-50", () => table.scrollToRow(50))}
         {button("set-width", () => table.setColumnWidth("name", 200))}

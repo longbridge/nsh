@@ -272,6 +272,14 @@ test("hasMore loads more once the last rows come within the threshold", async ()
   expect(app.shows("text:/more=2/")).toBe(false);
 });
 
+test("the ref copies a reversed cell range in display order", async () => {
+  const app = await start();
+  await app.press("cells");
+  await app.press("select-range");
+  await app.press("copy");
+  expect(app.clipboard()).toBe("Person 2\tKyoto\t20\nPerson 3\tCairo\t-3");
+});
+
 test("the ref selects, scrolls, sizes, fits, reads and copies", async () => {
   const app = await start();
   await app.press("select-3");
