@@ -156,6 +156,9 @@ struct RootState {
     screen: ScreenConfig,
     /// Modal options (modals).
     modal: ModalConfig,
+    /// `autoFocus={false}` (modals): opening it focuses no control in it
+    /// ([`Core::focus_opened_modals`]).
+    keeps_focus: bool,
     /// `transitionShader` (screens and modals), as the platform gets it.
     nav_shader: Option<crate::NavShader>,
     /// Where a header item goes (header items).
@@ -7193,6 +7196,11 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        // The core's alone: no platform reads it.
+                        ModalProp::AutoFocus(v) => {
+                            root.keeps_focus = !v;
+                            return Ok(());
+                        }
                     }
                     flags |= dirty::MODAL;
                 }
@@ -8276,8 +8284,9 @@ impl<M: TextEngine> Core<M> {
     /// A dialog opening gives the keyboard focus to its first control, as
     /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
     /// is already inside it or goes there in this commit (`autoFocus`, the
-    /// app's `focus()`). Desktops and the web only: a phone would raise
-    /// its keyboard for a field.
+    /// app's `focus()`), or the dialog says not to (its `autoFocus={false}`).
+    /// Desktops and the web only: a phone would raise its keyboard for a
+    /// field.
     fn focus_opened_modals(&mut self) {
         let opened = std::mem::take(&mut self.modals_opened);
         if !self.has_window() {
@@ -8294,6 +8303,7 @@ impl<M: TextEngine> Core<M> {
                 || !self.displayed_in_tree(modal)
                 // A window of the app's own is no dialog.
                 || self.window_ids.values().any(|(root, _)| *root == node.id)
+                || node.root.as_ref().is_some_and(|r| r.keeps_focus)
             {
                 continue;
             }
