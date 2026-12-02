@@ -37,6 +37,7 @@ use nsh_dev::{
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
 use windows::{
+    Win32::Foundation::RECT,
     Win32::Graphics::{
         Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT},
         DirectWrite::{
@@ -302,20 +303,56 @@ fn session(key: u64) -> Option<Rc<RefCell<DevUi>>> {
 
 /// Ctrl+R (as on Linux, Cmd+R on macOS) and F5 (Windows' own) apply the
 /// build that waits ([`DevEvent::UpdateReady`]), or load the latest build
-/// again, wherever the window's focus is.
+/// again, wherever the window's focus is. F6 moves the keyboard focus to
+/// the prompt and back; while it has it, Return and Space apply the build,
+/// Escape gives the focus back and Tab leaves it for the app's next stop.
 fn install_reload_key(surface: &crate::surface::Surface, key: u64) {
+    const VK_TAB: u16 = 0x09;
+    const VK_RETURN: u16 = 0x0d;
+    const VK_ESCAPE: u16 = 0x1b;
+    const VK_SPACE: u16 = 0x20;
     const VK_R: u16 = 0x52;
     const VK_F5: u16 = 0x74;
+    const VK_F6: u16 = 0x75;
     surface.shortcuts.borrow_mut().push(Box::new(move |event| {
         let m = event.modifiers;
-        let reload = match event.vk {
-            VK_R => m.ctrl && !m.alt && !m.shift && !m.meta,
-            VK_F5 => !m.ctrl && !m.alt && !m.shift && !m.meta,
-            _ => false,
-        };
-        let Some(ui) = session(key).filter(|_| reload) else {
+        let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
+        let Some(ui) = session(key) else {
             return false;
         };
+        let prompt = ui.borrow().prompt.clone();
+        if let Some(prompt) = prompt {
+            let focused = prompt.focused.get();
+            match event.vk {
+                VK_F6 if plain => {
+                    set_prompt_focus(&ui, !focused);
+                    return true;
+                }
+                VK_RETURN | VK_SPACE if focused && plain => {
+                    if !event.repeat {
+                        apply_update(&ui);
+                    }
+                    return true;
+                }
+                VK_ESCAPE if focused && plain => {
+                    set_prompt_focus(&ui, false);
+                    return true;
+                }
+                VK_TAB if focused => {
+                    set_prompt_focus(&ui, false);
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let reload = match event.vk {
+            VK_R => m.ctrl && !m.alt && !m.shift && !m.meta,
+            VK_F5 => plain,
+            _ => false,
+        };
+        if !reload {
+            return false;
+        }
         if !event.repeat {
             if ui.borrow().prompt.is_some() {
                 apply_update(&ui);
@@ -630,13 +667,99 @@ fn show_prompt(ui: &RefCell<DevUi>) {
     state.prompt = Some(Rc::new(ReloadPrompt::new(state.key)));
     let size = root_size(&state);
     place(&state, size);
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_shown(&surface);
+    }
 }
 
 fn hide_prompt(ui: &RefCell<DevUi>) {
-    let mut ui = ui.borrow_mut();
-    if let Some(prompt) = ui.prompt.take() {
-        remove_overlay(&ui, prompt);
+    let mut state = ui.borrow_mut();
+    let Some(prompt) = state.prompt.take() else {
+        return;
+    };
+    remove_overlay(&state, prompt.clone());
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_hidden(&surface, prompt.focused.get());
     }
+}
+
+/// Gives the prompt the keyboard focus, or gives it back to the app.
+fn set_prompt_focus(ui: &RefCell<DevUi>, focused: bool) {
+    let state = ui.borrow();
+    let Some(prompt) = state.prompt.clone() else {
+        return;
+    };
+    if prompt.focused.replace(focused) == focused {
+        return;
+    }
+    place(&state, root_size(&state));
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_focus(&surface, focused);
+    }
+}
+
+/// The update prompt as UI Automation's button ([`crate::access`]).
+pub(crate) struct PromptElement {
+    /// The window it shows in (`ROOT_ID`: the main one).
+    pub(crate) window: nsh_core::NodeId,
+    /// Where the last frame drew it, in window pixels.
+    pub(crate) rect: Option<RECT>,
+    pub(crate) focused: bool,
+}
+
+/// The update prompt surface `key` shows, if any.
+pub(crate) fn prompt_element(key: u64) -> Option<PromptElement> {
+    SESSIONS.with(|s| {
+        let s = s.try_borrow().ok()?;
+        s.values().find_map(|ui| {
+            let ui = ui.try_borrow().ok()?;
+            let surface = ui.surface.upgrade().filter(|s| s.key() == key)?;
+            let prompt = ui.prompt.as_ref()?;
+            Some(PromptElement {
+                window: crate::app_window::window_of(&surface, &host_view(&ui)),
+                rect: prompt.placed.get(),
+                focused: prompt.focused.get(),
+            })
+        })
+    })
+}
+
+/// UI Automation invoked the update prompt of surface `key`.
+pub(crate) fn invoke_prompt(key: u64) {
+    // Not while UI Automation's call is still in the dev host.
+    crate::window::UiThread::current().invoke(move || {
+        if let Some(ui) = session_of(key) {
+            apply_update(&ui);
+        }
+    });
+}
+
+/// UI Automation moved the focus to the update prompt of surface `key`.
+pub(crate) fn focus_prompt(key: u64) {
+    if let Some(ui) = session_of(key) {
+        set_prompt_focus(&ui, true);
+    }
+}
+
+/// The session showing in surface `key`.
+fn session_of(key: u64) -> Option<Rc<RefCell<DevUi>>> {
+    SESSIONS.with(|s| {
+        s.borrow()
+            .values()
+            .find(|ui| {
+                ui.try_borrow()
+                    .ok()
+                    .and_then(|ui| ui.surface.upgrade())
+                    .is_some_and(|s| s.key() == key)
+            })
+            .cloned()
+    })
 }
 
 /// The developer chose to reload: the client applies the build that waits,
@@ -897,14 +1020,26 @@ const PROMPT_ICON: &str = "\u{E72C}";
 const PROMPT_PAD: (f32, f32) = (12.0, 5.0);
 /// Between the prompt's icon and its title.
 const PROMPT_GAP: f32 = 6.0;
+/// Room around the pill for its focus ring (points), and the ring's width.
+const PROMPT_RING: f32 = 3.0;
+const PROMPT_RING_WIDTH: f32 = 2.0;
+/// What assistive technologies read for the prompt, and its keys.
+pub(crate) const PROMPT_NAME: &str = "Update ready, Reload";
+pub(crate) const PROMPT_KEYS: &str = "Ctrl+R";
 
 /// The update prompt: a small pill at the top center, clear of the
 /// caption buttons, in the system's light or dark colors, with hover and
-/// pressed states. A click applies the build that waits.
+/// pressed states. A click applies the build that waits; F6 gives it the
+/// keyboard focus (as Windows moves to notification bars), with a focus
+/// ring, and Return or Space then apply it. UI Automation exposes it as a
+/// button ([`crate::access`]).
 struct ReloadPrompt {
     key: u64,
     hover: Cell<bool>,
     pressed: Cell<bool>,
+    focused: Cell<bool>,
+    /// Where the last frame drew it, in window pixels.
+    placed: Cell<Option<RECT>>,
     /// The icon's and the title's layouts.
     layout: RefCell<Option<(IDWriteTextLayout, IDWriteTextLayout)>>,
 }
@@ -915,12 +1050,14 @@ impl ReloadPrompt {
             key,
             hover: Cell::new(false),
             pressed: Cell::new(false),
+            focused: Cell::new(false),
+            placed: Cell::new(None),
             layout: RefCell::new(None),
         }
     }
 
     /// The prompt's frame (x, y, width, height) in a root `width` points
-    /// wide, centered at the top.
+    /// wide, centered at the top, with room for the focus ring.
     fn layout(&self, width: f32) -> (f32, f32, f32, f32) {
         let mut cached = self.layout.borrow_mut();
         if cached.is_none() {
@@ -933,9 +1070,14 @@ impl ReloadPrompt {
         let ((iw, ih), (tw, th)) = cached
             .as_ref()
             .map_or(((0.0, 0.0), (0.0, 16.0)), |(i, t)| (measure(i), measure(t)));
-        let w = iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0;
-        let h = ih.max(th) + 2.0 * PROMPT_PAD.1;
-        (((width - w) / 2.0).max(0.0), STATUS_MARGIN.1, w, h)
+        let w = iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0 + 2.0 * PROMPT_RING;
+        let h = ih.max(th) + 2.0 * PROMPT_PAD.1 + 2.0 * PROMPT_RING;
+        (
+            ((width - w) / 2.0).max(0.0),
+            STATUS_MARGIN.1 - PROMPT_RING,
+            w,
+            h,
+        )
     }
 
     /// Draws the prompt again (its state changed), after input is done
@@ -969,25 +1111,58 @@ impl Hosted for ReloadPrompt {
             };
             (fill, Color::rgba(0, 0, 0, 38), Color::rgba(28, 28, 30, 255))
         };
+        let (r, (w, h)) = (
+            PROMPT_RING,
+            (size.0 - 2.0 * PROMPT_RING, size.1 - 2.0 * PROMPT_RING),
+        );
         let pill = D2D1_ROUNDED_RECT {
-            rect: rect_f(0.5, 0.5, size.0 - 1.0, size.1 - 1.0),
-            radiusX: (size.1 - 1.0) / 2.0,
-            radiusY: (size.1 - 1.0) / 2.0,
+            rect: rect_f(r + 0.5, r + 0.5, w - 1.0, h - 1.0),
+            radiusX: (h - 1.0) / 2.0,
+            radiusY: (h - 1.0) / 2.0,
         };
         // SAFETY: COM calls between BeginDraw and EndDraw.
         unsafe {
             cx.dc.FillRoundedRectangle(&pill, cx.solid(fill));
             cx.dc
                 .DrawRoundedRectangle(&pill, cx.solid(border), 1.0, None);
+            if self.focused.get() {
+                // Windows' high visibility focus ring, outside the
+                // control: a primary ring in the text's contrast color and
+                // a thin one around it in the other, which shows on any
+                // background the app has.
+                let (primary, secondary) = if dark {
+                    (WHITE, Color::rgba(0, 0, 0, 255))
+                } else {
+                    (Color::rgba(0, 0, 0, 228), WHITE)
+                };
+                let ring = |inset: f32| D2D1_ROUNDED_RECT {
+                    rect: rect_f(inset, inset, size.0 - 2.0 * inset, size.1 - 2.0 * inset),
+                    radiusX: (size.1 - 2.0 * inset) / 2.0,
+                    radiusY: (size.1 - 2.0 * inset) / 2.0,
+                };
+                let outline = PROMPT_RING - PROMPT_RING_WIDTH;
+                cx.dc.DrawRoundedRectangle(
+                    &ring(outline / 2.0),
+                    cx.solid(secondary),
+                    outline,
+                    None,
+                );
+                cx.dc.DrawRoundedRectangle(
+                    &ring(outline + PROMPT_RING_WIDTH / 2.0),
+                    cx.solid(primary),
+                    PROMPT_RING_WIDTH,
+                    None,
+                );
+            }
         }
         if let Some((icon, title)) = &*self.layout.borrow() {
             let (iw, ih) = measure(icon);
             let (_, th) = measure(title);
-            draw_layout(cx, icon, PROMPT_PAD.0, (size.1 - ih) / 2.0, text);
+            draw_layout(cx, icon, r + PROMPT_PAD.0, (size.1 - ih) / 2.0, text);
             draw_layout(
                 cx,
                 title,
-                PROMPT_PAD.0 + iw + PROMPT_GAP,
+                r + PROMPT_PAD.0 + iw + PROMPT_GAP,
                 (size.1 - th) / 2.0,
                 text,
             );
@@ -1002,11 +1177,15 @@ impl Hosted for ReloadPrompt {
                 ih.max(th) + 2.0 * PROMPT_PAD.1,
             )
         });
-        let inside =
-            size.is_some_and(|(w, h)| (0.0..=w).contains(&event.x) && (0.0..=h).contains(&event.y));
-        let (hover, pressed) = (self.hover.get(), self.pressed.get());
+        let (x, y) = (event.x - PROMPT_RING, event.y - PROMPT_RING);
+        let inside = size.is_some_and(|(w, h)| (0.0..=w).contains(&x) && (0.0..=h).contains(&y));
+        let (hover, pressed, focused) = (self.hover.get(), self.pressed.get(), self.focused.get());
         match event.kind {
-            PointerKind::Down => self.pressed.set(true),
+            PointerKind::Down => {
+                self.pressed.set(true);
+                // Pointer input hides the keyboard focus ring.
+                self.focused.set(false);
+            }
             PointerKind::Move => self.hover.set(inside),
             PointerKind::Up => {
                 self.pressed.set(false);
@@ -1026,14 +1205,24 @@ impl Hosted for ReloadPrompt {
                 self.pressed.set(false);
             }
         }
-        if (hover, pressed) != (self.hover.get(), self.pressed.get()) {
+        if (hover, pressed, focused) != (self.hover.get(), self.pressed.get(), self.focused.get()) {
             self.redraw();
         }
         true
     }
 
+    fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+        // The pill, not the room for its ring.
+        let r = PROMPT_RING;
+        x >= r && y >= r && x < size.0 - r && y < size.1 - r
+    }
+
     fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
         Some(Cursor::Arrow)
+    }
+
+    fn placed(&self, rect: Option<RECT>) {
+        self.placed.set(rect);
     }
 }
 
