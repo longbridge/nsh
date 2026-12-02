@@ -8,6 +8,7 @@ pub use crate::element::{
     AccessibilityState,
     Accessible,
     AdaptiveColor,
+    AlertDialogRequest,
     Align,
     Animated,
     AnimatedNode,
@@ -47,6 +48,7 @@ pub use crate::element::{
     Curve,
     DefiniteLength,
     DevicePixels,
+    Dialog,
     DialogAnswer,
     DialogCloser,
     DialogReply,
@@ -122,7 +124,6 @@ pub use crate::element::{
     Measurement,
     Method,
     Methods,
-    Modal,
     ModalAnimation,
     ModalPresentation,
     ModuleCx,
@@ -134,6 +135,8 @@ pub use crate::element::{
     MouseEvent,
     NativeEvent,
     NativeView,
+    NavPage,
+    NavStack,
     NoEvent,
     Orientation,
     Overlay,
@@ -171,7 +174,6 @@ pub use crate::element::{
     ReturnKeyType,
     RevealOptions,
     Rgba,
-    Screen,
     ScreenAnimation,
     Scroll,
     ScrollAlignment,
@@ -187,7 +189,6 @@ pub use crate::element::{
     Slot,
     SnapAlignment,
     Spring,
-    Stack,
     StaggerFrom,
     StatusBarSetting,
     StatusBarStyle,
@@ -268,6 +269,8 @@ pub use crate::element::{
     AudioFailure, AudioPlayer, PlayerState, Sound, SoundSource, audio_available, audio_player,
     load_sound,
 };
+#[allow(deprecated)]
+pub use crate::element::{Modal, Screen, Stack};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).

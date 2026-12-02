@@ -2,13 +2,13 @@
 
 use nsh_base::{button, input, nav_page, theme};
 use nsh_core::{
-    element::{Position, Screen},
+    element::{NavPage, Position},
     prelude::*,
 };
 
 use crate::{components::header, nav, store};
 
-pub(crate) fn task_list() -> Screen {
+pub(crate) fn task_list() -> NavPage {
     // Transient view state belongs to the page that renders it.
     let draft = signal(String::new());
     let submit = move || {

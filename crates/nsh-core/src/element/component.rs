@@ -801,7 +801,7 @@ impl Root {
     }
 
     /// The status bar's default (`nsh.json` `"statusBar"`), under what
-    /// pages and dialogs set (`Screen::status_bar`, `Modal::status_bar`).
+    /// pages and dialogs set (`Screen::status_bar`, `Dialog::status_bar`).
     pub fn status_bar(mut self, setting: crate::StatusBarSetting) -> Self {
         self.status_bar = Some(setting);
         self

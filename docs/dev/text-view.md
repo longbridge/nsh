@@ -57,6 +57,14 @@ colored with the theme's tokens; the app restyles each part over it.
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
   selections, copies and `selectedText` aligned with `Document::plain_text()`.
+- **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
+  view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
+  the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
+  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
+  is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
+  First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
+  made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
+  the ordinary list. Terminal and streaming views use the ordinary list too.
 - **Tables** (`Cx::table`) lay out as gpui-kit's: columns fit their content when there is room, shrink (their cells
   wrapping) down to a floor per column when the view is narrower, and below the floors the table scrolls horizontally
   (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). The cells are one CSS grid, so columns line up across rows: each column is a `minmax(<floor>,
@@ -326,16 +334,21 @@ text, with the same document. It is narrow on purpose. `]:` is all over code and
 `[12:00]: build started`, a list of sources under a paragraph's first line), and taking any `]:` for a definition
 reads every such reply whole on each update.
 
-A growing top-level GFM table with explicit leading pipes has a second boundary at the last complete row.
-The parser compares the repaired source through that row and reads the header and remaining lines with the
-normal GFM parser. Definitions, plugins and whole-tree math use the general path. Regular grids keep the
-mounted cells of preceding rows and their column width floors. Editing the widest row can shrink the grid.
-Lists and code blocks still use the outer boundary after the last paragraph.
+A strict top-level GFM pipe table has a second boundary at its last complete row: its header and delimiter are
+unindented and every later line starts with an explicit pipe, no other block follows it, and it has no `$` or
+private preprocessing marker. Since every such line is necessarily a row of the same table, bounded groups of rows
+are parsed with the same header and delimiter by the normal GFM parser and stitched; while the table grows, the
+repaired source through the last complete row is compared and only the mutable suffix is read again. Escaped pipes,
+inline code, links, missing and extra cells and alignment remain markdown-rs's decisions. Lazy rows, indentation,
+a blank line or block after the table, nesting, definitions, plugins, `$` and any edit before the suffix use the
+general path. Regular grids keep the mounted cells of preceding rows and their column width floors. Editing the
+widest row can shrink the grid. Lists and code blocks still use the outer boundary after the last paragraph.
 
 A long text given at once (a file opened, a reply shown whole) is read the same way, a part at a time
 (`parse_long`), because one parse of a whole text grows faster than the text does. The document is the one a single
-parse makes, and the module's tests hold the two to each other. A text the boundary cannot cross (one long table,
-list or code block) is read about as fast as by one parse; a text with definitions is read whole.
+parse makes, and the module's tests hold the two to each other. A strict table's row fragments keep a long table
+near linear too; a text the boundary cannot cross (one long list or code block) is read about as fast as by one
+parse, and a text with definitions is read whole.
 
 ## HTML
 
