@@ -107,8 +107,10 @@ pub trait Host {
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
     /// Update what the user last gave the surface input with
-    /// (`inputModality()`).
-    fn set_input_modality(&self, modality: nsh_core::platform::InputModality);
+    /// (`inputModality()`). A host without that accessor ignores it.
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let _ = modality;
+    }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
     /// Update the theme.
