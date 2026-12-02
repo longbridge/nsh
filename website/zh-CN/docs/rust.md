@@ -628,6 +628,32 @@ crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
 
+## 分成 part 的 UI set
+
+组件很多的 crate 可以把 `#[native_module]` 写在一个内联模块上，而不是函数上。模块中每个接收 `registry: &mut Registry`
+的 `pub fn` 都是 set 的一个 part，其他函数是辅助函数。整个 set 就是按顺序排列的所有 part，`registry()` 仍然是整个 set：
+
+```rust
+#[native_module("acme/ui")]
+mod native {
+    use super::*;
+
+    /// `button.rs`。
+    pub fn button(registry: &mut Registry) {
+        registry.register::<Button>();
+    }
+
+    /// `date_picker.rs`。
+    pub fn date_picker(registry: &mut Registry) {
+        registry.register::<DatePicker>().register::<DateRangePicker>();
+    }
+}
+```
+
+在 Web 上，TSX 应用的运行时只链接代码导入了其导出的 part，所以只用一个组件的应用不会带上整个组件库；只有
+`import()` 加载的代码才用到的 part，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。原生运行器以及 Rust
+应用的根组件（`"root"`）链接全部 part。每个组件文件对应一个 part，拆分方式最容易理解。
+
 ## 在 Web 上使用浏览器 API
 
 在 Web 上，crate 可以通过 wasm-bindgen 和 `web-sys` 调用浏览器的 API（WebSocket、`IndexedDB` 等）；`nsh`

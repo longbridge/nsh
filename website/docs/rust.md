@@ -697,6 +697,34 @@ name and a specifier of its own; `nsh` reports a repeated one with the two paths
 `"root"` is a component of the first crate listed. During `nsh run` and `nsh dev`, a change to any of them, or to a
 crate they depend on by path, rebuilds the app and restarts it.
 
+## A set in parts
+
+A crate with many components can give `#[native_module]` an inline module instead of a function. Each `pub fn` in it
+that takes `registry: &mut Registry` is a part of the set; its other functions are helpers. The set is every part, in
+order, and `registry()` is still the whole set:
+
+```rust
+#[native_module("acme/ui")]
+mod native {
+    use super::*;
+
+    /// `button.rs`.
+    pub fn button(registry: &mut Registry) {
+        registry.register::<Button>();
+    }
+
+    /// `date_picker.rs`.
+    pub fn date_picker(registry: &mut Registry) {
+        registry.register::<DatePicker>().register::<DateRangePicker>();
+    }
+}
+```
+
+On the web, a TSX app's runtime links only the parts whose exports its code imports, so an app that uses one
+component does not ship the whole library, and the parts that only code loaded with `import()` uses are downloaded
+with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link every
+part. A part per file of components keeps the split easy to follow.
+
 ## Browser APIs on the web
 
 On the web, a crate can call the browser's APIs (a WebSocket, `IndexedDB`, …) through wasm-bindgen and `web-sys`;

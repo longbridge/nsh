@@ -90,6 +90,21 @@ pub struct AssetDescription {
     pub targets: Vec<crate::platform::Os>,
 }
 
+/// A part of a UI set made from a module (`#[native_module]` on `mod`):
+/// what one of its functions registers, which a web runtime made for an
+/// app gates on its own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PartDescription {
+    /// Its name: its function's.
+    pub name: String,
+    /// The names of the exports it registers.
+    pub exports: Vec<String>,
+}
+
+/// A part's function, by its name (`#[native_module]`'s part table).
+pub type Part = (&'static str, fn(&mut Registry));
+
 /// A UI set as data: everything the toolchain reads from a [`Registry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetDescription {
@@ -112,6 +127,9 @@ pub struct SetDescription {
     /// The exports TS sees without a doc comment ([`Registry::undocumented`]),
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
+    /// Its parts, when it is made of some ([`Description::with_parts`]);
+    /// none: the set is one part.
+    pub parts: Vec<PartDescription>,
 }
 
 impl SetDescription {
@@ -180,6 +198,7 @@ impl SetDescription {
                 })
                 .collect(),
             undocumented: registry.undocumented(),
+            parts: Vec::new(),
         })
     }
 
@@ -210,6 +229,10 @@ impl SetDescription {
                 "targets": a.targets.iter().map(|t| t.name()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "undocumented": self.undocumented,
+            "parts": self.parts.iter().map(|p| json!({
+                "name": p.name,
+                "exports": p.exports,
+            })).collect::<Vec<_>>(),
         })
     }
 
@@ -264,6 +287,22 @@ impl SetDescription {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // A set described without parts is one part.
+        let parts = match set.get("parts") {
+            None => Vec::new(),
+            Some(_) => array(set, "parts", &at)?
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let at = format!("{at}.parts[{i}]");
+                    let p = object(p, &at)?;
+                    Ok(PartDescription {
+                        name: string(p, "name", &at)?,
+                        exports: strings(p, "exports", &at)?,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        };
         Ok(SetDescription {
             specifier,
             exports,
@@ -273,6 +312,7 @@ impl SetDescription {
             native_values: strings(set, "native_values", &at)?,
             assets,
             undocumented: strings(set, "undocumented", &at)?,
+            parts,
         })
     }
 }
@@ -348,6 +388,34 @@ impl Description {
                 .map(SetDescription::from)
                 .collect(),
         }
+    }
+
+    /// Adds to the description of each of `sets` the parts `parts` lists
+    /// for it (in the same order; none for a set of one part): each part
+    /// registered alone, its exports.
+    pub fn with_parts(mut self, sets: &[Registry], parts: &[Vec<Part>]) -> Description {
+        for (set, parts) in sets.iter().zip(parts) {
+            let Some(specifier) = set.specifier() else {
+                continue;
+            };
+            let Some(described) = self.sets.iter_mut().find(|s| s.specifier == specifier) else {
+                continue;
+            };
+            described.parts = parts
+                .iter()
+                .map(|(name, part)| {
+                    let mut registry = Registry::ui_set(specifier);
+                    part(&mut registry);
+                    PartDescription {
+                        name: (*name).to_owned(),
+                        exports: SetDescription::of(&registry)
+                            .map(|s| s.exports.into_iter().map(|e| e.name).collect())
+                            .unwrap_or_default(),
+                    }
+                })
+                .collect();
+        }
+        self
     }
 
     /// The document as JSON.
@@ -497,6 +565,48 @@ mod tests {
         let json = description.to_json();
         assert_eq!(Description::from_json(&json).unwrap(), description);
         assert_eq!(description.nsh, VERSION);
+    }
+
+    /// A set made of parts (`#[native_module]` on a module) is described
+    /// with each part's exports, registered alone; a set of one part, or
+    /// one described without the key, has none.
+    #[test]
+    fn the_parts_of_a_set_are_described_by_their_exports() {
+        fn badges(r: &mut Registry) {
+            r.register::<Badge>();
+        }
+        fn values(r: &mut Registry) {
+            r.native_values(&["Stack"]);
+            r.reexport(&["safeArea"], &["Insets"]);
+        }
+        let mut whole = Registry::ui_set("test/parts");
+        badges(&mut whole);
+        values(&mut whole);
+        let sets = [whole, Registry::ui_set("test/one")];
+        let parts: Vec<Vec<Part>> = vec![vec![("badges", badges), ("values", values)], Vec::new()];
+        let description = Description::of(&sets).with_parts(&sets, &parts);
+        assert_eq!(
+            description.sets[0].parts,
+            [
+                PartDescription {
+                    name: "badges".into(),
+                    exports: vec!["Badge".into()],
+                },
+                PartDescription {
+                    name: "values".into(),
+                    // Its values; types are not imported at run time.
+                    exports: vec!["safeArea".into(), "Stack".into()],
+                },
+            ]
+        );
+        assert!(description.sets[1].parts.is_empty());
+        let json = description.to_json();
+        assert_eq!(Description::from_json(&json).unwrap(), description);
+        // Without the key: one part.
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value["sets"][0].as_object_mut().unwrap().remove("parts");
+        let read = Description::from_json(&value.to_string()).unwrap();
+        assert!(read.sets[0].parts.is_empty());
     }
 
     /// A description from before `assets_for` has no `targets`: its files

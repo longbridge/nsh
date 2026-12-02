@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 
 mod native_components;
+mod native_module;
 
 // `#[native_components]` as an app's crate has it: at the crate's root, one
 // function per platform, named as the attribute's documentation names it
@@ -30,4 +31,25 @@ fn components(components: &RefCell<Vec<&'static str>>) {
 #[nsh_core::element::native_components(ios)]
 fn components(components: &RefCell<Vec<&'static str>>) {
     components.borrow_mut().push("ios");
+}
+
+// `#[native_module]` on a module, as an app's crate has it at its root: each
+// `pub fn` is a part of the set (`native_module`'s tests).
+#[nsh_core::element::native_module("macros-test/ui")]
+mod native {
+    use nsh_core::element::Registry;
+
+    /// The first part.
+    pub fn first(registry: &mut Registry) {
+        registry.native_values(&["First"]);
+    }
+
+    /// The second part.
+    pub fn second(registry: &mut Registry) {
+        registry.native_values(&["Second"]);
+        helper();
+    }
+
+    /// Not a part: not public.
+    fn helper() {}
 }

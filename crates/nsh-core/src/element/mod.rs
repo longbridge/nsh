@@ -334,6 +334,14 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
+    /// Stands in for the part table `#[native_module]` makes of a module
+    /// (`app::__nsh_native_part_table`) when the app's crate has none (its
+    /// set is one function): a glob import of the crate in a block shadows
+    /// it. No parts: the set is one.
+    pub fn no_native_parts() -> Vec<super::description::Part> {
+        Vec::new()
+    }
+
     /// Stands in for `crate::__nsh_native_module` when `#[native_module]`
     /// is not at the crate's root (as [`no_native_module`]).
     pub fn native_module_not_at_root<R: NotAtRoot>() -> R {

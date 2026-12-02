@@ -1652,6 +1652,29 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
+/// On an inline module instead, every `pub fn name(registry: &mut
+/// Registry)` in it is a part of the set, named after the function, and
+/// the set is its parts in order: a web runtime made for a TSX app keeps
+/// the parts whose exports the app imports and loads those of code it
+/// imports later on demand; native runners and a Rust app's root link every
+/// part. The module's other items, its other functions included, are its
+/// own. It also makes `registry()`, the whole set.
+///
+/// ```ignore
+/// #[native_module("gallery/native")]
+/// mod native {
+///     use super::*;
+///
+///     pub fn charts(registry: &mut Registry) {
+///         registry.register::<Chart>();
+///     }
+///
+///     pub fn maps(registry: &mut Registry) {
+///         registry.register::<Map>().register::<MapPin>();
+///     }
+/// }
+/// ```
+///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,
 /// `nsh/...`). A crate has one, at its root: it generates a hidden entry
@@ -1672,7 +1695,7 @@ pub fn native_module(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into();
         }
     };
-    let item = parse_macro_input!(item as ItemFn);
+    let item = parse_macro_input!(item as syn::Item);
     native_module::expand(specifier, item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()

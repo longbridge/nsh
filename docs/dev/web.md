@@ -290,6 +290,12 @@ one is never registered, so an app importing its exports fails to link in the br
 named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
 there.
 
+An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
+for a set made of a module (`#[native_module]` on `mod`, `ui_set_part!`), named after the specifier and the part.
+The parts and their exports come from the app's description (`SetDescription::parts`), so the runtime's library is
+written after the app is described; the gates the app's imports reach are kept as `nsh/base`'s are, and the parts
+of one set gated before or after the app starts make up one set (`src/app_sets.rs`).
+
 ### Historical QuickJS package sizes
 
 The web ran QuickJS in WebAssembly until 2026-10; those measurements do not apply to the current runtimes.
