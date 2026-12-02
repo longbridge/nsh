@@ -8,8 +8,10 @@
 //! batches find their surface).
 //!
 //! The status line ("Connecting…", "Building…") and the error overlay are
-//! AppKit views above the surface in [`AppView`]'s container. The status
-//! line lets the pointer through; the overlay takes it, and a click that
+//! AppKit views above the surface: the status line and the update prompt
+//! in the app's own window the developer sees (an app mounting `<Window>`
+//! leaves the host's window hidden), the overlay in [`AppView`]'s
+//! container. The status line lets the pointer through; the overlay takes it, and a click that
 //! selects no text dismisses it; Cmd+C copies the selected text and the
 //! Copy action beside the title puts the whole error on the pasteboard. Cmd+R loads the latest build again.
 //!
@@ -330,10 +332,20 @@ fn in_window(ui: &RefCell<DevUi>, event: &NSEvent) -> bool {
         return false;
     };
     let mtm = MainThreadMarker::new().expect("main thread");
-    let ours = view.container().window();
-    event
-        .window(mtm)
-        .is_some_and(|w| ours.as_deref() == Some(&*w))
+    let Some(window) = event.window(mtm) else {
+        return false;
+    };
+    [view.container().window(), overlay_container(&view).window()]
+        .iter()
+        .any(|ours| ours.as_deref() == Some(&*window))
+}
+
+/// Where the status line and the update prompt go: the app's own window
+/// the developer sees (an app mounting `<Window>` shows nothing in the
+/// host's window, which stays hidden), else the host's container.
+fn overlay_container(view: &AppView) -> Retained<NSView> {
+    crate::window::visible_container(view.surface())
+        .unwrap_or_else(|| Retained::from(view.container()))
 }
 
 fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
@@ -565,7 +577,7 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
     let Some(view) = ui.view.upgrade() else {
         return;
     };
-    let container = view.container();
+    let container = overlay_container(&view);
     let (pill, label) = match &ui.status {
         Some((pill, label)) => (pill.clone(), label.clone()),
         None => {
@@ -586,11 +598,13 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
             label.setTextColor(Some(&NSColor::whiteColor()));
             label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
             pill.addSubview(&label);
-            container.addSubview(&pill);
             ui.status = Some((pill.clone(), label.clone()));
             (pill, label)
         }
     };
+    if crate::view::superview(&pill).as_deref() != Some(&*container) {
+        container.addSubview(&pill);
+    }
     label.setStringValue(&NSString::from_str(text));
     // Centered at the top, at most the width of the view less margins.
     let bounds = container.bounds();
@@ -663,7 +677,7 @@ fn show_prompt(ui: &RefCell<DevUi>) {
     let Some(view) = state.view.upgrade() else {
         return;
     };
-    let container = view.container();
+    let container = overlay_container(&view);
     let button = match &state.prompt {
         Some(button) => button.clone(),
         None => {
@@ -673,13 +687,15 @@ fn show_prompt(ui: &RefCell<DevUi>) {
             let button: Retained<ReloadButton> =
                 unsafe { msg_send![super(button), initWithFrame: NSRect::ZERO] };
             let button: Retained<NSButton> = Retained::into_super(button);
-            button.setBezelStyle(objc2_app_kit::NSBezelStyle::Inline);
+            button.setBezelStyle(objc2_app_kit::NSBezelStyle::Badge);
             button.setControlSize(objc2_app_kit::NSControlSize::Small);
             button.setTitle(&NSString::from_str(PROMPT_TITLE));
-            if let Some(image) = objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str("arrow.clockwise"),
-                None,
-            ) {
+            if let Some(image) =
+                objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str("arrow.clockwise"),
+                    None,
+                )
+            {
                 button.setImage(Some(&image));
                 button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
@@ -691,11 +707,13 @@ fn show_prompt(ui: &RefCell<DevUi>) {
                 button.setAction(Some(sel!(reload:)));
             }
             button.sizeToFit();
-            container.addSubview(&button);
             state.prompt = Some(button.clone());
             button
         }
     };
+    if crate::view::superview(&button).as_deref() != Some(&*container) {
+        container.addSubview(&button);
+    }
     let bounds = container.bounds();
     let size = button.frame().size;
     // The container is not flipped: y grows upwards.

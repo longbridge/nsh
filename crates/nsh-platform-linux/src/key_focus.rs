@@ -441,6 +441,9 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -460,6 +463,11 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        // A key no binding takes may be typed text one takes (a list's
+        // typeahead).
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -472,6 +480,9 @@ pub(crate) fn press(
     if let Some(event) = event {
         match crate::keymap::raw(surface, event, repeat) {
             crate::keymap::RawFire::Consumed => return true,
+            crate::keymap::RawFire::None if crate::keymap::typed(surface, event, repeat) => {
+                return true;
+            }
             crate::keymap::RawFire::None | crate::keymap::RawFire::Passed => {}
         }
     }

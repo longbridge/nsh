@@ -300,6 +300,9 @@ ops::WheelDelta::xy ->                                           # a delta in it
 shader::NavShaderSpec.duration                                   # time (milliseconds, as JS gives it)
 shader::builtins(scale)                                          # pixels per point, a ratio
 shader::builtins(time)                                           # time
+shader::ShaderLayer.render_scale                                 # a fraction of the device's pixels per point, a ratio
+shader::ShaderLayer::with_render_scale(scale)                    # a fraction of the device's pixels per point, a ratio
+ops::Prop::ShaderRenderScale.0                                   # a fraction of the device's pixels per point, a ratio
 shape::SMOOTHING                                                 # a corner smoothing factor
 style::Color::to_f64 ->                                          # color components
 style::LineHeight::Em.0                                          # a multiple of the element's font size
@@ -439,6 +442,7 @@ element::host::Painter::miter_limit(limit)                            # a ratio 
 element::host::Scroll::zoom(scale)                                    # a zoom scale factor
 element::host::Scroll::zoom_range(max)                                # a zoom scale factor
 element::host::Scroll::zoom_range(min)                                # a zoom scale factor
+element::host::ShaderView::render_scale(scale)                        # a fraction of the device's pixels per point, a ratio
 element::host::Video::progress_interval(ms)                           # time
 element::host::Video::rate(rate)                                      # a playback rate multiplier
 element::host::Video::volume(volume)                                  # audio volume, 0..1

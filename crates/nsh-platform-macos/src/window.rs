@@ -429,6 +429,19 @@ impl Held {
     }
 }
 
+/// A resignation awaiting AppKit's choice of the next key window.
+struct PendingBlur(NodeId);
+
+impl PendingBlur {
+    fn capture(id: NodeId, held: &Held) -> Option<Self> {
+        held.close_on_blur.get().then_some(Self(id))
+    }
+
+    fn closes(&self, held: &Held, key: Option<NodeId>, parent: Option<NodeId>) -> bool {
+        held.close_on_blur.get() && key != Some(self.0) && parent != Some(self.0)
+    }
+}
+
 /// Where a new window first shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Showing {
@@ -1320,6 +1333,7 @@ pub(crate) fn hide(surface: &Surface, id: NodeId, window: &NSWindow) {
         .unwrap_or(true)
     };
     if now {
+        crate::input::window_hidden(surface, id);
         window.orderOut(None);
         lost_key(surface, window);
     }
@@ -1335,6 +1349,7 @@ pub(crate) fn hidden_after_full_screen(surface: &Surface, target: Target) {
     let Some(window) = window_of(surface, id) else {
         return;
     };
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     report(surface, id);
@@ -2100,8 +2115,10 @@ pub(crate) fn became_key(surface: &Surface, window: &NSWindow) {
         && let Some(id) = id_of(surface, &old)
     {
         report(surface, id);
-        if id != ROOT_ID {
-            resigned_key(surface, id);
+        if id != ROOT_ID
+            && let Some(blur) = pending_blur(surface, id)
+        {
+            resigned_key(surface, blur);
         }
     }
     if let Some(id) = id_of(surface, window) {
@@ -2272,6 +2289,7 @@ fn dismiss(surface: &Surface, id: NodeId, cause: WindowCloseCause) {
     if let Some(w) = surface.windows.borrow().get(&id) {
         w.showing.set(Showing::Done);
     }
+    crate::input::window_hidden(surface, id);
     window.orderOut(None);
     lost_key(surface, &window);
     for child in children(surface, id) {
@@ -2312,28 +2330,23 @@ pub(crate) fn escape(surface: &Rc<Surface>) -> bool {
 
 /// Window `id` stopped being the key window: with `closeOnBlur` it
 /// closes, unless the focus went to a window it owns.
-fn resigned_key(surface: &Surface, id: NodeId) {
-    if !with_held(surface, id, |h| h.close_on_blur.get()).unwrap_or(false) {
-        return;
-    }
+fn pending_blur(surface: &Surface, id: NodeId) -> Option<PendingBlur> {
+    with_held(surface, id, |held| PendingBlur::capture(id, held)).flatten()
+}
+
+fn resigned_key(surface: &Surface, blur: PendingBlur) {
+    let id = blur.0;
     let Some(window) = window_of(surface, id) else {
         return;
     };
     if !window.isVisible() {
         return;
     }
-    let key = app_key_window(surface.mtm);
-    let to_child = key
+    let key = app_key_window(surface.mtm)
         .as_deref()
-        .and_then(|k| id_of(surface, k))
-        .is_some_and(|k| {
-            surface
-                .windows
-                .borrow()
-                .get(&k)
-                .is_some_and(|w| w.parent == Some(id))
-        });
-    if !to_child {
+        .and_then(|w| id_of(surface, w));
+    let parent = key.and_then(|k| surface.windows.borrow().get(&k)?.parent);
+    if with_held(surface, id, |held| blur.closes(held, key, parent)) == Some(true) {
         dismiss(surface, id, WindowCloseCause::Blur);
     }
 }
@@ -2643,10 +2656,14 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &objc2_foundation::NSNotification) {
             let (key, id) = *self.ivars();
+            let Some(blur) = Surface::with_key(key).and_then(|surface| pending_blur(&surface, id))
+            else {
+                return;
+            };
             // After AppKit picked the next key window.
             DispatchQueue::main().exec_async(move || {
                 if let Some(surface) = Surface::with_key(key) {
-                    resigned_key(&surface, id);
+                    resigned_key(&surface, blur);
                 }
             });
         }
@@ -2758,6 +2775,26 @@ pub(crate) mod dock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_blur_respects_the_policy_when_focus_was_lost() {
+        let held = Held::default();
+        let blur = PendingBlur::capture(4, &held);
+        held.close_on_blur.set(true);
+        assert!(!blur.is_some_and(|blur| blur.closes(&held, None, None)));
+    }
+
+    #[test]
+    fn deferred_blur_checks_where_focus_settled() {
+        let held = Held::default();
+        held.close_on_blur.set(true);
+        let blur = PendingBlur::capture(4, &held).unwrap();
+        assert!(blur.closes(&held, None, None));
+        assert!(!blur.closes(&held, Some(5), Some(4)));
+        assert!(!blur.closes(&held, Some(4), None));
+        held.close_on_blur.set(false);
+        assert!(!blur.closes(&held, None, None));
+    }
 
     #[test]
     fn a_window_opens_where_the_app_asks() {
