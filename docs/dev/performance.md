@@ -4,6 +4,30 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
+against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
+every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of
+every block moves, a table's cells and their paragraphs included, so a scroll that mounted a few tables recomputed it
+for each of their cells. It now follows `doc_frames_rev`, which only top-level blocks' frames move.
+`examples/bench/RichEditorWideTables.tsx` (130 sections, about 1,200 blocks) on the web, headless Chrome, 40 wheel
+steps of 1,500 pt 16 ms apart, the web profile without stripping, three runs each:
+
+| Tables | Before: long tasks (total) | Before: frame gap p95 | After: long tasks (total) | After: frame gap p95 |
+|---|---:|---:|---:|---:|
+| `fullWidth` | 19–28 (1,159–1,664 ms) | 68–71 ms | 9–12 (526–711 ms) | 59–62 ms |
+| not `fullWidth` | 5–7 (321–441 ms) | 55–57 ms | 4–5 (241–314 ms) | 50–51 ms |
+
+Screenshots after the scroll settles, at five offsets with and without `fullWidth`, are identical before and after.
+On macOS (`nsh test --target macos --fps`, debug, scrolling the bench by 3,000 pt for 6 s, before and after
+alternated three times each), the js time of a commit that mounts new blocks went from 25–43 ms to 9–13 ms; the
+core's time per commit (21–54 ms) and the main thread's frames did not change. `examples/bench/jank/jank.py`, which
+has no RichEditor, measured the same before and after (startup 668–681 ms, scroll frame p95 4.1–4.6 ms).
+The first commit (`echo 'await app.wait(100)' | nsh test examples/bench/RichEditorWideTables.tsx --trace`, debug,
+three runs each): 201–225 ms (list js 52–57 ms) before, 158–189 ms (list js 19–21 ms) after, both 15,369 mount items
+and 975 nodes. `a_long_document_is_as_high_before_it_scrolls_as_after` keeps the window following the top-level
+frames as they are first measured, and `a_long_document_of_tables_mounts_the_blocks_scrolled_to` keeps it following
+the scroll.
+
 Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
 macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
 again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated

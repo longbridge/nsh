@@ -499,7 +499,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     let window_rv = rv.clone();
     let window = computed(move || {
         window_rv.doc_rev.get();
-        window_rv.layout_rev.get();
+        window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
         let tree = window_rv.tree.borrow();
         let items = tree
@@ -2334,8 +2334,11 @@ impl Rv {
         if geo.frames.get(&id) == Some(&(parent, frame)) {
             return;
         }
-        geo.frames.insert(id, (parent, frame));
+        let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
+        if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
+            self.doc_frames_rev.update(|r| *r += 1);
+        }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
     }
