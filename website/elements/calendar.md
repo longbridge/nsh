@@ -315,8 +315,17 @@ disabled days, which take no focus. Then:
 
 In a right-to-left layout the weeks run from the right, so Left is the day after and Right the day before; Up and Down
 keep the weeks. A key that reaches a disabled day goes on to the next day that is not, in the direction it moves (Home
-and End back toward the day they left). Moving past the shown months turns them. Previous, the toggles, Next, the months and the years take
+and End back toward the day they left). Moving past the shown months turns them. Previous, the toggles and Next take
 presses.
+
+The month view and each page of the year view are one stop of Tab too, on the shown month or year:
+
+| Key | Action |
+|---|---|
+| Arrow keys | The month or year beside, above or below, mirrored in a right-to-left layout. Past a page's edge the years turn to the next page. |
+| Home / End | The first or last of the row. |
+| Page Up / Page Down | The same place a page of years before or after. |
+| Return, Space | Picks the month or year and gives the days the focus. |
 `gpui-base`'s days take presses only; the keys are NSH's, after the WAI-ARIA date picker dialog.
 
 ## Accessibility

@@ -26,6 +26,10 @@
 //!   ends, Page Up and Down a month (with Shift a year), Return and Space
 //!   select. Disabled days take no focus: a move passes over them, and
 //!   the stop is never on one. Moving past the shown months turns them.
+//!   The months and a page of years are one stop each, on the shown month
+//!   or year: the arrows move in the grid, Home and End to the row's ends,
+//!   Page Up and Down turn the page of years, and Return and Space pick,
+//!   giving the days the focus.
 //! - **Items**: every control is an item the app draws (`renderItem`,
 //!   [`CalendarEntry`]: what it is, its kind, value and date, never its
 //!   state) and styles (`itemClass`): `selected:` on the selected date or
