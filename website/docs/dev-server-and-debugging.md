@@ -120,7 +120,8 @@ form while you, or an agent, edit the code. A build error still shows the [error
 the app keeps running the last build that worked.
 
 Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
-that waits before each step. The macOS host asks first today; the other hosts still apply each build as it comes.
+that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
+host still apply each build as it comes.
 
 ## Rust edits
 
