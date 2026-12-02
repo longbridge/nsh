@@ -387,10 +387,16 @@ views that report it:
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
-  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag. It
+  lifts at rest, as the iOS agent's does: the app's time since the drag left it down (`Finger::held_at`, a `wait`)
+  passes for it, it rests out what that lacks of the velocity window still down (so a long press due meanwhile comes
+  first), and the lift is a velocity sample of its own, as a platform's up event: its touch's `timestamp` comes that
+  much after the last move, and the gesture ends with no speed.
 - `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
   `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
-  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). The touches' time counts a
+  display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
+  Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
