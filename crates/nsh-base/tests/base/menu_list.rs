@@ -456,6 +456,8 @@ fn a_list_removed_while_the_keys_wait_for_its_row_is_forgotten() {
     app.press_key("up").unwrap();
     app.press_key("up").unwrap();
     app.press_key("x").unwrap();
+    // Past typeahead's pause, so the Space below chooses rather than going
+    // on what was typed.
     app.wait(std::time::Duration::from_millis(1100)).unwrap();
     // The items left are walked as before: Down from nothing focused is
     // Before.

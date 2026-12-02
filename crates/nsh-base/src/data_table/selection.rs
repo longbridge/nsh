@@ -157,6 +157,40 @@ impl Nav<'_> {
         }
     }
 
+    /// The cell Tab (`forward`) or Shift+Tab moves to when cells select:
+    /// along the row, then to the next (or previous) row's first (or last)
+    /// cell, as a spreadsheet's. `None` past the last cell or before the
+    /// first, and when cells do not select: there the key goes on and the
+    /// focus leaves the table (WAI-ARIA's grid). `wrap` does not apply.
+    pub(crate) fn tab(&self, from: Selection, forward: bool) -> Option<Selection> {
+        if !self.selectable.cells || self.rows == 0 || self.columns.is_empty() {
+            return None;
+        }
+        let last_row = self.rows - 1;
+        let last = self.columns.len() - 1;
+        if from == Selection::None {
+            return Some(if forward {
+                Selection::Cell(0, self.columns[0])
+            } else {
+                Selection::Cell(last_row, self.columns[last])
+            });
+        }
+        let row = from.row().map_or(0, |row| row.min(last_row));
+        let at = from
+            .column()
+            .and_then(|col| self.columns.iter().position(|&def| def == col));
+        let (row, to) = match (at, forward) {
+            (None, true) => (row, 0),
+            (None, false) => (row, last),
+            (Some(at), true) if at < last => (row, at + 1),
+            (Some(_), true) if row < last_row => (row + 1, 0),
+            (Some(at), false) if at > 0 => (row, at - 1),
+            (Some(_), false) if row > 0 => (row - 1, last),
+            (Some(_), _) => return None,
+        };
+        Some(Selection::Cell(row, self.columns[to]))
+    }
+
     /// The row after a vertical `movement` (Home and End are the first and
     /// last row).
     fn vertical(&self, row: Option<usize>, movement: Move) -> Option<usize> {
