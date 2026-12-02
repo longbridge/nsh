@@ -369,6 +369,32 @@ impl TablePrefix {
         Some((table, cache))
     }
 
+    /// `source`, whose one open block the general parser already read as
+    /// `table`, as a checkpoint of its complete rows. GFM does not require
+    /// the delimiter to start with a pipe; the strict row fragments do, but
+    /// here the parser has confirmed what the lines mean. The rows still
+    /// need explicit leading pipes: those are what makes a completed row
+    /// independent of the rows around it.
+    fn from_read(source: &str, table: &Table) -> Option<Self> {
+        if !Self::local(source) {
+            return None;
+        }
+        let (header_end, row_count) = Self::shape_with(source, false)?;
+        if row_count != table.rows.len() {
+            return None;
+        }
+        let body = &source[header_end..];
+        let complete = Self::complete_lines(body);
+        let cached = source.rfind('\n').map_or(0, |at| at + 1);
+        Some(Self {
+            source: source[..cached].to_owned(),
+            header_end,
+            align: table.align.clone(),
+            head: table.head.clone(),
+            rows: table.rows[..complete].to_vec(),
+        })
+    }
+
     /// The end of the header of a strict pipe table and how many body lines
     /// it has: an unindented header and delimiter with explicit leading pipes,
     /// then only lines with an explicit leading pipe to the end of the
@@ -376,11 +402,17 @@ impl TablePrefix {
     /// trailing blank line are valid Markdown but not this shape; the general
     /// parser reads them.
     fn shape(source: &str) -> Option<(usize, usize)> {
+        Self::shape_with(source, true)
+    }
+
+    /// [`Self::shape`], with the delimiter's leading pipe required only for
+    /// parsing row fragments before the table is confirmed (`strict`).
+    fn shape_with(source: &str, strict: bool) -> Option<(usize, usize)> {
         let mut lines = source.split_inclusive('\n');
         let head = lines.next()?;
         let rule = lines.next()?;
         if !head.starts_with('|')
-            || !rule.starts_with('|')
+            || (strict && !rule.starts_with('|'))
             || !rule.ends_with('\n')
             || !rule.contains('-')
             || !rule
@@ -403,7 +435,7 @@ impl TablePrefix {
     /// Never elide source that can affect whole-tree math or the converter's
     /// private character offsets.
     fn local(text: &str) -> bool {
-        !text.contains(['$', super::cjk::MARK, super::autolink::END])
+        !text.contains(['$', super::cjk::MARK, super::autolink::END]) && !private_entity(text)
     }
 
     /// `rows` of the table whose header (with its delimiter row) is `header`,
@@ -473,12 +505,20 @@ impl TablePrefix {
     ) -> Option<Table> {
         let fragment = [header, rows].concat();
         let tree = tree(parser, &fragment, false);
-        let [Node::Table(grid)] = tree.root.children()?.as_slice() else {
+        let nodes = tree.root.children()?.as_slice();
+        if !matches!(nodes, [Node::Table(_)]) {
             return None;
-        };
+        }
         let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
         converter.source = tree.source;
-        let Block::Table(table) = converter.table(grid) else {
+        // Go through the same top-level block conversion as one parse: its
+        // depth accounting decides what nested inline content still is.
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        if blocks.len() != 1 {
+            return None;
+        }
+        let Some(Block::Table(table)) = blocks.pop() else {
             return None;
         };
         Some(table)
@@ -519,6 +559,51 @@ impl TablePrefix {
             rows,
         })
     }
+}
+
+/// Whether `text` holds a numeric character reference that Markdown decodes
+/// to the private emphasis mark. A fragment cannot tell that character from
+/// one inserted before parsing, so the strict table path leaves such source
+/// to the general parser. (Numeric references to the URL end, a C1 control,
+/// decode to the replacement character instead.)
+fn private_entity(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at + 2 < bytes.len() {
+        if bytes[at] != b'&' || bytes[at + 1] != b'#' {
+            at += 1;
+            continue;
+        }
+        let mut i = at + 2;
+        let (radix, max) = match bytes.get(i) {
+            Some(b'x' | b'X') => {
+                i += 1;
+                (16, 6)
+            }
+            Some(b'0'..=b'9') => (10, 7),
+            _ => {
+                at += 2;
+                continue;
+            }
+        };
+        let start = i;
+        let mut value = 0;
+        while i < bytes.len() && i - start < max {
+            let digit = match bytes[i] {
+                b @ b'0'..=b'9' => u32::from(b - b'0'),
+                b @ b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
+                b @ b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
+                _ => break,
+            };
+            value = value * radix + digit;
+            i += 1;
+        }
+        if i > start && bytes.get(i) == Some(&b';') && value == super::cjk::MARK as u32 {
+            return true;
+        }
+        at += 2;
+    }
+    false
 }
 
 /// What a read of a text gives besides the blocks before the boundary.
@@ -573,14 +658,24 @@ impl Prefix {
             return;
         }
         let mut to = cut + step;
+        let mut probed = false;
         while !self.whole {
             // A read ends where a boundary may: after a line that follows
             // a blank line. Lines with none between them (a long list, a
             // table, code) are not read for nothing. When there is no such
-            // line ahead, still take one behind the step: prose before one
-            // long block is final, and the block's own reader may be able
-            // to keep what it reads (a strict table is).
-            let Some(next) = after_blank(text, to).or_else(|| after_blank(text, cut)) else {
+            // line ahead, one bounded look behind the step may still find
+            // the start of a strict table, whose own reader can keep what it
+            // reads. It happens once: probing again where the boundary did
+            // not move would defeat the doubling below.
+            let next = match after_blank(text, to) {
+                Some(next) => Some(next),
+                None if !probed => {
+                    probed = true;
+                    table_probe(text, cut, to)
+                }
+                None => None,
+            };
+            let Some(next) = next else {
                 return;
             };
             if text.len() - next < step {
@@ -662,15 +757,22 @@ impl Prefix {
         // is one line with an explicit leading pipe, no other block follows,
         // and no definition or plugin can change what a row means. Anything
         // outside that shape falls through to the tree of the whole tail.
-        if open && parser.plugins.is_empty() {
+        // A checkpoint is append-only state, so it is reused while moving the
+        // boundary too; fragmenting an unconfirmed tail is for the final read,
+        // where its table is converted.
+        if parser.plugins.is_empty() {
             let mut cached_table = self.table.take();
             if let Some(cache) = &mut cached_table
                 && let Some(table) = cache.append(parser, conversion, &source)
             {
                 self.table = cached_table;
-                return Some(Read::Open(vec![Block::Table(table)]));
+                return Some(Read::Open(if open {
+                    vec![Block::Table(table)]
+                } else {
+                    Vec::new()
+                }));
             }
-            if let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
+            if open && let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
                 self.table = Some(cache);
                 return Some(Read::Open(vec![Block::Table(table)]));
             }
@@ -759,6 +861,12 @@ impl Prefix {
             converter.slugger.mark();
             converter.blocks_into(&nodes[count..], &mut after);
             converter.slugger.rewind();
+        }
+        if open
+            && parser.plugins.is_empty()
+            && let [Block::Table(table)] = after.as_slice()
+        {
+            self.table = TablePrefix::from_read(&source[to..], table);
         }
         self.slugger = std::mem::take(&mut converter.slugger);
 
@@ -1100,9 +1208,16 @@ fn boundary(
         // item's marker (which the scans read as blank).
         let before = &tail[..at.checked_sub(1)?];
         let blank = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
-        // The line has ended, shows text, and is as written.
+        // The line has ended, shows text, and is as written. It does not
+        // start with a byte-order mark: `markdown-rs` ignores one at the
+        // start of what it parses, so cutting there would change the line.
         let end = at + tail[at..].find('\n')?;
-        if !blank.trim().is_empty() || tail[at..end].trim().is_empty() || end >= unchanged {
+        let line = &tail[at..end];
+        if !blank.trim().is_empty()
+            || line.trim().is_empty()
+            || line.starts_with('\u{feff}')
+            || end >= unchanged
+        {
             return None;
         }
         // Where the line is in the text as parsed.
@@ -1243,6 +1358,39 @@ fn after_blank(text: &str, from: usize) -> Option<usize> {
         }
         at = start;
     }
+}
+
+/// The end of the header line of what looks like a pipe table, found after
+/// a blank line no further than `before`; `None` for the ordinary blocks
+/// the exponential scan alone reads. This is a cheap syntactic probe only:
+/// the Markdown parse still decides whether the lines are a table, and the
+/// strict table reader decides whether their rows can be fragmented.
+fn table_probe(text: &str, from: usize, before: usize) -> Option<usize> {
+    let mut from = from;
+    while let Some(end) = after_blank(text, from) {
+        if end > before {
+            return None;
+        }
+        let newline = end.checked_sub(1)?;
+        let start = text[..newline].rfind('\n').map_or(0, |i| i + 1);
+        if text[start..newline].starts_with('|')
+            && let Some(rule_end) = text[end..].find('\n').map(|i| end + i)
+        {
+            let rule = &text[end..rule_end];
+            if rule.contains('-')
+                && rule
+                    .trim()
+                    .bytes()
+                    .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+            {
+                return Some(end);
+            }
+        }
+        // Stay on the candidate's newline: the scan after it must see a
+        // blank line that immediately follows it.
+        from = end.saturating_sub(1);
+    }
+    None
 }
 
 /// `line` after the marker of a list item it starts with, if any.
@@ -1511,6 +1659,106 @@ mod tests {
             );
             assert_eq!(read.boundary(), table_at, "streaming {streaming}");
             assert!(read.prefix.table.is_some(), "streaming {streaming}");
+        }
+    }
+
+    /// A GFM delimiter need not start with a pipe. Such a table is not
+    /// fragmented before the parser confirms it, but completed rows are
+    /// cached once it has been confirmed.
+    #[test]
+    fn delimiter_without_leading_pipe_keeps_completed_rows() {
+        let make = |rows: usize| {
+            let mut source = String::from("| a | b |\n---|---\n");
+            for n in 0..rows {
+                source.push_str(&format!("| value_{n} | {n} |\n"));
+            }
+            source
+        };
+        assert!(
+            TablePrefix::parse(&parser(false), ConversionId::next(), &make(1_000)).is_none(),
+            "a delimiter without a leading pipe is outside the strict fragments"
+        );
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            let source = make(1_000);
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            let cached = read
+                .prefix
+                .table
+                .as_ref()
+                .expect("the confirmed table caches its completed rows");
+            assert_eq!(cached.rows.len(), 1_000, "streaming {streaming}");
+            let source = make(1_030);
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            let cached = read
+                .prefix
+                .table
+                .as_ref()
+                .expect("the checkpoint survives an append");
+            assert_eq!(cached.rows.len(), 1_030, "streaming {streaming}");
+        }
+    }
+
+    /// A fragment converted as a top-level block keeps the depth accounting
+    /// of one parse: deeply nested emphasis in a cell is text, as in the
+    /// whole document, not a link one level shallower.
+    #[test]
+    fn fragmented_tables_keep_top_level_depth() {
+        let marks = "*".repeat(62);
+        let source = format!("| a |\n|---|\n| {marks}[click](url){marks} |\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            let mut read = Incremental::default();
+            let document = read.parse(&parser, &shared(&source)).document();
+            assert_eq!(document, whole, "streaming {streaming}");
+        }
+    }
+
+    /// An entity can decode to the private characters inserted for CJK
+    /// emphasis and URL ends. Since a fragment cannot tell those from the
+    /// characters it inserted itself, such a table stays on the general
+    /// parser instead of stitching cells with different text.
+    #[test]
+    fn private_entities_in_tables_fall_back() {
+        for entity in [
+            "&#xFDD0;",
+            "&#XFDD0;",
+            "&#x00fdd0;",
+            "&#64976;",
+            "&#064976;",
+        ] {
+            assert!(private_entity(entity), "{entity}");
+        }
+        for entity in ["&#xFDD0", "&#x110000;", "&#133;", "&#x85;"] {
+            assert!(!private_entity(entity), "{entity}");
+        }
+        let mut source = String::from("| a | b |\n|---|---|\n| a&#xFDD0;b | x |\n");
+        for n in 0..127 {
+            source.push_str(&format!("| value_{n} | x |\n"));
+        }
+        source.push_str("| https://a.dev。后 | x |\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert!(
+                read.prefix.table.is_none(),
+                "streaming {streaming}: the table must not be fragmented"
+            );
         }
     }
 
@@ -2291,6 +2539,63 @@ mod tests {
         assert_eq!(steps(&format!("{TYPICAL}\n\n{DEFINITIONS}")), 0);
     }
 
+    /// `markdown-rs` ignores a byte-order mark only at the start of the
+    /// text it is given. A boundary there would make the same line a
+    /// heading in the tail although it is text in the whole document.
+    #[test]
+    fn boundaries_reject_leading_byte_order_marks() {
+        let source = format!("Intro.\n\n\u{feff}# Result\n{}\n", "x".repeat(66_000));
+        assert!(source.len() > 2 * STEP);
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            assert!(
+                matches!(
+                    whole.blocks.as_slice(),
+                    [Block::Paragraph { .. }, Block::Paragraph { .. }]
+                ),
+                "streaming {streaming}: {:?}",
+                whole.blocks
+            );
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                whole,
+                "streaming {streaming}"
+            );
+            assert_eq!(read.boundary(), 0, "streaming {streaming}");
+        }
+    }
+
+    /// Blank lines inside a fenced block are no boundaries. Probing behind
+    /// the exponential scan for a table must not turn their parse attempts
+    /// back into a linear walk of the block.
+    #[test]
+    fn blanked_code_keeps_exponential_backoff() {
+        use super::super::PARSED_BYTES;
+        let mut source = String::from("Intro.\n\n```rust\n");
+        for _ in 0..600 {
+            source.push_str("    value += compute();\n\n");
+        }
+        for _ in 0..4_500 {
+            source.push_str("    xx += 1;\n");
+        }
+        source.push_str("```\n");
+        assert!(source.len() > 2 * STEP, "{} bytes", source.len());
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            PARSED_BYTES.with(|bytes| bytes.set(0));
+            assert_eq!(super::super::parse(&parser, &source), whole);
+            let parsed = PARSED_BYTES.with(|bytes| bytes.get());
+            assert!(
+                parsed <= 4 * source.len(),
+                "streaming {streaming}: parses read {parsed} of {} bytes in all",
+                source.len()
+            );
+        }
+    }
+
     /// A long text is never parsed whole: one parse grows faster than the
     /// text does, so each parse reads about a [`STEP`] of it.
     #[test]
@@ -2326,6 +2631,12 @@ mod tests {
         assert_eq!(after_blank("a\nb\n \t\nc\nd\n", 3), Some(9));
         assert_eq!(after_blank("a\nb\nc\n", 0), None);
         assert_eq!(after_blank("a\n\nc", 0), None);
+        let table_text = "One.\n\nTwo.\n\n| a |\n|---|\n| 1 |\n";
+        assert_eq!(
+            table_probe(table_text, 0, table_text.len()),
+            Some(table_text.find("|---|").unwrap())
+        );
+        assert_eq!(table_probe("One.\n\nTwo.\n\nThree.\n", 0, 24), None);
         let parser = parser(false);
         let typical = TYPICAL.repeat(4);
         let step = typical.len() / 3;
