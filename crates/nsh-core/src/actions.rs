@@ -517,6 +517,9 @@ fn default_table(os: Os, apple: bool) -> &'static str {
 }
 
 #[cfg(test)]
+mod platform_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
