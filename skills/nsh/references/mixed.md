@@ -290,6 +290,11 @@ All of these rows were compiled and called from TSX. A wrong argument names the 
 
 A synchronous call that blocks freezes the app too. A synchronous call costs about what a JS method call does, so crossing is rarely a reason to move code. Embedded under limits, a call over its budget (default 2 s) is cut off.
 
+In a Rust module function use `nsh_core::data_dir()` for the NSH app's persistent files and
+`nsh_core::cache_dir()` for files it can regenerate. These per-app paths are available in synchronous calls
+during startup. The data path matches `process.dataDir`. Read the paths on the engine thread and move them
+into background work if needed.
+
 ### Argument and result types
 
 | Rust | TS |

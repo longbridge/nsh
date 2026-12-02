@@ -12,6 +12,11 @@
 //! ([`Hosted`]): drawn above the whole app, modals included, with Direct2D
 //! and DirectWrite, laid out against the root's size and placed again when
 //! the window is resized ([`crate::surface::Surface::on_resized`]).
+//!
+//! A build after the first does not interrupt the app: the client keeps it
+//! and the host shows a small "Update ready · Reload" button at the top
+//! center ([`DevEvent::UpdateReady`]); a click, Ctrl+R or F5 applies it
+//! ([`DevClient::reload`]).
 
 use std::{
     borrow::Cow,
@@ -143,6 +148,10 @@ struct DevUi {
     /// The latest bundle with its server run and number, for reloads.
     latest: Option<(u64, u64, Bundle)>,
     status: Option<Rc<StatusLine>>,
+    /// The update prompt, while a build waits for the developer.
+    prompt: Option<Rc<ReloadPrompt>>,
+    /// The session's client, which applies the build that waits.
+    client: std::sync::Weak<DevClient>,
     error: Option<Rc<ErrorOverlay>>,
     /// The window waits for the app's options to show: it shows when the
     /// first app comes, unless they say it starts hidden, or an error does
@@ -185,6 +194,8 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         running: None,
         latest: None,
         status: None,
+        prompt: None,
+        client: std::sync::Weak::new(),
         error: None,
         held: true,
     }));
@@ -221,6 +232,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         .collect();
     host.tests = true;
     host.attach = true;
+    host.reload_prompt = true;
     // A test session (`nsh test --target windows`), or a development
     // session `nsh test --attach` may drive: the surface keeps the model the
     // agent's steps see, from the first bundle on (posted messages keep
@@ -267,6 +279,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
             let client = Arc::new(client);
             tester.set_client(&client);
             *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
+            ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
                 _client: client,
@@ -284,8 +297,9 @@ fn session(key: u64) -> Option<Rc<RefCell<DevUi>>> {
     SESSIONS.with(|s| s.borrow().get(&key).cloned())
 }
 
-/// Ctrl+R (as on Linux, Cmd+R on macOS) and F5 (Windows' own) load the
-/// latest build again, wherever the window's focus is.
+/// Ctrl+R (as on Linux, Cmd+R on macOS) and F5 (Windows' own) apply the
+/// build that waits ([`DevEvent::UpdateReady`]), or load the latest build
+/// again, wherever the window's focus is.
 fn install_reload_key(surface: &crate::surface::Surface, key: u64) {
     const VK_R: u16 = 0x52;
     const VK_F5: u16 = 0x74;
@@ -300,7 +314,11 @@ fn install_reload_key(surface: &crate::surface::Surface, key: u64) {
             return false;
         };
         if !event.repeat {
-            reload_latest(&ui);
+            if ui.borrow().prompt.is_some() {
+                apply_update(&ui);
+            } else {
+                reload_latest(&ui);
+            }
         }
         true
     }));
@@ -376,6 +394,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             view.load(app);
         }
         DevEvent::Building => show_status(ui, Status::Building),
+        DevEvent::UpdateReady => {
+            hide_status(ui);
+            show_prompt(ui);
+        }
         DevEvent::BuildFailed(message) => {
             hide_status(ui);
             show_error(ui, "Build failed", &message, false)
@@ -449,6 +471,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             }
             let Some(view) = view else { return };
             log::info!("loading build {version}");
+            hide_prompt(ui);
             hide_error(ui);
             if running.is_none_or(|(s, _)| s != session)
                 && let Some(window) = &bundle.main_window
@@ -490,6 +513,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 log::info!("updating to build {version}");
                 ui.borrow_mut().running = Some((session, version));
                 hide_status(ui);
+                hide_prompt(ui);
                 hide_error(ui);
             }
         }
@@ -529,6 +553,13 @@ fn place(ui: &DevUi, size: (f32, f32)) {
             rect(r.0, r.1, r.2, r.3),
         );
     }
+    if let Some(prompt) = &ui.prompt {
+        let r = prompt.layout(size.0);
+        ui.root.set_native(
+            &(prompt.clone() as Rc<dyn Hosted>),
+            rect(r.0, r.1, r.2, r.3),
+        );
+    }
     if let Some(error) = &ui.error {
         ui.root.set_native(
             &(error.clone() as Rc<dyn Hosted>),
@@ -557,6 +588,33 @@ fn hide_status(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(line) = ui.status.take() {
         ui.root.remove_native(&(line as Rc<dyn Hosted>));
+    }
+}
+
+fn show_prompt(ui: &RefCell<DevUi>) {
+    let mut state = ui.borrow_mut();
+    if state.prompt.is_some() {
+        return;
+    }
+    state.prompt = Some(Rc::new(ReloadPrompt::new(state.key)));
+    let size = root_size(&state);
+    place(&state, size);
+}
+
+fn hide_prompt(ui: &RefCell<DevUi>) {
+    let mut ui = ui.borrow_mut();
+    if let Some(prompt) = ui.prompt.take() {
+        ui.root.remove_native(&(prompt as Rc<dyn Hosted>));
+    }
+}
+
+/// The developer chose to reload: the client applies the build that waits,
+/// or has the session start again after a change to the app's Rust code.
+fn apply_update(ui: &RefCell<DevUi>) {
+    let client = ui.borrow().client.upgrade();
+    hide_prompt(ui);
+    if let Some(client) = client {
+        client.reload();
     }
 }
 
@@ -797,6 +855,154 @@ impl Hosted for StatusLine {
 
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
         false
+    }
+}
+
+/// What the update prompt says.
+const PROMPT_TITLE: &str = "Update ready · Reload";
+/// Segoe MDL2 Assets' Refresh glyph (Windows 10 and later).
+const PROMPT_ICON: &str = "\u{E72C}";
+/// The update prompt's padding (points): sideways, then up and down.
+const PROMPT_PAD: (f32, f32) = (12.0, 5.0);
+/// Between the prompt's icon and its title.
+const PROMPT_GAP: f32 = 6.0;
+
+/// The update prompt: a small pill at the top center, clear of the
+/// caption buttons, in the system's light or dark colors, with hover and
+/// pressed states. A click applies the build that waits.
+struct ReloadPrompt {
+    key: u64,
+    hover: Cell<bool>,
+    pressed: Cell<bool>,
+    /// The icon's and the title's layouts.
+    layout: RefCell<Option<(IDWriteTextLayout, IDWriteTextLayout)>>,
+}
+
+impl ReloadPrompt {
+    fn new(key: u64) -> Self {
+        ReloadPrompt {
+            key,
+            hover: Cell::new(false),
+            pressed: Cell::new(false),
+            layout: RefCell::new(None),
+        }
+    }
+
+    /// The prompt's frame (x, y, width, height) in a root `width` points
+    /// wide, centered at the top.
+    fn layout(&self, width: f32) -> (f32, f32, f32, f32) {
+        let mut cached = self.layout.borrow_mut();
+        if cached.is_none() {
+            let icon = text_format("Segoe MDL2 Assets", 11.0, DWRITE_FONT_WEIGHT_NORMAL)
+                .and_then(|f| layout(PROMPT_ICON, &f, 100.0, 100.0));
+            let title = text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+                .and_then(|f| layout(PROMPT_TITLE, &f, 400.0, 100.0));
+            *cached = icon.zip(title);
+        }
+        let ((iw, ih), (tw, th)) = cached
+            .as_ref()
+            .map_or(((0.0, 0.0), (0.0, 16.0)), |(i, t)| (measure(i), measure(t)));
+        let w = iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0;
+        let h = ih.max(th) + 2.0 * PROMPT_PAD.1;
+        (((width - w) / 2.0).max(0.0), STATUS_MARGIN.1, w, h)
+    }
+
+    /// Draws the prompt again (its state changed), after input is done
+    /// with the root's items.
+    fn redraw(&self) {
+        let key = self.key;
+        crate::window::UiThread::current().invoke(move || {
+            if let Some(ui) = session(key) {
+                let ui = ui.borrow();
+                place(&ui, root_size(&ui));
+            }
+        });
+    }
+}
+
+impl Hosted for ReloadPrompt {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+        let dark = crate::system::system_dark();
+        let (fill, border, text) = if dark {
+            let fill = match (self.pressed.get(), self.hover.get()) {
+                (true, _) => Color::rgba(70, 70, 72, 255),
+                (false, true) => Color::rgba(58, 58, 60, 255),
+                _ => Color::rgba(44, 44, 46, 255),
+            };
+            (fill, Color::rgba(255, 255, 255, 38), WHITE)
+        } else {
+            let fill = match (self.pressed.get(), self.hover.get()) {
+                (true, _) => Color::rgba(224, 224, 226, 255),
+                (false, true) => Color::rgba(240, 240, 242, 255),
+                _ => Color::rgba(255, 255, 255, 255),
+            };
+            (fill, Color::rgba(0, 0, 0, 38), Color::rgba(28, 28, 30, 255))
+        };
+        let pill = D2D1_ROUNDED_RECT {
+            rect: rect_f(0.5, 0.5, size.0 - 1.0, size.1 - 1.0),
+            radiusX: (size.1 - 1.0) / 2.0,
+            radiusY: (size.1 - 1.0) / 2.0,
+        };
+        // SAFETY: COM calls between BeginDraw and EndDraw.
+        unsafe {
+            cx.dc.FillRoundedRectangle(&pill, cx.solid(fill));
+            cx.dc
+                .DrawRoundedRectangle(&pill, cx.solid(border), 1.0, None);
+        }
+        if let Some((icon, title)) = &*self.layout.borrow() {
+            let (iw, ih) = measure(icon);
+            let (_, th) = measure(title);
+            draw_layout(cx, icon, PROMPT_PAD.0, (size.1 - ih) / 2.0, text);
+            draw_layout(
+                cx,
+                title,
+                PROMPT_PAD.0 + iw + PROMPT_GAP,
+                (size.1 - th) / 2.0,
+                text,
+            );
+        }
+    }
+
+    fn pointer(&self, event: &ItemPointer) -> bool {
+        let size = self.layout.borrow().as_ref().map(|(i, t)| {
+            let ((iw, ih), (tw, th)) = (measure(i), measure(t));
+            (
+                iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0,
+                ih.max(th) + 2.0 * PROMPT_PAD.1,
+            )
+        });
+        let inside =
+            size.is_some_and(|(w, h)| (0.0..=w).contains(&event.x) && (0.0..=h).contains(&event.y));
+        let (hover, pressed) = (self.hover.get(), self.pressed.get());
+        match event.kind {
+            PointerKind::Down => self.pressed.set(true),
+            PointerKind::Move => self.hover.set(inside),
+            PointerKind::Up => {
+                self.pressed.set(false);
+                if pressed && inside {
+                    let key = self.key;
+                    // Not while input still walks the root's items.
+                    crate::window::UiThread::current().invoke(move || {
+                        if let Some(ui) = session(key) {
+                            apply_update(&ui);
+                        }
+                    });
+                    return true;
+                }
+            }
+            PointerKind::Cancel | PointerKind::Leave => {
+                self.hover.set(false);
+                self.pressed.set(false);
+            }
+        }
+        if (hover, pressed) != (self.hover.get(), self.pressed.get()) {
+            self.redraw();
+        }
+        true
+    }
+
+    fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
+        Some(Cursor::Arrow)
     }
 }
 

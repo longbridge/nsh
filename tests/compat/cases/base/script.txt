@@ -5731,3 +5731,34 @@ prop label:Deadline accessibilityDescription Required for checkout.
 prop label:Start accessibilityDescription Required for checkout.
 prop label:Color accessibilityDescription Required for checkout.
 covers [props] accessibilityDescribedBy
+# base-calendar-years
+tap id:case-base-calendar-years
+expect D2026-10-05
+# The year view pages through `yearRange`: 2020 to 2029, the end left out.
+tap text:yearToggle:2026
+expect year:2020
+expect year:2029
+absent year:2019
+absent year:2030
+covers [props] Calendar.yearRange
+# base-time-field-parts
+tap id:case-base-time-field-parts
+# Down to the second on a twelve-hour clock, each segment the app's.
+expect Clock 21:05:07
+expect Shour=09
+expect Sminute=05
+expect Ssecond=07
+expect Speriod=PM
+prop label:Clock value 09:05:07 PM
+# Each segment and `:` with its class and inline style.
+style parent:parent:parent:text:Shour=09 opacity 0.7
+style parent:parent:parent:text:Shour=09 backgroundColor #a00000ff
+style text:":" backgroundColor #00a000ff
+style text:":" opacity 0.4
+covers [props] TimeField.precision
+covers [props] TimeField.hourCycle
+covers [props] TimeField.renderSegment
+covers [props] TimeField.segmentClass
+covers [props] TimeField.segmentStyle
+covers [props] TimeField.separatorClass
+covers [props] TimeField.separatorStyle
