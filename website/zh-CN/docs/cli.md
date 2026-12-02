@@ -253,12 +253,12 @@ nsh package my-app --target miniprogram --out dist
 
 名字由小写字母、数字和短横线组成，以字母开头。`PATH` 上没有对应程序时，`nsh` 会说明这一点并列出自带的 target。[构建平台](./platform-extensions.md)介绍了这样的平台需要实现什么。
 
-## nsh update
+## nsh upgrade
 
 把已安装的 `nsh` 更新到所在渠道的最新构建；指定渠道即切换（与 `rustup update nightly` 一致）（[安装](./installation.md#更新)）。
 
 ```sh
-nsh update [stable|nightly]
+nsh upgrade [stable|nightly]
 ```
 
 ## nsh add
@@ -283,12 +283,14 @@ nsh add nsh-extra --features camera                  # 开启 crate 的 Cargo fe
 
 nshm 的构建脚本和过程宏会在应用构建时执行，它的代码以应用的权限运行：请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
 
-## nsh upgrade
+## nsh update
 
-把应用的 nshm（全部或指定的几个）升级到其要求接受的最新版本，并锁定在 `nsh.lock`；Rust nshm 在应用 crate 中的依赖随之更新。要越过某个要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
+把应用的 nshm（全部或指定的几个）更新到 `nsh.json` 中要求接受的最新版本，并锁定在 `nsh.lock`，与 `cargo update` 一致；Rust nshm 在应用 crate 中的依赖随之更新。
+
+`nsh.json` 保持不变，只有一种情况例外：随 nsh 发布的 nshm（`nsh-extra`）的版本要求已被当前 `nsh` 超出时，没有别的版本可选，会先改为要求当前 nsh 的版本（nsh 0.8 下 `"^0.7.0"` 变成 `"^0.8"`）。要越过其他要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
 
 ```sh
-nsh upgrade [NAME]...
+nsh update [NAME]...
 ```
 
 ## nsh remove
