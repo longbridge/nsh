@@ -100,7 +100,8 @@ With `anchor`, NSH places it next to the anchor:
 - `offset` is the gap between the anchor and the overlay; `margin` the distance it keeps from the edges of the
   safe area, which it stays inside of: it slides along its side to fit. It is laid out within that room too, so
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
-  `max-w-[50%]`) are against that room.
+  `max-w-[50%]`) are against that room. On Windows the room is the screen the window is on, less the taskbar: an
+  anchored overlay reaches past the window's edges, as the system's own menus do (see the platform notes).
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can
@@ -139,7 +140,7 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | The side of the anchor it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
-| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area. |
+| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on Windows, of the screen's work area). |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 
@@ -158,4 +159,10 @@ It also takes the [common props](./index.md#common-props) of a view.
 - Every platform shows an overlay as a native view of the window's (or the dialog's) root view, drawn and hit-tested
   as the views around it are: UIKit, Android views, AppKit, GTK, Win32, GPUI and the DOM.
 - An overlay inside a [Dialog](./dialog.md) shows in that dialog, above its content.
-- Overlays stay in their window: a menu that would reach past the window's edge slides back inside it.
+- On Windows, an anchored overlay of a window (a menu, a popover, a select's list, a tooltip) shows in a popup
+  window of its own over the window, so it reaches past the window's edges to the edges of the screen, as the
+  system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus, and presses,
+  the wheel and the pointer's position are the window's at the same place. A press on the window's title bar or in
+  another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is behind it.
+- On the other platforms, overlays stay in their window: a menu that would reach past the window's edge slides back
+  inside it.

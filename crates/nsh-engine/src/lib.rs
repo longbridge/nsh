@@ -1621,8 +1621,12 @@ enum Message {
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
     OverlayArea(Option<nsh_core::Bounds<Points>>),
+    /// The same for root view `id` ([`EngineControl::set_root_overlay_area`]).
+    RootOverlayArea(NodeId, Option<nsh_core::Bounds<Points>>),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
+    /// A press beyond root view `id` ([`EngineControl::press_beyond_root_of`]).
+    PressBeyondRootOf(NodeId, nsh_core::Point<Points>),
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
@@ -1846,12 +1850,29 @@ impl EngineControl {
         let _ = self.tx.send(Message::OverlayArea(area));
     }
 
+    /// Where root view `id`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond it (a desktop's
+    /// popup windows: the work area of the window's display); `None` keeps
+    /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
+    pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayArea(id, area));
+    }
+
     /// A press at `page` (in the root view's coordinates) beyond the root
     /// view, where the platform shows its anchored overlays too (the web
     /// page around the player): the overlays watching presses hear
     /// `onPressOutside` ([`nsh_core::Core::presses_beyond_root`]).
     pub fn press_beyond_root(&self, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRoot(page));
+    }
+
+    /// A press at `page` (in root view `id`'s coordinates) beyond that root
+    /// view, where the platform shows its anchored overlays too (a desktop
+    /// window's frame, another app): the overlays shown in it that watch
+    /// presses hear `onPressOutside`, the app's other windows' do not
+    /// ([`nsh_core::Core::presses_beyond_root_of`]).
+    pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
+        let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
     }
 
     /// A press at `page` (root view coordinates) that view `id`'s native
@@ -4676,8 +4697,13 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
+        Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
+            press_outside(script, &mut state.core, pressed);
+        }
+        Message::PressBeyondRootOf(root, page) => {
+            let pressed = state.core.presses_beyond_root_of(root, page);
             press_outside(script, &mut state.core, pressed);
         }
         Message::PressOnNative(id, page) => {

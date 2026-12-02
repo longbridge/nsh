@@ -888,6 +888,32 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if deferred && crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
         window.invalid.set(true);
     }
+    // Overlays shown beyond it changed with the rest of its tree: their popup
+    // windows draw them.
+    crate::popup::paint(surface);
+}
+
+/// The windows of the app's own whose anchored overlays may show in popup
+/// windows ([`crate::popup`]): each one's dialog root, native window and
+/// root view.
+pub(crate) fn hosts(surface: &Surface) -> Vec<(NodeId, HWND, NshView)> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .filter(|w| !w.closed.get())
+        .map(|w| (w.id, w.hwnd, w.view.clone()))
+        .collect()
+}
+
+/// Whether `f` holds for one of [`hosts`] (its native window and root
+/// view), without collecting them: what each batch asks first.
+pub(crate) fn hosts_any(surface: &Surface, mut f: impl FnMut(HWND, &NshView) -> bool) -> bool {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .any(|w| !w.closed.get() && f(w.hwnd, &w.view))
 }
 
 // --- Policies ---------------------------------------------------------------------------

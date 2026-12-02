@@ -1249,10 +1249,18 @@ unsafe extern "system" fn window_proc(
     {
         lost_key(hwnd, surface.hwnd());
     }
-    if let Some(surface) = surface
-        && let Some(result) = handle(&surface, data, hwnd, msg, wparam, lparam)
-    {
-        return result;
+    if let Some(surface) = surface {
+        let result = handle(&surface, data, hwnd, msg, wparam, lparam);
+        // Its new scale and size are taken by now: the popups of its overlays
+        // ([`crate::popup`]) are placed at them, in its new display's room.
+        if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+            && (data.top_level || data.window.is_some())
+        {
+            crate::popup::window_moved(&surface);
+        }
+        if let Some(result) = result {
+            return result;
+        }
     }
     if msg == WM_DESTROY
         && let Some(root) = data.root.take()
@@ -1376,6 +1384,33 @@ fn handle(
     // The window's menu bar goes with it, whichever window it is.
     if msg == WM_DESTROY {
         crate::chrome::window_destroyed(surface, hwnd);
+    }
+    // A window whose overlays may show in popup windows of their own
+    // ([`crate::popup`]): they follow it.
+    if data.top_level || data.window.is_some() {
+        match msg {
+            // It moved, was shown or hidden: they follow it, and their room
+            // its display. (A new scale is taken once the message is
+            // handled: `window_proc`.)
+            WM_WINDOWPOSCHANGED => crate::popup::window_moved(surface),
+            // The user drags or sizes it: the room is told once it settles
+            // (a press on its frame closed its overlays already).
+            WM_ENTERSIZEMOVE => crate::popup::size_move(surface, true),
+            WM_EXITSIZEMOVE => {
+                crate::popup::size_move(surface, false);
+                crate::popup::window_moved(surface);
+            }
+            // A press on its frame, or another app took the foreground (a
+            // press on it, Alt+Tab): beyond its root view and the popups,
+            // as the system's menus close.
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
+            // Its popups are owned by it and go with it.
+            WM_DESTROY => crate::popup::clear(surface, hwnd),
+            _ => {}
+        }
     }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
@@ -1548,6 +1583,10 @@ fn handle(
         }
         WM_MOUSELEAVE => {
             crate::chrome::track(surface, hwnd, Mouse::ClientLeave);
+            // Left for one of its overlays' popups ([`crate::popup`]):
+            // the leave may come after the popup's first move, so the popup
+            // tells the views where the pointer is again.
+            crate::popup::pointer_left_for_popup(surface, hwnd);
         }
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
             return Some(LRESULT(0));
@@ -1643,48 +1682,7 @@ fn handle(
             return Some(LRESULT(0));
         }
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            let id = (wparam.0 & 0xFFFF) as u32;
-            let mut info = POINTER_INFO::default();
-            // SAFETY: a local out value; fails for ids that are gone.
-            if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
-                return None;
-            }
-            // PT_MOUSE (4) comes as mouse messages.
-            if info.pointerType.0 == 4 {
-                return None;
-            }
-            let mut p = info.ptPixelLocation;
-            // SAFETY: plain call.
-            let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-            let kind = match msg {
-                WM_POINTERDOWN => PointerKind::Down,
-                WM_POINTERUP => PointerKind::Up,
-                WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
-                _ => PointerKind::Move,
-            };
-            let time = surface.clock();
-            let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
-            crate::input::set_pen_sample(id + 2, Some(sample));
-            crate::input::pointer(
-                surface,
-                PointerEvent {
-                    kind,
-                    x: p.x as f32 / scale,
-                    y: p.y as f32 / scale,
-                    button: 0,
-                    buttons: 0,
-                    pointer: id + 2,
-                    touch: info.pointerType.0 == 2,
-                    pen: info.pointerType.0 == 3,
-                    time,
-                    modifiers: modifiers(),
-                    clicks: 1,
-                },
-            );
-            if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
-                crate::input::set_pen_sample(id + 2, None);
-            }
-            return Some(LRESULT(0));
+            return touch_or_pen(surface, hwnd, scale, msg, wparam);
         }
         WM_SETCURSOR if lo(lparam.0) == HTCLIENT as i32 => {
             update_cursor(surface, hwnd, scale);
@@ -1996,6 +1994,61 @@ fn sys_close(hwnd: HWND, lparam: LPARAM) -> crate::shell::SysClose {
             SysClose::Menu
         }
     }
+}
+
+/// A touch's or a pen's `WM_POINTER*` message: its point is in `hwnd`'s
+/// client area at `scale` (the window whose root view picks it: an
+/// overlay's popup passes its overlay's window, [`popup_message`]). The
+/// mouse's come as mouse messages: `None`.
+fn touch_or_pen(
+    surface: &Rc<Surface>,
+    hwnd: HWND,
+    scale: f32,
+    msg: u32,
+    wparam: WPARAM,
+) -> Option<LRESULT> {
+    let id = (wparam.0 & 0xFFFF) as u32;
+    let mut info = POINTER_INFO::default();
+    // SAFETY: a local out value; fails for ids that are gone.
+    if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+        return None;
+    }
+    // PT_MOUSE (4) comes as mouse messages.
+    if info.pointerType.0 == 4 {
+        return None;
+    }
+    let mut p = info.ptPixelLocation;
+    // SAFETY: plain call.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    let kind = match msg {
+        WM_POINTERDOWN => PointerKind::Down,
+        WM_POINTERUP => PointerKind::Up,
+        WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
+        _ => PointerKind::Move,
+    };
+    let time = surface.clock();
+    let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
+    crate::input::set_pen_sample(id + 2, Some(sample));
+    crate::input::pointer(
+        surface,
+        PointerEvent {
+            kind,
+            x: p.x as f32 / scale,
+            y: p.y as f32 / scale,
+            button: 0,
+            buttons: 0,
+            pointer: id + 2,
+            touch: info.pointerType.0 == 2,
+            pen: info.pointerType.0 == 3,
+            time,
+            modifiers: modifiers(),
+            clicks: 1,
+        },
+    );
+    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
+        crate::input::set_pen_sample(id + 2, None);
+    }
+    Some(LRESULT(0))
 }
 
 /// The pressure and tilt contact `id` reports (`pen`: a pen, else a
@@ -2346,6 +2399,182 @@ pub(crate) fn lines_per_notch() -> f32 {
     l
 }
 
+/// The popup window of an overlay shown beyond its window ([`crate::popup`]) and the window its
+/// overlay belongs to.
+pub(crate) struct PopupInput<'a> {
+    /// The popup window.
+    pub(crate) hwnd: HWND,
+    /// Its overlay's window, and that window's root view.
+    pub(crate) owner: HWND,
+    pub(crate) root: NodeId,
+    /// A mouse button went down in the popup and has not come up: losing
+    /// the capture cancels the press.
+    pub(crate) pressed: &'a Cell<bool>,
+}
+
+/// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
+/// ([`crate::popup`]): its window's, at the same point of the root view,
+/// where the overlay's views are. The popup holds the capture of its own
+/// presses; the wheel and the cursor are its window's, which find the
+/// pointer on the screen.
+pub(crate) fn popup_message(
+    surface: &Rc<Surface>,
+    float: PopupInput<'_>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    use windows::Win32::{
+        Graphics::Gdi::MapWindowPoints,
+        UI::Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+    };
+    if surface.testing() && users_pointer(msg) {
+        return None;
+    }
+    let PopupInput {
+        hwnd,
+        owner: main,
+        root,
+        pressed,
+    } = float;
+    // A window of the app's own: its input is picked in its root view.
+    let _root = (root != ROOT_ID)
+        .then(|| crate::app_window::enter(surface, root))
+        .flatten();
+    let scale = match root {
+        ROOT_ID => surface.scale(),
+        _ => dpi(main) as f32 / 96.0,
+    };
+    let at = |l: LPARAM| {
+        let mut p = [POINT {
+            x: lo(l.0),
+            y: hi(l.0),
+        }];
+        // SAFETY: a plain call with a local buffer.
+        unsafe { MapWindowPoints(Some(hwnd), Some(main), &mut p) };
+        (p[0].x as f32 / scale, p[0].y as f32 / scale)
+    };
+    // SAFETY: a plain query.
+    let captured = || unsafe { GetCapture() } == hwnd;
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: a local structure of the right size.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            let (x, y) = at(lparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(PointerKind::Move, x, y, 0, held_buttons(wparam), 1, surface),
+            );
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            // Gone to its window, whose own moves tell the views from now
+            // on; or to another popup of its window (a submenu's), which
+            // reports where the pointer is after this leave; or past them
+            // all: the hover ends.
+            let mut p = POINT::default();
+            // SAFETY: plain calls with a local out value.
+            let over_main = unsafe {
+                let _ = GetCursorPos(&mut p);
+                WindowFromPoint(p) == main
+            };
+            let over_popup = !over_main && crate::popup::pointer_left_for_popup(surface, main);
+            if !over_main && !over_popup && !captured() {
+                crate::input::pointer(
+                    surface,
+                    mouse_event(PointerKind::Leave, -1.0, -1.0, 0, 0, 0, surface),
+                );
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
+            if !captured() {
+                // SAFETY: a plain call on this window.
+                unsafe { SetCapture(hwnd) };
+            }
+            pressed.set(true);
+            let (x, y) = at(lparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(
+                    PointerKind::Down,
+                    x,
+                    y,
+                    button_of(msg, wparam),
+                    held_buttons(wparam),
+                    1,
+                    surface,
+                ),
+            );
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
+            let (x, y) = at(lparam);
+            let held = held_buttons(wparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(
+                    PointerKind::Up,
+                    x,
+                    y,
+                    button_of(msg, wparam),
+                    held,
+                    1,
+                    surface,
+                ),
+            );
+            if held == 0 {
+                // Released here: the capture change it brings cancels
+                // nothing.
+                pressed.set(false);
+                if captured() {
+                    // SAFETY: a plain call.
+                    let _ = unsafe { ReleaseCapture() };
+                }
+            }
+            // X buttons must return TRUE.
+            Some(LRESULT(1))
+        }
+        // The capture went with a button still down (Alt+Tab, another
+        // window took it): the press is cancelled, as in a window.
+        WM_CAPTURECHANGED => {
+            if pressed.replace(false) {
+                crate::input::pointer(
+                    surface,
+                    mouse_event(PointerKind::Cancel, -1.0, -1.0, 0, 0, 0, surface),
+                );
+            }
+            Some(LRESULT(0))
+        }
+        // Touches and pens: at the same point of its window's client area.
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            touch_or_pen(surface, main, scale, msg, wparam)
+        }
+        // SAFETY: its window, of this thread, handles it as its own: a
+        // wheel's position is on the screen.
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            Some(unsafe { SendMessageW(main, msg, Some(wparam), Some(lparam)) })
+        }
+        WM_SETCURSOR => {
+            update_cursor(surface, main, scale);
+            Some(LRESULT(1))
+        }
+        _ => None,
+    }
+}
+
 /// Sets the cursor of what is under the mouse in the client area.
 fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
     let mut p = POINT::default();
@@ -2372,6 +2601,20 @@ pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
         }
         WindowFromPoint(p)
     };
+    // An overlay's popup ([`crate::popup`]): its window's cursor, at
+    // the same point (`popup_message`). A popup is all client area.
+    if crate::popup::is_popup_of(surface, hwnd) {
+        // SAFETY: a window of this thread, with plain values.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
+        return;
+    }
     // The window may show its own dialog root rather than the host surface.
     if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
         return;

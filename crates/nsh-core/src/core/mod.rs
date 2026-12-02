@@ -1029,6 +1029,11 @@ impl Node {
             .as_ref()
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.native_anchor);
+        props.beyond_root = self
+            .root
+            .as_ref()
+            .and_then(|root| root.overlay.as_ref())
+            .is_some_and(|overlay| overlay.beyond_root);
         props.tab_after = self
             .root
             .as_ref()
@@ -1531,10 +1536,11 @@ pub struct Core<M: TextEngine> {
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
     safe_area: EdgeInsets,
-    /// Where the root view's anchored overlays may go, in its coordinates,
-    /// when the platform shows them beyond the root view
-    /// ([`Core::set_overlay_area`]).
-    overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// Where root views' anchored overlays may go, in each root view's
+    /// coordinates, for the roots whose platform shows them beyond the root
+    /// view ([`Core::set_overlay_area`], [`Core::set_root_overlay_area`]).
+    /// A few at most: a linear search.
+    overlay_bounds: Vec<(NodeId, crate::geometry::Bounds<Points>)>,
     /// The distance overlays without a `margin` of their own keep from the
     /// edges of their room ([`Core::set_snap_to_window_margin`]).
     snap_to_window_margin: Points,
@@ -1938,7 +1944,7 @@ impl<M: TextEngine> Core<M> {
             accessories: Default::default(),
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
-            overlay_bounds: None,
+            overlay_bounds: Vec::new(),
             snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
@@ -2044,13 +2050,34 @@ impl<M: TextEngine> Core<M> {
     /// default) keeps them to the root view. Overlays without an anchor
     /// and those of modals are laid out as before.
     pub fn set_overlay_area(&mut self, area: Option<crate::geometry::Bounds<Points>>) {
-        if self.overlay_bounds == area {
-            return;
+        self.set_root_overlay_area(ROOT_ID, area);
+    }
+
+    /// Where root view `root`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond that root view, as
+    /// [`Core::set_overlay_area`] for the surface's root view: a desktop
+    /// that shows a window's overlays in popup windows of their own gives
+    /// the work area of the window's display. `root` is the surface's root
+    /// view or a modal's (a window of the app's own). `None` keeps them to
+    /// the root view.
+    pub fn set_root_overlay_area(
+        &mut self,
+        root: NodeId,
+        area: Option<crate::geometry::Bounds<Points>>,
+    ) {
+        let at = self.overlay_bounds.iter().position(|(r, _)| *r == root);
+        match (at, area) {
+            (Some(i), Some(area)) if self.overlay_bounds[i].1 == area => return,
+            (Some(i), Some(area)) => self.overlay_bounds[i].1 = area,
+            (Some(i), None) => {
+                self.overlay_bounds.swap_remove(i);
+            }
+            (None, Some(area)) => self.overlay_bounds.push((root, area)),
+            (None, None) => return,
         }
-        self.overlay_bounds = area;
         // Their room changed: laid out and placed again. With none shown
         // the next one is placed in it as it shows.
-        if self.root_overlay_shown() {
+        if self.anchored_overlay_shown_in(root) {
             self.needs_layout = true;
         }
     }
@@ -3476,6 +3503,9 @@ impl<M: TextEngine> Core<M> {
                 closed_implicit |= record.implicit;
             }
             self.window_ids.retain(|_, (node, _)| *node != id);
+            // Its overlays' room goes with it: a node that takes its id
+            // later is no window the platform told of.
+            self.overlay_bounds.retain(|(root, _)| *root != id);
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),

@@ -758,7 +758,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `"center"` (default), `"end"`; start and end follow the direction above and below); `offset` from the anchor; then
   moved along the side to stay inside the root view's safe area less `margin` (for the main root view's overlays, less
   what the software keyboard covers of its bottom too, placed again as the keyboard moves; or the area the platform
-  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window). An anchored overlay is laid out in
+  shows them in, `Core::set_overlay_area`: the web's `overlays: "viewport"`, the window; for any root view,
+  `Core::set_root_overlay_area`: Windows' work area of the window's display, below). An anchored overlay is laid out in
   that area rather than the whole root view, so content wider than it (a paragraph) wraps within it; in a terminal,
   within that area less the frame drawn a Cell outside its box. A side placement (`"left"`, `"right"`) is laid out in
   the whole area too: the side's room is the `available` of `onPosition`, which an overlay follows to fit it. Rust's
@@ -790,6 +791,16 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
   overlay listening only: the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
   the back button before the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
+- **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
+  the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
+  `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
+  core places them in it and marks each so placed `ViewProps::beyond_root` (with `overlay_anchor`; never in a
+  terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
+  is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
+  window's; only where it is drawn moves (the web's top layer, Windows' popup windows: `windows.md`). A press beyond
+  the root view reaches the core as `Core::presses_beyond_root` (every overlay watching presses) or
+  `Core::presses_beyond_root_of(root, page)` (those shown in that root view only: a press on one desktop window's
+  frame leaves the other windows' menus open).
 - **Hints (tooltips)**: an overlay with `OverlayConfig::hint` (Rust `overlay().hint(delay)`, `OverlayProp::Hint`; no
   JS prop) is shown by the core, as GPUI's tooltips are. While it is in the view on a desktop (the environment's idiom),
   its anchor (its parent, the nearest node with a layout, when it has none) listens to `onMouseEnter` / `onMouseLeave` and

@@ -122,6 +122,10 @@ pub(super) struct OverlayState {
     /// Where it was placed last, as `onPosition` reported it.
     pub(super) placed: Option<(Placed, Bounds<Points>)>,
     pub(super) native_anchor: Option<crate::overlay::PlacedAnchor>,
+    /// The platform shows it beyond its root view
+    /// ([`crate::ViewProps::beyond_root`]): it is anchored and placed in the
+    /// area the platform gave that root view ([`Core::set_root_overlay_area`]).
+    pub(super) beyond_root: bool,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
@@ -230,6 +234,7 @@ impl<M: TextEngine> Core<M> {
                 in_view: false,
                 placed: None,
                 native_anchor: None,
+                beyond_root: false,
                 tab_after: None,
                 trigger: None,
                 margin_set: false,
@@ -1593,7 +1598,7 @@ impl<M: TextEngine> Core<M> {
             path.push(self.nodes[key as usize].id);
             key = self.nodes[key as usize].parent;
         }
-        self.presses_outside(page, &path)
+        self.presses_outside(page, &path, None)
     }
 
     /// A press beyond the root view, at `page` in its coordinates: on what
@@ -1609,18 +1614,36 @@ impl<M: TextEngine> Core<M> {
         if self.overlay_state.watched.is_empty() {
             return Vec::new();
         }
-        self.presses_outside(page, &[])
+        self.presses_outside(page, &[], None)
+    }
+
+    /// A press beyond root view `root`, at `page` in its coordinates, as
+    /// [`Core::presses_beyond_root`] but only for the overlays shown in
+    /// that root view: a press on a desktop window's frame, around which
+    /// the platform shows that window's anchored overlays, is outside them
+    /// and inside the app's other windows, whose overlays stay.
+    pub fn presses_beyond_root_of(
+        &mut self,
+        root: NodeId,
+        page: Point<Points>,
+    ) -> Vec<(NodeId, EventPayload)> {
+        if self.overlay_state.watched.is_empty() {
+            return Vec::new();
+        }
+        self.presses_outside(page, &[], Some(root))
     }
 
     /// The `onPressOutside` events of a press at `page` on the views of
-    /// `path`, taken from the queue for the caller to hand out.
+    /// `path`, taken from the queue for the caller to hand out; with `root`,
+    /// only those of the overlays shown in that root view.
     fn presses_outside(
         &mut self,
         page: Point<Points>,
         path: &[NodeId],
+        root: Option<NodeId>,
     ) -> Vec<(NodeId, EventPayload)> {
         let from = self.events.len();
-        self.press_outside(page, path);
+        self.press_outside_in(page, path, root);
         self.events
             .drain(from..)
             .filter_map(|event| match event {
@@ -1634,6 +1657,12 @@ impl<M: TextEngine> Core<M> {
     /// `onPressOutside` of the shown overlays watching presses that it is
     /// outside of, their anchors and the overlays inside them.
     fn press_outside(&mut self, page: Point<Points>, path: &[NodeId]) {
+        self.press_outside_in(page, path, None);
+    }
+
+    /// [`Self::press_outside`], with `root` only for the overlays shown in
+    /// that root view.
+    fn press_outside_in(&mut self, page: Point<Points>, path: &[NodeId], root: Option<NodeId>) {
         for i in 0..self.overlays.len() {
             let key = self.overlays[i];
             let node = &self.nodes[key as usize];
@@ -1641,6 +1670,9 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             if state.host.is_none() || !node.events.contains(EventKind::PressOutside) {
+                continue;
+            }
+            if root.is_some_and(|root| state.host != Some(root)) {
                 continue;
             }
             let id = node.id;
@@ -1699,11 +1731,10 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.snap_to_window_margin.0
         };
-        // Shown beyond the root view (the web's `overlays: "viewport"`):
-        // the platform's area, its safe area already left out.
-        if host == ROOT_ID
-            && let Some(area) = self.overlay_bounds
-        {
+        // Shown beyond the root view (the web's `overlays: "viewport"`, a
+        // desktop's popup windows): the platform's area, its safe area
+        // already left out.
+        if let Some(&(_, area)) = self.overlay_bounds.iter().find(|(root, _)| *root == host) {
             return Some(inset(area, [m, m, m, m]));
         }
         let (size, insets) = self.overlay_host_size(host)?;
@@ -2355,13 +2386,23 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         anchor: Option<crate::overlay::PlacedAnchor>,
     ) {
+        // Placed in the area the platform shows its root view's overlays in
+        // beyond that root view: the platform draws it there (a terminal
+        // grid projects every overlay itself).
+        let beyond_root = anchor.is_some()
+            && self.layout.grid().is_none()
+            && self
+                .overlay(key)
+                .and_then(|s| s.host)
+                .is_some_and(|host| self.overlay_bounds.iter().any(|(root, _)| *root == host));
         let Some(state) = self.overlay_mut(key) else {
             return;
         };
-        if state.native_anchor == anchor {
+        if state.native_anchor == anchor && state.beyond_root == beyond_root {
             return;
         }
         state.native_anchor = anchor;
+        state.beyond_root = beyond_root;
         let node = &self.nodes[key as usize];
         if node.created {
             self.mount.push(MountItem::ViewProps {
@@ -2468,8 +2509,15 @@ impl<M: TextEngine> Core<M> {
     /// Whether an overlay with an anchor is shown in the root view (not in
     /// a modal): one whose room [`Core::set_overlay_area`] changes.
     pub(super) fn root_overlay_shown(&self) -> bool {
+        self.anchored_overlay_shown_in(ROOT_ID)
+    }
+
+    /// Whether an overlay with an anchor is shown in root view `root` (the
+    /// surface's, or a modal's): one whose room
+    /// [`Core::set_root_overlay_area`] changes.
+    pub(super) fn anchored_overlay_shown_in(&self, root: NodeId) -> bool {
         self.overlays.iter().any(|&key| {
-            self.overlay(key).is_some_and(|s| s.host == Some(ROOT_ID))
+            self.overlay(key).is_some_and(|s| s.host == Some(root))
                 && self.resolved_anchor(key) != OverlayAnchor::None
         })
     }

@@ -390,6 +390,9 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// An overlay the platform shows beyond its root view
+    /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
+    beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
 }
@@ -790,6 +793,7 @@ impl Screen {
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
+                view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -1915,6 +1919,25 @@ impl Screen {
             match self.nodes.get(&id).and_then(|v| v.parent) {
                 Some(parent) => id = parent,
                 None => return ROOT,
+            }
+        }
+    }
+
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    pub(crate) fn beyond_root(&self, mut id: NodeId) -> bool {
+        loop {
+            let Some(view) = self.nodes.get(&id) else {
+                return false;
+            };
+            if view.beyond_root {
+                return true;
+            }
+            match view.parent {
+                Some(parent) => id = parent,
+                None => return false,
             }
         }
     }

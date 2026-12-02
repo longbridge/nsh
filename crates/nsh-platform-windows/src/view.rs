@@ -665,6 +665,31 @@ impl NshView {
         node.invalidate.borrow().is_some()
     }
 
+    /// Whether it is in the subtree of an overlay the platform shows beyond
+    /// its root view ([`nsh_core::ViewProps::beyond_root`]): that overlay's
+    /// popup window draws it ([`crate::popup`]), not the window its tree is
+    /// in.
+    ///
+    /// Every change of a view asks this ([`crate::surface::Damage::view`]):
+    /// while the thread shows no popup it answers at once, and otherwise
+    /// walks up as [`Self::changed`] does.
+    pub(crate) fn in_popup(&self) -> bool {
+        if !crate::popup::any_open() {
+            return false;
+        }
+        if self.0.state.borrow().props.beyond_root {
+            return true;
+        }
+        let mut parent = self.0.parent.borrow().upgrade();
+        while let Some(node) = parent {
+            if node.state.borrow().props.beyond_root {
+                return true;
+            }
+            parent = node.parent.borrow().upgrade();
+        }
+        false
+    }
+
     /// The view's parent view, if it is attached to one.
     pub(crate) fn parent_view(&self) -> Option<NshView> {
         self.0.parent.borrow().upgrade().map(NshView)
