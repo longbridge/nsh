@@ -779,3 +779,19 @@ fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
         app.log()
     );
 }
+
+#[test]
+fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Rub").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Typing highlighted Ruby: the pointer brushing over its row and
+    // leaving the rows does not take the highlight with it.
+    app.see_row(">Ruby");
+    app.hover("role:option[Ruby]").unwrap();
+    app.hover("text:Done").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see_row(">Ruby");
+    app.key("enter");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby");
+}

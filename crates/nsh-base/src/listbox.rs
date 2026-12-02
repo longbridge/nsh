@@ -873,8 +873,10 @@ impl Listbox {
             .items
             .with_untracked(|items| items.get(item).is_some_and(|i| !i.disabled));
         if enabled {
-            self.pointed.replace(Some(item));
+            // Only a highlight the pointer moved here is the pointer's:
+            // brushing over the row a key highlighted leaves it the key's.
             if self.highlight.get_untracked() != Some(item) {
+                self.pointed.replace(Some(item));
                 self.set_highlight(Some(item), Via::Pointer);
             }
         } else {
