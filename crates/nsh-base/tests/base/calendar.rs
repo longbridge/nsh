@@ -615,6 +615,27 @@ fn the_toggles_pick_a_month_and_a_year() {
 }
 
 #[test]
+fn a_month_picked_with_the_keyboard_hands_the_focus_to_the_days() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 30).into(),
+        ..props()
+    });
+    app.press("text:M10/2026").unwrap();
+    see(&mut app, "m10*");
+    // The month toggle, Next, then the months (the press left the focus
+    // before the toggle).
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    app.press_key("space").unwrap();
+    see(&mut app, "M3/2026");
+    // The days' stop has the keyboard: the arrows move it.
+    see(&mut app, "3-1^");
+    app.press_key("right").unwrap();
+    see(&mut app, "3-2^");
+}
+
+#[test]
 fn the_days_are_one_stop_whose_arrows_move_the_keyboard() {
     let mut app = start(HarnessProps {
         value: d(2026, 10, 30).into(),
