@@ -137,6 +137,11 @@ pub(crate) struct Dt {
     pub(crate) rows_width: Signal<Option<Points>>,
     pub(crate) hover: Signal<Option<usize>>,
     pub(crate) focused: Signal<bool>,
+    /// Whether Tab and Shift+Tab have no cell to move to (`Nav::tab`), so
+    /// they are left unbound and move the focus out of the table.
+    pub(crate) tab_edges: Signal<(bool, bool)>,
+    /// The hit layer: the view that holds the platform focus.
+    pub(crate) hit: ElementRef,
     pub(crate) column_drag: Signal<Option<MoveDrag>>,
     pub(crate) vscroll: ElementRef,
     pub(crate) hscroll: ElementRef,
@@ -271,6 +276,8 @@ impl Dt {
             rows_width: signal(None),
             hover: signal(None),
             focused: signal(false),
+            tab_edges: signal((true, true)),
+            hit: element_ref(),
             column_drag: signal(None),
             vscroll: element_ref(),
             hscroll: element_ref(),
@@ -864,6 +871,7 @@ impl Dt {
         };
         if changed {
             self.bump_data();
+            self.update_tab_edges();
             if report {
                 self.cx
                     .emit(DataTableEvent::SelectionChange(to_public(next)));
@@ -923,20 +931,48 @@ impl Dt {
         ((g.y.viewport / g.row_height as f64).floor() as usize).max(1)
     }
 
+    /// What the keys move the selection with, given the selectable columns.
+    fn nav<'a>(&self, columns: &'a [usize]) -> Nav<'a> {
+        Nav {
+            selectable: untracked(|| self.selectable_kinds()),
+            rows: self.row_count(),
+            columns,
+            page: self.page_rows(),
+            wrap: self.props.loop_selection.get_untracked(),
+        }
+    }
+
     /// Moves the selection by a key.
     fn key_move(&self, movement: Move) {
         let columns = self.selectable_columns();
-        let nav = Nav {
-            selectable: untracked(|| self.selectable_kinds()),
-            rows: self.row_count(),
-            columns: &columns,
-            page: self.page_rows(),
-            wrap: self.props.loop_selection.get_untracked(),
-        };
         let from = self.st.borrow().selection;
-        if let Some(next) = nav.step(from, movement) {
+        if let Some(next) = self.nav(&columns).step(from, movement) {
             self.set_selection(next, true);
             self.reveal_selection();
+        }
+    }
+
+    /// Tab (`forward`) or Shift+Tab: the next or previous cell.
+    fn tab_move(&self, forward: bool) {
+        let columns = self.selectable_columns();
+        let from = self.st.borrow().selection;
+        if let Some(next) = self.nav(&columns).tab(from, forward) {
+            self.set_selection(next, true);
+            self.reveal_selection();
+        }
+    }
+
+    /// Recomputes `tab_edges` for the current selection.
+    pub(crate) fn update_tab_edges(&self) {
+        let columns = self.selectable_columns();
+        let from = self.st.borrow().selection;
+        let nav = self.nav(&columns);
+        let edges = (
+            nav.tab(from, true).is_none(),
+            nav.tab(from, false).is_none(),
+        );
+        if self.tab_edges.get_untracked() != edges {
+            self.tab_edges.set(edges);
         }
     }
 
@@ -968,31 +1004,44 @@ impl Dt {
     fn bind_keys(&self) {
         let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
-        // a spreadsheet's does, when cells select; otherwise it is not bound
-        // and moves the focus out of the table (WAI-ARIA's grid: the arrows
-        // move inside, Tab moves out). Escape (with nothing selected) gives
-        // up the keyboard.
+        // a spreadsheet's does (along the row, then on to the next), when
+        // cells select; past the last cell, before the first, and when cells
+        // do not select it is not bound and moves the focus out of the table
+        // (WAI-ARIA's grid: the arrows move inside, Tab moves out). Escape
+        // (with nothing selected) gives up the keyboard and the focus.
         effect(move || {
             if !dt.focused.get() {
                 return;
             }
-            let cells = dt.props.cell_selectable.get();
+            let _ = dt.props.cell_selectable.get();
+            untracked(|| dt.update_tab_edges());
+            let (tab_end, tab_start) = dt.tab_edges.get();
             let moves = [
                 ("up", Move::Up, true),
                 ("down", Move::Down, true),
                 ("left", Move::Left, true),
                 ("right", Move::Right, true),
-                ("shift+tab", Move::Left, false),
-                ("tab", Move::Right, false),
                 ("pageup", Move::PageUp, true),
                 ("pagedown", Move::PageDown, true),
                 ("home", Move::First, true),
                 ("end", Move::Last, true),
             ];
-            for (keys, movement, repeat) in moves {
-                if !cells && matches!(keys, "tab" | "shift+tab") {
+            for (keys, forward, edge) in [("tab", true, tab_end), ("shift+tab", false, tab_start)] {
+                if edge {
                     continue;
                 }
+                let dt = dt.clone();
+                on_key_with(
+                    keys,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                    move |_| dt.tab_move(forward),
+                );
+            }
+            for (keys, movement, repeat) in moves {
                 let dt = dt.clone();
                 on_key_with(
                     keys,
@@ -1005,11 +1054,13 @@ impl Dt {
                 );
             }
             // Escape clears the selection, and with nothing selected gives
-            // up the keyboard.
+            // up the keyboard and the platform focus, so what follows the
+            // focus (`focus-within:` styles) agrees with what the keys do.
             let esc = dt.clone();
             on_key_with("escape", KeyOptions::default(), move |_| {
                 if esc.st.borrow().selection == Selection::None {
                     esc.set_focus(false);
+                    esc.hit.blur();
                 } else {
                     esc.set_selection(Selection::None, true);
                 }

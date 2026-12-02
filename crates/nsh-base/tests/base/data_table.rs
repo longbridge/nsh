@@ -582,11 +582,12 @@ fn a_terminals_tab_moves_between_cells_and_escape_lets_it_leave() {
     app.wait_for("Chosen Some(0):Some(0) next false").unwrap();
     app.press_key("tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
-    // Escape clears the selection, then gives up the keyboard: Tab moves
-    // the focus on, out of the table.
+    // Escape clears the selection, then gives up the keyboard and the
+    // focus. Were the focus still on the table, Shift+Tab would choose its
+    // last cell; it goes back from nothing, around to the last stop.
     app.press_key("escape").unwrap();
     app.press_key("escape").unwrap();
-    app.press_key("tab").unwrap();
+    app.press_key("shift+tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next true").unwrap();
 }
 
@@ -595,6 +596,40 @@ fn a_desktops_tab_moves_the_chosen_cell_to_the_next_column() {
     let mut app = tab_out_on(Idiom::Desktop);
     app.press_key("tab").unwrap();
     app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+}
+
+#[test]
+fn tab_goes_on_to_the_next_row_and_leaves_after_the_last_cell() {
+    let mut app = tab_out_on(Idiom::Terminal);
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+    // At a row's end Tab goes on to the next row's first cell.
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(0) next false").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next false").unwrap();
+    // Past the last cell it is not a move: the focus leaves the table.
+    app.press_key("tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next true").unwrap();
+}
+
+#[test]
+fn shift_tab_leaves_before_the_first_cell() {
+    let mut app = tab_out_on(Idiom::Terminal);
+    app.press_key("right").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("Chosen Some(1):Some(1) next false").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(1):Some(0) next false").unwrap();
+    // At a row's start Shift+Tab goes back to the previous row's last cell.
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(1) next false").unwrap();
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(0) next false").unwrap();
+    // Before the first cell the focus leaves the table (backwards, around
+    // to the last stop).
+    app.press_key("shift+tab").unwrap();
+    app.wait_for("Chosen Some(0):Some(0) next true").unwrap();
 }
 
 /// [`Quotes`] whose rows activate on Enter / Return: the activated row is
@@ -1351,7 +1386,9 @@ fn RowTabOut() -> impl IntoElement {
                 .on_focus(move || next.set(true))
                 .child(text("Next")),
         )
-        .child(text(move || format!("Row {} next {}", chosen.get(), next.get())))
+        .child(text(move || {
+            format!("Row {} next {}", chosen.get(), next.get())
+        }))
 }
 
 fn desktop(config: EngineConfig) -> Headless {
