@@ -66,6 +66,29 @@ mod native {
         registry.setup(|| {});
     }
 
+    /// A part with attributes of its own in `cfg_attr`s: what is made for
+    /// it keeps only the `cfg`s in them.
+    #[part]
+    #[cfg_attr(all(), inline(never))]
+    #[cfg_attr(all(), cfg(test), allow(clippy::needless_pass_by_ref_mut))]
+    fn kept(registry: &mut Registry) {
+        registry.native_values(&["Kept"]);
+    }
+
+    /// Two parts of one name, under `cfg`s that exclude each other.
+    #[part]
+    #[cfg(test)]
+    fn twin(registry: &mut Registry) {
+        registry.native_values(&["Twin"]);
+    }
+
+    /// The other one, left out of this build.
+    #[part]
+    #[cfg(not(test))]
+    fn twin(registry: &mut Registry) {
+        registry.native_values(&["Other twin"]);
+    }
+
     /// Not a part: not marked, of any shape.
     pub(crate) fn helper() -> usize {
         0

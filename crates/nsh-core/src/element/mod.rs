@@ -340,6 +340,14 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
+    /// Records that `#[native_module]` on a module makes `registry`: each
+    /// of its parts has a function of its own (`app::__nsh_native_parts`),
+    /// so a web runtime made for an app can link it part by part, when
+    /// everything it registers is in a part ([`super::Registry::part`]).
+    pub fn native_module_parts(registry: &mut super::Registry) {
+        registry.set_module_form();
+    }
+
     /// Stands in for the entry `#[native_components(…)]` makes for a
     /// platform (`app::__nsh_native_components_windows`) when the app's
     /// crate has none: a glob import of the crate in a block shadows it.

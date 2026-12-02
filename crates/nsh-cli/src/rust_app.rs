@@ -6531,6 +6531,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A set whose parts have no function of their own (`Registry::part`
+    /// in `#[native_module]` on a function), or that registers something
+    /// outside its parts, keeps one gate for the whole set: its
+    /// description lists no parts.
+    #[test]
+    fn a_set_with_more_than_its_parts_has_one_web_gate() {
+        use nsh_core::element::{Registry, description::Description};
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-web-whole-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = app(
+            &dir,
+            &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
+            None,
+        );
+        app.write_workspace().unwrap();
+        fn button(registry: &mut Registry) {
+            registry.native_values(&["Button"]);
+        }
+        // `#[native_module]` on a function that registers a part itself.
+        let mut function = Registry::ui_set("app_ui");
+        function.native_values(&["Outside"]).part("button", button);
+        // `#[native_module]` on a module, with a registration outside its
+        // parts.
+        let mut module = Registry::ui_set("app_app_storage");
+        nsh_core::element::__private::native_module_parts(&mut module);
+        module.part("button", button).native_values(&["Outside"]);
+        let described = Description::of(&[function, module]);
+        let sets = crate::web::app_sets_of(described.sets.iter());
+        assert!(sets.iter().all(|s| s.parts.is_empty()), "{sets:?}");
+        app.write_web_lib(&app.workspace, &sets).unwrap();
+        let lib = std::fs::read_to_string(app.workspace.join("web/lib.rs")).unwrap();
+        for line in [
+            "nsh_platform_web::ui_set!(nsh_ui_set_app_ui, set_app_ui());",
+            "nsh_platform_web::ui_set!(nsh_ui_set_app_app_storage, set_app_app_storage());",
+        ] {
+            assert!(lib.contains(line), "no {line:?} in\n{lib}");
+        }
+        assert!(!lib.contains("__nsh_native_parts"), "{lib}");
+        assert!(!lib.contains("ui_set_part!"), "{lib}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_tsx_app_has_no_rust_runners() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));
@@ -8255,6 +8298,7 @@ panic = \"abort\"
         fn part(_: &mut Registry) {}
         let parted = |specifier: &'static str, parts: &[&'static str]| {
             let mut set = Registry::ui_set(specifier);
+            nsh_core::element::__private::native_module_parts(&mut set);
             for name in parts {
                 set.part(name, part);
             }

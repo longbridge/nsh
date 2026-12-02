@@ -15,8 +15,9 @@ pub(crate) struct AppSets {
 enum AppSet {
     /// Added whole.
     Whole(Registry),
-    /// Registered in parts: those added so far, in the order the set
-    /// declares them, and the set they make, once made.
+    /// Registered in parts: those added so far, and the set they make,
+    /// once made (the app started). Until then the parts are in the order
+    /// the set declares them; those added after go last.
     Parts {
         specifier: &'static str,
         parts: Vec<GatedPart>,
@@ -56,10 +57,19 @@ impl AppSets {
     }
 
     /// Adds part `part` of the set imported as `specifier`, the set's
-    /// `index`th: `register` registers it into that set, which the parts
-    /// added so far make up in the set's order, whichever order their
-    /// gates ran in, as native runners register them. Returns whether it
-    /// was new: a part added again registers nothing.
+    /// `index`th: `register` registers it into that set. Before the set is
+    /// made (the app starts), the parts added make it up in the set's
+    /// order, whichever order their gates ran in, as native runners
+    /// register them. Returns whether it was new: a part added again
+    /// registers nothing.
+    ///
+    /// A part added after (a side module's gate, once the app runs)
+    /// registers into the set made, last: the set keeps what it had, so a
+    /// core extended with it runs only the new part's setups
+    /// (`Core::extend_components`), not again those it ran. Only what a
+    /// later part sets over an earlier one (a GPU renderer of the same
+    /// name, tokens) could differ from the set's order, and a running core
+    /// keeps its tokens anyway.
     pub(crate) fn add_part(
         &mut self,
         specifier: &'static str,
@@ -89,20 +99,26 @@ impl AppSets {
         if parts.iter().any(|p| p.name == part) {
             return false;
         }
-        let place = parts.partition_point(|p| p.index <= index);
-        parts.insert(
-            place,
-            GatedPart {
-                index,
-                name: part,
-                register,
-            },
-        );
-        *made = None;
+        let gated = GatedPart {
+            index,
+            name: part,
+            register,
+        };
+        match made {
+            Some(set) => {
+                set.part(part, register);
+                parts.push(gated);
+            }
+            None => {
+                let place = parts.partition_point(|p| p.index <= index);
+                parts.insert(place, gated);
+            }
+        }
         true
     }
 
-    /// The sets as they are now; those whose parts changed are made again.
+    /// The sets as they are now. A set of parts is made the first time,
+    /// and grows from then on ([`AppSets::add_part`]).
     pub(crate) fn sets(&mut self) -> Vec<Registry> {
         self.sets
             .iter_mut()
@@ -115,6 +131,9 @@ impl AppSets {
                 } => made
                     .get_or_insert_with(|| {
                         let mut set = Registry::ui_set(specifier);
+                        // Only `#[native_module]` on a module has gates
+                        // part by part.
+                        nsh_core::element::__private::native_module_parts(&mut set);
                         for part in parts.iter() {
                             set.part(part.name, part.register);
                         }

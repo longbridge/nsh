@@ -175,6 +175,9 @@ pub(crate) fn package(
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
         }
+        for warning in plan.unmatched_warnings() {
+            ui::warn(warning);
+        }
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
         let has_emoji =
             plan.main.iter().any(|g| g == EMOJI_GATE) || plan.lazy().contains(&EMOJI_GATE);
@@ -897,6 +900,51 @@ struct GatePlan {
     /// Why `main` keeps every gate when the bundler could have told which
     /// ones the app uses ([`whole_because`]), and in which code.
     whole: Option<Whole>,
+    /// The names the app imports from one of its sets made of parts that
+    /// no part exports, by set: each keeps every part of its set
+    /// ([`AppSet::gates_of`]).
+    unmatched: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl GatePlan {
+    /// What to tell of the sets the app links whole for a name no part
+    /// exports ([`GatePlan::unmatched`]).
+    fn unmatched_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.unmatched.iter().map(|(specifier, names)| {
+            let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+            format!(
+                "no part of the UI set {specifier:?} exports {}: the app keeps every part of the set. Import only what its parts export",
+                names.join(", ")
+            )
+        })
+    }
+}
+
+/// The names `uses` imports from one of `app_sets` made of parts that no
+/// part exports, into `out` by set.
+fn unmatched_imports(
+    uses: &nsh_bundler::NativeUse,
+    app_sets: &[AppSet],
+    out: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for (module, imported) in &uses.imports {
+        let nsh_bundler::Imported::Names(names) = imported else {
+            continue;
+        };
+        let Some(set) = app_sets
+            .iter()
+            .find(|s| s.specifier == *module && !s.parts.is_empty())
+        else {
+            continue;
+        };
+        for name in names {
+            if !set.parts.iter().any(|p| p.exports.contains(name)) {
+                out.entry(set.specifier.clone())
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+    }
 }
 
 /// What made a runtime linked for an app keep every gate: `why`, found in
@@ -944,10 +992,15 @@ impl GatePlan {
                     why,
                     code: "the app".to_owned(),
                 });
+            let mut unmatched = BTreeMap::new();
+            if let Some(uses) = &built.native_use {
+                unmatched_imports(uses, app_sets, &mut unmatched);
+            }
             return Self {
                 main: linked_gates_of(built.native_use.as_ref(), app_sets),
                 chunks: BTreeMap::new(),
                 whole,
+                unmatched,
             };
         };
         let mut whole = whole_because(entry).map(|why| Whole {
@@ -967,8 +1020,11 @@ impl GatePlan {
             }
         }
         let main = linked_gates_of(Some(&first), app_sets);
+        let mut unmatched = BTreeMap::new();
+        unmatched_imports(entry, app_sets, &mut unmatched);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
+            unmatched_imports(uses, app_sets, &mut unmatched);
             if built.entry_imports.iter().any(|e| e == id) {
                 continue;
             }
@@ -984,6 +1040,7 @@ impl GatePlan {
             main,
             chunks: plan,
             whole,
+            unmatched,
         }
     }
 
@@ -1173,7 +1230,9 @@ pub(crate) fn described_app_sets() -> Vec<AppSet> {
 }
 
 /// [`described_app_sets`] of the sets `described`.
-fn app_sets_of<'a>(described: impl Iterator<Item = &'a SetDescription> + Clone) -> Vec<AppSet> {
+pub(crate) fn app_sets_of<'a>(
+    described: impl Iterator<Item = &'a SetDescription> + Clone,
+) -> Vec<AppSet> {
     let sets: Vec<AppSet> = described
         .map(|set| AppSet {
             specifier: set.specifier.clone(),
@@ -2662,6 +2721,7 @@ mod tests {
         // The description lists the submodule as a set: it is folded into
         // the set that serves it.
         let mut ui = Registry::ui_set("app/ui");
+        nsh_core::element::__private::native_module_parts(&mut ui);
         ui.part("charts", |r| {
             let mut charts = Registry::ui_set("app/ui/charts");
             charts.native_values(&["Chart"]);
@@ -2724,6 +2784,22 @@ mod tests {
             serde_json::json!({ "Settings.js": ["nsh_ui_set_app_ui__dialog"] })
         );
         assert_eq!(plan.entry_sides(&published, false), Vec::<String>::new());
+        assert!(plan.unmatched.is_empty());
+        // A name no part exports, in the entry or a chunk loaded later:
+        // every part, and a warning naming them.
+        built.entry_native_use = Some(uses(&[("app/ui", Some(&["Button", "Buton"]))]));
+        built.chunks.push(chunk(
+            "Old.js",
+            uses(&[("app/ui", Some(&["LegacyDialog"]))]),
+        ));
+        let plan = GatePlan::with_sets(&built, &sets);
+        assert_eq!(ui_gates(&plan.main).len(), 6);
+        assert_eq!(
+            plan.unmatched_warnings().collect::<Vec<_>>(),
+            [
+                "no part of the UI set \"app/ui\" exports `Buton`, `LegacyDialog`: the app keeps every part of the set. Import only what its parts export"
+            ]
+        );
     }
 
     #[test]

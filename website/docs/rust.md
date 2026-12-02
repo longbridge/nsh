@@ -701,8 +701,8 @@ crate they depend on by path, rebuilds the app and restarts it.
 
 A crate with many components can give `#[native_module]` an inline module instead of a function. Each function in it
 marked `#[part]` is a part of the set, named after the function; its other functions are ordinary helpers. A part is
-`fn name(registry: &mut Registry)`, of any visibility, and may sit under `#[cfg]`. The set is every part, in order,
-and `registry()` is still the whole set:
+`fn name(registry: &mut Registry)` with an ASCII name, of any visibility. The set is every part, in order, and
+`registry()` is still the whole set:
 
 ```rust
 #[native_module("acme/ui")]
@@ -736,6 +736,12 @@ scroll bars, a GPU renderer, a fake or a submodule) is linked whenever the app i
 only. Native runners, and a Rust app's root (`"root"`), link every part. A component that Rust code makes by name
 (`ComponentElement::by_name`) belongs in the same part as that code, or in a part of the set as a whole. A part per
 file of components keeps the split easy to follow.
+
+The web links the set part by part when everything it registers is in a part; a set with registrations outside its
+parts, or one made of a function that calls `Registry::part` itself, is linked whole. A part may sit under a feature's
+`#[cfg]` (`#[cfg(feature = "maps")]`). A `cfg` that depends on the target (`target_arch`, `unix`) is not supported on
+a part: the set is described on the machine that builds the app, so a part only the web has would not be linked
+there. Write `#[part]` on the function itself, not in a `cfg_attr`.
 
 ## Browser APIs on the web
 

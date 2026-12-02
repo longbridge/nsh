@@ -2,7 +2,7 @@
 //! (`nsh.json` `"rust"`), which the workspace nsh generates for the app
 //! (`nsh-cli` `rust_app.rs`) finds by a fixed name.
 
-use proc_macro2::{Span, TokenStream as TokenStream2};
+use proc_macro2::{Span, TokenStream as TokenStream2, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::{
     Attribute, FnArg, Item, ItemFn, ItemMod, LitStr, ReturnType, ext::IdentExt, spanned::Spanned,
@@ -132,6 +132,10 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
             Item::Use(i) => &mut i.attrs,
             _ => continue,
         };
+        // A `#[part]` in a `cfg_attr` is not one the macro sees.
+        for attr in attrs.iter() {
+            cfgs_of(attr)?;
+        }
         let Some(at) = attrs.iter().position(|a| a.path().is_ident(PART)) else {
             continue;
         };
@@ -149,12 +153,12 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
             ));
         };
         check_part(&f.sig)?;
-        let cfgs: Vec<Attribute> = f
+        let cfgs = f
             .attrs
             .iter()
-            .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
-            .cloned()
-            .collect();
+            .map(cfgs_of)
+            .filter_map(Result::transpose)
+            .collect::<syn::Result<Vec<Attribute>>>()?;
         parts.push((f.sig.ident.clone(), cfgs));
     }
     if parts.is_empty() {
@@ -170,17 +174,30 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
             quote!(#(#cfgs)* registry.part(#name, #module::#parts_mod::#ident);)
         })
         .collect();
-    let wrappers = parts.iter().map(|(ident, cfgs)| {
+    // A part's function is there on every target, calling the part under
+    // its `cfg`s: the set is described on the machine that builds the app,
+    // and the web runtime's gates name the functions of the parts it
+    // describes. One function serves the parts of one name under `cfg`s
+    // that exclude each other.
+    let mut wrappers: Vec<(&syn::Ident, Vec<TokenStream2>)> = Vec::new();
+    for (ident, cfgs) in &parts {
+        let call = quote!(#(#cfgs)* super::#ident(registry););
+        match wrappers.iter_mut().find(|(i, _)| *i == ident) {
+            Some((_, calls)) => calls.push(call),
+            None => wrappers.push((ident, vec![call])),
+        }
+    }
+    let wrappers = wrappers.iter().map(|(ident, calls)| {
         let doc = format!(
             " Registers the part `{}` of the crate's UI set.",
             ident.unraw()
         );
         quote! {
             #[doc = #doc]
-            #(#cfgs)*
             #[inline]
+            #[allow(unused_variables, reason = "a part under a `cfg` that is off")]
             pub fn #ident(registry: &mut #ui::Registry) {
-                super::#ident(registry)
+                #(#calls)*
             }
         }
     });
@@ -192,7 +209,12 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
             #(#wrappers)*
         }
     });
-    let calls = quote!(#(#calls)*);
+    // Each part has a function of its own: a web runtime can link the set
+    // part by part.
+    let calls = quote! {
+        #ui::__private::native_module_parts(&mut registry);
+        #(#calls)*
+    };
     let doc = format!(
         " The crate's UI set: what TSX imports as `{}` (`#[native_module]` on `mod {module}`, \
          every part), as `nsh` serves it: what tests run next to nsh's own sets \
@@ -209,9 +231,77 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
     })
 }
 
+/// What of `attr` on a part what is made for the part copies: a `cfg` as
+/// it is, the `cfg`s of a `cfg_attr` under its condition (none: nothing).
+/// The rest of the attributes are the part function's own. Fails on a
+/// `cfg_attr` with `part` in it, which the macro cannot see.
+fn cfgs_of(attr: &Attribute) -> syn::Result<Option<Attribute>> {
+    if attr.path().is_ident("cfg") {
+        return Ok(Some(attr.clone()));
+    }
+    if !attr.path().is_ident("cfg_attr") {
+        return Ok(None);
+    }
+    let syn::Meta::List(list) = &attr.meta else {
+        return Ok(None);
+    };
+    Ok(cfg_attr_cfgs(list.tokens.clone(), attr.span())?
+        .map(|args| syn::parse_quote_spanned!(attr.span()=> #[cfg_attr(#args)])))
+}
+
+/// The arguments of `cfg_attr(args)` that keep only its `cfg`s (and
+/// those of the `cfg_attr`s in it): its condition and them, or none.
+fn cfg_attr_cfgs(args: TokenStream2, span: Span) -> syn::Result<Option<TokenStream2>> {
+    // Its items, at the top level: a group is one token.
+    let mut items = vec![TokenStream2::new()];
+    for token in args {
+        match &token {
+            TokenTree::Punct(p) if p.as_char() == ',' => items.push(TokenStream2::new()),
+            _ => items.last_mut().expect("one item at least").extend([token]),
+        }
+    }
+    let mut items = items.into_iter().filter(|i| !i.is_empty());
+    let Some(condition) = items.next() else {
+        return Ok(None);
+    };
+    let mut kept = Vec::new();
+    for item in items {
+        let mut tokens = item.clone().into_iter();
+        let Some(TokenTree::Ident(name)) = tokens.next() else {
+            continue;
+        };
+        if name == PART {
+            return Err(syn::Error::new(
+                span,
+                "`#[part]` does not go in a `cfg_attr`: write `#[cfg(…)]` and `#[part]` on the function",
+            ));
+        }
+        match (name.to_string().as_str(), tokens.next()) {
+            ("cfg", Some(TokenTree::Group(_))) => kept.push(item),
+            ("cfg_attr", Some(TokenTree::Group(inner))) => {
+                if let Some(inner) = cfg_attr_cfgs(inner.stream(), span)? {
+                    kept.push(quote!(cfg_attr(#inner)));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((!kept.is_empty()).then(|| quote!(#condition, #(#kept),*)))
+}
+
 /// Checks that a part's `sig` is `fn name(registry: &mut Registry)`, as
-/// [`check_signature`], and a safe Rust function besides.
+/// [`check_signature`], a safe Rust function besides, and that its name is
+/// ASCII: a web runtime names the part's gate after it.
 fn check_part(sig: &syn::Signature) -> syn::Result<()> {
+    let name = sig.ident.unraw().to_string();
+    if !name.is_ascii() {
+        return Err(syn::Error::new(
+            sig.ident.span(),
+            format!(
+                "a part's name is ASCII (`{name}`): the web runtime names the part's code after it"
+            ),
+        ));
+    }
     if let Some(span) = sig
         .unsafety
         .map(|t| t.span())
@@ -406,6 +496,70 @@ mod tests {
             .unwrap_or_else(|| panic!("no error for {}", quote::quote!(#part)));
             assert!(e.contains(wanted), "{e}");
         }
+    }
+
+    /// A part's name names its code in the web runtime: ASCII.
+    #[test]
+    fn a_part_has_an_ascii_name() {
+        let e = error(parse_quote!(
+            mod native {
+                #[part]
+                fn 按钮(registry: &mut Registry) {}
+            }
+        ))
+        .unwrap();
+        assert!(e.contains("a part's name is ASCII (`按钮`)"), "{e}");
+    }
+
+    /// `#[part]` in a `cfg_attr` would be one the macro never sees.
+    #[test]
+    fn a_part_is_not_marked_in_a_cfg_attr() {
+        for item in [
+            parse_quote!(
+                mod native {
+                    #[part]
+                    fn button(registry: &mut Registry) {}
+
+                    #[cfg_attr(feature = "charts", part)]
+                    fn charts(registry: &mut Registry) {}
+                }
+            ),
+            parse_quote!(
+                mod native {
+                    #[part]
+                    #[cfg_attr(all(), cfg_attr(feature = "x", inline, part))]
+                    fn button(registry: &mut Registry) {}
+                }
+            ),
+        ] {
+            let e = error(item).unwrap();
+            assert!(e.contains("`#[part]` does not go in a `cfg_attr`"), "{e}");
+        }
+    }
+
+    /// What is made for a part copies its `cfg`s, and of its `cfg_attr`s
+    /// only the `cfg`s.
+    #[test]
+    fn a_part_s_cfgs_are_copied_without_its_other_attributes() {
+        let cfgs = |attr: syn::Attribute| {
+            super::cfgs_of(&attr)
+                .unwrap()
+                .map(|a| quote::quote!(#a).to_string())
+        };
+        assert_eq!(
+            cfgs(parse_quote!(#[cfg(feature = "x")])).as_deref(),
+            Some("# [cfg (feature = \"x\")]")
+        );
+        assert_eq!(
+            cfgs(parse_quote!(#[cfg_attr(feature = "x", inline(never))])),
+            None
+        );
+        assert_eq!(cfgs(parse_quote!(#[inline])), None);
+        assert_eq!(
+            cfgs(parse_quote!(#[cfg_attr(feature = "x", inline, cfg(unix), cfg_attr(test, cold, cfg(windows)))]))
+                .as_deref(),
+            Some("# [cfg_attr (feature = \"x\" , cfg (unix) , cfg_attr (test , cfg (windows)))]")
+        );
     }
 
     /// A function not marked `#[part]` is the module's own, of any shape

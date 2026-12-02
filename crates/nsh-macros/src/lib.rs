@@ -1660,9 +1660,16 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// GPU renderer, a fake, a submodule) whenever it imports the set; it loads
 /// the parts of code imported later on demand. Native runners and a Rust
 /// app's root link every part. A part is `fn name(registry: &mut
-/// Registry)`, of any visibility, and keeps its `#[cfg]`s; the module's
-/// other items, its other functions included, are its own. It also makes
-/// `registry()`, the whole set.
+/// Registry)` with an ASCII name, of any visibility; the module's other
+/// items, its other functions included, are its own. It also makes
+/// `registry()`, the whole set. The web runtime links the set part by part
+/// when everything the set registers is in a part.
+///
+/// A part may sit under a feature's `#[cfg]` (`#[cfg(feature = "maps")]`),
+/// which the set follows on every target. A `cfg` that depends on the
+/// target (`target_arch`, `unix`) is not for parts: the set is described
+/// on the machine that builds the app, so a part only the web has would
+/// not be linked there. `#[part]` itself is not written in a `cfg_attr`.
 ///
 /// ```ignore
 /// #[native_module("gallery/native")]

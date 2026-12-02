@@ -81,18 +81,55 @@ fn a_part_added_later_grows_its_set_beside_the_others() {
         names(&mut sets)[0],
         (Some("app/ui"), vec!["Theme", "Dialog"])
     );
-    // A side module's gate, once the app runs: the set of the parts grows,
-    // in its place and in the set's order; the set added whole stays as it
+    // A side module's gate, once the app runs: the set of the parts grows
+    // in its place, the new part last; the set added whole stays as it
     // was.
     sets.add_part("app/ui", "button", 1, button);
     assert_eq!(
         names(&mut sets),
         [
-            (Some("app/ui"), vec!["Theme", "Button", "Dialog"]),
+            (Some("app/ui"), vec!["Theme", "Dialog", "Button"]),
             (Some("app/storage"), vec!["Storage"]),
         ]
     );
     // A set added whole again replaces nothing.
     sets.add(Registry::ui_set("app/storage"));
     assert_eq!(names(&mut sets)[1], (Some("app/storage"), vec!["Storage"]));
+}
+
+/// A part a side module brings once the app runs grows the set the core
+/// has: the core runs that part's setup, not again those it ran when the
+/// app started (`nsh_after_gate`: `Core::extend_components`).
+#[test]
+fn a_part_added_later_runs_only_its_own_setup() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SETUP: AtomicUsize = AtomicUsize::new(0);
+    static LATE_SETUP: AtomicUsize = AtomicUsize::new(0);
+    fn setup(registry: &mut Registry) {
+        registry.setup(|| {
+            SETUP.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    fn late(registry: &mut Registry) {
+        registry.native_values(&["Late"]).setup(|| {
+            LATE_SETUP.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    let mut sets = AppSets::new();
+    sets.add_part("app/ui", "setup", 0, setup);
+    sets.add_part("app/ui", "button", 1, button);
+    let mut core = nsh_core::Core::new(
+        nsh_core::ApproxTextEngine,
+        nsh_core::Size::new(nsh_core::Points(320.0), nsh_core::Points(480.0)),
+    );
+    core.set_components(Registry::merged(&sets.sets()));
+    assert_eq!(SETUP.load(Ordering::SeqCst), 1);
+    // Two side modules' gates, one after the other.
+    sets.add_part("app/ui", "dialog", 2, dialog);
+    core.extend_components(Registry::merged(&sets.sets()));
+    sets.add_part("app/ui", "late", 3, late);
+    core.extend_components(Registry::merged(&sets.sets()));
+    assert_eq!(SETUP.load(Ordering::SeqCst), 1);
+    assert_eq!(LATE_SETUP.load(Ordering::SeqCst), 1);
 }

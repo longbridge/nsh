@@ -134,8 +134,9 @@ pub struct SetDescription {
     /// The exports TS sees without a doc comment ([`Registry::undocumented`]),
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
-    /// Its parts, in order, when it was registered in some
-    /// ([`Registry::part`]); none: the set is one part.
+    /// Its parts, in order, when a web runtime can link it part by part:
+    /// `#[native_module]` on a module made it, and everything it registers
+    /// is in a part ([`Registry::part`]). None: the set is one part.
     pub parts: Vec<PartDescription>,
 }
 
@@ -182,9 +183,13 @@ impl SetDescription {
             add(value, ExportKind::Value);
         }
         let strings = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+        // Only parts a web runtime can link on their own: a set with
+        // anything outside them, or whose parts have no function of their
+        // own, is linked whole.
         let parts = registry
             .part_records()
             .iter()
+            .filter(|_| registry.linked_by_part())
             .map(|part| PartDescription {
                 name: part.name.to_owned(),
                 exports: part_exports(&exports, &specs, &modules, part),
@@ -629,6 +634,8 @@ mod tests {
             r.submodule(charts);
         }
         let mut parted = Registry::ui_set("test/parts");
+        // As `#[native_module]` on a module makes it.
+        crate::element::__private::native_module_parts(&mut parted);
         parted
             .part("badges", badges)
             .part("values", values)
@@ -678,18 +685,38 @@ mod tests {
         );
     }
 
-    /// A component registered outside any part, and a class a part's
-    /// component brings, are attributed to no part and to that part.
+    /// A set is described in parts only when a web runtime can link it
+    /// part by part: `#[native_module]` on a module made it (each part has
+    /// a function of its own) and everything it registers is in a part.
     #[test]
-    fn what_a_set_registers_outside_its_parts_is_no_part_s() {
-        let mut set = Registry::ui_set("test/parts");
-        set.register::<Plain>();
-        set.part("badges", |r| {
+    fn a_set_with_more_than_its_parts_is_one_part() {
+        fn badges(r: &mut Registry) {
             r.register::<Badge>();
-        });
-        let description = Description::of(&[set]);
-        assert_eq!(description.sets[0].parts.len(), 1);
-        assert_eq!(description.sets[0].parts[0].exports, ["Badge"]);
+        }
+        let parts = |set: Registry| Description::of(&[set]).sets[0].parts.len();
+        // `#[native_module]` on a function that registers parts itself.
+        let mut set = Registry::ui_set("test/parts");
+        set.part("badges", badges);
+        assert_eq!(parts(set), 0);
+        // A module's set with something registered outside its parts,
+        // before them or after.
+        for after in [false, true] {
+            let mut set = Registry::ui_set("test/parts");
+            crate::element::__private::native_module_parts(&mut set);
+            if !after {
+                set.register::<Plain>();
+            }
+            set.part("badges", badges);
+            if after {
+                set.setup(|| {});
+            }
+            assert_eq!(parts(set), 0, "after: {after}");
+        }
+        // Everything in its parts.
+        let mut set = Registry::ui_set("test/parts");
+        crate::element::__private::native_module_parts(&mut set);
+        set.part("badges", badges);
+        assert_eq!(parts(set), 1);
     }
 
     #[test]

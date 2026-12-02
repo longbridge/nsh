@@ -1071,6 +1071,11 @@ pub struct Registry {
     /// Whether a part is registering: what is registered is the last
     /// part's.
     in_part: bool,
+    /// Whether something was registered outside any part.
+    outside_parts: bool,
+    /// Whether `#[native_module]` on a module made the set, which gives
+    /// each part a function of its own (`__private::native_module_parts`).
+    module_form: bool,
 }
 
 /// A function each engine serving a set runs once ([`Registry::setup`]).
@@ -1345,10 +1350,14 @@ impl Registry {
     /// ([`SetDescription::parts`](super::description::SetDescription::parts)):
     /// the exports, and whether the part registers for the set as a whole
     /// (a setup, files, tokens, scroll bars, a GPU renderer, a fake or a
-    /// submodule). A web runtime made for a TSX app links the parts whose
-    /// exports the app imports, and those of the set as a whole whenever it
-    /// imports the set. `#[native_module]` on a module calls it for each of
-    /// its `#[part]` functions, in order.
+    /// submodule). `#[native_module]` on a module calls it for each of its
+    /// `#[part]` functions, in order.
+    ///
+    /// A web runtime made for a TSX app links such a set part by part (the
+    /// parts whose exports the app imports, and those of the set as a
+    /// whole whenever it imports the set) when `#[native_module]` on a
+    /// module made it and everything it registers is in a part; any other
+    /// set, it links whole.
     ///
     /// # Panics
     ///
@@ -1376,9 +1385,12 @@ impl Registry {
         self
     }
 
-    /// The part registering now ([`Registry::part`]), if one is.
+    /// The part registering now ([`Registry::part`]), if one is; if none
+    /// is, records that something is registered outside the parts. Every
+    /// registration calls it.
     fn part_registering(&mut self) -> Option<&mut PartRecord> {
         if !self.in_part {
+            self.outside_parts = true;
             return None;
         }
         Arc::make_mut(&mut self.parts).last_mut()
@@ -1396,6 +1408,18 @@ impl Registry {
     /// The parts the set was registered in ([`Registry::part`]), in order.
     pub(crate) fn part_records(&self) -> &[PartRecord] {
         &self.parts
+    }
+
+    /// Whether a web runtime can link the set part by part: `#[native_module]`
+    /// on a module made it, and everything it registers is in a part.
+    pub(crate) fn linked_by_part(&self) -> bool {
+        self.module_form && !self.outside_parts
+    }
+
+    /// Records that `#[native_module]` on a module makes the set
+    /// (`__private::native_module_parts`).
+    pub(crate) fn set_module_form(&mut self) {
+        self.module_form = true;
     }
 
     /// The registry of a UI set apps import as `specifier`
