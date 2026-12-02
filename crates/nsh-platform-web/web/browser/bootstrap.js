@@ -5431,6 +5431,7 @@
 			}
 		}).map(([name, value]) => [name, reactive.signal(value)]));
 		const tokens = reactive.signal(0);
+		const inputModality = reactive.signal(null);
 		const insets = reactive.context(() => fields.safeArea());
 		const platform = {
 			name: "web",
@@ -5479,7 +5480,8 @@
 			wakeCount: () => fields.wakeCount(),
 			network: () => fields.network(),
 			fpsEnabled: () => false,
-			perfStats: () => null
+			perfStats: () => null,
+			inputModality: () => inputModality()
 		};
 		const accessibility = {
 			reduceMotion: () => fields.reduceMotion(),
@@ -5528,6 +5530,9 @@
 			},
 			changedTokens() {
 				tokens.update((value) => value + 1);
+			},
+			setInputModality(modality) {
+				if (reactive.untracked(inputModality) !== modality) inputModality.set(modality);
 			},
 			showLocale(tag) {
 				reactive.batch(() => {

@@ -13183,6 +13183,36 @@ fn the_input_modality_alone_sends_nothing() {
 }
 
 #[test]
+fn components_read_the_input_modality_the_shown_focus_follows() {
+    use crate::{element::input_modality, platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    let read = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        input_modality()
+    };
+    // Before any input there is none.
+    assert_eq!(read(&c), None);
+    // A press that focuses the view: the pointer's, its focus not shown.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(!focus_visible(&c, 2));
+    // A key: the keyboard's, and the focus shows.
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Keyboard));
+    assert!(focus_visible(&c, 2));
+    // A pointer again: read at once, the shown focus kept until it moves.
+    c.set_input_modality(InputModality::Pointer);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
 fn a_focus_visible_style_and_group_follow_the_shown_focus() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();
