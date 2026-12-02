@@ -140,8 +140,10 @@ struct DevUi {
     /// Its key in [`SESSIONS`].
     key: u64,
     view: Weak<AppView>,
-    /// The root view the overlays are hosted on.
+    /// The host's root view, which hosts the overlays unless the app opened
+    /// a main `<Window>` ([`host_view`]).
     root: NshView,
+    surface: Weak<crate::surface::Surface>,
     /// Build the app runs (loaded, or reached by hot updates): the server
     /// run it came from and its number.
     running: Option<(u64, u64)>,
@@ -191,6 +193,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         key,
         view: Rc::downgrade(view),
         root: surface.root.clone(),
+        surface: Rc::downgrade(&surface),
         running: None,
         latest: None,
         status: None,
@@ -546,22 +549,28 @@ fn reload(ui: &Rc<RefCell<DevUi>>) {
 
 /// Places the overlays for a root of `size` (points).
 fn place(ui: &DevUi, size: (f32, f32)) {
+    let host = host_view(ui);
+    let size = if host == ui.root {
+        size
+    } else {
+        view_size(&host)
+    };
     if let Some(status) = &ui.status {
         let r = status.layout(size.0);
-        ui.root.set_native(
+        host.set_native(
             &(status.clone() as Rc<dyn Hosted>),
             rect(r.0, r.1, r.2, r.3),
         );
     }
     if let Some(prompt) = &ui.prompt {
         let r = prompt.layout(size.0);
-        ui.root.set_native(
+        host.set_native(
             &(prompt.clone() as Rc<dyn Hosted>),
             rect(r.0, r.1, r.2, r.3),
         );
     }
     if let Some(error) = &ui.error {
-        ui.root.set_native(
+        host.set_native(
             &(error.clone() as Rc<dyn Hosted>),
             rect(0.0, 0.0, size.0, size.1),
         );
@@ -569,8 +578,30 @@ fn place(ui: &DevUi, size: (f32, f32)) {
 }
 
 fn root_size(ui: &DevUi) -> (f32, f32) {
-    let s = ui.root.state();
+    view_size(&host_view(ui))
+}
+
+fn view_size(view: &NshView) -> (f32, f32) {
+    let s = view.state();
     (s.frame.size.width.0, s.frame.size.height.0)
+}
+
+/// Where the overlays show: the content of the app's main `<Window>` when
+/// it opened one (the host's own window then stays hidden), else the root.
+fn host_view(ui: &DevUi) -> NshView {
+    ui.surface
+        .upgrade()
+        .and_then(|surface| crate::app_window::main_content(&surface))
+        .unwrap_or_else(|| ui.root.clone())
+}
+
+/// Takes `item` off whichever view hosts it.
+fn remove_overlay(ui: &DevUi, item: Rc<dyn Hosted>) {
+    let host = host_view(ui);
+    if host != ui.root {
+        host.remove_native(&item);
+    }
+    ui.root.remove_native(&item);
 }
 
 fn show_status(ui: &RefCell<DevUi>, status: Status<'_>) {
@@ -587,7 +618,7 @@ fn show_status(ui: &RefCell<DevUi>, status: Status<'_>) {
 fn hide_status(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(line) = ui.status.take() {
-        ui.root.remove_native(&(line as Rc<dyn Hosted>));
+        remove_overlay(&ui, line);
     }
 }
 
@@ -604,7 +635,7 @@ fn show_prompt(ui: &RefCell<DevUi>) {
 fn hide_prompt(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(prompt) = ui.prompt.take() {
-        ui.root.remove_native(&(prompt as Rc<dyn Hosted>));
+        remove_overlay(&ui, prompt);
     }
 }
 
@@ -670,7 +701,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
 fn hide_error(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(error) = ui.error.take() {
-        ui.root.remove_native(&(error as Rc<dyn Hosted>));
+        remove_overlay(&ui, error);
     }
 }
 
