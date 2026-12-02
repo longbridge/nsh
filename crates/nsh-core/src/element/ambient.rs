@@ -738,15 +738,17 @@ pub(crate) fn with_storage<R>(f: impl FnOnce(&crate::storage::Store) -> R) -> R 
     f(&storage)
 }
 
-/// The app's own data directory (TS: `process.dataDir`): where its files
-/// are kept, `<data_dir>/<app id>` of the engine, beside its
-/// `storage.json`, on every platform. `None` when the host keeps no files
-/// for the app (the web). The directory may not exist yet: create it
-/// before writing.
+/// The NSH app's data directory, also reported by `process.dataDir` in TSX.
+/// By default, NSH keeps the app's `storage.json` here. Returns `None` when
+/// the host has no data directory, such as on the web. Create the directory
+/// before writing to it.
 ///
-/// ```ignore
-/// let db = data_dir().map(|dir| dir.join("app.sqlite"));
-/// ```
+/// [`crate::data_dir`] gives the same path in native module calls outside
+/// the reactive runtime.
+///
+/// # Panics
+///
+/// Panics when called outside the reactive runtime.
 pub fn data_dir() -> Option<std::path::PathBuf> {
     with_data(|d| d.ambient.data_dir.clone())
 }

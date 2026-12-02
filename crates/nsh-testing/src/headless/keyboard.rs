@@ -19,7 +19,9 @@
 //! its stops (those that take presses, and `focusable` ones that take none)
 //! where the platform does (macOS, the web, Linux), Shift+F10 asks it for
 //! its context menu (the web, Linux), the focused input takes the keys that
-//! edit it, and Escape goes back.
+//! edit it (on the desktops, the web and in a terminal Escape too: it is
+//! reported and leaves the field, as their fields do, so a dialog around it
+//! closes on the next Escape), and Escape goes back.
 
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
@@ -84,9 +86,11 @@ impl Headless {
     /// keeps goes on to its defaults: Return and Space press
     /// the focused control, then the application menu's shortcuts, a
     /// window's Escape, the context-menu keys and Tab; elsewhere the focused
-    /// input takes a character, Backspace or the return key, and Escape goes
-    /// back as the desktops' back key does when there is something to go
-    /// back from.
+    /// input takes a character, Backspace or the return key, and on the
+    /// desktops, the web and in a terminal Escape, which it reports
+    /// (`onKeyPress`) and which leaves it (`onBlur`); else Escape goes back
+    /// as the desktops' back key does when there is something to go back
+    /// from.
     pub fn press_key(&mut self, keys: &str) -> Result<(), String> {
         self.step(format!("keyboard.press({keys})"));
         self.send_key(keys)?;
@@ -372,6 +376,7 @@ impl Headless {
                         }
                         keymap::Key::Enter if plain => self.return_key(input),
                         keymap::Key::Backspace if plain => self.backspace(input),
+                        keymap::Key::Escape if plain && !m.shift => self.escape_field(input),
                         keymap::Key::Char(c) if plain => {
                             let c = if m.shift { shifted(c) } else { c };
                             self.key(input, c);
@@ -697,6 +702,26 @@ impl Headless {
         if let Some(states) = self.screen.set_state(id, FOCUSED, on) {
             self.engine.control().set_states(id, states);
         }
+    }
+
+    /// Escape in input `id`. On the desktops, the web and in a terminal it
+    /// is reported (`onKeyPress`) and leaves the field (`onBlur`), as
+    /// their fields do: it never goes back from what is being typed, so a
+    /// dialog around the field closes on the next Escape. A composition
+    /// keeps it for the input method, and the phones' fields do nothing
+    /// with it.
+    fn escape_field(&mut self, id: NodeId) {
+        let leaves = self.environment.desktop() || self.environment.os == Os::Web;
+        if !leaves
+            || self
+                .screen
+                .input(id)
+                .is_none_or(|i| i.composition.is_some())
+        {
+            return;
+        }
+        self.key_press(id, "Escape");
+        self.move_focus(None);
     }
 
     /// Backspace in input `id`: its last character goes.

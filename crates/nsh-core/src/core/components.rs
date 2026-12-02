@@ -1860,6 +1860,7 @@ impl<M: TextEngine> Core<M> {
             self.components.runtime.set_environment(environment);
         }
         if language_changed {
+            self.dirty_overlay_listeners();
             self.localize_platform();
         }
         // A main window that keeps its placement saves it as it changes.
