@@ -22,7 +22,7 @@ use std::{
 };
 
 use chrono::{Datelike, Days, Months, NaiveDate};
-use nsh_base::{CalendarEntry, CalendarItemKind, Date, Matcher, calendar};
+use nsh_base::{CalendarEntry, CalendarItemKind, Date, Matcher, YearRange, calendar};
 use nsh_core::{
     AccessibilityRole, MountItem, NodeId, Size, ViewStyle, element::Root, platform::Os, prelude::*,
     time::Clock,
@@ -40,6 +40,8 @@ struct HarnessProps {
     weekends_disabled: bool,
     /// Controlled, the app sets `value` to a range's start too.
     holds_start: bool,
+    /// The years the year view pages through, else the default.
+    years: Option<YearRange>,
 }
 
 fn props() -> HarnessProps {
@@ -51,6 +53,7 @@ fn props() -> HarnessProps {
         first_day: 0,
         weekends_disabled: false,
         holds_start: false,
+        years: None,
     }
 }
 
@@ -127,6 +130,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         });
     if props.weekends_disabled {
         el = el.disabled_matcher(Matcher::DayOfWeek(vec![0, 6]));
+    }
+    if let Some(years) = props.years {
+        el = el.year_range(years);
     }
     if props.controlled {
         el = el.value(move || value.get());
@@ -730,6 +736,96 @@ fn the_years_are_one_stop_whose_keys_turn_the_pages() {
     see(&mut app, "M10/1976");
     see(&mut app, "10-1^");
     assert_eq!(log(&app), "", "a year is no value");
+}
+
+#[test]
+fn a_month_picked_with_the_keyboard_takes_the_months_keys_away() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 30).into(),
+        ..props()
+    });
+    app.press("text:M10/2026").unwrap();
+    // The toggles, then the months.
+    for _ in 0..3 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "m10*^");
+    app.press_key("left").unwrap();
+    see(&mut app, "m9^");
+    app.press_key("space").unwrap();
+    see(&mut app, "M9/2026");
+    see(&mut app, "9-1^");
+    // The months went with their view, and their keys with them: Next's
+    // Space turns the month, picking none (a month 9 of the shown year,
+    // read as a year, was year 9).
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "next^");
+    app.press_key("space").unwrap();
+    assert!(!app.shows("M9/9"), "the months' Space picked over Next's");
+    see(&mut app, "M10/2026");
+}
+
+#[test]
+fn a_year_picked_with_the_keyboard_leaves_the_months_their_stop() {
+    let mut app = start(HarnessProps {
+        value: d(2026, 10, 30).into(),
+        ..props()
+    });
+    app.press("text:Y2026").unwrap();
+    // Previous, the toggles, Next, then the years.
+    for _ in 0..5 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2026*^");
+    app.press_key("right").unwrap();
+    see(&mut app, "y2027^");
+    app.press_key("enter").unwrap();
+    see(&mut app, "M10/2027");
+    see(&mut app, "10-1^");
+    // The month view by the mouse: the years' keyboard went with their
+    // view, and the stop is on the shown month, which Tab reaches.
+    app.press("text:M10/2027").unwrap();
+    see(&mut app, "m10*");
+    let seen = app.seen.clone();
+    let reached = (0..8).any(|_| {
+        app.press_key("tab").unwrap();
+        app.app
+            .wait_until("a month with the focus", Duration::from_millis(300), |_| {
+                let seen = seen.lock().unwrap();
+                (1..=12).any(|m| seen.marks(&format!("m{m}")).iter().any(|k| k.contains('^')))
+            })
+            .is_ok()
+    });
+    assert!(reached, "no Tab reached the months");
+    see(&mut app, "m10*^");
+}
+
+#[test]
+fn a_move_onto_a_short_last_page_of_years_keeps_the_focus() {
+    let mut app = start(HarnessProps {
+        value: d(2019, 6, 15).into(),
+        years: Some(YearRange::new(2000, 2030)),
+        ..props()
+    });
+    app.press("text:Y2019").unwrap();
+    // The toggles, Next, then the years (Previous goes nowhere on the
+    // range's first page).
+    for _ in 0..4 {
+        app.press_key("tab").unwrap();
+    }
+    see(&mut app, "y2019*^");
+    // Past the page of 2000 to 2019: the last page, ten years, takes the
+    // focus on its first while the place the focus left goes.
+    app.press_key("right").unwrap();
+    see(&mut app, "y2020^");
+    see(&mut app, "y2029");
+    assert!(!app.shows("y2019"));
+    app.press_key("left").unwrap();
+    see(&mut app, "y2019*^");
+    app.press_key("right").unwrap();
+    app.press_key("enter").unwrap();
+    see(&mut app, "M6/2020");
+    see(&mut app, "6-1^");
 }
 
 #[test]

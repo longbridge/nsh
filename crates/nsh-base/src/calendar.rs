@@ -1318,6 +1318,20 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
     let config = grid.config;
     grid.bind_keys(changed.clone());
     grid.bind_pick_keys();
+    // A change of view takes the months' or the years' items away, and an
+    // item taken away hears no blur: the keyboard leaves that view here,
+    // its keys unbound, or they would stay bound over the next view.
+    effect(move || {
+        let _ = grid.view.get();
+        untracked(|| {
+            grid.picker_cell.replace(None);
+            grid.picker_moving.replace(false);
+            batch(|| {
+                grid.pick_focus_to.set(None);
+                grid.picker_focused.set(false);
+            });
+        });
+    });
     // Leaving the months or the years forgets where the keyboard was
     // there: the stop goes back to the shown one.
     effect(move || {
