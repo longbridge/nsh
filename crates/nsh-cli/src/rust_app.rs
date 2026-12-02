@@ -2373,6 +2373,7 @@ fn is_nsh(dep: &serde_json::Value) -> bool {
 /// Cargo did not resolve (an optional dependency no feature enables) is
 /// not built.
 fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
+    let registry_only = *nsh != Nsh::Registry;
     let this = match nsh.source() {
         Some(checkout) => checkout_version(checkout)?,
         None => VERSION.to_owned(),
@@ -2385,6 +2386,13 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
             .into_iter()
             .flatten()
             .filter(|dep| is_nsh(dep) && dep["kind"].as_str() != Some("dev"))
+            .filter(|dep| {
+                !registry_only
+                    || (dep["path"].is_null()
+                        && dep["source"]
+                            .as_str()
+                            .is_none_or(|s| s.starts_with("registry+")))
+            })
             .any(|dep| {
                 !dep["req"]
                     .as_str()

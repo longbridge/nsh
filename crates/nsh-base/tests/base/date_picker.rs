@@ -54,6 +54,8 @@ struct HarnessProps {
     /// Descriptions without a class of their own (`presetDescriptionClass`),
     /// in the text styles of their button's.
     plain_description: bool,
+    /// The clear button and Delete / Backspace on the trigger clear.
+    cleanable: bool,
 }
 
 fn props() -> HarnessProps {
@@ -66,6 +68,7 @@ fn props() -> HarnessProps {
         apply: false,
         refuse_press_outside: false,
         plain_description: false,
+        cleanable: true,
     }
 }
 
@@ -113,7 +116,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = date_picker()
         .range(props.range)
         .accessibility_label("Due")
-        .cleanable(true)
+        .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear the date")
         .time_label(text("Time"))
@@ -828,6 +831,29 @@ fn the_clear_button_and_delete_clear_the_value() {
         "{}",
         app.log()
     );
+}
+
+#[test]
+fn without_cleanable_delete_and_backspace_keep_the_value() {
+    let mut app = start(HarnessProps {
+        cleanable: false,
+        ..props()
+    });
+    app.open();
+    app.press("label:2026-10-14").unwrap();
+    app.closed();
+    assert!(!app.shows("Clear"), "no clear button");
+    app.press_key("tab").unwrap();
+    let before = app.log();
+    app.press_key("delete").unwrap();
+    app.press_key("backspace").unwrap();
+    app.settle();
+    assert_eq!(
+        app.log(),
+        before,
+        "the keys cleared a value that is not cleanable"
+    );
+    assert!(before.contains("2026-10-14"), "{before}");
 }
 
 #[test]
