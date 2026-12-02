@@ -763,6 +763,10 @@ pub(crate) fn command(surface: &Rc<Surface>, id: NodeId, command: &Command) {
         | Command::SetStatusBar(_)
         | Command::LayoutAnimation(_)
         | Command::CancelPress => {}
+        // The app's design tokens, for the platform's own controls: here
+        // they are AppKit's (`NSAlert`, `NSMenu`), drawn in the system's
+        // look, and the app's views already have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("macos", &other),
     }
 }

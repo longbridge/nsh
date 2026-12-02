@@ -1278,7 +1278,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if !text.links.is_empty() || copies_sent {
-                // Links, as runs name them: `[node, events]`, and its
+                // Links, as runs name them: `[node, events, stop]` (`stop`
+                // 1 for a stop of Tab, `TextLink::focus_stop`), and its
                 // `href` after them when the link goes somewhere (drawn as
                 // an `<a href>`).
                 out.s.push_str(",[");
@@ -1288,6 +1289,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", link.node);
                     push_events(&mut out.s, link.events);
+                    let _ = write!(out.s, ",{}", u8::from(link.focus_stop));
                     if let Some(href) = text.link_href(i) {
                         out.s.push(',');
                         push_str(&mut out.s, href);
@@ -1865,6 +1867,12 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         // A browser's bars are the browser's; the browser's own developer
         // tools measure the page.
         Command::StatusBar(_) | Command::PerfMonitor(_) | Command::PerfMonitorMode(_) => {}
+        // The app's design tokens, for the platform's own controls (Linux's
+        // menus, iOS's and Android's alerts). The page has none that take
+        // them: the app's views already have them resolved in the core, and
+        // the runtime's dialogs and menus keep the page's own look. Nothing
+        // here is left to change, so this is no unsupported call.
+        Command::Tokens(_) => {}
         // The main window's title is the page's title (`nsh.js` writes it
         // where the app is the page); the rest of a window is the browser's.
         Command::Desktop(desktop) => match (id == nsh_core::ROOT_ID, &**desktop) {
@@ -2114,6 +2122,38 @@ mod tests {
         );
         // Restarting is the browser's (the user reloads).
         assert_eq!(commands(nsh_core::ROOT_ID, DesktopCommand::Restart), "[]");
+    }
+
+    /// The design tokens the core sends every page as it starts are no
+    /// command the page ignores: nothing is drawn and nothing is logged.
+    #[test]
+    fn the_apps_tokens_are_no_unsupported_command() {
+        use std::sync::Mutex;
+
+        static WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        struct Capture;
+        impl log::Log for Capture {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, record: &log::Record) {
+                if record.level() == log::Level::Warn {
+                    WARNINGS.lock().unwrap().push(record.args().to_string());
+                }
+            }
+            fn flush(&self) {}
+        }
+        log::set_logger(&Capture).expect("no other logger in these tests");
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let mut out = Out::new();
+        encode_command(
+            &mut out,
+            nsh_core::ROOT_ID,
+            &Command::Tokens(std::sync::Arc::new(nsh_core::element::Tokens::default())),
+        );
+        assert_eq!(out.finish(), "[]");
+        assert_eq!(*WARNINGS.lock().unwrap(), Vec::<String>::new());
     }
 
     #[test]
