@@ -1372,11 +1372,8 @@ impl Cx {
                         .map(IntoElement::into_element)
                         .collect();
                 }
-                // The ordinary text supplies wrapping and the complete copy
-                // until the parent's overscan reaches this run. It is laid
-                // out as the rows will be (their indent, the gaps between
-                // them), so showing them moves nothing after the run.
-                // The probe asks for the rows once, after this render: a
+                // Plain texts supply wrapping and the complete copy until
+                // the parent's overscan reaches this run. The probe asks for the rows once, after this render: a
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
@@ -1393,11 +1390,36 @@ impl Cx {
                 .absolute()
                 .inset_0()
                 .pointer_events(PointerEvents::None);
+                // A text a row: laid out as the rows are (each its own
+                // line box, so rounded as theirs; the gaps between them;
+                // bold and code runs as wide as theirs), so showing them
+                // moves nothing after the run. Its characters are the
+                // copy's, the marker and the item's text.
+                let Block::List { items, .. } = &*block else {
+                    unreachable!()
+                };
+                let rows = items[from..end]
+                    .iter()
+                    .zip(copy.split('\n'))
+                    .enumerate()
+                    .map(|(i, (item, line))| {
+                        let [Block::Paragraph { content }] = &item.children[..] else {
+                            unreachable!()
+                        };
+                        let mut plain = String::new();
+                        super::document::inline_text(content, &mut plain);
+                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
+                        text("")
+                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
+                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                            .when(cx.selectable, |t| t.select_text())
+                    });
                 vec![
                     view()
+                        .flex_col()
+                        .gap(px(ITEM_GAP))
                         .ps(px(LIST_INDENT))
-                        .pb(px(lines.saturating_sub(1) as f32 * ITEM_GAP))
-                        .child(text(copy.clone()).when(cx.selectable, |text| text.select_text()))
+                        .children(rows)
                         .child(probe)
                         .into_element(),
                 ]
