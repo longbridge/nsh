@@ -264,7 +264,34 @@ impl ElementRef {
     #[doc(hidden)]
     pub fn focus_back(&self, from: ElementRef) {
         let from = from.node();
-        self.reach(|to, executor| executor.act(Action::FocusBack { to, from }));
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: None,
+            })
+        });
+    }
+
+    /// [`Self::focus_back`], to the stop that comes after the element in
+    /// the Tab order (`forward`) or before it instead, as a Tab or
+    /// Shift+Tab pressed on it would move the focus: a menu Tab closes
+    /// moves the focus on from its trigger in that one press (WAI-ARIA's
+    /// menu button). The stops are those of the element's window (or the
+    /// dialog it is in), in the app's tree order, past `from` and wrapping
+    /// around at the ends; with no other stop, the element itself. On
+    /// every platform, whether its own toolkit or the core orders Tab:
+    /// the key itself stops at the popup, whose window may be the key one.
+    #[doc(hidden)]
+    pub fn focus_past(&self, from: ElementRef, forward: bool) {
+        let from = from.node();
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: Some(forward),
+            })
+        });
     }
 
     /// A popup that gives the keyboard focus back to the element
