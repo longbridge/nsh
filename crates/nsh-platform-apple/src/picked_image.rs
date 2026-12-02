@@ -25,6 +25,8 @@ pub fn prepare(bytes: Vec<u8>, name: &str, request: &PickRequest) -> Option<Pick
 struct Picked {
     bytes: Vec<u8>,
     source: CFRetained<CGImageSource>,
+    /// The image of `source` it is: a collection's primary image.
+    index: usize,
     mime: &'static str,
     size: Size<DevicePixels>,
 }
@@ -41,11 +43,13 @@ impl Picked {
         let mime = mime_for_uti(&uti)
             .or_else(|| nsh_core::picker::sniff(&bytes))
             .unwrap_or("application/octet-stream");
-        let (w, h) = crate::image_source::source_size(&source);
+        let index = crate::image_source::shown(&source, 0, 1).start;
+        let (w, h) = crate::image_source::image_size(&source, index);
         let size = Size::new(DevicePixels(w as i32), DevicePixels(h as i32));
         Some(Self {
             bytes,
             source,
+            index,
             mime,
             size,
         })
@@ -91,7 +95,7 @@ impl PickedSource for Picked {
             let options = CFDictionary::from_slices(&keys, &values);
             let image = self
                 .source
-                .thumbnail_at_index(0, Some(options.as_opaque()))?;
+                .thumbnail_at_index(self.index, Some(options.as_opaque()))?;
             let uti = if png { "public.png" } else { "public.jpeg" };
             let out = CFMutableData::new(None, 0)?;
             let destination =
@@ -127,6 +131,24 @@ fn mime_for_uti(uti: &str) -> Option<&'static str> {
         "com.microsoft.bmp" => "image/bmp",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod collection_tests {
+    use nsh_core::{geometry::DevicePixels, picker::PickRequest};
+
+    #[test]
+    fn jpeg_uses_the_primary_photo_of_a_heic_collection() {
+        // ImageIO collection with a 32 × 32 first image and an 80 × 32 primary image.
+        let collection = include_bytes!("../tests/fixtures/primary-second.heic");
+        let mut request = PickRequest::default();
+        request.max_dimension = Some(DevicePixels(20));
+        let photo = super::prepare(collection.to_vec(), "collection.heic", &request).unwrap();
+        assert_eq!(photo.mime, "image/jpeg");
+        let size = nsh_core::picker::image_size(&photo.data).unwrap();
+        assert_eq!((size.width.0, size.height.0), (20, 8));
+        assert_eq!(photo.size, size);
+    }
 }
 
 // `sips` makes the samples: macOS only.
