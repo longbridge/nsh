@@ -796,6 +796,17 @@ pub(crate) struct Grid {
     js_disabled: Stored<HashSet<NaiveDate>>,
     /// Changes when the app's JS function's answers change.
     js_answered: Signal<u64>,
+    /// The month or the year the keyboard is on while the month or the
+    /// year view has the focus (a month's number, or a year).
+    pick_cursor: Signal<Option<i32>>,
+    /// The month or the year to give the focus to once it is made.
+    pick_focus_to: Signal<Option<i32>>,
+    /// A month or a year has the keyboard focus.
+    picks_focused: Signal<bool>,
+    /// The place of the month or the year with the keyboard focus.
+    focused_pick: Stored<Option<usize>>,
+    /// A month or a year asked for the focus while another has it.
+    pick_moving: Stored<bool>,
     /// The calendar shows its terminal form ([`is_terminal`]).
     terminal: bool,
 }
@@ -823,6 +834,11 @@ impl Grid {
             moving: stored(false),
             js_disabled: stored(HashSet::new()),
             js_answered: signal(0),
+            pick_cursor: signal(None),
+            pick_focus_to: signal(None),
+            picks_focused: signal(false),
+            focused_pick: stored(None),
+            pick_moving: stored(false),
             terminal: is_terminal(),
         };
         let first = stored(true);
@@ -1037,6 +1053,160 @@ impl Grid {
             self.focus_to.set(Some(day));
         });
     }
+}
+
+/// A move among the months or the years: `(value, first, per_row)` to
+/// the value it reaches, `first` the grid's first value.
+type PickStep = fn(i32, i32, i32) -> i32;
+
+impl Grid {
+    /// How many months or years a row of the month or the year view holds.
+    fn per_row(self, mode: Mode) -> i32 {
+        match (mode, self.terminal) {
+            (Mode::Year, true) => TERMINAL_YEARS_PER_ROW as i32,
+            (Mode::Year, false) => YEARS_PER_ROW as i32,
+            _ => MONTHS_PER_ROW as i32,
+        }
+    }
+
+    /// The month or the year view's stop of Tab: the keyboard's, else the
+    /// shown month or year if the page holds it, else the page's first.
+    fn pick_stop(self) -> i32 {
+        if let Some(value) = self.pick_cursor.get() {
+            return value;
+        }
+        let page = self.page.get();
+        match self.view.get() {
+            Mode::Year => {
+                let first = self.year_page.get();
+                let end = (first + YEARS_PER_PAGE as i32).min(self.years().end);
+                Some(page.year())
+                    .filter(|y| (first..end).contains(y))
+                    .unwrap_or(first)
+            }
+            _ => page.month() as i32,
+        }
+    }
+
+    /// Moves the keyboard to month or year `value`, turning the page of
+    /// years to it.
+    fn pick_move_to(self, value: i32) {
+        batch(|| {
+            if untracked(|| self.view.get()) == Mode::Year {
+                let first = self.year_page.get_untracked();
+                if value < first || value >= first + YEARS_PER_PAGE as i32 {
+                    self.year_page
+                        .set(year_page_of(untracked(|| self.years()), value));
+                }
+            }
+            self.pick_cursor.set(Some(value));
+            self.pick_focus_to.set(Some(value));
+        });
+    }
+
+    /// Picks month or year `value`: the day view shows its month.
+    fn choose(self, is_month: bool, value: i32) {
+        self.page.update(|p| {
+            let (year, month) = if is_month {
+                (p.year(), value as u32)
+            } else {
+                (value, p.month())
+            };
+            *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
+        });
+        self.view.set(Mode::Day);
+    }
+
+    /// The month and the year keys while a month or a year has the focus,
+    /// as the days' ([`Grid::bind_keys`]): the arrows move in the grid,
+    /// Home and End to the ends of the row, Page Up / Down turn the page
+    /// of years, Return and Space pick.
+    fn bind_pick_keys(self) {
+        effect(move || {
+            if !self.picks_focused.get() {
+                return;
+            }
+            let rtl = layout_rtl();
+            // `to(value, first, per_row)`, `first` the first value of the
+            // grid (1, or the page's first year).
+            let by = move |to: PickStep| {
+                move |_: &str| {
+                    let mode = self.view.get_untracked();
+                    let from = untracked(|| self.pick_stop());
+                    let (first, range) = match mode {
+                        Mode::Year => {
+                            let years = untracked(|| self.years());
+                            (self.year_page.get_untracked(), years.start..years.end)
+                        }
+                        _ => (1, 1..13),
+                    };
+                    let value = to(from, first, self.per_row(mode));
+                    if value != from && range.contains(&value) {
+                        self.pick_move_to(value);
+                    }
+                }
+            };
+            let page = YEARS_PER_PAGE as i32;
+            let keys: [(&str, PickStep); 6] = [
+                ("left", |v, _, _| v - 1),
+                ("right", |v, _, _| v + 1),
+                ("up", |v, _, n| v - n),
+                ("down", |v, _, n| v + n),
+                ("home", |v, f, n| v - (v - f).rem_euclid(n)),
+                ("end", |v, f, n| v - (v - f).rem_euclid(n) + n - 1),
+            ];
+            for (key, f) in keys {
+                on_key_with(
+                    &directed(key, rtl),
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: true,
+                        ..Default::default()
+                    },
+                    by(f),
+                );
+            }
+            // A page of years back or on; the months have no pages.
+            for (key, step) in [("pageup", -page), ("pagedown", page)] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: true,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        if self.view.get_untracked() != Mode::Year {
+                            return;
+                        }
+                        let years = untracked(|| self.years());
+                        let from = untracked(|| self.pick_stop());
+                        let value = (from + step).clamp(years.start, years.end - 1);
+                        if value != from {
+                            self.pick_move_to(value);
+                        }
+                    },
+                );
+            }
+            for key in ["enter", "space"] {
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: false,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        let is_month = self.view.get_untracked() == Mode::Month;
+                        let value = untracked(|| self.pick_stop());
+                        self.choose(is_month, value);
+                        self.focus_days();
+                    },
+                );
+            }
+        });
+    }
 
     /// The day keys while a day has the focus: bound when the focus comes
     /// to the days and kept while it moves among them. The weeks run from
@@ -1133,6 +1303,18 @@ impl Grid {
 pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyElement> {
     let config = grid.config;
     grid.bind_keys(changed.clone());
+    grid.bind_pick_keys();
+    // Leaving the months or the years, or a change of the view, forgets
+    // where the keyboard was among them.
+    effect(move || {
+        if !grid.picks_focused.get() {
+            untracked(|| grid.pick_cursor.set(None));
+        }
+    });
+    effect(move || {
+        grid.view.get();
+        untracked(|| grid.pick_cursor.set(None));
+    });
     // Leaving the days for the rest of the calendar forgets where the
     // keyboard was: the stop goes back to the selected day.
     effect(move || {
@@ -1211,6 +1393,13 @@ pub(crate) fn calendar_view(grid: Grid, changed: Rc<dyn Fn(Date)>) -> Vec<AnyEle
         Mode::Year => centered(grid, year_view(grid)),
     });
     vec![header.into_element(), body]
+}
+
+/// The first year of the page of years (from the range's start) with
+/// `year`, clamped to the range.
+fn year_page_of(years: YearRange, year: i32) -> i32 {
+    let year = year.clamp(years.start, years.end - 1);
+    years.start + (year - years.start) / YEARS_PER_PAGE as i32 * YEARS_PER_PAGE as i32
 }
 
 /// The month or the year view, in a terminal centered in the width of the
@@ -1556,14 +1745,8 @@ fn toggle(grid: Grid, kind: CalendarItemKind) -> AnyElement {
         if next == Mode::Year {
             // The page of years with the shown one.
             let years = grid.years();
-            let year = grid
-                .page
-                .get_untracked()
-                .year()
-                .clamp(years.start, years.end - 1);
-            let page =
-                years.start + (year - years.start) / YEARS_PER_PAGE as i32 * YEARS_PER_PAGE as i32;
-            grid.year_page.set(page);
+            grid.year_page
+                .set(year_page_of(years, grid.page.get_untracked().year()));
         }
         grid.view.set(next);
     })
@@ -1648,6 +1831,27 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
     };
     let key: SharedString = format!("{}-{at}", if is_month { "month" } else { "year" }).into();
     let focused = stored(false);
+    let is_stop = computed(move || grid.pick_stop() == value());
+    let me = element_ref();
+    let laid_out = signal(false);
+    // The keyboard comes here once the item is laid out, as to a day.
+    effect(move || {
+        if !laid_out.get() || !is_stop.get() || grid.pick_focus_to.get() != Some(untracked(value)) {
+            return;
+        }
+        untracked(|| {
+            grid.pick_focus_to.set(None);
+            let held = grid.focused_pick.get();
+            if held == Some(at) {
+                // The page of years turned under the item with the focus.
+                return;
+            }
+            if held.is_some() {
+                grid.pick_moving.replace(true);
+            }
+            me.focus();
+        });
+    });
     item(
         grid,
         move || key.clone(),
@@ -1668,24 +1872,38 @@ fn picker_item(grid: Grid, kind: CalendarItemKind, at: usize) -> AnyElement {
     // where presses take the focus) hands the focus on to the days' stop,
     // with the modality of the pick; a press that left the focus elsewhere
     // (macOS, iOS) leaves it there.
+    // The months, and a page of years, are one stop of Tab: the keyboard
+    // moves among them with the arrows.
+    .element_ref(&me)
+    .on_layout(move |_: &Bounds<Points>| {
+        if !laid_out.get_untracked() {
+            laid_out.set(true);
+        }
+    })
+    .focusable(move || is_stop.get())
     .on_focus(move || {
         focused.replace(true);
+        grid.pick_moving.replace(false);
+        grid.focused_pick.replace(Some(at));
+        batch(|| {
+            grid.picks_focused.set(true);
+            grid.pick_cursor.set(Some(untracked(value)));
+        });
     })
     .on_blur(move || {
         focused.replace(false);
+        match grid.focused_pick.get() {
+            Some(held) if held != at => return,
+            _ => grid.focused_pick.replace(None),
+        };
+        if grid.pick_moving.replace(false) {
+            return;
+        }
+        grid.picks_focused.set(false);
     })
     .on_press(move || {
-        let value = untracked(value);
         let refocus = focused.get();
-        grid.page.update(|p| {
-            let (year, month) = if is_month {
-                (p.year(), value as u32)
-            } else {
-                (value, p.month())
-            };
-            *p = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(*p);
-        });
-        grid.view.set(Mode::Day);
+        grid.choose(is_month, untracked(value));
         if refocus {
             grid.focus_days();
         }
@@ -2011,7 +2229,8 @@ fn day(grid: Grid, cell: Cell, changed: Rc<dyn Fn(Date)>) -> AnyElement {
 /// calendar's own, from `defaultValue`): one date, or with `range` a start
 /// and an end (`onChangeStart` reports the start while the end is still to
 /// pick); `disabledMatcher` says which dates cannot be picked. The
-/// arrows, Home, End and Page Up / Down move among the days, Return and
+/// arrows, Home, End and Page Up / Down move among the days (and among
+/// the months or a page of years, each view one stop of Tab), Return and
 /// Space pick. It looks like nothing: the app styles the parts or draws the
 /// items (`renderItem`).
 #[component]
