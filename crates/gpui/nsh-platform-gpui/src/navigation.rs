@@ -1414,6 +1414,16 @@ pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     surface.nav.borrow().focus_scope(surface, window)
 }
 
+/// Whether the focus scope ([`focus_scope`]) is a modal: Tab then wraps
+/// around in it instead of leaving it for the window's other tab stops.
+pub(crate) fn focus_in_modal(surface: &Surface) -> bool {
+    let window = crate::window::entered(surface).unwrap_or(ROOT_ID);
+    let nav = surface.nav.borrow();
+    nav.newest_modal(window)
+        .and_then(|id| nav.modals.get(&id))
+        .is_some_and(|m| m.view.is_some())
+}
+
 /// Whether `view` is in the focus scope ([`focus_scope`]): not under the
 /// newest modal.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
