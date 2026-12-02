@@ -940,25 +940,43 @@ impl Dt {
         }
     }
 
-    /// The row Enter / Return activates: the selection's row, when it has
-    /// one (`onRowActivate`). A selected column has no row, so the key does
-    /// nothing.
+    /// Enter / Return: activates the selection's row, when it has one
+    /// (`onRowActivate`), or sorts a selected sortable column, as a press on
+    /// its sort button does.
     fn activate_row(&self) {
-        let row = self.st.borrow().selection.row();
-        if let Some(row) = row {
+        let sel = self.st.borrow().selection;
+        if let Some(row) = sel.row() {
             self.cx.emit(DataTableEvent::RowActivate(row as u32));
+        } else {
+            self.sort_selected_column();
+        }
+    }
+
+    /// Sorts the selected column, when a whole column is selected and it is
+    /// sortable.
+    fn sort_selected_column(&self) {
+        let def = match self.st.borrow().selection {
+            Selection::Column(def) => def,
+            _ => return,
+        };
+        let sortable = self.st.borrow().defs.get(def).is_some_and(|c| c.sortable);
+        if sortable {
+            self.sort_next(def);
         }
     }
 
     fn bind_keys(&self) {
         let dt = self.clone();
         // Tab moves between the cells everywhere, a terminal included, as
-        // a spreadsheet's does; Escape (with nothing selected) gives up the
-        // keyboard, and Tab then moves the focus on.
+        // a spreadsheet's does, when cells select; otherwise it is not bound
+        // and moves the focus out of the table (WAI-ARIA's grid: the arrows
+        // move inside, Tab moves out). Escape (with nothing selected) gives
+        // up the keyboard.
         effect(move || {
             if !dt.focused.get() {
                 return;
             }
+            let cells = dt.props.cell_selectable.get();
             let moves = [
                 ("up", Move::Up, true),
                 ("down", Move::Down, true),
@@ -972,6 +990,9 @@ impl Dt {
                 ("end", Move::Last, true),
             ];
             for (keys, movement, repeat) in moves {
+                if !cells && matches!(keys, "tab" | "shift+tab") {
+                    continue;
+                }
                 let dt = dt.clone();
                 on_key_with(
                     keys,
@@ -1016,6 +1037,18 @@ impl Dt {
                     ..Default::default()
                 },
                 move |_| activate.activate_row(),
+            );
+            // Space sorts a selected column, as Enter / Return does.
+            let sort = dt.clone();
+            on_key_with(
+                "space",
+                KeyOptions {
+                    when: When::NotEditing,
+                    repeat: false,
+                    for_focus: true,
+                    ..Default::default()
+                },
+                move |_| sort.sort_selected_column(),
             );
         });
     }
