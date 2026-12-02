@@ -1194,6 +1194,37 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+#[test]
+fn space_while_typing_is_part_of_what_was_typed() {
+    let mut app = focused(props(many(20)));
+    app.key("down");
+    app.see_row(">Item 0");
+    for key in ["i", "t", "e", "m", "space", "1", "2"] {
+        app.key(key);
+    }
+    // `item 12`: Space neither chose nor closed.
+    app.see_row(">Item 12");
+    assert!(!app.log().contains("change:"), "{}", app.log());
+    // After a pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.gone("role:listbox");
+    app.see("Value: item12");
+}
+
+#[test]
+fn space_while_typing_on_the_closed_trigger_does_not_open_it() {
+    let mut app = focused(props(many(20)));
+    for key in ["i", "t", "e", "m", "space", "1", "5"] {
+        app.key(key);
+    }
+    app.see("Value: item15");
+    assert!(!app.log().contains("openChange"), "{}", app.log());
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.wait_for("role:listbox").unwrap();
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]

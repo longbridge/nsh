@@ -479,6 +479,9 @@ fn without_a_search_field_the_command_is_one_stop_with_typeahead() {
     see(&mut app, "highlighted:new");
     key(&mut app, "p");
     see(&mut app, "highlighted:profile");
+    // Space right after `p` would be part of what was typed: after a
+    // pause it chooses.
+    app.wait(Duration::from_millis(1100)).unwrap();
     key(&mut app, "space");
     log_ends(&mut app, "select=profile");
     // One Tab leaves it.

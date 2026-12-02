@@ -64,7 +64,7 @@ use std::{
 use nsh_core::{
     AccessibilityValue,
     element::{InputPartStyle, Style, TextPartStyle, input},
-    keymap::When,
+    keymap::{OverFocused, When},
     prelude::*,
     time::{Instant, now},
 };
@@ -982,29 +982,70 @@ const TYPEAHEAD_KEYS: [&str; 36] = [
 /// Binds typeahead's keys (when no text input edits) while `active`
 /// holds, to `typed` with the character: bound once for as long as it
 /// holds, so a trigger's typeahead and its open list's (one `active`)
-/// bind nothing again as the list opens and closes.
+/// bind nothing again as the list opens and closes. Space pressed less
+/// than [`TYPEAHEAD_RESET`] after one of them is one more character
+/// (`new y` reaches "New York"), before the Space of the component or of
+/// its focused part would choose, open or toggle.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
     let active = computed(active);
+    // Whether a string is being typed: Space is bound to it until the
+    // pause that starts it again, which each character starts anew.
+    let typing = signal(false);
+    let generation = signal(0u64);
+    let typed: Rc<dyn Fn(char)> = Rc::new(move |c| {
+        typed(c);
+        let current = generation.get_untracked() + 1;
+        generation.set(current);
+        typing.set(true);
+        set_timeout(TYPEAHEAD_RESET, move || {
+            if generation.get_untracked() == current {
+                typing.set(false);
+            }
+        });
+    });
+    {
+        let typed = typed.clone();
+        effect(move || {
+            if !active.get() {
+                typing.set(false);
+                return;
+            }
+            for key in TYPEAHEAD_KEYS {
+                let typed = typed.clone();
+                on_key_with(
+                    key,
+                    KeyOptions {
+                        when: When::NotEditing,
+                        repeat: false,
+                        ..Default::default()
+                    },
+                    move |key| {
+                        if let Some(c) = key.chars().next() {
+                            typed(c);
+                        }
+                    },
+                );
+            }
+        });
+    }
     effect(move || {
-        if !active.get() {
+        if !active.get() || !typing.get() {
             return;
         }
-        for key in TYPEAHEAD_KEYS {
-            let typed = typed.clone();
-            on_key_with(
-                key,
-                KeyOptions {
-                    when: When::NotEditing,
-                    repeat: false,
-                    ..Default::default()
-                },
-                move |key| {
-                    if let Some(c) = key.chars().next() {
-                        typed(c);
-                    }
-                },
-            );
-        }
+        let typed = typed.clone();
+        on_key_with(
+            "space",
+            KeyOptions {
+                when: When::NotEditing,
+                repeat: false,
+                for_focus: true,
+                // Before the component's own Space and the press of its
+                // focused row or trigger.
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| typed(' '),
+        );
     });
 }
 
