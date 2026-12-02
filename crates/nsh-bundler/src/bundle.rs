@@ -963,6 +963,23 @@ struct HotModule {
     map: Option<rolldown_sourcemap::SourceMap>,
     /// Rolldown's runtime helpers: never replaced in place.
     embedded: bool,
+    /// Has top-level `await`: its factory is async.
+    awaits: bool,
+    /// For a module that awaits, itself or through what it imports: the
+    /// modules it imports, which the hot runtime evaluates (and waits for)
+    /// in order before it runs it.
+    waits: Option<Vec<String>>,
+}
+
+impl HotModule {
+    /// The start of its factory.
+    fn factory(&self) -> &'static str {
+        if self.awaits {
+            "async function (module, exports, require) {"
+        } else {
+            "function (module, exports, require) {"
+        }
+    }
 }
 
 /// What a rebuild means for a running development bundle.
@@ -1004,13 +1021,23 @@ impl HotBundle {
         joiner.append_source(imports);
         let start = format!("{HOT}.start({:?}, {{{map}}});", self.entry);
         for m in &self.modules {
-            let open = format!(
-                "{HOT}.define({:?}, function (module, exports, require) {{",
-                m.id
-            );
-            let close = if m.embedded { "}, true);" } else { "});" };
-            append_module(&mut joiner, m, &open, close);
+            let open = format!("{HOT}.define({:?}, {}", m.id, m.factory());
+            let close = match &m.waits {
+                Some(waits) => format!("}}, {}, {waits:?});", m.embedded),
+                None if m.embedded => "}, true);".to_owned(),
+                None => "});".to_owned(),
+            };
+            append_module(&mut joiner, m, &open, &close);
         }
+        // An entry that awaits starts once it ran, as an ES module would.
+        let start = match self
+            .modules
+            .iter()
+            .any(|m| m.id == self.entry && m.waits.is_some())
+        {
+            true => format!("await {start}"),
+            false => start,
+        };
         joiner.append_source(start);
         let (code, map) = joiner.join();
         (code, map.map(|m| m.to_json_string()))
@@ -1045,7 +1072,13 @@ impl HotBundle {
         if changed.is_empty() {
             return HotPatch::Unchanged;
         }
-        if changed.iter().any(|m| m.embedded) {
+        // The runtime knows what a module waits for from its definition.
+        if changed.iter().any(|m| {
+            m.embedded
+                || old
+                    .get(m.id.as_str())
+                    .map_or(m.waits.is_some(), |o| o.waits != m.waits)
+        }) {
             return HotPatch::Reload;
         }
         let mut joiner = rolldown_sourcemap::SourceJoiner::default();
@@ -1055,7 +1088,7 @@ impl HotBundle {
             append_module(
                 &mut joiner,
                 m,
-                &format!("{:?}: function (module, exports, require) {{", m.id),
+                &format!("{:?}: {}", m.id, m.factory()),
                 "},",
             );
         }
@@ -1170,6 +1203,7 @@ pub async fn bundle_hot_async(
     })?;
     BundleError::unresolved(output.warnings)?;
     let mut modules = Vec::new();
+    let mut imports = std::collections::HashMap::new();
     let mut entry_id = None;
     for asset in output.assets {
         let Output::Chunk(chunk) = asset else {
@@ -1183,12 +1217,50 @@ pub async fn bundle_hot_async(
         if chunk.is_entry {
             entry_id = Some(id.clone());
         }
+        let marker = format!("{}(", crate::hot::AWAIT);
+        let awaits = chunk.code.contains(&marker);
+        // `((await (x)))`, so it binds as the `await` did (`(await x).y`);
+        // the same lengths, so the module's source map still holds.
+        let code = chunk
+            .code
+            .replace(&marker, "((await    (")
+            .replace(&format!(", {})", crate::hot::AWAIT_END), ")))            ");
+        let deps = chunk.imports.iter().map(|i| i.to_string());
+        imports.insert(
+            id.clone(),
+            deps.filter(|i| i.ends_with(".js") && *i != id)
+                .collect::<Vec<_>>(),
+        );
         modules.push(HotModule {
             id,
-            code: chunk.code.clone(),
+            awaits,
+            code,
             map: chunk.map.clone(),
             embedded,
+            waits: None,
         });
+    }
+    // Modules that await, themselves or through a static import.
+    let mut waiting: std::collections::HashSet<String> = modules
+        .iter()
+        .filter(|m| m.awaits)
+        .map(|m| m.id.clone())
+        .collect();
+    loop {
+        let more: Vec<String> = imports
+            .iter()
+            .filter(|(id, deps)| !waiting.contains(*id) && deps.iter().any(|d| waiting.contains(d)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        waiting.extend(more);
+    }
+    for m in &mut modules {
+        if waiting.contains(&m.id) {
+            m.waits = imports.remove(&m.id);
+        }
     }
     let mut assets: Vec<PathBuf> = std::mem::take(&mut *assets.lock().expect("assets lock"))
         .into_iter()
@@ -1566,6 +1638,80 @@ mod tests {
             "{code}"
         );
         assert!(code.contains("polyfilled"), "{code}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_bundles_await_at_the_top_level() {
+        let dir = single(
+            "hot-await",
+            "import { mount, Text } from \"nsh\";\n\
+             import { value } from \"./store\";\n\
+             import { plain } from \"./plain\";\n\
+             const later = async () => await value;\n\
+             mount(() => <Text>{value}{plain}{later}</Text>);\n",
+        );
+        std::fs::write(
+            dir.join("store.ts"),
+            "export const value = (await Promise.resolve({ v: await 'first' })).v;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("plain.ts"), "export const plain = 1;\n").unwrap();
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let (code, _) = hot.script();
+        let store = hot.modules.iter().find(|m| m.id == "store.js").unwrap();
+        assert!(store.awaits && store.waits == Some(vec![]), "{code}");
+        // Each `await` back in its place, binding as it did.
+        assert!(!code.contains(crate::hot::AWAIT), "{code}");
+        let at = |s: &str| store.code.find(s).unwrap_or_else(|| panic!("{s}: {code}"));
+        assert!(at("((await    (Promise.resolve({") < at("((await    (\"first\")"));
+        assert!(at("\"first\")))            ") < at("}))))            .v"));
+        // The entry waits for what it imports, in order; it does not await itself.
+        let app = hot.modules.iter().find(|m| m.id == "App.js").unwrap();
+        assert!(!app.awaits, "{code}");
+        let waits = app.waits.as_deref().unwrap();
+        assert!(
+            waits.ends_with(&["store.js".to_owned(), "plain.js".to_owned()]),
+            "{waits:?}"
+        );
+        assert!(
+            code.contains("async () => await require_store.value"),
+            "{code}"
+        );
+        assert!(
+            hot.modules
+                .iter()
+                .find(|m| m.id == "plain.js")
+                .unwrap()
+                .waits
+                .is_none()
+        );
+        assert!(
+            code.contains(
+                "__nsh_hot.define(\"store.js\", async function (module, exports, require) {"
+            ),
+            "{code}"
+        );
+        assert!(code.contains("\"store.js\", \"plain.js\"]);"), "{code}");
+        assert!(code.contains("await __nsh_hot.start(\"App.js\""), "{code}");
+        // An edit keeping what a module waits for updates in place, its factory still async.
+        std::fs::write(
+            dir.join("store.ts"),
+            "export const value = await 'second';\n",
+        )
+        .unwrap();
+        let edited = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let HotPatch::Update { code, .. } = edited.patch(&hot) else {
+            panic!("expected an update");
+        };
+        assert!(
+            code.contains("\"store.js\": async function (module, exports, require) {"),
+            "{code}"
+        );
+        // One that changes it reloads.
+        std::fs::write(dir.join("plain.ts"), "export const plain = await 1;\n").unwrap();
+        let awaiting = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        assert!(matches!(awaiting.patch(&edited), HotPatch::Reload));
         let _ = std::fs::remove_dir_all(dir);
     }
 
