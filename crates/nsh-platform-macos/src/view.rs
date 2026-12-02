@@ -3552,14 +3552,20 @@ impl NshView {
         Some(out)
     }
 
-    /// Whether its children can be leaves: a plain view with no child views
-    /// and no hosted native views (which stack above children).
+    /// Whether its children can be leaves: a plain view with no child views,
+    /// no hosted native views (which stack above children) and no backdrop
+    /// (glass, a material or a blur).
     fn takes_leaves(&self) -> bool {
         // Plain views only: scroll views, stacks and the like order or
         // measure their children's views (sticky cells, screens).
         (!self.is_leaf_layer() || self.ivars().cell_box.borrow().is_some())
             && self.kind() == ViewKind::View
             && self.state().natives.is_empty()
+            // A backdrop is a subview: AppKit draws a view's subviews over
+            // its own layer's sublayers in process (the scripts'
+            // screenshots), where glass hid a lone text leaf and a blur
+            // veiled it; a text view stacks above the backdrop.
+            && !self.has_backdrop()
             // Cell leaves may be among child views ([`Ivars::kids_order`]).
             && ((self.has_leaves() && self.ivars().kids_order.borrow().is_empty())
                 || !self
@@ -3567,6 +3573,15 @@ impl NshView {
                     .subviews()
                     .iter()
                     .any(|v| NshView::from_ns(&v).is_some()))
+    }
+
+    /// Whether a backdrop view (glass, a material or a blur) is among its
+    /// subviews.
+    pub(crate) fn has_backdrop(&self) -> bool {
+        self.ns()
+            .subviews()
+            .iter()
+            .any(|v| crate::visual::is_backdrop(&v))
     }
 
     /// Its box ([`Ivars::cell_box`]), made at its size if it has none,
@@ -3684,7 +3699,7 @@ impl NshView {
 
     /// Whether it has leaves: its list holds more than those that left it
     /// (a move within it makes one leave and come back).
-    fn has_leaves(&self) -> bool {
+    pub(crate) fn has_leaves(&self) -> bool {
         self.ivars().leaves.borrow().len() > self.ivars().gone_leaves.get()
     }
 

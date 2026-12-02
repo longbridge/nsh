@@ -1532,6 +1532,15 @@ impl Dialog {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
     }
 
+    /// Opening it gives the keyboard focus to its first control (default
+    /// true; desktops and the web, TS: `autoFocus`). With `false` no
+    /// control in it has the focus until Tab moves it in, so a Return or
+    /// Space the user was pressing confirms nothing; Tab still goes round
+    /// inside it, and closing gives the focus back as before.
+    pub fn auto_focus(self, focus: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(focus, |v: bool| Prop::Modal(ModalProp::AutoFocus(v)))
+    }
+
     /// The heights an iOS sheet ([`ModalPresentation::PageSheet`] /
     /// [`ModalPresentation::FormSheet`]) rests at (none by default: the
     /// system's full height): the user drags it between them, the system
