@@ -3718,10 +3718,14 @@ opt-level = \"s\"
         }
         // The app's crates take its nshm from Git or crates.io (`nsh
         // add`): the installed copies the lock pins, the ones the sets
-        // link. One from a directory is that directory already.
+        // link. One from a directory is that directory already. Retargeted
+        // (another nsh), it is its manifest in `app-crates/` the sets link
+        // ([`Self::dependencies`]): an nshm depending on another by version
+        // then takes that one too, not a second package of the same name.
         let mut crates_io = String::new();
         let mut git_patches = String::new();
         for (id, package, dir) in &self.modules {
+            let dir = self.module_dir(package, dir);
             let line = format!("{package} = {{ path = {:?} }}\n", dir.to_string_lossy());
             match crate::nshm::patch_table(id) {
                 Some(None) => crates_io.push_str(&line),
@@ -4418,6 +4422,24 @@ impl RustApp {
             })
             .collect();
         lines.join("\n")
+    }
+
+    /// Where the workspace patches the nshm `package` installed in `dir`
+    /// to: its retargeted manifest in `app-crates/` when the app's crates
+    /// are retargeted and it is one of them written there
+    /// ([`write_retargeted`]), as [`Self::dependencies`] links it; else
+    /// `dir`.
+    fn module_dir(&self, package: &str, dir: &Path) -> PathBuf {
+        let written = self.retargeted
+            && self
+                .crates
+                .iter()
+                .any(|c| c.package == package && !c.is_fetched());
+        if written {
+            self.workspace.join("app-crates").join(package)
+        } else {
+            dir.to_path_buf()
+        }
     }
 
     /// The UI sets of the generated code: `nsh/base`, then the app's, one per
@@ -6755,6 +6777,70 @@ mod tests {
         );
         assert!(text.contains("features = [\"rc\"]"), "{text}");
         assert!(!text.contains("example.com"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two installed nshm built for another nsh, one depending on the
+    /// other by version (nsh-icon-lucide on nsh-icon): both are retargeted,
+    /// and the workspace patches the depended-on one to its retargeted
+    /// manifest, the one the hosts link, so Cargo sees one package of that
+    /// name, not that and the installed copy.
+    #[test]
+    fn an_nshm_depending_on_a_retargeted_nshm_links_one_copy() {
+        let dir = std::env::temp_dir().join(format!("nsh-retarget-nshm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let icon = dir.join("installed/acme-icon");
+        let set = dir.join("installed/acme-icon-set");
+        write_crate(&icon, "acme-icon", "", "nsh-core = \"=0.0.1\"\n");
+        write_crate(
+            &set,
+            "acme-icon-set",
+            "",
+            "nsh-core = \"=0.0.1\"\nacme-icon = \"0.1.0\"\n",
+        );
+        let mut app = app(
+            &dir,
+            &[("acme-icon", icon.clone()), ("acme-icon-set", set.clone())],
+            None,
+        );
+        app.nsh = Nsh::Registry;
+        app.retargeted = super::retargeted(&app.crates, &app.nsh).unwrap();
+        assert!(app.retargeted);
+        app.modules = vec![
+            ("acme-icon".into(), "acme-icon".into(), icon.clone()),
+            ("acme-icon-set".into(), "acme-icon-set".into(), set.clone()),
+        ];
+        app.write_workspace().unwrap();
+        let retargeted = |package: &str| {
+            app.workspace
+                .join("app-crates")
+                .join(package)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        for package in ["acme-icon", "acme-icon-set"] {
+            let patch = format!("{package} = {{ path = {:?} }}", retargeted(package));
+            assert!(manifest.contains(&patch), "{manifest}");
+        }
+        assert!(!manifest.contains(&*icon.to_string_lossy()), "{manifest}");
+        let host = std::fs::read_to_string(app.workspace.join("macos-host/Cargo.toml")).unwrap();
+        assert!(
+            host.contains(&format!(
+                "app_acme_icon = {{ package = \"acme-icon\", path = {:?}",
+                retargeted("acme-icon")
+            )),
+            "{host}"
+        );
+        // The dependent's retargeted manifest still asks for it by version:
+        // the patch above is what sends it to the same copy.
+        let set_manifest =
+            std::fs::read_to_string(app.workspace.join("app-crates/acme-icon-set/Cargo.toml"))
+                .unwrap();
+        assert!(
+            set_manifest.contains("version = \"^0.1.0\""),
+            "{set_manifest}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
