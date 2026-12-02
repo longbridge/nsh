@@ -65,7 +65,7 @@ impl Lock {
             Some(LOCK_VERSION) => serde_json::from_value(value)
                 .with_context(|| format!("{} is not valid", super::LOCK)),
             Some(v) if v > LOCK_VERSION => bail!(
-                "{} is of a newer nsh (format {v}): update nsh (`nsh update`)",
+                "{} is of a newer nsh (format {v}): update nsh (`nsh self update`)",
                 super::LOCK
             ),
             _ => Ok(Lock::default()),
@@ -414,7 +414,7 @@ impl Search<'_> {
             if let Some(r) = reqs.iter().find(|r| !r.dep.version_req().matches(&version)) {
                 bail!(
                     "{} asks for {name} {}, but {name} comes with nsh, and this app builds with \
-                     nsh {version}: ask for {name} \"^{}.{}\", or build with an nsh that {} accepts",
+                     nsh {version}: ask for {name} \"^{}.{}\" (`nsh upgrade` does), or build with an nsh that {} accepts",
                     r.by,
                     r.dep.req.as_deref().unwrap_or("*"),
                     version.major,

@@ -89,7 +89,7 @@ nsh component remove gpui
 | `macos-linker` | The same for macOS (`nsh package --target macos`) | macOS arm64 |
 | `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
-A component always comes from the same build as the CLI. `nsh update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh update` first.
+A component always comes from the same build as the CLI. `nsh self update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh self update` first.
 
 ## For apps written in Rust
 
@@ -178,10 +178,10 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 
 ## Updating
 
-`nsh update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh update nightly` moves to the nightly build of `main`, `nsh update stable` goes back to the latest release.
+`nsh self update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh self update nightly` moves to the nightly build of `main`, `nsh self update stable` goes back to the latest release.
 
 ```sh
-nsh update
+nsh self update
 ```
 
 It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).

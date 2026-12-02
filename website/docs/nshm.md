@@ -113,8 +113,9 @@ It lists the nshm in `nsh.json` `"dependencies"` by its package name, as `Cargo.
 NSH resolves one version of each nshm the app reaches, including the nshm its nshm depend on: the newest version every requirement accepts. It pins them in `nsh.lock` beside `nsh.json` (commit both with the app), and every command builds with the locked versions, so the app builds the same on every machine until you change them:
 
 ```sh
-nsh upgrade                # every nshm to the newest version its requirement accepts
-nsh upgrade nsh-omarchy    # only this one
+nsh update                 # every nshm to the newest version its requirement accepts
+nsh update nsh-omarchy     # only this one
+nsh upgrade                # also raise requirements this nsh has outgrown (nsh-extra to its version)
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
@@ -167,7 +168,7 @@ linked one depends on is linked whatever the app's entry for it says.
 
 An app listing them in the older `"modules"` array still builds; the next `nsh add` rewrites it as `"dependencies"`, keeping each requirement (a bare name becomes `"*"`) and what `nsh.lock` pinned.
 
-[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh upgrade](./cli.md#nsh-upgrade) and [nsh remove](./cli.md#nsh-remove) the others.
+[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh update](./cli.md#nsh-update), [nsh upgrade](./cli.md#nsh-upgrade) and [nsh remove](./cli.md#nsh-remove) the others.
 
 ## nsh-extra
 

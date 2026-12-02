@@ -257,13 +257,13 @@ nsh package my-app --target miniprogram --out dist
 
 A name is lower-case letters, digits and dashes, starting with a letter. With no such program on the `PATH`, `nsh` says so and lists its own targets. [Building a platform](./platform-extensions.md) covers what such a platform implements.
 
-## nsh update
+## nsh self update
 
 Updates an installed `nsh` to the latest build of its channel; naming one, as `rustup update nightly`
 does, switches channels ([Installation](./installation.md#updating)).
 
 ```sh
-nsh update [stable|nightly]
+nsh self update [stable|nightly]
 ```
 
 ## nsh add
@@ -288,9 +288,17 @@ Versions are semver requirements with Cargo's meaning: `1.2` and `^1.2` take any
 
 Build scripts and procedural macros of an nshm run when the app builds, and its code runs with the app's permissions: review its source and `nsh.lock` changes like the app's own code.
 
+## nsh update
+
+Updates the app's nshm to the newest versions their requirements in `nsh.json` accept, all of them or those named, and pins them in `nsh.lock`, as `cargo update` does; a Rust nshm's dependency in the app's crate follows. `nsh.json` stays as it is.
+
+```sh
+nsh update [NAME]...
+```
+
 ## nsh upgrade
 
-Upgrades the app's nshm to the newest versions their requirements accept, all of them or those named, and pins them in `nsh.lock`; a Rust nshm's dependency in the app's crate follows. To move past a requirement, change it in `nsh.json` or run `nsh add` with the new one.
+Does what `nsh update` does after raising the requirements in `nsh.json` that the running `nsh` has outgrown: an nshm that comes with nsh (`nsh-extra`) is asked for at its version, so `"^0.7.0"` becomes `"^0.8"` under nsh 0.8. To move past another requirement, change it in `nsh.json` or run `nsh add` with the new one.
 
 ```sh
 nsh upgrade [NAME]...

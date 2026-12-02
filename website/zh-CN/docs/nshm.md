@@ -113,8 +113,9 @@ nsh add --path ../nsh-omarchy                                   # 本地目录�
 NSH 为应用用到的每个 nshm（包括 nshm 自己依赖的 nshm）解析出一个版本：所有要求都接受的最新版本。解析结果锁定在 `nsh.json` 旁的 `nsh.lock`（两者都随应用提交），所有命令都用锁定的版本构建，所以在你改动之前，应用在每台机器上构建出的都一样：
 
 ```sh
-nsh upgrade                # 把每个 nshm 升级到其要求接受的最新版本
-nsh upgrade nsh-omarchy    # 只升级这一个
+nsh update                 # 把每个 nshm 更新到其要求接受的最新版本
+nsh update nsh-omarchy     # 只更新这一个
+nsh upgrade                # 同时提高当前 nsh 已超出的版本要求（nsh-extra 提到 nsh 的版本）
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
@@ -162,7 +163,7 @@ nsh add nsh-extra --features camera
 nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于应用自己的条目：nshm 的依赖在它被链接的地方都会链接，
 被某个已链接的 nshm 依赖的 nshm 也会链接，不论应用自己的条目怎么写。
 
-[CLI：nsh add](./cli.md#nsh-add) 介绍了每种来源写法；[nsh upgrade](./cli.md#nsh-upgrade) 和 [nsh remove](./cli.md#nsh-remove) 介绍了其他命令。
+[CLI：nsh add](./cli.md#nsh-add) 介绍了每种来源写法；[nsh update](./cli.md#nsh-update)、[nsh upgrade](./cli.md#nsh-upgrade) 和 [nsh remove](./cli.md#nsh-remove) 介绍了其他命令。
 
 ## nsh-extra
 
