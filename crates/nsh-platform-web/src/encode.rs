@@ -1278,7 +1278,8 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 out.s.push(']');
             }
             if !text.links.is_empty() || copies_sent {
-                // Links, as runs name them: `[node, events]`, and its
+                // Links, as runs name them: `[node, events, stop]` (`stop`
+                // 1 for a stop of Tab, `TextLink::focus_stop`), and its
                 // `href` after them when the link goes somewhere (drawn as
                 // an `<a href>`).
                 out.s.push_str(",[");
@@ -1288,6 +1289,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     }
                     let _ = write!(out.s, "[{},", link.node);
                     push_events(&mut out.s, link.events);
+                    let _ = write!(out.s, ",{}", u8::from(link.focus_stop));
                     if let Some(href) = text.link_href(i) {
                         out.s.push(',');
                         push_str(&mut out.s, href);
