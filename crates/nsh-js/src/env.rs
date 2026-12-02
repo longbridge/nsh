@@ -59,9 +59,10 @@ enum Part {
     HorizontalSizeClass,
     VerticalSizeClass,
     ReservedRegions,
+    InputModality,
 }
 
-const PARTS: usize = 22;
+const PARTS: usize = 23;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -267,8 +268,9 @@ pub(crate) fn init(cx: *mut JsContext) {
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
-        } else if i == Part::PerfStats as usize {
-            // No stats until the monitor measured a second.
+        } else if i == Part::PerfStats as usize || i == Part::InputModality as usize {
+            // No stats until the monitor measured a second, no input
+            // modality until the user gave any input.
             qjs::JS_NULL
         } else {
             UNDEFINED
@@ -837,6 +839,31 @@ pub(crate) fn set_perf_stats(
     }
 }
 
+/// Takes in what the user last gave the surface input with
+/// (`inputModality()`).
+pub(crate) fn set_input_modality(
+    cx: *mut JsContext,
+    modality: nsh_core::platform::InputModality,
+) -> Result<(), ()> {
+    let name = match modality {
+        nsh_core::platform::InputModality::Keyboard => "keyboard",
+        nsh_core::platform::InputModality::Pointer => "pointer",
+    };
+    let value = string(cx, name);
+    reactive::set_signal(
+        cx,
+        env(cx).signals[Part::InputModality as usize].get(),
+        value,
+    );
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
 /// `value` as JS (owned): what Rust's conversion makes of it, `undefined`
 /// when it fails (it does not for the environment's plain objects).
 pub(crate) fn to_js<T: nsh_core::element::JsValue>(cx: *mut JsContext, value: &T) -> JsValue {
@@ -1158,6 +1185,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "What the performance monitor measured over the last second (reactive):\nits frame rate and more, read once a second while it measures\n(`fpsEnabled()`), `null` while it does not and until its first second.",
             "Accessor<PerfStats | null>",
+        ),
+    ),
+    (
+        "inputModality",
+        Export::Value(|cx| accessor(cx, Part::InputModality)),
+        Ts::value(
+            "What the user last gave the surface input with (reactive): `\"keyboard\"`\nafter a key that is not a modifier alone, `\"pointer\"` after a mouse\nbutton, a pen or a finger went down, `null` before either; the input\n`focus-visible:` follows. The platform reports each input before it acts\non it, so a handler reads the input that caused its event: a menu that\ncloses on a choice gives the focus back to its trigger when the keyboard\nchose, and where the app wants it when a pointer did. On phones and\ntablets a finger is a pointer and a hardware keyboard's keys are the\nkeyboard; whether an on-screen keyboard's keys count is the platform's\n(a browser counts every `keydown`).",
+            "Accessor<\"keyboard\" | \"pointer\" | null>",
         ),
     ),
     (

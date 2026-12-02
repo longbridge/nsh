@@ -9476,6 +9476,29 @@ fn zoomable_decodes_per_element() {
 }
 
 #[test]
+fn auto_focus_decodes_per_element() {
+    use crate::{
+        ModalProp,
+        js::host::{HostCx, HostProps},
+    };
+    // Inputs and dialogs share the name: each element decodes it as its own
+    // prop.
+    let decode = |tag: Tag| {
+        let mut cx = HostCx::for_element(tag);
+        <Prop as HostProps>::decode("autoFocus", &HostTestValue::Bool(false), &mut cx)
+            .expect("an autoFocus prop")
+            .expect("a value")
+    };
+    assert_eq!(decode(Tag::Input), Prop::AutoFocus(false));
+    assert_eq!(decode(Tag::Modal), Prop::Modal(ModalProp::AutoFocus(false)));
+    // Cleared from JS, a dialog focuses its first control again.
+    assert_eq!(
+        Prop::Modal(ModalProp::AutoFocus(false)).reset(),
+        Some(Prop::Modal(ModalProp::AutoFocus(true)))
+    );
+}
+
+#[test]
 fn supported_orientations_decode_per_element() {
     use crate::{
         ModalConfig, ModalProp, ScreenProp,
@@ -13180,6 +13203,36 @@ fn the_input_modality_alone_sends_nothing() {
     assert!(c.commit().is_none_or(|b| b.items.is_empty()));
     c.set_input_modality(InputModality::Pointer);
     assert!(c.commit().is_none_or(|b| b.items.is_empty()));
+}
+
+#[test]
+fn components_read_the_input_modality_the_shown_focus_follows() {
+    use crate::{element::input_modality, platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    let read = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        input_modality()
+    };
+    // Before any input there is none.
+    assert_eq!(read(&c), None);
+    // A press that focuses the view: the pointer's, its focus not shown.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(!focus_visible(&c, 2));
+    // A key: the keyboard's, and the focus shows.
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Keyboard));
+    assert!(focus_visible(&c, 2));
+    // A pointer again: read at once, the shown focus kept until it moves.
+    c.set_input_modality(InputModality::Pointer);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(focus_visible(&c, 2));
 }
 
 #[test]
@@ -32547,6 +32600,60 @@ mod rust_windows {
         assert!(c.commit().is_none_or(|b| window_commands(&b).is_empty()));
     }
 
+    #[test]
+    fn builtin_windows_need_no_window_grant_and_do_not_count_toward_max() {
+        use crate::element::desktop::{open_builtin_window, open_window};
+        let app = |windows: Option<crate::access::WindowsGrant>| {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            let mut access = crate::access::Access::all();
+            access.declared.windows = windows;
+            c.set_access(std::sync::Arc::new(access));
+            c.mount_root(&Root::of::<Empty>());
+            let _ = c.commit().unwrap();
+            c
+        };
+        // No `capabilities.windows` (most apps): the update prompt still
+        // opens, and the app's own windows still do not.
+        let mut c = app(None);
+        {
+            let _entered = c.components.runtime.enter();
+            let prompt = open_builtin_window(|| open_window(window().id("nsh-updater")));
+            assert!(prompt.is_some(), "NSH's own window opens without the grant");
+            assert!(open_window(window().id("doc")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("only the prompt opens: {commands:?}");
+        };
+        assert_eq!(open.options.id, "nsh-updater");
+        // `max: 1` with the prompt open: the app's one window still opens.
+        let mut c = app(Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        }));
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_builtin_window(|| open_window(window().id("nsh-updater"))).is_some());
+        }
+        let _ = c.commit().unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_window(window().id("doc")).is_some());
+            assert!(open_window(window().id("other")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("the app's window opens beside the prompt: {commands:?}");
+        };
+        assert_eq!(open.options.id, "doc");
+    }
+
     thread_local! {
         static PRESSES: RefCell<Vec<(String, crate::desktop::CloseReason)>> =
             const { RefCell::new(Vec::new()) };
@@ -33622,6 +33729,38 @@ mod rust_windows {
         let batch = c.commit().unwrap();
         let ok = text_parent(&batch, "ok").expect("the ok button");
         assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    /// A dialog that leaves the keyboard focus where it is as it opens.
+    #[component]
+    fn QuietFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .auto_focus(false)
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input()),
+        )
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_moves_no_focus_as_it_opens() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<QuietFocusDialog>());
+            let batch = c.commit().unwrap();
+            assert!(text_parent(&batch, "ok").is_some(), "{os:?}: the ok button");
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
     }
 
     #[test]

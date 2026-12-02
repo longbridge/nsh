@@ -522,11 +522,13 @@ impl<M: TextEngine> Core<M> {
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
-    /// the focus, never the hint of the view it is on.
+    /// the focus, never the hint of the view it is on. Components read it
+    /// ([`crate::element::input_modality`]).
     pub fn set_input_modality(&mut self, modality: InputModality) {
         self.restoring_modal_focus = false;
         self.modal_focus_given = None;
         self.modality = Some(modality);
+        self.components.runtime.set_input_modality(modality);
         if modality == InputModality::Keyboard && self.focus.is_some() && !self.focus_visible {
             self.focus_visible = true;
             self.focus_visible_moved = true;

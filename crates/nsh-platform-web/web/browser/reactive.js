@@ -48,6 +48,17 @@ export function createReactive(invoke, live, values) {
     values?.reconcile();
     return read;
   };
+  // A Rust value mirrored to JS (`new_signal`, its node made by Rust): the
+  // accessor, and a writer holding only the handle, so it keeps nothing
+  // alive and says `false` once JS let the accessor go.
+  if (values) values.rustSignal = handle => {
+    const read = accessor(handle), key = values.accessorKey(handle[0], handle[1]);
+    return [read, value => {
+      if (!live() || !values.accessors.get(key)?.deref()) return false;
+      call(102, handle, value);
+      return true;
+    }];
+  };
   const signal = (value, options) => {
     const handle = call(100, value, options?.equals);
     const read = accessor(handle);
