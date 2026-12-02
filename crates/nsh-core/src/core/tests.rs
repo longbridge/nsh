@@ -32600,6 +32600,60 @@ mod rust_windows {
         assert!(c.commit().is_none_or(|b| window_commands(&b).is_empty()));
     }
 
+    #[test]
+    fn builtin_windows_need_no_window_grant_and_do_not_count_toward_max() {
+        use crate::element::desktop::{open_builtin_window, open_window};
+        let app = |windows: Option<crate::access::WindowsGrant>| {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            let mut access = crate::access::Access::all();
+            access.declared.windows = windows;
+            c.set_access(std::sync::Arc::new(access));
+            c.mount_root(&Root::of::<Empty>());
+            let _ = c.commit().unwrap();
+            c
+        };
+        // No `capabilities.windows` (most apps): the update prompt still
+        // opens, and the app's own windows still do not.
+        let mut c = app(None);
+        {
+            let _entered = c.components.runtime.enter();
+            let prompt = open_builtin_window(|| open_window(window().id("nsh-updater")));
+            assert!(prompt.is_some(), "NSH's own window opens without the grant");
+            assert!(open_window(window().id("doc")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("only the prompt opens: {commands:?}");
+        };
+        assert_eq!(open.options.id, "nsh-updater");
+        // `max: 1` with the prompt open: the app's one window still opens.
+        let mut c = app(Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        }));
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_builtin_window(|| open_window(window().id("nsh-updater"))).is_some());
+        }
+        let _ = c.commit().unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_window(window().id("doc")).is_some());
+            assert!(open_window(window().id("other")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("the app's window opens beside the prompt: {commands:?}");
+        };
+        assert_eq!(open.options.id, "doc");
+    }
+
     thread_local! {
         static PRESSES: RefCell<Vec<(String, crate::desktop::CloseReason)>> =
             const { RefCell::new(Vec::new()) };
