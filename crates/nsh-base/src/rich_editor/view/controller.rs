@@ -253,6 +253,11 @@ pub(crate) struct Rv {
     pub(crate) deco_rev: Signal<u64>,
     /// A block's frame or a text's lines changed.
     pub(crate) layout_rev: Signal<u64>,
+    /// A top-level block's frame changed: the only layout a long
+    /// document's window reads (`render::doc_window`). The blocks inside
+    /// them (a table's cells) and texts' lines change far more often and
+    /// leave it standing.
+    pub(crate) doc_frames_rev: Signal<u64>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
@@ -338,6 +343,7 @@ impl Rv {
             sel_rev: signal(0),
             deco_rev: signal(0),
             layout_rev: signal(0),
+            doc_frames_rev: signal(0),
             notified: signal(0),
             focused: signal(false),
             blink: signal(true),

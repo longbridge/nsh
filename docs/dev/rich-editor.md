@@ -162,7 +162,9 @@ Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view m
 1.5 viewports of the visible part, in steps of 16, plus the ones the selection is in when they are near, between two
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
 mounted). Shorter documents mount every block as before. Positions in unmounted blocks have no geometry until scrolling
-(or scrolling to the caret, which edits do) mounts them.
+(or scrolling to the caret, which edits do) mounts them. The window is computed again when the document, the selection,
+the scroll offset or the viewport changes, or a top-level block's frame does (`doc_frames_rev`); the frames of the blocks
+inside them (a table's cells) and texts' lines, which change far more often, leave it standing.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
