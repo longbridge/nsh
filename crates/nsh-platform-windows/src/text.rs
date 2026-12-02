@@ -3903,9 +3903,19 @@ fn dragged(key: u64, view: &NshView, s: &Selection, dx: f32, dy: f32, x: f32, y:
         let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
             return;
         };
-        let caret = layout
-            .hit_test(x - drawn.content.origin.x.0, y - drawn.content.origin.y.0)
-            .offset;
+        // Above the text its start, below it its end, as a browser selects
+        // when the pointer leaves a text up or down; beside it, on the
+        // nearest line (past a line's end, its end).
+        let content = drawn.content;
+        let caret = if y < content.top().0 {
+            0
+        } else if y >= content.bottom().0 {
+            drawn.text.text.encode_utf16().count() as u32
+        } else {
+            layout
+                .hit_test(x - content.origin.x.0, y - content.origin.y.0)
+                .offset
+        };
         extend(&drawn.text.text, s.anchor.get(), caret, s.unit.get())
     };
     select(key, view, Some(range));
