@@ -634,6 +634,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
             if focus_opened.replace(false) || props.disabled.get_untracked() {
                 return;
             }
+            // With a query typed, a press only places the caret: closing
+            // would confirm and put the chosen title back over the query,
+            // which an editable combo box never drops for a click in its
+            // own field. The chevron, Escape, Tab, a choice and a press
+            // outside still close it.
+            if open.get_untracked() && typed.get_untracked() {
+                return;
+            }
             opening.replace(Opening::Press);
             press_change(!open.get_untracked(), OpenChangeReason::TriggerPress);
         })

@@ -494,6 +494,9 @@ pub(crate) struct Listbox {
     list: ElementRef,
     /// Where the pointer last was over the rows.
     pointer: Stored<Option<Point<Points>>>,
+    /// The item the pointer highlighted, until a key moves the highlight:
+    /// the pointer leaving its row takes the highlight with it.
+    pointed: Stored<Option<usize>>,
     typeahead: Stored<Typeahead>,
     /// The item whose row takes the screen reader's focus once it shows.
     pub(crate) a11y: Signal<Option<usize>>,
@@ -560,6 +563,7 @@ impl Listbox {
             reveal: stored(None),
             list: element_ref(),
             pointer: stored(None),
+            pointed: stored(None),
             typeahead: stored(Typeahead::default()),
             a11y: signal(None),
             active_row: ActiveRow::new(),
@@ -643,6 +647,9 @@ impl Listbox {
     /// Highlights `item`: by a key, it is revealed and screen readers hear
     /// of it.
     pub(crate) fn set_highlight(self, item: Option<usize>, via: Via) {
+        if via == Via::Keyboard {
+            self.pointed.replace(None);
+        }
         self.highlighted
             .replace(item.and_then(|i| self.value_of(i)));
         let was = self.highlight.get_untracked();
@@ -732,6 +739,7 @@ impl Listbox {
     /// again.
     pub(crate) fn closed(self) {
         self.open.replace(false);
+        self.pointed.replace(None);
         if !self.there.get() {
             self.own_query.set(self.default_query());
         }
@@ -858,8 +866,33 @@ impl Listbox {
         let enabled = self
             .items
             .with_untracked(|items| items.get(item).is_some_and(|i| !i.disabled));
-        if enabled && self.highlight.get_untracked() != Some(item) {
-            self.set_highlight(Some(item), Via::Pointer);
+        if enabled {
+            self.pointed.replace(Some(item));
+            if self.highlight.get_untracked() != Some(item) {
+                self.set_highlight(Some(item), Via::Pointer);
+            }
+        } else {
+            self.unpointed();
+        }
+    }
+
+    /// The pointer left the row of item `item`: the highlight it gave that
+    /// row goes with it, as `Menu`'s does (the desktops' lists show no row
+    /// highlighted then, and Return chooses nothing). A highlight a key
+    /// gave stays.
+    fn left(self, item: usize) {
+        self.pointer.replace(None);
+        if self.pointed.get() == Some(item) {
+            self.unpointed();
+        }
+    }
+
+    /// The highlight the pointer gave, if it is still the pointer's, goes.
+    fn unpointed(self) {
+        if let Some(item) = self.pointed.replace(None)
+            && self.highlight.get_untracked() == Some(item)
+        {
+            self.set_highlight(None, Via::Pointer);
         }
     }
 
@@ -1341,6 +1374,11 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
                 && let Some(i) = index.get_untracked()
             {
                 lb.hovered(i, e.page_position);
+            }
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            if let Some(i) = index.get_untracked() {
+                lb.left(i);
             }
         })
         // The desktops choose as the button goes down, so a search field

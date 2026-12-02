@@ -762,3 +762,20 @@ fn its_help_line_is_read_on_the_input() {
     // The input takes the focus: the combobox around it is not described.
     assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
 }
+
+#[test]
+fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Ru").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Placing the caret in the query: the list and the query stay.
+    app.press("role:combobox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    assert!(
+        !app.log().contains("openChange:false"),
+        "the log: {}",
+        app.log()
+    );
+}
