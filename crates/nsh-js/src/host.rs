@@ -1158,6 +1158,23 @@ impl Host {
         });
     }
 
+    /// Publishes what the user last gave the surface input with to JS
+    /// (`nsh`'s `inputModality()`). Call on every change; without a call
+    /// it is `null`.
+    pub fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                let raw = cx.as_raw().as_ptr();
+                let result = match crate::env::set_input_modality(raw, modality) {
+                    Ok(()) => Ok(()),
+                    Err(()) => Err(rquickjs::Error::Exception),
+                };
+                self.report(&cx, result);
+            });
+            self.run_jobs();
+        });
+    }
+
     /// Publishes the design tokens the app is drawn with to JS (`token()`
     /// of `nsh`). Call before evaluating the bundle, then on every change.
     pub fn set_tokens(&self, tokens: std::sync::Arc<nsh_core::element::Tokens>) {
