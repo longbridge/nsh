@@ -3324,10 +3324,16 @@ impl<M: TextEngine> Core<M> {
                 let options = &mut open.options;
                 // `Window.open` checked it already and threw; this guards
                 // every other way in.
+                // NSH's own windows (the update prompt) are not the app's:
+                // they neither need the grant nor count toward its `max`.
                 let open_now = self
                     .window_ids
                     .values()
-                    .filter(|(node, _)| *node != id && self.key(*node).is_ok())
+                    .filter(|(node, _)| {
+                        *node != id
+                            && self.key(*node).is_ok()
+                            && !self.windows.get(node).is_some_and(|w| w.builtin)
+                    })
                     .count();
                 // The first app window of the run inherits nsh.json's
                 // `"window"` launch defaults and the host's size: the host is
@@ -3368,6 +3374,7 @@ impl<M: TextEngine> Core<M> {
                 // A released app's implicit first window is the main window
                 // it always had, not one of its own: no grant to check.
                 if !open.implicit
+                    && !options.builtin
                     && let Err(message) =
                         self.access
                             .check_window(options.kind, &options.attributes, open_now)
@@ -3399,7 +3406,12 @@ impl<M: TextEngine> Core<M> {
                     .or(options.default_size);
                 self.windows.insert(
                     id,
-                    WindowRecord::opened(options.attributes.clone(), size, open.implicit),
+                    WindowRecord::opened(
+                        options.attributes.clone(),
+                        size,
+                        open.implicit,
+                        options.builtin,
+                    ),
                 );
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
