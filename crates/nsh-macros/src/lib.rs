@@ -1667,9 +1667,9 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 ///
 /// A part may sit under a feature's `#[cfg]` (`#[cfg(feature = "maps")]`),
 /// which the set follows on every target. A `cfg` that depends on the
-/// target (`target_arch`, `unix`) is not for parts: the set is described
-/// on the machine that builds the app, so a part only the web has would
-/// not be linked there. `#[part]` itself is not written in a `cfg_attr`.
+/// target (`target_arch`, `unix`, …) on a part is an error: the set is
+/// described on the machine that builds the app, so the web would not link
+/// the part as described. `#[part]` itself is not written in a `cfg_attr`.
 ///
 /// ```ignore
 /// #[native_module("gallery/native")]

@@ -153,12 +153,22 @@ fn expand_mod(specifier: LitStr, mut item: ItemMod) -> syn::Result<TokenStream2>
             ));
         };
         check_part(&f.sig)?;
-        let cfgs = f
-            .attrs
-            .iter()
-            .map(cfgs_of)
-            .filter_map(Result::transpose)
-            .collect::<syn::Result<Vec<Attribute>>>()?;
+        let mut cfgs = Vec::new();
+        for attr in &f.attrs {
+            let Some(cfg) = cfgs_of(attr)? else {
+                continue;
+            };
+            if let Some(name) = target_cfg(&cfg) {
+                return Err(syn::Error::new_spanned(
+                    attr,
+                    format!(
+                        "a part is not under a target's `cfg` (`{name}`): the set is described on \
+                         the machine that builds the app, so the web would not link it as described"
+                    ),
+                ));
+            }
+            cfgs.push(cfg);
+        }
         parts.push((f.sig.ident.clone(), cfgs));
     }
     if parts.is_empty() {
@@ -247,6 +257,31 @@ fn cfgs_of(attr: &Attribute) -> syn::Result<Option<Attribute>> {
     };
     Ok(cfg_attr_cfgs(list.tokens.clone(), attr.span())?
         .map(|args| syn::parse_quote_spanned!(attr.span()=> #[cfg_attr(#args)])))
+}
+
+/// The first option of `cfg` (what [`cfgs_of`] keeps) that depends on the
+/// target, at any depth (`all`, `any`, `not`, a `cfg_attr`'s condition):
+/// `target_*`, `unix`, `windows` or `wasm`. The set is described on the
+/// machine that builds the app, not for the web, so a part under such a
+/// `cfg` would be described as one thing and linked as another. Features,
+/// `test` and `debug_assertions` are the same on every target.
+fn target_cfg(cfg: &Attribute) -> Option<String> {
+    fn find(tokens: TokenStream2) -> Option<String> {
+        tokens.into_iter().find_map(|token| match token {
+            TokenTree::Ident(ident) => {
+                let name = ident.unraw().to_string();
+                (name.starts_with("target_")
+                    || matches!(name.as_str(), "unix" | "windows" | "wasm"))
+                .then_some(name)
+            }
+            TokenTree::Group(group) => find(group.stream()),
+            _ => None,
+        })
+    }
+    let syn::Meta::List(list) = &cfg.meta else {
+        return None;
+    };
+    find(list.tokens.clone())
 }
 
 /// The arguments of `cfg_attr(args)` that keep only its `cfg`s (and
@@ -559,6 +594,61 @@ mod tests {
             cfgs(parse_quote!(#[cfg_attr(feature = "x", inline, cfg(unix), cfg_attr(test, cold, cfg(windows)))]))
                 .as_deref(),
             Some("# [cfg_attr (feature = \"x\" , cfg (unix) , cfg_attr (test , cfg (windows)))]")
+        );
+    }
+
+    /// The set is described on the machine that builds the app: a part
+    /// under a `cfg` of the target would not be linked as described.
+    #[test]
+    fn a_part_is_not_under_a_target_s_cfg() {
+        for (attr, wanted) in [
+            (quote::quote!(#[cfg(target_arch = "wasm32")]), "target_arch"),
+            (quote::quote!(#[cfg(all(feature = "x", not(unix)))]), "unix"),
+            (
+                quote::quote!(#[cfg(any(test, all(target_os = "linux")))]),
+                "target_os",
+            ),
+            (
+                quote::quote!(#[cfg_attr(feature = "x", inline, cfg(windows))]),
+                "windows",
+            ),
+            (
+                quote::quote!(#[cfg_attr(target_family = "wasm", cfg(feature = "x"))]),
+                "target_family",
+            ),
+            (
+                quote::quote!(#[cfg_attr(all(), cfg_attr(test, cfg(not(target_pointer_width = "32"))))]),
+                "target_pointer_width",
+            ),
+        ] {
+            let e = error(parse_quote!(
+                mod native {
+                    #[part]
+                    #attr
+                    fn button(registry: &mut Registry) {}
+                }
+            ))
+            .unwrap_or_else(|| panic!("no error for {attr}"));
+            assert!(
+                e.contains(&format!(
+                    "a part is not under a target's `cfg` (`{wanted}`)"
+                )),
+                "{e}"
+            );
+        }
+        // Features, `test` and `debug_assertions` are the same on every
+        // target, and a `cfg_attr` on the target without a `cfg` in it is
+        // the function's own.
+        assert_eq!(
+            error(parse_quote!(
+                mod native {
+                    #[part]
+                    #[cfg(all(feature = "unix", not(test), debug_assertions))]
+                    #[cfg_attr(unix, inline)]
+                    fn button(registry: &mut Registry) {}
+                }
+            )),
+            None
         );
     }
 

@@ -739,9 +739,9 @@ file of components keeps the split easy to follow.
 
 The web links the set part by part when everything it registers is in a part; a set with registrations outside its
 parts, or one made of a function that calls `Registry::part` itself, is linked whole. A part may sit under a feature's
-`#[cfg]` (`#[cfg(feature = "maps")]`). A `cfg` that depends on the target (`target_arch`, `unix`) is not supported on
-a part: the set is described on the machine that builds the app, so a part only the web has would not be linked
-there. Write `#[part]` on the function itself, not in a `cfg_attr`.
+`#[cfg]` (`#[cfg(feature = "maps")]`). A `cfg` that depends on the target (`target_arch`, `unix`, …) on a part is an
+error: the set is described on the machine that builds the app, so the web would not link the part as described.
+Write `#[part]` on the function itself, not in a `cfg_attr`.
 
 ## Browser APIs on the web
 
