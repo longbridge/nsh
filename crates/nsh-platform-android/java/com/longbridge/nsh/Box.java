@@ -174,6 +174,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * so frame layouts (screens, modals) can host core-placed views. */
     static final class Frame extends ViewGroup.MarginLayoutParams {
         int left, top, right, bottom;
+        /** The layout animation moving the view, if any, and where it ends: the frame the layout gave it. */
+        android.animation.Animator mover;
+        int toTop, toBottom;
 
         Frame() {
             super(0, 0);
