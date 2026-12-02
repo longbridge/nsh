@@ -3574,7 +3574,7 @@ mod tests {
         // engine over. The views of the app before it are gone; its own
         // stay (#4087).
         let model = Model::default();
-        let first = |model: &Model| {
+        let first = |_: &Model| {
             let (engine, batches) =
                 crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
             let batch = batches
