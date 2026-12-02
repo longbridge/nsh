@@ -387,6 +387,12 @@ final class Native {
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
 
+    /**
+     * Calls {@link NshView#keyboardSettled} once the engine handled the keyboard height sent before and the batches
+     * the app answered with are posted.
+     */
+    static native void settleKeyboard(long handle);
+
     /** Shader view {@code id} is {@code width} × {@code height} px; whether frames should come. */
     static native boolean shaderSize(long handle, int id, int width, int height);
 
