@@ -1,6 +1,14 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/gallery-rs/native", "examples/rust-exports/native", "examples/post-editor/native", "examples/tasks-rs", "examples/embed-gpui/run"]
+members = [
+    "crates/*",
+    "examples/gallery-rs/native",
+    "examples/rust-exports/native",
+    "examples/post-editor/native",
+    "examples/tasks-rs",
+    "examples/embed-gpui/run",
+    "tests/compat/rust/app-dirs/native",
+]
 # The GPUI backend is a workspace of its own (`crates/gpui/Cargo.toml`).
 exclude = ["crates/gpui"]
 # `cargo run` runs the gallery (`crates/xtask/src/run.rs`).

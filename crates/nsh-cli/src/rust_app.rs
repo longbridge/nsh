@@ -47,8 +47,10 @@
 //! this `nsh`'s own revision (or, when either revision is unknown, its
 //! version): a mismatch stops the command before it writes a workspace,
 //! instead of silently rewriting the app's manifests. A crates.io
-//! requirement another version does not satisfy is rewritten to this one
-//! ([`write_retargeted`]). It builds in the app's own `target`, as a Cargo
+//! requirement (an nshm's among them) that the version the workspace takes
+//! nsh at does not satisfy, this `nsh`'s or the checkout's, is rewritten to
+//! it ([`write_retargeted`]): a patch would not replace it, and Cargo would
+//! build a second `nsh-core` from crates.io. It builds in the app's own `target`, as a Cargo
 //! project in the app's directory would, or in `CARGO_TARGET_DIR`.
 
 use std::{
@@ -84,6 +86,15 @@ static CURRENT: std::sync::Mutex<Option<RustApp>> = std::sync::Mutex::new(None);
 /// app's Rust code: a failed build then waits for the next change instead
 /// of ending the session ([`RustApp::build_with`]).
 static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set while [`RustApp::prebuild`] builds: a failing build reports its
+/// error instead of waiting for the next change.
+static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The hosts this command built ([`RustApp::runtime`]): the ones
+/// [`RustApp::prebuild`] builds anew while the session still runs.
+static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Set by `nsh run --release`: the development host is an optimized
 /// (`--release`) build too, so what the session shows runs at the speed
@@ -2360,15 +2371,23 @@ fn is_nsh(dep: &serde_json::Value) -> bool {
         .is_some_and(|name| NSH_CRATES.contains(&name))
 }
 
-/// Whether the app's crates, taking nsh from crates.io, declare a
-/// requirement [`VERSION`] does not satisfy. A direct Git dependency Cargo
-/// resolved to a checkout is decided earlier in [`Nsh::of`]; one Cargo did
-/// not resolve (an optional dependency no feature enables) is not built.
+/// Whether the app's crates (its nshm among them) declare a crates.io
+/// requirement on nsh that the version the workspace takes nsh's crates at
+/// does not satisfy: [`VERSION`] from crates.io or a nightly, the
+/// checkout's own version built against one. The `[patch.crates-io]` to a
+/// checkout or a nightly only replaces a requirement its version meets:
+/// an nshm asking for `^0.7` of a 0.8 checkout would otherwise build a
+/// second `nsh-core` from crates.io beside it. A direct Git dependency
+/// Cargo resolved to a checkout is decided earlier in [`Nsh::of`]; one
+/// Cargo did not resolve (an optional dependency no feature enables) is
+/// not built.
 fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
-    if *nsh != Nsh::Registry {
-        return Ok(false);
-    }
-    let this = semver::Version::parse(VERSION).context("nsh's own version")?;
+    let registry_only = *nsh != Nsh::Registry;
+    let this = match nsh.source() {
+        Some(checkout) => checkout_version(checkout)?,
+        None => VERSION.to_owned(),
+    };
+    let this = semver::Version::parse(&this).context("nsh's own version")?;
     for c in crates {
         let package = package_metadata(&c.dir)?;
         let other = package["dependencies"]
@@ -2376,6 +2395,13 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
             .into_iter()
             .flatten()
             .filter(|dep| is_nsh(dep) && dep["kind"].as_str() != Some("dev"))
+            .filter(|dep| {
+                !registry_only
+                    || (dep["path"].is_null()
+                        && dep["source"]
+                            .as_str()
+                            .is_none_or(|s| s.starts_with("registry+")))
+            })
             .any(|dep| {
                 !dep["req"]
                     .as_str()
@@ -2725,6 +2751,28 @@ impl RustApp {
     /// app's Rust code changed). Its output is kept in
     /// `.nsh/rust/description.json`, with the program's size and time, until
     /// the program changes.
+    /// Builds what the session starts again with after a change to the
+    /// app's Rust code, while the running hosts stay up: the program that
+    /// describes the app and the hosts this command built. The restart
+    /// that follows finds them built. A failing build returns its error.
+    pub(crate) fn prebuild(&self) -> anyhow::Result<()> {
+        struct Prebuilding;
+        impl Drop for Prebuilding {
+            fn drop(&mut self) {
+                PREBUILDING.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _prebuilding = Prebuilding;
+        crate::module_meta::clear_cache();
+        self.describe()?;
+        let runtimes = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (platform, runner, triple) in runtimes {
+            self.runtime(platform, runner, triple.as_deref())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn describe(&self) -> anyhow::Result<Vec<SetDescription>> {
         let what = self.crates_what();
         let program = self.build(
@@ -3185,7 +3233,7 @@ codegen-units = 1
             self.write_rust_runner(ws, dir, root)?;
         }
         let app = self.dependencies();
-        let sets = self.sets();
+        let sets = self.rust_sets();
         let android = "#[cfg(target_os = \"android\")]\n";
         write(
             &ws.join("rust-android/Cargo.toml"),
@@ -3718,10 +3766,14 @@ opt-level = \"s\"
         }
         // The app's crates take its nshm from Git or crates.io (`nsh
         // add`): the installed copies the lock pins, the ones the sets
-        // link. One from a directory is that directory already.
+        // link. One from a directory is that directory already. Retargeted
+        // (another nsh), it is its manifest in `app-crates/` the sets link
+        // ([`Self::dependencies`]): an nshm depending on another by version
+        // then takes that one too, not a second package of the same name.
         let mut crates_io = String::new();
         let mut git_patches = String::new();
         for (id, package, dir) in &self.modules {
+            let dir = self.module_dir(package, dir);
             let line = format!("{package} = {{ path = {:?} }}\n", dir.to_string_lossy());
             match crate::nshm::patch_table(id) {
                 Some(None) => crates_io.push_str(&line),
@@ -4055,7 +4107,9 @@ opt-level = \"s\"
             }
             // A development session that ran: a mistake in the code just
             // saved waits for the fix (the command line runs again).
-            if RESTARTED.load(std::sync::atomic::Ordering::Relaxed) {
+            if RESTARTED.load(std::sync::atomic::Ordering::Relaxed)
+                && !PREBUILDING.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 self.wait_after(&error)?;
                 return Err(Restart.into());
             }
@@ -4104,6 +4158,13 @@ opt-level = \"s\"
         runner: bool,
         triple: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
+        {
+            let mut built = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (platform, runner, triple.map(str::to_owned));
+            if !built.contains(&key) {
+                built.push(key);
+            }
+        }
         // Cargo runs in this directory, so rustup picks its toolchain here.
         let triple = crate::runtime::build_target(platform, triple, None)?;
         if self.root.is_some() {
@@ -4418,6 +4479,24 @@ impl RustApp {
             })
             .collect();
         lines.join("\n")
+    }
+
+    /// Where the workspace patches the nshm `package` installed in `dir`
+    /// to: its retargeted manifest in `app-crates/` when the app's crates
+    /// are retargeted and it is one of them written there
+    /// ([`write_retargeted`]), as [`Self::dependencies`] links it; else
+    /// `dir`.
+    fn module_dir(&self, package: &str, dir: &Path) -> PathBuf {
+        let written = self.retargeted
+            && self
+                .crates
+                .iter()
+                .any(|c| c.package == package && !c.is_fetched());
+        if written {
+            self.workspace.join("app-crates").join(package)
+        } else {
+            dir.to_path_buf()
+        }
     }
 
     /// The UI sets of the generated code: `nsh/base`, then the app's, one per
@@ -6201,6 +6280,8 @@ mod tests {
         }
         let android = read("rust-android/lib.rs");
         assert!(android.contains("nsh::main!(app_root());"), "{android}");
+        assert!(android.contains("nsh::ui_sets!(vec![nsh_base::registry_of([nsh_base::parts::core as nsh_base::parts::Part])"), "{android}");
+        assert!(!android.contains("nsh_base::registry()"), "{android}");
         assert!(read("rust-android/Cargo.toml").contains("default-features = false"));
         // A TSX app's Android library names its features itself: all by
         // default, so `nsh package` can turn off those it does not use.
@@ -6755,6 +6836,111 @@ mod tests {
         );
         assert!(text.contains("features = [\"rc\"]"), "{text}");
         assert!(!text.contains("example.com"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two installed nshm built for another nsh, one depending on the
+    /// other by version (nsh-icon-lucide on nsh-icon): both are retargeted,
+    /// and the workspace patches the depended-on one to its retargeted
+    /// manifest, the one the hosts link, so Cargo sees one package of that
+    /// name, not that and the installed copy.
+    #[test]
+    fn an_nshm_depending_on_a_retargeted_nshm_links_one_copy() {
+        let dir = std::env::temp_dir().join(format!("nsh-retarget-nshm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let icon = dir.join("installed/acme-icon");
+        let set = dir.join("installed/acme-icon-set");
+        write_crate(&icon, "acme-icon", "", "nsh-core = \"=0.0.1\"\n");
+        write_crate(
+            &set,
+            "acme-icon-set",
+            "",
+            "nsh-core = \"=0.0.1\"\nacme-icon = \"0.1.0\"\n",
+        );
+        let mut app = app(
+            &dir,
+            &[("acme-icon", icon.clone()), ("acme-icon-set", set.clone())],
+            None,
+        );
+        app.nsh = Nsh::Registry;
+        app.retargeted = super::retargeted(&app.crates, &app.nsh).unwrap();
+        assert!(app.retargeted);
+        app.modules = vec![
+            ("acme-icon".into(), "acme-icon".into(), icon.clone()),
+            ("acme-icon-set".into(), "acme-icon-set".into(), set.clone()),
+        ];
+        app.write_workspace().unwrap();
+        let retargeted = |package: &str| {
+            app.workspace
+                .join("app-crates")
+                .join(package)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        for package in ["acme-icon", "acme-icon-set"] {
+            let patch = format!("{package} = {{ path = {:?} }}", retargeted(package));
+            assert!(manifest.contains(&patch), "{manifest}");
+        }
+        assert!(!manifest.contains(&*icon.to_string_lossy()), "{manifest}");
+        let host = std::fs::read_to_string(app.workspace.join("macos-host/Cargo.toml")).unwrap();
+        assert!(
+            host.contains(&format!(
+                "app_acme_icon = {{ package = \"acme-icon\", path = {:?}",
+                retargeted("acme-icon")
+            )),
+            "{host}"
+        );
+        // The dependent's retargeted manifest still asks for it by version:
+        // the patch above is what sends it to the same copy.
+        let set_manifest =
+            std::fs::read_to_string(app.workspace.join("app-crates/acme-icon-set/Cargo.toml"))
+                .unwrap();
+        assert!(
+            set_manifest.contains("version = \"^0.1.0\""),
+            "{set_manifest}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An nshm asking for another version of nsh than the checkout or the
+    /// nightly the workspace builds against is retargeted too: the
+    /// `[patch.crates-io]` to them only replaces a requirement their
+    /// version meets, else Cargo builds a second `nsh-core` from crates.io.
+    #[test]
+    fn another_version_is_retargeted_to_a_checkout_or_a_nightly() {
+        let dir = std::env::temp_dir().join(format!("nsh-retarget-source-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let checkout =
+            dunce::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let version = super::checkout_version(&checkout).unwrap();
+        let source = Nsh::Source(checkout.clone());
+        let nightly = Nsh::Nightly("0123456789abcdef0123456789abcdef01234567");
+        let nshm = dir.join("nshm");
+        write_crate(&nshm, "old-nshm", "", "nsh-core = \"^0.0.1\"\n");
+        let current = dir.join("current");
+        write_crate(
+            &current,
+            "current-nshm",
+            "",
+            &format!("nsh-core = \"{version}\"\n"),
+        );
+        let old = [AppCrate::new("old-nshm".into(), nshm.clone())];
+        let new = [AppCrate::new("current-nshm".into(), current)];
+        assert!(super::retargeted(&old, &source).unwrap());
+        assert!(super::retargeted(&old, &nightly).unwrap());
+        assert!(!super::retargeted(&new, &source).unwrap());
+        assert!(!super::retargeted(&new, &nightly).unwrap());
+        let out = super::write_retargeted(&dir.join("ws"), &nshm, &source).unwrap();
+        let text = std::fs::read_to_string(out.join("Cargo.toml")).unwrap();
+        let core = checkout.join("crates").join("nsh-core");
+        assert!(
+            text.contains(&format!(
+                "\"nsh-core\" = {{ path = {:?}",
+                core.to_string_lossy()
+            )),
+            "{text}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
