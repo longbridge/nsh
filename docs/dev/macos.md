@@ -738,7 +738,14 @@ password required right after sleep) to run tests that way.
   `setCornerRadius:` the shared radius, `glassTintColor` as its `tintColor` where the class has the setter); before,
   the `backdropFilter: blur()` blur stands in (an `NSVisualEffectView` with the popover material and withinWindow
   blending, whose radius AppKit picks, or a radius-exact `PlainBlur` under a mask), and glass alone draws
-  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A material
+  nothing. The effect views are the view's first subview and refuse `hitTest:`, so they never take input. A glass
+  view lays its content out again for every size it is given, so a resize does not size it on every frame
+  (`visual::glass_size`): while a `LayoutAnimation` moves the box's frame it takes the larger of where the box is and
+  where it is heading, and through a window's live resize it keeps its size while that covers the box and grows
+  `GLASS_STEP` past a side the box outgrows (the host's `inLiveResize`). Its host (`GlassBackdrop`) clips it to the
+  box's rounded shape meanwhile and gives it the box's size as the resize ends (`viewDidEndLiveResize`), unless a
+  layout animation of the box still runs, whose last frame does; until then the glass's own edge is outside the clip
+  on the sides it overflows. A material
   blending `behindWindow` shows what is behind the window only where the window is nonopaque:
   `AppOptions::transparent`, explicit window attributes, or an embedding app's own nonopaque window. The view's
   blending never makes a window transparent. The test agent's composited screenshots show these effects;

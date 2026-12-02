@@ -145,9 +145,6 @@ struct Backdrop {
     glass_style: GlassEffect,
     /// The tint `glass` was given.
     tint: Option<Color>,
-    /// The size `glass` was given: the box's, or larger while the box's
-    /// frame animates ([`glass_size`]).
-    glass_size: CGSize,
     /// The material, blending and state `view` was given (material only).
     material: MacOsBackdrop,
     /// The frame and corners `view` (and its layer) were last shaped to:
@@ -269,6 +266,30 @@ define_class!(
         #[unsafe(method_id(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> Option<Retained<NSView>> {
             None
+        }
+
+        /// The glass kept the largest size of the window's live resize
+        /// ([`glass_size`]): now the box's, unless a layout animation of
+        /// the box still runs, whose last frame gives it that.
+        #[unsafe(method(viewDidEndLiveResize))]
+        fn view_did_end_live_resize(&self) {
+            // SAFETY: NSView's own notification.
+            unsafe { msg_send![super(self), viewDidEndLiveResize] }
+            // A backdrop dropped while its view's state changes has none to
+            // read, and nothing left to animate.
+            // SAFETY: reading the superview on the main thread.
+            let heading = unsafe { self.superview() }
+                .and_then(|view| NshView::from_ns(&view))
+                .and_then(|view| view.try_state()?.live.as_ref()?.frame_target())
+                .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
+            let size = self.bounds().size;
+            for glass in self.subviews().iter() {
+                let given = glass.frame().size;
+                let size = glass_size(size, given, heading, false);
+                if size != given {
+                    glass.setFrame(CGRect::new(CGPoint::ZERO, size));
+                }
+            }
         }
     }
 );
@@ -1087,11 +1108,14 @@ impl Visual {
                     // animates, the glass takes the larger of where the box
                     // is and where it is heading, once, and the host's
                     // rounded clip below shows the box as it moves; the
-                    // animation's last frame gives it the box's size.
-                    let size = glass_size(local.size, b.glass_size, heading);
-                    if size != b.glass_size {
+                    // animation's last frame gives it the box's size. A
+                    // live resize of the window is the same, a few sizes
+                    // for as many frames as the drag lasts, and the host
+                    // gives the glass the box's size as it ends.
+                    let given = glass.frame().size;
+                    let size = glass_size(local.size, given, heading, b.view.inLiveResize());
+                    if size != given {
                         glass.setFrame(CGRect::new(CGPoint::ZERO, size));
-                        b.glass_size = size;
                     }
                     // The glass draws its own rounded shape.
                     if b.shape.is_none_or(|(_, old)| old != radii) {
@@ -1151,7 +1175,6 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
-                glass_size: CGSize::ZERO,
                 material,
                 shape: None,
             }
@@ -1168,7 +1191,6 @@ fn new_backdrop(
                 glass: None,
                 glass_style: GlassEffect::None,
                 tint: None,
-                glass_size: CGSize::ZERO,
                 material,
                 shape: None,
             }
@@ -1185,7 +1207,6 @@ fn new_backdrop(
                 glass: Some(glass),
                 glass_style: style.glass_effect,
                 tint: None,
-                glass_size: local.size,
                 material: MacOsBackdrop::default(),
                 shape: None,
             }
@@ -1201,19 +1222,40 @@ fn new_backdrop(
     Some(backdrop)
 }
 
+/// How far past its box a glass view grows when a live resize outgrows it,
+/// in points: far enough that a drag sizes the glass a few times, near
+/// enough that little of it is composited out of sight.
+const GLASS_STEP: CGFloat = 256.0;
+
 /// The size a glass view takes in a box of `size`: the box's own, or, while
 /// the box's frame animates towards `heading`, the largest of that, the
 /// box's and the size `given` the glass already, so that it changes size
 /// (and lays its content out again) once as the animation starts and once
 /// as it ends instead of on every frame.
-fn glass_size(size: CGSize, given: CGSize, heading: Option<CGSize>) -> CGSize {
-    match heading {
-        None => size,
-        Some(to) => CGSize::new(
-            size.width.max(to.width).max(given.width),
-            size.height.max(to.height).max(given.height),
-        ),
+///
+/// While the window is in a `live` resize nobody knows where the box is
+/// heading: the glass keeps the size it was given while that covers the
+/// box, and a side the box outgrows grows by [`GLASS_STEP`] past it. A side
+/// the resize leaves alone stays the box's.
+fn glass_size(size: CGSize, given: CGSize, heading: Option<CGSize>, live: bool) -> CGSize {
+    if heading.is_none() && !live {
+        return size;
     }
+    let to = heading.unwrap_or(size);
+    let side = |size: CGFloat, to: CGFloat, given: CGFloat| {
+        let needed = size.max(to);
+        if needed <= given {
+            given
+        } else if live {
+            needed + GLASS_STEP
+        } else {
+            needed
+        }
+    };
+    CGSize::new(
+        side(size.width, to.width, given.width),
+        side(size.height, to.height, given.height),
+    )
 }
 
 /// Makes `l` cast `s`'s shadow of `path`, moved by `(x, y)`.
@@ -1472,24 +1514,63 @@ mod tests {
     fn glass_sizes_once_per_layout_animation() {
         let size = |w, h| CGSize::new(w, h);
         assert_eq!(
-            glass_size(size(300.0, 40.0), size(280.0, 40.0), None),
+            glass_size(size(300.0, 40.0), size(280.0, 40.0), None, false),
             size(300.0, 40.0)
         );
         // Shrinking: keeps the size it started at.
         let start = size(900.0, 40.0);
         let heading = Some(size(640.0, 40.0));
-        assert_eq!(glass_size(start, start, heading), start);
-        assert_eq!(glass_size(size(700.0, 40.0), start, heading), start);
+        assert_eq!(glass_size(start, start, heading, false), start);
+        assert_eq!(glass_size(size(700.0, 40.0), start, heading, false), start);
         // Growing: the end size at once.
         let heading = Some(size(900.0, 56.0));
         assert_eq!(
-            glass_size(size(640.0, 40.0), size(640.0, 40.0), heading),
+            glass_size(size(640.0, 40.0), size(640.0, 40.0), heading, false),
             size(900.0, 56.0)
         );
         // The last frame: the box's size.
         assert_eq!(
-            glass_size(size(640.0, 40.0), start, None),
+            glass_size(size(640.0, 40.0), start, None, false),
             size(640.0, 40.0)
+        );
+    }
+
+    /// Through a window's live resize a glass is sized only when its box
+    /// outgrows it, a step ahead, and only on the sides that grow.
+    #[test]
+    fn glass_sizes_in_steps_through_a_live_resize() {
+        let size = |w, h| CGSize::new(w, h);
+        let start = size(900.0, 44.0);
+        // Shrinking, and back up to where it started: the size it has.
+        let mut given = start;
+        for width in [899.0, 640.0, 320.0, 640.0, 900.0] {
+            given = glass_size(size(width, 44.0), given, None, true);
+            assert_eq!(given, start);
+        }
+        // Growing a point a frame: one size for each step, and the height
+        // nothing resizes stays the box's.
+        let mut sizes = 0;
+        for grown in 1..=600 {
+            let next = glass_size(size(900.0 + grown as f64, 44.0), given, None, true);
+            assert!(next.width >= 900.0 + grown as f64);
+            assert_eq!(next.height, 44.0);
+            sizes += usize::from(next != given);
+            given = next;
+        }
+        assert_eq!(sizes, 3);
+        // A layout animation in the resize: where it is heading and a step,
+        // kept when the animation ends before the resize does.
+        let tall = glass_size(size(1500.0, 44.0), given, Some(size(1500.0, 120.0)), true);
+        assert_eq!(tall, size(given.width, 120.0 + GLASS_STEP));
+        assert_eq!(glass_size(size(1500.0, 120.0), tall, None, true), tall);
+        // The resize's end, an animation still running: as without one.
+        assert_eq!(
+            glass_size(size(1500.0, 80.0), tall, Some(size(1500.0, 44.0)), false),
+            tall
+        );
+        assert_eq!(
+            glass_size(size(1500.0, 44.0), tall, None, false),
+            size(1500.0, 44.0)
         );
     }
 

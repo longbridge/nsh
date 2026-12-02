@@ -38,6 +38,8 @@ mod fitting_input;
 mod focus_selection;
 #[cfg(target_os = "macos")]
 mod fps_collapse;
+#[cfg(target_os = "macos")]
+mod glass_live_resize;
 #[cfg(all(target_os = "macos", feature = "shader"))]
 mod gpu_view;
 #[cfg(target_os = "macos")]
@@ -156,6 +158,10 @@ fn main() {
         {
             if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_GLASS_LIVE_RESIZE_CHECK_ONLY").is_some()
+                || std::env::var_os("NSH_GLASS_LIVE_RESIZE_BENCH").is_some()
+            {
+                glass_live_resize::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
@@ -382,6 +388,7 @@ fn main() {
                 nested_bounce::run();
                 nested_run_loop::run();
                 backdrop_text::run();
+                glass_live_resize::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 momentum_bounce::run();
