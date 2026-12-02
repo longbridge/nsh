@@ -14,10 +14,7 @@ use std::{
 pub use markdown::mdast;
 use nsh_core::prelude::*;
 
-use super::{
-    Incremental,
-    document::{Block, CustomNode, Document, Inline},
-};
+use super::document::{Block, CustomNode, Document, Inline};
 
 /// A Markdown extension: syntax that becomes a custom node
 /// (a `TextViewCustomNode`) named `name`, which the app's `renderCustom`
@@ -340,29 +337,6 @@ impl Parser {
     /// Markdown `source` read.
     pub fn markdown(&self, source: &str) -> Document {
         super::markdown::parse(self, source)
-    }
-
-    /// Reads the full current Markdown source, reusing settled blocks from
-    /// earlier reads when possible. The returned document can be edited
-    /// independently of the state.
-    ///
-    /// ```
-    /// use nsh_base::text_view::{Incremental, Parser};
-    ///
-    /// #[derive(Default)]
-    /// struct Message {
-    ///     markdown: Incremental,
-    /// }
-    ///
-    /// let parser = Parser::new();
-    /// let mut message = Message::default();
-    /// parser.markdown_incremental(&"First paragraph.".into(), &mut message.markdown);
-    /// let source = "First paragraph.\n\nMore text.";
-    /// let document = parser.markdown_incremental(&source.into(), &mut message.markdown);
-    /// assert_eq!(document, parser.markdown(source));
-    /// ```
-    pub fn markdown_incremental(&self, source: &SharedString, state: &mut Incremental) -> Document {
-        state.parse(self, source).into_document()
     }
 
     /// HTML `source` read (a fragment or a whole page: its body).

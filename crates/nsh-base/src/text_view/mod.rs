@@ -31,7 +31,7 @@ pub use self::{
         ConversionId, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
         ParseContext, Parser, mdast,
     },
-    markdown::Incremental,
+    markdown::MarkdownStream,
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
     selection::{TextSelectionFormat, TextSelectionOptions},
     view::{

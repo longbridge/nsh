@@ -795,9 +795,9 @@ are Rust's own: an app's highlighter, typed styles by part and Markdown plugins,
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
 
-For a streaming reply, keep one `Incremental::default()` from the same module per reply.
-Pass the full current `SharedString` to `parser.markdown_incremental(&source, &mut state)` on every update.
-The parser reuses settled blocks when possible and returns a `Document` you can edit before showing it.
+To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
+module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
 
 ### Syntax highlighting
 

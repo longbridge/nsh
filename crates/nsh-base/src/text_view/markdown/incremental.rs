@@ -149,7 +149,7 @@ impl Parsed {
     }
 
     /// The document, its blocks moved out where nothing else shares them.
-    pub(in crate::text_view) fn into_document(self) -> Document {
+    fn into_document(self) -> Document {
         Document {
             blocks: self
                 .blocks
@@ -170,11 +170,53 @@ impl From<Document> for Parsed {
     }
 }
 
-/// Parse history for one Markdown document. Keep it between calls to
-/// [`Parser::markdown_incremental`].
+/// A Markdown text an app reads again as it changes, such as a streaming
+/// reply it edits before giving the `Document` to a `TextView`. Each
+/// [`update`](Self::update) gets the whole current text and returns what
+/// [`Parser::markdown`] makes of it, reading again only what follows the
+/// blocks that cannot change any more, as `TextView` does with its own
+/// `markdown` (the module's documentation). A text that was edited, not
+/// only extended, is read again where needed.
+///
+/// ```
+/// use nsh_base::text_view::{MarkdownStream, Parser};
+///
+/// let mut stream = MarkdownStream::new(Parser::new());
+/// stream.update("First paragraph.");
+/// let document = stream.update("First paragraph.\n\nMore text.");
+/// assert_eq!(
+///     document,
+///     Parser::new().markdown("First paragraph.\n\nMore text.")
+/// );
+/// ```
+pub struct MarkdownStream {
+    parser: Parser,
+    state: Incremental,
+}
+
+impl MarkdownStream {
+    /// A stream read with `parser` (its options and plugins).
+    pub fn new(parser: Parser) -> Self {
+        Self {
+            parser,
+            state: Incremental::default(),
+        }
+    }
+
+    /// The document `source`, the whole text so far, makes. Blocks the
+    /// stream keeps are copied into it, so the app may change it freely.
+    pub fn update(&mut self, source: impl Into<SharedString>) -> Document {
+        self.state
+            .parse(&self.parser, &source.into())
+            .into_document()
+    }
+}
+
+/// What a `TextView` (or a [`MarkdownStream`]) keeps of the Markdown it
+/// read, to read only the end of a text that grew (the module's
+/// documentation).
 #[derive(Default)]
-#[non_exhaustive]
-pub struct Incremental {
+pub(crate) struct Incremental {
     /// The parser the text was read with; `None` before the first text.
     parser: Option<Parser>,
     /// The text read last, its line endings `\n`: the string the view was
@@ -1382,59 +1424,45 @@ mod tests {
     }
 
     #[test]
-    fn state_reuses_settled_blocks_and_returns_an_owned_document() {
+    fn a_stream_reuses_settled_blocks_and_returns_an_owned_document() {
         let parser = parser(true);
-        let mut state = Incremental::default();
+        let mut stream = MarkdownStream::new(parser.clone());
         let first = "See https://example.org.\n\nA settled paragraph.\n\nLast paragraph\ngrowing";
-        let mut document = parser.markdown_incremental(&shared(first), &mut state);
+        let mut document = stream.update(shared(first));
         assert_eq!(document, parser.markdown(first));
-        assert_eq!(state.boundary(), first.find("Last paragraph").unwrap());
-        let stable = state.prefix.blocks[0].clone();
+        assert_eq!(
+            stream.state.boundary(),
+            first.find("Last paragraph").unwrap()
+        );
+        let stable = stream.state.prefix.blocks[0].clone();
         let Block::Paragraph { content } = &mut document.blocks[0] else {
             panic!("expected the settled paragraph");
         };
         content.clear();
 
-        let next = shared(&format!("{first}!"));
-        assert_eq!(
-            parser.markdown_incremental(&next, &mut state),
-            parser.markdown(&next)
-        );
-        assert!(Rc::ptr_eq(&state.prefix.blocks[0].0, &stable.0));
+        let next = format!("{first}!");
+        assert_eq!(stream.update(next.clone()), parser.markdown(&next));
+        assert!(Rc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
 
-        let without_links = Parser::new().options(MarkdownOptions {
-            links: false,
-            ..parser.options
-        });
-        let changed = without_links.markdown_incremental(&next, &mut state);
-        assert_eq!(changed, without_links.markdown(&next));
-        assert_ne!(changed.blocks[0], *stable);
+        let edited = next.replace("settled", "edited");
+        assert_eq!(stream.update(edited.clone()), parser.markdown(&edited));
     }
 
     #[test]
-    fn state_tracks_references_footnotes_rewrites_and_plugin_context() {
-        let mut state = Incremental::default();
-        let parser = parser(true);
-        let plugin = parser.clone().plugin(Where);
-        for (parser, source) in [
-            (&parser, "[guide][r] and [^n].\n\nNext\nline"),
-            (
-                &parser,
+    fn a_stream_tracks_references_footnotes_rewrites_and_plugin_context() {
+        for parser in [parser(true), parser(true).plugin(Where)] {
+            let mut stream = MarkdownStream::new(parser.clone());
+            for source in [
+                "[guide][r] and [^n].\n\nNext\nline",
                 "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /one\n\n[^n]: Note",
-            ),
-            (
-                &parser,
                 "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /two\n\n[^n]: Edit",
-            ),
-            (&parser, "[guide][r]"),
-            (&plugin, "One.\n\nTwo\nlines"),
-            (&plugin, "One.\n\nTwo\nlines now."),
-            (&parser, ""),
-        ] {
-            assert_eq!(
-                parser.markdown_incremental(&shared(source), &mut state),
-                parser.markdown(source)
-            );
+                "[guide][r]",
+                "One.\n\nTwo\nlines",
+                "One.\n\nTwo\nlines now.",
+                "",
+            ] {
+                assert_eq!(stream.update(source), parser.markdown(source));
+            }
         }
     }
 
