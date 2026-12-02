@@ -118,6 +118,11 @@ impl BidiLines {
 /// It reapplies L1 to the line's own levels only: the paragraph's levels
 /// are already resolved, and copying them for every line would cost as
 /// much as resolving the paragraph again.
+///
+/// This and [`reorder_levels`] follow unicode-bidi 0.3.18's private
+/// `visual_runs_for_line` and `reorder_levels` (MIT OR Apache-2.0): its
+/// public `BidiInfo::visual_runs` clones the levels of the whole text for
+/// each line, which makes a long wrapped paragraph quadratic.
 fn visual_runs(bidi: &BidiInfo<'_>, line: Range<usize>) -> Vec<VisualRun> {
     if line.is_empty() {
         return Vec::new();
