@@ -1845,7 +1845,8 @@ either way; paint and frame times are what it resolves.
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,
-`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`) and `memory.py` (smaps by file):
+`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`), `android_perf.py` (per-page
+`gfxinfo` frames, `am start -W` and `meminfo` of the packaged gallery on an Android device) and `memory.py` (smaps by file):
 
 - `startup --runs 10`: one new process per run; `window_ms` is when the compositor maps a window of the process tree
   (Hyprland), never a test handshake. First presented frame and interactive are `null`: nothing outside the app
