@@ -175,6 +175,21 @@ fn window_bar() -> impl IntoElement {
 
 ## 文件和文件夹
 
+用 `nsh_core::data_dir()` 查找存放 SQLite 数据库等持久文件的目录，用 `nsh_core::cache_dir()` 查找
+存放可重新生成文件的目录。Rust 组件和 `#[native_module]` 中的同步、异步函数都可以调用这两个函数。
+
+两个路径都属于当前加载的 NSH 应用。数据目录与 `process.dataDir` 以及组件中调用的
+`nsh_core::prelude::data_dir()` 一致。缓存目录是所配置的缓存根目录下该应用的子目录。
+Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
+
+在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
+写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
 每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
 （`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`

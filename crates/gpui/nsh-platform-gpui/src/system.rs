@@ -1533,6 +1533,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
+        // The app's design tokens, for the platform's own controls: the
+        // dialogs drawn here keep the Windows backend's colors and the
+        // system's accent (`Palette`), the menus and title row their own
+        // (`chrome::Theme`), and the app's views already have the tokens
+        // resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("gpui", &other),
     }
 }

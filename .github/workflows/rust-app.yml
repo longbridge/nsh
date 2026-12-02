@@ -179,6 +179,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      # The script of the page `nsh package --target web` writes.
+      - name: Test the packaged page's script
+        run: node --test crates/nsh-cli/src/web/start.test.mjs
       # huacnlee/cargo, and the dependencies' builds: main's runs save
       # them, pull requests restore them.
       - name: Cargo
