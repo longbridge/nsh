@@ -1076,6 +1076,17 @@ program that describes them, builds the hosts and runners with them, and does ev
   without building the TSX first: the new session builds it against the sets described anew
   (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
+  While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
+  a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
+  (`RustApp::prebuild`: the describer and each host this command built, recorded by `RustApp::runtime`) while the
+  hosts keep running, then `DevServer::restart_ready` sends `ServerMessage::RestartReady`; the host shows its update
+  prompt and its reload sends `ClientMessage::Reload` (`ClientEvent::Reload`), which ends the session with
+  `rust_app::Restart`. A failing prebuild goes to the hosts as a build error and the session goes on.
+- **Update prompt.** A host with `HostInfo::reload_prompt` runs the first build as it comes; `DevClient` keeps later
+  patches and the latest bundle (`client::Held`), suppresses `Building` while one waits, and sends
+  `DevEvent::UpdateReady`. `DevClient::reload` applies them in order (the host skips the bundle the patches reached),
+  or after `RestartReady` sends `Reload`. A test session (`Hello.test`) never holds; an attached session's `Step`
+  applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
   no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,
