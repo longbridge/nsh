@@ -233,6 +233,9 @@ pub(crate) fn run(
         );
     }
     window.check(target, crate::rust_app::is_root(entry))?;
+    if let Some(size) = window.size {
+        crate::package::set_window_size(size);
+    }
     validate_listen(listen, target)?;
     if matches!(
         target,
@@ -644,6 +647,7 @@ fn package_for_run(
         config,
         sign: None,
         profiles: &[],
+        installer_sign: None,
         keystore: None,
         abis,
         format: crate::android::Format::Apk,
@@ -1027,6 +1031,7 @@ pub(crate) fn install_android_host(
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
+                backup: true,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
                 microphone: true,

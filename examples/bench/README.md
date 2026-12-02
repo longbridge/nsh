@@ -87,6 +87,18 @@ echo 'await app.wait(100); for (let i = 0; i < 40; i++) await app.press("id:more
 Compare the presses' commits and every mount item. The core's own control is
 `cargo test --release -p nsh-core bench_each_update -- --ignored --nocapture`. Results: `docs/dev/performance.md`.
 
+`link-hints/` is a Markdown document of 2,000 links in a `TextView` under a counter. Each link has a hint that shows
+its destination, and on a desktop the link listens to the pointer for it. Its test opens the app on a desktop and
+presses Count eight times: each press is a commit that changes none of the links:
+
+```sh
+nsh test examples/bench/link-hints --trace
+```
+
+Compare the presses' commits. The core's own control is
+`cargo test --release -p nsh-core --lib bench_hint_overlays_per_commit -- --ignored --nocapture`. Results:
+`docs/dev/performance.md`.
+
 `jank/` is the end-to-end jank benchmark: startup to the first frame, and the frame gaps while animations run and a
 10,000-row List scrolls, on the desktop's development host (`python3 examples/bench/jank/jank.py`). It fails over the
 budgets in `docs/dev/performance.md` (End-to-end jank), where its baselines are.

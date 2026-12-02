@@ -56,7 +56,7 @@ nsh package App.tsx --target ios-simulator --run
 | `build` | number | `1` | 构建号（`CFBundleVersion`、`versionCode`）。每次上传新版本都要递增。 |
 | `icon` | string \| object | 无 | 一张正方形 PNG，最好是 1024×1024，路径相对于 `nsh.json`；也可按平台分别提供（[图标](#图标)）。 |
 
-`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`usesCleartextTraffic`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“明文 HTTP”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
+`nsh.json` 还包含 `rust` 和 `root`（应用的 crate 和根组件，见[用 Rust 开发](./rust.md)）、`theme` 和 `appearance`、`tailwind`（见 [Tailwind](./tailwind.md)）、`capabilities`（见[沙箱与能力](./sandbox-and-capabilities.md)）、`android`（`targetSdk`、`usesCleartextTraffic`、`allowBackup`、`permissions`、`libraries`、`manifestPlaceholders`、`queries` 和 `application`，见下文“目标 API 级别”“明文 HTTP”“备份”“权限”“Java 代码”和“组件与 queries”）、`ios` 和 `macos`（对应包的 `Info.plist` 键和 entitlements，见[下文](#infoplist-键与-entitlements)；`ios.extensions` 和 `macos.extensions` 分别是 [iOS 应用扩展](#应用扩展)和 [macOS 应用扩展](#macos-应用扩展)；`macos.activationPolicy` 用于[菜单栏应用](./macos.md#菜单栏应用)）以及让桌面包自我更新、让所有原生包接收 [OTA 更新](./ota-updates.md)的 `updater`（见[应用更新](./app-updates.md)）；[项目结构](./project-structure.md#nshjson)列出了所有键。NSH 读不懂的键或值会给出警告并被略过：为更新的 NSH 写的应用在较旧的 NSH 上照样能构建，拼写错误也会在警告里看到。
 
 上表中的每个键都可以在命令行上覆盖，这在 CI 中很方便：
 
@@ -76,7 +76,8 @@ nsh package --target android --app-version 1.4.0 --build 42
 | `--build <n>` | 构建号。 |
 | `--icon <png>` | 应用图标：一张正方形 PNG，最好是 1024×1024。 |
 | `--sign <identity>` | iOS 和 macOS：代码签名身份（用于 iOS 真机，或启用 Hardened Runtime 和安全时间戳的 macOS 包）。 |
-| `--profile <file>` | iOS：用于真机的描述文件（`.mobileprovision`）。可以重复传入，给每个[应用扩展](#应用扩展)各传一个。 |
+| `--profile <file>` | iOS：用于真机的描述文件（`.mobileprovision`）。可以重复传入，给每个[应用扩展](#应用扩展)各传一个。macOS：应用的描述文件（`.provisionprofile`），会被嵌入，并授予只有描述文件才能授予的 entitlements；`--format pkg` 需要 Mac App Store 描述文件。 |
+| `--installer-sign <identity>` | macOS `--format pkg`：为安装包签名的身份（`3rd Party Mac Developer Installer: …`），见 [Mac App Store](#the-mac-app-store)。 |
 | `--keystore <file>` | Android：release keystore（默认使用 debug 密钥）。 |
 | `--key-alias <alias>` | Android：keystore 中的密钥别名。 |
 | `--keystore-password <password>` | Android：keystore 密码；也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
@@ -193,6 +194,10 @@ nsh package --target android --run
 nsh package --target android --abi arm64-v8a
 ```
 
+每个 ABI 都带一份原生运行时，所以包含两个 ABI 的 APK 大约是一个的两倍。APK 中的原生库经过压缩，由 Android 在安装应用时解出：
+每个 ABI 的下载大小与桌面应用压缩后的安装包相当。上架 Google Play 的应用以 App Bundle（`--format aab`）上传，其中的原生库不压缩：
+Google Play 会自行压缩下载内容，并为每台设备生成只含其 ABI 的 APK。
+
 ### 发布签名
 
 不传 `--keystore` 时，APK 使用标准的 debug 密钥（`~/.android/debug.keystore`，不存在时自动创建）签名，NSH
@@ -231,6 +236,22 @@ platform（`sdkmanager "platforms;android-36"`）：
 
 开发构建（`nsh run --target android`）始终允许明文 HTTP：它们通过明文 HTTP 从开发服务器加载应用。
 
+### 备份
+
+Android 默认会把应用的私有数据放进云备份，换新设备时也会迁移过去。保存登录状态等敏感数据的应用可以把
+`android.allowBackup` 设为 `false`，让数据只留在本机：
+
+```json
+{
+  "android": { "allowBackup": false }
+}
+```
+
+manifest 会写入 [`android:allowBackup="false"`](https://developer.android.com/guide/topics/manifest/application-element#allowbackup)，
+把数据排除在云备份和 `adb backup` 之外。在 Android 12 及更高版本上，一些设备换机迁移时不看这个属性，所以面向
+Android 12 及更高版本（`targetSdk` 31 及以上）的应用还会带上[数据提取规则](https://developer.android.com/identity/data/autobackup)，
+把全部数据排除在云备份和设备间迁移之外。默认值是 `true`，也就是 Android 自己的行为。
+
 ### 权限
 
 manifest 会声明 NSH 自身功能需要的权限：`INTERNET`，[`network()`](./device-and-environment.md#网络) 用的 `ACCESS_NETWORK_STATE`，[通知](./sandbox-and-capabilities.md#notifications)用的 `POST_NOTIFICATIONS`，web view 的 `media`
@@ -267,7 +288,7 @@ Rust 通过 JNI 可以调用大多数 Android API，但有些 API 需要应用�
 会从 Maven 仓库解析一个库及其依赖（`nsh-maven add com.google.firebase:firebase-messaging:26.0.1`），把文件下载到应用中并在这里列出；
 加上 `--crate` 时则列在 nshm crate 的 `Cargo.toml` 里。
 
-Android 库（`.aar`）带来的不只是类（类按 jar 的方式处理）：它的原生库（`jni/<abi>/*.so`）按包含的 ABI 放入，和 NSH 自己的一样不压缩存放；
+Android 库（`.aar`）带来的不只是类（类按 jar 的方式处理）：它的原生库（`jni/<abi>/*.so`）按包含的 ABI 放入，和 NSH 自己的存放方式相同；
 它的 assets 和应用自己的 assets 放在一起；它的资源（`res/`）并入包里的资源，库的代码照它构建时那样通过自己的 `R` 类读取；它 manifest 里的权限、功能、`<queries>` 和组件并入应用的 manifest，相对类名（`.PushService`）
 补上它的包名，`${applicationId}` 换成应用的包名。几个库以同一个名字声明的组件（例如各自往同一个启动 provider 里加初始化器）合成一个。
 它 manifest 里（或 crate 的 `android.application` 里）的其他占位符取 `android.manifestPlaceholders` 的值，只有应用的 `nsh.json`
@@ -414,7 +435,7 @@ nsh package --target macos --arch universal
 
 在 Mac App Store 之外，Mac 应用以已签名并经过公证的 `.app` 分发，用户从你的网站或 GitHub Release 下载。`nsh package --target macos --sign …` 构建应用并用你的 Developer ID 签名；公证、装订（staple）和上传则用 Apple 的命令行工具和你的发布主机完成。之后由[应用更新](./app-updates.md)让已安装的副本保持最新。
 
-`nsh publish` 没有 macOS 商店上传：NSH 目前还不能为 Mac App Store 打包。
+面向 Mac App Store 时，`nsh package --target macos --format pkg` 构建沙盒化的应用及其签名的安装包（见 [Mac App Store](#the-mac-app-store)）。
 
 #### 首次发布之前
 
@@ -497,6 +518,67 @@ nsh update-manifest *.tar.gz --notes CHANGES.md --key keys/update.secret
 | 公证成功了 Gatekeeper 仍然警告 | 票据没有装订而 Mac 处于离线状态，或下载的应用不是经过公证的那个：先装订，再重新归档。 |
 | 应用无法使用摄像头、麦克风或其他受保护资源 | 在 `macos.infoPlist` 中添加用途说明，并在 `macos.entitlements` 中添加 Hardened Runtime 例外项。 |
 
+### Mac App Store
+
+`nsh package --target macos --format pkg` 构建 Mac App Store 安装包：应用以你的 Apple Distribution 证书、在其 Mac App Store 描述文件下签名，并把描述文件作为 `Contents/embedded.provisionprofile` 带在应用里；`productbuild` 再把它打成一个用 Mac Installer 证书签名的 `.pkg`，可直接上传到 App Store Connect。
+
+#### 首次发布之前
+
+每个开发者账号一次：创建 **Apple Distribution** 和 **Mac Installer Distribution** 证书（Certificates, Identifiers & Profiles → Certificates），并把两者装进打包所用 Mac 的登录钥匙串。`security find-identity -v` 会把它们列为 `Apple Distribution: Example Inc (ABCDE12345)` 和 `3rd Party Mac Developer Installer: Example Inc (ABCDE12345)`。
+
+每个应用一次：注册它的 bundle identifier（Identifiers，平台选 macOS），用 Apple Distribution 证书为它创建 **Mac App Store Connect** 类型的描述文件并下载 `.provisionprofile`，再在 App Store Connect 中创建应用记录。
+
+#### 配置应用
+
+Mac App Store 只接受沙盒化的应用，并且需要应用的类别和图标：
+
+```json
+{
+  "id": "com.example.notes",
+  "icon": "assets/icon.png",
+  "macos": {
+    "entitlements": {
+      "com.apple.security.app-sandbox": true,
+      "com.apple.security.network.client": true
+    },
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.productivity",
+      "ITSAppUsesNonExemptEncryption": false
+    }
+  }
+}
+```
+
+按应用所需加上沙盒权限，例如对外连接用 `com.apple.security.network.client`，本地服务器用 `com.apple.security.network.server`。应用的身份（`com.apple.application-identifier` 和 `com.apple.developer.team-identifier`）来自描述文件。只有描述文件才能授予的权限（`com.apple.developer.*`，例如 Associated Domains）会与描述文件核对，描述文件缺少的能力在签名前就会报告。
+
+#### 构建安装包
+
+```sh
+nsh package --target macos --arch universal --format pkg \
+  --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile Notes_Mac_App_Store.provisionprofile \
+  --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
+```
+
+这会写出 `.nsh/out/<Name>.app` 和 `.nsh/out/<Name>.pkg`。Mac App Store 自己更新应用，所以当 `nsh.json` 中有 [`"updater"`](./app-updates.md) 时，安装包会把它去掉；同一份配置仍然可以为你自己的下载渠道构建 Developer ID 应用。上传前先用 App Store Connect 检查安装包：
+
+```sh
+xcrun altool --validate-app -f .nsh/out/Notes.pkg -t macos --apiKey ABC123DEFG --apiIssuer 69a6de70-0000-0000-0000-000000000000
+```
+
+然后用 [`nsh publish macos`](./publish.md#publish-to-the-mac-app-store) 上传它、准备商店信息并提交审核（也可以用 `xcrun altool --upload-package` 或 Apple 的 Transporter 应用上传 `.pkg`，再在 App Store Connect 中提交审核）。
+
+#### 常见错误
+
+| 问题 | 处理方法 |
+|---|---|
+| `the Mac App Store only takes sandboxed apps` | 在 `macos.entitlements` 中设置 `"com.apple.security.app-sandbox": true`。 |
+| `the provisioning profile … is not a Mac App Store profile` | 该描述文件是开发或 Developer ID 类型：创建 Mac App Store Connect 类型的描述文件。 |
+| `the provisioning profile does not grant the entitlement …` | 为应用的标识符启用该能力，然后重新下载描述文件。 |
+| App Store Connect：缺少必需的图标（90236） | 在 `nsh.json` 中设置 `icon`，一张 1024×1024 的 PNG。 |
+| App Store Connect：找不到合适的应用记录 | 在 App Store Connect 中用相同的 bundle identifier 创建应用记录。 |
+| `productbuild` 找不到签名身份 | 把 Mac Installer Distribution 证书连同私钥装进登录钥匙串。 |
+
 ## Linux
 
 ```sh
@@ -546,11 +628,30 @@ flatpak run io.github.example.Counter
 AppImage 包含 NSH，但不包含 GTK 4 和 WebKitGTK；AppImage 启动后没有窗口，说明系统缺少它们，Flatpak 会自带。发布到
 Flathub：见[发布](./publish.md#publish-to-flathub)。
 
+### Debian 与 RPM 包
+
+```sh
+nsh package --target linux --format deb
+nsh package --target linux --format rpm
+```
+
+在目录和归档之外写出 `.nsh/out/<name>_<version>_<arch>.deb`（Debian、Ubuntu）或 `.nsh/out/<name>-<version>-1.<arch>.rpm`
+（Fedora、openSUSE），不需要安装其他工具。`<name>` 是小写的应用名；预发布版本（`1.2.0-beta.1`）写成 `1.2.0~beta.1`，两种包管理器都把它排在
+`1.2.0` 之前。包把应用装到 `/usr/lib/<id>`，从 `/usr/bin` 链接可执行文件，并把桌面条目、256×256 图标和 AppStream metainfo 装到
+`/usr/share` 下。包依赖 GTK 4 和 WebKitGTK 6.0（`libgtk-4-1`、`libwebkitgtk-6.0-4`；`gtk4`、`webkitgtk6.0`），包管理器会一并安装：
+
+```sh
+sudo apt install ./counter_1.0.0_amd64.deb
+sudo dnf install ./counter-1.0.0-1.x86_64.rpm
+```
+
+描述、主页、许可证和维护者与 metainfo 一样来自 `store` 部分。包没有签名：用户添加你的软件源而不是下载文件时，用 `rpm --addsign` 签名 `.rpm`，并从签名的软件源发布两种包。
+
 ### 分发
 
 `nsh package --target linux` 把应用写成一个目录及其 `.tar.gz`，附带桌面条目和图标。你把归档上传到你的网站或 GitHub Release，用户解压并安装桌面条目；[应用更新](./app-updates.md)让已安装的副本保持最新。
 
-`--format appimage` 和 `--format flatpak` 还会写出 AppImage 和 Flatpak（见[上文](#appimage-and-flatpak)）；`nsh package` 目前还不能写出 `.deb` 或 `.rpm` 包。发布到 Flathub 见[发布](./publish.md#publish-to-flathub)。
+`--format appimage` 和 `--format flatpak` 还会写出 AppImage 和 Flatpak（见[上文](#appimage-and-flatpak)），`--format deb` 和 `--format rpm` 写出 Debian 和 RPM 包（见[上文](#debian-and-rpm-packages)）。发布到 Flathub 见[发布](./publish.md#publish-to-flathub)。
 
 #### 首次发布之前
 
@@ -873,7 +974,7 @@ entitlements：
   这时为应用的标识符启用对应的 capability，再重新下载描述文件。
 - **iOS 模拟器**包直接用应用写的 entitlements 签名。
 - **macOS** 包用应用的 entitlements 签名（默认 ad hoc，传入 `--sign <identity>` 时启用 Hardened Runtime）。带
-  `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：`nsh package` 会对这些项给出警告，运行前需要先嵌入对应的描述文件（`Contents/embedded.provisionprofile`）并重新签名。
+  `com.apple.developer.*` entitlements 或钥匙串分组的应用，macOS 只在授予它们的描述文件下启动：用 `--profile <file.provisionprofile>` 传入该描述文件，`nsh package` 会把它嵌入为 `Contents/embedded.provisionprofile`，将这些 entitlements 与它核对，并以其中的身份为应用签名（不传时只对这些项给出警告）。Mac App Store 安装包总是需要描述文件（见 [Mac App Store](#the-mac-app-store)）。
 
 ### 其他语言的 Info.plist 文字
 
@@ -1078,7 +1179,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 | 目标 | 运行时 | TSX 应用 |
 |---|---|---|
 | iOS | `nsh-ios-app` 可执行文件 | `<Name>.app/nsh/bundle.nshc`、`nsh/assets/…` |
-| Android | `classes.dex`、`lib/<abi>/libnsh.so`（不带符号，不压缩存储，16 KB 对齐） | `assets/nsh/bundle.nshc`、`assets/nsh/assets/…` |
+| Android | `classes.dex`、`lib/<abi>/libnsh.so`（不带符号；APK 中压缩存放，App Bundle 中不压缩并 16 KB 对齐） | `assets/nsh/bundle.nshc`、`assets/nsh/assets/…` |
 | macOS | `nsh-macos-app` 可执行文件，重命名为 `<Name>` | `<Name>.app/Contents/Resources/nsh/bundle.nshc`、`nsh/assets/…` |
 | Linux | `nsh-linux-app` 可执行文件，重命名为 `<Name>` | `<Name>/nsh/bundle.nshc`、`nsh/assets/…` |
 | Windows | `nsh-windows-app.exe` 可执行文件，重命名为 `<Name>.exe` | `<Name>\nsh\bundle.nshc`、`nsh\assets\…` |
@@ -1094,7 +1195,7 @@ Rust 应用的包就是它的 runner：用你的 crate 构建，挂载好根组�
 
 ## 查找运行时
 
-Rust 应用构建自己的 runner。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
+Rust 应用构建自己的 runner；机器上有 Cargo 时，TSX 应用打包也会构建自己的 runner。它们用生成工作区的 `runner` profile 构建，即 `release` 加 fat LTO、单个 codegen unit：改动后重新链接要几分钟而不是几秒，换来更小的可执行文件。对 TSX 应用，`nsh package` 会在 CLI 旁边查找预构建运行时（发行包中的 `bin/../runtime`）。在 NSH 的源码仓库中，它使用
 `target/<triple>/<profile>` 和 `target/android/<profile>`，profile 与 CLI 自身一致（debug 版 CLI 使用 debug 版运行时）：用
 `cargo build -p nsh-ios-app --target aarch64-apple-ios-sim`（真机用 `aarch64-apple-ios`）和 `cargo xtask android`
 构建它们（release 版 CLI 需加上 `--release`）；`nsh-macos-app`（在 macOS 上）、`nsh-linux-app`（在 Linux 上）和 `nsh-windows-app`（在 Windows 上）为本机构建，位于 `target/<profile>`（`cargo build -p nsh-macos-app`、`cargo build -p nsh-linux-app`、`cargo build -p nsh-windows-app`）；Web 运行时不论 CLI 的 profile 如何，都以 `web` profile 构建，位于 `target/wasm32-unknown-unknown/web/`。环境变量 `NSH_RUNTIME` 可以让 CLI 改用另一个目录，其结构与发行包的
@@ -1102,11 +1203,11 @@ Rust 应用构建自己的 runner。对 TSX 应用，`nsh package` 会在 CLI �
 
 ## 发布
 
-`nsh package` 只负责生成可安装的文件。发布到商店见[发布](./publish.md)：[App Store](./publish.md#publish-to-the-app-store)、[Google Play](./publish.md#publish-to-google-play)、[Flathub](./publish.md#publish-to-flathub) 和 [Microsoft Store](./publish.md#publish-to-the-microsoft-store)。不经商店分发的应用按上文处理：[macOS](#sign-notarize-and-distribute)、[Windows](#sign-and-distribute)、[Linux](#distribute) 和 [Web](#host-the-site)。
+`nsh package` 只负责生成可安装的文件。发布到商店见[发布](./publish.md)：[App Store](./publish.md#publish-to-the-app-store)、[Mac App Store](./publish.md#publish-to-the-mac-app-store)、[Google Play](./publish.md#publish-to-google-play)、[Flathub](./publish.md#publish-to-flathub) 和 [Microsoft Store](./publish.md#publish-to-the-microsoft-store)。不经商店分发的应用按上文处理：[macOS](#sign-notarize-and-distribute)、[Windows](#sign-and-distribute)、[Linux](#distribute) 和 [Web](#host-the-site)。
 
 ## 另请参阅
 
-- [发布](./publish.md)：发布到 App Store、Google Play、Flathub 和 Microsoft Store
+- [发布](./publish.md)：发布到 App Store、Mac App Store、Google Play、Flathub 和 Microsoft Store
 - [CLI](./cli.md)：所有命令
 - [应用更新](./app-updates.md)：自我更新的打包应用
 - [OTA 更新](./ota-updates.md)：无需新构建，为打包应用（包括 iOS 和 Android）下发新的 TSX

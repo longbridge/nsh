@@ -177,6 +177,14 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
 
+### Camera
+
+`Camera` 用系统相机拍一张照片：iOS 全屏显示系统相机，Android 启动相机应用。
+
+```sh
+nsh add nsh-extra --features camera
+```
+
 ```tsx
 import { Camera } from "nsh-extra";
 
@@ -709,6 +717,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `ios.infoPlist` | iOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `ios.infoPlist` 相同 |
 | `ios.infoPlistStrings` | 这些键在其他语言下的文字，按语言给出，与 `nsh.json` 的 `ios.infoPlistStrings` 相同（[打包](./packaging.md#其他语言的-infoplist-文字)） |
 | `ios.entitlements` | iOS 应用的 entitlements |
+| `ios.linkerArgs` | 链接 iOS 应用二进制时使用的链接器参数，每一项都是独立的一项：静态框架的 category 需要 `-ObjC`，Swift 代码的运行时用 `-Wl,-rpath,/usr/lib/swift`，`-force_load` 后跟归档文件作为下一项 |
 | `macos.infoPlist` | macOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `macos.infoPlist` 相同 |
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
@@ -716,6 +725,14 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
+
+```toml
+[package.metadata.nsh.ios]
+# 静态框架的 category 能加载，它的 Swift 代码能找到运行时。
+linkerArgs = ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]
+```
+
+每一项是链接器的一个参数，而不是 `rustc` 的参数（`-ObjC`、`-Wl,-rpath,/usr/lib/swift`）。crate 依赖的框架不靠它：在 `build.rs` 里写 `cargo:rustc-link-lib=framework=<名称>`，Cargo 已经会把它带到应用的二进制，这个键是给前者表达不了的参数用的。这些参数按 crate 被读取的顺序合入应用 iOS 二进制，每个 crate 的条目挨在一起，`-force_load` 后面紧跟它要加载的归档文件；为应用构建的开发宿主也会带上，所以 `nsh run` 和 `nsh test` 不需要额外配置。
 
 crate 不能设置 `android.manifestPlaceholders`，设置了会报错：占位符的值（例如某个服务的 key）属于应用，写在应用的 `nsh.json` 里。
 两个 crate 带了同一个 Android 库的不同版本时，用应用在自己的 `android.libraries` 里列出的那个版本。两个库定义了同名资源时，
@@ -824,4 +841,4 @@ nshm 可以提供自己的 target，例如 NSH 不构建的平台：在 `nsh.jso
 
 ## 安全
 
-nshm 的构建脚本和过程宏会在应用构建时执行，它的代码（无论 TSX 还是 Rust）以应用的权限运行。应用依赖图里的任何 crate 还能通过 `[package.metadata.nsh]` 给打包的应用加系统权限、清单组件、Java 库和 Android 库（连同其中的原生代码）以及 entitlements。请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
+nshm 的构建脚本和过程宏会在应用构建时执行，它的代码（无论 TSX 还是 Rust）以应用的权限运行。应用依赖图里的任何 crate 还能通过 `[package.metadata.nsh]` 给打包的应用加系统权限、清单组件、Java 库和 Android 库（连同其中的原生代码）、entitlements 以及链接器参数。请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。

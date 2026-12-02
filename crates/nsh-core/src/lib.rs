@@ -88,8 +88,9 @@ macro_rules! __require_svg {
     () => {
         ::core::compile_error!(
             "this app uses SVG assets, but NSH was built without the `svg` feature: \
-             add \"svg\" to the features of the nsh-platform-* dependency (it is on \
-             by default; `default-features = false` turns it off)"
+             add \"svg\" to the features of the crate's `nsh-core` dependency (a \
+             `nsh-platform-*` dependency has it on by default; `default-features = \
+             false` turns it off)"
         );
     };
 }
@@ -135,20 +136,20 @@ pub use crate::{
         VideoProps, ViewKind, WebProps,
     },
     ops::{
-        AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot, CoalescedSample, Command,
-        ContextMenuEvent, Dialog, DialogButton, DialogButtonStyle, DialogInput, EditAction,
-        EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic, HapticImpact,
-        HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot, HeaderSystemItem,
-        HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource, KeyboardAppearance,
-        KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment, ListContentStyle,
-        ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton, MouseEvent,
-        NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile, PayloadValue,
-        PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode, ReturnKeyType,
-        RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp, ScrollbarSetting,
-        SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting, StatusBarStyle,
-        SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint, TransitionFallback,
-        Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource, WheelDelta, WheelEvent,
-        dialog_default_button,
+        AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,
+        CoalescedSample, Command, ContextMenuEvent, DialogButton, DialogButtonStyle, DialogInput,
+        EditAction, EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic,
+        HapticImpact, HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot,
+        HeaderSystemItem, HeaderTitleAlign, IMAGE_SCALES, ImageProp, ImageScales, ImageSource,
+        KeyboardAppearance, KeyboardDismissMode, KeyboardTaps, KeyboardType, ListAlignment,
+        ListContentStyle, ListViewport, ModalAnimation, ModalPresentation, ModalProp, MouseButton,
+        MouseEvent, NativeProp, NodeId, Op, OverlayProp, PasteBehavior, PasteEvent, PastedFile,
+        PayloadValue, PinchEvent, PinchPhase, PointerType, PressEvent, Prop, ROOT_ID, ResizeMode,
+        ReturnKeyType, RevealOptions, ScreenAnimation, ScreenProp, ScrollAlignment, ScrollProp,
+        ScrollbarSetting, SheetDetent, SnapAlignment, StatusBarConfig, StatusBarSetting,
+        StatusBarStyle, SubmitBehavior, Tag, TextDrop, TouchEvent, TouchPhase, TouchPoint,
+        TransitionFallback, Viewability, WebElement, WebInput, WebKey, WebLoad, WebSource,
+        WheelDelta, WheelEvent, dialog_default_button,
     },
     props::{
         Accessibility, AccessibilityActionDef, AccessibilityCurrent, AccessibilityProp,
@@ -169,7 +170,7 @@ pub use crate::{
         ATTACHMENT_CHAR, Affinity, ApproxTextEngine, AttachmentAlignments, AttachmentCopyText,
         AttributedText, BackgroundBox, FontExtent, LinePiece, LinkHref, ResolvedTextStyle,
         SpanTestId, TextAttachment, TextBackground, TextEngine, TextGeometry, TextLayout, TextLine,
-        TextLink, TextPosition, TextSpan, font_data, font_family, keep_font,
+        TextLink, TextOptions, TextPosition, TextSpan, font_data, font_family, keep_font,
     },
     transform::{
         Decomposed, MAX_TRANSFORMS, Matrix, Transform, TransformKind, TransformOp, translation,

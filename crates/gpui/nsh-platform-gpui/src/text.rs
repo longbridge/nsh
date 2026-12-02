@@ -54,9 +54,8 @@ use nsh_core::{
     geometry::{point, size},
 };
 use rustc_hash::FxHashMap;
-use unicode_bidi::{Level, ParagraphBidiInfo};
-
 use tiny_skia as sk;
+use unicode_bidi::{Level, ParagraphBidiInfo};
 
 use crate::{
     decor::shape::Pt,
@@ -306,6 +305,35 @@ pub(crate) fn ui_family_for(system: &TextSystem) -> SharedString {
 /// again.
 static FONT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// The current [`FONT_GENERATION`]: a font resolved at another one may
+/// name a family that is now registered.
+pub(crate) fn font_generation() -> u64 {
+    FONT_GENERATION.load(Ordering::Acquire)
+}
+
+/// The GPUI font `style` is set in, as text views resolve it: the first
+/// family of its `fontFamily` list the system has, the others it has as
+/// fallbacks (canvas text and inputs, which must measure as text views
+/// do). Resolved by an engine this thread keeps over `system`, which
+/// caches each style's font.
+pub(crate) fn resolved_font(system: &Arc<TextSystem>, style: &ResolvedTextStyle) -> Font {
+    thread_local! {
+        /// A text engine over the app's text system, for its font choice.
+        static ENGINE: RefCell<Option<(usize, GpuiTextEngine)>> = const { RefCell::new(None) };
+    }
+    let key = Arc::as_ptr(system) as usize;
+    ENGINE.with_borrow_mut(|engine| {
+        let engine = match engine {
+            Some((k, engine)) if *k == key => engine,
+            _ => {
+                let made = GpuiTextEngine::new(system.clone(), ui_family());
+                &mut engine.insert((key, made)).1
+            }
+        };
+        engine.font(style)
+    })
+}
+
 /// Fonts registered so far: the text system they went to, a hash of their
 /// data and their family names (a family a platform does not list yet
 /// still resolves).
@@ -468,8 +496,7 @@ impl GpuiTextEngine {
         fonts
     }
 
-    /// The GPUI font `style` is set in (canvas text, which must measure as
-    /// `measureText` does).
+    /// The GPUI font `style` is set in (see [`resolved_font`]).
     pub(crate) fn font(&self, style: &ResolvedTextStyle) -> Font {
         self.face(style).font.clone()
     }
@@ -854,6 +881,10 @@ pub(crate) struct Prepared {
     text: AttributedText,
     /// The paragraphs' base direction is right to left.
     rtl: bool,
+    /// `textIndent`: how far each paragraph's first line starts in from its
+    /// leading edge (`TextOptions` has dropped a value that is not
+    /// positive).
+    indent: f32,
     clusters: Vec<Cluster>,
     glyphs: Vec<PGlyph>,
     /// Advances summed from the start (`clusters.len() + 1` entries).
@@ -882,6 +913,8 @@ struct Broken {
     end: u32,
     /// Width without trailing whitespace.
     width: f32,
+    /// How far it starts in (`textIndent`; only a paragraph's first line).
+    indent: f32,
     /// It ends its paragraph.
     last: bool,
 }
@@ -923,11 +956,14 @@ impl Prepared {
             let (first, end) = (p.clusters.start, p.clusters.end);
             let mut start = first;
             let mut last_break: Option<u32> = None;
+            // A paragraph's first line starts in, and has that much less
+            // room; the lines it wraps onto take the full width.
+            let mut room = (max - self.indent).max(0.0);
             let mut i = start;
             while i < end {
                 let c = &self.clusters[i as usize];
                 let pen = (self.prefix[i as usize + 1] - self.prefix[start as usize]) as f32;
-                if c.flags & SPACE == 0 && pen > max + EPSILON && i > start {
+                if c.flags & SPACE == 0 && pen > room + EPSILON && i > start {
                     // At the last opportunity, or inside a word too long
                     // for its line.
                     let cut = last_break.filter(|&b| b > start).unwrap_or(i);
@@ -936,6 +972,7 @@ impl Prepared {
                         start,
                         end: cut,
                         width: self.width(start, cut),
+                        indent: if start == first { self.indent } else { 0.0 },
                         last: false,
                     };
                     if !f(line) {
@@ -943,6 +980,7 @@ impl Prepared {
                     }
                     start = cut;
                     last_break = None;
+                    room = max;
                     i = start;
                     continue;
                 }
@@ -956,6 +994,7 @@ impl Prepared {
                 start,
                 end,
                 width: self.width(start, end),
+                indent: if start == first { self.indent } else { 0.0 },
                 last: true,
             };
             if !f(line) {
@@ -1443,7 +1482,25 @@ impl TextEngine for GpuiTextEngine {
             strut,
             fonts: b.fonts,
             ellipses: RefCell::default(),
+            indent: 0.0,
         }
+    }
+
+    fn prepare_with(
+        &self,
+        t: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        let mut prepared = self.prepare_aligned(t, alignments);
+        // An empty text has no first line to start in (`TextOptions` has
+        // dropped a value that is not positive).
+        prepared.indent = if t.text.is_empty() {
+            0.0
+        } else {
+            options.indent.map_or(0.0, |indent| indent.0)
+        };
+        prepared
     }
 
     fn uniform_input_line_height(&self) -> bool {
@@ -1471,7 +1528,7 @@ impl TextEngine for GpuiTextEngine {
             let (start, end) = p.line_range(&line);
             let (a, d) = p.line_box(start, end);
             height += a + d;
-            width = width.max(line.width);
+            width = width.max(line.width + line.indent);
             last = Some(line);
             true
         });
@@ -1487,7 +1544,7 @@ impl TextEngine for GpuiTextEngine {
                 let span = p.clusters[..line.end as usize]
                     .last()
                     .map_or(p.paragraphs[line.paragraph as usize].span, |c| c.span);
-                width = width.max(line.width + self.ellipsis(p, span).advance);
+                width = width.max(line.width + line.indent + self.ellipsis(p, span).advance);
             } else {
                 width = max;
             }
@@ -1523,11 +1580,14 @@ impl TextEngine for GpuiTextEngine {
         });
         let mut rows: Vec<Row> = Vec::with_capacity(broken.len());
         let whole = p.paragraphs.first().map(|p| p.clusters.clone());
+        // The single paragraph's first line has that much less room
+        // (`textIndent`).
+        let room = (avail.0 - p.indent).max(0.0);
         let cut = match whole {
             Some(c)
                 if p.ellipsizes()
                     && p.cuts_inside()
-                    && p.width(c.start, c.end) > avail.0 + EPSILON =>
+                    && p.width(c.start, c.end) > room + EPSILON =>
             {
                 Some(c)
             }
@@ -1539,14 +1599,16 @@ impl TextEngine for GpuiTextEngine {
                 start: c.start,
                 end: c.end,
                 width: p.width(c.start, c.end),
+                indent: p.indent,
                 last: true,
             };
             rows.push(Row {
-                items: self.cut(p, c.start, c.end, avail.0),
+                items: self.cut(p, c.start, c.end, room),
                 range: p.line_range(&line),
                 last: true,
                 ellipsis: true,
                 paragraph: 0,
+                indent: p.indent,
             });
         } else {
             let count = broken.len();
@@ -1568,11 +1630,11 @@ impl TextEngine for GpuiTextEngine {
                 } else {
                     *line
                 };
-                let trim =
-                    clamped || (p.ellipsizes() && t.no_wrap && line.width > avail.0 + EPSILON);
+                let room = (avail.0 - line.indent).max(0.0);
+                let trim = clamped || (p.ellipsizes() && t.no_wrap && line.width > room + EPSILON);
                 let mut items: Vec<Item> = Vec::new();
                 if trim {
-                    self.trim_tail(p, line, &mut items, avail.0);
+                    self.trim_tail(p, line, &mut items, room);
                 } else {
                     items.extend((line.start..line.end).map(Item::Cluster));
                 }
@@ -1582,6 +1644,7 @@ impl TextEngine for GpuiTextEngine {
                     last: line.last,
                     ellipsis: trim,
                     paragraph: line.paragraph,
+                    indent: line.indent,
                 });
             }
         }
@@ -1680,6 +1743,8 @@ struct Row {
     /// It has an ellipsis.
     ellipsis: bool,
     paragraph: u32,
+    /// How far it starts in (`textIndent`; only a paragraph's first line).
+    indent: f32,
 }
 
 /// The order in which items of bidi `levels` show from left to right
@@ -1796,6 +1861,12 @@ impl GpuiTextEngine {
     /// Places `row` at `y` in a box `avail` wide; returns its height.
     fn place(&self, p: &Prepared, row: &Row, avail: f32, y: f32, out: &mut GpuiLayout) -> f32 {
         let t = &p.text;
+        // `textIndent` insets the first line at its leading edge: the left
+        // for left-to-right text, the right for right-to-left, where the
+        // line simply ends that much earlier.
+        let start_right = t.rtl || p.rtl;
+        let start_inset = if start_right { 0.0 } else { row.indent };
+        let avail = (avail - row.indent).max(0.0);
         let base = u8::from(p.rtl);
         // Per item: level, advance, it is trailing whitespace.
         let n = row.items.len();
@@ -1944,7 +2015,6 @@ impl GpuiTextEngine {
             0.0
         };
         let free = avail - width;
-        let start_right = t.rtl || p.rtl;
         let x0 = match t.align {
             TextAlign::Left => 0.0,
             TextAlign::Right => free,
@@ -1956,11 +2026,11 @@ impl GpuiTextEngine {
             TextAlign::Justify => 0.0,
         };
         // Text wider than its box keeps its start in sight.
-        let x0 = if free < 0.0 {
+        let x0 = (if free < 0.0 {
             if start_right { free } else { 0.0 }
         } else {
             x0
-        };
+        }) + start_inset;
         let shift = x0 - left;
         let (start, end) = row.range;
         let (ascent, descent) = p.line_box(start, end);
@@ -3268,7 +3338,7 @@ fn unit_at(text: &str, index: u32, unit: Unit) -> (u32, u32) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::OnceLock;
 
     use super::*;
@@ -3292,7 +3362,7 @@ mod tests {
         fn flush(&self) {}
     }
 
-    fn system() -> Arc<TextSystem> {
+    pub(crate) fn system() -> Arc<TextSystem> {
         static LOGGER: TestLogger = TestLogger;
         if log::set_logger(&LOGGER).is_ok() {
             log::set_max_level(log::LevelFilter::Info);
@@ -3334,7 +3404,7 @@ mod tests {
     /// list none (DirectWrite enumerates no fonts in their session), and
     /// every font then resolves to GPUI's fallback, so weights and
     /// registered fonts cannot be told apart there.
-    fn lists_fonts() -> bool {
+    pub(crate) fn lists_fonts() -> bool {
         !system().all_font_names().is_empty()
     }
 
@@ -4045,6 +4115,109 @@ mod tests {
         assert!(x(&hebrew) > 200.0);
         hebrew.align = TextAlign::Left;
         assert!(x(&hebrew) < 1.0);
+    }
+
+    /// CSS's `text-indent`: the first line of every paragraph starts
+    /// `indent` in from its leading edge, has that much less room, and the
+    /// lines it wraps onto do not; a measure counts it in.
+    #[test]
+    fn text_indent_starts_each_paragraphs_first_line_in() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let t = text(&[(
+            "one two three four five six seven eight nine ten\n\
+             second paragraph starts here too",
+            plain(15.0),
+        )]);
+        let prepared = |indent: f32| {
+            let options = nsh_core::TextOptions::default().indent(Points(indent));
+            engine.prepare_with(&t, &Default::default(), &options)
+        };
+        let lines = |indent: f32, width: Option<f32>| {
+            let p = prepared(indent);
+            let size = engine.measure(&p, width.map(Points));
+            engine.lines(&engine.layout(&p, size))
+        };
+        let plain = lines(0.0, Some(220.0));
+        let indented = lines(30.0, Some(220.0));
+        assert!(plain[0].x.0 < 0.5, "flush left by default: {plain:?}");
+        assert!(
+            (indented[0].x.0 - 30.0).abs() < 0.5,
+            "the first line starts 30 in: {indented:?}"
+        );
+        // The first line fits what the indent leaves (whether that drops a
+        // word depends on the font), and the line it wraps onto starts at
+        // the box's edge.
+        assert!(indented[0].end <= plain[0].end);
+        assert!(indented[0].width.0 <= 190.0 + 0.5, "{indented:?}");
+        assert!(indented[1].x.0 < 0.5, "a wrapped line: {indented:?}");
+        // The second paragraph's first line starts in too.
+        let paragraph = t.text.find('\n').map_or(0, |at| at as u32 + 1);
+        let second = indented
+            .iter()
+            .position(|l| l.start >= paragraph)
+            .expect("a second paragraph");
+        assert!(
+            (indented[second].x.0 - 30.0).abs() < 0.5,
+            "the second paragraph's first line: {indented:?}"
+        );
+        // Unwrapped, the indent is the width it adds to the measure (a
+        // line's own width is its glyphs; its `x` carries the indent).
+        let measured = |indent: f32| engine.measure(&prepared(indent), None).width.0;
+        let (flush, indented) = (measured(0.0), measured(30.0));
+        assert!(
+            (indented - flush - 30.0).abs() < 0.5,
+            "{indented} wide indented, {flush} flush"
+        );
+    }
+
+    #[test]
+    fn a_justified_first_line_fills_the_indented_box() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let mut t = text(&[(
+            "Justified text spreads the spaces of every line but the last one of a paragraph",
+            plain(15.0),
+        )]);
+        t.align = TextAlign::Justify;
+        let options = nsh_core::TextOptions::default().indent(Points(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(Points(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - size.width.0).abs() < 0.5,
+            "{:?} {size:?}",
+            lines[0]
+        );
+        assert!(lines[0].x.0 > 29.5);
+    }
+
+    #[test]
+    fn a_right_to_left_first_line_ends_before_the_indent() {
+        let Some(engine) = engine() else {
+            return;
+        };
+        let mut t = text(&[(
+            "שלום עולם, זהו טקסט ארוך מאוד בעברית שלא נכנס בשורה אחת",
+            plain(15.0),
+        )]);
+        t.rtl = true;
+        let options = nsh_core::TextOptions::default().indent(Points(30.0));
+        let p = engine.prepare_with(&t, &Default::default(), &options);
+        let size = engine.measure(&p, Some(Points(300.0)));
+        let lines = engine.lines(&engine.layout(&p, size));
+        assert!(
+            (lines[0].x.0 + lines[0].width.0 - (size.width.0 - 30.0)).abs() < 0.5,
+            "{:?} {size:?}",
+            lines[0]
+        );
+        assert!(
+            lines[1].x.0 + lines[1].width.0 > size.width.0 - 0.5,
+            "{:?}",
+            lines[1]
+        );
     }
 
     #[test]

@@ -225,17 +225,34 @@ impl Headless {
                 // keymap; an item that leaves the key to the focused field
                 // does not take it.
                 let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+                // The bar the platform shows: the app's menus with the
+                // standard ones, roles with their platform shortcuts.
+                let mac = self.environment.os == Os::MacOs;
+                let bar = self.screen.app_menu().map(|items| {
+                    let mut bar = nsh_core::desktop::menu_bar(items, mac);
+                    nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                    with_role_shortcuts(bar, mac)
+                });
                 if self.environment.desktop()
                     && let Ok(pressed) = Shortcut::parse(keys, apple)
-                    && let Some((id, fires)) = self.screen.app_menu().and_then(|items| {
+                    && let Some((id, role, fires)) = bar.as_deref().and_then(|items| {
                         MenuItem::find_shortcut(items, &pressed)
-                            .map(|a| (a.id, !editing || a.fires_while_editing()))
+                            .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
                     })
                     && fires
                 {
-                    // A role item (id 0: Quit, Hide) is the system's on a
-                    // platform: here it takes the key and does nothing.
-                    if id != 0 {
+                    // A role item (id 0) is the system's on a platform:
+                    // Quit asks to quit, the others take the key and do
+                    // nothing here.
+                    if role == Some(nsh_core::desktop::MenuRole::Quit) {
+                        self.engine.control().dispatch_event(
+                            ROOT_ID,
+                            EventKind::Window,
+                            EventPayload::Window(Box::new(
+                                nsh_core::desktop::WindowEvent::QuitRequest,
+                            )),
+                        );
+                    } else if id != 0 {
                         self.engine.control().dispatch_event(
                             ROOT_ID,
                             EventKind::Menu,
@@ -549,9 +566,12 @@ impl Headless {
 
     /// The app moved the focus (`focus()`, `blur()`) in `batch`, applied
     /// with input `focused` focused before it: platforms tell the views as
-    /// when the user moves it. The screen applied the calls on inputs;
-    /// where Tab stops at views that take presses, a call on one of those
-    /// moves the keyboard focus as Tab does (the batch's last call counts).
+    /// when the user moves it. The screen applied the calls on inputs; a
+    /// call on a view that takes presses moves the keyboard focus to it as
+    /// Tab does on the desktops (the batch's last call counts), on every
+    /// platform: iOS makes the view first responder and Android focuses
+    /// it, for a hardware keyboard, though Tab here stops only at inputs
+    /// there.
     pub(super) fn focus_calls(&mut self, batch: &MountBatch, focused: Option<NodeId>) {
         let now = self.screen.focused();
         if now != focused {
@@ -577,9 +597,6 @@ impl Headless {
                 self.send(new, EventKind::Focus, EventPayload::None);
                 self.select_on_focus(new);
             }
-        }
-        if !self.tabs_to_views() {
-            return;
         }
         let mut key = self.screen.key_focus();
         let mut to = None;
@@ -639,10 +656,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 }
 
@@ -744,4 +758,37 @@ fn shifted(c: char) -> char {
         .iter()
         .find(|(plain, _)| *plain == c)
         .map_or(c.to_ascii_uppercase(), |(_, s)| *s)
+}
+
+/// `items` with each role item that has no shortcut of its own given its
+/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]), as the
+/// platforms' menus show and answer them.
+fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            MenuItem::Action(mut action) => {
+                if action.shortcut.is_none() {
+                    action.shortcut = action.role.and_then(|r| r.shortcut(mac));
+                }
+                MenuItem::Action(action)
+            }
+            MenuItem::Submenu {
+                label,
+                enabled,
+                items,
+                icon,
+                symbol,
+                inline,
+            } => MenuItem::Submenu {
+                label,
+                enabled,
+                items: with_role_shortcuts(items, mac),
+                icon,
+                symbol,
+                inline,
+            },
+            other => other,
+        })
+        .collect()
 }

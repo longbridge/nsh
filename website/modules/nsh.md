@@ -327,6 +327,14 @@ brand("#e11d48");
 setTheme(null); // the app's theme again
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+Sets how far overlays stay from the window's edges: menus and their submenus, popovers, tooltips, hover cards and popups are placed, flipped and shrunk inside the window's safe area minus this margin, so none touches the edge. The default is 8 points; `0` lets them reach the edges. An overlay's own `margin` prop wins. Rust: `set_snap_to_window_margin(px(points))`.
+
 ## appInfo
 
 ```ts
@@ -343,7 +351,9 @@ interface AppInfo {
 
 The app as it was built: its id, name, version and build number, and whether it is a development build. A package
 reports what `nsh package` and `nsh publish` name and version it as, their `--id`, `--name`, `--version` and `--build`
-included, with version `1.0.0` and build `1` where nothing gives them; other builds report `nsh.json`'s `"id"`,
+included, with version `1.0.0` and build `1` where nothing gives them. A signed package reports the id, name, version
+and build of its header, the release the device verified, even when its bundle was built with others (a host app that
+signs an earlier bundle again under a new build number to roll back); other builds report `nsh.json`'s `"id"`,
 `"name"`, `"version"` and `"build"`, `null` where it leaves them out. `nsh run`, `nsh dev`, `nsh test` and `nsh build`
 without `--release` make development builds; `nsh package`, `nsh publish` and `nsh build --release` make release
 builds. It reads the same on every platform and in any module, at its top level too: the build hands the information
@@ -1229,6 +1239,31 @@ What the monitor measured over the last second, read once a second while it meas
 <If when={perfStats()}>
   <Text>{`${Math.round(perfStats()!.fps)} FPS`}</Text>
 </If>
+```
+
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+
+On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
+
+A menu that closes on a choice can give the focus back the way the user came: to the button that opened it when the keyboard chose (the WAI-ARIA menu button pattern), to the field the user works in when a pointer did.
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
 ```
 
 ### shadersAvailable

@@ -840,7 +840,8 @@ tuning:
 - **One popup surface.** Popover, menu, select, combobox and date picker share one style: the popover background, a
   ring-and-shadow edge, the theme radius. A new anchored surface reuses it.
 - **Focus ring outside the border.** The ring is drawn outside the control (its radius the control's plus the ring
-  width), so translucent backgrounds stay intact; leave it room where an ancestor clips.
+  width), so translucent backgrounds stay intact; leave it room where an ancestor clips (NSH draws a ring that
+  would be cut inside the control, a fallback that reads weaker).
 - **Inputs and lists share padding.** Text inputs, selects and the lists they open use the same horizontal padding
   per size, so text in a field and in its dropdown starts on one line.
 
@@ -1100,6 +1101,7 @@ Each takes the form its device expects, from one structure the app styles (`popu
 | `ContextMenu` | the secondary button, at the pointer | a held finger opens the sheet |
 | `Sheet` | an edge panel over a backdrop | the same |
 | `AlertDialog` | an alert in the platform's dialog style | the system's alert or action sheet |
+| `Toast` | a card in a bottom corner, swiped sideways | a capsule across the width above the bottom toolbar, rising in, the next peeking behind, swiped down |
 
 A tooltip supplies missing meaning; it does not restate an obvious action. Reserve it for an unfamiliar symbol,
 ambiguous scope, or a useful shortcut that is otherwise hidden. Repeated, recognizable commands such as Copy and

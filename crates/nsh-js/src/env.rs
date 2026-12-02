@@ -59,9 +59,10 @@ enum Part {
     HorizontalSizeClass,
     VerticalSizeClass,
     ReservedRegions,
+    InputModality,
 }
 
-const PARTS: usize = 22;
+const PARTS: usize = 23;
 
 /// The environment's part of a context's state.
 pub(crate) struct Env {
@@ -91,6 +92,52 @@ pub(crate) struct Env {
     displays: RefCell<Vec<Display>>,
     /// What `appInfo()` reports: the build's ([`set_app_info`]).
     app: RefCell<AppInfo>,
+    /// The header of the verified package the bundle came from
+    /// ([`set_package_app_info`]): its known fields win over the build's.
+    package: RefCell<Option<nsh_core::platform::AppInfo>>,
+    /// The release the bundle was built for ([`set_target`]); `None`: a
+    /// bundle that names none, the first compatible release's.
+    target: Cell<Option<Release>>,
+}
+
+/// A release of NSH: what a bundle is built for (`target`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Release(pub u32, pub u32, pub u32);
+
+impl Release {
+    /// The first compatible release: what a bundle that names no target
+    /// is built for (docs/dev/compatibility.md).
+    pub const FIRST_COMPATIBLE: Release = Release(0, 9, 0);
+
+    /// `major.minor.patch`, a pre-release or build suffix left out.
+    pub fn parse(text: &str) -> Option<Release> {
+        let core = text.trim().split(['-', '+']).next()?;
+        let mut parts = core.split('.').map(|p| p.parse::<u32>().ok());
+        let release = Release(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(release)
+    }
+}
+
+/// The release the VM's bundle was built for.
+pub(crate) fn target(cx: *mut JsContext) -> Release {
+    env(cx).target.get().unwrap_or(Release::FIRST_COMPATIBLE)
+}
+
+/// `target(release)` of `nsh:rt`: the release the bundle was built for, as
+/// its compiler writes it before any module of the app runs. One this
+/// runtime cannot read is left out (the first compatible release's).
+pub(crate) unsafe extern "C" fn set_target(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let release = crate::dom::string_arg(cx, arg(argc, argv, 0));
+    match release.as_deref().and_then(Release::parse) {
+        Some(release) => env(cx).target.set(Some(release)),
+        None => log::warn!("target: {release:?} is no release, ignored"),
+    }
+    UNDEFINED
 }
 
 /// The app as it was built (`appInfo()`), from the JSON the bundler writes.
@@ -119,6 +166,8 @@ impl Default for Env {
             built_theme: RefCell::default(),
             displays: RefCell::default(),
             app: RefCell::default(),
+            package: RefCell::default(),
+            target: Cell::new(None),
         }
     }
 }
@@ -132,25 +181,46 @@ pub(crate) fn set_app_info(cx: *mut JsContext, json: &str) {
     }
 }
 
-/// `appInfo()`: the app as it was built.
+/// Takes in the app as the verified package the bundle came from names it
+/// (its signed header): its known fields win over what the build wrote,
+/// which may be older (a bundle signed again under a new build number).
+pub(crate) fn set_package_app_info(cx: *mut JsContext, info: nsh_core::platform::AppInfo) {
+    *env(cx).package.borrow_mut() = Some(info);
+}
+
+/// `appInfo()`: the app as it was built, or as its verified package's
+/// header names it.
 unsafe extern "C" fn app_info(
     cx: *mut JsContext,
     _this: JsValue,
     _argc: c_int,
     _argv: *mut JsValue,
 ) -> JsValue {
-    let app = env(cx).app.borrow();
-    let text = |value: &Option<String>| match value {
+    let e = env(cx);
+    let app = e.app.borrow();
+    let package = e.package.borrow();
+    let signed = package.as_ref();
+    // The header's known fields first, then the build's.
+    let id = signed.and_then(|p| p.id.as_ref()).or(app.id.as_ref());
+    let name = signed.and_then(|p| p.name.as_ref()).or(app.name.as_ref());
+    let version = signed
+        .and_then(|p| p.version.as_ref())
+        .or(app.version.as_ref());
+    let build = signed
+        .and_then(|p| p.build)
+        .map(|build| build as f64)
+        .or(app.build);
+    let text = |value: Option<&String>| match value {
         Some(value) => string(cx, value),
         None => qjs::JS_NULL,
     };
     object(
         cx,
         &[
-            (c"id", text(&app.id)),
-            (c"name", text(&app.name)),
-            (c"version", text(&app.version)),
-            (c"build", app.build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
+            (c"id", text(id)),
+            (c"name", text(name)),
+            (c"version", text(version)),
+            (c"build", build.map_or(qjs::JS_NULL, qjs::JS_NewFloat64)),
             (c"development", boolean(app.development)),
         ],
     )
@@ -161,7 +231,7 @@ pub(crate) const APP_INFO_EXPORT: crate::modules::Item = (
     "appInfo",
     Export::Function(app_info, 0),
     Ts::function(
-        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a package's as `nsh package` and `nsh publish` name and\nversion it, `--id`, `--name`, `--version` and `--build` included, with\nversion `1.0.0` and build `1` where nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
+        "The app as it was built: its id, name, version and build number\n(`nsh.json`'s; a signed package's as its verified header names and\nversions it, which `nsh package` and `nsh publish` write from `--id`,\n`--name`, `--version` and `--build`, with version `1.0.0` and build `1`\nwhere nothing gives them), and whether it\nis a development build (`nsh run`, `nsh dev`, `nsh test`, `nsh build`\nwithout `--release`). `nsh/updater`'s `shellInfo()` reports the\ninstalled app's.",
         &["(): AppInfo"],
     ),
 );
@@ -198,8 +268,9 @@ pub(crate) fn init(cx: *mut JsContext) {
         } else if i == Part::Fps as usize {
             // No performance monitor until the platform installs one.
             boolean(false)
-        } else if i == Part::PerfStats as usize {
-            // No stats until the monitor measured a second.
+        } else if i == Part::PerfStats as usize || i == Part::InputModality as usize {
+            // No stats until the monitor measured a second, no input
+            // modality until the user gave any input.
             qjs::JS_NULL
         } else {
             UNDEFINED
@@ -328,6 +399,44 @@ pub(crate) const SET_THEME_EXPORT: crate::modules::Item = (
     Ts::function(
         "Makes `theme` the app's theme while it runs, in place of `nsh.json`'s\n`\"theme\"` and over shadcn/ui's tokens as that one is: `token()` reads it\nat once, and classes naming tokens, `nsh/base` and Rust components'\n`theme()` follow with the next frame. An embedding app's theme overrides\nstill win. `null` gives back the theme the app was built with. The theme\nis read whole: a value NSH cannot read (a color it does not know, a value\nthat is no color in one appearance where the other's is) throws a\n`TypeError` naming it, and the theme shown stays.",
         &["(theme: Theme | null): void"],
+    ),
+);
+
+/// `setSnapToWindowMargin(points)`: the distance overlays without a `margin`
+/// keep from the window's edges ([`nsh_core::element::set_snap_to_window_margin`]).
+unsafe extern "C" fn set_snap_to_window_margin(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let v = arg(argc, argv, 0);
+    let mut n = 0.0f64;
+    // SAFETY: an inline tag check, then a number read on a live context.
+    let number = unsafe { qjs::JS_IsNumber(v) && qjs::JS_ToFloat64(cx, &mut n, v) == 0 };
+    if !number || !n.is_finite() || n < 0.0 {
+        return type_error(
+            cx,
+            "setSnapToWindowMargin: expected a number of points, 0 or more",
+        );
+    }
+    let op = nsh_core::Op::SetProp {
+        id: nsh_core::ROOT_ID,
+        prop: nsh_core::Prop::SnapToWindowMargin(nsh_core::geometry::Points(n as f32)),
+    };
+    if let Err(err) = crate::dom::push_op(cx, op) {
+        return err;
+    }
+    reactive::finish_value(cx, UNDEFINED)
+}
+
+/// `setSnapToWindowMargin` of `nsh`.
+pub(crate) const SET_SNAP_TO_WINDOW_MARGIN_EXPORT: crate::modules::Item = (
+    "setSnapToWindowMargin",
+    Export::Function(set_snap_to_window_margin, 1),
+    Ts::function(
+        "Sets the distance, in points, that every overlay without a `margin` of its\nown (menus and their submenus, popovers, tooltips, hover cards, popups)\nkeeps from the edges of the window's safe area: it is placed, flipped and\nshrunk within it, so none touches the window's edge. The default is 8;\n`0` lets them reach the edges. A `TypeError` for a negative or non-finite\nnumber.",
+        &["(points: number): void"],
     ),
 );
 
@@ -730,6 +839,31 @@ pub(crate) fn set_perf_stats(
     }
 }
 
+/// Takes in what the user last gave the surface input with
+/// (`inputModality()`).
+pub(crate) fn set_input_modality(
+    cx: *mut JsContext,
+    modality: nsh_core::platform::InputModality,
+) -> Result<(), ()> {
+    let name = match modality {
+        nsh_core::platform::InputModality::Keyboard => "keyboard",
+        nsh_core::platform::InputModality::Pointer => "pointer",
+    };
+    let value = string(cx, name);
+    reactive::set_signal(
+        cx,
+        env(cx).signals[Part::InputModality as usize].get(),
+        value,
+    );
+    let failed = reactive::finish_value(cx, UNDEFINED);
+    // SAFETY: an inline tag check.
+    if unsafe { qjs::JS_IsException(failed) } {
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
 /// `value` as JS (owned): what Rust's conversion makes of it, `undefined`
 /// when it fails (it does not for the environment's plain objects).
 pub(crate) fn to_js<T: nsh_core::element::JsValue>(cx: *mut JsContext, value: &T) -> JsValue {
@@ -1051,6 +1185,14 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         Ts::value(
             "What the performance monitor measured over the last second (reactive):\nits frame rate and more, read once a second while it measures\n(`fpsEnabled()`), `null` while it does not and until its first second.",
             "Accessor<PerfStats | null>",
+        ),
+    ),
+    (
+        "inputModality",
+        Export::Value(|cx| accessor(cx, Part::InputModality)),
+        Ts::value(
+            "What the user last gave the surface input with (reactive): `\"keyboard\"`\nafter a key that is not a modifier alone, `\"pointer\"` after a mouse\nbutton, a pen or a finger went down, `null` before either; the input\n`focus-visible:` follows. The platform reports each input before it acts\non it, so a handler reads the input that caused its event: a menu that\ncloses on a choice gives the focus back to its trigger when the keyboard\nchose, and where the app wants it when a pointer did. On phones and\ntablets a finger is a pointer and a hardware keyboard's keys are the\nkeyboard; whether an on-screen keyboard's keys count is the platform's\n(a browser counts every `keydown`).",
+            "Accessor<\"keyboard\" | \"pointer\" | null>",
         ),
     ),
     (

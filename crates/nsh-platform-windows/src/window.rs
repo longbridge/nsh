@@ -31,7 +31,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -911,6 +914,22 @@ pub(crate) fn invalidate(hwnd: HWND) {
     }
 }
 
+/// True when `hwnd` is visible and neither it nor its root window is minimized.
+pub(crate) fn is_paintable(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain window state queries on a handle.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let check = if root.is_invalid() { hwnd } else { root };
+        !IsIconic(check).as_bool()
+    }
+}
+
 /// A UI thread that runs closures posted from other threads: its
 /// message-only dispatcher window. Capture it on the UI thread where the
 /// work starts and carry it to wherever the work finishes.
@@ -988,18 +1007,40 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar.
+/// Darkens (or not) a top-level window's title bar. A shown window's
+/// frame is redrawn when it changes: DWM keeps the caption it painted
+/// until the frame changes, while its text and buttons already follow.
 pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     let value: i32 = dark.into();
-    // SAFETY: a BOOL-sized attribute value.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    let mut current: i32 = 0;
+    // SAFETY: BOOL-sized attribute values; plain calls on a live window.
+    unsafe {
+        let known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut current as *mut i32 as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+        let set = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         )
-    };
+        .is_ok();
+        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1332,6 +1373,10 @@ fn handle(
             return Some(DefWindowProcW(hwnd, original, wparam, lparam));
         }
     }
+    // The window's menu bar goes with it, whichever window it is.
+    if msg == WM_DESTROY {
+        crate::chrome::window_destroyed(surface, hwnd);
+    }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
     if (data.top_level || data.window.is_some())
@@ -1368,7 +1413,7 @@ fn handle(
     // The session ends (signing out, shutting down, the Restart Manager):
     // the surface's window, or an embedded one's root ([`observe_root`]).
     if data.window.is_none()
-        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam)
+        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam, lparam)
     {
         return Some(LRESULT(result));
     }
@@ -1411,7 +1456,7 @@ fn handle(
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
-            crate::chrome::menu_command(surface, (wparam.0 & 0xFFFF) as u16);
+            crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
         }
         WM_NSH_PAINT => {
@@ -1419,14 +1464,18 @@ fn handle(
             // the same frame again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             return Some(LRESULT(0));
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: paired Begin / EndPaint on this window.
             unsafe { BeginPaint(hwnd, &mut ps) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             // SAFETY: as above.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             // Handled: `DefWindowProcW` would validate the window again and
@@ -1436,17 +1485,27 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            let paintable = !minimized && is_paintable(hwnd);
             // Filled first: the frame below waits for the layout, and DWM
             // shows the window's redirection surface past the last frame
             // meanwhile, black unless filled (DWM never shows a window swap
             // chain's own background color).
-            fill_background(surface, hwnd);
+            if paintable {
+                fill_background(surface, hwnd);
+            }
             sync_size(surface, hwnd);
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
-            // Drawn now, so that the window never shows stretched or
-            // stale pixels while it is resized.
-            surface.paint();
+            if minimized {
+                surface.release_surface();
+                surface.visibility_changed();
+            } else if paintable {
+                // Drawn now, so that the window never shows stretched or
+                // stale pixels while it is resized or restored from minimize.
+                surface.paint();
+                surface.visibility_changed();
+            }
         }
         WM_DPICHANGED => {
             // In full screen it keeps covering its monitor.
@@ -1467,7 +1526,7 @@ fn handle(
                 };
             }
             sync_size(surface, hwnd);
-            crate::chrome::dpi_changed(surface);
+            crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
             crate::window_state::displays_changed(surface);
         }
@@ -1687,10 +1746,12 @@ fn handle(
             }
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
-        // Shown, hidden, minimized or restored (before default handling
-        // sends `WM_SIZE`).
-        WM_WINDOWPOSCHANGED if data.top_level => {
-            crate::window_state::report_main(surface);
+        // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
+        // have been committed, before default handling sends `WM_SIZE`).
+        WM_WINDOWPOSCHANGED => {
+            if data.top_level {
+                crate::window_state::report_main(surface);
+            }
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
         }
@@ -2303,24 +2364,40 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
-    let hwnd = surface.hwnd();
     let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let hwnd = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        WindowFromPoint(p)
+    };
+    // The window may show its own dialog root rather than the host surface.
+    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+        return;
+    }
     // SAFETY: plain calls with a local value; the hit test is the window's
     // own (a custom title bar's caption is not the client area).
     let over = unsafe {
-        GetCursorPos(&mut p).is_ok()
-            && WindowFromPoint(p) == hwnd
-            && SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-            )
-            .0 as u32
-                == HTCLIENT
+        SendMessageW(
+            hwnd,
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
+        )
+        .0 as u32
+            == HTCLIENT
     };
     if over {
-        update_cursor(surface, hwnd, surface.scale());
+        // SAFETY: the owned window chooses its input root and scale.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
     }
 }
 
@@ -2452,6 +2529,12 @@ impl Ticker {
     #[cfg(test)]
     pub(crate) fn pending_for_test(&self) -> bool {
         self.shared.pending.load(Ordering::Acquire)
+    }
+
+    /// Whether the ticker is currently active (not paused), for tests.
+    #[cfg(test)]
+    pub(crate) fn running_for_test(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
     }
 
     /// No frames are wanted until [`Ticker::resume`].

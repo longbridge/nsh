@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
@@ -1009,9 +1016,10 @@ browsers' touches into what phones report:
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
-- **Elsewhere**: no page context menu or iOS callout outside fields and selectable text; a mouse drag selects only in
-  selectable text and fields; overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core
-  laid out to show a focused field.
+- **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
+  CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
+  and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show
+  a focused field.
 
 ## Fonts
 
@@ -1052,7 +1060,9 @@ as the scroll bar is; a shift set from `scroll` events would trail it by a frame
 range of travel, with no breadth across it, so it takes no pointer events, at `z-index: 5` above the other cells. The
 list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never covers the views after the list, such as a
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
-with the content, and a cell no longer sticky goes back to its frame. Entering a track cancels any frame
+with the content, and a cell no longer sticky goes back to its frame. A `bottom` / `right` sticky cell's track instead
+runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
+`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames

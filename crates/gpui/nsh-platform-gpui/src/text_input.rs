@@ -179,8 +179,9 @@ pub(crate) struct InputState {
     goal_x: Cell<Option<f32>>,
     /// A press is selecting.
     drag: Cell<Option<Drag>>,
-    /// The font, made from the config's style.
-    style: RefCell<Option<Style>>,
+    /// The font, made from the config's style, and the font generation it
+    /// was resolved at.
+    style: RefCell<Option<(u64, Style)>>,
     /// The shown text, laid out (cleared by every change).
     layout: RefCell<Option<Rc<Layout>>>,
     /// The placeholder, laid out.
@@ -248,7 +249,7 @@ impl InputState {
 
     /// The font of the config's style.
     fn style(&self) -> Style {
-        if let Some(s) = &*self.style.borrow() {
+        if let Some((_, s)) = &*self.style.borrow() {
             return s.clone();
         }
         let config = self.config.borrow();
@@ -262,20 +263,36 @@ impl InputState {
         } else {
             0.0
         };
+        let generation = crate::text::font_generation();
         let style = Style {
-            font: font(s),
+            font: font(self.system.as_ref(), s),
             size: s.font_size.0.max(1.0),
             line_height,
             spacing: s.letter_spacing.0,
         };
-        *self.style.borrow_mut() = Some(style.clone());
+        *self.style.borrow_mut() = Some((generation, style.clone()));
         style
+    }
+
+    /// Drops the font and what was laid out in it when a font was
+    /// registered since it was resolved (its family may be that one).
+    fn fonts_current(&self) {
+        let stale = matches!(
+            &*self.style.borrow(),
+            Some((g, _)) if *g != crate::text::font_generation()
+        );
+        if stale {
+            self.style.borrow_mut().take();
+            self.relayout();
+            self.placeholder.borrow_mut().take();
+        }
     }
 
     /// The shown text, laid out: one unwrapped line, placed by
     /// [`InputState::origin`], or lines wrapped in the editor's width and
     /// aligned.
     fn layout(&self) -> Option<Rc<Layout>> {
+        self.fonts_current();
         if let Some(l) = &*self.layout.borrow() {
             return Some(l.clone());
         }
@@ -309,6 +326,7 @@ impl InputState {
 
     /// The placeholder, laid out (cut with an ellipsis on one line).
     fn placeholder_layout(&self) -> Option<Rc<Layout>> {
+        self.fonts_current();
         if let Some(l) = &*self.placeholder.borrow() {
             return Some(l.clone());
         }
@@ -595,11 +613,22 @@ fn paint_glyphs(cx: &mut DrawCx<'_>, layout: &Layout, ox: f32, oy: f32, color: C
         return;
     }
     let size = px(layout.size * cx.transform_scale());
-    let mut glyphs = Vec::with_capacity(layout.glyphs.len());
+    // Only the glyphs the clip shows: a long line scrolled in a narrow
+    // field would otherwise hand GPUI every glyph of it each frame. A
+    // glyph reaches about its size from its origin; two sizes of slack
+    // keep wide glyphs, overhangs and emoji at the edges.
+    let reach = size * 2.0;
+    let clip = cx.clip;
+    let (left, right) = (clip.left() - reach, clip.right() + reach);
+    let (top, bottom) = (clip.top() - reach, clip.bottom() + reach);
+    let mut glyphs = Vec::new();
     for line in &layout.lines {
         let y = oy + line.y + line.baseline;
         for g in &layout.glyphs[line.glyphs.clone()] {
-            glyphs.push((cx.map(ox + line.x + g.x, y), *g));
+            let p = cx.map(ox + line.x + g.x, y);
+            if p.x >= left && p.x <= right && p.y >= top && p.y <= bottom {
+                glyphs.push((p, *g));
+            }
         }
     }
     let tint = cx.color(color);
@@ -618,15 +647,17 @@ fn paint_glyphs(cx: &mut DrawCx<'_>, layout: &Layout, ox: f32, oy: f32, color: C
 }
 
 /// The font of a text style, resolved as the engine's text resolves it
-/// ([`crate::text`]), so that a field's text measures as the core
-/// measured it.
-fn font(s: &nsh_core::ResolvedTextStyle) -> Font {
-    let family = match &s.font_family {
-        Some(f) => SharedString::from(f.name().to_string()),
-        None => SharedString::from(crate::text::ui_family().to_string()),
-    };
+/// ([`crate::text::resolved_font`]: the first family of a `fontFamily`
+/// list the system has, the others as fallbacks), so that a field's text
+/// measures as the core measured it. Resolved once per style (and font
+/// registration), not per frame.
+fn font(system: Option<&Arc<TextSystem>>, s: &nsh_core::ResolvedTextStyle) -> Font {
+    if let Some(system) = system {
+        return crate::text::resolved_font(system, s);
+    }
+    // No text system (nothing is laid out): the UI font.
     Font {
-        family,
+        family: SharedString::from(crate::text::ui_family().to_string()),
         features: FontFeatures::default(),
         fallbacks: None,
         weight: FontWeight(s.font_weight as f32),
@@ -1756,16 +1787,20 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// While the input method composes, the value waits for the composition
-/// to end (the newest one; whether it is stale is decided then).
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// to end (the newest one; whether it is stale is decided then). True
+/// when it is dropped as stale now: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     if input.composing() {
         input.pending.replace(Some((text.to_owned(), count)));
-        return;
+        return false;
     }
+    let stale = count < input.count.get();
     set_value(view, &input, text, count);
+    stale
 }
 
 /// The value JS set that waits for the composition to end (tests).
@@ -2700,6 +2735,68 @@ mod tests {
         assert!(input.model.borrow().text().is_empty());
         assert!(focused(&surface).is_none());
         surface_stopped(surface.key());
+    }
+
+    /// A field sets its text in the font a text view of the same style is
+    /// set in: the first family of its `fontFamily` list the system has,
+    /// the others it has as fallbacks, never the whole list as one family
+    /// (#3622).
+    #[test]
+    fn fields_resolve_font_family_lists() {
+        // macOS makes its text system on the main thread only.
+        if cfg!(target_os = "macos") || !crate::text::tests::lists_fonts() {
+            return;
+        }
+        let system = crate::text::tests::system();
+        let names = system.all_font_names();
+        let plain = |n: &&String| !n.contains([',', '"', '\'', '\\']);
+        let Some(a) = names.iter().find(plain) else {
+            return;
+        };
+        let Some(b) = names
+            .iter()
+            .filter(plain)
+            .find(|n| !n.eq_ignore_ascii_case(a))
+        else {
+            return;
+        };
+        let text = crate::text::GpuiTextEngine::new(system.clone(), crate::text::ui_family());
+        let field = InputState::new(0, 4, Some(system.clone()));
+        let font = |family: &str| {
+            let style = nsh_core::ResolvedTextStyle {
+                font_family: Some(nsh_core::FontFamily::new(family)),
+                font_size: Points(16.0),
+                ..Default::default()
+            };
+            field.config.borrow_mut().style = style;
+            field.style.borrow_mut().take();
+            let font = field.style().font;
+            assert_eq!(font, text.font(&style), "{family}");
+            font
+        };
+        let first_fallback = |font: &Font| {
+            font.fallbacks
+                .as_ref()
+                .and_then(|f| f.fallback_list().first().cloned())
+        };
+
+        // One family.
+        assert_eq!(&*font(a).family, a.as_str());
+
+        // A quoted list: its first family, the next one first among the
+        // fallbacks.
+        let listed = font(&format!("\"{a}\", \"{b}\", sans-serif"));
+        assert_eq!(&*listed.family, a.as_str());
+        assert_eq!(first_fallback(&listed).as_ref(), Some(b));
+
+        // A list whose first family is missing: the next one.
+        let missing = font(&format!("\"No Such Family 3622\", \"{b}\", sans-serif"));
+        assert_eq!(&*missing.family, b.as_str());
+
+        // Only a generic family after a missing one: what a text view
+        // takes (checked above), not the list.
+        let generic = font("\"No Such Family 3622\", sans-serif");
+        assert!(!generic.family.contains([',', '"']), "{generic:?}");
     }
 
     /// Use a cached layout so routing tests need neither a window nor fonts.

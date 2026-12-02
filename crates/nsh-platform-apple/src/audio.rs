@@ -482,21 +482,10 @@ impl Sounds {
             }
         };
         let voice = &mut inner.voices[index];
-        // SAFETY: AVAudioEngine's, AVAudioPlayerNode's and
-        // AVAudioUnitVarispeed's documented API: a node is connected with
-        // the format of the buffers it plays, and the mixer converts.
+        voice.connect(&engine, format);
+        // SAFETY: AVAudioPlayerNode's and AVAudioUnitVarispeed's documented
+        // API.
         unsafe {
-            let same: bool = voice
-                .format
-                .as_ref()
-                .is_some_and(|f| msg_send![f, isEqual: &*format]);
-            if !same {
-                let mixer: Retained<AnyObject> = msg_send![&engine, mainMixerNode];
-                let _: () = msg_send![&engine, connect: &*voice.player, to: &*voice.varispeed, format: &*format];
-                let _: () =
-                    msg_send![&engine, connect: &*voice.varispeed, to: &*mixer, format: &*format];
-                voice.format = Some(format);
-            }
             let _: () = msg_send![&voice.varispeed, setRate: rate];
             let _: () = msg_send![&voice.player, setVolume: volume];
             let _: () = msg_send![
@@ -550,6 +539,35 @@ impl Voice {
                 started: now,
             })
         }
+    }
+
+    /// Connects the voice for buffers in `format` (the player to the
+    /// varispeed, the varispeed to the engine's mixer, which converts), unless
+    /// it already is.
+    fn connect(&mut self, engine: &AnyObject, format: Retained<AnyObject>) {
+        // SAFETY: AVAudioEngine's and AVAudioFormat's documented API.
+        unsafe {
+            let same: bool = self
+                .format
+                .as_ref()
+                .is_some_and(|f| msg_send![f, isEqual: &*format]);
+            if same {
+                return;
+            }
+            if self.format.is_some() {
+                // The varispeed's input and output must have the same
+                // channel count: while its output is still connected with
+                // the previous format, connecting its input with another
+                // one raises kAudioUnitErr_FormatNotSupported (-10868) as an
+                // exception, which aborts the app.
+                let _: () = msg_send![engine, disconnectNodeOutput: &*self.varispeed];
+            }
+            let mixer: Retained<AnyObject> = msg_send![engine, mainMixerNode];
+            let _: () =
+                msg_send![engine, connect: &*self.player, to: &*self.varispeed, format: &*format];
+            let _: () = msg_send![engine, connect: &*self.varispeed, to: &*mixer, format: &*format];
+        }
+        self.format = Some(format);
     }
 }
 
@@ -998,7 +1016,7 @@ fn class(name: &CStr) -> Option<&'static AnyClass> {
 
 #[cfg(test)]
 mod tests {
-    use super::extension;
+    use super::*;
 
     #[test]
     fn extensions_come_from_names_and_media_types() {
@@ -1007,5 +1025,57 @@ mod tests {
         assert_eq!(extension("data:audio/mpeg;base64,AA"), "mp3");
         assert_eq!(extension("data:audio/wav,%00"), "wav");
         assert_eq!(extension("click"), "wav");
+    }
+
+    fn standard_format(rate: f64, channels: u32) -> Retained<AnyObject> {
+        let cls = class(c"AVAudioFormat").expect("AVFoundation is loaded");
+        // SAFETY: AVAudioFormat's documented API.
+        unsafe {
+            let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
+            msg_send![alloc, initStandardFormatWithSampleRate: rate, channels: channels]
+        }
+    }
+
+    /// A running engine in offline manual rendering mode: it renders into
+    /// memory when asked, and nothing reaches an output device.
+    fn offline_engine() -> Retained<AnyObject> {
+        assert!(av_foundation());
+        let cls = class(c"AVAudioEngine").expect("AVFoundation is loaded");
+        let format = standard_format(44_100.0, 2);
+        // SAFETY: AVAudioEngine's documented API; `error` is an out
+        // parameter. The mode is `AVAudioEngineManualRenderingModeOffline`.
+        unsafe {
+            let alloc: Allocated<AnyObject> = msg_send![cls, alloc];
+            let engine: Retained<AnyObject> = msg_send![alloc, init];
+            let mut error: *mut AnyObject = ptr::null_mut();
+            let offline: Bool = msg_send![
+                &engine,
+                enableManualRenderingMode: 0isize,
+                format: &*format,
+                maximumFrameCount: 4096u32,
+                error: &mut error
+            ];
+            assert!(offline.as_bool(), "manual rendering mode");
+            let _: Retained<AnyObject> = msg_send![&engine, mainMixerNode];
+            let started: Bool = msg_send![&engine, startAndReturnError: &mut error];
+            assert!(started.as_bool(), "the offline engine starts");
+            engine
+        }
+    }
+
+    #[test]
+    fn a_voice_plays_sounds_with_another_channel_count_in_turn() {
+        let engine = offline_engine();
+        let mut voice = Voice::new(&engine).expect("a voice");
+        let stereo = standard_format(44_100.0, 2);
+        let mono = standard_format(24_000.0, 1);
+        voice.connect(&engine, stereo.clone());
+        // A failed reconnection raises an exception and aborts the process.
+        voice.connect(&engine, mono.clone());
+        voice.connect(&engine, stereo.clone());
+        let format = voice.format.as_deref().expect("connected");
+        // SAFETY: AVAudioFormat's documented API.
+        let back: bool = unsafe { msg_send![format, isEqual: &*stereo] };
+        assert!(back);
     }
 }

@@ -1202,10 +1202,14 @@ impl Items {
 
     /// The item the keys go on from ahead of the focus: the one the pointer
     /// is on, or the one the keys moved to whose focus is still on its way.
+    /// Either may be gone since (an item that rebuilt itself when chosen
+    /// under a still pointer, which hears no leave): a gone item is no
+    /// start, or the keys would go nowhere until the pointer moved.
     fn moved_to(&self) -> Option<u64> {
-        self.pointed
-            .get()
-            .or(self.cursor.get().filter(|&c| self.level_of(c).is_some()))
+        [self.pointed.get(), self.cursor.get()]
+            .into_iter()
+            .flatten()
+            .find(|&key| self.level_of(key).is_some())
     }
 
     /// Item `key` was pressed while the keys moved the focus from it, or
@@ -1424,30 +1428,34 @@ impl Items {
         });
     }
 
-    /// Binds the keys that move the focus into the menu's items while
-    /// `active` and none of them has it (a menu the pointer opened), as
-    /// the desktops' menus take them: Down and Home focus the first
-    /// enabled item, Up and End the last, Page Down and Page Up a page
-    /// from either end; from the item the pointer is on when its focus is
-    /// still on its way. Once an item has the focus, its own keys take
-    /// over. While the keyboard focus is outside the menu (`outside`) they
-    /// fire even though a text input edits: the pointer opens a menu over
-    /// a field that keeps editing, and the open menu takes its arrows, not
-    /// the field's caret. While it is in the menu, a field of the menu's
-    /// own (a filter) keeps them.
+    /// Binds the keys that move the focus into the items of level
+    /// `level` (the menu's, or the submenu a sheet shows) while `active`
+    /// and none of them has it (a menu the pointer opened), as the
+    /// desktops' menus take them: Down and Home focus the first enabled
+    /// item, Up and End the last, Page Down and Page Up a page from either
+    /// end; from the item the pointer is on when its focus is still on its
+    /// way. Once an item has the focus, its own keys take over. While the
+    /// keyboard focus is outside the menu (`outside`) they fire even
+    /// though a text input edits: the pointer opens a menu over a field
+    /// that keeps editing, and the open menu takes its arrows, not the
+    /// field's caret. While it is in the menu, a field of the menu's own
+    /// (a filter) keeps them.
     fn bind_entry_keys(
         &self,
         active: impl Fn() -> bool + Clone + 'static,
         outside: impl Fn() -> bool + Clone + 'static,
+        level: impl Fn() -> u32 + Clone + 'static,
     ) {
-        let enter = |items: Items| {
+        let enter = |items: Items, level: Rc<dyn Fn() -> u32>| {
             move |step| {
+                let level = level.clone();
                 items.in_turn(move |items| match items.moved_to() {
                     Some(key) => items.step(key, step),
-                    None => items.step_in(0, None, step),
+                    None => items.step_in(level(), None, step),
                 })
             }
         };
+        let level: Rc<dyn Fn() -> u32> = Rc::new(level);
         let current = self.focused;
         for (when, wanted) in [(When::NotEditing, false), (When::Always, true)] {
             let (active, outside) = (active.clone(), outside.clone());
@@ -1455,7 +1463,7 @@ impl Items {
                 move || active() && current.get().is_none() && outside() == wanted,
                 when,
                 ITEM_KEYS,
-                enter(self.clone()),
+                enter(self.clone(), level.clone()),
             );
         }
     }
@@ -1636,6 +1644,13 @@ fn presented(
         .into_element()
 }
 
+/// Whether a menu's sheet let go after a swipe down `distance` points
+/// (at `velocity` points per second downward) closes: past 30% of its
+/// `height`, or thrown, as `Sheet`'s `closeOnSwipe`.
+fn sheet_swiped_away(cancelled: bool, distance: f32, velocity: f32, height: f32) -> bool {
+    !cancelled && distance > 0.0 && (distance >= height * 0.3 || velocity >= 800.0)
+}
+
 /// The menu while it is open: its popup at `at`, or its sheet without one,
 /// with the context its items read. `change` asks to open or close it.
 fn surface(
@@ -1657,19 +1672,37 @@ fn surface(
     };
     let presence = PopupPresence::new(move || !sheet && open.get(), parts.looks());
     let items = Items::new(keyed);
-    // A popup opened with no item focused (by the pointer) takes the
-    // arrows, Home and End as well.
-    if !sheet {
-        // Whether the keyboard focus is in the popup: a field of the menu's
-        // own (a filter) keeps its arrows; one outside it (the field the
-        // pointer left editing) does not.
+    // A sheet comes in and goes with its motion; a popup with the app's
+    // transitions between its looks.
+    let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
+    // The sheet's panel, as `presence.popup()` is the popup.
+    let panel_ref = element_ref();
+    // A menu opened with no item focused (by the pointer, a tap) takes the
+    // arrows, Home and End as well: a popup's, and a sheet's with a
+    // hardware keyboard (an iPhone's, an Android tablet's), whose keys
+    // act on the level it shows, as a select's sheet takes them.
+    {
+        // Whether the keyboard focus is in the popup or sheet: a field of
+        // the menu's own (a filter) keeps its arrows; one outside it (the
+        // field the pointer left editing) does not.
+        let surface_ref = if sheet { panel_ref } else { presence.popup() };
         let inside = signal(false);
-        presence.popup().on_focus_in(move || inside.set(true));
-        presence.popup().on_focus_out(move || inside.set(false));
+        surface_ref.on_focus_in(move || inside.set(true));
+        surface_ref.on_focus_out(move || inside.set(false));
         items.bind_entry_keys(
-            move || presence.mounted() && open.get(),
+            move || {
+                open.get()
+                    && if sheet {
+                        motion.shown.get()
+                    } else {
+                        presence.mounted()
+                    }
+            },
             move || !inside.get(),
+            move || path.with(|p| p.last().copied().unwrap_or(0)),
         );
+    }
+    if !sheet {
         // Letters and digits move the focus by typeahead in the level the
         // keys are in, as the desktops' menus do; a text field in the menu
         // keeps them. Each opening starts again.
@@ -1742,9 +1775,6 @@ fn surface(
             None => dismiss(OpenChangeReason::Cancel),
         }
     };
-    // A sheet comes in and goes with its motion; a popup with the app's
-    // transitions between its looks.
-    let motion = SheetMotion::new(move || sheet && open.get(), || Placement::Bottom);
     // The keyboard focus in a trigger's popup as it closes (Escape, an
     // item chosen) goes back to the trigger as the popup starts to go, as
     // a select's does: a key pressed during its exit is the trigger's, not
@@ -1818,14 +1848,32 @@ fn surface(
             path.set(Vec::new());
             open_sub.set(None);
             let Some(at) = &at else {
-                let dismiss = dismiss.clone();
-                let backdrop = overlay()
-                    .inset_0()
-                    .bind_opacity(&motion.fade)
-                    .focusable(false)
-                    .app_class(parts.backdrop_class)
-                    .inline_style(parts.backdrop_style)
-                    .on_press(move || dismiss(OpenChangeReason::BackdropPress));
+                // A swipe down moves the sheet with the finger (never
+                // above where it rests) and fades its backdrop as `Sheet`'s
+                // `closeOnSwipe` does; let go far enough or fast enough,
+                // it closes, else it comes back.
+                let height = animated_value(1.0);
+                let panel_height = stored(Points(1.0));
+                let progress = motion
+                    .drag_y
+                    .div(&height)
+                    .interpolate(&[0.0, 1.0], &[0.0, 1.0]);
+                let dragged_y = progress.mul(&height).sub(&motion.drag_y).add(&motion.y);
+                let dragged_fade = motion
+                    .fade
+                    .sub(&progress)
+                    .interpolate(&[0.0, 1.0], &[0.0, 1.0]);
+                let backdrop = {
+                    let dismiss = dismiss.clone();
+                    overlay()
+                        .inset_0()
+                        .bind_opacity(&dragged_fade)
+                        .focusable(false)
+                        .app_class(parts.backdrop_class)
+                        .inline_style(parts.backdrop_style)
+                        .on_press(move || dismiss(OpenChangeReason::BackdropPress))
+                };
+                let swiped = dismiss.clone();
                 let panel = overlay()
                     .left_0()
                     .right_0()
@@ -1834,10 +1882,38 @@ fn surface(
                     .bottom(move || Length::from(keyboard_lift()))
                     .max_h(bottom_panel_max_height)
                     .role(AccessibilityRole::Menu)
+                    .element_ref(&panel_ref)
                     .app_class(parts.popup_class)
                     .inline_style(parts.popup_style)
-                    .bind_translate_y(&motion.y)
-                    .on_layout(move |frame: &Bounds<Points>| motion.laid_out(frame.size))
+                    .bind_translate_y(&dragged_y)
+                    .on_layout(move |frame: &Bounds<Points>| {
+                        panel_height.replace(frame.size.height.max(Points(1.0)));
+                        height.set(frame.size.height.0.max(1.0));
+                        motion.laid_out(frame.size);
+                    })
+                    .pan_values(None, Some(&motion.drag_y))
+                    .pan_enabled(move || open.get() && motion.settled.get())
+                    // The items scroll first; at their top a drag down
+                    // moves the sheet, as a system sheet's list hands off.
+                    .pan_scroll_handoff(|| true)
+                    .on_pan_end(move |e: &PanEvent| {
+                        if !open.get_untracked() {
+                            return;
+                        }
+                        let distance = e.value_y.unwrap_or(0.0).max(0.0);
+                        if sheet_swiped_away(
+                            e.cancelled,
+                            distance,
+                            e.velocity_y,
+                            panel_height.get().0,
+                        ) {
+                            swiped(OpenChangeReason::Swipe);
+                        }
+                        // A controlled menu may refuse to close: it comes back.
+                        if open.get_untracked() {
+                            motion.come_in();
+                        }
+                    })
                     .on_cancel(cancel.clone())
                     .child(items_scroll(&items, 0, children));
                 return vec![backdrop.into_element(), panel.into_element()];
@@ -2712,6 +2788,14 @@ pub struct MenuItemProps {
     /// it is dimmed.
     #[prop(default)]
     pub disabled: Prop<bool>,
+    /// A destructive action (Delete, Remove, Stop): the item has the
+    /// attribute `data-destructive`, so its `data-destructive:` classes
+    /// apply (`data-destructive:text-destructive`,
+    /// `data-destructive:hover:bg-destructive/10`), and with `group` the
+    /// `group-data-destructive:` classes inside it (its icon's tint). The
+    /// look stays the app's; screen readers hear its label, as for any item.
+    #[prop(default)]
+    pub destructive: Prop<bool>,
     /// Checked or not, which makes it a checkable item (a setting the menu
     /// shows, one choice of a group): screen readers say whether it is
     /// checked, and `checked:` styles apply to it and its indicator while
@@ -2763,8 +2847,8 @@ pub enum MenuItemEvent {
 /// `checked` it is a checkable item, alone or one choice of a group (`role`
 /// `"menuitemradio"`), as `gpui-component`'s `PopupMenuItem::checked`. Its
 /// look is the app's: `class`, `style`, the `active:`, `hover:`,
-/// `disabled:` and `checked:` states, and the `indicator` it shows checked
-/// with. In a terminal a checkable item is a row of its content from the
+/// `disabled:` and `checked:` states, `data-destructive:` for a
+/// `destructive` item, and the `indicator` it shows checked with. In a terminal a checkable item is a row of its content from the
 /// row's start and the terminal's own mark at its end, in place of the
 /// indicator: `✓` checked (`●` on a `"menuitemradio"` item), a blank Cell
 /// unchecked ([`crate::terminal`]).
@@ -2898,6 +2982,7 @@ pub fn MenuItem(props: MenuItemProps, cx: Scope<MenuItemEvent>) -> impl IntoElem
         })
         .checked_style(props.checked_style)
         .disabled(disabled)
+        .project_data("destructive", props.destructive)
         .optional_label(props.accessibility_label)
         .optional_accessibility_description(props.accessibility_description)
         .on_focus(move || {
@@ -3466,12 +3551,17 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         Rc::new(move |_: &MouseEvent| items.unpoint(item_key, anchor))
     };
     let (hovered, pressed) = (open_by.clone(), open_by);
+    // Laid out, the trigger focuses what an opening from the keyboard asked
+    // for, as an item does: the items are made after the opening, and a
+    // menu whose items are all submenus has no other item to do it.
+    let laid_out = menu.items.clone();
     let trigger = match is_terminal() {
         // The terminal's item: the trigger's content, then ` ›` at the
         // row's end, one item.
         true => view()
             .flex_row()
             .element_ref(&anchor)
+            .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
             .role(AccessibilityRole::Menuitem)
             .accessibility_state(move || AccessibilityState {
                 expanded: Some(sub_open.get()),
@@ -3490,7 +3580,9 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
         false => props.trigger.place(move |t| {
             let (pointed, unpointed) = (pointed.clone(), unpointed.clone());
             let (hovered, pressed) = (hovered.clone(), pressed.clone());
+            let laid_out = laid_out.clone();
             t.element_ref(&anchor)
+                .on_layout(move |_: &Bounds<Points>| laid_out.focus_pending())
                 .role(AccessibilityRole::Menuitem)
                 .accessibility_state(move || AccessibilityState {
                     expanded: Some(sub_open.get()),

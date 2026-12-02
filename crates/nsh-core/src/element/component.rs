@@ -405,8 +405,9 @@ pub struct ComponentSpec {
 
 /// The props JS sets on a component's host as on a view (TSX's
 /// `ComponentHostProps` but `ref`): the app's classes and styles, its test
-/// id, its accessibility, its tooltip, layout, file drop, mouse and context
-/// menu events, and the actions assistive technologies perform.
+/// id, its accessibility, its tooltip, whether it is a stop of Tab, layout,
+/// file drop, mouse and context menu events, and the actions assistive
+/// technologies perform.
 pub const HOST_PROPS: &[&str] = &[
     "class",
     "classList",
@@ -434,6 +435,7 @@ pub const HOST_PROPS: &[&str] = &[
     "accessibilityControls",
     "accessibilityDescribedBy",
     "tooltip",
+    "focusable",
     "onLayout",
     "onFileDragEnter",
     "onFileDragLeave",
@@ -799,7 +801,7 @@ impl Root {
     }
 
     /// The status bar's default (`nsh.json` `"statusBar"`), under what
-    /// pages and dialogs set (`Screen::status_bar`, `Modal::status_bar`).
+    /// pages and dialogs set (`Screen::status_bar`, `Dialog::status_bar`).
     pub fn status_bar(mut self, setting: crate::StatusBarSetting) -> Self {
         self.status_bar = Some(setting);
         self

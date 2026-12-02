@@ -131,6 +131,11 @@ impl Headless {
             Some(hold) => (hold, true),
             None => (LANDING, false),
         };
+        if !self.touches.is_empty() {
+            return Err(
+                "a drag comes after the `touch` fingers lift: lift or cancel them first".into(),
+            );
+        }
         // A new drag lifts the finger an earlier one left down.
         if let Some(finger) = self.finger.take() {
             self.finger_lifted(finger);
@@ -202,7 +207,7 @@ impl Headless {
         };
         finger.velocity.add(0.0, start);
         if finger.reporting {
-            self.touch(TouchPhase::Start, &finger, None);
+            self.finger_touch(TouchPhase::Start, &finger, None);
         }
         // Inside a scroll view a touch presses only once it rests: a drag
         // moves away before. The mouse presses at once (a drag selects text
@@ -280,7 +285,7 @@ impl Headless {
             finger.mode = Mode::Free;
         }
         if finger.reporting {
-            self.touch(TouchPhase::Move, finger, activated);
+            self.finger_touch(TouchPhase::Move, finger, activated);
         }
         let distance = Points(tx.0.hypot(ty.0));
         // JS hears of the first move only now: its responder gets a chance
@@ -292,6 +297,9 @@ impl Headless {
             }
             let started = if self.screen.js_block() {
                 None
+            } else if finger.gate.is_none() {
+                let candidates = self.yielding_scrolls(&finger.candidates, tx, ty);
+                input::startable(&candidates, None, tx, ty).cloned()
             } else {
                 input::startable(&finger.candidates, finger.gate.as_ref(), tx, ty).cloned()
             };
@@ -304,7 +312,7 @@ impl Headless {
                 Some((view, Candidate::Scroll { .. })) => {
                     // The scroll view takes the touches over from JS.
                     if finger.reporting {
-                        self.touch(TouchPhase::Cancel, finger, None);
+                        self.finger_touch(TouchPhase::Cancel, finger, None);
                         finger.reporting = false;
                     }
                     finger.gate = None;
@@ -349,7 +357,7 @@ impl Headless {
     /// The finger lifted: ends what it did.
     fn finger_lifted(&mut self, mut finger: Finger) {
         if finger.reporting {
-            self.touch(TouchPhase::End, &finger, None);
+            self.finger_touch(TouchPhase::End, &finger, None);
         }
         match finger.mode {
             Mode::Pan(view) => {
@@ -384,7 +392,7 @@ impl Headless {
 
     /// Sends the finger's touch of `phase` to the views listening to
     /// touches (the root hands it to the JS responder system).
-    fn touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
+    fn finger_touch(&mut self, phase: TouchPhase, finger: &Finger, activated: Option<NodeId>) {
         let event = TouchEvent {
             phase,
             timestamp: finger.time,
@@ -446,6 +454,42 @@ impl Headless {
         let translation = point(finger.at.x - finger.start.x, finger.at.y - finger.start.y);
         let payload = self.pan_payload(view, translation, finger);
         self.send(view, EventKind::PanEnd, payload);
+    }
+
+    /// The `candidates` without the scroll views that cannot move by a
+    /// drag of `(tx, ty)` (at their top for a drag down, at their end for a
+    /// drag up) while a pan around them takes it, as Android's views hand a
+    /// drag on: at its top a sheet's list leaves a drag down to the sheet.
+    /// A list that pulls to refresh keeps its drag down.
+    fn yielding_scrolls(
+        &self,
+        candidates: &[(NodeId, Candidate)],
+        tx: Points,
+        ty: Points,
+    ) -> Vec<(NodeId, Candidate)> {
+        let mut kept = Vec::with_capacity(candidates.len());
+        for (i, &(view, candidate)) in candidates.iter().enumerate() {
+            if let Candidate::Scroll { horizontal } = candidate
+                && candidate.accepts(tx, ty)
+                && candidates[i + 1..]
+                    .iter()
+                    .any(|(_, c)| matches!(c, Candidate::Pan { .. }) && c.accepts(tx, ty))
+            {
+                let toward_start = if horizontal { tx } else { ty } > Points::ZERO;
+                let offset = self.scroll_offset(view);
+                let pulls = !horizontal && self.screen.hears(view, EventKind::Refresh);
+                let stuck = if toward_start {
+                    offset <= Points::ZERO && !pulls
+                } else {
+                    offset >= self.screen.scroll_end(view)
+                };
+                if stuck {
+                    continue;
+                }
+            }
+            kept.push((view, candidate));
+        }
+        kept
     }
 
     fn scroll_horizontal(&self, view: NodeId) -> bool {

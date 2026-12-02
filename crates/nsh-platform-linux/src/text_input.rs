@@ -13,9 +13,10 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing
-//! is never overwritten. The report waits until the main loop is idle (or
-//! the input submits or loses the focus), so an edit GTK makes in steps
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. The report
+//! waits until the main loop is idle (or the input submits or loses the
+//! focus), so an edit GTK makes in steps
 //! reports its result once: a text view replaces a selection (a paste,
 //! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
 //! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
@@ -1014,8 +1015,20 @@ fn new_editor(multiline: bool) -> Editor {
         scroller.set_child(Some(&view));
         Editor::Area { scroller, view }
     } else {
-        Editor::Line(gtk::Text::new())
+        // GTK gives a bare `GtkText` no role (its entries speak for it),
+        // so assistive technologies would skip it.
+        Editor::Line(
+            gtk::glib::Object::builder::<gtk::Text>()
+                .property("accessible-role", gtk::AccessibleRole::TextBox)
+                .build(),
+        )
     }
+}
+
+/// The widget assistive technologies know as the input's text box.
+pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
+    let input = view.state().input.clone()?;
+    Some(input.editor.borrow().widget())
 }
 
 /// `Input`.
@@ -1034,6 +1047,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
+        crate::access::editor_replaced(view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1594,18 +1608,24 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// True when it is dropped as stale: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
-    if count < input.count.get() || input.editor.borrow().text() == text {
-        return;
+    if count < input.count.get() {
+        return true;
+    }
+    if input.editor.borrow().text() == text {
+        return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     input.replace_text(text);
+    false
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -1669,14 +1689,18 @@ pub(crate) fn blur_all(surface: &Rc<Surface>) {
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
     for root in roots {
-        let root = root.upcast_ref::<gtk::Widget>();
-        if let Some(window) = root.root()
-            && let Some(focus) = window.focus()
-            && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
-            && focus.is_ancestor(root)
-        {
-            window.set_focus(None::<&gtk::Widget>);
-        }
+        blur_in(root.upcast_ref());
+    }
+}
+
+/// Unfocuses the input under `root` that has its window's focus, if any.
+pub(crate) fn blur_in(root: &gtk::Widget) {
+    if let Some(window) = root.root()
+        && let Some(focus) = window.focus()
+        && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
+        && focus.is_ancestor(root)
+    {
+        window.set_focus(None::<&gtk::Widget>);
     }
 }
 

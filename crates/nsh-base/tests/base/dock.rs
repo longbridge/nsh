@@ -1210,7 +1210,12 @@ fn Toolbar(props: ToolbarProps) -> impl IntoElement {
                     .h(px(24.0))
                     .child(text(format!("Tab {}", tab.panel)))
             })
-            .render_toolbar(|tab: &DockTab| text(format!("Toolbar {} of {}", tab.panel, tab.index)))
+            .render_toolbar(|tab: &DockTab| {
+                view()
+                    .test_id(&format!("toolbar-{}", tab.panel))
+                    .flex_1()
+                    .child(text(format!("Toolbar {} of {}", tab.panel, tab.index)))
+            })
             .render_tab_bar_prefix(|tab: &DockTab| text(format!("Prefix {}", tab.panel)))
             .size_full(),
     )
@@ -1231,6 +1236,44 @@ fn start_toolbar(layout: DockAreaLayout, compact: bool) -> Headless {
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for("Tab a").unwrap();
     app
+}
+
+/// The bounds of the view with test ID `id`.
+fn test_bounds(app: &Headless, id: &str) -> nsh_core::Bounds<Points> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some(id))
+        .unwrap_or_else(|| panic!("no view `{id}`"))
+        .bounds
+}
+
+#[test]
+fn a_toolbar_takes_the_room_its_tabs_leave_in_the_bar() {
+    // A toolbar that fills (`flex-1`) runs from the group's last tab to
+    // the end of its bar: a line under it, or buttons at its end, reach
+    // the bar's end.
+    let app = start_toolbar(two_groups(), false);
+    let right = |b: nsh_core::Bounds<Points>| b.origin.x.0 + b.size.width.0;
+    let (last, toolbar) = (test_bounds(&app, "tab-b"), test_bounds(&app, "toolbar-a"));
+    assert!(
+        (toolbar.origin.x.0 - right(last)).abs() <= 0.5,
+        "toolbar {toolbar:?} after {last:?}"
+    );
+    let next = test_bounds(&app, "tab-c");
+    assert!(
+        right(toolbar) > next.origin.x.0 - 80.0,
+        "toolbar {toolbar:?} reaches the bar's end before {next:?}"
+    );
+    assert!(
+        right(toolbar) <= next.origin.x.0,
+        "toolbar {toolbar:?} stays in its bar, before {next:?}"
+    );
+    let other = test_bounds(&app, "toolbar-c");
+    assert!(
+        (right(other) - 800.0).abs() <= 0.5,
+        "the right group's toolbar {other:?} reaches the area's end"
+    );
 }
 
 #[test]

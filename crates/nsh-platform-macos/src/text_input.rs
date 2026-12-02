@@ -7,7 +7,7 @@
 //! The view draws the decoration (background, border, corners) from the
 //! core's style like any other view, so the editors draw only text: they
 //! are borderless, without a background or focus ring, with the config's
-//! font, colors and alignment. A single-line field shows its own
+//! font, colors, letter spacing and alignment. A single-line field shows its own
 //! placeholder (an attributed one); a text view has none, so a label under
 //! it shows the placeholder while the text is empty, an input method's
 //! composition counting as text. Single-line text and placeholders share
@@ -33,8 +33,8 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing is
-//! never overwritten. Programmatic changes (JS values, swapping editors)
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. Programmatic changes (JS values, swapping editors)
 //! report nothing. Offsets and lengths are UTF-16 units, as `NSString`'s.
 //!
 //! An input method's composition (the editor's marked text) is followed
@@ -79,22 +79,22 @@ use objc2::{
 use objc2_app_kit::{
     NSAccessibilityConfirmAction, NSApplication, NSBorderType, NSCell, NSColor, NSControl,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
-    NSEventPhase, NSEventType, NSFocusRingType, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState, NSLineBreakMode,
-    NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
-    NSResponder, NSScrollElasticity, NSScrollView, NSSecureTextField, NSSecureTextFieldCell,
-    NSSpellChecker, NSText, NSTextAlignment, NSTextDelegate, NSTextField, NSTextFieldCell,
-    NSTextFieldDelegate, NSTextInputClient, NSTextStorage, NSTextStorageDelegate,
-    NSTextStorageEditActions, NSTextView, NSTextViewDelegate, NSValidatedUserInterfaceItem, NSView,
-    NSWritingDirection,
+    NSEventPhase, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState,
+    NSKernAttributeName, NSLineBreakMode, NSMutableParagraphStyle, NSParagraphStyle,
+    NSParagraphStyleAttributeName, NSPasteboard, NSResponder, NSScrollElasticity, NSScrollView,
+    NSSecureTextField, NSSecureTextFieldCell, NSSpellChecker, NSText, NSTextAlignment,
+    NSTextDelegate, NSTextField, NSTextFieldCell, NSTextFieldDelegate, NSTextInputClient,
+    NSTextStorage, NSTextStorageDelegate, NSTextStorageEditActions, NSTextView, NSTextViewDelegate,
+    NSValidatedUserInterfaceItem, NSView, NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGPath;
 use objc2_foundation::{
-    NSAlignmentOptions, NSArray, NSAttributedString, NSDictionary, NSMutableDictionary,
-    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect,
-    NSString, NSUndoManager, NSUndoManagerDidRedoChangeNotification,
-    NSUndoManagerDidUndoChangeNotification,
+    NSAlignmentOptions, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
+    NSMutableDictionary, NSNotification, NSNotificationCenter, NSNumber, NSObject,
+    NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSUndoManager,
+    NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
 
@@ -273,6 +273,25 @@ impl Editor {
                 None => field.setStringValue(&text),
             },
             Editor::Area { view, .. } => view.setString(&text),
+        }
+    }
+
+    /// Applies `spacing` to the text that is drawn now: the field editor or
+    /// text view while editing, the field's own value otherwise.
+    fn apply_spacing(&self, spacing: Points, color: &NSColor) {
+        match self {
+            Editor::Line { field, .. } => match field.currentEditor() {
+                Some(editor) => {
+                    if let Some(view) = editor.downcast_ref::<NSTextView>() {
+                        // SAFETY: the field editor's own text storage (an
+                        // assign property), used only during this call.
+                        let storage = unsafe { view.textStorage() };
+                        apply_kern(view, storage.as_deref(), spacing);
+                    }
+                }
+                None => apply_field_text(field, color, spacing),
+            },
+            Editor::Area { view, storage, .. } => apply_kern(view, Some(storage), spacing),
         }
     }
 
@@ -685,6 +704,13 @@ impl Ctx {
             // Leaving the input ends its composition.
             input.editing.set(false);
             self.compose(&input, None);
+            // AppKit copies the field editor's text back as a plain string;
+            // its letter spacing has to be put back for the idle field.
+            if let Editor::Line { field, .. } = &*input.editor.borrow() {
+                let spacing = input.config.borrow().style.letter_spacing;
+                let color = input.text_color();
+                apply_field_text(field, &color, spacing);
+            }
         }
         if input.focused.replace(focused) == focused {
             return;
@@ -1137,7 +1163,8 @@ macro_rules! define_field {
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
                 // active descendant, its linked element the list
-                // ([`crate::access::combobox_field`]).
+                // ([`crate::access::combobox_field`]). Its cell, the
+                // element clients read, answers the same.
                 #[unsafe(method_id(accessibilityRole))]
                 fn accessibility_role(&self) -> Option<Retained<NSString>> {
                     match self.combobox() {
@@ -1148,9 +1175,11 @@ macro_rules! define_field {
                     }
                 }
 
+                // The input's name ([`crate::access::editor_field`]); its
+                // cell, the element clients read, answers it too.
                 #[unsafe(method_id(accessibilityLabel))]
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
-                    match self.combobox() {
+                    match self.editor_field() {
                         Some(field) => field.label.map(|l| NSString::from_str(&l)),
                         // SAFETY: NSTextField's own label.
                         None => unsafe { msg_send![super(self), accessibilityLabel] },
@@ -1350,17 +1379,48 @@ macro_rules! define_field {
     };
 }
 
-/// What a field of an input answers for its view.
+/// What an editor of an input answers for its view.
 trait FieldOf {
+    /// The input's name and state, when the editor is the input's element.
+    fn editor_field(&self) -> Option<crate::access::EditorField>;
     /// The input view's combo box, when the field is one.
     fn combobox(&self) -> Option<crate::access::ComboboxField>;
 }
 
 impl<T: objc2::DefinedClass<Ivars = OnceCell<Ctx>>> FieldOf for T {
+    fn editor_field(&self) -> Option<crate::access::EditorField> {
+        let (_, view, _) = self.ivars().get()?.get()?;
+        crate::access::editor_field(&view)
+    }
+
     fn combobox(&self) -> Option<crate::access::ComboboxField> {
         let (_, view, _) = self.ivars().get()?.get()?;
         crate::access::combobox_field(&view)
     }
+}
+
+/// Whether `attribute` is `AXInvalid` ([`crate::access::INVALID_ATTRIBUTE`]).
+fn is_invalid_attribute(attribute: &NSString) -> bool {
+    attribute.to_string() == crate::access::INVALID_ATTRIBUTE
+}
+
+/// `names` with `AXInvalid` beside them while the content is `invalid`:
+/// NSAccessibility has no property for it, so the editor answers it, as
+/// the view does for other elements.
+fn with_invalid(names: Retained<NSArray>, invalid: bool) -> Retained<NSArray> {
+    if invalid {
+        let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
+        // SAFETY: an array of attribute names, which are strings.
+        unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
+    } else {
+        names
+    }
+}
+
+/// The value of `AXInvalid`, as WebKit gives it.
+fn invalid_value(invalid: bool) -> Retained<AnyObject> {
+    let value = NSString::from_str(if invalid { "true" } else { "false" });
+    Retained::into_super(Retained::into_super(value))
 }
 
 define_field!(
@@ -1661,6 +1721,52 @@ define_text_view!(
             }
             // SAFETY: NSTextView's own method.
             unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
+        }
+
+        // The input's name and state are its text view's
+        // ([`crate::access::editor_field`]).
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                // SAFETY: NSTextView's own label.
+                None => unsafe { msg_send![super(self), accessibilityLabel] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibility_help(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                // SAFETY: NSTextView's own help.
+                None => unsafe { msg_send![super(self), accessibilityHelp] },
+            }
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_accessibility_enabled(&self) -> bool {
+            match self.editor_field() {
+                Some(field) => !field.disabled,
+                // SAFETY: NSTextView's own state.
+                None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityAttributeNames))]
+        fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+            // SAFETY: NSTextView's own attributes.
+            let names: Retained<NSArray> =
+                unsafe { msg_send![super(self), accessibilityAttributeNames] };
+            with_invalid(names, self.editor_field().is_some_and(|f| f.invalid))
+        }
+
+        #[unsafe(method_id(accessibilityAttributeValue:))]
+        fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
+            match self.editor_field() {
+                Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
+                // SAFETY: NSTextView's own answer.
+                _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+            }
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -2011,6 +2117,18 @@ fn cell_ctx(cell: &NSCell) -> Option<Ctx> {
     field_ctx_of(&view)
 }
 
+/// The input's name and state, for its field's `cell`.
+fn cell_editor_field(cell: &NSCell) -> Option<crate::access::EditorField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::editor_field(&view)
+}
+
+/// The input view's combo box, for its field's `cell`.
+fn cell_combobox(cell: &NSCell) -> Option<crate::access::ComboboxField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::combobox_field(&view)
+}
+
 /// Whether `action` is AppKit's semantic `AXConfirm` action.
 fn is_confirm_action(action: &NSString) -> bool {
     // SAFETY: immutable AppKit accessibility action constant.
@@ -2079,6 +2197,96 @@ macro_rules! define_field_cell {
                         layout.setUsesFontLeading(false);
                     }
                     text
+                }
+
+                // The field's cell is the element accessibility clients
+                // read: it has the input's name and state
+                // ([`crate::access::editor_field`]).
+                #[unsafe(method_id(accessibilityLabel))]
+                fn accessibility_label(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                        // SAFETY: NSTextFieldCell's own label.
+                        None => unsafe { msg_send![super(self), accessibilityLabel] },
+                    }
+                }
+
+                // A combo box's cell is the combo box clients read, as the
+                // field says ([`crate::access::combobox_field`]).
+                #[unsafe(method_id(accessibilityRole))]
+                fn accessibility_role(&self) -> Option<Retained<NSString>> {
+                    match cell_combobox(self) {
+                        Some(_) => Some(NSString::from_str("AXComboBox")),
+                        // SAFETY: NSTextFieldCell's own role.
+                        None => unsafe { msg_send![super(self), accessibilityRole] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityExpanded))]
+                fn is_accessibility_expanded(&self) -> bool {
+                    match cell_combobox(self) {
+                        Some(field) => field.expanded,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilitySelectedChildren))]
+                fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.active) {
+                        Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityLinkedUIElements))]
+                fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.controls) {
+                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityHelp))]
+                fn accessibility_help(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                        // SAFETY: NSTextFieldCell's own help.
+                        None => unsafe { msg_send![super(self), accessibilityHelp] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityEnabled))]
+                fn is_accessibility_enabled(&self) -> bool {
+                    match cell_editor_field(self) {
+                        Some(field) => !field.disabled,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityAttributeNames))]
+                fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+                    // SAFETY: NSTextFieldCell's own attributes.
+                    let names: Retained<NSArray> =
+                        unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                    with_invalid(names, cell_editor_field(self).is_some_and(|f| f.invalid))
+                }
+
+                #[unsafe(method_id(accessibilityAttributeValue:))]
+                fn accessibility_attribute_value(
+                    &self,
+                    attribute: &NSString,
+                ) -> Option<Retained<AnyObject>> {
+                    match cell_editor_field(self) {
+                        Some(field) if is_invalid_attribute(attribute) => {
+                            Some(invalid_value(field.invalid))
+                        }
+                        // SAFETY: NSTextFieldCell's own answer.
+                        _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+                    }
                 }
 
                 #[unsafe(method_id(accessibilityActionNames))]
@@ -2603,6 +2811,10 @@ impl InputState {
         self.applying.set(true);
         self.clear_undo(&editor);
         editor.set_text(text);
+        // A new string loses the attributes its editor drew with.
+        let spacing = self.config.borrow().style.letter_spacing;
+        let color = self.text_color();
+        editor.apply_spacing(spacing, &color);
         if let Some(caret) = caret {
             let len = utf16_len(text) as u32;
             let caret = if caret >= old_len {
@@ -2705,6 +2917,10 @@ impl InputState {
             NSDictionary::from_slices(&[key], &[AsRef::<AnyObject>::as_ref(&*selection)]);
         // SAFETY: valid text attributes.
         unsafe { view.setSelectedTextAttributes(&attributes) };
+        // SAFETY: the field editor's own text storage (an assign property),
+        // used only during this call.
+        let storage = unsafe { view.textStorage() };
+        apply_kern(&view, storage.as_deref(), config.style.letter_spacing);
         Some(view)
     }
 
@@ -3204,7 +3420,14 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                 editor.setFont(Some(&font));
                 editor.setTextColor(Some(&color));
                 editor.setAlignment(align);
+                if let Some(view) = editor.downcast_ref::<NSTextView>() {
+                    // SAFETY: the field editor's own text storage (an assign
+                    // property), used only during this call.
+                    let storage = unsafe { view.textStorage() };
+                    apply_kern(view, storage.as_deref(), config.style.letter_spacing);
+                }
             }
+            apply_field_text(field, &color, config.style.letter_spacing);
         }
         Editor::Area {
             scroller,
@@ -3246,14 +3469,22 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                 correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
             );
             apply_paragraph(text, storage, &style);
+            apply_kern(text, Some(storage), config.style.letter_spacing);
             // The space above the first line and below the last.
             text.setTextContainerInset(CGSize::new(0.0, line.inset));
             let label = &input.placeholder;
+            let placeholder_color = placeholder_color(config);
             label.setFont(Some(&font));
-            label.setTextColor(Some(&placeholder_color(config)));
+            label.setTextColor(Some(&placeholder_color));
             label.setAlignment(align);
             label.setBaseWritingDirection(direction);
-            label.setStringValue(&NSString::from_str(&config.placeholder));
+            let hint = attributed_text(
+                &NSString::from_str(&config.placeholder),
+                &font,
+                &placeholder_color,
+                config.style.letter_spacing,
+            );
+            label.setAttributedStringValue(&hint);
         }
     }
     *input.config.borrow_mut() = config.clone();
@@ -3447,6 +3678,77 @@ fn paragraph(
     style
 }
 
+/// The kern attribute of `spacing`, or `None` for the font's own kerning. A
+/// zero kern would turn kerning off, so a reset removes the attribute.
+fn kern(spacing: Points) -> Option<Retained<NSNumber>> {
+    (spacing.0 != 0.0).then(|| NSNumber::new_f64(spacing.0 as f64))
+}
+
+/// Applies the input's letter spacing to a text view's typing attributes and,
+/// when given, its existing text (`apply_storage_kern`). Like the paragraph
+/// style, `setFont:` alone does not kern what is typed into a field editor or
+/// text view.
+fn apply_kern(text: &NSTextView, storage: Option<&NSTextStorage>, spacing: Points) {
+    let value = kern(spacing);
+    // SAFETY: `NSKernAttributeName` is an immutable AppKit attribute key.
+    let current = text
+        .typingAttributes()
+        .objectForKey(unsafe { NSKernAttributeName })
+        .and_then(|value| {
+            // SAFETY: the attribute is an NSNumber when it is ours.
+            value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
+        });
+    if current != value.as_ref().map(|value| value.doubleValue()) {
+        let typing = NSMutableDictionary::dictionaryWithDictionary(&text.typingAttributes());
+        // SAFETY: `NSKernAttributeName` is an immutable AppKit attribute key
+        // taking an `NSNumber`; the dictionary stays valid typing attributes
+        // for the text view.
+        unsafe {
+            match &value {
+                Some(value) => typing.insert(NSKernAttributeName, value),
+                None => typing.removeObjectForKey(NSKernAttributeName),
+            }
+            text.setTypingAttributes(&typing);
+        }
+    }
+    if let Some(storage) = storage {
+        apply_storage_kern(storage, NSRange::new(0, storage.length()), spacing);
+    }
+}
+
+fn apply_storage_kern(storage: &NSTextStorage, range: NSRange, spacing: Points) {
+    if range.length == 0 {
+        return;
+    }
+    let value = kern(spacing);
+    let mut effective = NSRange::new(0, 0);
+    // SAFETY: `range` is the whole storage or the edited range supplied by AppKit.
+    unsafe {
+        let current = storage.attribute_atIndex_longestEffectiveRange_inRange(
+            NSKernAttributeName,
+            range.location,
+            &mut effective,
+            range,
+        );
+        let current = current
+            .as_deref()
+            .and_then(|value| value.downcast_ref::<NSNumber>())
+            .map(NSNumber::doubleValue);
+        match value {
+            Some(value) => {
+                if effective != range || current != Some(value.doubleValue()) {
+                    storage.addAttribute_value_range(NSKernAttributeName, &value, range);
+                }
+            }
+            None => {
+                if current.is_some() {
+                    storage.removeAttribute_range(NSKernAttributeName, range);
+                }
+            }
+        }
+    }
+}
+
 /// Applies `style` to a multiline text view's defaults, typing attributes and
 /// existing storage. `setDefaultParagraphStyle:` updates neither
 /// `typingAttributes` nor characters already in the storage, so typing into an
@@ -3487,6 +3789,64 @@ fn apply_storage_paragraph(storage: &NSTextStorage, range: NSRange, style: &NSPa
     }
 }
 
+/// AppKit text attributes of `font` and `color`, with the tracking of
+/// `spacing` when it is not zero.
+fn text_attributes(
+    font: &NSFont,
+    color: &NSColor,
+    spacing: Points,
+) -> Retained<NSMutableDictionary<NSAttributedStringKey, AnyObject>> {
+    let attributes = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
+    // SAFETY: immutable AppKit attribute keys with values of their documented
+    // types (NSFont, NSColor, NSNumber).
+    unsafe {
+        attributes.insert(NSFontAttributeName, font);
+        attributes.insert(NSForegroundColorAttributeName, color);
+        if let Some(kern) = kern(spacing) {
+            attributes.insert(NSKernAttributeName, &kern);
+        }
+    }
+    attributes
+}
+
+/// `string` drawn with `font`, `color` and `spacing`.
+fn attributed_text(
+    string: &NSString,
+    font: &NSFont,
+    color: &NSColor,
+    spacing: Points,
+) -> Retained<NSAttributedString> {
+    let attributes = text_attributes(font, color, spacing);
+    // SAFETY: a string and a dictionary of valid AppKit text attributes.
+    unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            string,
+            Some(&attributes),
+        )
+    }
+}
+
+/// A single-line field's text with its letter spacing and `color`: AppKit
+/// draws an attributed value with the attributes given, so they carry the
+/// font and color too. While the field is edited, its field editor is styled
+/// instead ([`apply_kern`]).
+fn apply_field_text(field: &NSTextField, color: &NSColor, spacing: Points) {
+    if field.currentEditor().is_some() {
+        return;
+    }
+    let Some(font) = field.font() else {
+        return;
+    };
+    let text = attributed_text(&field.stringValue(), &font, color, spacing);
+    if !field
+        .attributedStringValue()
+        .isEqualToAttributedString(&text)
+    {
+        field.setAttributedStringValue(&text);
+    }
+}
+
 /// The placeholder's color: the config's, else the text color at half its
 /// opacity.
 fn placeholder_color(config: &InputConfig) -> Retained<NSColor> {
@@ -3506,17 +3866,15 @@ fn placeholder(
     // placeholder's baseline, away from the text and caret.
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setAlignment(align);
-    // SAFETY: immutable AppKit attribute keys with values of their
-    // documented types (NSFont, NSColor, NSParagraphStyle).
-    let keys = unsafe {
-        [
-            NSFontAttributeName,
-            NSForegroundColorAttributeName,
-            NSParagraphStyleAttributeName,
-        ]
-    };
-    let values: [&AnyObject; 3] = [font.as_ref(), color.as_ref(), paragraph.as_ref()];
-    let attributes = NSDictionary::from_slices(&keys, &values);
+    // The field's cell clips its placeholder (`new_editor`); the focused
+    // field editor lays it out with this style, whose default word
+    // wrapping would push an overflowing word onto a hidden second line,
+    // so the placeholder would change on every focus change.
+    paragraph.setLineBreakMode(NSLineBreakMode::ByClipping);
+    let attributes = text_attributes(font, &color, config.style.letter_spacing);
+    // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit
+    // attribute key taking an `NSParagraphStyle`.
+    unsafe { attributes.insert(NSParagraphStyleAttributeName, &paragraph) };
     // SAFETY: a string and a dictionary of valid attributes.
     unsafe {
         NSAttributedString::initWithString_attributes(
@@ -4132,18 +4490,21 @@ pub(crate) fn current_text(view: &NshView) -> Option<String> {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`;
-/// during a composition it waits for the composition to end.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// during a composition it waits for the composition to end. True when it
+/// is dropped as stale now: a selection JS set with it is stale too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
     let editor = input.editor.borrow().clone();
     if input.composition.borrow().is_some() || editor.marked_text().is_some() {
         *input.pending_value.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     *input.pending_value.borrow_mut() = None;
+    let stale = count < input.count.get();
     input.apply_value(text, count);
+    stale
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -4161,8 +4522,12 @@ pub(crate) fn animated(view: &NshView) {
     match &*input.editor.borrow() {
         Editor::Line { field, .. } => {
             field.setTextColor(Some(&color));
-            if let Some(editor) = field.currentEditor() {
-                editor.setTextColor(Some(&color));
+            match field.currentEditor() {
+                Some(editor) => editor.setTextColor(Some(&color)),
+                None => {
+                    let spacing = input.config.borrow().style.letter_spacing;
+                    apply_field_text(field, &color, spacing);
+                }
             }
         }
         Editor::Area { view, .. } => view.setTextColor(Some(&color)),
@@ -4264,7 +4629,7 @@ fn commit_marked(view: &NSTextView) {
 
 /// Ends editing and gives the keyboard focus to the root `window` shows.
 /// The window takes it first: the root refuses it while a field edits
-/// during a click (a click elsewhere leaves the focus in the field).
+/// during a click (`input::down` decides where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     window.makeFirstResponder(None);
     window.makeFirstResponder(Some(crate::input::root_in(surface, window).ns()));
@@ -4461,10 +4826,94 @@ mod tests {
                 .downcast::<objc2_app_kit::NSParagraphStyle>()
                 .unwrap();
                 assert_eq!(style.alignment(), align);
+                assert_eq!(style.lineBreakMode(), NSLineBreakMode::ByClipping);
                 assert_eq!(style.minimumLineHeight(), 0.0);
                 assert_eq!(style.maximumLineHeight(), 0.0);
             }
         }
+    }
+
+    #[test]
+    fn single_line_placeholder_carries_letter_spacing() {
+        let font = objc2_app_kit::NSFont::systemFontOfSize(16.0);
+        let kern_at = |text: &NSAttributedString, index: usize| {
+            // SAFETY: the index is in the nonempty attributed string; no
+            // effective range is requested.
+            unsafe {
+                text.attribute_atIndex_effectiveRange(
+                    NSKernAttributeName,
+                    index,
+                    std::ptr::null_mut(),
+                )
+            }
+            .and_then(|value| {
+                // SAFETY: the attribute is an NSNumber when it is ours.
+                value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
+            })
+        };
+        for (spacing, expected) in [(Points(2.5), Some(2.5)), (Points::ZERO, None)] {
+            let mut config = InputConfig::default();
+            config.placeholder.push_str("Placeholder");
+            config.style.letter_spacing = spacing;
+            let text = placeholder(&config, &font, NSTextAlignment::Left);
+            assert_eq!(kern_at(&text, 0), expected, "{spacing:?}");
+            assert_eq!(kern_at(&text, 10), expected, "{spacing:?}");
+        }
+    }
+
+    #[test]
+    fn letter_spacing_reaches_existing_text_and_zero_removes_it() {
+        let storage = NSTextStorage::new();
+        storage.replaceCharactersInRange_withString(NSRange::new(0, 0), &NSString::from_str("abc"));
+        let all = NSRange::new(0, storage.length());
+        let kern_at = |index: usize| {
+            // SAFETY: the index is in the storage; no effective range is
+            // requested.
+            unsafe {
+                storage.attribute_atIndex_longestEffectiveRange_inRange(
+                    NSKernAttributeName,
+                    index,
+                    std::ptr::null_mut(),
+                    all,
+                )
+            }
+            .and_then(|value| {
+                // SAFETY: the attribute is an NSNumber when it is ours.
+                value.downcast_ref::<NSNumber>().map(NSNumber::doubleValue)
+            })
+        };
+        assert_eq!(kern_at(0), None);
+        apply_storage_kern(&storage, all, Points(2.5));
+        assert_eq!(kern_at(0), Some(2.5));
+        assert_eq!(kern_at(2), Some(2.5));
+        // A reset removes the attribute rather than drawing zero kerning.
+        apply_storage_kern(&storage, all, Points::ZERO);
+        assert_eq!(kern_at(0), None);
+        assert_eq!(kern_at(2), None);
+    }
+
+    #[test]
+    fn matching_letter_spacing_across_other_attributes_does_not_edit_storage() {
+        let storage = NSTextStorage::new();
+        storage.replaceCharactersInRange_withString(NSRange::new(0, 0), &NSString::from_str("abc"));
+        let all = NSRange::new(0, storage.length());
+        apply_storage_kern(&storage, all, Points(2.5));
+        // SAFETY: a foreground color on the middle character of "abc".
+        unsafe {
+            storage.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                &NSColor::redColor(),
+                NSRange::new(1, 1),
+            );
+        }
+        storage.beginEditing();
+        apply_storage_kern(&storage, all, Points(2.5));
+        let edits = storage.editedMask();
+        storage.endEditing();
+        assert!(
+            edits.is_empty(),
+            "unchanged letter spacing was rewritten: {edits:?}"
+        );
     }
 
     #[test]

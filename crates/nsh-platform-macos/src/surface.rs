@@ -42,7 +42,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender};
@@ -1405,19 +1405,21 @@ impl Surface {
         if self.applying.get() {
             return;
         }
-        self.last_tick.set(objc2_quartz_core::CACurrentMediaTime());
+        let clock = objc2_quartz_core::CACurrentMediaTime();
+        self.last_tick.set(clock);
         let Some(monitor) = self.perf.borrow().clone() else {
             return quiet(|| self.tick(now, drawn));
         };
         let start = Instant::now();
         let dirty = self.wants_frames();
         quiet(|| self.tick(now, drawn));
-        let cost = start.elapsed();
+        let ticked = Instant::now();
+        let cost = ticked.duration_since(start);
         monitor.record_work(cost, dirty);
         crate::fps::ticked(cost);
         monitor.vsync(
-            Instant::now(),
-            std::time::Duration::from_secs_f64(period.max(0.0)),
+            vsync_at(start, clock, now, drawn, ticked),
+            Duration::from_secs_f64(period.max(0.0)),
         );
     }
 
@@ -1458,7 +1460,7 @@ impl Surface {
         // only a move can show a view put off. A transform counts only
         // when its subtree has deferred drawing or placement, so an
         // endless animation elsewhere does not force a pass every frame.
-        if applied || crate::sight::moves() != self.revisited.get() {
+        if applied || self.needs_revisit() {
             self.revisit();
         }
         // A pad hosted above its input's transforms takes the place those
@@ -1504,6 +1506,22 @@ impl Surface {
         }
         if !on {
             self.revisit();
+        }
+    }
+
+    /// Whether something that can show a deferred view moved since the last
+    /// revisit pass, or a view was queued while a batch held the mounter.
+    pub(crate) fn needs_revisit(&self) -> bool {
+        crate::sight::moves() != self.revisited.get() || !self.resized.borrow().is_empty()
+    }
+
+    /// Runs [`Self::revisit`] inside [`quiet`] only when
+    /// [`Self::needs_revisit`] holds, so input events that queue work for the
+    /// next display-link tick (such as resampled trackpad scrolls) do not force
+    /// a redundant pass.
+    pub(crate) fn revisit_if_moved(&self) {
+        if self.needs_revisit() {
+            quiet(|| self.revisit());
         }
     }
 
@@ -1623,9 +1641,63 @@ fn keeper_runs_frame(at: f64, scheduled: f64, last_tick: f64) -> bool {
     last_tick < at || last_tick <= scheduled
 }
 
+/// When the performance monitor counts a frame's refresh
+/// ([`nsh_engine::perf::PerfMonitor::vsync`]): a display link frame at the
+/// link's timestamp `now` (`CACurrentMediaTime`'s clock), as an `Instant`
+/// from `entry` and `clock`, read together when the frame began; so the
+/// gaps between frames are whole refreshes, a skipped one a gap of two,
+/// however long each frame's tick took. A frame a deadline ran without
+/// the link keeps the time its tick ended (`ticked`).
+fn vsync_at(entry: Instant, clock: f64, now: f64, drawn: bool, ticked: Instant) -> Instant {
+    if !drawn {
+        return ticked;
+    }
+    let since = clock - now;
+    let at = if since >= 0.0 {
+        entry.checked_sub(Duration::from_secs_f64(since))
+    } else {
+        entry.checked_add(Duration::from_secs_f64(-since))
+    };
+    at.unwrap_or(entry)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{frame_rate_range, keeper_runs_frame, keeper_wait};
+    use std::time::{Duration, Instant};
+
+    use nsh_engine::perf::PerfMonitor;
+
+    use super::{frame_rate_range, keeper_runs_frame, keeper_wait, vsync_at};
+
+    #[test]
+    fn vsync_gaps_follow_display_timestamps() {
+        // The display link fires for refreshes exactly 1/120 s apart, a
+        // little after each (0-1 ms), and the frames' ticks cost 0-3 ms:
+        // the gaps are the refreshes', whatever the ticks cost.
+        let monitor = PerfMonitor::new();
+        let period = 1.0 / 120.0;
+        let origin = Instant::now();
+        let clock_origin = 1000.0;
+        let instant = |clock: f64| origin + Duration::from_secs_f64(clock - clock_origin);
+        for i in 0..200u32 {
+            let now = clock_origin + f64::from(i) * period;
+            let clock = now + f64::from(i % 7) * 0.000_15;
+            let cost = Duration::from_micros(u64::from(i * 1103 % 3000));
+            let entry = instant(clock);
+            monitor.record_work(cost, true);
+            let at = vsync_at(entry, clock, now, true, entry + cost);
+            monitor.vsync(at, Duration::from_secs_f64(period));
+        }
+        let snapshot = monitor.snapshot();
+        let p95 = snapshot.frame_interval.p95.as_secs_f64() * 1000.0;
+        assert!((p95 - 8.33).abs() <= 0.05, "gap p95 {p95:.3} ms");
+        assert_eq!(snapshot.dropped, 0.0);
+        // A frame the link gave without a refresh (a deadline's) is timed
+        // when it ran.
+        let entry = instant(2000.0);
+        let ticked = entry + Duration::from_millis(2);
+        assert_eq!(vsync_at(entry, 2000.0, 2000.0, false, ticked), ticked);
+    }
 
     #[test]
     fn a_deadline_left_in_the_past_does_not_spin_its_timer() {

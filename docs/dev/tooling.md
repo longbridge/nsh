@@ -386,6 +386,9 @@ views that report it:
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
   in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+- `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
+  `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
@@ -595,8 +598,8 @@ Only the engine of a test file serves it: an app's bundle cannot import it (the 
   bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters (around the first difference when two values are
   shown) so a long value cannot flood the message.
 
-`crates/nsh-cli/src/test.rs` finds the test files (a directory's, outside hidden directories, `node_modules` and
-`target`), prints a line per test (a failure with its message, its frames in the test file and the texts on screen,
+`crates/nsh-cli/src/test.rs` finds the test files (a directory's, outside hidden directories, `node_modules`,
+`target` and what Git ignores, through the `ignore` crate), prints a line per test (a failure with its message, its frames in the test file and the texts on screen,
 bounded to `nsh_testing::SCREEN_TEXT_LIMIT` characters of rendered output with the rest counted; `-v` shows the
 terminal's all, the JUnit report is always cut),
 writes a JUnit XML report with `--junit` (`Tally::junit`) and fails when any test failed. Given a directory of an
@@ -710,8 +713,8 @@ development session the engine keeps its content culling (`Model::engine_started
 setup). So the steps see the views the app made, and a row far down a long list is found after a `scroll`. A model
 in a development session sees reloads: `Model::engine_started` gives a restarted engine a fresh `Screen` that keeps
 the viewport and system bar (`Screen::restarted`). It keeps the latest 64 errors for the next step (`KEPT_ERRORS`),
-since no step may look for hours. The macOS (AppKit) and GPUI hosts take attached steps. The others say
-`attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
+since no step may look for hours. The macOS (AppKit), Linux (GTK), Windows and GPUI hosts take attached steps. The others
+say `attach: false` and are listed as taking none; the web page's hello has no `attach`. The cost is the model's: each
 batch applied to a `Screen` once more on the main thread, in development hosts only.
 
 The host's side is `nsh_testing::agent` (feature `agent`: no QuickJS, no network; the dev hosts link it). Its
@@ -761,7 +764,9 @@ without moving a view, and a touch then only catches the stretch) nor a window o
 AppKit gives a window that is not visible no mouse events, so a press sent before it shows would be lost; on Linux it
 stays hidden until the commit after the one that opened it is mounted, 150 ms at most, and its views have no place on
 screen to act on until then). `Native`'s calls do their work
-on the platform's main thread and return when the input is posted. Screenshots come back as base64 bytes: PNG
+on the platform's main thread and return when the input is posted. A screenshot (`TestStep::Screenshot`,
+`WindowScreenshot`) first settles as an action step does (`Agent::settled_unless_still`), so it shows the end of a
+finite transition rather than its first frames. Screenshots come back as base64 bytes: PNG
 on graphical targets, versioned UTF-8 Cell JSON on `tui`. The test's side saves them, as the host may run on another machine. `app.window(id)`'s steps (`TestStep::WindowState`, `PressWindowClose`, `WindowScreenshot`) name a window of the app by its id; the agent finds its root node in the model (`Scene::window_root`) and asks the platform (`Native::window_state`, `press_window_close`, `window_screenshot`), and `Native::target_window` names the window each step on a view acts in. Their defaults name the first app window (or no window), so a platform starts with the app's declared windows and adds `Window.open`'s. `open`'s manual clock reaches the host in the
 test's setup (`TestEnvironment::clock`, its start in Unix milliseconds): `Model::set_up_engine` starts the engine on
 `Clock::manual(start).with_frames()`, and the host hands the started engine back (`Model::engine_started`). The
@@ -1188,13 +1193,22 @@ binaries, cleaning old versions, per-target support checks and an OTA check of t
 
 `crates/nsh-cli/src/module_meta.rs`. A crate the app links (an nshm, the app's own crate or anything they depend on)
 may declare what the packaged app needs, for itself or per feature: `Info.plist` keys, their translations and
-entitlements on iOS and macOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
+entitlements on iOS and macOS, linker arguments on iOS, permissions, queries and components on Android. The CLI reads them from the app's dependency graph with the features
 Cargo turns on (for each architecture of a macOS package, in one `cargo metadata` run with `--filter-platform` once per
 triple) and adds them to iOS, macOS and Android packages; `nsh run`'s development hosts get the iOS `Info.plist`
-keys and the Android entries, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
+keys, the Android entries and the linker arguments, not the entitlements. The app's `nsh.json` wins and settles what two crates disagree on
 (checked per target platform: an iOS clash never stops a macOS or Android package, nor does a macOS clash stop an iOS or
 Android one); keys NSH sets itself stay NSH's. Android permissions are checked and spelled out as `nsh.json`'s are. Keys
 this CLI does not know are reported and left out, so the format can grow.
+
+Linker arguments (`ios.linkerArgs`) are one per array entry and reach the link of the app's iOS binary
+through the `build.rs` of the generated package that links it (`RustApp::build_with` writes it again
+before each build): each one a `cargo:rustc-link-arg-bins` line. Nothing else in the dependency graph
+takes a new fingerprint, and the app's own `build.rustflags` stay as they are. A crate cannot write
+them itself: Cargo passes a dependency's `rustc-link-arg` to that package's own targets, not to the
+binary that links it. The declarations are read once per workspace and set of triples, and again when
+a development session restarts (`module_meta::clear_cache`); a failed reading fails the build rather
+than linking without what a crate needs.
 
 ## Finding the runtimes
 
@@ -1309,8 +1323,10 @@ How users get it (`website/docs/installation.md`):
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
 - Homebrew: publishing a stable release runs `.github/workflows/packages.yml`, which fills in
   `.github/packages/nsh.rb` with the archives' checksums and pushes it to `longbridge/homebrew-tap` as
-  `Formula/nsh.rb`. It validates the tag and checksum sidecars, downloads and verifies both archives, then installs
-  and tests the formula on Apple silicon before updating the tap. The formula supports Apple-silicon macOS and
+  `Formula/nsh.rb`. It validates the tag and checksum sidecars (`.github/packages/formula.sh`), downloads and
+  verifies both archives, then installs and tests the formula on x86_64 Linux before updating the tap, in one job
+  that does not wait for the Apple-silicon install check running alongside it: every job queues behind pull request
+  CI for GitHub's runners, and waiting for two in turn left the tap up to two hours behind the release. The formula supports Apple-silicon macOS and
   x86_64 Linux, keeps the whole distribution in `libexec` (components are added there when needed), and tests a
   release build and `nsh component list` through the installed symlink.
   Pull requests and pushes to `main` that change the package files run these checks without writing to the tap.
@@ -1370,7 +1386,9 @@ the update, a rejected push can be retried with a fresh run. Use a new dispatch 
 old release: rerunning an old failed run keeps that run's original workflow revision.
 
 For local generator regression checks, run `python3 -m unittest discover -s .github/packages -v`. The `Packages` PR
-check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test.
+check additionally runs Homebrew style, strict audit, installation and the formula's CLI/web-runtime smoke test on
+Apple silicon, and installs and tests it on x86_64 Linux. If the Apple-silicon check fails after a release, the tap
+already has the new formula: fix it, then dispatch **Packages** again.
 
 ## Entries and `cargo run`
 

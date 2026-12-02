@@ -24,7 +24,6 @@ use nsh_core::{
     picker::{FilePickRequest, PickFormat, PickRequest, PickedFile},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::picker::prepare_image;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::{Allocated, Retained},
@@ -452,4 +451,13 @@ fn read_results(
             msg_send![&provider, loadFileRepresentationForTypeIdentifier: &*image, completionHandler: &*handler]
         };
     }
+}
+
+/// `bytes`, an image file named `name`, prepared as `request` says: kept,
+/// or decoded with its orientation applied, scaled down and encoded again,
+/// as `Picker.pickImages` prepares the photos picked (modules preparing
+/// images of their own, a photo taken, call it too). `None` when it is no
+/// image ImageIO reads. Runs on any thread.
+pub fn prepare_image(bytes: Vec<u8>, name: &str, request: &PickRequest) -> Option<PickedFile> {
+    nsh_platform_apple::picked_image::prepare(bytes, name, request)
 }

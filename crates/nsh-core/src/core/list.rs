@@ -198,7 +198,7 @@ pub(super) struct Blocks {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum PendingScroll {
     By(f32),
-    To(f32),
+    To { offset: f32, animated: bool },
 }
 
 /// Where the platform's reported `offset` ends up once the `pending`
@@ -208,7 +208,26 @@ pub(super) fn replay(offset: f32, pending: &[(u32, PendingScroll)]) -> f32 {
     for &(_, scroll) in pending {
         match scroll {
             PendingScroll::By(d) => at += d,
-            PendingScroll::To(t) => at = t,
+            PendingScroll::To { offset: to, .. } => at = to,
+        }
+    }
+    at
+}
+
+/// Where the platform's reported `offset` shows the content once the
+/// instant `pending` scrolls are applied with the batch. An animated
+/// `ScrollTo` not applied yet has not moved the content: its movement is
+/// the offsets the platform reports while it runs.
+pub(super) fn replay_shown(offset: f32, pending: &[(u32, PendingScroll)]) -> f32 {
+    let mut at = offset;
+    for &(_, scroll) in pending {
+        match scroll {
+            PendingScroll::By(d) => at += d,
+            PendingScroll::To {
+                offset: to,
+                animated: false,
+            } => at = to,
+            PendingScroll::To { animated: true, .. } => {}
         }
     }
     at
@@ -308,13 +327,16 @@ pub(super) enum Follow {
 }
 
 /// How far a reported offset may be from a pinned one and still count as
-/// the same (platforms round offsets to pixels).
-const PIN_SLACK: f32 = 1.0;
+/// the same (platforms round offsets to pixels: the offset a scroll starts
+/// from and the one reported after it, a pixel each).
+const PIN_SLACK: f32 = 2.0;
 
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
-/// from `start` it moves with the scroll offset, as far as `end` (by
-/// `clamp(offset - start, 0, end - start)` from where the cell is laid out;
-/// without a sticky offset, `start` is that position).
+/// from `start` it moves with the scroll offset, as far as `end`. From where
+/// the cell is laid out it moves `offset - start`, clamped between 0 and
+/// `end - start`; a `bottom` / `right` inset's range runs backwards, so it
+/// is clamped between `end - start` and 0. Without a sticky offset, `start`
+/// is that position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct StickyRange {
     pub(super) cell: u32,
@@ -386,8 +408,12 @@ pub(super) struct ListState {
     pub(super) revealing: bool,
     /// `loadMoreAtStartThreshold`, in viewports.
     pub(super) start_threshold: f32,
-    /// Main-axis scroll offset reported by the platform (content
-    /// coordinates).
+    /// Main-axis offset the list's window is at, in content coordinates:
+    /// the platform's reports, the jumps the core sent at once, and the
+    /// targets its pending scrolls replay over reports that predate them.
+    /// During an animated scroll this can be where the animation goes
+    /// before the platform gets there; what the content shows meanwhile is
+    /// `Core::content_offset`'s.
     pub(super) offset: f32,
     /// Main-axis size of the list viewport (from layout).
     pub(super) viewport: f32,
@@ -963,14 +989,20 @@ impl ListState {
     /// down is still above it. An inverted list's `content_len` already
     /// holds what this layout changed (a page spliced at its end, rows
     /// measured above the viewport) before `anchor_end` moves the offset to
-    /// match, so it counts from the end it last anchored to.
+    /// match, so it counts from the end it last anchored to. Content that
+    /// shrank under the offset ends the viewport at its new end, where the
+    /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
             self.anchored_end - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
-        } else {
+        } else if self.parent {
             self.natural_offset() + self.measured_scroll
+        } else {
+            // Past the end the content now has (it shrank under the
+            // offset), the scroll view clamps: the viewport starts there.
+            (self.offset + self.measured_scroll).min(self.own_end()) - self.leading()
         }
     }
 
@@ -986,9 +1018,10 @@ impl ListState {
     }
 
     /// Records a `ScrollTo` sent to the platform.
-    pub(super) fn issue_scroll_to(&mut self, offset: f32) {
+    pub(super) fn issue_scroll_to(&mut self, offset: f32, animated: bool) {
         self.issued += 1;
-        self.pending.push((self.issued, PendingScroll::To(offset)));
+        self.pending
+            .push((self.issued, PendingScroll::To { offset, animated }));
     }
 
     /// The platform reports its offset after applying `applied` of the
@@ -1000,6 +1033,12 @@ impl ListState {
         self.moved_to(at, self.pending.is_empty());
     }
 
+    /// Where `reported`, the platform's last reported offset, shows the
+    /// content once the instant scrolls it does not count yet are applied.
+    pub(super) fn shown_offset(&self, reported: f32) -> f32 {
+        replay_shown(reported, &self.pending)
+    }
+
     /// No scroll the core issued is waiting for the platform.
     pub(super) fn settled(&self) -> bool {
         self.pending.is_empty()
@@ -1009,6 +1048,19 @@ impl ListState {
     /// applied, so a pinned target the list is away from was left by the
     /// user.
     fn moved_to(&mut self, at: f32, settled: bool) {
+        // Within a platform's rounding of where the core put the list, the
+        // core's own offset stands. Taking the rounded one instead leaves
+        // the list a fraction short of where it went after each scroll,
+        // and a few of those add up past the slack: a list following its
+        // end then takes itself for scrolled up and stops following.
+        // A native bounce's overshoot past either end is the platform's.
+        let range = 0.0..=(self.content_len() - self.viewport).max(0.0);
+        let within = range.contains(&at) && range.contains(&self.offset);
+        let at = if within && (at - self.offset).abs() <= PIN_SLACK {
+            self.offset
+        } else {
+            at
+        };
         if at != self.offset {
             let step = at - self.offset;
             let step = if self.inverted { -step } else { step };
@@ -2462,6 +2514,26 @@ mod tests {
         }
     }
 
+    /// Content that shrank under the offset (a footer giving way to a new
+    /// row) ends the viewport where the scroll view clamps it: a new row
+    /// below that end is not above the viewport and does not anchor
+    /// (#3925).
+    #[test]
+    fn row_below_the_end_of_shrunk_content_does_not_anchor() {
+        let mut l = list(1, 50.0, 145.0);
+        l.add_slot_cell(CellSlot::Footer, 8);
+        l.measured_extra(ExtraKind::Footer, 235.0);
+        assert_eq!(l.measured(0, 60.0), 0.0);
+        l.offset = 150.0;
+        l.set_count(2);
+        // The footer shrinks, then the new row is measured: the content
+        // ends at 60 + 129 + 40 = 229, so the list can reach 84, above
+        // the new row's start.
+        assert_eq!(l.measured_extra(ExtraKind::Footer, 40.0), 0.0);
+        assert_eq!(l.measured(1, 129.0), 0.0);
+        assert_eq!(l.blocks().total, 229.0);
+    }
+
     #[test]
     fn measurements_shift_offsets_and_anchor_above_viewport() {
         let mut l = list(100, 50.0, 400.0);
@@ -3119,6 +3191,34 @@ mod tests {
     }
 
     #[test]
+    fn a_bottom_aligned_list_follows_its_end_through_rounded_offsets() {
+        // A terminal's rows at a fractional height, the browser reporting
+        // whole pixels: each report a little short of where the core put
+        // the list must not read as the user scrolling up.
+        let mut l = list(100, 18.0, 677.714);
+        l.set_alignment(ListAlignment::Bottom);
+        for i in 0..100 {
+            l.measured(i, 18.0);
+        }
+        l.anchor_end(0.0);
+        for step in 0..30 {
+            let at = l.count;
+            l.splice(at, 0, 3);
+            l.take_splice_anchor();
+            l.anchor_end(0.0);
+            for i in at..l.count {
+                l.measured(i, 18.381);
+            }
+            let scroll = l.anchor_end(0.0);
+            assert!(scroll > 0.0, "step {step} follows the end");
+            assert_eq!(l.offset, l.content_len() - l.viewport);
+            // Rounded twice over (where the scroll started and where it
+            // landed): a pixel and a half short.
+            l.reported(l.offset - 1.4, 0);
+        }
+    }
+
+    #[test]
     fn stale_offset_reports_keep_pending_scrolls() {
         let mut l = list(100, 50.0, 400.0);
         l.offset = 500.0;
@@ -3126,11 +3226,11 @@ mod tests {
         // Reported before the platform applied the shift.
         l.reported(500.0, 0);
         assert_eq!(l.offset, 530.0);
-        l.issue_scroll_to(1000.0);
+        l.issue_scroll_to(1000.0, false);
         l.reported(531.0, 1);
         assert_eq!(l.offset, 1000.0);
-        l.reported(1002.0, 2);
-        assert_eq!(l.offset, 1002.0);
+        l.reported(1003.0, 2);
+        assert_eq!(l.offset, 1003.0);
         assert!(l.pending.is_empty());
     }
 
@@ -3575,10 +3675,35 @@ mod tests {
     }
 
     #[test]
+    fn shown_offsets_replay_only_instant_pending_scrolls_in_order() {
+        let pending = vec![
+            (1, PendingScroll::By(20.0)),
+            (
+                2,
+                PendingScroll::To {
+                    offset: 700.0,
+                    animated: false,
+                },
+            ),
+            (3, PendingScroll::By(5.0)),
+            (
+                4,
+                PendingScroll::To {
+                    offset: 900.0,
+                    animated: true,
+                },
+            ),
+            (5, PendingScroll::By(30.0)),
+        ];
+        assert_eq!(replay(100.0, &pending), 930.0);
+        assert_eq!(replay_shown(100.0, &pending), 735.0);
+    }
+
+    #[test]
     fn an_animated_pin_ends_when_the_list_moves_away_from_it() {
         let mut l = list(100, 50.0, 400.0);
         l.pin(Some(PinTarget::End), 4600.0, true);
-        l.issue_scroll_to(4600.0);
+        l.issue_scroll_to(4600.0, true);
         l.reported(3000.0, 1);
         l.reported(3500.0, 1);
         // Rows above measured: the web moves only where the animation
@@ -3601,10 +3726,10 @@ mod tests {
         // An animated scroll to the end: retargeted when the end moves,
         // corrected once it landed.
         l.pin(Some(PinTarget::End), 4600.0, true);
-        l.issue_scroll_to(4600.0);
+        l.issue_scroll_to(4600.0, true);
         l.measured(99, 90.0);
         assert_eq!(l.follow_pin(0.0), Follow::To(4640.0));
-        l.issue_scroll_to(4640.0);
+        l.issue_scroll_to(4640.0, true);
         l.reported(3000.0, 2);
         assert!(l.pinned(), "in flight");
         l.reported(4640.0, 2);

@@ -15,9 +15,10 @@ demo: el-select
 选择框负责行为：值（应用持有的，或它自己保存的）、打开状态、键盘、输入跳转、搜索、分组、高亮的行以及屏幕阅读器听到的内容。外观由应用决定：应用为触发元素、弹出层、列表、行、分组标题和搜索框设置样式，或者自己绘制行。
 
 ```tsx tabs
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";
+import chevronDown from "./icons/chevron-down.svg"; // Lucide chevron-down
 
 const FRUITS = [
   { value: "apple", title: "苹果" },
@@ -43,7 +44,7 @@ function App() {
       trigger={
         <View class="h-9 w-48 flex-row items-center justify-between rounded-md border border-input px-3 hover:bg-accent active:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
           <Text class={fruit() ? "text-foreground" : "text-muted-foreground"}>{title() ?? "选择水果"}</Text>
-          <Text class="text-muted-foreground">▾</Text>
+          <Image src={chevronDown} class="size-4 tint-muted-foreground" />
         </View>
       }
     />
@@ -60,6 +61,9 @@ mount(() => (
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, select, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-down, in the crate's assets/icons.
+const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
 
 const FRUITS: [(&str, &str); 5] = [
     ("apple", "苹果"),
@@ -113,7 +117,11 @@ fn fruit_select() -> impl IntoElement {
                 .border_color(move || theme().input)
                 .hover(|s| s.bg(move || theme().accent))
                 .child(text(title))
-                .child(text("▾").text_color(move || theme().muted_foreground)),
+                .child(
+                    image(CHEVRON_DOWN)
+                        .size(px(16.0))
+                        .tint_color(move || theme().muted_foreground),
+                ),
         )
         .render_item(|item: &SelectEntry| {
             view()
@@ -289,6 +297,7 @@ const split = (title: string, q: string) => {
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有选中条目时显示清除按钮；按下会清空值（`onChange({ value: null })`）。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭：触发元素不接受按压和键盘焦点，并应用 `disabled:` 样式。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对它的称呼：这次选择是关于什么的。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），每次聚焦触发器时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 桌面：列表位于触发元素的哪一侧；只有另一侧放得下时放在另一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 桌面：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 桌面：触发元素与列表之间的间距。 |

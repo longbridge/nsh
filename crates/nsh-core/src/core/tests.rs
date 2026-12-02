@@ -18,6 +18,36 @@ struct FakeEngine {
     colors_at_draw: bool,
 }
 
+/// A text engine that records the options its text blocks ask for
+/// ([`crate::TextOptions`]).
+#[derive(Clone, Default)]
+struct IndentEngine {
+    indent: std::rc::Rc<std::cell::Cell<Option<Option<Points>>>>,
+}
+
+impl TextEngine for IndentEngine {
+    type Prepared = ();
+
+    fn prepare(&self, _: &AttributedText) {}
+
+    fn prepare_with(
+        &self,
+        _: &AttributedText,
+        _: &crate::AttachmentAlignments,
+        options: &crate::TextOptions,
+    ) {
+        self.indent.set(Some(options.indent));
+    }
+
+    fn measure(&self, _: &(), _: Option<Points>) -> Size<Points> {
+        size_pt(10.0, 20.0)
+    }
+
+    fn layout(&self, _: &(), _: Size<Points>) -> TextLayout {
+        TextLayout(std::sync::Arc::new(()))
+    }
+}
+
 /// [`FakeEngine`]'s layout: the characters laid out and where its
 /// attachments go.
 struct FakeLayout {
@@ -3204,6 +3234,176 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A scroll view 236 points long on its axis with 8 points of padding
+/// around one child `child` long, and `extra` ops after.
+fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
+    let (main, cross) = if horizontal {
+        ("width", "height")
+    } else {
+        ("height", "width")
+    };
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(
+            2,
+            &[
+                (main, StyleValue::Number(236.0)),
+                (cross, StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(8.0)),
+            ],
+        ),
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(horizontal),
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(
+            3,
+            &[
+                (main, StyleValue::Number(child)),
+                ("flexShrink", StyleValue::Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+    ];
+    ops.extend(extra);
+    apply(&mut c, ops);
+    c
+}
+
+fn scroll_content_size(batch: &MountBatch, id: NodeId) -> Option<Size<Points>> {
+    batch.items.iter().rev().find_map(|i| match i {
+        MountItem::ScrollContent { id: i, size } if *i == id => Some(*size),
+        _ => None,
+    })
+}
+
+/// A scroll view's content extent holds its padding once on each side:
+/// content that fits with its padding is as long as the view, so it does
+/// not scroll, and content past it scrolls to its end padding and no
+/// further.
+#[test]
+fn scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(false, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 236.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("height", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 516.0)));
+}
+
+/// So does a horizontal one's, along its width (its trailing padding the
+/// right one).
+#[test]
+fn horizontal_scroll_content_holds_its_trailing_padding_once() {
+    let mut c = padded_scroll(true, 220.0, Vec::new());
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// Right to left, a horizontal scroll view's trailing padding is its left
+/// one: each side's padding is still held once.
+#[test]
+fn right_to_left_scroll_content_holds_its_trailing_padding_once() {
+    // A style replaces the one before it: the view's size again, with
+    // uneven side padding.
+    let rtl = vec![style_op(
+        2,
+        &[
+            ("width", StyleValue::Number(236.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("direction", StyleValue::Str("rtl")),
+            ("paddingVertical", StyleValue::Number(8.0)),
+            ("paddingLeft", StyleValue::Number(12.0)),
+            ("paddingRight", StyleValue::Number(4.0)),
+        ],
+    )];
+    let mut c = padded_scroll(true, 220.0, rtl);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(236.0, 100.0)));
+
+    apply(
+        &mut c,
+        vec![style_op(3, &[("width", StyleValue::Number(500.0))])],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(516.0, 100.0)));
+}
+
+/// An absolutely positioned child reaches the extent with its own box,
+/// without the end padding that follows the content in flow, as in CSS: a
+/// child 50 points long 300 points into the padding box ends the content
+/// at 350.
+#[test]
+fn scroll_content_ends_at_an_absolute_child_without_padding() {
+    let absolute = vec![
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(
+            4,
+            &[
+                ("position", StyleValue::Str("absolute")),
+                ("top", StyleValue::Number(300.0)),
+                ("height", StyleValue::Number(50.0)),
+                ("width", StyleValue::Number(50.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+    ];
+    let mut c = padded_scroll(false, 20.0, absolute);
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 350.0)));
+}
+
+/// A scroll view with nothing in it is its padding: an empty content box
+/// between its leading and trailing padding, as a CSS scroll container's.
+#[test]
+fn an_empty_scroll_view_is_its_padding() {
+    let mut c = padded_scroll(
+        false,
+        20.0,
+        vec![Op::Remove {
+            parent: 2,
+            child: 3,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(scroll_content_size(&batch, 2), Some(size_pt(100.0, 16.0)));
+}
+
 /// `scrollsToTop` reaches the scroll view's mounted behavior (iOS sets
 /// `UIScrollView.scrollsToTop` from it): on by default, off when the app
 /// says so, and on again.
@@ -3766,6 +3966,18 @@ fn render_sized_binds(
         }
     }
     count
+}
+
+/// The node id of the cell list `id` has showing item `index`.
+fn cell_showing(c: &Core<FakeEngine>, id: NodeId, index: u32) -> NodeId {
+    let list = c.nodes[c.key(id).unwrap() as usize].list.as_ref().unwrap();
+    let slot = list
+        .slots
+        .iter()
+        .find(|slot| slot.index == Some(index))
+        .expect("the item is bound");
+    assert_ne!(slot.cell, u32::MAX, "the cell is made");
+    c.nodes[slot.cell as usize].id
 }
 
 #[test]
@@ -5132,6 +5344,300 @@ fn follow_end_animated_stops_when_the_user_scrolls_away() {
     c.set_scroll_offset(2, point(px(0.0), px(end - 200.0)), u32::MAX);
     c.commit();
     assert_eq!(last_row_resized(&mut c, last, 450.0), (vec![], vec![]));
+}
+
+/// A resize that moves the end of a list following it moves the rows on
+/// screen with the same commit. Measurement and anchored overlays read the
+/// coordinates of that commit, not the offset the platform had before the
+/// anchoring scroll it applies with the batch.
+#[test]
+fn measuring_a_list_row_follows_its_resize_anchor() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, 100.0 * 50.0 - 480.0, "at the end");
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    let before = c.measure(last).unwrap().page.y.0;
+
+    // An overlay anchored to the row reads the same coordinates.
+    add(&mut c, 900, Tag::Overlay, last, &[]);
+    add(
+        &mut c,
+        901,
+        Tag::View,
+        900,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(60.0)),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                900,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(last)),
+            ),
+            overlay_prop(
+                900,
+                crate::OverlayProp::Placement(crate::overlay::Placement::Top),
+            ),
+            overlay_prop(900, crate::OverlayProp::Offset(px(4.0))),
+        ],
+    );
+    let batch = c.commit().expect("the overlay");
+    let overlay_before = frame_of(&batch, 900).unwrap().origin.y.0;
+    assert_eq!(overlay_before, before - 60.0 - 4.0);
+
+    c.apply(Op::Command {
+        id: last,
+        command: Command::Measure { call: 7 },
+    })
+    .unwrap();
+    c.set_viewport(size_pt(320.0, 300.0));
+    let batch = c.commit().expect("the resize");
+    let scroll_by: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(scroll_by, 180.0, "the shorter viewport moves the end");
+    let frame_y = c.nodes[c.key(last).unwrap() as usize].frame.origin.y.0;
+    // The batch grows the scroll offset by 180 before the platform reports
+    // it: the row is 180 points higher in the coordinates the commit mounts.
+    assert_eq!(
+        c.measure(last).unwrap().page.y.0,
+        frame_y - (at + scroll_by)
+    );
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+    let answered = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 7 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("the measure answer");
+    assert_eq!(
+        answered["pagePosition"]["y"],
+        serde_json::json!(before - scroll_by),
+        "ref.measure() answers with the batch's coordinates"
+    );
+    assert_eq!(
+        frame_of(&batch, 900).unwrap().origin.y.0,
+        overlay_before - scroll_by,
+        "the anchored overlay follows the row in the same batch"
+    );
+
+    // A report made before the batch reaches the core after it: the
+    // instant anchoring scroll it does not count still applies.
+    c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+    c.commit();
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+
+    // Once the platform's report arrives the answer is unchanged.
+    c.set_scroll_offset(2, point(px(0.0), px(at + scroll_by)), u32::MAX);
+    assert_eq!(c.measure(last).unwrap().page.y.0, before - scroll_by);
+}
+
+/// An animated scroll's target is where the list's window goes, not
+/// where the rows show. Measurement and anchored overlays follow the
+/// offset the platform reports until the animation moves it.
+#[test]
+fn measuring_a_list_row_does_not_jump_to_an_animated_scrolls_target() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let end = 100.0 * 50.0 - 400.0;
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: Points(end - 120.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, end - 120.0, "near the end");
+    let row = cell_showing(&c, 2, 95);
+    let before = c.measure(row).unwrap().page.y.0;
+    assert_eq!(before, 95.0 * 50.0 - at);
+
+    add(&mut c, 900, Tag::Overlay, row, &[]);
+    add(
+        &mut c,
+        901,
+        Tag::View,
+        900,
+        &[
+            ("width", StyleValue::Number(120.0)),
+            ("height", StyleValue::Number(60.0)),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                900,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(row)),
+            ),
+            overlay_prop(
+                900,
+                crate::OverlayProp::Placement(crate::overlay::Placement::Top),
+            ),
+            overlay_prop(900, crate::OverlayProp::Offset(px(4.0))),
+        ],
+    );
+    let batch = c.commit().expect("the overlay");
+    let overlay_before = frame_of(&batch, 900).unwrap().origin.y.0;
+    assert_eq!(overlay_before, before - 60.0 - 4.0);
+
+    // 120 pt on to the end, animated. Until the platform reports the
+    // animation moving, the row and the overlay are where they were.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: true },
+    })
+    .unwrap();
+    let batch = c.commit().expect("the scroll");
+    assert!(batch.items.iter().any(|item| matches!(
+        item,
+        MountItem::Command {
+            id: 2,
+            command: Command::ScrollTo { animated: true, .. }
+        }
+    )));
+    assert_eq!(c.measure(row).unwrap().page.y.0, before);
+
+    // A report made before the command reaches the core after it. It does
+    // not count the animated scroll, whose target the list's window already
+    // goes to; what shows has not jumped there.
+    c.set_scroll_offset(2, point(px(0.0), px(at)), 0);
+    if let Some(batch) = c.commit() {
+        assert_eq!(frame_of(&batch, 900), None);
+    }
+    assert_eq!(c.measure(row).unwrap().page.y.0, before);
+    assert_eq!(
+        c.nodes[c.key(900).unwrap() as usize].frame.origin.y.0,
+        overlay_before
+    );
+
+    // The animation reports its progress: measurement follows that.
+    c.set_scroll_offset(2, point(px(0.0), px(at + 40.0)), u32::MAX);
+    let batch = c.commit().expect("the animation's progress");
+    assert_eq!(c.measure(row).unwrap().page.y.0, before - 40.0);
+    assert_eq!(
+        frame_of(&batch, 900).unwrap().origin.y.0,
+        overlay_before - 40.0
+    );
+}
+
+/// Hit testing uses the same committed scroll position as measurement:
+/// an instant list scroll is inverted at once, including when a report
+/// made before it arrives afterwards.
+#[test]
+fn hit_testing_a_list_row_follows_its_instant_scroll() {
+    let mut c = core();
+    estimated_list(&mut c);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let row = cell_showing(&c, 2, 2);
+    apply(
+        &mut c,
+        vec![Op::Listen {
+            id: row,
+            event: EventKind::Press,
+            enabled: true,
+        }],
+    );
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: Points::ZERO,
+            y: px(100.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    assert_eq!(
+        c.press_target(2, point(px(10.0), px(25.0))),
+        Some((row, point(px(10.0), px(25.0))))
+    );
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    c.commit();
+    assert_eq!(
+        c.press_target(2, point(px(10.0), px(25.0))),
+        Some((row, point(px(10.0), px(25.0))))
+    );
 }
 
 #[test]
@@ -8970,6 +9476,29 @@ fn zoomable_decodes_per_element() {
 }
 
 #[test]
+fn auto_focus_decodes_per_element() {
+    use crate::{
+        ModalProp,
+        js::host::{HostCx, HostProps},
+    };
+    // Inputs and dialogs share the name: each element decodes it as its own
+    // prop.
+    let decode = |tag: Tag| {
+        let mut cx = HostCx::for_element(tag);
+        <Prop as HostProps>::decode("autoFocus", &HostTestValue::Bool(false), &mut cx)
+            .expect("an autoFocus prop")
+            .expect("a value")
+    };
+    assert_eq!(decode(Tag::Input), Prop::AutoFocus(false));
+    assert_eq!(decode(Tag::Modal), Prop::Modal(ModalProp::AutoFocus(false)));
+    // Cleared from JS, a dialog focuses its first control again.
+    assert_eq!(
+        Prop::Modal(ModalProp::AutoFocus(false)).reset(),
+        Some(Prop::Modal(ModalProp::AutoFocus(true)))
+    );
+}
+
+#[test]
 fn supported_orientations_decode_per_element() {
     use crate::{
         ModalConfig, ModalProp, ScreenProp,
@@ -10164,6 +10693,176 @@ fn text_inherits_from_views_and_classes_set_props() {
     c.apply(class_op(2, "text-black text-lg")).unwrap();
     let batch = c.commit().unwrap();
     assert!(batch.items.iter().any(|i| matches!(i, MountItem::Text { id: 3, text, .. } if text.spans[0].style.color == Color(0x0000_00ff))));
+}
+
+#[test]
+fn text_indent_reaches_the_engine() {
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            style_op(
+                2,
+                &[
+                    ("fontSize", StyleValue::Number(20.0)),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 3,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    // `em` is of the block's font size.
+    assert_eq!(engine.indent.get(), Some(Some(Points(40.0))));
+
+    // A content box inherits the indent of the views around it, and a
+    // change of it reaches the engine again.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("textIndent", StyleValue::Number(12.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(12.0))));
+    // A change of it reaches the engine again.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("textIndent", StyleValue::Number(20.0))])],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(20.0))));
+
+    // `em` of a font size that is itself relative: 10 × 1.5 × 2.
+    let engine = IndentEngine::default();
+    let mut c = Core::new(engine.clone(), size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("fontSize", StyleValue::Number(10.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            style_op(
+                3,
+                &[
+                    ("fontSize", StyleValue::Str("1.5em")),
+                    ("textIndent", StyleValue::Str("2em")),
+                ],
+            ),
+            Op::CreateText {
+                id: 4,
+                text: "hello".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    assert_eq!(engine.indent.get(), Some(Some(Points(30.0))));
+}
+
+#[test]
+fn the_approx_engine_indents_a_paragraphs_first_line() {
+    use crate::text::{ApproxTextEngine, TextOptions};
+    let engine = ApproxTextEngine;
+    let mut text = AttributedText::default();
+    text.push(
+        "abc",
+        ResolvedTextStyle {
+            font_size: Points(10.0),
+            ..Default::default()
+        },
+    );
+    // Three characters 5.5 wide, 12 high.
+    let plain = engine.measure(&engine.prepare(&text), None);
+    assert_eq!(plain, size_pt(16.5, 12.0));
+    let indented = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(7.0)),
+    );
+    let size = engine.measure(&indented, None);
+    assert!((size.width.0 - 23.5).abs() < 0.01, "{size:?}");
+    // The first line holds 13: two characters, and the third wraps.
+    let wrapped = engine.measure(&indented, Some(Points(20.0)));
+    assert_eq!(wrapped.height, Points(24.0));
+    assert!((wrapped.width.0 - 20.0).abs() < 0.01, "{wrapped:?}");
+    // A negative indent is no indent (`TextOptions` drops it).
+    let hanging = engine.prepare_with(
+        &text,
+        &Default::default(),
+        &TextOptions::default().indent(Points(-7.0)),
+    );
+    assert_eq!(engine.measure(&hanging, None), plain);
 }
 
 #[test]
@@ -12507,6 +13206,36 @@ fn the_input_modality_alone_sends_nothing() {
 }
 
 #[test]
+fn components_read_the_input_modality_the_shown_focus_follows() {
+    use crate::{element::input_modality, platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    views(&mut c, &[(2, ROOT_ID, "focus-visible:opacity-50")]);
+    c.commit();
+    let read = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        input_modality()
+    };
+    // Before any input there is none.
+    assert_eq!(read(&c), None);
+    // A press that focuses the view: the pointer's, its focus not shown.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(!focus_visible(&c, 2));
+    // A key: the keyboard's, and the focus shows.
+    c.set_input_modality(InputModality::Keyboard);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Keyboard));
+    assert!(focus_visible(&c, 2));
+    // A pointer again: read at once, the shown focus kept until it moves.
+    c.set_input_modality(InputModality::Pointer);
+    c.commit();
+    assert_eq!(read(&c), Some(InputModality::Pointer));
+    assert!(focus_visible(&c, 2));
+}
+
+#[test]
 fn a_focus_visible_style_and_group_follow_the_shown_focus() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let mut c = core();
@@ -14054,6 +14783,44 @@ fn canvas_local_images_are_resolved_on_every_draw() {
         drawn_on_canvas(&mut c, &[&image], 2.0),
         Vec::<String>::new()
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A drawing that names a local image many times (a map's tiles from one
+/// sheet) resolves it on the disk once, not once per draw: still on every
+/// drawing, each draw keeps it.
+#[cfg(unix)]
+#[test]
+fn a_canvas_local_image_is_resolved_once_per_drawing() {
+    let base = std::env::var_os("TMPDIR").map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let root = base.join(format!("canvas-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = crate::access::canonicalize(&root).unwrap();
+    std::fs::write(root.join("sheet.png"), b"tiles").unwrap();
+    let allowed = root.to_str().unwrap().to_owned();
+    let access = Arc::new(crate::access::Access {
+        declared: crate::access::Capabilities::from_json(
+            &serde_json::json!({ "fs": { "read": [allowed.clone()] } }),
+        )
+        .unwrap(),
+        granted: None,
+    });
+    let mut c = core();
+    c.set_access(access.clone());
+    c.set_media_files(Arc::new(crate::access::MediaFiles::new(
+        &access,
+        None,
+        &crate::access::TrustedPaths::default(),
+        true,
+    )));
+    let image = format!("{allowed}/sheet.png");
+    let tiles = vec![image.as_str(); 500];
+    for frame in 1..=2 {
+        let before = crate::access::resolves();
+        assert_eq!(drawn_on_canvas(&mut c, &tiles, frame as f32).len(), 500);
+        assert_eq!(crate::access::resolves() - before, 1, "frame {frame}");
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -16474,6 +17241,64 @@ mod components {
         assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
     }
 
+    #[derive(Clone, Copy, PartialEq, Props)]
+    struct UndescribedTriggerProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Names no description for its trigger, as a select the app gives
+    /// none.
+    #[component]
+    fn UndescribedTrigger(props: UndescribedTriggerProps) -> impl IntoElement {
+        view().child(
+            props.trigger.place(|t| {
+                t.accessibility_described_by_target(None::<crate::element::ElementTarget>)
+            }),
+        )
+    }
+
+    /// A slot's component that names no description leaves the app's
+    /// element the one the app names (its error line).
+    #[test]
+    fn a_slots_element_keeps_the_description_the_app_names() {
+        let mut c = mount_host::<UndescribedTrigger>();
+        let mut ops = fill_trigger();
+        ops.extend([
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 10,
+                text: "Required".into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 8,
+                before: None,
+            },
+            Op::SetProp {
+                id: 6,
+                prop: Prop::Accessibility(crate::AccessibilityProp::DescribedBy(Some(
+                    crate::element::ElementTarget::of_node(8),
+                ))),
+            },
+        ]);
+        apply(&mut c, ops);
+        c.commit().unwrap();
+        let trigger = props_of(&c, 6);
+        assert_eq!(trigger.accessibility.described_by, Some(8));
+        assert_eq!(
+            trigger.accessibility.description.as_deref(),
+            Some("Required")
+        );
+    }
+
     #[derive(Clone, PartialEq, Props)]
     struct AnchoredTriggerProps {
         trigger: crate::element::Prop<Option<Slot>>,
@@ -16828,6 +17653,75 @@ mod components {
         c.component_event(4, EventKind::Press, &EventPayload::None);
         c.commit();
         assert_eq!(props_of(&c, 4).accessibility.state.expanded, Some(true));
+    }
+
+    /// A tally as its view's root: its node is made under the tally's id.
+    #[component]
+    fn RootedTally() -> impl IntoElement {
+        tally()
+    }
+
+    /// A component's host in a slot whose view's root is another component
+    /// (a library button made of a base one) takes the slot's listeners
+    /// too: its view is made after the slot gave the host its props, under
+    /// the inner component's id, and they follow it there. A press runs
+    /// the slot's listener, then the inner component's own.
+    #[test]
+    fn a_rooted_components_host_in_a_slot_takes_its_listeners() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Disclosure>();
+        registry.register::<RootedTally>();
+        c.set_components(registry);
+        let component = |id, name: &str| Op::SetProp {
+            id,
+            prop: Prop::Component(name.into()),
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                component(2, std::any::type_name::<Disclosure>()),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ComponentSlot("trigger".into()),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::View,
+                },
+                component(6, std::any::type_name::<RootedTally>()),
+                Op::Insert {
+                    parent: 4,
+                    child: 6,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        assert!(events_of(&c, 6).contains(EventKind::Press));
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(false));
+        c.component_event(6, EventKind::Press, &EventPayload::None);
+        let shown = texts(&c.commit().unwrap());
+        assert_eq!(props_of(&c, 6).accessibility.state.expanded, Some(true));
+        assert!(shown.contains(&"Taps 1".into()), "{shown:?}");
     }
 
     #[test]
@@ -17372,6 +18266,34 @@ mod components {
     }
 
     #[test]
+    fn an_unknown_token_substitution_recovers_when_its_value_becomes_valid() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens.clone());
+        view_with_classes(&mut c, 2, "w-(--width)");
+        let batch = c.commit().unwrap();
+        let before = frame_of(&batch, 2).expect("the view is framed").size.width;
+        assert_ne!(before, px(4.0));
+        let key = c.key(2).unwrap();
+        assert_ne!(
+            c.nodes[key as usize].classes.as_ref().unwrap().deps() & crate::tailwind::deps::THEME,
+            0
+        );
+
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 2)
+                .expect("the valid token restyles the view")
+                .size
+                .width,
+            px(4.0)
+        );
+    }
+
+    #[test]
     fn the_apps_token_classes_on_a_component_follow_the_theme() {
         let mut c = core();
         let mut registry = Registry::new();
@@ -17576,6 +18498,134 @@ mod components {
         );
         assert!(c.key(4).is_ok());
         assert_eq!(frame_of(&batch, w6).map(|f| f.origin.y.0), Some(26.0));
+    }
+
+    thread_local! {
+        /// What [`Labels`] was told of each child it placed, in order.
+        static TOLD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Wraps each text child in a text of its own (its label) and places
+    /// any other child as it is.
+    #[derive(Clone, PartialEq, Props)]
+    struct LabelsProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Labels(props: LabelsProps) -> impl IntoElement {
+        view().children_each(props.children, |child, _| {
+            TOLD.with(|t| t.borrow_mut().push(child.is_text()));
+            if child.is_text() {
+                crate::element::text("").child(child).into_element()
+            } else {
+                child.into_element()
+            }
+        })
+    }
+
+    #[test]
+    fn children_each_tells_text_children_from_other_elements() {
+        TOLD.with(|t| t.borrow_mut().clear());
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Labels>();
+        c.set_components(registry);
+        // `<Labels>Save<Text>As</Text><View /></Labels>`.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Labels>().into()),
+                },
+                Op::CreateText {
+                    id: 4,
+                    text: "Save".into(),
+                },
+                Op::Create {
+                    id: 6,
+                    tag: Tag::Text,
+                },
+                Op::CreateText {
+                    id: 8,
+                    text: "As".into(),
+                },
+                Op::Insert {
+                    parent: 6,
+                    child: 8,
+                    before: None,
+                },
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                style_op(10, &[("width", StyleValue::Number(16.0))]),
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 10,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        // The string and the `Text` are text; the view is not.
+        assert_eq!(TOLD.with(|t| t.take()), [true, true, false]);
+        // The view is placed as it is, in the component's view.
+        let parent_of = |batch: &MountBatch, id: NodeId| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+                _ => None,
+            })
+        };
+        assert_eq!(parent_of(&batch, 10), Some(2));
+
+        // A view inserted later is not text either; a string is.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 12,
+                    tag: Tag::View,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 12,
+                    before: Some(4),
+                },
+                Op::CreateText {
+                    id: 14,
+                    text: "Later".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 14,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(TOLD.with(|t| t.take()), [false, true]);
+        assert_eq!(parent_of(&batch, 12), Some(2));
     }
 
     /// Ticks every 20ms from `start` until 3, then reports it; shows
@@ -26818,6 +27868,70 @@ mod views {
         assert!(holder.is_none(), "no holder keeps what left it");
     }
 
+    /// Wraps each of its children in a view of its own, placing them from
+    /// a signal of them.
+    #[derive(Default)]
+    struct Wraps;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct WrapsProps {
+        children: Children,
+    }
+
+    impl Component for Wraps {
+        type Props = WrapsProps;
+        type Event = NoEvent;
+
+        fn view(props: WrapsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            view().children_each(props.children, |child, _| view().p_1().child(child))
+        }
+    }
+
+    /// A list whose rows are wrapping components, each given a text while
+    /// `shown`; a press hides the texts, then replaces the row.
+    #[component]
+    fn WrappedRows() -> impl IntoElement {
+        let items = signal(vec![1]);
+        let shown = signal(true);
+        view()
+            .on_press(move || {
+                shown.set(false);
+                items.set(vec![2]);
+            })
+            .child(each(
+                items,
+                |n| *n,
+                move |item, _| {
+                    Wraps::element(WrapsProps {
+                        children: Children::default(),
+                    })
+                    .child(when(shown, move || text(format!("row {}", item.get()))))
+                },
+            ))
+    }
+
+    #[test]
+    fn content_leaves_a_nested_component_whose_row_went_in_the_same_commit() {
+        let mut c = core();
+        c.mount_root(&Root::new::<WrappedRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let host = root_host(&batch);
+        let row = text_node(&batch, "row 1");
+        // The text's region queues its patch first; the row then goes, and
+        // the wrapping component's view with it, before the commit applies
+        // either.
+        assert!(c.component_event(host, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(c.key(row).is_err(), "the text went");
+        assert!(texts(&batch).is_empty(), "{:?}", batch.items);
+        let wrapping = c
+            .components
+            .instances
+            .values()
+            .find(|i| !i.js_children.is_empty());
+        assert!(wrapping.is_none(), "no component keeps what left it");
+    }
+
     /// JSX text straight in a component's children (`<Button>Open</Button>`):
     /// JS sends a raw text run, kept without a node until a use needs one.
     /// The component places it, so it gets its node.
@@ -28135,6 +29249,98 @@ mod views {
         );
     }
 
+    /// Leading `header_left_items` reach the screen's config next to the
+    /// trailing ones, each list with its own handlers: a symbol with a
+    /// title is one button, and pressing either side runs its own handler.
+    #[test]
+    fn leading_header_items_reach_the_screens_config() {
+        use std::cell::Cell;
+
+        use crate::{
+            EventKind, EventPayload, HeaderItemContent, PayloadValue, ROOT_ID,
+            element::header::HeaderItem,
+        };
+
+        thread_local! {
+            static LEFT: Cell<u32> = const { Cell::new(0) };
+            static RIGHT: Cell<u32> = const { Cell::new(0) };
+        }
+        LEFT.with(|c| c.set(0));
+        RIGHT.with(|c| c.set(0));
+
+        #[derive(Default)]
+        struct LeftItemsPage;
+        #[derive(Clone, PartialEq, Props)]
+        struct LeftItemsPageProps {}
+        impl Component for LeftItemsPage {
+            type Props = LeftItemsPageProps;
+            type Event = NoEvent;
+            fn view(_: LeftItemsPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+                stack().flex_1().child(
+                    screen()
+                        .header_left_items(vec![
+                            HeaderItem::symbol("line.3.horizontal")
+                                .label("Chats")
+                                .key("menu"),
+                            HeaderItem::symbol_title("sparkles", "Upgrade")
+                                .key("upgrade")
+                                .shares_background(false)
+                                .on_press(|| LEFT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_right_items(vec![
+                            HeaderItem::symbol("square.and.pencil")
+                                .key("new")
+                                .on_press(|| RIGHT.with(|c| c.set(c.get() + 1))),
+                        ])
+                        .header_left_symbol("line.3.horizontal")
+                        .header_left(view().on_press(|_: &()| {}))
+                        .child(view().flex_1()),
+                )
+            }
+        }
+
+        let mut c = core();
+        c.mount_root(&Root::new::<LeftItemsPage>(|| LeftItemsPageProps {}));
+        let config = c
+            .commit()
+            .unwrap()
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+            .expect("a screen");
+        assert_eq!(config.left_items.len(), 2);
+        assert_eq!(config.left_items[0].key.as_deref(), Some("menu"));
+        assert_eq!(config.left_items[0].label.as_deref(), Some("Chats"));
+        assert_eq!(
+            config.left_items[1].content,
+            HeaderItemContent::SymbolTitle {
+                symbol: "sparkles".into(),
+                title: "Upgrade".into()
+            }
+        );
+        assert!(config.left_items[0].shares_background);
+        assert!(!config.left_items[1].shares_background);
+        assert_eq!(
+            config.left_symbol.as_deref(),
+            Some("line.3.horizontal"),
+            "the single symbol stays in the config; the platform prefers the list"
+        );
+        assert_eq!(config.right_items.len(), 1);
+        let menu = |id| EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]);
+        let (left, right) = (
+            config.left_items[1].press_id,
+            config.right_items[0].press_id,
+        );
+        assert!(left != 0 && right != 0 && left != right);
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(left)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 0));
+        assert!(c.component_event(ROOT_ID, EventKind::Menu, &menu(right)));
+        assert_eq!((LEFT.with(Cell::get), RIGHT.with(Cell::get)), (1, 1));
+    }
+
     /// A header button's `on_press` and a menu item's `on_select` run when
     /// the platform reports their ids as the root's `Menu` event; replacing
     /// the items (same keys, so UIKit keeps the buttons) assigns new ids
@@ -28235,7 +29441,7 @@ mod views {
             })
             .expect("updated screen");
         assert!(
-            crate::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+            crate::element::header::same_buttons(&config.right_items, &updated.right_items),
             "identity stays so UIKit keeps the UIBarButtonItems"
         );
         let new_press_id = updated.right_items[0].press_id;
@@ -28936,6 +30142,52 @@ mod views {
         assert!(shown.contains(&"focus 2 blur 1".into()), "{shown:?}");
     }
 
+    /// A focusable pad counting its presses.
+    #[component]
+    fn Pad() -> impl IntoElement {
+        let presses = signal(0);
+        view()
+            .focusable(true)
+            .on_press(move || presses.update(|n| *n += 1))
+            .child(text(move || format!("pad {}", presses.get())))
+    }
+
+    /// A pad as its view's root: its node is made under the pad's id.
+    #[component]
+    fn RootedPad() -> impl IntoElement {
+        pad()
+    }
+
+    /// Fills a focus corner with a rooted pad: a component whose view,
+    /// made once the slot places it, has another component as its root.
+    #[component]
+    fn RootedPadTop() -> impl IntoElement {
+        view().child(focus_corner().corner(rooted_pad()))
+    }
+
+    /// A Rust fill that is a component whose view's root is another
+    /// component (a library button made of a base one) hears the
+    /// listeners its place gives, as a plain element does: its view is
+    /// made after the slot is placed, under the inner component's id, and
+    /// the slot's listeners follow it there. Its own listeners run too.
+    #[test]
+    fn a_fill_rooted_in_another_component_hears_the_listeners_its_place_gives() {
+        let mut c = core();
+        c.mount_root(&Root::new::<RootedPadTop>(|| ()));
+        let batch = c.commit().unwrap();
+        let pad = native_parent(&c, text_node(&batch, "pad 0")).expect("placed");
+        let events = c.nodes[c.key(pad).unwrap() as usize].events;
+        assert!(events.contains(EventKind::Focus));
+        assert!(events.contains(EventKind::Blur));
+        // The host's own handling is what the dispatch reports.
+        c.component_event(pad, EventKind::Focus, &EventPayload::None);
+        c.component_event(pad, EventKind::Blur, &EventPayload::None);
+        assert!(c.component_event(pad, EventKind::Press, &EventPayload::None));
+        let shown = texts(&c.commit().unwrap());
+        assert!(shown.contains(&"focus 1 blur 1".into()), "{shown:?}");
+        assert!(shown.contains(&"pad 1".into()), "{shown:?}");
+    }
+
     /// Logs the focus coming into its area and leaving it, and dims the
     /// area while the focus is in it: two focusable views and a popup
     /// inside, one outside.
@@ -29128,8 +30380,9 @@ mod views {
         assert!(c.component_event(top, EventKind::Press, &EventPayload::None));
         let batch = c.commit().unwrap();
         let pop = native_parent(&c, text_node(&batch, "pop")).expect("shown");
-        // Below the element (0, 100, 80 × 30), not its 10-point box.
-        assert_eq!(frame_of(&batch, pop), Some(rect(0.0, 134.0, 40.0, 20.0)));
+        // Below the element (0, 100, 80 × 30), not its 10-point box; 8
+        // points off the window's edge (the snap margin).
+        assert_eq!(frame_of(&batch, pop), Some(rect(8.0, 134.0, 40.0, 20.0)));
     }
 
     /// Rows of a list, each with a filled corner, a holder of a text and a
@@ -31347,6 +32600,60 @@ mod rust_windows {
         assert!(c.commit().is_none_or(|b| window_commands(&b).is_empty()));
     }
 
+    #[test]
+    fn builtin_windows_need_no_window_grant_and_do_not_count_toward_max() {
+        use crate::element::desktop::{open_builtin_window, open_window};
+        let app = |windows: Option<crate::access::WindowsGrant>| {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os: crate::platform::Os::MacOs,
+                ..Default::default()
+            });
+            let mut access = crate::access::Access::all();
+            access.declared.windows = windows;
+            c.set_access(std::sync::Arc::new(access));
+            c.mount_root(&Root::of::<Empty>());
+            let _ = c.commit().unwrap();
+            c
+        };
+        // No `capabilities.windows` (most apps): the update prompt still
+        // opens, and the app's own windows still do not.
+        let mut c = app(None);
+        {
+            let _entered = c.components.runtime.enter();
+            let prompt = open_builtin_window(|| open_window(window().id("nsh-updater")));
+            assert!(prompt.is_some(), "NSH's own window opens without the grant");
+            assert!(open_window(window().id("doc")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("only the prompt opens: {commands:?}");
+        };
+        assert_eq!(open.options.id, "nsh-updater");
+        // `max: 1` with the prompt open: the app's one window still opens.
+        let mut c = app(Some(crate::access::WindowsGrant {
+            max: Some(1),
+            ..Default::default()
+        }));
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_builtin_window(|| open_window(window().id("nsh-updater"))).is_some());
+        }
+        let _ = c.commit().unwrap();
+        {
+            let _entered = c.components.runtime.enter();
+            assert!(open_window(window().id("doc")).is_some());
+            assert!(open_window(window().id("other")).is_none());
+        }
+        let batch = c.commit().unwrap();
+        let commands = window_commands(&batch);
+        let [(_, DesktopCommand::OpenWindow(open))] = &commands[..] else {
+            panic!("the app's window opens beside the prompt: {commands:?}");
+        };
+        assert_eq!(open.options.id, "doc");
+    }
+
     thread_local! {
         static PRESSES: RefCell<Vec<(String, crate::desktop::CloseReason)>> =
             const { RefCell::new(Vec::new()) };
@@ -32256,6 +33563,206 @@ mod rust_windows {
         assert_eq!(config.map(|c| c.window), Some(ROOT_ID));
     }
 
+    /// A dialog with a disabled button, an enabled one and a field.
+    #[derive(Clone, PartialEq, Props)]
+    struct FocusDialogProps {
+        #[prop(default)]
+        auto: bool,
+    }
+
+    #[component]
+    fn FocusDialog(props: FocusDialogProps) -> impl IntoElement {
+        let auto = props.auto;
+        view().child(view().on_press(|| {})).child(
+            modal()
+                .child(text("title"))
+                .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input().auto_focus(auto)),
+        )
+    }
+
+    fn open_focus_dialog(os: crate::platform::Os, auto: bool) -> (MountBatch, Option<NodeId>) {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&crate::element::Root::new::<FocusDialog>(move || {
+            FocusDialogProps { auto }
+        }));
+        let batch = c.commit().unwrap();
+        let ok = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == "ok" => Some(*id),
+            _ => None,
+        });
+        let button = ok.and_then(|ok| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::Insert { parent, child, .. } if *child == ok => Some(*parent),
+                _ => None,
+            })
+        });
+        (batch, button)
+    }
+
+    fn focus_commands(batch: &MountBatch) -> Vec<NodeId> {
+        batch
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                MountItem::Command {
+                    id,
+                    command: Command::Focus,
+                } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dialog_opening_focuses_its_first_enabled_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let (batch, button) = open_focus_dialog(os, false);
+            let button = button.expect("the ok button");
+            assert_eq!(focus_commands(&batch), [button], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_with_an_auto_focus_field_leaves_the_focus_to_it() {
+        let (batch, _) = open_focus_dialog(crate::platform::Os::MacOs, true);
+        assert!(
+            focus_commands(&batch).is_empty(),
+            "{:?}",
+            focus_commands(&batch)
+        );
+    }
+
+    #[test]
+    fn a_dialog_on_a_phone_moves_no_focus() {
+        for os in [crate::platform::Os::Ios, crate::platform::Os::Android] {
+            let (batch, _) = open_focus_dialog(os, false);
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
+    /// A dialog that draws its panel in an overlay of its own root view,
+    /// next to a popover of the page holding a control.
+    #[component]
+    fn OverlayFocusDialog() -> impl IntoElement {
+        view()
+            .child(overlay().child(view().on_press(|| {}).child(text("page"))))
+            .child(
+                modal().child(
+                    overlay()
+                        .child(text("title"))
+                        .child(view().disabled(true).on_press(|| {}).child(text("off")))
+                        .child(view().on_press(|| {}).child(text("ok")))
+                        .child(input()),
+                ),
+            )
+    }
+
+    /// A dialog whose only control is after a hidden overlay of its own
+    /// holding another.
+    #[component]
+    fn HiddenOverlayFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .child(
+                    overlay()
+                        .hidden()
+                        .child(view().on_press(|| {}).child(text("hidden"))),
+                )
+                .child(view().on_press(|| {}).child(text("ok"))),
+        )
+    }
+
+    /// The view holding text `label` in `batch`.
+    fn text_parent(batch: &MountBatch, label: &str) -> Option<NodeId> {
+        let id = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id, text, .. } if &*text.text == label => Some(*id),
+            _ => None,
+        })?;
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Insert { parent, child, .. } if *child == id => Some(*parent),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_dialog_drawn_in_its_own_overlay_focuses_its_first_control() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<OverlayFocusDialog>());
+            let batch = c.commit().unwrap();
+            let ok = text_parent(&batch, "ok").expect("the ok button");
+            assert_eq!(focus_commands(&batch), [ok], "{os:?}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_passes_over_its_hidden_overlays() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::MacOs,
+            ..Default::default()
+        });
+        c.set_viewport(size(px(800.0), px(600.0)));
+        c.mount_root(&Root::of::<HiddenOverlayFocusDialog>());
+        let batch = c.commit().unwrap();
+        let ok = text_parent(&batch, "ok").expect("the ok button");
+        assert_eq!(focus_commands(&batch), [ok]);
+    }
+
+    /// A dialog that leaves the keyboard focus where it is as it opens.
+    #[component]
+    fn QuietFocusDialog() -> impl IntoElement {
+        view().child(
+            modal()
+                .auto_focus(false)
+                .child(view().on_press(|| {}).child(text("ok")))
+                .child(input()),
+        )
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_moves_no_focus_as_it_opens() {
+        for os in [
+            crate::platform::Os::MacOs,
+            crate::platform::Os::Windows,
+            crate::platform::Os::Linux,
+            crate::platform::Os::Web,
+        ] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                ..Default::default()
+            });
+            c.set_viewport(size(px(800.0), px(600.0)));
+            c.mount_root(&Root::of::<QuietFocusDialog>());
+            let batch = c.commit().unwrap();
+            assert!(text_parent(&batch, "ok").is_some(), "{os:?}: the ok button");
+            assert!(focus_commands(&batch).is_empty(), "{os:?}");
+        }
+    }
+
     #[test]
     fn main_windows_that_restore_their_bounds_keep_their_placement() {
         use crate::desktop::{MainWindowOptions, WindowMode, WindowPlacement, WindowState};
@@ -32303,13 +33810,12 @@ mod rust_windows {
                 ..Default::default()
             });
         };
-        // Hidden since launch (`defaultVisible: false`), in Normal mode
+        // Hidden since launch, in Normal mode
         // until it shows in the mode it opens in: nothing kept yet, so the
         // placement of the last run stays.
         report(&mut c, state(0.0, WindowMode::Normal, false));
         c.set_main_window(&MainWindowOptions {
             restore_bounds: true,
-            default_visible: Some(false),
             ..Default::default()
         });
         report(&mut c, state(10.0, WindowMode::Normal, false));
@@ -35813,6 +37319,8 @@ fn told_room(
 fn overlays_held_to_the_room_they_were_told_flip_at_their_natural_size() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A trigger low in a 320 × 480 screen: 56 points below it (less the
     // offset), 376 above.
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(380.0))]);
@@ -36839,6 +38347,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
             ),
             overlay_prop(8, crate::OverlayProp::Align(crate::overlay::Align::Start)),
             overlay_prop(8, crate::OverlayProp::Offset(crate::geometry::px(4.0))),
+            // At the window's top edge: no snap margin to keep.
+            overlay_prop(8, crate::OverlayProp::Margin(crate::geometry::px(0.0))),
         ],
     );
     let batch = c.commit().unwrap();
@@ -36851,6 +38361,8 @@ fn overlays_beside_a_row_go_outside_the_menu_around_it() {
 fn overlays_anchored_to_content_go_by_what_the_wrapper_draws() {
     use StyleValue::Number;
     let mut c = core();
+    // Up to the window's edges: no snap margin.
+    c.set_snap_to_window_margin(crate::geometry::px(0.0));
     // A wrapper the root stretches, around an 80 × 30 trigger.
     add(
         &mut c,
@@ -37281,6 +38793,17 @@ fn give_tooltip(c: &mut Core<FakeEngine>, id: NodeId, content: NodeId, says: &st
     );
 }
 
+/// A core on `os`'s desktop.
+fn core_on(os: crate::platform::Os) -> Core<FakeEngine> {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    c
+}
+
 /// Whether the `tooltip` of element `id` is shown: its hint overlay is
 /// in a root view.
 fn tooltip_shown(c: &Core<FakeEngine>, id: NodeId) -> bool {
@@ -37296,7 +38819,7 @@ fn modal_focus_restoration_does_not_show_a_tooltip_until_new_user_input() {
     use StyleValue::Number;
 
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
-    let mut c = core();
+    let mut c = core_on(crate::platform::Os::Windows);
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     give_tooltip(&mut c, 2, 4, "Choose gateway");
@@ -37350,7 +38873,7 @@ fn a_tooltip_shows_for_the_focus_the_keyboard_moved_only() {
     use StyleValue::Number;
 
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
-    let mut c = core();
+    let mut c = core_on(crate::platform::Os::Windows);
     // A trigger with a tooltip (2), and a view with none (8).
     add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
     add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
@@ -37474,23 +38997,54 @@ fn a_click_into_a_field_shows_its_focus_but_leaves_its_tooltip_to_the_pointer() 
 }
 
 #[test]
-fn a_tooltip_shows_for_a_focus_before_any_input() {
+fn a_focus_before_any_input_shows_its_ring_but_no_tooltip() {
     use crate::tailwind::state::FOCUSED;
-    // The app's first focus (an `autoFocus`) comes after no press: it
-    // shows the hint, as it shows `focus-visible:`.
-    let mut c = core();
-    add(
-        &mut c,
-        2,
-        Tag::View,
-        ROOT_ID,
-        &[("height", StyleValue::Number(40.0))],
-    );
-    give_tooltip(&mut c, 2, 4, "Saves it");
-    c.commit();
-    c.set_states(2, FOCUSED);
-    c.commit();
-    assert!(tooltip_shown(&c, 2));
+    // The app's first focus (an `autoFocus` at launch) comes after no
+    // input: it shows `focus-visible:`, as a browser's `autofocus` does,
+    // but no hint, as WinUI shows none for a focus the user did not move.
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        let mut c = core_on(os);
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            ROOT_ID,
+            &[("height", StyleValue::Number(40.0))],
+        );
+        give_tooltip(&mut c, 2, 4, "Saves it");
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        assert!(!tooltip_shown(&c, 2), "{os:?}");
+    }
+}
+
+#[test]
+fn the_keyboard_focus_shows_no_tooltip_on_macos_and_ios() {
+    use StyleValue::Number;
+
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    // AppKit's and UIKit's tooltips show only for the pointer: Tab onto
+    // a trigger shows its ring, never its tooltip.
+    for os in [crate::platform::Os::MacOs, crate::platform::Os::Ios] {
+        let mut c = core_on(os);
+        add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+        add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+        give_tooltip(&mut c, 2, 4, "Saves it");
+        c.commit();
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(8, FOCUSED);
+        c.commit();
+        c.set_states(2, FOCUSED);
+        c.set_states(8, 0);
+        c.commit();
+        assert!(focus_visible(&c, 2), "{os:?}");
+        assert!(
+            !tooltip_shown(&c, 2),
+            "{os:?}: the keyboard's focus showed it"
+        );
+    }
 }
 
 /// Gives element `id` a `tooltip` that is hint overlay `overlay` itself (as
@@ -37539,6 +39093,206 @@ fn toolbar_core(ids: &[NodeId]) -> Core<FakeEngine> {
         );
     }
     c
+}
+
+/// Those of views `ids` that a hint watches for the pointer.
+fn hint_watched(c: &Core<FakeEngine>, ids: &[NodeId]) -> Vec<NodeId> {
+    ids.iter()
+        .copied()
+        .filter(|&id| {
+            c.key(id).is_ok_and(|k| {
+                c.nodes[k as usize].overlay_watched & super::overlay::watch::HINT != 0
+            })
+        })
+        .collect()
+}
+
+/// An element listens to the pointer while its tooltip's hint is in the
+/// view, whatever starts and stops listening beside it in the same commit.
+#[test]
+fn hint_anchors_listen_while_their_hints_are_in_the_view() {
+    let ids: Vec<NodeId> = (0..8).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids[..6] {
+        give_tooltip(&mut c, id, id + 2, "Tool");
+    }
+    c.commit();
+    assert_eq!(hint_watched(&c, &ids), ids[..6]);
+    // One hides, one loses its tooltip, one past them gains one.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("none"))]),
+            Op::SetProp {
+                id: ids[3],
+                prop: Prop::Tooltip(crate::overlay::TooltipContent::None),
+            },
+        ],
+    );
+    give_tooltip(&mut c, ids[6], ids[6] + 2, "Tool");
+    c.commit();
+    assert_eq!(
+        hint_watched(&c, &ids),
+        [ids[0], ids[2], ids[4], ids[5], ids[6]]
+    );
+    // The hidden one shows again; one goes, and a view made in the same
+    // commit (which may take its key) listens for its own tooltip.
+    apply(
+        &mut c,
+        vec![
+            style_op(ids[1], &[("display", StyleValue::Str("flex"))]),
+            Op::Remove {
+                parent: ROOT_ID,
+                child: ids[4],
+            },
+            Op::Release { id: ids[4] },
+        ],
+    );
+    add(
+        &mut c,
+        200,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    give_tooltip(&mut c, 200, 202, "Tool");
+    c.commit();
+    let mut all = ids.clone();
+    all.push(200);
+    assert_eq!(
+        hint_watched(&c, &all),
+        [ids[0], ids[1], ids[2], ids[5], ids[6], 200]
+    );
+}
+
+/// What telling the anchors of `n` tooltips in the view which listen
+/// looked at over two commits, one changing none of them and one hiding
+/// one ([`Components::watch_work`]).
+fn hint_watch_work(n: u32) -> usize {
+    let ids: Vec<NodeId> = (0..n).map(|i| 2 + i * 8).collect();
+    let mut c = toolbar_core(&ids);
+    for &id in &ids {
+        give_tooltip(&mut c, id, id + 2, "Link");
+    }
+    c.commit();
+    c.components.watch_work.set(0);
+    c.commit();
+    apply(
+        &mut c,
+        vec![style_op(
+            ids[ids.len() / 2],
+            &[("display", StyleValue::Str("none"))],
+        )],
+    );
+    c.commit();
+    c.components.watch_work.get()
+}
+
+/// Each of a document's links has a hint whose anchor listens while it is
+/// in the view, and every commit tells which anchors start and stop: it
+/// walks them once, so four times the links is about four times the work.
+#[test]
+fn hint_anchors_are_looked_at_once_a_commit() {
+    let (few, many) = (hint_watch_work(400), hint_watch_work(1_600));
+    assert!(
+        many <= 5 * few.max(1),
+        "{few} for 400 links, {many} for 1,600"
+    );
+}
+
+/// A commit that changes nothing, with `n` tooltips' hints in the view
+/// twelve views deep, as a document's links are: on a desktop, where
+/// their anchors listen to the pointer, and on a phone, where they do not.
+/// `cargo test --release -p nsh-core --lib bench_hint_overlays_per_commit
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_hint_overlays_per_commit() {
+    use crate::platform::{Idiom, Os};
+    for (os, idiom) in [(Os::MacOs, Idiom::Desktop), (Os::Ios, Idiom::Phone)] {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let mut c = core();
+            c.set_environment(crate::element::Environment {
+                os,
+                idiom,
+                ..crate::element::Environment::default()
+            });
+            let mut parent = ROOT_ID;
+            for depth in 0..12 {
+                let id = 1_000_000 + depth * 2;
+                add(&mut c, id, Tag::View, parent, &[]);
+                parent = id;
+            }
+            for i in 0..n {
+                let id = 2 + i * 8;
+                add(
+                    &mut c,
+                    id,
+                    Tag::View,
+                    parent,
+                    &[("height", StyleValue::Number(20.0))],
+                );
+                give_tooltip(&mut c, id, id + 2, "Link");
+            }
+            c.commit();
+            c.commit();
+            let runs = 200;
+            let best = (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..runs {
+                        c.commit();
+                    }
+                    start.elapsed() / runs
+                })
+                .min()
+                .unwrap();
+            eprintln!(
+                "{idiom:?} {n} tooltips ({} anchors listening): {best:?} a commit",
+                c.overlay_state.hinting.len(),
+            );
+        }
+    }
+}
+
+/// Rust rows each of a width of its own, as a chart's bars are: the core
+/// keeps each style's lowered rules, found by the style's hash
+/// (`Components::lowered`).
+mod own_widths {
+    use super::*;
+    use crate::{element::Root, prelude::*};
+
+    #[derive(Clone, PartialEq, Props)]
+    struct BarsProps {
+        #[prop(default)]
+        n: u32,
+    }
+
+    #[component]
+    fn Bars(props: BarsProps) -> impl IntoElement {
+        view().children((0..props.n).map(|i| view().w(px(1.0 + i as f32)).h(px(4.0))))
+    }
+
+    /// The mount of `n` bars, the first commit included.
+    /// `cargo test --release -p nsh-core --lib bench_bars_of_their_own_widths
+    /// -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_bars_of_their_own_widths() {
+        for n in [250u32, 1_000, 2_000, 4_000] {
+            let best = (0..5)
+                .map(|_| {
+                    let mut c = core();
+                    let start = std::time::Instant::now();
+                    c.mount_root(&Root::new::<Bars>(move || BarsProps { n }));
+                    c.commit().unwrap();
+                    start.elapsed()
+                })
+                .min()
+                .unwrap();
+            eprintln!("{n} bars: {best:?} a mount");
+        }
+    }
 }
 
 #[test]
@@ -37616,6 +39370,12 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = toolbar_core(&[2, 8, 26]);
+    // Windows: its tooltips follow the keyboard's focus too.
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
     give_tooltip(&mut c, 2, 4, "Move");
     give_tooltip(&mut c, 8, 10, "Pen");
     c.commit();
@@ -38744,6 +40504,211 @@ mod rust_lazy_context {
     }
 }
 
+/// What a component places in a slot of its own reads the context of the
+/// component that places it, as its children and TSX's slot content do,
+/// and so the context of what is above that one (its placing component's,
+/// and the app's own around them).
+mod rust_slot_context {
+    use super::*;
+    use crate::{
+        element::{Registry, Root, Slot},
+        prelude::*,
+    };
+
+    /// What a menu gives what it places: their size.
+    #[derive(Clone)]
+    struct MenuSize(&'static str);
+
+    /// What a frame gives what is in it, however deep.
+    #[derive(Clone)]
+    struct FrameTone(&'static str);
+
+    /// What the app's own component gives what its view makes.
+    #[derive(Clone)]
+    struct AppMark(&'static str);
+
+    #[derive(Clone, PartialEq, Props)]
+    struct FrameProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Frame(props: FrameProps) -> impl IntoElement {
+        provide_context(FrameTone("frame"));
+        view().child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MenuProps {
+        children: Children,
+    }
+
+    /// Provides its size and places its items.
+    #[component]
+    fn Menu(props: MenuProps) -> impl IntoElement {
+        provide_context(MenuSize("sm"));
+        view().child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct SubMenuProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+        children: Children,
+    }
+
+    /// An item of a menu: places its trigger, then its own items.
+    #[component]
+    fn SubMenu(props: SubMenuProps) -> impl IntoElement {
+        view()
+            .child(props.trigger.place(|t| t))
+            .child(props.children)
+    }
+
+    #[derive(Clone, PartialEq, Props)]
+    struct LazySubMenuProps {
+        trigger: crate::element::Prop<Option<Slot>>,
+    }
+
+    /// Places its trigger once pressed.
+    #[component]
+    fn LazySubMenu(props: LazySubMenuProps) -> impl IntoElement {
+        let open = signal(false);
+        let trigger = props.trigger;
+        view()
+            .on_press(move || open.set(true))
+            .child(when(open, move || trigger.place(|t| t)))
+    }
+
+    /// Shows what it reads: the size, the tone and the app's mark.
+    #[component]
+    fn Label() -> impl IntoElement {
+        let size = use_context::<MenuSize>().map_or("none", |s| s.0);
+        let tone = use_context::<FrameTone>().map_or("none", |t| t.0);
+        let app = use_context::<AppMark>().map_or("none", |a| a.0);
+        text(format!("{size} {tone} {app}"))
+    }
+
+    /// The tree [`js_slot_content_reads_the_same_contexts`] mounts from JS.
+    #[component]
+    fn PlainApp() -> impl IntoElement {
+        frame().child(menu().child(label()).child(sub_menu().trigger(label())))
+    }
+
+    /// Provides a size of its own too: the menu's is nearer to what it
+    /// places.
+    #[component]
+    fn MarkedApp() -> impl IntoElement {
+        provide_context(AppMark("app"));
+        provide_context(MenuSize("app"));
+        frame().child(
+            menu()
+                .child(label())
+                .child(sub_menu().trigger(label()).child(label())),
+        )
+    }
+
+    #[component]
+    fn LazyApp() -> impl IntoElement {
+        provide_context(AppMark("app"));
+        menu().child(lazy_sub_menu().trigger(label()))
+    }
+
+    fn sorted(mut texts: Vec<String>) -> Vec<String> {
+        texts.sort();
+        texts
+    }
+
+    #[test]
+    fn rust_slot_content_reads_the_context_where_it_is_placed() {
+        // The sub-menu's trigger is made by the app's view but placed by
+        // the sub-menu's, in the menu's items, in the frame: it reads the
+        // menu's size over the app's, the frame's tone and the app's mark,
+        // as the items (the menu's children) do.
+        let mut c = core();
+        c.mount_root(&Root::of::<MarkedApp>());
+        let batch = c.commit().unwrap();
+        assert_eq!(texts_of(&batch), ["sm frame app"; 3]);
+    }
+
+    #[test]
+    fn rust_slot_content_placed_later_reads_the_context_where_it_is_placed() {
+        let mut c = core();
+        c.mount_root(&Root::of::<LazyApp>());
+        let batch = c.commit().unwrap();
+        assert!(texts_of(&batch).is_empty(), "{:?}", texts_of(&batch));
+        let sub = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .expect("the sub-menu");
+        c.component_event(sub, EventKind::Press, &EventPayload::None);
+        let batch = c.commit().unwrap();
+        assert_eq!(texts_of(&batch), ["sm none app"]);
+    }
+
+    #[test]
+    fn js_slot_content_reads_the_same_contexts() {
+        let mut rust = core();
+        rust.mount_root(&Root::of::<PlainApp>());
+        let from_rust = sorted(texts_of(&rust.commit().unwrap()));
+        assert_eq!(from_rust, ["sm frame none"; 2]);
+
+        // The same tree in TSX: `<Frame><Menu><Label /><SubMenu
+        // trigger={<Label />} /></Menu></Frame>`.
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Frame>();
+        registry.register::<Menu>();
+        registry.register::<SubMenu>();
+        registry.register::<Label>();
+        c.set_components(registry);
+        let host = |id: NodeId, name: &str| {
+            [
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: crate::Prop::Component(name.into()),
+                },
+            ]
+        };
+        let insert = |parent: NodeId, child: NodeId| Op::Insert {
+            parent,
+            child,
+            before: None,
+        };
+        let mut ops = Vec::new();
+        ops.extend(host(2, std::any::type_name::<Frame>()));
+        ops.extend(host(4, std::any::type_name::<Menu>()));
+        ops.extend(host(6, std::any::type_name::<Label>()));
+        ops.extend(host(8, std::any::type_name::<SubMenu>()));
+        ops.extend([
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 10,
+                prop: crate::Prop::ComponentSlot("trigger".into()),
+            },
+        ]);
+        ops.extend(host(12, std::any::type_name::<Label>()));
+        ops.extend([
+            insert(10, 12),
+            insert(8, 10),
+            insert(4, 6),
+            insert(4, 8),
+            insert(2, 4),
+            insert(ROOT_ID, 2),
+        ]);
+        apply(&mut c, ops);
+        let from_js = sorted(texts_of(&c.commit().unwrap()));
+        assert_eq!(from_js, from_rust);
+    }
+}
+
 /// The tokens' `font-sans` is the font text is drawn with unless it sets
 /// its own, as a page's `--font-sans` is in Tailwind; a new one lays the
 /// text out again.
@@ -39195,6 +41160,63 @@ fn scroll_to_index_in_a_page_scrolls_the_page_within_its_content() {
     .unwrap();
     let batch = c.commit().unwrap();
     assert_eq!(page_scrolls(&batch), [(true, 4700.0)]);
+}
+
+/// A list in its parent's viewport scrolls with the plain scroll view
+/// around it. Measurement counts the instant scroll the list asked for in
+/// the batch, before the platform's report of it comes back.
+#[test]
+fn measuring_a_page_list_row_follows_the_pages_instant_scroll() {
+    let mut c = core();
+    page(&mut c, 100.0, &[100]);
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    let row = cell_showing(&c, 4, 10);
+    assert_eq!(c.measure(row).unwrap().page.y.0, 600.0);
+
+    c.apply(Op::Command {
+        id: row,
+        command: Command::Measure { call: 9 },
+    })
+    .unwrap();
+    c.apply(Op::Command {
+        id: 4,
+        command: Command::ScrollToIndex {
+            index: 10,
+            animated: false,
+            view_position: crate::geometry::Percentage(0.0),
+            view_offset: px(0.0),
+        },
+    })
+    .unwrap();
+    let batch = c.commit().expect("the scroll");
+    assert_eq!(page_scrolls(&batch), [(true, 600.0)]);
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    let answered = js_events(&mut c)
+        .into_iter()
+        .find_map(|(_, _, payload)| match payload {
+            EventPayload::Native { name, data } if &*name == "$return" && data["c"] == 9 => {
+                Some(data["v"].clone())
+            }
+            _ => None,
+        })
+        .expect("the measure answer");
+    assert_eq!(
+        answered["pagePosition"]["y"],
+        serde_json::json!(0.0),
+        "ref.measure() answers with the batch's coordinates"
+    );
+
+    // A report made before the scroll reaches the core after it: the
+    // instant `ScrollTo` it does not count still applies.
+    c.set_scroll_offset(2, point(px(0.0), px(0.0)), 0);
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), u32::MAX);
+    c.commit();
+    assert_eq!(c.measure(row).unwrap().page.y.0, 0.0);
 }
 
 #[test]
@@ -41553,6 +43575,98 @@ fn content_culling_turned_back_on_gives_up_far_rows() {
     assert!(made.contains(&(10 + 2 * 39)), "{made:?}");
 }
 
+/// A scroll view of height 100 holding `rows` rows of `height` points in a
+/// wrapper (id 4), the rows' ids `10 + 2 * i`, committed (and what waits
+/// made) at the top.
+fn culled_rows(rows: u32, height: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(child_view(4, 2, rows as f32 * height, &[]));
+    for i in 0..rows {
+        ops.extend(child_view(10 + 2 * i, 4, height, &[]));
+    }
+    apply(&mut c, ops);
+    for _ in 0..200 {
+        c.commit();
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    c
+}
+
+#[test]
+fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 50 under a viewport of 100.
+    let mut c = culled_rows(80, 50.0);
+    // The user scrolls 200 down: a frame later the platform has moved as
+    // far again, and the next. The window reaches three steps further
+    // than the viewport and its overscan, to 1000.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(19)), "{made:?}");
+    assert!(!made.contains(&row(20)), "{made:?}");
+    // A jump (a step of more than eight viewports, a scroll bar dragged
+    // across) reaches no further than the overscan: to 2200.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(2000.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(43)), "{made:?}");
+    assert!(!made.contains(&row(44)), "{made:?}");
+    // Up: the window reaches up, from 1800 - 100 - 3 * 200.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(1800.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(22)), "{made:?}");
+    assert!(!made.contains(&row(21)), "{made:?}");
+}
+
+#[test]
+fn a_scroll_the_core_sent_makes_nothing_ahead() {
+    let row = |i: u32| 10 + 2 * i;
+    let mut c = culled_rows(80, 50.0);
+    // The core scrolls to 200 (its first issued scroll), and the platform
+    // reports it applied: a jump, not the user's motion.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(200.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 1);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(7)), "{made:?}");
+    assert!(!made.contains(&row(8)), "{made:?}");
+}
+
+#[test]
+fn where_a_fast_scroll_goes_next_is_made_at_once() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 2: the views past the viewport are many, and wait for the
+    // turn's budget (`pace.rs`), nearest first.
+    let mut c = culled_rows(1000, 2.0);
+    // Scrolled 200 down: the next step's rows (to 500) show in the next
+    // frame and are made at once; those further (to 1000) wait.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(200.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(249)), "{made:?}");
+    assert!(!made.contains(&row(499)), "{made:?}");
+}
+
 #[test]
 fn culled_text_is_estimated_and_measured_once_it_comes_near() {
     let mut c = core();
@@ -41671,8 +43785,10 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
         c.measure(100 + 2 * 99).unwrap().frame,
         rect(0.0, 500.0 + 99.0 * 50.0, 320.0, 50.0)
     );
-    // Scrolled to 600: the placeholders within a viewport of it (500 to
-    // 800) ask for their rows, once, with no view.
+    // Scrolled to 600 in one step: the placeholders within a viewport of
+    // it (500 to 800), and as far past it as the scroll's next steps go
+    // (eight viewports at most: to 1600), ask for their rows, once, with
+    // no view.
     c.set_scroll_offset(2, point(Points::ZERO, Points(600.0)), 0);
     let batch = c.commit();
     assert!(
@@ -41680,7 +43796,10 @@ fn placeholders_ask_for_their_rows_as_they_come_near() {
             .as_ref()
             .is_none_or(|b| created_in(b).iter().all(|&id| id < 100))
     );
-    assert_eq!(asked_rows(&mut c), [100, 102, 104, 106, 108, 110]);
+    assert_eq!(
+        asked_rows(&mut c),
+        (100..=142).step_by(2).collect::<Vec<NodeId>>()
+    );
     c.set_scroll_offset(2, point(Points::ZERO, Points(590.0)), 0);
     c.commit();
     assert_eq!(asked_rows(&mut c), Vec::<NodeId>::new());
@@ -41964,6 +44083,70 @@ fn a_view_moved_without_a_bound_is_made_with_its_parent() {
     let made = created_in(&c.commit().unwrap());
     assert!(made.contains(&(10 + 2 * 30)), "{made:?}");
     assert!(!made.contains(&(10 + 2 * 29)), "{made:?}");
+}
+
+#[test]
+fn what_a_sticky_view_holds_is_made_wherever_it_sticks() {
+    // A sticky view shows away from its frame, as far as its scroll view
+    // scrolls: what it holds is made with it, and stays while it sticks.
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    // A header sticking to the top, 3000 of content, a bar sticking to the
+    // bottom (its frame at 3040, far below the viewport and its overscan),
+    // then 3000 more. Each holds a view.
+    ops.extend(child_view(
+        3,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(4, 3, 20.0, &[]));
+    ops.extend(child_view(5, 2, 3000.0, &[]));
+    ops.extend(child_view(
+        6,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(7, 6, 20.0, &[]));
+    ops.extend(child_view(8, 2, 3000.0, &[]));
+    apply(&mut c, ops);
+    // The bar sticks at the bottom of the viewport: its content is made.
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&6) && made.contains(&7), "{made:?}");
+    // Scrolled past the bar, far below the header's frame: the header
+    // sticks at the top, its content is not given up.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(5000.0)), 0);
+    let batch = c.commit().unwrap();
+    let deleted: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Delete { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !deleted.contains(&3) && !deleted.contains(&4),
+        "{deleted:?}"
+    );
 }
 
 #[test]
@@ -42364,6 +44547,216 @@ fn sticky_views_in_a_horizontal_scroll_view_stick_at_their_left() {
     apply(&mut c, ops);
     let batch = c.commit().unwrap();
     assert_eq!(sticky_of(&batch, 2), Some(vec![(4, 50.0, 1050.0)]));
+}
+
+/// How far a sticky range from `start` to `end` moves at `offset`.
+fn sticky_shift_at(start: f32, end: f32, offset: f32) -> f32 {
+    crate::scroll::sticky_shift(Points(offset), Points(start), Points(end)).0
+}
+
+/// A 400 pt scroll view: a 100 pt header, 1000 pt of content, and a 40 pt
+/// footer at 1100 whose style is `footer`.
+fn scroll_with_footer(c: &mut Core<FakeEngine>, footer: &[(&str, StyleValue<'_>)]) -> MountBatch {
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 100.0, &[]));
+    ops.extend(child_view(4, 2, 1000.0, &[]));
+    ops.extend(child_view(5, 2, 40.0, footer));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(c, ops);
+    c.commit().unwrap()
+}
+
+#[test]
+fn a_bottom_sticky_footer_stays_at_the_viewport_bottom() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    );
+    // Its place at 1100 is below the viewport: it is held at 360 (the
+    // viewport's end less its height), never before its containing block's
+    // start at 0.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 740.0, -360.0)]));
+    assert_eq!(1100.0 + sticky_shift_at(740.0, -360.0, 0.0), 360.0);
+    assert_eq!(1100.0 + sticky_shift_at(740.0, -360.0, 300.0), 660.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_stays_at_its_place_once_scrolled_to() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    );
+    // Scrolled to its place, and past it, it stays where it is laid out.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 740.0, -360.0)]));
+    assert_eq!(sticky_shift_at(740.0, -360.0, 740.0), 0.0);
+    assert_eq!(sticky_shift_at(740.0, -360.0, 900.0), 0.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_keeps_its_inset_from_the_viewport_bottom() {
+    let mut c = core();
+    let batch = scroll_with_footer(
+        &mut c,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(12.0)),
+        ],
+    );
+    // The same, 12 pt above the viewport's end: 348 for a 40 pt footer.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 752.0, -348.0)]));
+    assert_eq!(1100.0 + sticky_shift_at(752.0, -348.0, 0.0), 348.0);
+}
+
+#[test]
+fn a_bottom_sticky_footer_never_leaves_its_parent() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 500.0, &[]));
+    // A 2000 pt parent at 500, its footer at 1060.
+    ops.extend(child_view(4, 2, 2000.0, &[]));
+    ops.extend(child_view(6, 4, 560.0, &[]));
+    ops.extend(child_view(
+        5,
+        4,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("bottom", StyleValue::Number(0.0)),
+        ],
+    ));
+    ops.extend(child_view(7, 4, 1400.0, &[]));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // Held at the viewport's bottom, 360, it would be above its parent at
+    // 500: it stops at the parent's start.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 700.0, 140.0)]));
+    assert_eq!(1060.0 + sticky_shift_at(700.0, 140.0, 0.0), 500.0);
+}
+
+#[test]
+fn a_right_sticky_column_stays_at_the_viewport_right() {
+    let mut c = core();
+    let ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: Prop::Horizontal(true),
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("width", StyleValue::Number(50.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+        Op::Create {
+            id: 4,
+            tag: Tag::View,
+        },
+        style_op(4, &[("width", StyleValue::Number(700.0))]),
+        Op::Insert {
+            parent: 2,
+            child: 4,
+            before: None,
+        },
+        Op::Create {
+            id: 5,
+            tag: Tag::View,
+        },
+        style_op(
+            5,
+            &[
+                ("width", StyleValue::Number(30.0)),
+                ("position", StyleValue::Str("sticky")),
+                ("right", StyleValue::Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 2,
+            child: 5,
+            before: None,
+        },
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // At 750 in a 320 pt viewport, it is held at 290 (the viewport's end
+    // less its width), never before its containing block's start at 0.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(5, 460.0, -290.0)]));
+    assert_eq!(750.0 + sticky_shift_at(460.0, -290.0, 0.0), 290.0);
+}
+
+#[test]
+fn top_wins_over_bottom_on_a_sticky_view() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(400.0))]),
+    ];
+    ops.extend(child_view(3, 2, 100.0, &[]));
+    ops.extend(child_view(
+        4,
+        2,
+        40.0,
+        &[
+            ("position", StyleValue::Str("sticky")),
+            ("top", StyleValue::Number(10.0)),
+            ("bottom", StyleValue::Number(20.0)),
+        ],
+    ));
+    ops.extend(child_view(5, 2, 2000.0, &[]));
+    ops.push(Op::Insert {
+        parent: ROOT_ID,
+        child: 2,
+        before: None,
+    });
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    // The top inset's range, as without the bottom inset.
+    assert_eq!(sticky_of(&batch, 2), Some(vec![(4, 90.0, 2090.0)]));
 }
 
 /// The animated offsets of the sticky cells sent to view `id` in `batch`.
@@ -45297,6 +47690,127 @@ fn a_follower_follows_a_row_of_a_list_where_the_list_scrolled_it() {
     assert_eq!(frame_of(&batch, 8), Some(rect(0.0, 200.0, 3.0, 20.0)));
 }
 
+/// A follower outside a list reads the same committed coordinates as
+/// measurement and overlays when a resize anchors the list with an instant
+/// scroll in the same batch.
+#[test]
+fn a_follower_follows_a_row_through_the_lists_resize_anchor() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("flexGrow", StyleValue::Number(1.0)),
+                    ("flexDirection", StyleValue::Str("column")),
+                ],
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(
+                8,
+                &[
+                    ("position", StyleValue::Str("absolute")),
+                    ("left", StyleValue::Number(0.0)),
+                    ("width", StyleValue::Number(3.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 3,
+                child: 8,
+                before: None,
+            },
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    assert_eq!(at, 100.0 * 50.0 - 480.0, "at the end");
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 8,
+            prop: Prop::Follow(Some(crate::element::FollowTarget::of_node(last))),
+        }],
+    );
+    let batch = c.commit().expect("the follower");
+    let before = frame_of(&batch, 8).unwrap();
+    assert_eq!(before, rect(0.0, 430.0, 3.0, 50.0));
+
+    c.set_viewport(size_pt(320.0, 300.0));
+    let batch = c.commit().expect("the resize");
+    let scroll_by: f32 = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::ScrollBy { id: 2, dy, .. } => Some(dy.0),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(scroll_by, 180.0);
+    assert_eq!(
+        frame_of(&batch, 8).unwrap().origin.y.0,
+        before.origin.y.0 - scroll_by,
+        "the follower moves with the row in the resize batch"
+    );
+}
+
 #[test]
 fn a_follower_lets_go_of_a_row_whose_cell_the_list_gave_up() {
     let mut c = core();
@@ -46346,6 +48860,93 @@ mod terminal_layout {
         );
         assert_eq!(frame_of(&batch, 5), Some(rect(56.0, 0.0, 32.0, 16.0)));
         assert!(left_out(&batch, 8));
+        // The painter draws the label of the one laid out as its label.
+        assert!(view_style_of(&batch, 5).is_some_and(|s| s.shows_label));
+    }
+
+    #[test]
+    fn a_cover_control_over_a_card_is_not_shown_as_its_label() {
+        // A card's whole-card press target: a labelled control pinned over
+        // it (absolute, every inset 0) holding one empty view, and a
+        // labelled control holding nothing. Neither is an icon control
+        // whose content was left out: their content is nothing, so the
+        // layout gives them no row of their label and the painter must not
+        // draw it over the card's text.
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("alignSelf", V::Str("flex-start")),
+                ("padding", V::Number(12.0)),
+                ("borderWidth", V::Number(1.0)),
+            ],
+        );
+        ops.extend(text(3, 2, "Card title"));
+        for (id, holds) in [(5, true), (7, false)] {
+            ops.extend(view(
+                id,
+                2,
+                &[
+                    ("position", V::Str("absolute")),
+                    ("top", V::Number(0.0)),
+                    ("right", V::Number(0.0)),
+                    ("bottom", V::Number(0.0)),
+                    ("left", V::Number(0.0)),
+                ],
+            ));
+            ops.push(Op::Listen {
+                id,
+                event: EventKind::Press,
+                enabled: true,
+            });
+            ops.push(Op::SetProp {
+                id,
+                prop: Prop::Accessibility(AccessibilityProp::Label(Some("Open the card".into()))),
+            });
+            if holds {
+                ops.extend(view(id + 1, id, &[]));
+            }
+        }
+        let batch = laid_out(ops);
+        for id in [5, 7] {
+            // Pinned over the card's rows, not one row of its label.
+            let frame = frame_of(&batch, id).unwrap();
+            assert!(frame.size.height > px(16.0), "{id}: {frame:?}");
+            assert!(
+                view_style_of(&batch, id).is_none_or(|s| !s.shows_label),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_measured_leaf_stops_at_its_maximum_height() {
+        // A maximum adds no rows, so it holds for a text and a field as for
+        // any box: past it their content scrolls (a field) or is clipped.
+        // Thirty rows of 40 columns (320pt) each.
+        let long = "x".repeat(40 * 30);
+        let mut ops = view(2, ROOT_ID, &[]);
+        ops.extend(text(3, 2, &long));
+        ops.push(style_op(3, &[("maxHeight", V::Number(80.0))]));
+        ops.extend(node(5, Tag::Input, 2, &[("maxHeight", V::Number(80.0))]));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Multiline(true),
+        });
+        let mut c = core();
+        terminal(&mut c, true);
+        apply(&mut c, ops);
+        let text = frame_of(&c.commit().unwrap(), 3).unwrap();
+        c.input_changed(5, &long, 1);
+        let field = frame_of(&c.commit().unwrap(), 5).unwrap();
+        // Five rows of 16pt, not thirty.
+        assert_eq!(text.size.height, px(80.0), "{text:?}");
+        assert_eq!(field.size.height, px(80.0), "{field:?}");
+        assert_eq!(field.origin.y, px(80.0), "under the text: {field:?}");
+        // Short content keeps its own height under the maximum.
+        c.input_changed(5, &"x".repeat(50), 2);
+        let batch = c.commit().unwrap();
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.height), Some(px(32.0)));
     }
 
     #[test]
@@ -46771,6 +49372,50 @@ mod terminal_layout {
             _ => None,
         });
         assert_eq!(content, Some(size_pt(320.0, 160.0)));
+    }
+
+    /// A padded scroll view's content holds its padding once on each
+    /// side, as with Taffy's layout: a horizontal one's column of padding
+    /// each side (from 16pt) around a text that fits is as wide as the
+    /// view, and around a wider one scrolls to the right column and no
+    /// further.
+    #[test]
+    fn a_scroll_view_holds_its_trailing_padding_once() {
+        let content = |width: f32| {
+            let mut ops = node(
+                2,
+                Tag::Scroll,
+                ROOT_ID,
+                &[("width", V::Number(160.0)), ("padding", V::Number(16.0))],
+            );
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::Horizontal(true),
+            });
+            ops.extend(node(
+                4,
+                Tag::Text,
+                2,
+                &[("width", V::Number(width)), ("flexShrink", V::Number(0.0))],
+            ));
+            ops.push(Op::CreateText {
+                id: 5,
+                text: "ABCDE".into(),
+            });
+            ops.push(Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            });
+            let batch = laid_out(ops);
+            assert_eq!(frame_of(&batch, 4).map(|f| f.origin.x.0), Some(8.0));
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScrollContent { id: 2, size } => Some(size.width.0),
+                _ => None,
+            })
+        };
+        assert_eq!(content(144.0), Some(160.0));
+        assert_eq!(content(400.0), Some(416.0));
     }
 
     #[test]
@@ -48907,9 +51552,14 @@ mod terminal_layout {
         assert_eq!(frame_of(&batch, 15).map(|f| f.origin.x), Some(Points(16.0)));
     }
 
-    #[test]
-    fn a_popup_trigger_shown_as_its_chevron_is_one_column() {
-        let mut ops = view(2, ROOT_ID, &[("flexDirection", V::Str("row"))]);
+    /// An icon-only popup trigger padded each side (`Merge options`), with
+    /// `beside` after it in its row, `gap` apart.
+    fn icon_popup_trigger(beside: Option<&str>, gap: f32) -> MountBatch {
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[("flexDirection", V::Str("row")), ("gap", V::Number(gap))],
+        );
         ops.extend(pressable(
             3,
             2,
@@ -48930,12 +51580,42 @@ mod terminal_layout {
             3,
             &[("width", V::Number(16.0)), ("height", V::Number(16.0))],
         ));
-        let batch = laid_out(ops);
-        // `▾` in place of its label, with its padding's column each side.
+        if let Some(beside) = beside {
+            ops.extend(text(5, 2, beside));
+        }
+        laid_out(ops)
+    }
+
+    #[test]
+    fn a_popup_trigger_flush_against_words_is_one_column_of_its_arrow() {
+        // A split button's other half: the words beside it say what it
+        // opens, so it shows `▾` in place of its label, with its padding's
+        // column each side.
+        let batch = icon_popup_trigger(Some("Merge"), 0.0);
         assert_eq!(
             frame_of(&batch, 3).map(|f| f.size.width),
             Some(Points(24.0))
         );
+        let style = view_style_of(&batch, 3).unwrap();
+        assert!(style.shows_label && style.label_arrow_only);
+    }
+
+    #[test]
+    fn a_popup_trigger_with_no_words_beside_it_shows_its_name_and_arrow() {
+        // Alone, or apart from the words in its row (a toolbar's), only
+        // its name says what it opens: `Merge options ▾`, 15 columns, and
+        // its padding's column each side.
+        for batch in [
+            icon_popup_trigger(None, 0.0),
+            icon_popup_trigger(Some("Merge"), 8.0),
+        ] {
+            assert_eq!(
+                frame_of(&batch, 3).map(|f| f.size.width),
+                Some(Points(17.0 * 8.0))
+            );
+            let style = view_style_of(&batch, 3).unwrap();
+            assert!(style.shows_label && !style.label_arrow_only);
+        }
     }
 
     #[test]
@@ -49432,6 +52112,70 @@ mod terminal_layout {
         let batch = laid_out(ops);
         assert_eq!(frame_of(&batch, 6), Some(rect(160.0, 0.0, 8.0, 16.0)));
         assert_eq!(frame_of(&batch, 8).map(|f| f.origin.x), Some(Points(168.0)));
+    }
+
+    #[test]
+    fn a_labelled_resize_handle_is_a_divider_not_its_label() {
+        // A panel's resize handle pinned on its edge: an adjustable control
+        // with an accessibility label, holding only its grip (a small bar in
+        // an absolute strip). Its content is all left out, as an icon
+        // button's is, but it is a divider: one column, and the painter
+        // draws no label over it (one column would cut it to `…`).
+        let mut ops = view(
+            2,
+            ROOT_ID,
+            &[
+                ("width", V::Number(160.0)),
+                ("flexDirection", V::Str("row")),
+            ],
+        );
+        ops.extend(text(3, 2, "Sidebar"));
+        ops.extend(view(
+            5,
+            2,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("right", V::Number(-2.5)),
+                ("width", V::Number(6.0)),
+                ("cursor", V::Str("col-resize")),
+            ],
+        ));
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Role(
+                crate::AccessibilityRole::Adjustable,
+            )),
+        });
+        ops.push(Op::SetProp {
+            id: 5,
+            prop: Prop::Accessibility(AccessibilityProp::Label(Some("Resize the sidebar".into()))),
+        });
+        ops.extend(view(
+            6,
+            5,
+            &[
+                ("position", V::Str("absolute")),
+                ("top", V::Number(0.0)),
+                ("bottom", V::Number(0.0)),
+                ("left", V::Number(1.5)),
+                ("width", V::Number(3.0)),
+                ("justifyContent", V::Str("center")),
+            ],
+        ));
+        ops.extend(view(
+            7,
+            6,
+            &[("width", V::Number(3.0)), ("height", V::Number(0.0))],
+        ));
+        let batch = laid_out(ops);
+        assert_eq!(frame_of(&batch, 5).map(|f| f.size.width), Some(Points(8.0)));
+        assert!(
+            view_style_of(&batch, 5).is_none_or(|s| !s.shows_label),
+            "{:?}",
+            view_style_of(&batch, 5)
+        );
     }
 
     #[test]
@@ -50617,10 +53361,11 @@ fn overlays_with_a_cover_follow_its_size_changing() {
         resize(&mut c, 1904.0, 464.0),
         Some(rect(8.0, 608.0, 1904.0, 464.0))
     );
-    // Taller: its middle on the slot's, kept inside the window.
+    // Taller: its middle on the slot's, kept inside the window and 8
+    // points off its bottom edge (the snap margin).
     assert_eq!(
         resize(&mut c, 1888.0, 720.0),
-        Some(rect(8.0, 360.0, 1888.0, 720.0))
+        Some(rect(8.0, 352.0, 1888.0, 720.0))
     );
     // Back: on the slot again, not where its former height put it.
     assert_eq!(
@@ -55253,6 +57998,9 @@ mod download_decisions {
 #[path = "reconciliation_tests.rs"]
 mod reconciliation_cleanup;
 
+#[path = "component_host_tests.rs"]
+mod component_host;
+
 // Structural variants share positions without changing immediate restyling.
 mod positional_regressions {
     use super::*;
@@ -57742,4 +60490,364 @@ fn a_tab_bar_makes_every_tab_added_in_one_turn_over_frames() {
             assert!(made.contains(&id), "tab {i} view {n} was never made");
         }
     }
+}
+
+/// `cargo test -p nsh-core --release bench_measure_list_row -- --ignored --nocapture`
+///
+/// The coordinate conversion of a row inside a virtualized list, once with
+/// no scrolls in flight and once with an instant scroll's report still
+/// outstanding. Compile it on both sides of a measurement change and
+/// alternate the runs.
+#[test]
+#[ignore]
+fn bench_measure_list_row() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("flexGrow", StyleValue::Number(1.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(px(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::FollowEnd(Some(px(80.0)), false),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(100),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let (mut next_id, mut cells) = (100, Vec::new());
+    render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+    c.commit();
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollToEnd { animated: false },
+    })
+    .unwrap();
+    let mut at = scrolled(&c.commit().unwrap(), 0.0);
+    for _ in 0..4 {
+        render_binds(&mut c, &mut next_id, &mut cells, 50.0);
+        if let Some(batch) = c.commit() {
+            at = scrolled(&batch, at);
+        }
+    }
+    c.set_scroll_offset(2, point(px(0.0), px(at)), u32::MAX);
+    c.commit();
+    let last = *cells
+        .iter()
+        .max_by(|&&a, &&b| {
+            let y = |id| c.nodes[c.key(id).unwrap() as usize].frame.origin.y.0;
+            y(a).total_cmp(&y(b))
+        })
+        .unwrap();
+    assert!(c.measure(last).is_some(), "the row is placed");
+
+    let iterations = 200_000u32;
+    let run = |c: &Core<FakeEngine>, label: &str| {
+        let mut samples = [std::time::Duration::ZERO; 7];
+        for sample in &mut samples {
+            let start = Instant::now();
+            for _ in 0..iterations {
+                black_box(black_box(c).measure(black_box(last)));
+            }
+            *sample = start.elapsed() / iterations;
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "measure {label}: min / median {} / {} ns",
+            samples[0].as_nanos(),
+            samples[3].as_nanos(),
+        );
+    };
+
+    // Steady state: every scroll's report is in, nothing pending.
+    run(&c, "settled");
+
+    // An instant scroll whose report is still in flight: the window the
+    // shown-offset pipeline serves.
+    c.apply(Op::Command {
+        id: 2,
+        command: Command::ScrollTo {
+            x: px(0.0),
+            y: px(0.0),
+            animated: false,
+        },
+    })
+    .unwrap();
+    c.commit();
+    run(&c, "in-flight");
+}
+
+/// A `data:` image with no size in its style lays out at its own size, as an
+/// asset does: the bytes are in hand, so their header gives the size. One
+/// side set keeps the aspect ratio. (Native platforms had laid it out at
+/// nothing; Omamail #545.)
+#[test]
+fn data_image_uses_the_size_in_its_bytes() {
+    // A 60×30 PNG's header, percent-encoded into a `data:` URI.
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(60u32.to_be_bytes());
+    png.extend(30u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let uri: String = std::iter::once("data:image/png,".to_owned())
+        .chain(png.iter().map(|b| format!("%{b:02X}")))
+        .collect();
+    let source = || {
+        Prop::Source(Some(ImageSource {
+            uri: uri.as_str().into(),
+            ..ImageSource::default()
+        }))
+    };
+    let mut c = core();
+    let mut ops = Vec::new();
+    // Unsized; a width; a max width narrower than the image; stretched to
+    // the column (320 points) within a max width.
+    for (id, align, side) in [
+        (2, "flex-start", None),
+        (3, "flex-start", Some(("width", 120.0))),
+        (4, "flex-start", Some(("maxWidth", 40.0))),
+        (5, "stretch", Some(("maxWidth", 100.0))),
+    ] {
+        ops.push(Op::Create {
+            id,
+            tag: Tag::Image,
+        });
+        let mut style = vec![("alignSelf", StyleValue::Str(align))];
+        if let Some((prop, value)) = side {
+            style.push((prop, StyleValue::Number(value)));
+        }
+        ops.push(style_op(id, &style));
+        ops.push(Op::SetProp { id, prop: source() });
+        ops.push(Op::Insert {
+            parent: ROOT_ID,
+            child: id,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        frame_of(&batch, 2).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((60.0, 30.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 3).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((120.0, 60.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 4).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((40.0, 20.0))
+    );
+    assert_eq!(
+        frame_of(&batch, 5).map(|f| (f.size.width.0, f.size.height.0)),
+        Some((100.0, 50.0))
+    );
+}
+
+#[test]
+fn overlays_keep_the_snap_margin_from_the_window_unless_they_set_one() {
+    use StyleValue::Number;
+    let place = |margin: Option<f32>, snap: Option<f32>| {
+        let mut c = core();
+        if let Some(snap) = snap {
+            c.set_snap_to_window_margin(crate::geometry::px(snap));
+        }
+        add(
+            &mut c,
+            2,
+            Tag::View,
+            ROOT_ID,
+            &[("width", Number(20.0)), ("height", Number(20.0))],
+        );
+        add(&mut c, 8, Tag::Overlay, ROOT_ID, &[]);
+        add(
+            &mut c,
+            10,
+            Tag::View,
+            8,
+            &[("width", Number(40.0)), ("height", Number(30.0))],
+        );
+        let mut props = vec![overlay_prop(
+            8,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )];
+        if let Some(margin) = margin {
+            props.push(overlay_prop(
+                8,
+                crate::OverlayProp::Margin(crate::geometry::px(margin)),
+            ));
+        }
+        apply(&mut c, props);
+        frame_of(&c.commit().unwrap(), 8).map(|f| f.origin.x.0)
+    };
+    // 8 points by default, the app's default, and an overlay's own margin.
+    assert_eq!(place(None, None), Some(8.0));
+    assert_eq!(place(None, Some(12.0)), Some(12.0));
+    assert_eq!(place(Some(0.0), Some(12.0)), Some(0.0));
+}
+
+/// A clipping parent (`overflow-hidden`, 200×100) holding a focusable view
+/// with `classes`, placed by the parent's `padding`.
+fn focus_ring_in_clip(classes: &str, padding: f32) -> Core<FakeEngine> {
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(padding)),
+            ("overflow", StyleValue::Str("hidden")),
+        ],
+    );
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            class_op(3, classes),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    c
+}
+
+#[test]
+fn a_focus_outline_a_clipping_parent_would_cut_is_drawn_inside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2 focus:outline-offset-1", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.width, px(2.0));
+    assert_eq!(style.outline.offset, px(-2.0));
+    // Without the focus there is no ring to move.
+    c.set_states(3, 0);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert!(!style.outline.is_visible());
+}
+
+#[test]
+fn a_focus_outline_with_room_stays_outside() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-20 h-10 focus:outline-2 focus:outline-offset-1", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(1.0));
+}
+
+#[test]
+fn a_focus_outline_moves_inside_once_its_room_is_gone() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 focus:outline-2", 4.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // The parent loses its padding: the field now touches the clip.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+                ("overflow", StyleValue::Str("hidden")),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
+}
+
+#[test]
+fn a_focus_ring_shadow_a_clipping_parent_would_cut_is_inset() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = focus_ring_in_clip("w-full h-10 shadow-md focus:ring-2", 0.0);
+    c.set_states(3, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 3).unwrap();
+    let shadows = &style.effects.as_ref().unwrap().box_shadows;
+    let rings: Vec<_> = shadows
+        .iter()
+        .filter(|s| s.spread == px(2.0) && s.blur == px(0.0))
+        .collect();
+    assert_eq!(rings.len(), 1);
+    assert!(rings[0].inset);
+    // The blurred drop shadow is not a ring and stays outside.
+    assert!(shadows.iter().any(|s| s.blur.0 > 0.0 && !s.inset));
+}
+
+#[test]
+fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
+    use crate::tailwind::state::FOCUSED;
+    let mut c = core();
+    add(
+        &mut c,
+        2,
+        Tag::Scroll,
+        ROOT_ID,
+        &[
+            ("width", StyleValue::Number(200.0)),
+            ("height", StyleValue::Number(100.0)),
+            ("padding", StyleValue::Number(4.0)),
+        ],
+    );
+    // A field at the top of the content, with room, and one far below
+    // the viewport: scrolled out of sight, not clipped for good.
+    for id in [3, 4] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                class_op(id, "w-full h-40 focus:outline-2"),
+                Op::Insert {
+                    parent: 2,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit().unwrap();
+    c.set_states(4, FOCUSED);
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(0.0));
+    // Without the padding the ring passes the content's edges.
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("width", StyleValue::Number(200.0)),
+                ("height", StyleValue::Number(100.0)),
+                ("padding", StyleValue::Number(0.0)),
+            ],
+        )],
+    );
+    let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
+    assert_eq!(style.outline.offset, px(-2.0));
 }

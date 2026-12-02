@@ -9,8 +9,8 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSort, DataTableSortDirection,
-    data_table, resize_handle,
+    DataTableApi, DataTableColumn, DataTableColumnGroup, DataTableRows, DataTableSelection,
+    DataTableSort, DataTableSortDirection, data_table, resize_handle,
 };
 use nsh_core::{
     Command, MountItem, NodeId, Size,
@@ -132,6 +132,211 @@ fn header_and_body_rows_carry_the_row_role() {
         )),
         "no cell or title stands outside a row"
     );
+}
+
+#[test]
+fn a_hidden_column_shows_no_title_or_cells() {
+    let mut app = start::<HiddenQuote>();
+    app.wait_for("AAPL").unwrap();
+    for shown in [
+        "MSFT", "symbol", "change", "open", "1.2", "-0.4", "true", "false",
+    ] {
+        assert!(app.shows(shown), "{shown} shows");
+    }
+    for gone in ["last", "231.5", "412"] {
+        assert!(!app.shows(gone), "{gone} does not show");
+    }
+}
+
+/// [`Quotes`] with the `last` column hidden.
+#[component]
+fn HiddenQuote() -> impl IntoElement {
+    let mut last = column("last");
+    last.hidden = true;
+    quotes_table().columns(vec![
+        column("symbol"),
+        last,
+        column("change"),
+        column("open"),
+    ])
+}
+
+/// A hidden column is left out of keyboard movement, by its definition
+/// index: `change` is still column 2.
+#[component]
+fn KeysPastHidden() -> impl IntoElement {
+    let chosen = signal(String::from("none"));
+    let mut hidden = column("last");
+    hidden.hidden = true;
+    view()
+        .child(
+            data_table()
+                .h(px(120.0))
+                .cell_selectable(true)
+                .columns(vec![column("symbol"), hidden, column("change")])
+                .data(
+                    DataTableRows::new(1)
+                        .texts("symbol", ["AAPL"])
+                        .numbers("last", [231.5])
+                        .numbers("change", [1.2]),
+                )
+                .on_selection_change(move |s: &Option<DataTableSelection>| {
+                    if let Some(s) = s {
+                        chosen.set(format!("{:?}:{:?}", s.row, s.column));
+                    }
+                }),
+        )
+        .child(text(move || format!("Chosen {}", chosen.get())))
+}
+
+#[test]
+fn the_arrows_skip_a_hidden_column() {
+    let mut app = start::<KeysPastHidden>();
+    app.wait_for("AAPL").unwrap();
+    app.press("text:AAPL").unwrap();
+    app.wait_for("Chosen Some(0):Some(0)").unwrap();
+    app.press_key("right").unwrap();
+    app.wait_for("Chosen Some(0):Some(2)").unwrap();
+}
+
+/// A selected column (`last`, at index 1) that the app hides: the table
+/// lets the selection go.
+#[component]
+fn HideSelected() -> impl IntoElement {
+    let hidden = signal(false);
+    let selected = signal(String::from("none"));
+    let dt = component_ref::<nsh_base::DataTable>();
+    let read = move || {
+        if let Some(api) = dt.api::<DataTableApi>() {
+            selected.set(format!("{:?}", api.selection().and_then(|s| s.column)));
+        }
+    };
+    let columns = move || {
+        let mut last = column("last");
+        last.hidden = hidden.get();
+        vec![column("symbol"), last, column("change")]
+    };
+    view()
+        .child(
+            view()
+                .test_id("select")
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = dt.api::<DataTableApi>() {
+                        let mut selection = DataTableSelection::default();
+                        selection.column = Some(1);
+                        api.select(Some(selection));
+                    }
+                    read();
+                })
+                .child(text("Select")),
+        )
+        .child(
+            view()
+                .test_id("hide")
+                .h(px(20.0))
+                .on_press(move || {
+                    hidden.set(true);
+                    read();
+                })
+                .child(text("Hide")),
+        )
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(columns)
+                .data(
+                    DataTableRows::new(1)
+                        .texts("symbol", ["AAPL"])
+                        .numbers("last", [231.5])
+                        .numbers("change", [1.2]),
+                )
+                .component_ref(&dt),
+        )
+        .child(text(move || format!("Selected {}", selected.get())))
+}
+
+#[test]
+fn hiding_the_selected_column_clears_the_selection() {
+    let mut app = start::<HideSelected>();
+    app.wait_for("AAPL").unwrap();
+    app.press("id:select").unwrap();
+    app.wait_for("Selected Some(1)").unwrap();
+    app.press("id:hide").unwrap();
+    app.wait_for("Selected None").unwrap();
+}
+
+/// A table whose `last` column the app hides and shows again, with buttons
+/// for the ref's width and dump.
+#[component]
+fn HideRestore() -> impl IntoElement {
+    let hidden = signal(false);
+    let seen = signal(String::from("-"));
+    let dt = component_ref::<nsh_base::DataTable>();
+    let read = move || {
+        if let Some(api) = dt.api::<DataTableApi>() {
+            let widths: Vec<_> = api.column_widths().iter().map(|w| w.0).collect();
+            seen.set(format!("{:?} {:?}", widths, api.dump(None, None).headers));
+        }
+    };
+    let columns = move || {
+        let mut last = column("last");
+        last.hidden = hidden.get();
+        last.width = Some(px(100.0));
+        vec![column("symbol"), last, column("change")]
+    };
+    let button = |id: &'static str, action: Box<dyn Fn()>| {
+        view()
+            .test_id(id)
+            .h(px(20.0))
+            .on_press(action)
+            .child(text(id))
+    };
+    let set_width = button(
+        "width",
+        Box::new(move || {
+            if let Some(api) = dt.api::<DataTableApi>() {
+                api.set_column_width("last".into(), px(150.0));
+            }
+        }),
+    );
+    let toggle = button("toggle", Box::new(move || hidden.update(|h| *h = !*h)));
+    let read_button = button("read", Box::new(read));
+    view()
+        .child(set_width)
+        .child(toggle)
+        .child(read_button)
+        .child(
+            data_table()
+                .h(px(120.0))
+                .columns(columns)
+                .data(
+                    DataTableRows::new(1)
+                        .texts("symbol", ["AAPL"])
+                        .numbers("last", [231.5])
+                        .numbers("change", [1.2]),
+                )
+                .component_ref(&dt),
+        )
+        .child(text(move || format!("Seen {}", seen.get())))
+}
+
+#[test]
+fn hiding_and_showing_a_column_keeps_its_width_and_place() {
+    let mut app = start::<HideRestore>();
+    app.wait_for("AAPL").unwrap();
+    app.press("id:width").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Seen [120.0, 150.0, 120.0] [\"symbol\", \"last\", \"change\"]")
+        .unwrap();
+    app.press("id:toggle").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Seen [120.0, 150.0, 120.0] [\"symbol\", \"change\"]")
+        .unwrap();
+    app.press("id:toggle").unwrap();
+    app.press("id:read").unwrap();
+    app.wait_for("Seen [120.0, 150.0, 120.0] [\"symbol\", \"last\", \"change\"]")
+        .unwrap();
 }
 
 /// [`Quotes`] in a page that `id:toggle` hides with `display: none` and
@@ -940,6 +1145,58 @@ fn the_horizontal_bar_spans_the_scrolling_columns_only() {
     assert_eq!(bar.bounds.size.width.0, 400.0);
 }
 
+/// [`WideFixed`] with its fixed left column hidden.
+#[component]
+fn WideFixedHidden() -> impl IntoElement {
+    let mut columns = Vec::new();
+    for (key, fixed) in [
+        ("a", nsh_base::data_table::ColumnFixed::Left),
+        ("b", nsh_base::data_table::ColumnFixed::None),
+        ("c", nsh_base::data_table::ColumnFixed::None),
+        ("d", nsh_base::data_table::ColumnFixed::None),
+        ("e", nsh_base::data_table::ColumnFixed::Right),
+    ] {
+        let mut c = column(key);
+        c.width = Some(px(if key == "a" || key == "e" {
+            100.0
+        } else {
+            300.0
+        }));
+        c.fixed = fixed;
+        c.hidden = key == "a";
+        columns.push(c);
+    }
+    data_table()
+        .h(px(200.0))
+        .row_count(Some(2))
+        .columns(columns)
+}
+
+#[test]
+fn hiding_a_fixed_column_frees_its_width() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let config = EngineConfig {
+        viewport,
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<WideFixedHidden>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let nodes = app.screen().layout_nodes();
+    let bar = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("data-table-scrollbar"))
+        .expect("the bar");
+    assert_eq!(bar.bounds.origin.x.0, 0.0);
+    assert_eq!(bar.bounds.size.width.0, 500.0);
+    assert!(!app.shows("a"), "the hidden fixed column's title is gone");
+}
+
 /// Quotes sorted by symbol whose parts have typed styles
 /// (`StyleRefinement`, as a Rust app types them): the root's bold weight
 /// for all the text, titles red but the sorted one blue (its part comes
@@ -1009,4 +1266,59 @@ fn typed_row_styles_merge_in_order_the_later_winning() {
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
     assert_eq!(color("text:AAPL"), nsh_core::Color(0xff00_00ff));
     assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
+}
+
+/// Quotes whose only typed part styles (`StyleRefinement`, as a Rust app
+/// types them) are on parts the table adds as its state changes: a
+/// selected row red, a hovered one blue, the sorted title green. Pressing
+/// `Sort` sorts by symbol.
+#[component]
+fn TypedStateStyles() -> impl IntoElement {
+    use nsh_base::{DataTableStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+    let mut styles = DataTableStyles::default();
+    styles.row_selected = Some(color(0xff0000));
+    styles.row_hover = Some(color(0x0000ff));
+    styles.header_cell_sorted = Some(color(0x00ff00));
+    let sorted = signal(false);
+    view()
+        .child(
+            data_table()
+                .h(px(200.0))
+                .columns(vec![column("symbol")])
+                .data(DataTableRows::new(2).texts("symbol", ["AAPL", "MSFT"]))
+                .sort(move || {
+                    sorted.get().then(|| {
+                        let mut sort = DataTableSort::default();
+                        sort.key = "symbol".into();
+                        sort
+                    })
+                })
+                .styles(styles),
+        )
+        .child(text("Sort").on_press(move || sorted.set(true)))
+}
+
+#[test]
+fn typed_styles_of_parts_the_state_adds_apply_when_it_adds_them() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TypedStateStyles>())
+    };
+    // A desktop, for the pointer to rest on a row.
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let color = |app: &Headless, selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_ne!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    app.press("text:AAPL").unwrap();
+    assert_eq!(color(&app, "text:AAPL"), nsh_core::Color(0xff00_00ff));
+    app.hover("text:MSFT").unwrap();
+    assert_eq!(color(&app, "text:MSFT"), nsh_core::Color(0x0000_ffff));
+    assert_ne!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
+    app.press("text:Sort").unwrap();
+    assert_eq!(color(&app, "text:symbol"), nsh_core::Color(0x00ff_00ff));
 }

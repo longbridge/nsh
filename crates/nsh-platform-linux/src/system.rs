@@ -80,8 +80,8 @@ use std::{
 
 use gtk4::{self as gtk, gdk, gio, glib, prelude::*};
 use nsh_core::{
-    Bounds, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
-    Points, ROOT_ID,
+    AlertDialogRequest, Bounds, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    PayloadValue, Points, ROOT_ID,
     geometry::{Point, Size, px},
     platform::clipboard,
 };
@@ -102,7 +102,9 @@ const FADE_OUT: f64 = 120.0;
 const CSS: &str = "
 window.nsh-transparent, window.nsh-transparent .nsh-light, window.nsh-transparent .nsh-dark { background: none; }
 window.nsh-no-shadow, window.nsh-no-shadow.csd { box-shadow: none; }
-.nsh-dialog-backdrop { background-color: rgba(0, 0, 0, 0.4); }
+/* An alert sits over the window undimmed, as a macOS sheet does: its card's
+   shadow sets it apart. An action sheet dims what is behind it. */
+.nsh-dialog-backdrop.sheet { background-color: rgba(0, 0, 0, 0.4); }
 .nsh-dialog-card {
   border-radius: 12px; padding: 20px;
   background-color: #ffffff; color: #0a0a0a; border: 1px solid #e5e5e5;
@@ -850,6 +852,7 @@ fn portal_scheme(value: &glib::Variant) {
     });
     if changed {
         system_changed();
+        crate::tray::scheme_changed();
     }
 }
 
@@ -1242,15 +1245,19 @@ pub(crate) fn blocks_activation(view: &NshView) -> bool {
     })
 }
 
-/// Shows `dialog` over the surface: a card in the middle (an alert) or at
-/// the bottom (an action sheet) over a dimmed backdrop. Answers the
+/// Shows `dialog` over the surface: a card in the middle (an alert, the
+/// window behind it not dimmed) or at the bottom (an action sheet, over a
+/// dimmed backdrop). Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     let backdrop = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .css_classes(["nsh-dialog-backdrop"])
         .build();
+    if dialog.sheet {
+        backdrop.add_css_class("sheet");
+    }
     let previous_focus = glib::WeakRef::new();
     // Shown in the window the user is in.
     let host = crate::window::key_root(surface);

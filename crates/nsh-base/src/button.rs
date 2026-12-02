@@ -25,6 +25,15 @@ pub struct ButtonProps {
     /// refuse them.
     #[prop(default)]
     pub busy: Prop<bool>,
+    /// Expanded or collapsed (ARIA's `aria-expanded`), for a button that
+    /// opens something: `Some(true)` while what it opens is shown. `None`
+    /// (the default): it opens nothing, and screen readers say neither.
+    pub expanded: Prop<Option<bool>>,
+    /// Opens a popup (ARIA's `aria-haspopup`): a menu or a popover the app
+    /// shows itself, whose being open `expanded` says. Without it, an
+    /// `expanded` button is a disclosure that shows its content in place.
+    #[prop(default)]
+    pub has_popup: Prop<bool>,
     /// What screen readers say, when its content is not enough (an icon).
     pub accessibility_label: Prop<Option<SharedString>>,
     /// What activating the button does, for screen readers, as a view's
@@ -54,8 +63,8 @@ pub enum ButtonEvent {
     PressUp,
 }
 
-/// A press target that owns its behavior (presses, the disabled, selected
-/// and busy states, its role for screen readers) and leaves its look to the
+/// A press target that owns its behavior (presses, the disabled, selected,
+/// busy and expanded states, its role for screen readers) and leaves its look to the
 /// app: no colors, sizes or label of its own. The app's `class` and `style`
 /// style it, its states with `active:`, `hover:`, `focus-visible:` (the
 /// keyboard's ring), `selected:` and `disabled:` classes or `activeStyle`,
@@ -75,6 +84,8 @@ pub fn Button(props: ButtonProps, cx: Scope<ButtonEvent>) -> impl IntoElement {
         .accessibility_state(move || AccessibilityState {
             selected: props.selected.get(),
             busy: props.busy.get(),
+            expanded: props.expanded.get(),
+            has_popup: props.has_popup.get(),
             ..AccessibilityState::default()
         })
         .selected_style(props.selected_style)

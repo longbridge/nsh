@@ -220,23 +220,29 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         .filter_map(|set| set.specifier().map(str::to_owned))
         .collect();
     host.tests = true;
-    // It keeps no model in a development session (`nsh test --attach`).
-    host.attach = false;
-    // A test session (`nsh test --target windows`): the surface keeps the
-    // model the agent's steps see, from the first bundle on (posted
-    // messages keep their order, so it comes before the bundle).
+    host.attach = true;
+    // A test session (`nsh test --target windows`), or a development
+    // session `nsh test --attach` may drive: the surface keeps the model the
+    // agent's steps see, from the first bundle on (posted messages keep
+    // their order, so it comes before the bundle). Only a test changes how
+    // the app runs (`Surface::testing`).
     let key_of_surface = surface.key();
     // The surface's UI thread, taken here: the dev client's and the
     // agent's threads post back to it.
     let thread = surface.ui_thread();
-    let tester = nsh_testing::agent::Tester::new(move |model| {
+    let keep_model = move |model, testing| {
         thread.invoke(move || {
             if let Some(surface) = crate::surface::Surface::by_key(key_of_surface) {
-                surface.set_test_model(Some(model));
+                surface.set_test_model(Some(model), testing);
             }
         });
         Box::new(crate::agent::WindowsNative::new(key_of_surface, thread))
-    });
+            as Box<dyn nsh_testing::agent::Native>
+    };
+    let tester = nsh_testing::agent::Tester::with_attach(
+        move |model| keep_model(model, true),
+        move |model| keep_model(model, false),
+    );
     let tests = tester.clone();
     let started = DevClient::start(url, host, move |event| {
         // Taken off the UI thread: a step waits for what it does there.

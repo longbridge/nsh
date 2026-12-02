@@ -49,6 +49,16 @@
 // (JSON; it throws when the payload is not); events sent before the app
 // runs are delivered, in order, once it starts.
 //
+// `player.registerComponent(name, factory)` registers a native component
+// (`nativeComponent(name)` in the app) before the app runs, as a page's
+// host module (`createHost(player)`) does: a factory gets
+// `ctx.emit(name, data)`, which reaches the app's `on<Name>`, and
+// `ctx.setSize(width, height)`, the size its style leaves open, and
+// returns `{ element, setProp(name, value), command?(name, args),
+// destroy?() }`: `element` fills the view, `setProp` gets each prop as it
+// changes, `undefined` for one removed. Names starting with `nsh/` are
+// NSH's own.
+//
 // A split bundle (`nsh build --split`) loads its chunks on demand: from
 // `chunks[id]` when given (`app.<digest>.js` on a CDN), else `id` relative
 // to the entry:
@@ -334,6 +344,10 @@ const KEYFRAMES = `
 .nsh-box-none { pointer-events: none; }
 .nsh-inert, .nsh-inert * { pointer-events: none !important; }
 .nsh-clip { overflow: clip; }
+/* \`hitSlop\`: a view takes presses this far around its bounds, as on the native backends. The browser hit-tests
+   the box around it as the view: outside its parent too, under the views drawn over it, and cut by an ancestor
+   that clips its overflow. */
+.nsh-slop::before { content: ""; position: absolute; inset: var(--nsh-slop); }
 /* Chromium drops the backdrop filters (or their masks) inside a view that clips with \`corner-shape\` corners
    (placeCorners): such a view with a backdrop-filtered view inside clips with circular corners of the radius. */
 .nsh-curve-clip:has(.nsh-backdrop) { corner-shape: round !important; border-radius: var(--nsh-round) !important; }
@@ -432,7 +446,9 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 .nsh-dialog button { display: block; width: 100%; border: 0; border-top: 0.5px solid rgba(0,0,0,.2); background: none;
   font: 17px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #007aff; padding: 11px; cursor: default; }
 /* Dialogs on desktop browsers: the in-surface cards of the Linux and macOS backends. */
-.nsh-desktop .nsh-dialog-backdrop { background: rgba(0,0,0,.4); }
+/* A desktop alert sits over the window undimmed, as a macOS sheet does: its card's shadow sets it apart. */
+.nsh-desktop .nsh-dialog-backdrop { background: none; }
+.nsh-desktop .nsh-dialog-backdrop.nsh-sheet-backdrop { background: rgba(0,0,0,.4); }
 .nsh-desktop .nsh-dialog { width: min(340px, calc(100% - 64px)); border-radius: 12px; padding: 20px; text-align: left;
   background: #fff; color: #0a0a0a; border: 1px solid #e5e5e5; box-shadow: 0 10px 30px rgba(0,0,0,.25);
   font: 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -2171,6 +2187,7 @@ class Player {
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
     this.fileOperations.clear();
+    for (const el of [...(this.componentViews ?? [])]) this.dropComponent(el);
     for (const id of [...this.requests.keys()]) this.fetchCancel(id);
     for (const id of [...this.websockets.keys()]) this.websocketCancel(id);
     clearTimeout(this.timer);
@@ -2566,10 +2583,15 @@ class Player {
   // Mounting ------------------------------------------------------------
 
   apply(batch) {
+    // The inputs whose value from JS the batch dropped as stale: a
+    // selection JS set with it in the batch is stale too (its offsets are
+    // for the text JS had, not for what the user typed since).
+    this.staleValues = null;
     for (const item of batch) {
       const handler = this[`op_${item[0]}`];
       if (handler) handler.call(this, item);
     }
+    this.staleValues = null;
     this.endLayoutAnimation();
     if (this.changedStacks.size) this.reconcileStacks();
     if (this.removals.length) this.finishRemovals();
@@ -2664,10 +2686,18 @@ class Player {
       }
       kids.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
       if (host.style.readingFlow !== "source-order") host.style.readingFlow = "source-order";
-      kids.forEach(([, , child], i) => {
-        if (child._readingOrder === i) return;
-        child._readingOrder = i;
-        child.style.readingOrder = String(i);
+      // Each child's position along the axis is its order when those are
+      // apart by a pixel or more: a cell keeps it while the list scrolls,
+      // so only the cells bound to other rows are written again (the rank
+      // in the window would shift every cell's by one whenever a row
+      // enters or leaves it). Otherwise (a grid's row, positions too
+      // close or out of range), the rank.
+      const ordered = kids.every(([at], i) => Math.abs(at) < 2e9 && (i === 0 || Math.floor(at) > Math.floor(kids[i - 1][0])));
+      kids.forEach(([at, , child], i) => {
+        const order = ordered ? Math.floor(at) : i;
+        if (child._readingOrder === order) return;
+        child._readingOrder = order;
+        child.style.readingOrder = String(order);
       });
     }
     this.readingHosts.clear();
@@ -2889,6 +2919,7 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
+    this.dropComponent(el);
     if (el._video) {
       this.leftPlaying?.delete(el);
       // A removed media element keeps playing until it is collected.
@@ -3388,6 +3419,15 @@ class Player {
     el.classList.toggle("nsh-inert", pe === "none");
     el.classList.toggle("nsh-box-none", pe === "box-none");
     el.classList.toggle("nsh-area", !!props.selectableView);
+    // `hitSlop`, as [top, right, bottom, left]: the box around the view `.nsh-slop` draws for the hit test.
+    const [top, right, bottom, left] = (props.hitSlop ?? [0, 0, 0, 0]).map((v) => Math.max(0, v));
+    const slop = top || right || bottom || left ? `${-top}px ${-right}px ${-bottom}px ${-left}px` : null;
+    if ((el._slop ?? null) !== slop) {
+      el._slop = slop;
+      el.classList.toggle("nsh-slop", !!slop);
+      if (slop) el.style.setProperty("--nsh-slop", slop);
+      else el.style.removeProperty("--nsh-slop");
+    }
     this.updateFocusable(el);
     this.updateTouchAction(el);
   }
@@ -3437,9 +3477,9 @@ class Player {
     // its view is no button around it.
     const button = el._pressable && el._kind !== "input";
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
-    // A combo box that is an input is its field, which keeps the focus
-    // (`fieldAria`).
-    set("role", el._field && p.role === "combobox" ? null : role);
+    // A combo box or text box that is an input is its field, which keeps
+    // the focus (`fieldAria`); the view around it is no second element.
+    set("role", el._field && (p.role === "combobox" || p.role === "textbox") ? null : role);
     if (!el._field) {
       set("aria-label", p.label ?? el._textLabel);
       set("aria-description", p.hint);
@@ -3551,7 +3591,10 @@ class Player {
     // A combo box's field is the combo box: the focus stays in it while
     // its list is open, and its active descendant is the highlighted row.
     const combobox = p.role === "combobox";
-    set("role", combobox && "combobox");
+    // A text box's field is the text box, and a textarea is multi-line.
+    const textbox = p.role === "textbox";
+    set("role", combobox ? "combobox" : textbox ? "textbox" : null);
+    set("aria-multiline", textbox && field.tagName === "TEXTAREA" ? "true" : null);
     set("aria-expanded", combobox && p.expanded != null ? String(p.expanded) : null);
     set("aria-haspopup", combobox && p.hasPopup && "listbox");
     // A field made after the relations takes them (`linkRelations`).
@@ -4902,8 +4945,24 @@ class Player {
       a.y += dy;
       if (a.at) a.at = [a.at[0] + dx, a.at[1] + dy];
     }
-    el.scrollLeft += dx;
-    el.scrollTop += dy;
+    // From where the last of these put it, not from the offset the
+    // browser reports back: that is rounded (to pixels), and several in
+    // one frame each adding to a rounded offset leave the list short of
+    // where the core put it by more than its slack. A list following its
+    // end then takes itself for scrolled up and stops following.
+    const [x, y] = this.scrollAim(el);
+    el.scrollLeft = x + dx;
+    el.scrollTop = y + dy;
+    el._aim = [x + dx, y + dy];
+  }
+
+  /** Where the core's last `ScrollBy` put `el`, while the browser's offset
+   * is that one rounded; else (the user or another scroll moved it since)
+   * the browser's. */
+  scrollAim(el) {
+    const [x, y] = el._aim ?? [NaN, NaN];
+    const near = (aim, at) => Math.abs(aim - at) < 1;
+    return [near(x, el.scrollLeft) ? x : el.scrollLeft, near(y, el.scrollTop) ? y : el.scrollTop];
   }
 
   op_sbh([, id, behavior]) {
@@ -5066,7 +5125,7 @@ class Player {
 
   /** Places `cell`'s track along its range of travel and the cell in it:
    * it sticks the distance from its range's start to its frame's from the
-   * scroll view's start. */
+   * scroll view's start; with an end inset, from the viewport's end. */
   placeTrack(cell) {
     const f = cell._frame;
     const range = cell._range;
@@ -5080,18 +5139,50 @@ class Player {
     // the list starts at `origin`.
     const page = cell._track._page;
     const origin = page ? this.trackOrigin(cell._track, horizontal) : 0;
-    const content = list._content?.[horizontal ? 0 : 1] ?? 0;
-    const travel = page ? range[1] - range[0] : Math.min(range[1] - range[0], content - at - size);
-    const length = size + Math.max(0, travel);
     const t = cell._track.style;
+    const s = cell.style;
+    const travel = range[1] - range[0];
+    if (travel < 0) {
+      // `bottom` / `right`: the track reaches from the containing block's
+      // start to the cell's normal place, and the cell is held at the
+      // viewport's end less its inset while that place is past it.
+      const lead = -travel;
+      cell._trackLead ??= document.createElement("div");
+      if (cell._trackLead.parentNode !== cell._track) {
+        cell._track.insertBefore(cell._trackLead, cell);
+      }
+      cell._trackLead.style.width = `${horizontal ? lead : 0}px`;
+      cell._trackLead.style.height = `${horizontal ? 0 : lead}px`;
+      t.left = `${horizontal ? f[0] + travel : f[0]}px`;
+      t.top = `${horizontal ? f[1] : f[1] + travel}px`;
+      t.width = `${horizontal ? size - travel : 0}px`;
+      t.height = `${horizontal ? 0 : size - travel}px`;
+      const viewport = list._frame
+        ? list._frame[horizontal ? 2 : 3]
+        : horizontal
+          ? list.clientWidth
+          : list.clientHeight;
+      const inset = `${range[0] - (at + origin) - size + viewport}px`;
+      s.left = "auto";
+      s.top = "auto";
+      s.right = horizontal ? inset : "auto";
+      s.bottom = horizontal ? "auto" : inset;
+      s.width = `${f[2]}px`;
+      s.height = `${f[3]}px`;
+      return;
+    }
+    cell._trackLead?.remove();
+    const content = list._content?.[horizontal ? 0 : 1] ?? 0;
+    const length = size + Math.max(0, page ? travel : Math.min(travel, content - at - size));
     t.left = `${f[0]}px`;
     t.top = `${f[1]}px`;
     t.width = `${horizontal ? length : 0}px`;
     t.height = `${horizontal ? 0 : length}px`;
-    const s = cell.style;
     const inset = `${at + origin - range[0] + (cell._stickyOffset ?? 0)}px`;
     s.left = horizontal ? inset : "auto";
     s.top = horizontal ? "auto" : inset;
+    if (s.right) s.right = "auto";
+    if (s.bottom) s.bottom = "auto";
     s.width = `${f[2]}px`;
     s.height = `${f[3]}px`;
   }
@@ -6273,7 +6364,11 @@ class Player {
 
   op_iv([, id, text, count]) {
     const field = this.view(id)?._field;
-    if (!field || count < field._count) return;
+    if (!field) return;
+    if (count < field._count) {
+      (this.staleValues ??= new Set()).add(id);
+      return;
+    }
     if (field._composing) {
       field._pending = [text, count];
       return;
@@ -7677,10 +7772,15 @@ class Player {
           this.pressFocus = el._field;
         } else if (el) this.focusPressable(el);
         break;
-      case "blur":
+      case "blur": {
+        // A view that is not a field lets go of the focus it holds only: a
+        // field focused elsewhere keeps it. The root (`dismiss_keyboard`)
+        // blurs whatever has the focus.
+        const active = document.activeElement;
         if (el?._field) el._field.blur();
-        else document.activeElement?.blur?.();
+        else if (id === ROOT_ID || (el && el.contains(active))) active?.blur?.();
         break;
+      }
       case "clearSelection": {
         // The selection of the selectable view `el` is, is in or holds:
         // `selectionchange` then reports `""`.
@@ -7697,7 +7797,9 @@ class Player {
         if (area) getSelection()?.selectAllChildren(area);
         break;
       }
-      case "setSelection": el?._field?.setSelectionRange(args[0], args[1]); break;
+      case "setSelection":
+        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
         // `input` reports it. `execCommand` edits the focused field only.
@@ -7801,6 +7903,15 @@ class Player {
       case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
+      // `ref.command(name, args)` of a registered native component.
+      case "native": {
+        try {
+          el?._component?.command?.(args[0], args[1]);
+        } catch (error) {
+          this.componentFailed(args[0], error);
+        }
+        break;
+      }
       case "imageInfo": this.imageInfo(args[0], args[1]); break;
       case "back": this.defaultBack(); break;
       case "setAppUrl": this.setPageUrl(args[0]); break;
@@ -9176,13 +9287,98 @@ class Player {
     return !!this.reducedMotion?.matches;
   }
 
-  /** Registered native components are the native apps' own: the web has none, so the box stays empty (said once per name). */
-  op_comp([, , name]) {
+  /**
+   * Registers native component `name` (`nativeComponent(name)` in the app)
+   * for elements created from then on, replacing one of that name: a
+   * page's host module (`createHost(player)`) registers its components so,
+   * before the app runs. Names starting with `nsh/` are NSH's own and are
+   * refused.
+   */
+  registerComponent(name, factory) {
+    if (typeof name !== "string" || !name || name.startsWith("nsh/")) throw new Error(`cannot register native component "${name}"`);
+    if (typeof factory !== "function") throw new Error(`native component "${name}": the factory is not a function`);
+    (this.registeredComponents ??= new Map()).set(name, factory);
+    this.missingComponents?.delete(name);
+  }
+
+  /** The factory `registerComponent` registered for `name`. */
+  componentFactory(name) {
+    return this.registeredComponents?.get(name);
+  }
+
+  /**
+   * A registered native component (`registerComponent`) in view
+   * `id`: its element fills the view. Without one of that name, or when its
+   * factory throws, the box stays empty (said once per name).
+   */
+  op_comp([, id, name]) {
+    const el = this.view(id);
+    const factory = this.componentFactory(name);
+    if (el && factory) {
+      const ctx = {
+        emit: (event, data = null) => {
+          if (el._component === component) this.event(id, "onNativeEvent", { name: event, data });
+        },
+        setSize: (width, height) => {
+          if (el._component === component) this.call((w) => w.nsh_component_size(id, width, height));
+        },
+      };
+      let component;
+      try {
+        component = factory(ctx);
+      } catch (error) {
+        this.componentFailed(name, error);
+        return;
+      }
+      if (!component?.element) {
+        this.componentFailed(name, new Error("its factory returned no element"));
+        return;
+      }
+      this.dropComponent(el);
+      component.element.classList.add("nsh-fill");
+      el.append(component.element);
+      el._component = component;
+      (this.componentViews ??= new Set()).add(el);
+      return;
+    }
     if (this.missingComponents?.has(name)) return;
     (this.missingComponents ??= new Set()).add(name);
     const message = `native component "${name}" is not available on the web: its view stays empty`;
     console.warn("[nsh]", message);
     this.options.onLog?.("warn", message);
+  }
+
+  /** Props of view `id`'s component that changed: `[name, value]`, `[name]` for one removed. */
+  op_cprops([, id, props]) {
+    const component = this.view(id)?._component;
+    if (!component) return;
+    for (const [name, value] of props) {
+      try {
+        component.setProp?.(name, value);
+      } catch (error) {
+        this.componentFailed(name, error);
+      }
+    }
+  }
+
+  /** Takes down the component in `el` (its view is removed, or the app stops). */
+  dropComponent(el) {
+    const component = el._component;
+    if (!component) return;
+    el._component = null;
+    this.componentViews?.delete(el);
+    try {
+      component.destroy?.();
+    } catch (error) {
+      this.componentFailed("destroy", error);
+    }
+    component.element?.remove();
+  }
+
+  componentFailed(what, error) {
+    const message = `native component ${what} failed: ${error?.message ?? error}`;
+    console.error("[nsh]", message);
+    this.options.onLog?.("error", message);
   }
 
   // Input ---------------------------------------------------------------
@@ -9317,9 +9513,7 @@ class Player {
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
     root.addEventListener("mousedown", (e) => this.mouseDown(e));
-    // No page menu over the app (nor iOS's callout on a long press); fields
-    // and selectable text keep theirs.
-    root.addEventListener("contextmenu", (e) => this.contextMenu(e) || this.editable(e.target) || e.preventDefault());
+    root.addEventListener("contextmenu", (e) => this.contextMenu(e));
     root.addEventListener("copy", (e) => this.copyText(e));
     // A selectable view's `onSelectionChange`: what a copy would give.
     document.addEventListener("selectionchange", () => this.areaSelectionChanged());
@@ -10540,14 +10734,24 @@ class Player {
     this.call(() => this.withStrings([json], (p, l) => this.wasm.nsh_touch(p, l)));
   }
 
-  /** A click leaves the keyboard focus where it is (in a field, too) and
-   * selects nothing, as in native apps; fields, selectable text and hosted
+  /** A click moves no keyboard focus to what it presses and selects
+   * nothing, as in native apps, but ends a field's editing; fields, selectable text and hosted
    * pages and videos take it as usual. A touch moves the focus as the
    * browser does (a tap outside a field leaves it, and the keyboard
    * closes), unless its own press put the focus in a field (an editor's
    * text): the mouse events the browser makes of the touch would take the
    * focus to the pressable, and close the keyboard as it opens. */
   mouseDown(e) {
+    // A tap whose press focused a field (a focus command or `autoFocus`,
+    // `pressFocus`) keeps it, wherever the finger was: the mousedown the
+    // browser makes of the tap would move the focus to the view tapped,
+    // selectable text too (a terminal's rows), and the keyboard the focus
+    // raised would close as it opens. A tap on another field takes it.
+    if (this.lastPointer === "touch" && this.pressFocus && this.pressFocus === document.activeElement
+        && !e.target?.closest?.(".nsh-field")) {
+      e.preventDefault();
+      return;
+    }
     if (this.editable(e.target)) return;
     // A press on an input around its field (its padding) is the field's,
     // as on Linux and Windows: it takes the focus there, from a click as it
@@ -10561,6 +10765,16 @@ class Player {
     }
     if (this.lastPointer === "touch" && !(this.pressFocus && this.pressFocus === document.activeElement)) return;
     e.preventDefault();
+    // A click anywhere else ends a field's editing, as on the desktops and
+    // on a web page: a list's keys then reach the list, not the field. A
+    // click in a `focusable={false}` view (a completion list, a format
+    // toolbar) keeps it.
+    const focus = document.activeElement;
+    const view = this.viewOf(e.target);
+    if (e.button === 0 && view && focus?.classList?.contains("nsh-field") && this.viewOf(focus)
+        && !this.ancestors(view).some((v) => v._kind === "input" || v._props?.focusable === false)) {
+      focus.blur();
+    }
     // Which would also keep the keys from an app in an iframe.
     if (!document.hasFocus()) window.focus();
   }
@@ -11013,7 +11227,11 @@ class Player {
     } else if (p.press) {
       if (!cancelled) [p.x, p.y] = this.point(e, p.layer);
       const rect = p.press.getBoundingClientRect();
-      const inside = e.clientX >= rect.left - 8 && e.clientX <= rect.right + 8 && e.clientY >= rect.top - 8 && e.clientY <= rect.bottom + 8;
+      // A release counts 8 points past the view's hit slop, which a press may have gone down in.
+      const slop = p.press._props?.hitSlop ?? [0, 0, 0, 0];
+      const z = slop.some((v) => v > 0) && p.press instanceof Element ? this.cssZoom(p.press) : 1;
+      const [top, right, bottom, left] = slop.map((v) => Math.max(0, v) * z + 8);
+      const inside = e.clientX >= rect.left - left && e.clientX <= rect.right + right && e.clientY >= rect.top - top && e.clientY <= rect.bottom + bottom;
       this.pressOut(p, inside && !cancelled);
     }
   }

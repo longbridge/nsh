@@ -1625,7 +1625,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || merged.len() % SAMPLE_STRIDE != 0
+        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -1672,7 +1672,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.chunks_exact(SAMPLE_STRIDE) {
+    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
@@ -2266,32 +2266,42 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     mut env: JNIEnv<'_>,
     _: JClass<'_>,
     handle: jlong,
-    _frame_nanos: jlong,
+    frame_nanos: jlong,
 ) -> jfloatArray {
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
-        let changed = ui.tick(host.epoch.elapsed().as_secs_f64());
-        finish(host, &mut ui);
-        // A frame only shader views asked for: no bound value moved.
-        let mut out = if changed || ui.animating() {
-            let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
-            ui.outputs(|id, slot, value| {
-                if comps.has_instance(id) {
-                    anim_updates.push((id, slot, value));
-                    true
-                } else {
-                    false
-                }
-            })
+        let now = host.epoch.elapsed().as_secs_f64();
+        let vsync = if frame_nanos > 0 {
+            frame_nanos as f64 * 1e-9
         } else {
-            vec![0.0]
+            now
         };
-        let shading = ui.shaders.render(host.view.as_obj());
-        out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
-        out
+        if !ui.should_tick(vsync) {
+            vec![if ui.animating() { 1.0 } else { 0.0 }]
+        } else {
+            let changed = ui.tick(now, vsync);
+            finish(host, &mut ui);
+            // A frame only shader views asked for: no bound value moved.
+            let mut out = if changed || ui.animating() {
+                let comps = host.components.lock().unwrap_or_else(|e| e.into_inner());
+                ui.outputs(|id, slot, value| {
+                    if comps.has_instance(id) {
+                        anim_updates.push((id, slot, value));
+                        true
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                vec![0.0]
+            };
+            let shading = ui.shaders.render(host.view.as_obj());
+            out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
+            out
+        }
     };
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
     floats(&env, &out)
@@ -2781,7 +2791,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
     data: jni::objects::JObjectArray<'_>,
     sizes: jni::objects::JIntArray<'_>,
     lengths: jni::objects::JLongArray<'_>,
+    prepare: jboolean,
+    max_dimension: jint,
+    quality: jfloat,
+    current: jboolean,
 ) {
+    // The pick's request, as `encode.rs` sent it to `Picker.java`.
+    let request = (prepare != 0).then(|| {
+        let mut request = nsh_core::picker::PickRequest::default();
+        request.max_dimension =
+            (max_dimension > 0).then_some(nsh_core::geometry::DevicePixels(max_dimension));
+        request.quality = (quality >= 0.0).then_some(nsh_core::geometry::Percentage(quality));
+        if current != 0 {
+            request.format = nsh_core::picker::PickFormat::Current;
+        }
+        request
+    });
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let count = env.get_array_length(&data).unwrap_or(0).max(0);
@@ -2807,6 +2832,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
         if bytes.is_null() {
             let len = u64::try_from(lens[i as usize]).unwrap_or(0);
             files.push(nsh_core::picker::PickedFile::too_large(name, mime, len));
+            continue;
+        }
+        // An image: prepared as the pick asked, in a frame of its own
+        // for the local references reading it makes.
+        if let Some(request) = &request {
+            let prepared = env.with_local_frame(8, |env| {
+                Ok::<_, jni::errors::Error>(crate::picker::prepare_picked(
+                    env,
+                    JByteArray::from(bytes),
+                    &name,
+                    &mime,
+                    request,
+                ))
+            });
+            if let Ok(Some(file)) = prepared {
+                files.push(file);
+            }
             continue;
         }
         let Ok(bytes) = env.convert_byte_array(JByteArray::from(bytes)) else {

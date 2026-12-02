@@ -322,6 +322,14 @@ brand("#e11d48");
 setTheme(null); // 恢复应用的主题
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+设置浮层与窗口边缘保持的距离：菜单及其子菜单、Popover、Tooltip、HoverCard 和 Popup 都在窗口安全区域减去这段距离的范围内放置、翻转和缩小，不会贴到窗口边缘。默认 8 点；设为 `0` 时可以贴边。浮层自己的 `margin` 属性优先。Rust：`set_snap_to_window_margin(px(points))`。
+
 ## appInfo
 
 ```ts
@@ -337,7 +345,9 @@ interface AppInfo {
 ```
 
 应用构建时的信息：id、名称、版本号、构建号，以及是否为开发构建。打包产物报告的是 `nsh package`、`nsh publish` 给包的
-名称和版本（包括 `--id`、`--name`、`--version`、`--build`），没有给出时版本为 `1.0.0`、构建号为 `1`；其他构建报告
+名称和版本（包括 `--id`、`--name`、`--version`、`--build`），没有给出时版本为 `1.0.0`、构建号为 `1`。签名包报告的是
+包头中的 id、名称、版本号和构建号，也就是设备校验过的版本，即使它的 bundle 构建时用的是别的值（例如宿主应用为了回滚，
+把较早的 bundle 以新的构建号重新签名）；其他构建报告
 `nsh.json` 的 `"id"`、`"name"`、`"version"` 和 `"build"`，没有的项为 `null`。`nsh run`、`nsh dev`、`nsh test` 和不带
 `--release` 的 `nsh build` 是开发构建；`nsh package`、`nsh publish` 和 `nsh build --release` 不是。在任何平台、任何模块中
 都能读取，包括模块顶层的代码：构建会在应用的模块运行之前把这些信息交给运行时。
@@ -1191,6 +1201,31 @@ interface PerfStats {
 <If when={perfStats()}>
   <Text>{`${Math.round(perfStats()!.fps)} FPS`}</Text>
 </If>
+```
+
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
+
+在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
+
+菜单因选中一项而关闭时，可以按用户来的方式交回焦点：键盘选的，交回打开它的按钮（WAI-ARIA 菜单按钮模式）；指针选的，交给用户正在用的输入框。
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
 ```
 
 ### shadersAvailable

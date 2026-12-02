@@ -1121,3 +1121,39 @@ fn a_terminals_date_picker_shows_its_clear_and_arrow_at_its_band_s_end() {
         "× three Cells before ▾\n{bounds}"
     );
 }
+
+/// A date picker the app describes by its help line.
+#[component]
+fn DescribedDate() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            date_picker()
+                .test_id("deadline")
+                .accessibility_label("Deadline")
+                .accessibility_described_by(help)
+                .trigger(view().w(px(112.0)).child(text("Pick a day"))),
+        )
+        .child(text("Any weekday.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_trigger() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedDate>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Deadline]"),
+        Ok(Some(screen.id("text:Any weekday.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Deadline]"),
+        Ok(Some("Any weekday.".to_owned()))
+    );
+    // The trigger takes the focus: the picker around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:deadline"), Ok(None));
+}

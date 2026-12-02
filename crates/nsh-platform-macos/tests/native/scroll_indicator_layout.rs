@@ -1,8 +1,8 @@
 //! A scroll view's indicator follows its frame while a layout animation
 //! resizes it (#3188): a list beside a pane goes from `flex_grow(1.0)` to a
 //! fixed width and its rows get taller in the same commit, animated with
-//! `EaseInEaseOut` over 240 ms, the pointer over the list so the indicator
-//! shows. On every in-between frame the indicator's overlay is the list's
+//! `EaseInEaseOut` over 240 ms, with the indicator shown by a wheel step.
+//! On every in-between frame the indicator's overlay is the list's
 //! size and the indicator sits on the list's right edge, not where the old
 //! frame had it.
 //!
@@ -29,17 +29,18 @@ use nsh_platform_macos::{
     self as platform,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
-        NSEventType, NSView, NSWindow, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSScreen, NSView, NSWindow,
+        NSWindowStyleMask,
     },
     objc2_foundation::{
         NSArgumentDomain, NSDate, NSDictionary, NSPoint, NSRect, NSRunLoop, NSSize, NSString,
         NSUserDefaults,
     },
 };
+use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGContext, CGImageAlphaInfo,
-    CGImageByteOrderInfo,
+    CGBitmapContextCreate, CGBitmapContextGetData, CGColorSpace, CGContext, CGEvent,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGScrollEventUnit,
 };
 use objc2_quartz_core::CALayer;
 
@@ -164,22 +165,24 @@ fn sample(list: &NSView) -> Sample {
     }
 }
 
-/// Keeps the pointer over the list, as AppKit sends it.
-fn hover(root: &NSView, window: &NSWindow) {
+/// Shows the indicator through the root's wheel input. The two steps
+/// restore the offset, and the window stays click-through.
+fn show_indicator(root: &NSView, window: &NSWindow) {
     let at = root.convertPoint_toView(NSPoint::new(60.0, 120.0), None);
-    let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-        NSEventType::MouseMoved,
-        at,
-        NSEventModifierFlags::empty(),
-        0.0,
-        window.windowNumber(),
-        None,
-        0,
-        0,
-        0.0,
-    )
-    .expect("a mouse event");
-    root.mouseMoved(&event);
+    let height = NSScreen::screens(MainThreadMarker::from(window))
+        .firstObject()
+        .expect("the primary screen")
+        .frame()
+        .size
+        .height;
+    // A window-less event reports its screen point. Place it so that
+    // locationInWindow reads as the point of the list.
+    for dy in [-1, 1] {
+        let event = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 1, dy, 0, 0)
+            .expect("a wheel event");
+        CGEvent::set_location(Some(&event), CGPoint::new(at.x, height - at.y));
+        root.scrollWheel(&NSEvent::eventWithCGEvent(&event).expect("an AppKit wheel event"));
+    }
 }
 
 /// Flips the list to `narrow` and samples every frame until the animation
@@ -196,7 +199,7 @@ fn animate(
     } else {
         SIZE.0 - PANE as f64
     };
-    hover(root, window);
+    show_indicator(root, window);
     let start = Instant::now();
     NARROW.store(narrow as u32, Ordering::SeqCst);
     let mut frames = Vec::new();
@@ -247,14 +250,15 @@ pub(super) fn run() {
     let mtm = MainThreadMarker::new().expect("the checks run on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.finishLaunching();
-    // The indicator shows on hover unless the user only wants it while
-    // scrolling: ask for it in this process only (the argument domain is
-    // volatile and not saved).
+    // The indicator shows on hover with legacy scrollers (the system's
+    // style, which "Always" gives whatever the pointing devices): ask for
+    // it in this process only (the argument domain is volatile and not
+    // saved).
     let defaults = NSUserDefaults::standardUserDefaults();
     let shows = NSDictionary::from_slices(
         &[&*NSString::from_str("AppleShowScrollBars")],
         &[&*Retained::into_super(Retained::into_super(
-            NSString::from_str("Automatic"),
+            NSString::from_str("Always"),
         ))],
     );
     // SAFETY: a dictionary of strings for the argument domain.
@@ -301,10 +305,8 @@ pub(super) fn run() {
         .firstObject()
         .expect("the surface's root");
     pump(0.3);
-    hover(&root, &window);
-    until("the indicator showing on hover", || {
-        sample(&list).right.is_some()
-    });
+    show_indicator(&root, &window);
+    until("the indicator showing", || sample(&list).right.is_some());
 
     if let Some(runs) = std::env::var("NSH_SCROLL_INDICATOR_BENCH")
         .ok()
@@ -444,7 +446,7 @@ fn record(
     for run in 0..4 {
         // Still frames between runs.
         for _ in 0..20 {
-            hover(root, window);
+            show_indicator(root, window);
             pump(0.016);
             render(&layer, w, h, scale, &mut out);
             count += 1;

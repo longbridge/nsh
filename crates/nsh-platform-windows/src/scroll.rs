@@ -90,6 +90,7 @@ impl ScrollHost for Host<'_> {
     fn moved(&self, offset: Point<Points>) {
         self.view.moved();
         pin_sticky(self.surface, self.view);
+        crate::text_input::focused_scrolled(self.surface);
         let scrolled =
             self.surface
                 .anim
@@ -633,10 +634,10 @@ pub(crate) fn reveal(surface: &Rc<Surface>, target: &NshView) {
 
 /// Keyboard scrolling (arrows by a line, Page Up / Page Down and Space /
 /// Shift+Space by a page, Home / End to the edges) of the innermost
-/// scroll view under `(x, y)` (root coordinates; the middle of the window
-/// when the pointer is outside it) that can move that way. Fields keep
-/// their keys, also those they do not use: Down in a one-line field is no
-/// scroll. True when handled.
+/// scroll view under `(x, y)` (in the window the key came to, as the
+/// pointer's input; its middle when the pointer is outside it) that can
+/// move that way. Fields keep their keys, also those they do not use: Down
+/// in a one-line field is no scroll. True when handled.
 pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bool {
     let Some((horizontal, m)) = key_move(event) else {
         return false;
@@ -644,14 +645,20 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent, x: f32, y: f32) -> bo
     if crate::text_input::focused(surface).is_some() {
         return false;
     }
-    let root = &surface.root;
-    let (w, h) = surface.size();
+    // The root of the window the key came to, as for the pointer's input:
+    // in a window of the app's own (`<Window>`, the main one included) a
+    // pick from the surface's root stops at the window's node.
+    let root = surface.input_root();
+    let (w, h) = {
+        let size = root.state().frame.size;
+        (size.width.0, size.height.0)
+    };
     let (x, y) = if x >= 0.0 && y >= 0.0 && x < w && y < h {
         (x, y)
     } else {
         (w / 2.0, h / 2.0)
     };
-    let Some(view) = pick(root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
+    let Some(view) = pick(&root, x, y).and_then(|v| key_scroll_view(&v, horizontal, m.sign()))
     else {
         return false;
     };

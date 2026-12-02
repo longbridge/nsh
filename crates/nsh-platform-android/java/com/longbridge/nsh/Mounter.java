@@ -339,6 +339,12 @@ final class Mounter {
     private Transition[] layoutAnimation;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /**
+     * The inputs whose value from JS the batch being applied dropped as stale:
+     * a selection JS set with it in the batch is stale too (its offsets are for
+     * the text JS had, not for what the user typed since).
+     */
+    private final java.util.HashSet<Integer> staleValues = new java.util.HashSet<>();
     /** Running frame / disappearance animations, by view. */
     private final SparseArray<Animator> layoutAnimators = new SparseArray<>();
     private InputBox focused;
@@ -720,10 +726,13 @@ final class Mounter {
                     break;
                 case INPUT: input(b, objects); break;
                 case INPUT_VALUE: {
-                    View v = views.get(b.getInt());
+                    int id = b.getInt();
+                    View v = views.get(id);
                     String text = (String) objects[b.getInt()];
                     int count = b.getInt();
-                    if (v instanceof InputBox) ((InputBox) v).setValue(text, count);
+                    if (v instanceof InputBox && ((InputBox) v).setValue(text, count)) {
+                        staleValues.add(id);
+                    }
                     break;
                 }
                 case INPUT_CONTENT: {
@@ -804,12 +813,14 @@ final class Mounter {
             layoutAnimation = null;
         }
         created.clear();
+        staleValues.clear();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
         // focused before the frame draws.
         if (pendingFocus.id() != 0) retryFocus();
         settleKeyboardLeaving();
+        reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -1708,6 +1719,15 @@ final class Mounter {
         v.setRotationX(d.rotateX);
         v.setRotationY(back * d.rotateY);
         setPerspective(v, d.perspective);
+        // A sticky cell's translation is where its scroll view pins it: pin it
+        // again over the style's. The first batch sets a cell's style after
+        // its sticky range, and a later style change (a header that changes
+        // its color while pinned) would put it back in the flow until the
+        // next scroll.
+        if (!stickyHosts.isEmpty() && v instanceof Node) {
+            ScrollBox host = stickyHosts.get(((Node) v).nodeId());
+            if (host != null) host.pinSticky();
+        }
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
@@ -2033,6 +2053,46 @@ final class Mounter {
         }
         if (held.size() > 0) showHeld();
         if (out[0] != 0) host.requestFrames();
+        else reportMoves();
+    }
+
+    /**
+     * The view whose animated transform {@link #transform} is setting, or null. View's
+     * transform setters report a subtree change to accessibility whenever the value moves:
+     * set every frame, that is a content change event every 100 ms for as long as the
+     * animation runs (a looping spinner keeps a screen reader busy, and `uiautomator`
+     * never finds the window idle). As with the platform's own view animations, the frames
+     * report nothing: the NSH views on the way up hold the report ({@link #holdsReport}).
+     * The view keeps the change pending, and reports nothing else of its own meanwhile,
+     * until {@link #reportMoves} sends it: once the animations rest, and after each batch
+     * (where whatever else it shows changes).
+     */
+    View animating;
+    /** The views whose reports the frames held. */
+    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+
+    /**
+     * Whether a subtree change {@code source} reports is an animated frame's, held until
+     * {@link #reportMoves}. NSH's view groups ask before passing the report up.
+     */
+    boolean holdsReport(View source) {
+        if (animating == null) return false;
+        if (!moved.contains(source)) moved.add(source);
+        return true;
+    }
+
+    /** Sends the subtree changes the animated frames held, which also clears them on the views. */
+    void reportMoves() {
+        for (int i = 0; i < moved.size(); i++) {
+            View v = moved.get(i);
+            ViewParent parent = v.getParent();
+            // Detached since: attaching it again cleared the pending change.
+            if (parent != null && v.isAttachedToWindow()) {
+                parent.notifySubtreeAccessibilityStateChanged(v, v,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        moved.clear();
     }
 
 
@@ -2104,20 +2164,41 @@ final class Mounter {
         }
     }
 
+    /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
+    private void transform(View v, int prop, float value) {
+        animating = v;
+        try {
+            switch (prop) {
+                case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
+                case 2: v.setTranslationY(value * density); break;
+                case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); break;
+                case 4: v.setScaleX(mirror(v) != 0 ? -value : value); break;
+                case 5: v.setScaleY(value); break;
+                case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); break;
+                case 8: v.setRotationX(value); break;
+                case 9: v.setRotationY((mirror(v) == 2 ? -1 : 1) * value); break;
+                default: break;
+            }
+        } finally {
+            animating = null;
+        }
+    }
+
     /** Sets animated property `prop` of view `id`. */
     private void animated(View v, int id, int prop, float value) {
         switch (prop) {
             case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
-            case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
-            case 2: v.setTranslationY(value * density); break;
-            case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); break;
-            case 4: v.setScaleX(mirror(v) != 0 ? -value : value); break;
-            case 5: v.setScaleY(value); break;
-            case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); break;
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+                transform(v, prop, value);
+                break;
             case 8:
             case 9: {
-                if (prop == 8) v.setRotationX(value);
-                else v.setRotationY((mirror(v) == 2 ? -1 : 1) * value);
+                transform(v, prop, value);
                 Decor decor = decor(v);
                 if (decor != null) decor.applyBackface(v);
                 break;
@@ -2972,7 +3053,7 @@ final class Mounter {
             case 15: clearJsResponder(); break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
-                if (v instanceof InputBox) ((InputBox) v).select(start, end);
+                if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
                 break;
             }
             case 49: {

@@ -1785,6 +1785,18 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
     // (`text.rs`) rather than pan.
     let selects =
         area.is_some() || (!touch && !native && crate::text::selectable(&hit.view.state()));
+    // A press outside a field ends its editing, as on the other desktops:
+    // a list's keys then reach the list, not the field. A press that starts
+    // a text selection keeps the field (Ctrl+C copies around a composer).
+    if !native
+        && !selects
+        && !views.iter().any(|v| {
+            let state = v.state();
+            state.kind == ViewKind::Input || state.props.focusable == Some(false)
+        })
+    {
+        crate::text_input::blur_in(event_root(surface).upcast_ref());
+    }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
     // Where the pointer is from the edges of the root it is measured in.

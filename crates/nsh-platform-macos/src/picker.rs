@@ -14,7 +14,7 @@ use nsh_core::{
     picker::{PickRequest, PickedFile},
 };
 use nsh_engine::EngineControl;
-use nsh_platform_apple::picker::prepare_image;
+use nsh_platform_apple::picked_image;
 use objc2::{
     msg_send,
     rc::Retained,
@@ -75,7 +75,7 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
                         .filter_map(|path| {
                             let bytes = std::fs::read(path).ok()?;
                             let name = path.rsplit('/').next().unwrap_or_default();
-                            let mut file = prepare_image(bytes, name, &request)?;
+                            let mut file = picked_image::prepare(bytes, name, &request)?;
                             file.last_modified =
                                 std::fs::metadata(path).and_then(|m| m.modified()).ok();
                             Some(file)
@@ -85,93 +85,5 @@ pub(crate) fn pick_images(surface: &Rc<Surface>, id: u32, request: PickRequest) 
                 })
                 .ok();
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nsh_core::{
-        geometry::{DevicePixels, Percentage},
-        picker::{PickFormat, PickRequest},
-    };
-
-    /// A 4000×3000 HEIC and PNG made by `sips` from a generated TIFF.
-    fn sample(ext: &str, format: &str) -> Option<Vec<u8>> {
-        let dir = std::env::temp_dir().join(format!("nsh-picker-{}-{ext}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
-        let png = dir.join("base.png");
-        if !png.exists() {
-            // A 1×1 PNG `sips` scales up.
-            let pixel = [
-                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44,
-                0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 12,
-                0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01,
-                0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
-                0x60, 0x82,
-            ];
-            std::fs::write(&png, pixel).ok()?;
-            let ok = std::process::Command::new("sips")
-                .args(["-z", "3000", "4000"])
-                .arg(&png)
-                .output()
-                .ok()?
-                .status
-                .success();
-            if !ok {
-                return None;
-            }
-        }
-        let out = dir.join(format!("sample.{ext}"));
-        let ok = std::process::Command::new("sips")
-            .args(["-s", "format", format])
-            .arg(&png)
-            .arg("--out")
-            .arg(&out)
-            .output()
-            .ok()?
-            .status
-            .success();
-        ok.then(|| std::fs::read(out).ok()).flatten()
-    }
-
-    #[test]
-    fn heic_becomes_a_scaled_jpeg() {
-        let Some(heic) = sample("heic", "heic") else {
-            eprintln!("no sips HEIC encoder: skipped");
-            return;
-        };
-        let mut request = PickRequest::new(false, 1);
-        request.max_dimension = Some(DevicePixels(1000));
-        let file = super::prepare_image(heic.clone(), "IMG_1.HEIC", &request).expect("prepared");
-        assert_eq!(file.mime, "image/jpeg");
-        assert_eq!(file.name, "IMG_1.jpg");
-        assert_eq!((file.size.width.0, file.size.height.0), (1000, 750));
-        assert_eq!(&file.data[..3], &[0xff, 0xd8, 0xff]);
-        // Its own format, at its size: as it is.
-        request.max_dimension = None;
-        request.format = PickFormat::Current;
-        let kept = super::prepare_image(heic.clone(), "IMG_1.HEIC", &request).expect("kept");
-        assert_eq!(kept.mime, "image/heic");
-        assert_eq!(kept.data.len(), heic.len());
-        // Compatible without scaling: a JPEG of its size.
-        request.format = PickFormat::Compatible;
-        request.quality = Some(Percentage(0.5));
-        let jpeg = super::prepare_image(heic, "IMG_1.HEIC", &request).expect("jpeg");
-        assert_eq!((jpeg.size.width.0, jpeg.size.height.0), (4000, 3000));
-        assert_eq!(jpeg.mime, "image/jpeg");
-    }
-
-    #[test]
-    fn a_large_png_stays_a_png() {
-        let Some(png) = sample("png", "png") else {
-            return;
-        };
-        let mut request = PickRequest::new(true, 3);
-        let kept = super::prepare_image(png.clone(), "shot.png", &request).expect("kept");
-        assert_eq!(kept.data.len(), png.len());
-        request.max_dimension = Some(DevicePixels(400));
-        let file = super::prepare_image(png, "shot.png", &request).expect("prepared");
-        assert_eq!(file.mime, "image/png");
-        assert_eq!((file.size.width.0, file.size.height.0), (400, 300));
     }
 }

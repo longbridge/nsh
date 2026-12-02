@@ -67,6 +67,90 @@ fn paste(app: &mut Headless, text: &str) {
     app.paste("id:editor", &paste).unwrap();
 }
 
+#[component]
+fn LimitedFilePaste() -> impl IntoElement {
+    use nsh_base::rich_editor::view::RichEditorPastedFiles;
+    let session = session(paragraphs(&["original"]));
+    let document = session.clone();
+    let result = signal(String::new());
+    view()
+        .child(
+            rich_editor()
+                .test_id("editor")
+                .h(px(100.0))
+                .editor(session)
+                .paste_max_size(2)
+                .on_paste_files(move |files: &RichEditorPastedFiles| {
+                    let read: Vec<_> = files.files.iter().map(|f| (&f.name, &f.data)).collect();
+                    let over: Vec<_> = files
+                        .too_large
+                        .iter()
+                        .map(|f| (&f.name, &f.mime, f.size))
+                        .collect();
+                    let state = document.state();
+                    result.set(format!(
+                        "doc={:?} caret={} read={read:?} over={over:?} uris={:?} text={:?} html={:?}",
+                        doc_text(state.doc()),
+                        state.selection().from(),
+                        files.uris,
+                        files.text,
+                        files.html
+                    ));
+                }),
+        )
+        .child(text(move || result.get()))
+}
+
+#[test]
+fn files_over_the_paste_limit_are_reported_without_inserting_their_text() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("large.pdf");
+    paste.files.push(PastedFile::new(
+        "large.pdf",
+        "application/pdf",
+        vec![1, 2, 3],
+    ));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[] over=[("large.pdf", "application/pdf", 3)] uris=[] text="large.pdf" html="""#,
+    )
+    .unwrap();
+    paste
+        .files
+        .push(PastedFile::new("ok", "text/plain", vec![4, 5]));
+    paste.uris.push("file:///note".into());
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("ok", [4, 5])] over=[("large.pdf", "application/pdf", 3)] uris=["file:///note"] text="large.pdf" html="""#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_pasted_with_files_reaches_the_app() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("A1\tB1");
+    paste.html = "<table><tr><td>A1</td><td>B1</td></tr></table>".into();
+    paste
+        .files
+        .push(PastedFile::new("image.png", "image/png", vec![7]));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("image.png", [7])] over=[] uris=[] text="A1\tB1" html="<table><tr><td>A1</td><td>B1</td></tr></table>""#,
+    )
+    .unwrap();
+}
+
 // Marks.
 
 #[test]

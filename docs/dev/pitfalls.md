@@ -154,6 +154,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
+  whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
+  sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
+  input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
+  there (`exact_deletion`).
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
@@ -451,6 +456,12 @@ Things that were found the hard way. Read the section of the area you change bef
   return early on an unchanged value, `setCameraDistance` does not: it invalidates the view on every call. Animated
   values and transitions write a view's whole transform each frame, so `Mounter.setPerspective` sets it only when it
   moves (it was a fifth of the UI thread's time on the gallery's Animations demo).
+- **Android, transforms animated every frame and accessibility**: View's transform setters report a subtree change to
+  accessibility whenever the value moves, so a transform set every frame keeps a screen reader receiving content
+  changes (and `uiautomator dump` never finds the window idle) for as long as a spinner turns. The platform's own
+  view animations report nothing per frame; `Mounter.transform` holds the frames' reports in NSH's view groups and
+  sends them once the animations rest or after a batch. The transforms stay the views' own, so touches and the
+  nodes' bounds follow them. `tests/transform-a11y/run.py` checks it on a device or emulator.
 - **Android, shadows moved by fractions of a pixel**: Skia caches a shadow's blurred mask keyed on the subpixel part
   of its position, so a view moved by a fractional offset each frame blurs its shadows again every frame (on the GPU,
   each into a new render target, slow on PowerVR). `StackBox`'s push / pop slides move by whole pixels; going back to
@@ -532,6 +543,23 @@ Things that were found the hard way. Read the section of the area you change bef
   (hover targets, whether it is hovered itself) and sends no exit or enter when only `pointerEvents` changes, so `Box`
   sends itself the exit when it turns inert while hovered, and the enter when it stops being `box-none` under the
   pointer. `tests/hover-routing/run.py` checks the routing on a device or emulator.
+- **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
+  one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
+  sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
+  `Box` therefore notes, while it dispatches a DOWN, the topmost child there that it or a view inside it takes
+  touches (`coverAt` with `TouchTracker.deepest`: a box, text, image, scroll or stack view), and the box, input, text,
+  image, scroll and stack children under it refuse the DOWN (`Box.covered`): untaken, it goes to the parent. A child
+  with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
+  other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
+  emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
+  its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
+  with keys, and on the first key after touches (in touch mode no button has focus until then).
+  `SystemUi.focusByDefault` takes the last shown default button, else a cancel button, from `OnShowListener` (a
+  focus requested right after `show()` is lost as the window takes focus): `requestFocus` for keys,
+  `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
+  down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
+  `tests/alert-focus/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive

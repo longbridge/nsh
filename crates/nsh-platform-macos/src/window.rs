@@ -132,7 +132,10 @@ define_class!(
     /// there a press on the app's own views was lost. The key window hands such a press on to
     /// the content under it, so this window does too: what the title bar
     /// would only take to make the window key goes to the content's view at
-    /// that point, as do its drags and release.
+    /// that point, as do its drags and release. From macOS 27 the strip of
+    /// a hidden title bar over the content (the frame above its content
+    /// layout rectangle) needs it too, where AppKit hits the app's own view
+    /// and still gives the press only to a view that is a key stop.
     #[unsafe(super(NSWindow, NSResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
     #[ivars = WindowIvars]
@@ -210,8 +213,11 @@ impl NshWindow {
     }
 
     /// The content's view under left press `event` when, in this window
-    /// that is not key, AppKit would give it to a view outside the content
-    /// that does not accept the first mouse (the title bar's toolbar).
+    /// that is not key, AppKit would not give it to the app's own view:
+    /// either a view outside the content that does not accept the first
+    /// mouse (a toolbar the title bar has), or, from macOS 27, the title
+    /// bar's strip over the content (a hidden title bar's), where AppKit
+    /// takes a press for the title bar's own unless its view is a key stop.
     fn title_bar_press_target(&self, event: &NSEvent) -> Option<Retained<NSView>> {
         if self.isKeyWindow() {
             return None;
@@ -219,12 +225,19 @@ impl NshWindow {
         let content = self.contentView()?;
         // SAFETY: a view's superview, read on the main thread.
         let frame = unsafe { content.superview() }?;
+        let at = event.locationInWindow();
         // The frame view's superview is none: it takes window points.
-        let hit = frame.hitTest(event.locationInWindow())?;
-        if hit.isDescendantOf(&content) || hit.acceptsFirstMouse(Some(event)) {
+        let hit = frame.hitTest(at)?;
+        if hit.isDescendantOf(&content) {
+            // The title bar is the frame above the content layout rectangle.
+            let layout = self.contentLayoutRect();
+            if at.y < layout.origin.y + layout.size.height {
+                return None;
+            }
+        } else if hit.acceptsFirstMouse(Some(event)) {
             return None;
         }
-        content.hitTest(frame.convertPoint_fromView(event.locationInWindow(), None))
+        content.hitTest(frame.convertPoint_fromView(at, None))
     }
 }
 
@@ -286,7 +299,7 @@ fn make_window(
         };
         Retained::into_super(Retained::into_super(panel))
     } else {
-        new_window(mtm, rect, style, focusable, false, false)
+        new_window(mtm, rect, style, focusable, false, in_background(mtm))
     };
     // SAFETY: the window is kept in `Surface::windows` until it goes.
     unsafe { window.setReleasedWhenClosed(false) };
@@ -981,7 +994,12 @@ fn apply(
         ));
     }
     if let Some(pointer) = a.pointer_events {
-        window.setIgnoresMouseEvents(pointer == WindowPointerEvents::None);
+        crate::input::set_ignores_mouse_events(
+            surface,
+            id,
+            window,
+            pointer == WindowPointerEvents::None,
+        );
         // Not the window of a host the app is embedded in: it holds the
         // host's own views too.
         let own = id != ROOT_ID || surface.standalone.get();
@@ -1362,17 +1380,32 @@ fn show(surface: &Surface, id: NodeId, window: &NSWindow, focus: bool) {
     });
 }
 
+/// Whether a minimized key-capable window needs its restore and key steps
+/// separated. `makeKeyAndOrderFront:` combines them into an AppKit transaction
+/// that can produce stepped Dock frames for a large native window.
+fn direct_restore(minimized: bool, key: bool, can_become_key: bool) -> bool {
+    minimized && key && can_become_key
+}
+
 /// Orders `window` front: the app activates first when it may (ordering a
 /// window front in an inactive app leaves it behind the front app's), the
 /// window becomes key when it may.
 fn order_front(surface: &Surface, window: &NSWindow, activate: bool, key: bool, focus: bool) {
     let app = NSApplication::sharedApplication(surface.mtm);
-    if focus && window.isMiniaturized() {
+    let minimized = window.isMiniaturized();
+    let can_become_key = window.canBecomeKeyWindow();
+    let direct = direct_restore(minimized, key, can_become_key);
+    if focus && minimized && !direct {
         window.deminiaturize(None);
     }
     activation(app.isActive(), in_background(surface.mtm), activate, focus).apply(&app);
-    if key && window.canBecomeKeyWindow() {
-        window.makeKeyAndOrderFront(None);
+    if key && can_become_key {
+        if direct {
+            window.deminiaturize(None);
+            window.makeKeyWindow();
+        } else {
+            window.makeKeyAndOrderFront(None);
+        }
         became_key(surface, window);
     } else {
         window.orderFront(None);
@@ -1999,16 +2032,35 @@ thread_local! {
     /// no window of an app that never activates key, so the app keeps
     /// which one would be, the one the test agent's keys go to.
     static BACKGROUND_KEY: RefCell<Option<objc2::rc::Weak<NSWindow>>> = const { RefCell::new(None) };
+    /// Whether the app runs in the background ([`in_background`]), once
+    /// known: told by [`set_activation_policy`] or asked of AppKit once.
+    static BACKGROUND: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Whether the app runs in the background: it never activates, and AppKit
-/// gives none of its windows the keyboard. Costly: AppKit asks Launch
-/// Services for the policy on every call (a round trip to another process,
-/// 0.5 ms and more), so checks that run per batch ask it last, after
-/// [`background_key`] (only ever set in such an app).
+/// gives none of its windows the keyboard. AppKit asks Launch Services for
+/// the policy on every call (a round trip to another process, 0.5 ms and
+/// more): a background app's display link asked it on every frame
+/// ([`is_key`], from [`link_root`]), so it is asked once and kept. Only
+/// [`crate::run_app`] makes an app Prohibited, and it says so
+/// ([`set_activation_policy`]).
 fn in_background(mtm: MainThreadMarker) -> bool {
-    NSApplication::sharedApplication(mtm).activationPolicy()
-        == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+    BACKGROUND.with(|b| {
+        *b.get().get_or_insert_with(|| {
+            NSApplication::sharedApplication(mtm).activationPolicy()
+                == objc2_app_kit::NSApplicationActivationPolicy::Prohibited
+        })
+    })
+}
+
+/// The app was given an activation policy: it runs in the background when
+/// that is `Prohibited` ([`in_background`]).
+pub(crate) fn set_activation_policy(policy: objc2_app_kit::NSApplicationActivationPolicy) {
+    BACKGROUND.with(|b| {
+        b.set(Some(
+            policy == objc2_app_kit::NSApplicationActivationPolicy::Prohibited,
+        ))
+    });
 }
 
 fn background_key() -> Option<Retained<NSWindow>> {
@@ -2876,6 +2928,14 @@ mod tests {
             assert_eq!(activation(false, true, true, focus), Activation::None);
             assert_eq!(activation(false, false, false, focus), Activation::None);
         }
+    }
+
+    #[test]
+    fn minimized_key_windows_restore_before_becoming_key() {
+        assert!(direct_restore(true, true, true));
+        assert!(!direct_restore(false, true, true));
+        assert!(!direct_restore(true, false, true));
+        assert!(!direct_restore(true, true, false));
     }
 
     #[test]

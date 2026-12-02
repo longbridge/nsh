@@ -724,3 +724,41 @@ fn the_tap_that_focuses_the_input_on_a_phone_opens_the_list_once() {
         app.log()
     );
 }
+
+/// A combobox the app describes by its help line.
+#[component]
+fn DescribedTags() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            combobox()
+                .test_id("tags")
+                .items(vec![SelectItem::new("rust", "Rust")])
+                .accessibility_label("Tags")
+                .accessibility_described_by(help)
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(text("Up to three tags.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_input() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedTags>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Tags]"),
+        Ok(Some(screen.id("text:Up to three tags.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Tags]"),
+        Ok(Some("Up to three tags.".to_owned()))
+    );
+    // The input takes the focus: the combobox around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}

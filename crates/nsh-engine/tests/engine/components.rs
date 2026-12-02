@@ -980,7 +980,7 @@ fn alert_dialogs_resolve_with_the_action_chosen() {
         });
         dialog.expect("a dialog")
     };
-    let answer = |dialog: &nsh_core::Dialog, index: f64| {
+    let answer = |dialog: &nsh_core::AlertDialogRequest, index: f64| {
         engine.control().dispatch_event(
             ROOT_ID,
             EventKind::Dialog,
@@ -2347,10 +2347,13 @@ type Route = { name: string };
 const a = createNavStack<Route>([{ name: "home" }]);
 const b = createNavStack<Route>([{ name: "more" }]);
 const tab = signal<"a" | "b">("b");
-setTimeout(() => b.push({ name: "viewer" }), 30);
-setTimeout(() => tab.set("a"), 60);
-setTimeout(() => tab.set("b"), 90);
-setTimeout(() => b.pop(), 120);
+const steps = [
+  () => b.push({ name: "viewer" }),
+  () => tab.set("a"),
+  () => tab.set("b"),
+  () => b.pop(),
+];
+let step = 0;
 
 const page = (route: Route) => (
   <NavPage
@@ -2366,6 +2369,7 @@ const page = (route: Route) => (
 
 mount(() => (
   <View style={{ flex: 1 }}>
+    <View onPress={() => steps[step++]()} />
     <View style={{ flex: 1, display: tab() === "a" ? "flex" : "none" }}>
       <NavStack state={a} style={{ flex: 1 }}>{page}</NavStack>
     </View>
@@ -2383,39 +2387,54 @@ mount(() => (
 fn the_page_shown_decides_the_orientations() {
     use nsh_core::{ModalConfig as M, platform::Os};
 
-    let (_engine, rx) = start_in(
+    let (engine, rx) = start_in(
         ORIENTATIONS,
         Environment {
             os: Os::Android,
             ..Environment::default()
         },
     );
-    let mut sent = Vec::new();
-    until(&rx, |batch| {
-        for item in &batch.items {
-            if let MountItem::Command {
-                id: ROOT_ID,
-                command: Command::Orientations(bits),
-            } = item
-            {
-                sent.push(*bits);
-            }
-        }
-        sent.len() >= 4
-    });
-    // Tab b shows a page with none (the home page with portrait is in the
-    // hidden tab): nothing sent. The viewer pushed: landscape. Tab a shown:
-    // its home page's portrait. Tab b again: the viewer's. Popped, with tab
-    // a hidden: the app's own.
+    let orientation = |item: &MountItem| match item {
+        MountItem::Command {
+            id: ROOT_ID,
+            command: Command::Orientations(bits),
+        } => Some(*bits),
+        _ => None,
+    };
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let next = first
+        .items
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .expect("the step trigger");
     assert_eq!(
-        sent,
-        [
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            M::PORTRAIT,
-            M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT,
-            0,
-        ]
+        first.items.iter().find_map(orientation),
+        None,
+        "the hidden page does not set portrait"
     );
+
+    // Wait for each native command before taking the next step; wall-clock
+    // timers can become due together and coalesce into one commit.
+    let landscape = M::LANDSCAPE_LEFT | M::LANDSCAPE_RIGHT;
+    for expected in [landscape, M::PORTRAIT, landscape, 0] {
+        engine
+            .control()
+            .dispatch_event(next, EventKind::Press, EventPayload::None);
+        let batches = until(&rx, |batch| {
+            batch.items.iter().any(|item| orientation(item).is_some())
+        });
+        let sent: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(orientation)
+            .collect();
+        assert_eq!(sent, [expected]);
+    }
 }
 
 const BACK: &str = r#"import { mount, signal, Text } from "nsh";
@@ -3579,6 +3598,53 @@ fn a_component_host_takes_the_accessibility_props_of_a_view() {
         )),
         "the host hears the actions assistive technologies perform"
     );
+}
+
+const BASE_FOCUSABLE_HOST: &str = r#"import { mount, Text, View } from "nsh";
+import { Button, Switch } from "nsh/base";
+
+function App() {
+  return (
+    <View>
+      <Button testID="skipped" focusable={false}>
+        <Text>Pointer only</Text>
+      </Button>
+      <Switch testID="switch" focusable={false} />
+      <Button testID="stop">
+        <Text>Stop</Text>
+      </Button>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// `focusable` on a component goes on its host, the view Tab stops at, as
+/// on a view: false leaves a pressable component to the pointer, and a
+/// component given none keeps its own.
+#[test]
+fn a_component_host_takes_focusable() {
+    let (_engine, rx) = start(BASE_FOCUSABLE_HOST);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let focusable = |test_id: &str| {
+        first
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::ViewProps { props, .. } if props.test_id.as_deref() == Some(test_id) => {
+                    Some(props.focusable)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{test_id}"))
+    };
+    assert_eq!(focusable("skipped"), Some(false));
+    assert_eq!(focusable("switch"), Some(false));
+    assert_eq!(focusable("stop"), None);
 }
 
 const BASE_SWITCH: &str = r##"import { mount, signal, Text, View } from "nsh";
@@ -5597,7 +5663,18 @@ fn popups_report_their_open_change_first(environment: Environment) {
             heard.push(format!("{name} {life}"));
             let wanted = format!("Heard: {}", heard.join(", "));
             press(view);
-            let batches = until(&rx, |b| shows(b, &wanted));
+            // No platform here reports a sheet's motion end, so on touch
+            // screens its lifecycle follows the 2 s fallback cap: wait past
+            // it rather than for 500 ms of quiet.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut batches = vec![];
+            while let Ok(batch) = rx.recv_deadline(deadline) {
+                let done = shows(&batch, &wanted);
+                batches.push(batch);
+                if done {
+                    break;
+                }
+            }
             assert!(
                 batches.iter().any(|b| shows(b, &wanted)),
                 "{wanted}: {:?}",

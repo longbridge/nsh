@@ -9,7 +9,7 @@ use std::{
 };
 
 #[cfg(feature = "std-crypto")]
-use hmac::Mac;
+use hmac::{KeyInit as _, Mac};
 use nsh_core::{element::PropError, js::host::HostInput};
 #[cfg(feature = "std-crypto")]
 use sha2::Digest;

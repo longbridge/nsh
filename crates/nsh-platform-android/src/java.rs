@@ -44,10 +44,11 @@ pub(crate) struct Java {
     pub(crate) activities_can_start: JStaticMethodID,
     pub(crate) activities_output_file: JStaticMethodID,
     pub(crate) activities_content_uri: JStaticMethodID,
-    /// `com.longbridge.nsh.Picker`: the picker's image preparation (any
-    /// thread).
+    /// `com.longbridge.nsh.Picker`: the decoding and encoding of the
+    /// picker's image preparation (any thread).
     pub(crate) picker: GlobalRef,
-    pub(crate) picker_prepare_file: JStaticMethodID,
+    pub(crate) picker_probe: JStaticMethodID,
+    pub(crate) picker_encode: JStaticMethodID,
     /// `com.longbridge.nsh.NativeProxy`: Java interfaces implemented in
     /// Rust ([`crate::proxy`]; any thread).
     pub(crate) proxy: GlobalRef,
@@ -125,7 +126,7 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
         text_prepare: env.get_static_method_id(
             text_class,
             "prepare",
-            "(Ljava/lang/String;[I[F[Ljava/lang/String;IIIFIFFF[F)Ljava/lang/Object;",
+            "(Ljava/lang/String;[I[F[Ljava/lang/String;IIIFFIFFF[F)Ljava/lang/Object;",
         )?,
         text_measure: env.get_static_method_id(text_class, "measure", "(Ljava/lang/Object;F)J")?,
         text_layout: env.get_static_method_id(
@@ -198,10 +199,11 @@ pub(crate) fn init(vm: JavaVM) -> jni::errors::Result<()> {
             "contentUri",
             "(Ljava/lang/String;)[Ljava/lang/Object;",
         )?,
-        picker_prepare_file: env.get_static_method_id(
+        picker_probe: env.get_static_method_id(picker_class, "probe", "([B)[Ljava/lang/Object;")?,
+        picker_encode: env.get_static_method_id(
             picker_class,
-            "prepareFile",
-            "(Ljava/lang/String;Ljava/lang/String;IFZ)[Ljava/lang/Object;",
+            "encode",
+            "([BIIIZF)[Ljava/lang/Object;",
         )?,
         proxy_create: env.get_static_method_id(
             proxy_class,

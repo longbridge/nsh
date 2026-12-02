@@ -143,7 +143,9 @@ part (`classes.nodes` / `styles.nodes` by type name, then `type[attr=value]`), n
 is `"bullet"` or `"ordered"` (the starter's lists) carry a marker the view draws in the `listMarker` part, absolutely
 placed in the indent before the item (`•`, `◦`, `▪` by bulleted depth, or the number from the list's
 `extra.listMarkerStart` attribute, `order` by default), as TextView places its markers; it is not in the document and
-takes no positions; a textblock is one text whose spans are its texts with
+takes no positions; a task item (`extra.render = "task"`) is a row of a `Checkbox` filling the `taskCheckbox` part's
+box, whose indicator holds a `✓` in the `taskCheckmark` part while `checked` and the app gives that part classes or a
+style (without it nothing is drawn, as before the part existed), and its content; a textblock is one text whose spans are its texts with
 their marks' parts (`classes.marks`), split at inline decorations (their `class`); inline leaves are their one-unit
 `leafText` (a line break), attachments (their node view), their `renderText` as a span of their part (a mention's
 `@name`, still one position: a press inside it lands on its nearer side), else a box of their part; widget decorations are
@@ -187,7 +189,11 @@ instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held 
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
 character it holds is a line of it, and the candidates open where its text ends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
+again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
+caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
+`shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
+than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
+too, and the sink set again. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
 marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
@@ -275,7 +281,12 @@ children do. The app places them in the content box's points, which `nodeRect(po
 Tables (`view/table.rs`): the tree walk flattens a table (a node whose spec's `extra.tableRole` is `"table"`): its
 cells, row after row, are the table's children; rows have no view. The table's block is a grid (`grid()`): a column
 per column of its `TableMap`. The grid measures the rendered cells, including inline node views, with
-`fit-content(20rem)` for each automatic track. A saved `colwidth` or live resize sets a track to that width, at least
+`fit-content(20rem)` for each automatic track (`minmax(min-content,auto)` with `fullWidth`: the grid is as wide as the
+scroll view, so the free space stretches those tracks, long text wraps, and a column that cannot wrap overflows the
+grid and scrolls; when every column has a width, the last one's track is `minmax(<width>,auto)`, so the table never
+shrinks below the editor's text after the last resize; a drag narrowing that column while it is drawn wider than its
+width, which would show nothing, saves nothing, while narrowing it in a table wider than the editor is saved). The
+table's hit bounds reach its last cell, so the handles of columns past the editor's edge still resize. A saved `colwidth` or live resize sets a track to that width, at least
 `cellMinWidth`. Each row fits its content and is at least its saved `height`. The horizontal scroll view gives the
 grid room to measure its contents and scrolls when it is wider than the editor. Each cell is placed at its map slots (`col-start` / `col-end` /
 `row-start` / `row-end`, so spans and rowspans need no row views) and takes its node part as other blocks do. The
@@ -288,7 +299,8 @@ beside it may be nearer), and a press on a cell's or table's own padding places 
 cell. Up and Down on a cell's first or last visual line go to the cell above or below at the goal x (with no such
 cell, the keymaps' `arrow` leaves the table); Tab and Shift-Tab are the `table` extension's keys. Over the content,
 `controls` draws the tables' handles while the document can be edited: on desktops a 6-point band on each column's
-right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`), the column- or
+right border and each row's bottom border (`resizable`; the last column's when `lastColumnResizable`; a press anywhere
+on a band resizes, including the half of the last column's or row's band past the table's edge), the column- or
 row-resize cursor, its line (`tableResizeHandle`, the theme's `primary`) on hover and while dragged; a drag previews
 the new size in the grid's tracks and commits `setColumnWidth` / `setRowHeight` once on release (at least
 `cellMinWidth`, rows 16 points). The current cell gets a column grip on the table's top border and a row grip
@@ -499,7 +511,7 @@ A port of prosemirror-tables with Tiptap's table extensions on top. Nothing in i
 is its spec's `extra.tableRole` (`"table"`, `"row"`, `"cell"`, `"header_cell"`, `TableRole`), and
 `table_node_types(schema)` finds the four (cached by name in the schema; a cached `NodeType` would hold its schema).
 `tables::nodes` gives Tiptap's specs: `table` (`tableRow+`, isolating, `extra.render = "table"` plus the options the
-view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`), `tableRow` (`height`), `tableCell` / `tableHeader`
+view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`, `fullWidth`), `tableRow` (`height`), `tableCell` / `tableHeader`
 (`block+`, isolating, `colspan`, `rowspan`, `colwidth`: one width per spanned column, 0 for none). HTML is Tiptap's
 (`<table style><colgroup>…<tbody>`, `data-colwidth`).
 
@@ -538,7 +550,7 @@ view reads: `cellMinWidth`, `resizable`, `lastColumnResizable`), `tableRow` (`he
   `setRowHeight({row, height, table})`; `table` is the position before a table, the selection's by default. The
   Rust API takes `Points`; JSON takes numbers, `null` for none. Tiptap's Tab is `go_to_next_cell_or_add_row`.
 - The kit (`extensions/kit.rs`): `table` (options `HTMLAttributes`, `resizable`, `cellMinWidth`,
-  `lastColumnResizable`, `allowTableNodeSelection`; Tab, Shift-Tab, Backspace / Delete deleting a fully selected
+  `lastColumnResizable`, `allowTableNodeSelection`, `fullWidth`; Tab, Shift-Tab, Backspace / Delete deleting a fully selected
   table; `fix_tables_plugin` and `table_editing`), `tableRow`, `tableCell`, `tableHeader`, and `table_kit()`
   (`tableKit`), outside `starter_kit`. In JS: `TableKit`, `RichTable`, `RichTableRow`, `RichTableHeader`,
   `RichTableCell` (`nsh/base`'s `Table*` names are the `Table` component's) and the command helpers of

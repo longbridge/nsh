@@ -39,7 +39,33 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
      * applies per draw op and the shadow fades with the content. */
     @Override
     public boolean hasOverlappingRendering() {
-        return !decor.hasOuterShadows();
+        if (decor.hasOuterShadows()) return false;
+        if (getClass() == Box.class
+                && getChildCount() == 0
+                && !hasShader()
+                && getForeground() == null
+                && (getBackground() == null || getBackground() == decor)
+                && decor.hasSingleDecoration()) {
+            return false;
+        }
+        return true;
+    }
+
+    /** An animated frame's report goes no further ({@link Mounter#animating}). */
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (!mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+    }
+
+    /**
+     * While its animated transform is set, none: the box reports the change itself, to its
+     * parent, which holds it ({@link Mounter#animating}). A box with children that is not
+     * important for accessibility would report through the nearest ancestor that is, maybe
+     * the host, whose parent is not NSH's.
+     */
+    @Override
+    public ViewParent getParentForAccessibility() {
+        return mounter.animating == this ? null : super.getParentForAccessibility();
     }
 
     boolean clip;
@@ -321,6 +347,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         stale = true;
+        if (culledCorners) invalidate();
     }
 
     /** Whether a transition started here still runs. */
@@ -584,14 +611,26 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
                 drawInCorners(canvas);
                 return;
             }
+            culledCorners = false;
             canvas.save();
             canvas.clipPath(shape);
             super.dispatchDraw(canvas);
             canvas.restore();
         } else {
+            culledCorners = false;
             super.dispatchDraw(canvas);
         }
     }
+
+    /**
+     * Whether the last {@link #drawInCorners} display list skipped any corner
+     * layer or dispatch. While true, {@link #onDescendantInvalidated}
+     * invalidates this box so its display list re-records (running up to four
+     * {@link #hasDrawingInRect} walks) on any descendant change, including
+     * property-only animations such as transforms or alpha. Keep
+     * {@link #hasDrawingInRect} lightweight and allocation-free.
+     */
+    private boolean culledCorners;
 
     /**
      * Draws the children clipped to continuous corners without clipping to
@@ -612,32 +651,146 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private void drawInCorners(Canvas canvas) {
         float left = edges[0], top = edges[1], right = edges[2], bottom = edges[3];
         float l = edges[4], t = edges[5], r = edges[6], b = edges[7];
-        if (l >= r || t >= b || layeredChild()) {
-            int layer = canvas.saveLayer(left, top, right, bottom, null);
-            canvas.clipRect(left, top, right, bottom);
-            super.dispatchDraw(canvas);
-            for (Path p : outside) canvas.drawPath(p, eraser);
-            canvas.restoreToCount(layer);
+        if (l >= r || t >= b) {
+            if (!hasDrawingInRect(this, left, top, right, bottom)) {
+                culledCorners = true;
+                return;
+            }
+            culledCorners = false;
+            drawFullCornerLayer(canvas, left, top, right, bottom);
             return;
         }
-        float[][] bands = {{left, t, right, b}, {l, top, r, t}, {l, b, r, bottom}};
-        for (float[] band : bands) {
-            if (band[2] <= band[0] || band[3] <= band[1]) continue;
+        int corners = 0;
+        if (l > left && t > top && hasDrawingInRect(this, left, top, l, t)) corners |= 1;
+        if (right > r && t > top && hasDrawingInRect(this, r, top, right, t)) corners |= 2;
+        if (right > r && bottom > b && hasDrawingInRect(this, r, b, right, bottom)) corners |= 4;
+        if (l > left && bottom > b && hasDrawingInRect(this, left, b, l, bottom)) corners |= 8;
+        if (corners == 0) {
+            culledCorners = true;
             canvas.save();
-            canvas.clipRect(band[0], band[1], band[2], band[3]);
+            canvas.clipRect(left, top, right, bottom);
             super.dispatchDraw(canvas);
             canvas.restore();
+            return;
         }
-        float[][] squares = {{left, top, l, t}, {r, top, right, t}, {r, b, right, bottom}, {left, b, l, bottom}};
-        for (int q = 0; q < 4; q++) {
-            float[] s = squares[q];
-            if (s[2] <= s[0] || s[3] <= s[1]) continue;
-            int layer = canvas.saveLayer(s[0], s[1], s[2], s[3], null);
-            canvas.clipRect(s[0], s[1], s[2], s[3]);
-            super.dispatchDraw(canvas);
-            canvas.drawPath(outside[q], eraser);
-            canvas.restoreToCount(layer);
+        if (layeredChild()) {
+            culledCorners = false;
+            drawFullCornerLayer(canvas, left, top, right, bottom);
+            return;
         }
+        culledCorners = corners != 0x0f;
+        drawCornerBand(canvas, left, t, right, b);
+        drawCornerBand(canvas, l, top, r, t);
+        drawCornerBand(canvas, l, b, r, bottom);
+        if ((corners & 1) != 0) drawCornerSquare(canvas, 0, left, top, l, t);
+        if ((corners & 2) != 0) drawCornerSquare(canvas, 1, r, top, right, t);
+        if ((corners & 4) != 0) drawCornerSquare(canvas, 2, r, b, right, bottom);
+        if ((corners & 8) != 0) drawCornerSquare(canvas, 3, left, b, l, bottom);
+    }
+
+    private void drawFullCornerLayer(Canvas canvas, float left, float top, float right, float bottom) {
+        int layer = canvas.saveLayer(left, top, right, bottom, null);
+        canvas.clipRect(left, top, right, bottom);
+        super.dispatchDraw(canvas);
+        for (Path p : outside) canvas.drawPath(p, eraser);
+        canvas.restoreToCount(layer);
+    }
+
+    private void drawCornerBand(Canvas canvas, float x0, float y0, float x1, float y1) {
+        if (x1 <= x0 || y1 <= y0) return;
+        canvas.save();
+        canvas.clipRect(x0, y0, x1, y1);
+        super.dispatchDraw(canvas);
+        canvas.restore();
+    }
+
+    private void drawCornerSquare(Canvas canvas, int q, float x0, float y0, float x1, float y1) {
+        int layer = canvas.saveLayer(x0, y0, x1, y1, null);
+        canvas.clipRect(x0, y0, x1, y1);
+        super.dispatchDraw(canvas);
+        canvas.drawPath(outside[q], eraser);
+        canvas.restoreToCount(layer);
+    }
+
+    private static boolean hasUnboundedDrawable(android.graphics.drawable.Drawable d) {
+        if (d instanceof android.graphics.drawable.RippleDrawable) {
+            return ((android.graphics.drawable.RippleDrawable) d).getNumberOfLayers() == 0;
+        }
+        if (d instanceof android.graphics.drawable.LayerDrawable) {
+            android.graphics.drawable.LayerDrawable layer = (android.graphics.drawable.LayerDrawable) d;
+            for (int i = 0; i < layer.getNumberOfLayers(); i++) {
+                if (hasUnboundedDrawable(layer.getDrawable(i))) return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Whether any visible drawing descendant of {@code group} may intersect
+     * {@code [rx0, ry0, rx1, ry1]} in {@code group}'s local coordinates.
+     * Transformed, filtered, shadowed, outlined, or unclipped descendants are
+     * treated conservatively.
+     */
+    private static boolean hasDrawingInRect(ViewGroup group, float rx0, float ry0, float rx1, float ry1) {
+        int sx = group.getScrollX(), sy = group.getScrollY();
+        for (int i = 0; i < group.getChildCount(); i++) {
+            View child = group.getChildAt(i);
+            if (child.getVisibility() != View.VISIBLE || child.getAlpha() <= 0f) continue;
+            if (!child.getMatrix().isIdentity()
+                    || Effects.layered(child)
+                    || child.getElevation() > 0f
+                    || child.getTranslationZ() > 0f
+                    || hasUnboundedDrawable(child.getForeground())
+                    || hasUnboundedDrawable(child.getBackground())) {
+                return true;
+            }
+            Decor d = Decor.of(child);
+            if (d != null && (d.hasOuterShadows() || d.outlineWidth > 0)) return true;
+            float cl = child.getLeft() - sx, ct = child.getTop() - sy;
+            float cr = child.getRight() - sx, cb = child.getBottom() - sy;
+            boolean intersects = cr > rx0 && cl < rx1 && cb > ry0 && ct < ry1;
+            if (child.getClass() == Box.class) {
+                Box box = (Box) child;
+                if (box.hasShader() && box.shaderOverflow > 0) return true;
+                if (intersects) {
+                    if (box.hasShader()
+                            || box.decor.hasAnyDecoration()
+                            || box.getForeground() != null
+                            || (box.getBackground() != null && box.getBackground() != box.decor)) {
+                        return true;
+                    }
+                    if (hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
+                } else if (!box.clip && hasDrawingInRect(box, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+                    return true;
+                }
+            } else if (child instanceof ViewGroup) {
+                ViewGroup childGroup = (ViewGroup) child;
+                if (intersects) {
+                    if (!child.willNotDraw() || (child instanceof Box)) return true;
+                    if (child.getForeground() != null) return true;
+                    if (d != null) {
+                        if (d.hasAnyDecoration() || (child.getBackground() != null && child.getBackground() != d)) {
+                            return true;
+                        }
+                    } else if (child.getBackground() != null) {
+                        return true;
+                    }
+                    if (hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) return true;
+                } else {
+                    if (child instanceof TextBox
+                            && ((TextBox) child).textIntersects(rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+                        return true;
+                    }
+                    if (!childGroup.getClipChildren()
+                            && hasDrawingInRect(childGroup, rx0 - cl, ry0 - ct, rx1 - cl, ry1 - ct)) {
+                        return true;
+                    }
+                }
+            } else if (intersects) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Whether a child draws through a layer of its own. */
@@ -799,6 +952,10 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     private boolean dispatchTouch(MotionEvent e) {
         if (pointerEvents == 1) return false;
         int action = e.getActionMasked();
+        // Under a sibling box that takes touches where the finger lands: the
+        // touch went to it (and, untaken, goes on to the parent), never on to
+        // the views it covers, as UIKit's hit test gives it to the topmost view.
+        if (action == MotionEvent.ACTION_DOWN && covered(this)) return false;
         // Outside its clip path, neither the box nor its children: the touch
         // goes on to what is under it.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
@@ -837,7 +994,58 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             View target = slopTarget(e.getX(), e.getY());
             if (target != null) return dispatchInside(target, e);
         }
+        if (action == MotionEvent.ACTION_DOWN) {
+            downCover = coverAt(e.getX(), e.getY());
+            try {
+                return super.dispatchTouchEvent(e);
+            } finally {
+                downCover = null;
+            }
+        }
         return super.dispatchTouchEvent(e);
+    }
+
+    // While a DOWN is dispatched to the children: the topmost child at its point that takes touches there
+    // ({@link #coverAt}), which the children under it leave it to.
+    private View downCover;
+
+    /** Whether {@code v} is under the sibling box that the DOWN being dispatched landed on. */
+    static boolean covered(View v) {
+        ViewParent parent = v.getParent();
+        if (!(parent instanceof Box)) return false;
+        View cover = ((Box) parent).downCover;
+        return cover != null && cover != v;
+    }
+
+    /**
+     * The topmost child at ({@code x}, {@code y}) of this view, in the order ViewGroup offers a touch to its
+     * children (by Z, then the later one), when it or a view inside it takes touches there
+     * ({@link TouchTracker#deepest}): a box, text, image, scroll or stack view. The children that take none there
+     * (pointerEvents none, box-none with nothing under the point, a transparent view as UIKit's hit test skips) are
+     * passed over, as the touch goes on through them; null when the topmost other child is no NSH view.
+     */
+    private View coverAt(float x, float y) {
+        int count = getChildCount();
+        if (count < 2) return null;
+        java.util.ArrayList<View> order = new java.util.ArrayList<>(count);
+        for (int i = count - 1; i >= 0; i--) order.add(getChildAt(i));
+        order.sort((a, b) -> Float.compare(b.getZ(), a.getZ()));
+        for (View c : order) {
+            if (c.getVisibility() != VISIBLE) continue;
+            float[] pt = {x + getScrollX() - c.getLeft(), y + getScrollY() - c.getTop()};
+            android.graphics.Matrix m = c.getMatrix();
+            if (!m.isIdentity()) {
+                android.graphics.Matrix inverse = new android.graphics.Matrix();
+                if (m.invert(inverse)) inverse.mapPoints(pt);
+            }
+            if (pt[0] < 0 || pt[1] < 0 || pt[0] >= c.getWidth() || pt[1] >= c.getHeight()) continue;
+            Decor clipped = Decor.of(c);
+            if (clipped != null && clipped.clipsOut(c, pt[0], pt[1])) continue;
+            if (!(c instanceof Node) || (c instanceof Box && ((Box) c).contentWrapper)) return null;
+            if (c.getAlpha() <= 0.01f || TouchTracker.deepest(c, pt[0], pt[1]) == null) continue;
+            return c;
+        }
+        return null;
     }
 
     /**
