@@ -329,8 +329,8 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
   platform reports the span's node `FOCUSED` (`set_states`, so `focus:` and `focus-within` follow) and `Focus` /
   `Blur`, and Return presses it (`PressDown` / `PressUp` / `Press` to the span, as a click on its characters). The
-  headless driver walks links (`Screen::tab_stops`); the TUI is next; macOS, the web, Windows, Linux and GPUI follow
-  in a later change, drawing their focus cue over the link's rects.
+  headless driver walks links (`Screen::tab_stops`), the TUI and the web (`linkStops`, the browser's ring on the link's
+  elements) too; macOS, Windows, Linux and GPUI follow in a later change, drawing their focus cue over the link's rects.
   A ref's `focus()` on a stop moves the keyboard focus to it as Tab does (`focus:`, `onFocus`; a popup gives it back to
   its trigger), and `blur()` takes it off: `Command::Focus` / `Blur` reach the platforms for any view, and AppKit makes
   the view first responder (`input::focus_control`, past a field that edits), the browser focuses the element with

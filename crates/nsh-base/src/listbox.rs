@@ -447,17 +447,16 @@ impl ActiveRow {
     /// (or the row shows another item), unless the row the highlight went
     /// to took it already.
     pub(crate) fn follow(self, row: ElementRef, lit: impl Fn() -> Option<usize> + 'static) {
-        let claimed = stored(None::<usize>);
         effect(move || {
             let lit = lit();
             untracked(|| match lit {
                 Some(i) => {
-                    claimed.replace(Some(i));
                     self.0.set(Some((i, row)));
                 }
                 None => {
-                    if let Some(was) = claimed.replace(None)
-                        && self.0.with(|a| a.is_some_and(|(at, _)| at == was))
+                    if self
+                        .0
+                        .with(|a| a.is_some_and(|(_, current)| current == row))
                     {
                         self.0.set(None);
                     }
