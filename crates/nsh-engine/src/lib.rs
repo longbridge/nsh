@@ -4681,7 +4681,12 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::ReleaseStates(id, states, hold) => {
             state.core.release_states_after(id, states, hold);
         }
-        Message::Modality(modality) => state.core.set_input_modality(modality),
+        Message::Modality(modality) => {
+            state.core.set_input_modality(modality);
+            if let Some(script) = script {
+                script.set_input_modality(modality);
+            }
+        }
         Message::FontsChanged => state.core.fonts_changed(),
         Message::Remount => state.core.remount(),
         Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {

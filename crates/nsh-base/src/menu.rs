@@ -1202,10 +1202,14 @@ impl Items {
 
     /// The item the keys go on from ahead of the focus: the one the pointer
     /// is on, or the one the keys moved to whose focus is still on its way.
+    /// Either may be gone since (an item that rebuilt itself when chosen
+    /// under a still pointer, which hears no leave): a gone item is no
+    /// start, or the keys would go nowhere until the pointer moved.
     fn moved_to(&self) -> Option<u64> {
-        self.pointed
-            .get()
-            .or(self.cursor.get().filter(|&c| self.level_of(c).is_some()))
+        [self.pointed.get(), self.cursor.get()]
+            .into_iter()
+            .flatten()
+            .find(|&key| self.level_of(key).is_some())
     }
 
     /// Item `key` was pressed while the keys moved the focus from it, or
