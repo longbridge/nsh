@@ -387,6 +387,7 @@ export class Values {
           case 41: return this.put(new File([this.get(a)], this.get(b), { type: this.get(c), lastModified: Number.isNaN(number) ? Date.now() : number }));
           // A `Blob` of the bytes `a` of MIME type `b` (`OffscreenCanvas.convertToBlob`'s).
           case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
+          case 52: return this.put(this.rustSignal(this.get(a)));
           case 43: return this.put(String(this.get(a)));
           case 45: return Number(this.hasError);
           case 46: this.edges?.push([a, b, c, number >>> 0]); return 0;

@@ -231,6 +231,9 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    if cx.records && !cx.filter_readers.contains(&state.id) {
+        cx.filter_readers.push(state.id);
+    }
     let world = cx.transform;
     let lin = layer::linear(&world);
     // What lies around the bounds blurs into them.
