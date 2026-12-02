@@ -1194,6 +1194,48 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+fn places() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("nl", "Netherlands"),
+        SelectItem::new("ny", "New York"),
+        SelectItem::new("nz", "New Zealand"),
+        SelectItem::new("no", "Norway"),
+    ]
+}
+
+#[test]
+fn typeahead_takes_a_capital_and_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    app.key("down");
+    app.see_row(">Netherlands");
+    // A capital is its letter; the space goes on what is being typed
+    // instead of choosing.
+    for key in ["shift+n", "e", "w", "space", "shift+z"] {
+        app.key(key);
+    }
+    app.see_row(">New Zealand");
+    assert!(app.shows("New York"), "the list stays open");
+    assert!(!app.log().contains("change:"), "the log: {}", app.log());
+    // After a pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see("Value: nz");
+}
+
+#[test]
+fn typeahead_on_the_closed_trigger_takes_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    for key in ["n", "e", "w", "space", "z"] {
+        app.key(key);
+    }
+    app.see("Value: nz");
+    assert!(!app.shows("Norway"), "the space opened nothing");
+    // After a pause Space opens the list.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see_row(">New Zealand ✓");
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]
