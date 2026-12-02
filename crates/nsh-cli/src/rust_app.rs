@@ -87,6 +87,15 @@ static CURRENT: std::sync::Mutex<Option<RustApp>> = std::sync::Mutex::new(None);
 /// of ending the session ([`RustApp::build_with`]).
 static RESTARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Set while [`RustApp::prebuild`] builds: a failing build reports its
+/// error instead of waiting for the next change.
+static PREBUILDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The hosts this command built ([`RustApp::runtime`]): the ones
+/// [`RustApp::prebuild`] builds anew while the session still runs.
+static RUNTIMES: std::sync::Mutex<Vec<(crate::runtime::Platform, bool, Option<String>)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Set by `nsh run --release`: the development host is an optimized
 /// (`--release`) build too, so what the session shows runs at the speed
 /// the app ships at ([`RustApp::host`]).
@@ -2373,6 +2382,7 @@ fn is_nsh(dep: &serde_json::Value) -> bool {
 /// Cargo did not resolve (an optional dependency no feature enables) is
 /// not built.
 fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
+    let registry_only = *nsh != Nsh::Registry;
     let this = match nsh.source() {
         Some(checkout) => checkout_version(checkout)?,
         None => VERSION.to_owned(),
@@ -2385,6 +2395,13 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
             .into_iter()
             .flatten()
             .filter(|dep| is_nsh(dep) && dep["kind"].as_str() != Some("dev"))
+            .filter(|dep| {
+                !registry_only
+                    || (dep["path"].is_null()
+                        && dep["source"]
+                            .as_str()
+                            .is_none_or(|s| s.starts_with("registry+")))
+            })
             .any(|dep| {
                 !dep["req"]
                     .as_str()
@@ -2734,6 +2751,28 @@ impl RustApp {
     /// app's Rust code changed). Its output is kept in
     /// `.nsh/rust/description.json`, with the program's size and time, until
     /// the program changes.
+    /// Builds what the session starts again with after a change to the
+    /// app's Rust code, while the running hosts stay up: the program that
+    /// describes the app and the hosts this command built. The restart
+    /// that follows finds them built. A failing build returns its error.
+    pub(crate) fn prebuild(&self) -> anyhow::Result<()> {
+        struct Prebuilding;
+        impl Drop for Prebuilding {
+            fn drop(&mut self) {
+                PREBUILDING.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        PREBUILDING.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _prebuilding = Prebuilding;
+        crate::module_meta::clear_cache();
+        self.describe()?;
+        let runtimes = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for (platform, runner, triple) in runtimes {
+            self.runtime(platform, runner, triple.as_deref())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn describe(&self) -> anyhow::Result<Vec<SetDescription>> {
         let what = self.crates_what();
         let program = self.build(
@@ -4068,7 +4107,9 @@ opt-level = \"s\"
             }
             // A development session that ran: a mistake in the code just
             // saved waits for the fix (the command line runs again).
-            if RESTARTED.load(std::sync::atomic::Ordering::Relaxed) {
+            if RESTARTED.load(std::sync::atomic::Ordering::Relaxed)
+                && !PREBUILDING.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 self.wait_after(&error)?;
                 return Err(Restart.into());
             }
@@ -4117,6 +4158,13 @@ opt-level = \"s\"
         runner: bool,
         triple: Option<&str>,
     ) -> anyhow::Result<PathBuf> {
+        {
+            let mut built = RUNTIMES.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (platform, runner, triple.map(str::to_owned));
+            if !built.contains(&key) {
+                built.push(key);
+            }
+        }
         // Cargo runs in this directory, so rustup picks its toolchain here.
         let triple = crate::runtime::build_target(platform, triple, None)?;
         if self.root.is_some() {
