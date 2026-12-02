@@ -3202,6 +3202,23 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
     let first_mid = tree.by_pos.partition_point(|&(pos, _)| pos < mid_start);
     tree.by_pos.truncate(first_mid);
 
+    // The blocks after the change move by what the document grew by: a
+    // scan of each map's values, before the walk adds the change's (whose
+    // positions are new), not a lookup per moved block.
+    let shift = |pos: &mut usize| *pos = pos.wrapping_add_signed(delta);
+    if delta != 0 && old_tail_start != usize::MAX {
+        let moves = |pos: &usize| *pos >= old_tail_start;
+        tree.positions
+            .values_mut()
+            .filter(|p| moves(p))
+            .for_each(shift);
+        geo.atoms.values_mut().filter(|p| moves(p)).for_each(shift);
+        for text in geo.texts.values_mut() {
+            if text.start > old_tail_start {
+                shift(&mut text.start);
+            }
+        }
+    }
     let mut items = tree.children.remove(&DOC).unwrap_or_default();
     let mut alive = FxHashSet::default();
     let mut texts = FxHashMap::default();
@@ -3235,19 +3252,9 @@ fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, d
         geo.texts.remove(&id);
         geo.atoms.remove(&id);
     }
-    let shift = |pos: &mut usize| *pos = pos.wrapping_add_signed(delta);
     if delta != 0 {
-        for (pos, id) in &mut moved {
+        for (pos, _) in &mut moved {
             shift(pos);
-            if let Some(at) = tree.positions.get_mut(id) {
-                *at = *pos;
-            }
-            if let Some(at) = geo.atoms.get_mut(id) {
-                shift(at);
-            }
-            if let Some(text) = geo.texts.get_mut(id) {
-                shift(&mut text.start);
-            }
         }
     }
     tree.by_pos.append(&mut moved);

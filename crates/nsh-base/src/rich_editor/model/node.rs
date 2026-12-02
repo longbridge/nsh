@@ -562,7 +562,6 @@ impl Node {
         if self.is_text() || self.0.content.child_count() == 0 {
             return self.check();
         }
-        self.ty().check_content(&self.0.content)?;
         self.ty().check_attrs(&self.0.attrs)?;
         let mut copy: Vec<Mark> = Vec::new();
         for mark in &self.0.marks {
@@ -589,6 +588,21 @@ impl Node {
                 .ptr_eq(old.child(old_len - 1 - tail))
         {
             tail += 1;
+        }
+        // The content expression matches the children's types: when the
+        // edit kept the count and each changed child's type, the match is
+        // the one `valid` passed, and only the changed children's marks
+        // are left to allow. Otherwise it is matched again.
+        let ty = self.ty();
+        let same_types = ty == valid.ty()
+            && new_len == old_len
+            && (head..new_len - tail).all(|i| new.child(i).ty() == old.child(i).ty());
+        if same_types {
+            if !(head..new_len - tail).all(|i| ty.allows_marks(new.child(i).marks())) {
+                ty.check_content(&self.0.content)?;
+            }
+        } else {
+            ty.check_content(&self.0.content)?;
         }
         for i in head..new_len - tail {
             let child = new.child(i);
