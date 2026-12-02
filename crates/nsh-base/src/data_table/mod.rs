@@ -696,8 +696,8 @@ impl DataTableApi {
     }
 
     /// Puts the selection's text on the clipboard, with tabs between columns
-    /// and line breaks between rows. A rectangle copies up to 100,000 cells
-    /// in row order from its top-left cell.
+    /// and line breaks between rows. A rectangle copies its first 100,000
+    /// rows, with every selected column in each row.
     pub fn copy(&self) {
         self.dt.copy_selection();
     }

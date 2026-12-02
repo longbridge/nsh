@@ -218,9 +218,8 @@ them follow their order on screen, including any `selectable: false` columns the
 range starts and ends in selectable columns. `active` defaults to `start`, and the outer `row` and `column` name
 that active cell. Set a range through `selection` or `select()`. Arrow keys move from the active cell.
 
-The copy shortcut and `copy()` copy up to the first 100,000 cells of the rectangle, starting at the top-left and
-reading each row in displayed column order. The last copied row can be partial. Tabs separate cells and line
-breaks separate rows. In a multi-cell range, text containing tabs, line breaks or quotes is quoted for pasting
+The copy shortcut and `copy()` copy up to the first 100,000 rows of the rectangle. Each copied row includes
+every selected column in displayed order. Tabs separate cells and line breaks separate rows. In a multi-cell range, text containing tabs, line breaks or quotes is quoted for pasting
 into a spreadsheet. Copy uses the table's supplied `data`, including cells outside the viewport. Missing values
 are empty fields.
 

@@ -35,8 +35,8 @@ const MAX_WIDTH: f32 = 1200.0;
 pub(crate) const SORT_WIDTH: f32 = 20.0;
 /// Rows around the view that fitting a column measures, at most.
 const FIT_ROWS: usize = 500;
-/// Bounds the work of copying a column or a rectangular range.
-const COPY_CELLS: usize = 100_000;
+/// Rows copied from a column or a rectangular range, at most.
+const COPY_ROWS: usize = 100_000;
 /// A drag of a title moves its column once the pointer is this far from
 /// where it went down.
 pub(crate) const MOVE_SLOP: f32 = 4.0;
@@ -2044,17 +2044,12 @@ impl Dt {
         let columns = &st.columns.order()[columns];
         let mut text = String::new();
         self.props.data.with_untracked(|data| {
-            let mut remaining = COPY_CELLS;
-            for (i, row) in range.rows().enumerate() {
-                if remaining == 0 {
-                    break;
-                }
+            for (i, row) in range.rows().take(COPY_ROWS).enumerate() {
                 if i > 0 {
                     text.push('\n');
                 }
                 let at = row.checked_sub(start);
-                let count = columns.len().min(remaining);
-                for (j, &def) in columns[..count].iter().enumerate() {
+                for (j, &def) in columns.iter().enumerate() {
                     if j > 0 {
                         text.push('\t');
                     }
@@ -2063,7 +2058,6 @@ impl Dt {
                             .write_tsv(&mut text);
                     }
                 }
-                remaining -= count;
             }
         });
         Some(text)
@@ -2087,7 +2081,7 @@ impl Dt {
                 }
             }
             Selection::Column(def) => {
-                let rows = self.row_count().min(COPY_CELLS);
+                let rows = self.row_count().min(COPY_ROWS);
                 for row in 0..rows {
                     if row > 0 {
                         text.push('\n');

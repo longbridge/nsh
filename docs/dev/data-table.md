@@ -123,8 +123,8 @@ empty until it arrives. The demo in the gallery (`DataTableDemo.tsx`) serves a m
 of 120 rows, formatting only the rows a new page brings.
 
 A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
-The existing 100,000-cell budget for column copies also bounds the work for rectangles. Copy takes that many
-cells in row order from the top-left, including a partial last row when the limit falls inside it.
+A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
+first 100,000 rows of the range.
 
 ## Live data
 

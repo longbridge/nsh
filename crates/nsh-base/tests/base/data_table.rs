@@ -528,23 +528,23 @@ fn CopyRange() -> impl IntoElement {
     hidden.hidden = true;
     let mut middle = column("middle");
     middle.selectable = Some(false);
-    let rows = DataTableRows::new(33_334)
+    let rows = DataTableRows::new(100_001)
         .texts(
             "first",
             ["A3", "A4", "A5"]
                 .into_iter()
-                .chain(std::iter::repeat_n("", 33_329))
+                .chain(std::iter::repeat_n("", 99_995))
                 .chain(["last copied", "after limit"]),
         )
         .texts("middle", ["line\nbreak", "tab\tcell", "quoted \"value\""])
-        .numbers("last", (1..=33_334).map(f64::from));
+        .numbers("last", (1..=100_001).map(f64::from));
     view()
         .child(
             data_table()
                 .component_ref(&table)
                 .h(px(68.0))
                 .cell_selectable(true)
-                .row_count(33_337u32)
+                .row_count(100_004u32)
                 .data_start(3)
                 .columns(vec![
                     column("outside"),
@@ -581,7 +581,7 @@ fn CopyRange() -> impl IntoElement {
                     let api = table.api::<DataTableApi>().unwrap();
                     let mut selected = DataTableSelection::default();
                     selected.range = Some(DataTableCellRange::new(
-                        DataTableCellPosition::new(33_336, 2),
+                        DataTableCellPosition::new(100_003, 2),
                         DataTableCellPosition::new(2, 1),
                     ));
                     api.select(Some(selected));
@@ -606,7 +606,7 @@ fn copy_uses_the_whole_range_in_display_order() {
 }
 
 #[test]
-fn copying_a_range_over_the_cell_limit_stops_partway_through_the_last_row() {
+fn copying_a_range_over_the_row_limit_keeps_every_selected_column() {
     let mut app = start::<CopyRange>();
     app.set_clipboard(Some("previous text".to_owned()));
     app.press("id:copy-large-range").unwrap();
@@ -614,9 +614,9 @@ fn copying_a_range_over_the_cell_limit_stops_partway_through_the_last_row() {
     let screen = app.screen();
     let text = screen.clipboard().unwrap();
     assert!(text.starts_with("\t\t\nA3\t\"line\nbreak\"\t1\n"));
-    assert!(text.ends_with("\t\t33332\nlast copied"));
-    // Lines and tabs inside quoted fields are part of the cell values.
-    assert_eq!(text.matches('\n').count(), 33_334);
+    assert!(text.ends_with("\t\t99998\nlast copied\t\t99999"));
+    // There are 99,999 row separators and one newline inside a quoted cell.
+    assert_eq!(text.matches('\n').count(), 100_000);
 }
 
 /// [`Quotes`] whose cells are chosen, the chosen cell and where the focus
