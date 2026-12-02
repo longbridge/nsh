@@ -54,6 +54,9 @@ go elsewhere under these rules rather than into them.
 
 ## Conventions
 
+- **Native app directories.** `nsh_core::data_dir()` gives the app's `process.dataDir` and `${dataDir}` path.
+  `nsh_core::cache_dir()` names the app's directory for files it can regenerate. Both are
+  crate-root helpers available to Rust components and native module functions on the engine thread.
 - **Open state**: `open` + `onOpenChange({ open, reason })`, `defaultOpen` when uncontrolled (`Dialog::open`,
   `Dialog::on_open_change`, `Popover::default_open`). The reason is the variant that closed it (`DialogChangeReason`).
   Never `visible` / `onRequestClose`. *open/close* is an overlay's state, *show/hide* a transient request, *expand /
