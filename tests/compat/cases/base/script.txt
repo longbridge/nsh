@@ -4758,6 +4758,82 @@ covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
 
+# base-data-table-props
+tap id:case-base-data-table-props
+# Group labels above the titles, the titles drawn by the app.
+expect Fruit
+expect H:name:Name
+expect H:qty:Qty
+# Cells in the app's font.
+style text:apple fontSize 18
+# The selection the app set is the table's, not reported as the user's.
+tap id:read
+expect Read: row 1
+expect Selected: none
+# Columns do not select: a press of a title leaves the selection.
+tap text:H:qty:Qty
+expect Selected: none
+tap id:read
+expect Read: row 1
+# The root takes its class and style; the first row its own class, the
+# second (odd) the striped part's.
+style label:"Props table" backgroundColor #330000ff
+style label:"Props table" opacity 0.9
+style parent:parent:text:apple backgroundColor #220000ff
+style parent:parent:text:fig backgroundColor #110000ff
+# A table with no rows shows the app's view; a loading one its loading
+# view, and asks for no more rows while it loads; one with more rows within
+# the threshold asks once.
+expect No fruit
+expect Fetching fruit
+expect More: 1
+covers [props] DataTable.groups
+covers [props] DataTable.renderHeaderCell
+covers [props] DataTable.fontSize
+covers [props] DataTable.selection
+covers [props] DataTable.classes
+covers [props] DataTable.styles
+covers [props] DataTable.rowClasses
+covers [props] DataTable.stripe
+covers [props] DataTable.empty
+covers [props] DataTable.loading
+covers [props] DataTable.loadingView
+covers [props] DataTable.hasMore
+
+# base-data-table-rows
+tap id:case-base-data-table-rows
+# Rows and titles of the app's heights, cells in its font.
+expect apple
+frame parent:parent:text:apple 0 0 120 40
+frame parent:parent:text:fig 0 40 120 40
+frame parent:text:Name 0 0 120 50
+style text:apple fontFamily Menlo
+# The columns in view are reported.
+expect Columns: 0-1
+# Rows do not select: a press of a row leaves the selection empty.
+tap text:fig
+expect Selected: none
+# A drag of a column's edge sets its width, reported with its key.
+touch start id:resize:name 0 5
+touch move 30 5
+touch end 30 5
+expect Width: name 150
+# Row numbers at the left select their row; the arrow keys stop at the ends.
+tap text:1
+expect Keyed: row 0
+key down
+expect Keyed: row 1
+key up
+expect Keyed: row 0
+key up
+expect Keyed: row 0
+covers [props] DataTable.rowHeight
+covers [props] DataTable.headerHeight
+covers [props] DataTable.fontFamily
+covers [props] DataTable.rowHeader
+covers [events] DataTable.onVisibleColumnsChange
+covers [events] DataTable.onColumnResize
+
 # base-data-table-activate
 tap id:case-base-data-table-activate
 expect Activated: none
