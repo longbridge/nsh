@@ -3659,6 +3659,22 @@ opt-level = \"s\"
         Ok(ws)
     }
 
+    /// Where the workspace takes the nshm `package` installed in `dir`: its
+    /// retargeted manifest when the app's crates are retargeted
+    /// (`write_retargeted`), since the hosts depend on that copy and Cargo
+    /// cannot lock two packages of one name and version.
+    fn module_dir(&self, package: &str, dir: &Path) -> PathBuf {
+        if self.retargeted
+            && self
+                .crates
+                .iter()
+                .any(|c| !c.is_fetched() && c.package == package)
+        {
+            return self.workspace.join("app-crates").join(package);
+        }
+        dir.to_owned()
+    }
+
     /// Built against a checkout, the app's crates.io dependencies on nsh are
     /// patched to it: they must resolve to the same core as the generated
     /// hosts, or their component and registry types differ.
@@ -3722,6 +3738,7 @@ opt-level = \"s\"
         let mut crates_io = String::new();
         let mut git_patches = String::new();
         for (id, package, dir) in &self.modules {
+            let dir = self.module_dir(package, dir);
             let line = format!("{package} = {{ path = {:?} }}\n", dir.to_string_lossy());
             match crate::nshm::patch_table(id) {
                 Some(None) => crates_io.push_str(&line),
@@ -5551,6 +5568,25 @@ mod tests {
             minimums: crate::apple::AppleMinimums::default(),
             shared: false,
         }
+    }
+
+    /// Retargeted nshm are patched to their retargeted manifests: the hosts
+    /// depend on those, and Cargo cannot lock a second `nsh-icon v0.2.3`
+    /// from the installed copy.
+    #[test]
+    fn retargeted_nshm_are_patched_to_their_retargeted_copies() {
+        let dir = Path::new("/app");
+        let installed = PathBuf::from("/home/u/.nsh/nshms/nsh-icon/0.2.3");
+        let mut app = app(dir, &[("nsh-icon", installed.clone())], None);
+        assert_eq!(app.module_dir("nsh-icon", &installed), installed);
+        app.retargeted = true;
+        assert_eq!(
+            app.module_dir("nsh-icon", &installed),
+            dir.join(".nsh/rust/app-crates/nsh-icon")
+        );
+        // An nshm none of the app's crates name keeps its installed copy.
+        let other = PathBuf::from("/home/u/.nsh/nshms/nsmetry/0.1.0");
+        assert_eq!(app.module_dir("nsmetry", &other), other);
     }
 
     /// A step names one or two crates and counts more, so its line stays
