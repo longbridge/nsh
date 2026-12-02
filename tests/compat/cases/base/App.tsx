@@ -64,6 +64,8 @@ import BaseRichEditorView from "./base-rich-editor-view";
 import BaseSafeAreaKeyboard from "./base-safe-area-keyboard";
 import BaseCombobox from "./base-combobox";
 import BaseCalendar from "./base-calendar";
+import BaseTerminalProps from "./base-terminal-props";
+import BaseDiffProps from "./base-diff-props";
 import BaseCommand from "./base-command";
 import BaseDatePicker from "./base-date-picker";
 import BaseDatePickerParts from "./base-date-picker-parts";
@@ -158,6 +160,8 @@ const cases: Record<string, () => JSX.Element> = {
   "base-terminal": BaseTerminal,
   "base-combobox": BaseCombobox,
   "base-calendar": BaseCalendar,
+  "base-terminal-props": BaseTerminalProps,
+  "base-diff-props": BaseDiffProps,
   "base-command": BaseCommand,
   "base-date-picker": BaseDatePicker,
   "base-date-picker-parts": BaseDatePickerParts,
