@@ -297,4 +297,4 @@ key tab
 key enter
 expect Confirms: 1
 covers [nsh/base] Sheet
-covers [props] Sheet.autoFocus
+covers [props] autoFocus
