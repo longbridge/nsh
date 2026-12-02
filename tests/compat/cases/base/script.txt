@@ -3010,6 +3010,50 @@ covers [props] value
 covers [events] Calendar.onChangeStart
 covers [events] onChange
 
+# base-calendar-parts
+tap id:case-base-calendar-parts
+expect D2026-10-05
+expect D2026-11-30
+expect W1
+expect previous:0
+expect next:0
+# Two months: November's last Monday is only in the second.
+# The weeks start on Monday: October's grid opens on Monday 28 September.
+expect D2026-09-28
+absent D2026-09-27
+# The weekends take no press; the weekdays do.
+prop label:2026-10-10 accessibilityState disabled=true
+prop label:2026-10-12 accessibilityState {}
+# The arrows say what the app calls them.
+prop label:Earlier accessibilityLabel Earlier
+prop label:Later accessibilityLabel Later
+# Each part with its class and inline style: item, row, month, body, header.
+style label:2026-10-12 backgroundColor #550000ff
+style label:2026-10-12 opacity 0.5
+style parent:label:2026-10-12 backgroundColor #440000ff
+style parent:label:2026-10-12 opacity 0.6
+style parent:parent:label:2026-10-12 backgroundColor #330000ff
+style parent:parent:label:2026-10-12 opacity 0.7
+style parent:parent:parent:label:2026-10-12 backgroundColor #220000ff
+style parent:parent:parent:label:2026-10-12 opacity 0.8
+style parent:label:Earlier backgroundColor #110000ff
+style parent:label:Earlier opacity 0.9
+covers [props] Calendar.numberOfMonths
+covers [props] Calendar.firstDayOfWeek
+covers [props] Calendar.disabledMatcher
+covers [props] Calendar.previousAccessibilityLabel
+covers [props] Calendar.nextAccessibilityLabel
+covers [props] Calendar.headerClass
+covers [props] Calendar.headerStyle
+covers [props] Calendar.bodyClass
+covers [props] Calendar.bodyStyle
+covers [props] Calendar.monthClass
+covers [props] Calendar.monthStyle
+covers [props] Calendar.rowClass
+covers [props] Calendar.rowStyle
+covers [props] Calendar.itemClass
+covers [props] Calendar.itemStyle
+covers [props] Calendar.renderItem
 # base-plot-paint
 tap id:case-base-plot-paint
 # The line's own rows at its own fields, a step after each point.
@@ -5687,3 +5731,34 @@ prop label:Deadline accessibilityDescription Required for checkout.
 prop label:Start accessibilityDescription Required for checkout.
 prop label:Color accessibilityDescription Required for checkout.
 covers [props] accessibilityDescribedBy
+# base-calendar-years
+tap id:case-base-calendar-years
+expect D2026-10-05
+# The year view pages through `yearRange`: 2020 to 2029, the end left out.
+tap text:yearToggle:2026
+expect year:2020
+expect year:2029
+absent year:2019
+absent year:2030
+covers [props] Calendar.yearRange
+# base-time-field-parts
+tap id:case-base-time-field-parts
+# Down to the second on a twelve-hour clock, each segment the app's.
+expect Clock 21:05:07
+expect Shour=09
+expect Sminute=05
+expect Ssecond=07
+expect Speriod=PM
+prop label:Clock value 09:05:07 PM
+# Each segment and `:` with its class and inline style.
+style parent:parent:parent:text:Shour=09 opacity 0.7
+style parent:parent:parent:text:Shour=09 backgroundColor #a00000ff
+style text:":" backgroundColor #00a000ff
+style text:":" opacity 0.4
+covers [props] TimeField.precision
+covers [props] TimeField.hourCycle
+covers [props] TimeField.renderSegment
+covers [props] TimeField.segmentClass
+covers [props] TimeField.segmentStyle
+covers [props] TimeField.separatorClass
+covers [props] TimeField.separatorStyle

@@ -245,6 +245,10 @@ impl DevSession {
             if ui::stop_requested() || stop()? {
                 return Ok(());
             }
+            // The developer reloaded a host that offered the new build.
+            if self.devices.reload.swap(false, Ordering::Relaxed) {
+                return Err(crate::rust_app::Restart.into());
+            }
             let Ok(event) = rx.recv_timeout(Duration::from_millis(200)) else {
                 continue;
             };
@@ -259,7 +263,10 @@ impl DevSession {
                     .iter()
                     .any(|p| app.is_rust(p) && !app.in_watch_ignore(p))
             {
-                return Err(crate::rust_app::Restart.into());
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
             if !is_source(&event, &self.src_dir, &self.watch_ignored) {
                 continue;
@@ -272,12 +279,41 @@ impl DevSession {
                 rust.as_ref()
                     .is_some_and(|app| app.is_rust(p) && !app.in_watch_ignore(p))
             };
-            if rust_changed_until(&rx, deadline, is_rust) {
-                return Err(crate::rust_app::Restart.into());
+            if rust_changed_until(&rx, deadline, is_rust)
+                && let Some(app) = &rust
+            {
+                if self.rust_changed(app) == RustChange::Restart {
+                    return Err(crate::rust_app::Restart.into());
+                }
+                continue;
             }
             self.rebuild();
             self.watch_imports(&mut watcher, &mut imported_dirs)?;
         }
+    }
+
+    /// The app's Rust code changed. Without a host that asks before
+    /// reloading, the session starts again now. Otherwise its hosts are
+    /// built anew while the running ones stay up, and the hosts offer the
+    /// developer to reload ([`DevServer::restart_ready`]); a build that
+    /// fails is reported to them, and the app keeps running.
+    fn rust_changed(&self, app: &crate::rust_app::RustApp) -> RustChange {
+        rust_change(
+            self.server.prompting_clients(),
+            || {
+                ui::note("the app's Rust code changed: building it while the app runs");
+                self.server.building();
+                app.prebuild()
+            },
+            || {
+                ui::done("built the app's Rust code: reload in the app to run it");
+                self.server.restart_ready();
+            },
+            |error| {
+                ui::report(&error);
+                self.server.publish_error(format!("{error:#}"));
+            },
+        )
     }
 
     /// Watch the directories of shared imports, so atomic saves and new
@@ -459,6 +495,9 @@ struct Devices {
     connected: Mutex<Vec<String>>,
     /// The session ends.
     closing: AtomicBool,
+    /// A host asked to start the session again with the app's Rust code
+    /// built anew ([`ClientEvent::Reload`]).
+    reload: AtomicBool,
 }
 
 impl Devices {
@@ -508,6 +547,11 @@ impl Devices {
                     several,
                 };
                 logger::device(&device, log.level, &log.target, &log.message);
+            }
+            ClientEvent::Reload { device } => {
+                let label = short_name(&self.connected(), &device);
+                ui::event(format!("{label} reloads the app"));
+                self.reload.store(true, Ordering::Relaxed);
             }
             // Only a test session's traced app sends its batches.
             ClientEvent::Trace { .. } => {}
@@ -588,6 +632,34 @@ fn start_server(
 /// arriving until `deadline` changes the app's Rust code (`is_rust`; the
 /// first that does ends the wait). Reads change nothing, as in the watch
 /// loop.
+/// What a change to the app's Rust code does to a development session.
+#[derive(Debug, PartialEq, Eq)]
+enum RustChange {
+    /// It starts again now.
+    Restart,
+    /// It keeps running until a host reloads ([`ClientEvent::Reload`]).
+    Wait,
+}
+
+/// A change to the app's Rust code with `prompting` hosts that ask before
+/// reloading: none starts the session again; else `prebuild` builds what
+/// the next one runs, then `ready` offers it or `failed` reports its error.
+fn rust_change(
+    prompting: usize,
+    prebuild: impl FnOnce() -> anyhow::Result<()>,
+    ready: impl FnOnce(),
+    failed: impl FnOnce(anyhow::Error),
+) -> RustChange {
+    if prompting == 0 {
+        return RustChange::Restart;
+    }
+    match prebuild() {
+        Ok(()) => ready(),
+        Err(error) => failed(error),
+    }
+    RustChange::Wait
+}
+
 fn rust_changed_until(
     rx: &mpsc::Receiver<notify::Event>,
     deadline: Instant,
@@ -962,5 +1034,42 @@ mod tests {
             &ignored
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rust_change_waits_for_a_reload_when_a_host_asks() {
+        use super::{Devices, RustChange, rust_change};
+        // No host asks: the session starts again at once, building nothing.
+        assert_eq!(
+            rust_change(0, || panic!("no prebuild"), || panic!(), |_| panic!()),
+            RustChange::Restart
+        );
+        // A host asks: the build runs while the app does, and the session
+        // goes on until the host reloads.
+        let mut offered = false;
+        assert_eq!(
+            rust_change(1, || Ok(()), || offered = true, |_| panic!()),
+            RustChange::Wait
+        );
+        assert!(offered);
+        // A build that fails is reported, and the session goes on too.
+        let mut reported = None;
+        assert_eq!(
+            rust_change(
+                1,
+                || Err(anyhow::anyhow!("error[E0308]")),
+                || panic!(),
+                |e| reported = Some(e.to_string())
+            ),
+            RustChange::Wait
+        );
+        assert_eq!(reported.as_deref(), Some("error[E0308]"));
+        // The host's reload is what ends it.
+        let devices = Devices::default();
+        assert!(!devices.reload.load(std::sync::atomic::Ordering::Relaxed));
+        devices.on_event(nsh_dev::ClientEvent::Reload {
+            device: "macOS".into(),
+        });
+        assert!(devices.reload.load(std::sync::atomic::Ordering::Relaxed));
     }
 }
