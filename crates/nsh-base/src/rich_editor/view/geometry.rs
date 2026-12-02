@@ -114,7 +114,10 @@ impl InlineMap {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TextGeo {
     /// The textblock's first content position in the document.
+    /// Read through [`Geometry::start`]: later edits' shifts apply lazily.
     pub(crate) start: usize,
+    /// The [`Shifts::epoch`] `start` was written at.
+    pub(crate) epoch: u32,
     pub(crate) map: InlineMap,
     /// The lines of its text, in the text's box (content offsets).
     pub(crate) lines: Vec<TextLine>,
@@ -147,8 +150,48 @@ pub(crate) struct Geometry {
     /// Textblock ids ordered by `TextGeo::start`.
     pub(crate) text_order: Vec<(usize, u64)>,
     /// The atoms and node views edited as units, by block id: their
-    /// position.
-    pub(crate) atoms: rustc_hash::FxHashMap<u64, usize>,
+    /// position (and the [`Shifts::epoch`] it was written at).
+    pub(crate) atoms: rustc_hash::FxHashMap<u64, (usize, u32)>,
+    /// The shifts edits made to the positions after them, not yet applied
+    /// to `texts` and `atoms`.
+    pub(crate) shifts: Shifts,
+}
+
+/// The shifts edits made to the positions after them, recorded in order
+/// and applied when a position is read, so an edit does not rewrite every
+/// later block's position: `(from, delta)` moved those at `from` or after.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Shifts {
+    ops: Vec<(usize, isize)>,
+}
+
+impl Shifts {
+    /// How many shifts there are: a position written now is current at it.
+    pub(crate) fn epoch(&self) -> u32 {
+        self.ops.len() as u32
+    }
+
+    /// `pos`, written at `epoch`, with the shifts since.
+    pub(crate) fn at(&self, mut pos: usize, epoch: u32) -> usize {
+        for &(from, delta) in self.ops.get(epoch as usize..).unwrap_or_default() {
+            if pos >= from {
+                pos = pos.wrapping_add_signed(delta);
+            }
+        }
+        pos
+    }
+
+    pub(crate) fn push(&mut self, from: usize, delta: isize) {
+        self.ops.push((from, delta));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.ops.clear();
+    }
 }
 
 fn to_text_affinity(affinity: Affinity) -> nsh_core::Affinity {
@@ -179,6 +222,36 @@ pub(crate) enum Hit {
 }
 
 impl Geometry {
+    /// Textblock `g`'s first content position, with the shifts since.
+    pub(crate) fn start(&self, g: &TextGeo) -> usize {
+        self.shifts.at(g.start, g.epoch)
+    }
+
+    /// Atom `id`'s position.
+    #[cfg(test)]
+    pub(crate) fn atom(&self, id: u64) -> Option<usize> {
+        self.atoms
+            .get(&id)
+            .map(|&(pos, epoch)| self.shifts.at(pos, epoch))
+    }
+
+    /// Applies the pending shifts to every position, so reads stop paying
+    /// for them.
+    pub(crate) fn flush_shifts(&mut self) {
+        if self.shifts.len() == 0 {
+            return;
+        }
+        let shifts = std::mem::take(&mut self.shifts);
+        for g in self.texts.values_mut() {
+            g.start = shifts.at(g.start, g.epoch);
+            g.epoch = 0;
+        }
+        for (pos, epoch) in self.atoms.values_mut() {
+            *pos = shifts.at(*pos, *epoch);
+            *epoch = 0;
+        }
+    }
+
     pub(crate) fn table_viewport(&self, id: u64) -> Option<Bounds<Points>> {
         let (offset, width) = self.table_scroll.get(&id)?;
         let original = self.origin(id)?;
@@ -253,13 +326,13 @@ impl Geometry {
             return self
                 .texts
                 .iter()
-                .find(|(_, g)| pos >= g.start && pos <= g.start + g.map.size)
+                .find(|(_, g)| pos >= self.start(g) && pos <= self.start(g) + g.map.size)
                 .map(|(id, _)| *id);
         }
         let idx = self.text_order.partition_point(|&(start, _)| start <= pos);
         let &(_, id) = self.text_order.get(idx.checked_sub(1)?)?;
         let g = self.texts.get(&id)?;
-        (pos >= g.start && pos <= g.start + g.map.size).then_some(id)
+        (pos >= self.start(g) && pos <= self.start(g) + g.map.size).then_some(id)
     }
 
     /// The textblock ids whose content overlaps `from..=to`, in document order.
@@ -268,9 +341,9 @@ impl Geometry {
             let mut ids: Vec<(&u64, &TextGeo)> = self
                 .texts
                 .iter()
-                .filter(|(_, g)| g.start + g.map.size >= from && g.start <= to)
+                .filter(|(_, g)| self.start(g) + g.map.size >= from && self.start(g) <= to)
                 .collect();
-            crate::sort::sort_by_key(&mut ids, |(_, g)| g.start);
+            crate::sort::sort_by_key(&mut ids, |(_, g)| self.start(g));
             return ids.into_iter().map(|(id, _)| *id).collect();
         }
         let first = self
@@ -282,17 +355,17 @@ impl Geometry {
             .iter()
             .filter_map(|&(_, id)| {
                 let g = self.texts.get(&id)?;
-                (g.start + g.map.size >= from && g.start <= to).then_some(id)
+                (self.start(g) + g.map.size >= from && self.start(g) <= to).then_some(id)
             })
             .collect()
     }
 
     /// The content UTF-16 offset for document position `pos` in `geo`.
-    fn text_offset(geo: &TextGeo, pos: usize) -> u32 {
+    fn text_offset(&self, geo: &TextGeo, pos: usize) -> u32 {
         if geo.map.size == 0 {
             0
         } else {
-            geo.map.to_text(pos - geo.start)
+            geo.map.to_text(pos - self.start(geo))
         }
     }
 
@@ -303,7 +376,7 @@ impl Geometry {
         Some(text_caret_rect(
             origin,
             geo,
-            Self::text_offset(geo, pos),
+            self.text_offset(geo, pos),
             affinity,
         ))
     }
@@ -330,8 +403,8 @@ impl Geometry {
         let (origin, geo) = self.text_box(id)?;
         let t = geo
             .map
-            .past_composition(pos - geo.start)
-            .unwrap_or_else(|| Self::text_offset(geo, pos));
+            .past_composition(pos - self.start(geo))
+            .unwrap_or_else(|| self.text_offset(geo, pos));
         let b = text_caret_rect(origin, geo, t, affinity);
         let Some(line) = line_of(&geo.lines, t, affinity).map(|i| &geo.lines[i]) else {
             return Some(b);
@@ -372,7 +445,7 @@ impl Geometry {
         let Some(geo) = self.texts.get(&id) else {
             return out;
         };
-        let (start, end) = (geo.start, geo.start + geo.map.size);
+        let (start, end) = (self.start(geo), self.start(geo) + geo.map.size);
         if end < from || start > to {
             return out;
         }
@@ -439,8 +512,9 @@ impl Geometry {
     /// not take a press from.
     pub(crate) fn hit_in(&self, p: Point<Points>, range: Option<(usize, usize)>) -> Option<Hit> {
         let within = |pos: usize| range.is_none_or(|(from, to)| pos >= from && pos < to);
-        for (id, pos) in &self.atoms {
-            if within(*pos)
+        for (id, &(pos, epoch)) in &self.atoms {
+            let pos = self.shifts.at(pos, epoch);
+            if within(pos)
                 && let (Some(origin), Some((_, frame))) = (self.origin(*id), self.frames.get(id))
             {
                 let b = Bounds::new(origin, frame.size);
@@ -449,14 +523,14 @@ impl Geometry {
                     && p.y >= b.origin.y
                     && p.y < b.origin.y + b.size.height
                 {
-                    return Some(Hit::Node(*pos));
+                    return Some(Hit::Node(pos));
                 }
             }
         }
         // The textblock nearest vertically (then horizontally).
         let mut best: Option<(f32, f32, u64, Option<Points>)> = None;
         for (id, text) in &self.texts {
-            if !within(text.start) {
+            if !within(self.start(text)) {
                 continue;
             }
             let Some((origin, geo)) = self.text_box(*id) else {
@@ -500,17 +574,20 @@ impl Geometry {
         let y = clip_bottom.map_or(p.y, |bottom| p.y.min(bottom - px(0.001)));
         let local = Point::new(p.x - origin.x, y - origin.y);
         if geo.lines.is_empty() {
-            return Some(Hit::Text(geo.start, Affinity::Downstream));
+            return Some(Hit::Text(self.start(geo), Affinity::Downstream));
         }
         if let Some(g) = &geo.geometry {
             let hit = g.hit_test(local);
             return Some(Hit::Text(
-                geo.start + geo.map.to_doc(hit.offset),
+                self.start(geo) + geo.map.to_doc(hit.offset),
                 from_text_affinity(hit.affinity),
             ));
         }
         let (offset, affinity) = fallback_hit(&geo.lines, local);
-        Some(Hit::Text(geo.start + geo.map.to_doc(offset), affinity))
+        Some(Hit::Text(
+            self.start(geo) + geo.map.to_doc(offset),
+            affinity,
+        ))
     }
 
     /// The line `pos` shows on in its textblock, and how many lines the
@@ -518,7 +595,7 @@ impl Geometry {
     pub(crate) fn line_index(&self, pos: usize, affinity: Affinity) -> Option<(usize, usize)> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
-        let t = Self::text_offset(geo, pos);
+        let t = self.text_offset(geo, pos);
         Some((line_of(&geo.lines, t, affinity)?, geo.lines.len()))
     }
 
@@ -526,7 +603,7 @@ impl Geometry {
     pub(crate) fn line_edge(&self, pos: usize, affinity: Affinity, end: bool) -> Option<usize> {
         let id = self.text_at(pos)?;
         let geo = self.texts.get(&id)?;
-        let t = Self::text_offset(geo, pos);
+        let t = self.text_offset(geo, pos);
         let line = &geo.lines[line_of(&geo.lines, t, affinity)?];
         let edge = if end {
             // A wrapped line's end is the next one's start: before the
@@ -541,7 +618,7 @@ impl Geometry {
         } else {
             line.start
         };
-        Some(geo.start + geo.map.to_doc(edge))
+        Some(self.start(geo) + geo.map.to_doc(edge))
     }
 }
 

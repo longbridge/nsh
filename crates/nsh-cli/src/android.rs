@@ -157,6 +157,9 @@ impl Sdk {
             other => other,
         };
         let clang = bin.join(format!("{clang_target}{MIN_SDK}-clang{script}"));
+        // cc-rs otherwise looks for `<triple>-clang++`, which the NDK does not
+        // ship, so the C++ build scripts of dependencies (oboe-sys) fail.
+        let clangxx = bin.join(format!("{clang_target}{MIN_SDK}-clang++{script}"));
         let env_triple = triple.replace('-', "_");
         // New NDKs keep the C standard headers their clang carries (stdbool.h
         // &c.) out of the sysroot: whatever libclang bindgen of the C
@@ -188,6 +191,7 @@ impl Sdk {
         }
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.env(format!("CC_{env_triple}"), &clang)
+            .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
             .env(
                 format!("CARGO_TARGET_{}_LINKER", env_triple.to_uppercase()),

@@ -1170,6 +1170,34 @@ pub(crate) fn rust_app_platform(platform: &str) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
+/// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
+/// target; not dev or build dependencies), by its key or the table it
+/// opens (`[dependencies.nsh-base]`). A renamed dependency (`package = …`)
+/// is not told.
+fn declares(dir: &Path, name: &str) -> bool {
+    let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let normal = |table: &str| {
+        table == "dependencies"
+            || table.ends_with(".dependencies")
+            || table.starts_with("dependencies.")
+            || table.contains(".dependencies.")
+    };
+    toml_tables(&manifest).any(|(table, line)| {
+        if !normal(table) {
+            return false;
+        }
+        if table.rsplit('.').next() == Some(name) && !table.ends_with("dependencies") {
+            return true;
+        }
+        line.split('=')
+            .next()
+            .and_then(|key| key.trim().split('.').next())
+            .is_some_and(|key| key.trim().trim_matches('"') == name)
+    })
+}
+
 /// The checkout of nsh the crate directory `path` is in: the nearest
 /// directory above it with `crates/nsh-core` (GPUI's crates are in
 /// `crates/gpui`, a level deeper).
@@ -3258,10 +3286,10 @@ codegen-units = 1
                 self.bin("rust-android"),
                 self.android_lib(true),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
                 self.nsh.dep(
                     "nsh-platform-android",
-                    &rust_app_platform("nsh-platform-android")
+                    &self.rust_platform_keys("nsh-platform-android")
                 ),
             ),
         )?;
@@ -3399,8 +3427,8 @@ codegen-units = 1
                 self.bin(dir),
                 self.nsh.dep(lib, ", default-features = false"),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
-                self.nsh.dep(platform, &rust_app_platform(platform)),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
+                self.nsh.dep(platform, &self.rust_platform_keys(platform)),
             ),
         )?;
         let lib = lib.replace('-', "_");
@@ -3444,6 +3472,41 @@ codegen-units = 1
             write_link_args(&ws.join(dir), &[])?;
         }
         Ok(())
+    }
+
+    /// Whether one of the app's own crates (`nsh.json` `"rust"` or
+    /// `"dependencies"`) depends on `name` ([`declares`]).
+    fn declares(&self, name: &str) -> bool {
+        self.crates
+            .iter()
+            .any(|c| c.link == Link::Listed && declares(&c.dir, name))
+    }
+
+    /// The keys of a Rust app's runner's dependency on the platform crate
+    /// `platform` (#3961): none of its features when the app's crates
+    /// depend on it themselves, so the features they turn on (their
+    /// defaults, or `default-features = false` and a few) are the
+    /// runner's; Cargo adds features, so naming any here would keep them
+    /// in every package. An app whose crates do not name it gets all but
+    /// `js` ([`rust_app_platform`]).
+    fn rust_platform_keys(&self, platform: &str) -> String {
+        if self.declares(platform) {
+            ", default-features = false".to_owned()
+        } else {
+            rust_app_platform(platform)
+        }
+    }
+
+    /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
+    /// its features when the app's crates depend on it (theirs are the
+    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
+    /// highlighting.
+    fn rust_base_keys(&self) -> String {
+        if self.declares("nsh-base") {
+            ", default-features = false".to_owned()
+        } else {
+            HIGHLIGHT.to_owned()
+        }
     }
 
     /// The Rust app's web runtime's library name ([`Self::web_lib`]).
@@ -6246,6 +6309,37 @@ mod tests {
         let read = nsh_core::access::Capabilities::from_json(&config(&root.capabilities.unwrap()))
             .unwrap();
         assert_eq!(read, nsh_core::access::Capabilities::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-features-{}", std::process::id()));
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"app-native\"\n\n[dependencies]\n\
+             nsh-base = { version = \"0.8\", default-features = false }\n\n\
+             [target.'cfg(target_os = \"android\")'.dependencies]\n\
+             nsh-platform-android = { version = \"0.8\", default-features = false, features = [\"svg\"] }\n\n\
+             [dev-dependencies]\nnsh-platform-linux = \"0.8\"\n",
+        )
+        .unwrap();
+        assert!(super::declares(&native, "nsh-base"));
+        assert!(super::declares(&native, "nsh-platform-android"));
+        // Dev dependencies are not in a package.
+        assert!(!super::declares(&native, "nsh-platform-linux"));
+        let app = app(&dir, &[("app-native", native.clone())], None);
+        // Cargo adds features: the runner names none of its own (#3961).
+        let android = app.rust_platform_keys("nsh-platform-android");
+        assert_eq!(android, ", default-features = false");
+        assert_eq!(app.rust_base_keys(), ", default-features = false");
+        // A platform crate the app does not name keeps all but `js`.
+        assert_eq!(
+            app.rust_platform_keys("nsh-platform-linux"),
+            super::rust_app_platform("nsh-platform-linux")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

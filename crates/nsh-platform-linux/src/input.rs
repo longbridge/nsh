@@ -1805,6 +1805,8 @@ fn down(surface: &Rc<Surface>, key: Key, x: f32, y: f32, time: f64, modifiers: g
         })
     {
         crate::text_input::blur_in(event_root(surface).upcast_ref());
+    } else if !native {
+        crate::text_input::flush_in(event_root(surface).upcast_ref());
     }
     // The gate follows the first pointer only, as on the other platforms.
     let first = input.pointers.borrow().is_empty();
