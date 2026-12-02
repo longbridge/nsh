@@ -7002,7 +7002,7 @@ impl<M: TextEngine> Core<M> {
                     command,
                 });
             }
-            Action::FocusBack { to, from } => self.focus_back = Some((to, from)),
+            Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;

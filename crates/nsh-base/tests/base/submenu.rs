@@ -487,8 +487,8 @@ fn sweeping_over_a_submenu_trigger_does_not_open_it() {
     assert!(!app.shows("Log: share open Hover"), "never opened");
 }
 
-/// Tab and Shift+Tab in an open menu close it, every level, with the focus
-/// back on its trigger (#3989).
+/// Tab and Shift+Tab in an open menu close it, every level, and move the
+/// focus on from its trigger in the same press (#3989).
 #[component]
 fn Between() -> impl IntoElement {
     let focused = signal("none");
@@ -526,30 +526,57 @@ fn Between() -> impl IntoElement {
 
 #[test]
 fn tab_closes_a_menu_and_moves_on_from_its_trigger() {
-    for key in ["tab", "shift+tab"] {
-        let mut config = EngineConfig {
-            viewport: Size::new(px(390.0), px(844.0)),
-            ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
-        };
-        config.environment.os = Os::MacOs;
-        config.environment.idiom = Idiom::Desktop;
-        let mut app = Headless::start(config).expect("the engine starts");
-        app.first_render().unwrap();
-        app.press_key("tab").unwrap();
-        app.press_key("tab").unwrap();
-        app.press_key("down").unwrap();
-        app.wait_for("One").unwrap();
-        // Into the submenu: Tab closes it with the menu.
-        app.press_key("down").unwrap();
-        app.press_key("right").unwrap();
-        app.wait_for("Deep").unwrap();
-        app.press_key(key).unwrap();
-        app.wait_for_gone("Deep", WAIT).unwrap();
-        app.wait_for_gone("One", WAIT).unwrap();
-        app.wait_for("Focus: file")
-            .unwrap_or_else(|e| panic!("{key}: {e}"));
-        // The next Tab goes on from the trigger.
-        app.press_key("tab").unwrap();
-        app.wait_for("Focus: after").unwrap();
+    for os in [Os::MacOs, Os::Windows, Os::Linux] {
+        for (key, lands) in [("tab", "after"), ("shift+tab", "before")] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+            };
+            config.environment.os = os;
+            config.environment.idiom = Idiom::Desktop;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key("down").unwrap();
+            app.wait_for("One").unwrap();
+            // Into the submenu: Tab closes it with the menu.
+            app.press_key("down").unwrap();
+            app.press_key("right").unwrap();
+            app.wait_for("Deep").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for_gone("Deep", WAIT).unwrap();
+            app.wait_for_gone("One", WAIT).unwrap();
+            // On past the trigger in the same press.
+            app.wait_for(&format!("Focus: {lands}"))
+                .unwrap_or_else(|e| panic!("{os:?} {key}: {e}"));
+        }
     }
+}
+
+/// A Tab that closes a menu opened by a pointer moves on from its trigger
+/// as well, and Escape still gives the focus back to the trigger.
+#[test]
+fn tab_moves_on_from_a_menu_a_pointer_opened() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Between>())
+    };
+    config.environment.os = Os::Windows;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("tab").unwrap();
+    app.press_key("down").unwrap();
+    app.wait_for("One").unwrap();
+    app.press_key("escape").unwrap();
+    app.wait_for_gone("One", WAIT).unwrap();
+    app.wait_for("Focus: file").unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("One").unwrap();
+    app.press_key("down").unwrap();
+    app.press_key("tab").unwrap();
+    app.wait_for_gone("One", WAIT).unwrap();
+    app.wait_for("Focus: after").unwrap();
 }
