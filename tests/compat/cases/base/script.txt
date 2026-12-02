@@ -1690,6 +1690,18 @@ expect Expanded: src,src/ui
 expect Heard: expand src/ui
 expect Changes: 3
 expect tree.rs
+# An empty `expandable` item behaves as a folder: tapping expands it
+# without firing `onAction`.
+prop label:lazy accessibilityState expanded=false
+tap label:lazy
+expect Selected: lazy
+expect Expanded: src,src/ui,lazy
+expect Heard: expand lazy
+expect Changes: 4
+expect Acted: none
+prop label:lazy accessibilityState selected=true expanded=true
+tap label:lib.rs
+expect Selected: src/lib.rs
 # The ref's `focus`; with the tree's focus, the selected row shows
 # `focus:`, and stops when it leaves.
 tap id:focus
