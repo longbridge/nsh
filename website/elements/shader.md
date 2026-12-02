@@ -186,7 +186,8 @@ A shader that does not read `nsh.time` draws when its size, resolution or unifor
 ## Resolution
 
 For soft backgrounds such as skies, clouds and blurred gradients, set `resolution={0.5}` (Rust: `.resolution(0.5)`)
-to shade a quarter as many pixels at half the screen's scale. The platform stretches the frame over the same box
+to draw at half the screen's scale (a quarter as many pixels before the frame size limit). The platform stretches
+the frame over the same box
 with linear filtering. `nsh.size` stays in points, `nsh.scale` reflects the frame's reduced pixels per point, and
 a `Shader`'s children stay at their original resolution. Effects and transitions may use the same prop to reduce
 the resolution of their composited output.

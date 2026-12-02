@@ -150,6 +150,7 @@ mount(() => (
   <ShaderEffect
     source="fn shade(uv: vec2f) -> vec4f { return sample_content(uv) * nsh.progress; }"
     progress={progress}
+    resolution={0.5}
     maxSampleOffset={8}
     style={{ width: 100, height: 50 }}
   >
@@ -173,6 +174,7 @@ mount(() => (
         })
         .expect("a layer");
     assert_eq!(layer.role, ShaderRole::Effect);
+    assert_eq!(layer.resolution, 0.5);
     assert_eq!(layer.overflow.0, 8.0);
     assert!(layer.shader.inputs().contains(ShaderInput::Content));
     assert_eq!(layer.progress_slot(), Some(0));
@@ -195,7 +197,7 @@ fn transitions_start_when_their_value_changes() {
 const page = signal(1);
 setTimeout(() => page.set(2), 50);
 mount(() => (
-  <ShaderTransition value={page()} duration={250} style={{ width: 100, height: 50 }}>
+  <ShaderTransition value={page()} duration={250} resolution={0.5} style={{ width: 100, height: 50 }}>
     <Text>{`page ${page()}`}</Text>
   </ShaderTransition>
 ));
@@ -221,6 +223,7 @@ mount(() => (
         })
         .expect("the cross-fade");
     assert_eq!(layer.role, ShaderRole::Transition);
+    assert_eq!(layer.resolution, 0.5);
     assert_eq!(Some(layer.shader.clone()), nsh_core::shader::crossfade());
     // The change: the start comes first in its batch, before the new text.
     let change = batches.last().expect("a batch");
