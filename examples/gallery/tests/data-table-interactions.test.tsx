@@ -128,11 +128,17 @@ test("Tab reaches the table as one stop, and Escape lets Tab move on", async () 
   }
   await app.keyboard.press("down");
   await app.waitFor("text:/sel=1:-/");
-  // Escape clears the selection, then gives the keyboard back: Shift+Tab
-  // moves on, to the stop before the table, and the arrow keys leave it.
+  // Escape clears the selection, then gives up the keyboard and the focus:
+  // the arrow keys leave the table alone, and Shift+Tab goes back from
+  // nothing, around to the last stop (the table), then on to the stop
+  // before it.
   await app.keyboard.press("escape");
   await app.waitFor("text:/sel=none/");
   await app.keyboard.press("escape");
+  await app.keyboard.press("down");
+  await app.wait(100);
+  expect(app.shows("text:/sel=none/")).toBe(true);
+  await app.keyboard.press("shift+tab");
   await app.keyboard.press("shift+tab");
   await app.keyboard.press("down");
   await app.wait(100);

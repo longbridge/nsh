@@ -1427,6 +1427,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     }
 }
 
+/// The software keyboard moved in the surface's window, and `environment`
+/// sent its height: once the engine handled that and posted the batches the
+/// app answered with, `NshView.keyboardSettled()` posts after them, so what
+/// the keyboard still covers is measured on the app's layout.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_settleKeyboard(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(control) = host.control() else {
+        return;
+    };
+    let view = host.view.clone();
+    control.flush(move |_| {
+        with_env(|env| {
+            // SAFETY: matches the signature checked in `java::init`.
+            unsafe {
+                env.call_method_unchecked(
+                    view.as_obj(),
+                    java().view_keyboard_settled,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[],
+                )
+            }
+            .map(|_| ())
+        });
+    });
+}
+
 /// A native event. The payload depends on `kind` (`EventKind` order):
 /// scroll ends carry `(x, y)`, image loads `(width, height)`, errors
 /// `text`, text inputs `(text, count)`.
