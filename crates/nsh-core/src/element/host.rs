@@ -1037,6 +1037,15 @@ impl NavPage {
         })
     }
 
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `contentBackground`).
+    pub fn content_background(self, content_background: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(content_background, |v| {
+            Prop::Screen(ScreenProp::ContentBackground(v))
+        })
+    }
+
     /// The orientations the screen may take while the page is shown (iOS
     /// and Android; default: the app's). Of the pages displayed, the one
     /// shown most recently with a setting decides.

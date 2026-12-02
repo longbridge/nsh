@@ -596,6 +596,20 @@ fn typeahead_selects_the_next_row_whose_label_starts_with_what_was_typed() {
 }
 
 #[test]
+fn space_while_typing_does_not_expand_and_after_a_pause_it_does() {
+    let mut app = start(props());
+    enter(&mut app);
+    key(&mut app, "d");
+    see(&mut app, "selected:docs");
+    key(&mut app, "space");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!log(&app).contains("expand=docs"), "{}", log(&app));
+    app.wait(Duration::from_millis(1100)).unwrap();
+    key(&mut app, "space");
+    see(&mut app, "expanded:src,docs");
+}
+
+#[test]
 fn the_tree_is_one_stop_and_tab_comes_back_to_the_selection() {
     let mut app = start(props());
     enter(&mut app);
