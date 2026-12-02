@@ -157,6 +157,7 @@ pub(crate) fn attach(surface: &Rc<Surface>, root: &NshView) {
                 let held = &surface.keymap.held;
                 if repeat || held.get() != Some(id) {
                     held.set(Some(id));
+                    crate::text_input::flush_in(root.upcast_ref());
                     surface.event(
                         ROOT_ID,
                         EventKind::KeyCommand,
@@ -216,6 +217,7 @@ pub(crate) fn press(surface: &Surface, stroke: Keystroke) -> bool {
         .rev()
         .find(|b| b.keystroke == stroke && fires(b));
     if let Some(binding) = fired {
+        crate::text_input::flush_in(root.upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
@@ -319,6 +321,7 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
         watch_releases(surface, &window);
     }
     surface.keymap.held.set(Some(binding.id));
+    crate::text_input::flush_in(root.upcast_ref());
     surface.event(
         ROOT_ID,
         EventKind::KeyCommand,
