@@ -846,6 +846,11 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.colors = Some(colors);
     state.decor.blend = blend;
     drop(guard);
+    // Text leaves in a box that gained a backdrop become views above it
+    // (`NshView::takes_leaves`).
+    if reshape && view.has_leaves() && view.has_backdrop() {
+        view.materialize_leaves();
+    }
     if kind == Kind::Image {
         // An image decodes at its view's size, once that is known.
         crate::image::resume(view);

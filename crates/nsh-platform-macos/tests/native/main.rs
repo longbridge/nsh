@@ -13,6 +13,8 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod backdrop_text;
+#[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
 mod canvas_bounds;
@@ -170,6 +172,8 @@ fn main() {
                 implicit_quit::run();
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
+            } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
+                backdrop_text::run();
             } else if std::env::var_os("NSH_MODAL_FADE_CHECK_ONLY").is_some() {
                 modal_fade::run();
             } else if std::env::var_os("NSH_MODAL_FOCUS_CHECK_ONLY").is_some() {
@@ -377,6 +381,7 @@ fn main() {
                 selection_keys::run();
                 nested_bounce::run();
                 nested_run_loop::run();
+                backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 momentum_bounce::run();
