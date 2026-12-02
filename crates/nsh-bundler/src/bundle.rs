@@ -1225,6 +1225,15 @@ pub async fn bundle_hot_async(
             .code
             .replace(&marker, "((await    (")
             .replace(&format!(", {})", crate::hot::AWAIT_END), ")))            ");
+        // A marker left over (rolldown printed the call another way) would be broken JS.
+        if code.contains(crate::hot::AWAIT) {
+            return Err(BundleError::other(format!(
+                "{id}: could not restore a top-level `await` in the development bundle \
+                 (rolldown printed `{}(…, {})` in an unexpected form)",
+                crate::hot::AWAIT,
+                crate::hot::AWAIT_END
+            )));
+        }
         let deps = chunk.imports.iter().map(|i| i.to_string());
         imports.insert(
             id.clone(),
@@ -1712,6 +1721,34 @@ mod tests {
         std::fs::write(dir.join("plain.ts"), "export const plain = await 1;\n").unwrap();
         let awaiting = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
         assert!(matches!(awaiting.patch(&edited), HotPatch::Reload));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn development_bundles_await_a_long_argument_spread_over_lines() {
+        let dir = single(
+            "hot-await-long",
+            "import { mount, Text } from \"nsh\";\n\
+             import { value } from \"./store\";\n\
+             mount(() => <Text>{value}</Text>);\n",
+        );
+        let fields: String = (0..40)
+            .map(|i| format!("  field_number_{i}: `a fairly long template value {i}`,\n"))
+            .collect();
+        std::fs::write(
+            dir.join("store.ts"),
+            format!(
+                "const load = (o: object, ...rest: unknown[]) => Promise.resolve([o, rest]);\n\
+                 export const value = await load(\n{{\n{fields}}},\n  \"second argument\",\n  [1, 2, 3],\n);\n"
+            ),
+        )
+        .unwrap();
+        let hot = bundle_hot(&dir.join("App.tsx"), &[]).unwrap();
+        let store = hot.modules.iter().find(|m| m.id == "store.js").unwrap();
+        assert!(store.awaits, "{}", store.code);
+        assert!(!store.code.contains(crate::hot::AWAIT), "{}", store.code);
+        assert!(store.code.contains("((await    (load("), "{}", store.code);
+        assert!(store.code.contains("field_number_39"), "{}", store.code);
         let _ = std::fs::remove_dir_all(dir);
     }
 
