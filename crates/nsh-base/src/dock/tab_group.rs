@@ -119,8 +119,11 @@ fn bar_part(
         let value = value.get()?;
         let part = render.render(value.panel.to_string(), value);
         Some(match grow {
-            // No narrower than what it draws: the tabs scroll first.
-            true => part.flex_1(),
+            // From what it draws, it grows into the room the tabs leave
+            // and never shrinks below it: the tabs scroll first. Not
+            // `flex-1`, whose zero basis lets it collapse to nothing
+            // and its content draw over the tabs.
+            true => part.flex_grow(1.0).flex_shrink_0(),
             false => part,
         })
     })
