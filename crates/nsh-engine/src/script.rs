@@ -365,6 +365,10 @@ mod imp {
             self.host.set_perf_stats(stats);
         }
 
+        pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+            self.host.set_input_modality(modality);
+        }
+
         pub(crate) fn set_tokens(&self, tokens: Arc<nsh_core::element::Tokens>) {
             self.host.set_tokens(tokens);
         }
@@ -547,6 +551,10 @@ mod stub {
         }
 
         pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {
+            match *self {}
+        }
+
+        pub(crate) fn set_input_modality(&self, _: nsh_core::platform::InputModality) {
             match *self {}
         }
 

@@ -274,6 +274,10 @@ and the blocks before it are the ones made earlier. With or without `options.str
 `Parser::markdown` makes of the whole text, which stays the reference (the module's tests read every prefix of their
 documents both ways, in steps of several sizes, and random documents).
 
+Rust apps that edit the `Document` before showing it read their text with a `text_view::MarkdownStream`, which
+keeps the same state: `MarkdownStream::new(parser)`, then `stream.update(source)` with the whole text on every change.
+It returns an owned `Document`, copying the blocks the stream still holds.
+
 The boundary moves to the start of a line when all of these hold:
 
 - the line before it is blank, and the scans that read lines with a state of their own are there in the state they

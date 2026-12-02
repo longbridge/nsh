@@ -395,3 +395,8 @@ tap id:case-mod-perf-stats
 expect Fps: none
 expect Memory: none
 covers [nsh] perfStats
+# mod-input-modality
+tap id:case-mod-input-modality
+# One of its values, whichever input the script's taps report.
+expect Known: true
+covers [nsh] inputModality

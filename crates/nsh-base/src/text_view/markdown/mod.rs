@@ -34,6 +34,7 @@ use markdown::{
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
 
+pub use self::incremental::MarkdownStream;
 use self::{container::Segment, offsets::Inserted};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
