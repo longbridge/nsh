@@ -30,7 +30,7 @@
 //! other header items (the native header's slots on iOS and Android) stay
 //! concealed. Under the app's content each screen has an opaque backdrop in
 //! the window's color, so a screen sliding over another hides it; a page
-//! with `backdrop={false}` has none (its backdrop is laid out empty), and
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
 //! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, Command+[ on macOS, the Browser Back key,
@@ -346,8 +346,12 @@ impl ScreenNav {
             let f = self.view.state().frame;
             (f.size.width.0, f.size.height.0)
         };
-        // `backdrop={false}`: none, so what is under the stack shows through.
-        let (w, h) = if self.config.backdrop { (w, h) } else { (0.0, 0.0) };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        let (w, h) = if self.config.content_background {
+            (w, h)
+        } else {
+            (0.0, 0.0)
+        };
         set_frame(&self.backdrop, rect(0.0, 0.0, w, h));
         self.backdrop
             .set_native(&self.backdrop_item, rect(0.0, 0.0, w, h));

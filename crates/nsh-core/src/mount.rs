@@ -458,7 +458,7 @@ pub struct ScreenConfig {
     pub hides_bottom_bar_when_pushed: bool,
     /// The opaque background in the window's color under the page's content
     /// (the desktops; on by default).
-    pub backdrop: bool,
+    pub content_background: bool,
     /// Color of the back button and bar buttons.
     pub tint_color: Option<Color>,
     /// Header background.
@@ -525,7 +525,7 @@ impl Default for ScreenConfig {
             title_align: HeaderTitleAlign::Left,
             header_background_on_scroll: false,
             hides_bottom_bar_when_pushed: false,
-            backdrop: true,
+            content_background: true,
             tint_color: None,
             background_color: None,
             title_color: None,

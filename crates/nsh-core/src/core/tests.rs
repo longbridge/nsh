@@ -28892,53 +28892,63 @@ mod views {
         assert!(updated.header_background_on_scroll);
     }
 
-    /// A screen whose `backdrop` follows `BACKDROP`.
+    /// A screen whose `contentBackground` follows `CONTENT_BACKGROUND`.
     #[derive(Default)]
-    struct BackdropPage;
+    struct ContentBackgroundPage;
 
     #[derive(Clone, PartialEq, Props)]
-    struct BackdropPageProps {}
+    struct ContentBackgroundPageProps {}
 
     thread_local! {
-        static BACKDROP: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+        static CONTENT_BACKGROUND: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
     }
 
-    impl Component for BackdropPage {
-        type Props = BackdropPageProps;
+    impl Component for ContentBackgroundPage {
+        type Props = ContentBackgroundPageProps;
         type Event = NoEvent;
 
         #[allow(deprecated)]
-        fn view(_: BackdropPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+        fn view(_: ContentBackgroundPageProps, _: Scope<NoEvent>) -> impl IntoElement {
             let on = signal(false);
-            BACKDROP.with(|s| s.set(Some(on)));
+            CONTENT_BACKGROUND.with(|s| s.set(Some(on)));
             stack().flex_1().child(
                 screen()
                     .title("Page")
-                    .backdrop(move || on.get())
+                    .content_background(move || on.get())
                     .child(view().flex_1()),
             )
         }
     }
 
-    /// A screen's backdrop is on by default; `backdrop` turns it off and on.
+    /// A screen's content background is on by default; `contentBackground` turns it off and on.
     #[test]
-    fn the_backdrop_reaches_the_screens_config() {
-        assert!(crate::ScreenConfig::default().backdrop);
+    fn the_content_background_reaches_the_screens_config() {
+        assert!(crate::ScreenConfig::default().content_background);
         let mut c = core();
-        c.mount_root(&Root::new::<BackdropPage>(|| BackdropPageProps {}));
+        c.mount_root(&Root::new::<ContentBackgroundPage>(|| {
+            ContentBackgroundPageProps {}
+        }));
         let config = |batch: &MountBatch| {
             batch.items.iter().find_map(|i| match i {
                 MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
                 _ => None,
             })
         };
-        assert!(!config(&c.commit().unwrap()).expect("a screen").backdrop);
-        let on = BACKDROP.with(Cell::get).expect("mounted");
+        assert!(
+            !config(&c.commit().unwrap())
+                .expect("a screen")
+                .content_background
+        );
+        let on = CONTENT_BACKGROUND.with(Cell::get).expect("mounted");
         {
             let _entered = c.components.runtime.enter();
             on.set(true);
         }
-        assert!(config(&c.commit().unwrap()).expect("updated").backdrop);
+        assert!(
+            config(&c.commit().unwrap())
+                .expect("updated")
+                .content_background
+        );
     }
 
     /// A screen whose trailing header button is UIKit's own.
