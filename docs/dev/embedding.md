@@ -430,7 +430,14 @@ NSH draws (`src/layers.rs`).
   (`nsh_engine::support_dir()`) on the desktops, where `AppOptions::data_dir` names one app's directory instead (the
   release runners set it from `nsh.json` `dataDir`, the development hosts from `--data-dir`), `Application Support/nsh` on iOS,
   `filesDir/nsh` on Android. `AppOptions::storage`, `NshAppView.storageDirectory` and `NshView.setStorageDirectory`
-  override one app's place; all from the next load.
+  override one app's place from the next load. `nsh_core::prelude::data_dir()` reads the same engine data
+  directory as `process.dataDir` from the reactive runtime.
+- **Native extension files.** The engine resolves `nsh_core::data_dir()` and `nsh_core::cache_dir()` before
+  evaluating app code and carries them in the per-engine context. The data path agrees with
+  `nsh_core::prelude::data_dir()`, `process.dataDir`, and `${dataDir}`. The cache path is `<cache root>/<app id>`,
+  with downloaded images in its `images` subdirectory. On Android, `NshView` supplies the `filesDir/nsh` and
+  `cacheDir/nsh` roots over JNI. Each loaded app gets directories named by its id under those roots. Explicit
+  cache locations and the temporary roots used by Android test hosts follow the same resolution.
 - **Notifications.** The process's notifications (`nsh`'s `Notifications`) belong to the embedding app unless it
   hands them to the app it embeds: `AppOptions::notifications` on macOS and Windows (off by default; `run_app` sets
   it). Then the view's app owns them for the whole process: on macOS NSH becomes the notification center's delegate

@@ -1289,9 +1289,10 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub support_dir: Option<std::path::PathBuf>,
     /// The app's own data directory, used as it is (no app id appended):
-    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`
-    /// and the `${dataDir}` of its file grants. The desktop runners set it
-    /// from `nsh.json` `"dataDir"`. `None`: `<support_dir>/<app id>`.
+    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`,
+    /// the `${dataDir}` of its file grants, and [`nsh_core::data_dir`]. The
+    /// desktop runners set it from `nsh.json` `"dataDir"`.
+    /// `None`: `<support_dir>/<app id>`.
     pub data_dir: Option<std::path::PathBuf>,
     /// Where the app's caches are kept and how much each keeps: the engine
     /// opens them in `<root>/<app id>/<kind>` ([`Engine::image_cache`]).
@@ -1509,6 +1510,20 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
             .as_ref()
             .map(|root| root.join(app_dir_name(config.app.app_id())))
     })
+}
+
+/// The context for Rust code, with the app's native directories resolved
+/// before the first synchronous module call or component runs.
+fn app_context(config: &EngineConfig) -> EngineContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut dirs = nsh_core::element::AppDirs::default();
+        dirs.data_dir = data_dir(config);
+        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        config.context.clone().with(dirs)
+    }
+    #[cfg(target_arch = "wasm32")]
+    config.context.clone()
 }
 
 /// The storage of the app `config` runs: [`EngineConfig::storage`], or a
@@ -2159,7 +2174,7 @@ const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
-    config: EngineConfig,
+    mut config: EngineConfig,
     make_text_engine: F,
     sink: S,
     messages: (Sender<Message>, Receiver<Message>),
@@ -2169,6 +2184,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
 ) {
     let (tx, rx) = messages;
     raise_thread_priority();
+    config.context = app_context(&config);
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
@@ -2281,7 +2297,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// starts, as [`Engine::start_with`]'s does: the link that launched the
     /// app is there before its code runs.
     pub fn start_with<S: MountSink>(
-        config: EngineConfig,
+        mut config: EngineConfig,
         text_engine: M,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -2295,6 +2311,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             downloads: downloads.clone(),
         };
         setup(&control);
+        config.context = app_context(&config);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
@@ -4941,6 +4958,36 @@ mod tests {
         );
         config.support_dir = None;
         assert_eq!(super::data_dir(&config), None);
+    }
+
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[test]
+    fn android_apps_get_separate_directories_under_the_hosts_roots() {
+        use std::path::Path;
+
+        use nsh_core::element::AppDirs;
+
+        let files = Path::new("host/files");
+        let cache = Path::new("host/cache");
+        // The old Android host supplied these shared paths in the context.
+        let mut host_dirs = AppDirs::default();
+        host_dirs.data_dir = Some(files.to_owned());
+        host_dirs.cache_dir = Some(cache.to_owned());
+        let host_context = super::EngineContext::default().with(host_dirs);
+
+        for id in ["com.example.orders", "com.example.notes"] {
+            let mut config = super::EngineConfig::new(
+                super::Bundle::source(String::new()).with_app_id(Some(id)),
+            );
+            config.support_dir = Some(files.join("nsh"));
+            config.cache = super::CacheOptions::at(super::CacheLocation::Dir(cache.join("nsh")));
+            config.context = host_context.clone();
+            let context = super::app_context(&config);
+            let _entered = context.enter();
+
+            assert_eq!(nsh_core::data_dir(), Some(files.join("nsh").join(id)));
+            assert_eq!(nsh_core::cache_dir(), Some(cache.join("nsh").join(id)));
+        }
     }
 
     #[test]

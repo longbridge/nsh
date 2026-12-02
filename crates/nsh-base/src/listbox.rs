@@ -64,7 +64,7 @@ use std::{
 use nsh_core::{
     AccessibilityValue,
     element::{InputPartStyle, Style, TextPartStyle, input},
-    keymap::When,
+    keymap::{OverFocused, When},
     prelude::*,
     time::{Instant, now},
 };
@@ -374,13 +374,19 @@ pub(crate) struct Typeahead {
 }
 
 impl Typeahead {
-    /// `c` typed at `at`: what was typed since the last pause.
+    /// `c` typed at `at`: what was typed since the last pause. A space
+    /// goes on what is being typed (`new y`), but starts nothing: alone it
+    /// matches no item.
     pub(crate) fn push(&mut self, c: char, at: Instant) -> &str {
         if self
             .at
             .is_none_or(|last| at.duration_since(last) > TYPEAHEAD_RESET)
         {
             self.typed.clear();
+        }
+        if c == ' ' && self.typed.is_empty() {
+            self.at = None;
+            return &self.typed;
         }
         self.at = Some(at);
         self.typed.extend(c.to_lowercase());
@@ -441,17 +447,16 @@ impl ActiveRow {
     /// (or the row shows another item), unless the row the highlight went
     /// to took it already.
     pub(crate) fn follow(self, row: ElementRef, lit: impl Fn() -> Option<usize> + 'static) {
-        let claimed = stored(None::<usize>);
         effect(move || {
             let lit = lit();
             untracked(|| match lit {
                 Some(i) => {
-                    claimed.replace(Some(i));
                     self.0.set(Some((i, row)));
                 }
                 None => {
-                    if let Some(was) = claimed.replace(None)
-                        && self.0.with(|a| a.is_some_and(|(at, _)| at == was))
+                    if self
+                        .0
+                        .with(|a| a.is_some_and(|(_, current)| current == row))
                     {
                         self.0.set(None);
                     }
@@ -941,37 +946,97 @@ impl Listbox {
 }
 
 /// The keys typeahead takes: letters and digits.
-const TYPEAHEAD_KEYS: [&str; 36] = [
-    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s",
-    "t", "u", "v", "w", "x", "y", "z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+const TYPEAHEAD_KEYS: [char; 36] = [
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
+    't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ];
 
 /// Binds typeahead's keys (when no text input edits) while `active`
 /// holds, to `typed` with the character: bound once for as long as it
 /// holds, so a trigger's typeahead and its open list's (one `active`)
 /// bind nothing again as the list opens and closes.
+///
+/// A letter typed with Shift is the letter (typeahead ignores case, and
+/// `New York` starts with a capital). While a string is being typed (a
+/// key taken less than typeahead's pause ago) Space goes on it too, before
+/// the focused control's or the list's own Space, as WAI-ARIA's typeahead
+/// has it: `new z` reaches `New Zealand` rather than choosing at the
+/// space. What `active` reads changing (the list opening or closing, the
+/// focus moving) ends the string, as the components then start typeahead
+/// again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
-    let active = computed(active);
+    let active = Rc::new(active);
+    let typing = signal(false);
+    let pause = stored(None::<Spawned<()>>);
+    {
+        let active = active.clone();
+        effect(move || {
+            active();
+            untracked(|| {
+                if let Some(task) = pause.replace(None) {
+                    task.cancel();
+                }
+                typing.set(false);
+            });
+        });
+    }
+    let took: Rc<dyn Fn(char)> = Rc::new(move |c| {
+        typed(c);
+        if !typing.get_untracked() {
+            typing.set(true);
+        }
+        let task = set_timeout(TYPEAHEAD_RESET, move || {
+            pause.replace(None);
+            typing.set(false);
+        });
+        if let Some(task) = pause.replace(Some(task)) {
+            task.cancel();
+        }
+    });
+    let active = computed(move || active());
+    {
+        let took = took.clone();
+        effect(move || {
+            if !active.get() {
+                return;
+            }
+            for c in TYPEAHEAD_KEYS {
+                let shifted = c.is_ascii_alphabetic().then(|| format!("shift+{c}"));
+                for key in [c.to_string()].into_iter().chain(shifted) {
+                    let took = took.clone();
+                    on_key_with(
+                        &key,
+                        KeyOptions {
+                            when: When::NotEditing,
+                            repeat: false,
+                            ..Default::default()
+                        },
+                        move |_| took(c),
+                    );
+                }
+            }
+        });
+    }
     effect(move || {
-        if !active.get() {
+        if !active.get() || !typing.get() {
             return;
         }
-        for key in TYPEAHEAD_KEYS {
-            let typed = typed.clone();
-            on_key_with(
-                key,
-                KeyOptions {
-                    when: When::NotEditing,
-                    repeat: false,
-                    ..Default::default()
-                },
-                move |key| {
-                    if let Some(c) = key.chars().next() {
-                        typed(c);
-                    }
-                },
-            );
-        }
+        let took = took.clone();
+        on_key_with(
+            "space",
+            KeyOptions {
+                when: When::NotEditing,
+                repeat: false,
+                // Over the focused control's press (a trigger's, an
+                // item's) and over the Space the components bind
+                // themselves (choosing, opening a submenu), however newly
+                // they bound it.
+                for_focus: true,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| took(' '),
+        );
     });
 }
 
@@ -1588,6 +1653,19 @@ mod tests {
         assert_eq!(t.push('l', start + Duration::from_millis(2000)), "l");
         t.clear();
         assert_eq!(t.push('x', start + Duration::from_millis(2100)), "x");
+    }
+
+    #[test]
+    fn a_space_goes_on_what_is_typed_but_starts_nothing() {
+        let start = Instant::now();
+        let mut t = Typeahead::default();
+        assert_eq!(t.push(' ', start), "");
+        assert_eq!(t.push('N', start), "n");
+        assert_eq!(t.push(' ', start + Duration::from_millis(300)), "n ");
+        assert_eq!(t.push('z', start + Duration::from_millis(600)), "n z");
+        // After a pause, a space is no start of a new string.
+        assert_eq!(t.push(' ', start + Duration::from_millis(2000)), "");
+        assert_eq!(t.push('y', start + Duration::from_millis(2100)), "y");
     }
 
     #[test]

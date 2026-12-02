@@ -18,7 +18,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! hidden. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it.
+//! the window's color, so a screen sliding over another hides it; a page
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
+//! what is under the stack shows through it.
 //!
 //! Going back (Escape, Option+Left, Command+[, the mouse's back button;
 //! Escape in a focused text field or web view only leaves it) sends
@@ -709,6 +711,12 @@ impl ScreenNav {
         let (w, h) = {
             let f = self.view.state().frame;
             (f.size.width.0, f.size.height.0)
+        };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        let (w, h) = if self.config.content_background {
+            (w, h)
+        } else {
+            (0.0, 0.0)
         };
         if self.backdrop_size != (w, h) {
             self.backdrop_size = (w, h);

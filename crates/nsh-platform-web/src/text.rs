@@ -1,5 +1,5 @@
 //! Text layout for the web: line breaking runs here, widths come from the
-//! browser (`CanvasRenderingContext2D.measureText`, the `nsh.measure_text`
+//! browser (a hidden run measured in the DOM, the `nsh.measure_text`
 //! import), and the DOM draws the result run by run at the positions laid
 //! out here, so what was measured is what is drawn (the browser never
 //! wraps a run itself).
@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 
 pub(crate) use self::css::{css_font, font_variant_numeric};
 use self::{
-    css::{emoji_excess, figure_width, measured_by_char},
+    css::{figure_width, measured_by_char},
     hit::Stop,
 };
 use crate::ffi;
@@ -45,9 +45,6 @@ type WidthKey = (Arc<str>, Option<Arc<str>>, String);
 pub(crate) struct WebTextEngine {
     /// Width of `(font, font-variant-numeric, text)`.
     widths: RefCell<FxHashMap<WidthKey, f32>>,
-    /// How much wider the DOM draws an emoji cluster in a font than canvas
-    /// measures it.
-    emoji: RefCell<FxHashMap<(Arc<str>, String), f32>>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
     /// The x height of a font (attachments in the middle of a line).
@@ -62,7 +59,6 @@ impl WebTextEngine {
     /// measured with a fallback font is stale, or the pixel ratio changed.
     pub(crate) fn clear_caches(&self) {
         self.widths.borrow_mut().clear();
-        self.emoji.borrow_mut().clear();
         self.metrics.borrow_mut().clear();
         self.x_heights.borrow_mut().clear();
         // Their pieces' widths are stale too.
@@ -90,7 +86,7 @@ impl WebTextEngine {
         // A figure is measured by its characters and pairs, each once: a
         // live value lays the page out for no new one, and its strings, new
         // on every update, stay out of the cache.
-        if numeric.is_some() && text.chars().nth(1).is_some() && measured_by_char(text) {
+        if text.chars().nth(1).is_some() && measured_by_char(text) {
             return figure_width(text, |part| self.measured(font, numeric, part));
         }
         self.measured(font, numeric, text)
@@ -103,13 +99,8 @@ impl WebTextEngine {
             return w;
         }
         let w = match numeric {
-            // Canvas cannot measure numeric variants: tabular digits are
-            // wider than the proportional ones it measures.
             Some(numeric) => ffi::measure_numeric_text(font, numeric, text),
-            None => {
-                ffi::measure_text(font, text)
-                    + emoji_excess(text, |cluster| self.cluster_excess(font, cluster))
-            }
+            None => ffi::measure_text(font, text),
         };
         let mut widths = self.widths.borrow_mut();
         // Bounded: a long-running app measures many distinct strings.
@@ -118,24 +109,6 @@ impl WebTextEngine {
         }
         widths.insert(key, w);
         w
-    }
-
-    /// How much wider the DOM draws emoji `cluster` than canvas measures
-    /// it: measured in the DOM once per font, so a line being typed is
-    /// still measured on canvas.
-    fn cluster_excess(&self, font: &Arc<str>, cluster: &str) -> f32 {
-        let key = (font.clone(), cluster.to_owned());
-        if let Some(&e) = self.emoji.borrow().get(&key) {
-            return e;
-        }
-        let e =
-            ffi::measure_numeric_text(font, "normal", cluster) - ffi::measure_text(font, cluster);
-        let mut emoji = self.emoji.borrow_mut();
-        if emoji.len() > 20_000 {
-            emoji.clear();
-        }
-        emoji.insert(key, e);
-        e
     }
 
     fn run_width(&self, run: &RunStyle, text: &str) -> f32 {
@@ -577,9 +550,10 @@ struct Part {
 }
 
 /// Number of extended grapheme clusters in `text`, segmented with
-/// [`nsh_core::text_edit::next_cluster`] (the same boundaries [`WebTextEngine::stops`]
-/// and `emoji_excess` use). CSS `letter-spacing` applies once per typographic
-/// character unit (grapheme cluster), not once per Unicode scalar value.
+/// [`nsh_core::text_edit::next_cluster`] (the same boundaries
+/// [`WebTextEngine::stops`] uses). CSS `letter-spacing` applies once per
+/// typographic character unit (grapheme cluster), not once per Unicode
+/// scalar value.
 fn cluster_count(text: &str) -> usize {
     if text.is_empty() {
         return 0;
