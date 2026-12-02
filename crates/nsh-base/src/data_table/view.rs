@@ -405,7 +405,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
 }
 
 fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
-    let hit_view = element_ref();
+    let hit_view = dt.hit;
     let drag = range_drag(dt.clone(), hit_view);
     let props = dt.props;
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
