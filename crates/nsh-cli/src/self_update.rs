@@ -1,11 +1,11 @@
-//! `nsh self update`: replaces the installed distribution (`~/.nsh`,
+//! `nsh upgrade`: replaces the installed distribution (`~/.nsh`,
 //! `%LOCALAPPDATA%\nsh`, wherever the install script put it) with the latest
 //! release or nightly build on GitHub Releases, the same archives the install
 //! scripts download, checked against their `.sha256`.
 //!
 //! The channel a build is on is stamped at build time (`NSH_CHANNEL`, set by
-//! the release workflow's nightly run), so `nsh self update` stays on it;
-//! naming a channel switches (`nsh self update nightly`, as `rustup update
+//! the release workflow's nightly run), so `nsh upgrade` stays on it;
+//! naming a channel switches (`nsh upgrade nightly`, as `rustup update
 //! nightly`). The latest release is read from the redirect of
 //! `releases/latest` and the nightly's revision from its `nsh-release.json`,
 //! neither of them an API call, so no rate limit applies. The directory is
@@ -84,7 +84,7 @@ struct Offer {
     newer: bool,
 }
 
-/// `nsh self update [stable|nightly]`.
+/// `nsh upgrade [stable|nightly]`.
 pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
     let current = Channel::current();
     let channel = channel.unwrap_or(current);
@@ -170,7 +170,7 @@ pub(crate) fn update(channel: Option<Channel>) -> anyhow::Result<()> {
 }
 
 /// The distribution's directory holding `exe` (`<root>/bin/nsh`), or why
-/// `nsh self update` leaves this nsh to whatever installed it.
+/// `nsh upgrade` leaves this nsh to whatever installed it.
 fn distribution(exe: &Path) -> anyhow::Result<PathBuf> {
     let text = exe.to_string_lossy().replace('\\', "/");
     let managers = [

@@ -257,13 +257,13 @@ nsh package my-app --target miniprogram --out dist
 
 A name is lower-case letters, digits and dashes, starting with a letter. With no such program on the `PATH`, `nsh` says so and lists its own targets. [Building a platform](./platform-extensions.md) covers what such a platform implements.
 
-## nsh self update
+## nsh upgrade
 
 Updates an installed `nsh` to the latest build of its channel; naming one, as `rustup update nightly`
 does, switches channels ([Installation](./installation.md#updating)).
 
 ```sh
-nsh self update [stable|nightly]
+nsh upgrade [stable|nightly]
 ```
 
 ## nsh add

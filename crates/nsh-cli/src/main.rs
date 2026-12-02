@@ -394,12 +394,15 @@ enum Command {
         /// Path and name of the key files, e.g. `keys/root`.
         name: PathBuf,
     },
-    /// Update this nsh itself (`nsh self update [stable|nightly]`, as
-    /// `rustup self update`).
-    #[command(name = "self")]
-    SelfNsh {
-        #[command(subcommand)]
-        action: SelfAction,
+    /// Upgrade this nsh itself to the latest release, or to the latest
+    /// nightly build of `main` (`nsh upgrade nightly`), as `bun upgrade`
+    /// upgrades Bun; it stays on the channel it was installed from unless
+    /// one is named.
+    Upgrade {
+        /// `stable` (the releases) or `nightly` (every night `main` changes);
+        /// default: the channel this nsh is on.
+        #[arg(value_enum)]
+        channel: Option<self_update::Channel>,
     },
     /// Add an nshm (NSH module) to the app in this directory (or the nearest
     /// one above it with `nsh.json`): a package of components, modules and
@@ -827,20 +830,6 @@ enum ComponentAction {
     },
 }
 
-#[derive(Subcommand, Clone)]
-enum SelfAction {
-    /// Update this nsh to the latest release, or to the latest nightly
-    /// build of `main` (`nsh self update nightly`, as `rustup update
-    /// nightly`); it stays on the channel it was installed from unless one
-    /// is named.
-    Update {
-        /// `stable` (the releases) or `nightly` (every night `main` changes);
-        /// default: the channel this nsh is on.
-        #[arg(value_enum)]
-        channel: Option<self_update::Channel>,
-    },
-}
-
 impl Command {
     /// The entry argument of the commands that build an app.
     fn entry_mut(&mut self) -> Option<&mut PathBuf> {
@@ -854,7 +843,7 @@ impl Command {
             Command::Package(args) => Some(&mut args.entry),
             Command::Init { .. }
             | Command::Keygen { .. }
-            | Command::SelfNsh { .. }
+            | Command::Upgrade { .. }
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
@@ -1411,9 +1400,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             )
         }
         Command::Keygen { name } => sign::keygen(&name),
-        Command::SelfNsh {
-            action: SelfAction::Update { channel },
-        } => self_update::update(channel),
+        Command::Upgrade { channel } => self_update::update(channel),
         Command::Add {
             source,
             path,

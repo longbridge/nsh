@@ -253,12 +253,12 @@ nsh package my-app --target miniprogram --out dist
 
 名字由小写字母、数字和短横线组成，以字母开头。`PATH` 上没有对应程序时，`nsh` 会说明这一点并列出自带的 target。[构建平台](./platform-extensions.md)介绍了这样的平台需要实现什么。
 
-## nsh self update
+## nsh upgrade
 
 把已安装的 `nsh` 更新到所在渠道的最新构建；指定渠道即切换（与 `rustup update nightly` 一致）（[安装](./installation.md#更新)）。
 
 ```sh
-nsh self update [stable|nightly]
+nsh upgrade [stable|nightly]
 ```
 
 ## nsh add
