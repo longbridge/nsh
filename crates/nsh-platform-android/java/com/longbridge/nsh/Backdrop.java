@@ -126,7 +126,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         canvas.translate(rootAt[0] - at[0], rootAt[1] - at[1]);
         recording = true;
         try {
-            behind(canvas, chain, 0, this);
+            behind(canvas, chain, 0, this, coveredFrom(chain));
         } finally {
             recording = false;
             node.endRecording();
@@ -161,23 +161,27 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
 
     /** Draws what `chain[depth]` (a group, in its own space) shows behind `chain[depth + 1]`. */
     static void behind(Canvas canvas, java.util.List<View> chain, int depth) {
-        behind(canvas, chain, depth, null);
+        behind(canvas, chain, depth, null, 0);
     }
 
-    private static void behind(Canvas canvas, java.util.List<View> chain, int depth, Backdrop capture) {
+    /**
+     * As {@link #behind(Canvas, java.util.List, int)}, drawing nothing of the
+     * groups above `chain[from]`: only their offsets and transforms, down to it.
+     */
+    private static void behind(Canvas canvas, java.util.List<View> chain, int depth, Backdrop capture, int from) {
         ViewGroup group = (ViewGroup) chain.get(depth);
         View next = chain.get(depth + 1);
         android.graphics.drawable.Drawable background = group.getBackground();
-        if (background != null) background.draw(canvas);
+        if (background != null && depth >= from) background.draw(canvas);
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
-            if (child.getVisibility() != View.VISIBLE && child != next) continue;
+            if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
             int save = canvas.save();
             canvas.translate(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
             if (!child.getMatrix().isIdentity()) canvas.concat(child.getMatrix());
             if (child.getAlpha() < 1) canvas.saveLayerAlpha(null, Math.round(child.getAlpha() * 255));
             if (child == next) {
-                if (depth + 2 < chain.size()) behind(canvas, chain, depth + 1, capture);
+                if (depth + 2 < chain.size()) behind(canvas, chain, depth + 1, capture, from);
                 canvas.restoreToCount(save);
                 return;
             }
@@ -189,6 +193,56 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             child.draw(canvas);
             canvas.restoreToCount(save);
         }
+    }
+
+    /**
+     * The deepest group of `chain` whose background hides everything drawn
+     * before it where the view is, or 0: its background is opaque over its
+     * whole box, the view's box lies inside it, and no group from the root
+     * down to it is translucent. The backdrop starts there. A screen pushed
+     * over another hides the one under it, which each backdrop on it would
+     * otherwise record and the RenderThread walk again, on every frame the
+     * covered screen is shown (the gallery's Styles over its index: five
+     * layers of a progressive blur, 676 covered views, 112–146 ms of a Pixel
+     * 10 Pro's RenderThread a frame in `prepareTree`).
+     */
+    private int coveredFrom(java.util.List<View> chain) {
+        int last = chain.size() - 1;
+        android.graphics.RectF box = new android.graphics.RectF(0, 0, view.getWidth(), view.getHeight());
+        int covered = 0;
+        // The view's box in each group's space, from its parent up: the bounds of the box as the
+        // groups' transforms map it, as `behind` draws them (offset, then the child's matrix).
+        for (int k = last - 1; k >= 1; k--) {
+            View child = chain.get(k + 1);
+            ViewGroup group = (ViewGroup) chain.get(k);
+            if (!child.getMatrix().isIdentity()) child.getMatrix().mapRect(box);
+            box.offset(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
+            if (box.left >= 0 && box.top >= 0 && box.right <= group.getWidth() && box.bottom <= group.getHeight()
+                    && opaque(group)) {
+                covered = k;
+                break;
+            }
+        }
+        // A translucent group shows what is behind it through its background.
+        for (int k = 0; k <= covered; k++) {
+            if (chain.get(k).getAlpha() < 1) return 0;
+        }
+        return covered;
+    }
+
+    /** Whether `view`'s background paints every pixel of its box opaquely (and nothing clips it). */
+    private static boolean opaque(View view) {
+        android.graphics.drawable.Drawable background = view.getBackground();
+        if (background instanceof android.graphics.drawable.ColorDrawable) {
+            return android.graphics.Color.alpha(((android.graphics.drawable.ColorDrawable) background).getColor()) == 255
+                    && background.getColorFilter() == null;
+        }
+        if (background instanceof Decor && view instanceof Box) {
+            Decor decor = (Decor) background;
+            return Decor.Color.alpha(decor.fill) == 255 && !decor.rounded() && decor.masks.length == 0
+                    && decor.clipPath == null;
+        }
+        return false;
     }
 
     /**
