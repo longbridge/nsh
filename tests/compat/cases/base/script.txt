@@ -2351,6 +2351,89 @@ covers [props] accessibilityLabel
 covers [events] onChange
 covers [events] Combobox.onConfirm
 covers [events] Combobox.onQueryChange
+# base-combobox-parts
+tap id:case-base-combobox-parts
+# Open at first (`defaultOpen`); Escape or back closes it.
+expect OpenAtStart
+event label:OpenAtStart onCancel
+absent OpenAtStart
+# The app's elements beside the input, in the app's look.
+expect FoodPrefix
+expect FoodSuffix
+style label:Food backgroundColor #110000ff
+style label:Food opacity 0.6
+# The trigger opens the list, every part in the app's look: the app's
+# rows and headers.
+tap id:food
+expect Open: true triggerPress
+expect Life: open
+expect [Fruits]
+expect <Apple>
+style parent:scroll:label:Apple backgroundColor #00ff00ff
+style parent:scroll:label:Apple borderRadius 12
+style below:parent:scroll:label:Apple backgroundColor #000000ff
+style below:parent:scroll:label:Apple opacity 0.5
+style scroll:label:Apple backgroundColor #0000ffff
+style scroll:label:Apple opacity 0.75
+style label:Apple backgroundColor #ff00ffff
+frame label:Apple 0 0 390 30
+# Escape or back is heard, and closes it.
+event label:Apple onCancel
+expect Heard: cancel
+expect Life: closed
+absent <Apple>
+# The app opens it (`open`).
+tap text:ShowFood
+expect <Apple>
+tap below:parent:scroll:label:Apple
+expect Open: false backdropPress
+absent <Apple>
+# Without `renderGroup`, a header shows its section's title, in the
+# app's look.
+tap id:groups
+style parent:text:Fruits backgroundColor #ffff00ff
+style parent:text:Fruits opacity 0.5
+event label:Apple onCancel
+absent Fruits
+# Its own query from `defaultQuery`: nothing matches, the app's `empty`.
+tap id:search
+expect NoFood
+event text:NoFood onCancel
+absent NoFood
+# `cleanable`: a press clears the value.
+prop label:ClearOwn role button
+frame label:ClearOwn 154 0 20 20
+tap label:ClearOwn
+expect Own: 0
+covers [props] Combobox.open
+covers [props] Combobox.defaultOpen
+covers [props] Combobox.popupClass
+covers [props] Combobox.popupStyle
+covers [props] Combobox.backdropClass
+covers [props] Combobox.backdropStyle
+covers [props] Combobox.listClass
+covers [props] Combobox.listStyle
+covers [props] Combobox.itemClass
+covers [props] Combobox.itemStyle
+covers [props] Combobox.groupClass
+covers [props] Combobox.groupStyle
+covers [props] Combobox.inputClass
+covers [props] Combobox.inputStyle
+covers [props] Combobox.prefix
+covers [props] Combobox.suffix
+covers [props] Combobox.renderItem
+covers [props] Combobox.renderGroup
+covers [props] Combobox.defaultQuery
+covers [props] Combobox.empty
+covers [props] Combobox.cleanable
+covers [props] Combobox.clearButton
+covers [props] Combobox.clearButtonClass
+covers [props] Combobox.clearButtonStyle
+covers [props] Combobox.clearButtonAccessibilityLabel
+covers [events] Combobox.onOpenChange
+covers [events] Combobox.onOpen
+covers [events] Combobox.onClose
+covers [events] Combobox.onCancel
 # base-command
 tap id:case-base-command
 # The app's header, search bar (its prefix beside the field) and footer;
@@ -2434,6 +2517,37 @@ covers [props] accessibilityLabel
 covers [events] Command.onSelect
 covers [events] Command.onHighlightChange
 covers [events] Command.onQueryChange
+# base-command-parts
+tap id:case-base-command-parts
+# The search bar, its field and the app's slot after it.
+expect PartSuffix
+style parent:label:SearchParts backgroundColor #110000ff
+frame parent:label:SearchParts 0 0 390 50
+style label:SearchParts backgroundColor #220000ff
+# The list, a row and a section's header.
+style scroll:label:Alpha backgroundColor #330000ff
+style label:Alpha backgroundColor #440000ff
+style parent:text:Second backgroundColor #550000ff
+frame parent:text:Second 0 0 390 22
+frame label:SearchParts 0 0 200 50
+# The line between two sections, before the second's header: its row
+# holds the app's 3-point rule with the app's 2-point margins around it.
+frame below:parent:parent:text:Second 0 39 390 7
+# Without a search field, neither the field nor its slot.
+expect Epsilon
+absent HiddenSuffix
+covers [props] Command.searchBarClass
+covers [props] Command.searchBarStyle
+covers [props] Command.searchStyle
+covers [props] Command.searchSuffix
+covers [props] Command.listStyle
+covers [props] Command.itemStyle
+covers [props] Command.groupClass
+covers [props] Command.groupStyle
+covers [props] Command.searchClass
+covers [props] Command.separatorClass
+covers [props] Command.separatorStyle
+covers [props] Command.searchable
 # base-emoji-picker
 tap id:case-base-emoji-picker
 # The app's header, search bar (its prefix beside the field) and footer;
@@ -2513,6 +2627,35 @@ covers [events] EmojiPicker.onSelect
 covers [events] EmojiPicker.onHighlightChange
 covers [events] EmojiPicker.onQueryChange
 covers [events] EmojiPicker.onGroupChange
+# base-emoji-picker-parts
+tap id:case-base-emoji-picker-parts
+# The search bar, its field and the app's slot after it.
+expect PartSuffix
+style parent:label:SearchParts backgroundColor #110000ff
+frame parent:label:SearchParts 0 0 390 50
+style label:SearchParts backgroundColor #220000ff
+frame label:SearchParts 0 0 200 50
+# The list, a row of cells, a cell and a group's header.
+style scroll:label:"grinning face" backgroundColor #330000ff
+style parent:label:"grinning face" backgroundColor #440000ff
+frame parent:label:"grinning face" 0 0 390 36
+style label:"grinning face" backgroundColor #550000ff
+style parent:text:Smileys backgroundColor #660000ff
+frame parent:text:Smileys 0 0 390 22
+# The field's own query starts from `defaultQuery`, and filters.
+prop label:SearchOwn value xiaoku
+covers [props] EmojiPicker.searchBarClass
+covers [props] EmojiPicker.searchBarStyle
+covers [props] EmojiPicker.searchStyle
+covers [props] EmojiPicker.searchClass
+covers [props] EmojiPicker.searchSuffix
+covers [props] EmojiPicker.listStyle
+covers [props] EmojiPicker.rowClass
+covers [props] EmojiPicker.rowStyle
+covers [props] EmojiPicker.itemStyle
+covers [props] EmojiPicker.groupClass
+covers [props] EmojiPicker.groupStyle
+covers [props] EmojiPicker.defaultQuery
 # base-scrollbar
 tap id:case-base-scrollbar
 # Always shown, where the app places its track; a press in its middle
@@ -4794,6 +4937,82 @@ covers [props] DataTable.sort
 covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
+
+# base-data-table-props
+tap id:case-base-data-table-props
+# Group labels above the titles, the titles drawn by the app.
+expect Fruit
+expect H:name:Name
+expect H:qty:Qty
+# Cells in the app's font.
+style text:apple fontSize 18
+# The selection the app set is the table's, not reported as the user's.
+tap id:read
+expect Read: row 1
+expect Selected: none
+# Columns do not select: a press of a title leaves the selection.
+tap text:H:qty:Qty
+expect Selected: none
+tap id:read
+expect Read: row 1
+# The root takes its class and style; the first row its own class, the
+# second (odd) the striped part's.
+style label:"Props table" backgroundColor #330000ff
+style label:"Props table" opacity 0.9
+style parent:parent:text:apple backgroundColor #220000ff
+style parent:parent:text:fig backgroundColor #110000ff
+# A table with no rows shows the app's view; a loading one its loading
+# view, and asks for no more rows while it loads; one with more rows within
+# the threshold asks once.
+expect No fruit
+expect Fetching fruit
+expect More: 1
+covers [props] DataTable.groups
+covers [props] DataTable.renderHeaderCell
+covers [props] DataTable.fontSize
+covers [props] DataTable.selection
+covers [props] DataTable.classes
+covers [props] DataTable.styles
+covers [props] DataTable.rowClasses
+covers [props] DataTable.stripe
+covers [props] DataTable.empty
+covers [props] DataTable.loading
+covers [props] DataTable.loadingView
+covers [props] DataTable.hasMore
+
+# base-data-table-rows
+tap id:case-base-data-table-rows
+# Rows and titles of the app's heights, cells in its font.
+expect apple
+frame parent:parent:text:apple 0 0 120 40
+frame parent:parent:text:fig 0 40 120 40
+frame parent:text:Name 0 0 120 50
+style text:apple fontFamily Menlo
+# The columns in view are reported.
+expect Columns: 0-1
+# Rows do not select: a press of a row leaves the selection empty.
+tap text:fig
+expect Selected: none
+# A drag of a column's edge sets its width, reported with its key.
+touch start id:resize:name 0 5
+touch move 30 5
+touch end 30 5
+expect Width: name 150
+# Row numbers at the left select their row; the arrow keys stop at the ends.
+tap text:1
+expect Keyed: row 0
+key down
+expect Keyed: row 1
+key up
+expect Keyed: row 0
+key up
+expect Keyed: row 0
+covers [props] DataTable.rowHeight
+covers [props] DataTable.headerHeight
+covers [props] DataTable.fontFamily
+covers [props] DataTable.rowHeader
+covers [events] DataTable.onVisibleColumnsChange
+covers [events] DataTable.onColumnResize
 
 # base-data-table-activate
 tap id:case-base-data-table-activate
