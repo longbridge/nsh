@@ -1045,7 +1045,8 @@ backends); zoom changes go to `nsh_zoom` (`EngineControl::zoom`) before the offs
   (`refreshIndicator`) there is no spinner, and its height is where a pull refreshes and the room kept. Each change of
   the pull goes to `nsh_pull` (`pullValue`). Only touches pull (mouse
   drags never scroll), through non-passive touch events on the view, since the browser scrolls touches itself: a move past the top is prevented while it can be, and a gesture the browser
-  already scrolls stays the browser's.
+  already scrolls stays the browser's. As on the native backends, a touch takes an axis past the pan slop: one more
+  sideways than vertical never pulls, so a horizontal scroll view inside keeps it.
 - **Zooming**: a zoomable view is `touch-action: none` and pans touches (both axes, with a glide; the mouse does not
   drag it) and pinches itself; what a pan cannot take (an image not zoomed in, or at its edge) moves the nearest scroll
   view around that can go that way, and turning back moves that view back first (`chainDrag`, as UIKit's nesting and
