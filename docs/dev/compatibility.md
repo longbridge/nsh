@@ -144,6 +144,11 @@ that uses it and shows its result, added to the domain's `App.tsx`, and steps in
 `tap id:case-<case>` that check the result, with a `covers <item>` step for each part. A rename before the API is
 released renames it in the cases and scripts too.
 
+The Rust extension directory case links its native module into the Android host. It checks the loaded app's data
+and cache directories in startup calls and tasks, including agreement with `process.dataDir` and
+`nsh_core::prelude::data_dir()`. Run it with `nsh test tests/compat/rust/app-dirs --target android`. To see the
+default app directories on the same device, run `nsh run tests/compat/rust/app-dirs --target android`.
+
 ### Releasing
 
 `cargo xtask compat record <version>` records this checkout as a release in its checkout of `nsh-compat`

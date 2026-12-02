@@ -5200,9 +5200,18 @@ function runDocument(baseURI) {
       classes: new Set(),
       setAttribute(name, value) { el.attributes.set(name, String(value)); },
       getAttribute: (name) => el.attributes.get(name) ?? null,
+      removeAttribute(name) {
+        el.attributes.delete(name);
+        delete el.tabIndex;
+      },
       append(...nodes) { el.childNodes.push(...nodes); },
+      focus() { globalThis.document.activeElement = el; },
     };
-    el.classList = { add: (name) => el.classes.add(name), contains: (name) => el.classes.has(name) };
+    el.classList = {
+      add: (name) => el.classes.add(name),
+      contains: (name) => el.classes.has(name),
+      toggle: (name, on) => (on ? el.classes.add(name) : el.classes.delete(name)),
+    };
     Object.defineProperty(el, "className", { set(value) { el.classes = new Set(value.split(" ")); } });
     Object.defineProperty(el, "textContent", {
       get: () => el.childNodes.map((n) => (typeof n === "string" ? n : n.textContent)).join(""),
@@ -5224,17 +5233,17 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     let hover = 0;
     player.installLinkHover = () => hover++;
     let inserted = null;
-    const el = { _animation: {}, querySelectorAll: () => [], insertBefore: (frag) => { inserted = frag; } };
-    // One run, five links (`[node, events, href?]`): to a page, to nowhere,
-    // to an app's own route, watched for a hint only, and to a path.
-    const text = "the guide this MU hint quote";
+    const el = { _animation: {}, querySelectorAll: () => [], insertBefore: (frag) => { inserted = frag; }, addEventListener() {} };
+    // One run, five links (`[node, events, stop, href?]`): to a page, to
+    // nowhere, to an app's own route, watched for a hint only, and to a path.
+    const text = "the guide this 42 hint about";
     const parts = [[0, 9, 0], [10, 14, 1], [15, 17, 2], [18, 22, 3], [23, 28, 4]];
     player.replaceRuns(el, 0, 0, [[0, 0, text, 0, 0, parts]], [null], null, [
-      [10, ["onPressIn", "onPress"], "https://example.com/guide"],
-      [11, ["onPress"]],
-      [12, ["onPress"], "lbt:stock/ST/US/MU"],
-      [13, ["onMouseEnter", "onMouseLeave"], "https://example.com/hint"],
-      [14, ["onPress"], "/zh-CN/quote/MU.US"],
+      [10, ["onPressIn", "onPress"], 1, "https://example.com/guide"],
+      [11, ["onPress"], 1],
+      [12, ["onPress"], 1, "app:item/42"],
+      [13, ["onMouseEnter", "onMouseLeave"], 0, "https://example.com/hint"],
+      [14, ["onPress"], 1, "/docs/about"],
     ]);
     const [run] = inserted.childNodes;
     assert.equal(run.textContent, text, "the run's characters, in their order");
@@ -5243,22 +5252,189 @@ test("a link of text that goes somewhere a browser opens is an a, any other a sp
     assert.deepEqual(drawn, [
       ["a", "the guide", "https://example.com/guide", true, 10],
       ["span", "this", null, true, 11],
-      ["span", "MU", null, true, 12],
+      ["span", "42", null, true, 12],
       // No presses: no link of the browser's, whatever its `href`.
       ["span", "hint", null, false, 13],
       // A path of the app's, under the site's base as a `Link`'s.
-      ["a", "quote", "https://site.test/zh-CN/quote/MU.US", true, 14],
+      ["a", "about", "https://site.test/docs/about", true, 14],
     ]);
-    // A drag selects its characters; Tab passes it, as it passes the other
-    // links of text.
-    for (const a of links.filter((l) => l.localName === "a")) {
-      assert.equal(a.draggable, false);
-      assert.equal(a.tabIndex, -1);
-    }
+    // A drag selects its characters.
+    for (const a of links.filter((l) => l.localName === "a")) assert.equal(a.draggable, false);
+    // Links that take presses are read as links; the hinted one is text.
+    assert.deepEqual(links.map((l) => l.getAttribute("role")), [null, "link", "link", null, null]);
     assert.equal(hover, 1, "the hinted link hears the mouse");
   } finally {
     globalThis.document = savedDocument;
   }
+});
+
+/** Text view `el` as `replaceRuns` reads and fills it, with the runs it
+ * was given last (`inserted`) and the listeners it was given. */
+function runText(props = {}) {
+  const text = {
+    _id: 5,
+    _animation: {},
+    _props: props,
+    listeners: {},
+    inserted: null,
+    // The runs it had go as the new ones come (`inserted`).
+    querySelectorAll: () => [],
+    insertBefore(frag) { text.inserted = frag; },
+    contains: (node) => (text.inserted?.childNodes ?? []).some((run) => run.childNodes.includes(node)),
+    addEventListener(type, f) { text.listeners[type] = f; },
+    getBoundingClientRect: () => ({ left: 0, top: 0 }),
+  };
+  return text;
+}
+
+/** The elements of the links in the runs of text `el`, in text order. */
+const linkParts = (el) => el.inserted.childNodes.flatMap((run) => run.childNodes.filter((n) => typeof n !== "string"));
+
+test("links of text are stops of Tab after their text, a link over two lines once", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = runDocument("https://site.test/app/");
+  try {
+    const { player } = fakePlayer();
+    player.styleClass = () => null;
+    player.lineBreaks = () => {};
+    player.installLinkHover = () => {};
+    const el = runText();
+    // Two runs (lines): link 10 goes to a page over both, 11 goes nowhere,
+    // 12 is `focusable={false}`, 13 a hint's only (no presses).
+    const draw = (props) => {
+      el._props = props;
+      player.replaceRuns(el, 0, 0, [
+        [0, 0, "see the guide", 0, 0, [[4, 13, 0]]],
+        [0, 20, "book and notes off hint", 0, 14, [[0, 4, 0], [9, 14, 1], [15, 18, 2], [19, 23, 3]]],
+      ], [null], null, [
+        [10, ["onPress"], 1, "https://example.com/guide"],
+        [11, ["onPress"], 1],
+        [12, ["onPress"], 0],
+        [13, ["onMouseEnter", "onMouseLeave"], 0],
+      ]);
+      return linkParts(el).map((l) => [l.textContent, l.localName, l.tabIndex]);
+    };
+    assert.deepEqual(draw({}), [
+      // The first element of a link is its stop; an `a` after it is not one.
+      ["the guide", "a", 0],
+      ["book", "a", -1],
+      ["notes", "span", 0],
+      ["off", "span", undefined],
+      ["hint", "span", undefined],
+    ]);
+    assert.ok(el.listeners.focusin && el.listeners.focusout, "the text follows its links' focus");
+    // A disabled text's links are no stops.
+    assert.deepEqual(draw({ disabled: true }).map((l) => l[2]), [-1, -1, undefined, undefined, undefined]);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+test("the keyboard focus on a link of text is its focus, and stays as the text is drawn again", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = runDocument("https://site.test/app/");
+  try {
+    const { player, sent } = fakePlayer();
+    player.styleClass = () => null;
+    player.lineBreaks = () => {};
+    player.installLinkHover = () => {};
+    const states = [];
+    player.call = (f) => f({ ...player.wasm, nsh_states: (id, s) => states.push([id, s]) });
+    const el = runText();
+    const draw = (links) =>
+      player.replaceRuns(el, 0, 0, [[0, 0, "the guide and notes", 0, 0, [[4, 9, 0], [14, 19, 1]]]], [null], null, links);
+    const both = [[10, ["onPress"], 1, "https://example.com/guide"], [11, ["onPress"], 1]];
+    draw(both);
+    let [guide, notes] = linkParts(el);
+    const focus = (part, visible) => {
+      part.matches = (selector) => selector === ":focus-visible" && visible;
+      document.activeElement = part;
+      el.listeners.focusin({ target: part });
+    };
+    const blur = (part) => {
+      document.activeElement = null;
+      el.listeners.focusout({ target: part });
+    };
+    // A click focuses no link: it presses.
+    focus(guide, false);
+    blur(guide);
+    assert.deepEqual(states, []);
+    // Tab to the guide, then to the notes: `focus:` and the events move.
+    focus(guide, true);
+    assert.ok(guide.classes.has("nsh-link-focus"), "the ring shows");
+    blur(guide);
+    focus(notes, true);
+    assert.ok(!guide.classes.has("nsh-link-focus") && notes.classes.has("nsh-link-focus"));
+    assert.deepEqual(states, [[10, 4], [10, 0], [11, 4]]);
+    const focusEvents = () => sent.filter(([name]) => name === "onFocus" || name === "onBlur").map(([name]) => name);
+    assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus"]);
+    // Drawn again (a `focus:` style): the notes' new element has the focus
+    // and the ring, with no blur or focus between.
+    draw(both);
+    [guide, notes] = linkParts(el);
+    assert.equal(document.activeElement, notes);
+    assert.ok(notes.classes.has("nsh-link-focus"));
+    assert.deepEqual(states, [[10, 4], [10, 0], [11, 4]]);
+    // The notes are no stop any more: the focus leaves them.
+    draw([both[0], [11, ["onPress"], 0]]);
+    assert.deepEqual(states.at(-1), [11, 0]);
+    assert.deepEqual(focusEvents(), ["onFocus", "onBlur", "onFocus", "onBlur"]);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
+test("Return and Space press the link of text the focus is on", () => {
+  const { player, sent } = fakePlayer();
+  player.wasm.nsh_key = () => -1;
+  player.modifiersChanged = () => {};
+  player.takesKeys = () => true;
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  player.ancestors = () => [];
+  player.root = { contains: () => true };
+  const text = { _id: 5, _props: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) };
+  const part = (stop, tabIndex) => ({
+    _link: { node: 10, events: new Set(["onPress"]), stop },
+    tabIndex,
+    parentNode: text,
+    closest: () => null,
+  });
+  const key = (focus, e) => {
+    globalThis.document = { activeElement: focus };
+    player.keyDown({ composedPath: () => [], preventDefault() {}, stopPropagation() {}, ...e });
+    if (e.key === " ") player.keyUp({ key: " " });
+    delete globalThis.document;
+  };
+  const presses = () => sent.filter(([name]) => name === "onPress").length;
+  key(part(true, 0), { key: "Enter" });
+  key(part(true, 0), { key: " " });
+  assert.equal(presses(), 2);
+  // A link that is no stop (or the second line of one) takes no keys.
+  key(part(false, -1), { key: "Enter" });
+  key(part(true, -1), { key: "Enter" });
+  assert.equal(presses(), 2);
+});
+
+test("focus() on a link of text focuses its stop", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const part = (node, tabIndex) => ({
+    _link: { node },
+    tabIndex,
+    focus(options) { focused.push([node, options, player.linkFocusCall]); },
+  });
+  player.root = { querySelectorAll: () => [part(10, -1), part(11, 0), part(10, 0)] };
+  player.views = new Map();
+  globalThis.document = { activeElement: null };
+  try {
+    player.op_cmd(["cmd", 10, "focus"]);
+  } finally {
+    delete globalThis.document;
+  }
+  assert.deepEqual(focused, [[10, { focusVisible: true, preventScroll: true }, true]]);
+  assert.equal(player.linkFocusCall, false);
 });
 
 test("a link of text is an a for web pages, paths of the site, mail and phone", () => {
@@ -5272,21 +5448,21 @@ test("a link of text is an a for web pages, paths of the site, mail and phone", 
     assert.equal(address("http://example.com/"), "http://example.com/");
     assert.equal(address(" https://example.com/b "), "https://example.com/b", "as the browser reads an href");
     assert.equal(address("//cdn.test/x"), "https://cdn.test/x");
-    assert.equal(address("/zh-CN/quote/MU.US"), "https://site.test/zh-CN/quote/MU.US");
+    assert.equal(address("/docs/about"), "https://site.test/docs/about");
     assert.equal(address("notes/1"), "https://site.test/app/notes/1");
     assert.equal(address("mailto:me@example.com"), "mailto:me@example.com");
-    assert.equal(address("tel:+85212345678"), "tel:+85212345678");
+    assert.equal(address("tel:+15550100"), "tel:+15550100");
     // A heading of the text's own document, the app's own routes, scripts
     // and data: spans, the app's to route.
-    for (const href of ["#notes", "lbt:stock/ST/US/MU", "myapp://open", "javascript:alert(1)", "JavaScript:alert(1)",
+    for (const href of ["#notes", "app:item/42", "myapp://open", "javascript:alert(1)", "JavaScript:alert(1)",
       "data:text/html,x", "file:///etc/hosts", undefined, null]) {
       assert.equal(address(href), null, String(href));
     }
     // Without a site base the page's own base resolves it, and the `href`
     // is kept as written, as a `Link`'s.
     player.siteBase = null;
-    assert.equal(address("/zh-CN/quote/MU.US"), "/zh-CN/quote/MU.US");
-    assert.equal(address("lbt:stock/ST/US/MU"), null);
+    assert.equal(address("/docs/about"), "/docs/about");
+    assert.equal(address("app:item/42"), null);
   } finally {
     globalThis.document = savedDocument;
   }
