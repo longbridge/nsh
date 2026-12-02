@@ -95,6 +95,8 @@
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
+  The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
+  UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
   Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
   selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
