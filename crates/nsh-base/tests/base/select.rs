@@ -139,6 +139,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             SelectItem::new("celery", "Celery"),
         ])
     });
+    on_key("f3", move |_| {
+        items.set(vec![
+            SelectItem::new("apple", "Apple"),
+            SelectItem::new("kiwi", "Kiwi").disabled(true),
+        ])
+    });
+    on_key("f4", move |_| {
+        items.set(vec![
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple").disabled(true),
+        ])
+    });
     let follow = props.follow;
     let refuse_press_outside = props.refuse_press_outside;
     let mut el = select()
@@ -1194,6 +1206,48 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+fn places() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("nl", "Netherlands"),
+        SelectItem::new("ny", "New York"),
+        SelectItem::new("nz", "New Zealand"),
+        SelectItem::new("no", "Norway"),
+    ]
+}
+
+#[test]
+fn typeahead_takes_a_capital_and_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    app.key("down");
+    app.see_row(">Netherlands");
+    // A capital is its letter; the space goes on what is being typed
+    // instead of choosing.
+    for key in ["shift+n", "e", "w", "space", "shift+z"] {
+        app.key(key);
+    }
+    app.see_row(">New Zealand");
+    assert!(app.shows("New York"), "the list stays open");
+    assert!(!app.log().contains("change:"), "the log: {}", app.log());
+    // After a pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see("Value: nz");
+}
+
+#[test]
+fn typeahead_on_the_closed_trigger_takes_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    for key in ["n", "e", "w", "space", "z"] {
+        app.key(key);
+    }
+    app.see("Value: nz");
+    assert!(!app.shows("Norway"), "the space opened nothing");
+    // After a pause Space opens the list.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see_row(">New Zealand ✓");
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]
@@ -1489,6 +1543,41 @@ fn the_trigger_names_the_highlighted_row_as_its_active_descendant() {
         app.screen().accessibility_controls("role:combobox"),
         Ok(None)
     );
+}
+
+#[test]
+fn active_descendant_follows_replacement_row_at_same_index() {
+    // Mount Kiwi first (index 0, disabled) and Apple second (index 1, highlighted).
+    let mut app = reading_active_descendants(props(vec![
+        SelectItem::new("kiwi", "Kiwi").disabled(true),
+        SelectItem::new("apple", "Apple"),
+    ]));
+    app.key("tab");
+    app.key("down");
+    app.see_row(">Apple");
+    let apple = app.screen().id("role:option[Apple]").unwrap();
+    app.wait_until("the trigger naming Apple", Duration::from_secs(5), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(apple))
+    })
+    .unwrap();
+    // F3 moves Apple to index 0 (highlighted) and Kiwi to index 1 (disabled).
+    app.key("f3");
+    app.see_row(">Apple");
+    app.wait_until(
+        "the trigger still naming Apple",
+        Duration::from_secs(2),
+        |s| s.active_descendant("role:combobox") == Ok(Some(apple)),
+    )
+    .unwrap();
+    // F4 swaps them back: Kiwi (mounted first!) claims index 0, then Apple
+    // (mounted second!) loses index 0 and must not wipe Kiwi's active_row.
+    app.key("f4");
+    app.see_row(">Kiwi");
+    let kiwi = app.screen().id("role:option[Kiwi]").unwrap();
+    app.wait_until("the trigger naming Kiwi", Duration::from_secs(1), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(kiwi))
+    })
+    .unwrap();
 }
 
 /// The search field, which takes the keyboard focus while it shows, names
@@ -1864,4 +1953,45 @@ fn its_help_line_is_read_on_the_trigger_and_an_app_triggers_own_stays() {
         screen.accessibility_description("role:combobox[Food]"),
         Ok(None)
     );
+}
+
+#[test]
+fn the_highlight_the_pointer_gave_leaves_with_it() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Onto a disabled row: the pointer's highlight goes.
+    app.hover("role:option[Banana]").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    // Back onto a row, then off it to another: it follows, never two.
+    app.hover("role:option[Celery]").unwrap();
+    app.see_row(">Celery");
+    app.hover("role:option[Rice]").unwrap();
+    app.see_row(">Rice");
+    // Off the rows: none is highlighted, and Return chooses nothing.
+    app.hover("role:listbox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    app.key("enter");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.log().contains("change:rice"), "the log: {}", app.log());
+}
+
+#[test]
+fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Down moves the highlight past disabled Banana: it is the key's now.
+    app.key("down");
+    app.see_row(">Blueberry");
+    // The pointer leaves Apple's row and the list: Blueberry stays.
+    app.hover("id:elsewhere").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
+    app.key("enter");
+    app.see("Value: blueberry");
 }

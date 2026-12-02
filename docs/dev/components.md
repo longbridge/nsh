@@ -825,7 +825,9 @@ platform when they change (`Command::Tokens` on the root), which colors its own 
 the options, `muted-foreground` for the message, `primary` for the buttons and `destructive` for a destructive action,
 over the system dialog's shape; iOS's alerts take `primary` as their tint, which iOS 17 draws the regular and cancel
 actions in and iOS 26 fills an alert's preferred action (its text field's default button) with, under a white title,
-so there a `primary` white does not read on keeps the system's tint; an app without a theme of its own keeps the system's colors on both). `nsh_base::theme()` reads the tokens from a signal of
+so there a `primary` white does not read on keeps the system's tint; an app without a theme of its own keeps the system's colors on both). Platforms whose own controls take no tokens (macOS's AppKit
+alerts and menus, the system-colored dialogs and menus Windows and GPUI draw, the web, a terminal) take the command as
+nothing to do and log no warning for it. `nsh_base::theme()` reads the tokens from a signal of
 the surface (`element::tokens`): new tokens run again the bindings that read them. An embedding app can give a
 surface its own (`Core::set_host_tokens`, `EngineControl::set_tokens`; sent from `Engine::start_with`'s `setup` they
 are in the first frame and JS's first render): they win over the app's until cleared, and the app's names they lack
@@ -1292,7 +1294,7 @@ default there), and the card's press outside closes it without a backdrop, so th
 `Select` root leaves it to `gpui-component`'s styled `SearchableList` (`api-naming.md`): the rows for the query
 (search: a case-insensitive substring of the titles; adjacent items of one `group` under a header, a section with no
 match dropped), the highlight (Up / Down around the ends over the enabled items, Home / End, Page Up / Down by the
-rows wholly in view, typeahead from `a`–`z` and `0`–`9` keys, the pointer when it moved), revealing the highlighted
+rows wholly in view, typeahead from `a`–`z` (Shift too) and `0`–`9` keys and Space while a string is being typed, the pointer when it moved), revealing the highlighted
 row once per move and only when it is not wholly in view (`scrollToIndex` to the nearer edge, from the list's
 viewability report at 99.5%), and where the highlight goes when the items change (its value, else the first enabled
 item). The keys are bound while it is open (`When::Always` while the search field edits; Home and End stay the
@@ -1340,7 +1342,8 @@ crosses to JS in the HTML inputs' forms (`date`, `datetime-local`), at the preci
 `Calendar` (`calendar.rs`) is a grid of items (`Grid`: the shown page, the view, the cursor) over `gpui-base`'s
 `Date` and `Matcher`. Its days are one Tab stop: only the cursor's day (`stop`) is focusable, and the arrow, Home / End and
 Page keys move the cursor (past disabled days, which the core never focuses: `Grid::enabled_toward`; the stop
-itself skips a disabled selected day or today), turning the months past the shown ones (`gpui-base`'s days take presses only). A
+itself skips a disabled selected day or today), turning the months past the shown ones (`gpui-base`'s days take presses only). The month and year views are one Tab
+stop each too, the arrows moving among their items. A
 JS function (`Matcher::Js`, as `gpui-base`'s `Matcher::Custom`) is asked for the shown days in a spawned task (the
 next JS turn), its answers kept as a set; a newer page's answers replace an older one's. The grid fills the width it
 is given, as a table's columns do: the months share the body and the items of a row (weekdays, days, the months and
