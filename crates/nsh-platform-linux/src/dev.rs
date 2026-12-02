@@ -451,6 +451,11 @@ fn reload_latest(ui: &Rc<RefCell<DevUi>>) {
 /// shortcut, which the window handles wherever its focus is, and which
 /// matches the key of the layout's Latin group under other layouts.
 fn install_reload_key(view: &AppView, key: u64) {
+    view.overlay().add_controller(reload_key(key));
+}
+
+/// The global Ctrl+R shortcut of the session `key`.
+fn reload_key(key: u64) -> gtk::ShortcutController {
     let action = gtk::CallbackAction::new(move |_, _| match session(key) {
         Some(ui) => {
             if ui.borrow().prompt.is_some() {
@@ -469,7 +474,21 @@ fn install_reload_key(view: &AppView, key: u64) {
     let controller = gtk::ShortcutController::new();
     controller.set_scope(gtk::ShortcutScope::Global);
     controller.add_shortcut(shortcut);
-    view.overlay().add_controller(controller);
+    controller
+}
+
+/// Where the dev overlays go: the content of the app's main `<Window>`
+/// when it opened one (the host view's own window then stays hidden), else
+/// the host view.
+fn content_overlay(view: &AppView) -> gtk::Overlay {
+    crate::window::main_content_overlay(view.surface()).unwrap_or_else(|| view.overlay().clone())
+}
+
+/// Takes a dev overlay out of the overlay it was put in.
+fn remove_overlay(widget: &impl IsA<gtk::Widget>) {
+    if let Some(overlay) = widget.parent().and_downcast::<gtk::Overlay>() {
+        overlay.remove_overlay(widget);
+    }
 }
 
 /// Styles of the status line and the error overlay, once per process.
@@ -485,12 +504,16 @@ fn install_css() {
     provider.load_from_string(
         ".nsh-dev-status { background: rgba(26, 26, 26, 0.85); color: white; font-size: 12px; \
          font-weight: 600; padding: 6px 14px; border-radius: 999px; }
-         .nsh-dev-prompt { background: @theme_bg_color; color: @theme_fg_color; \
-         border: 1px solid alpha(@theme_fg_color, 0.15); border-radius: 999px; \
-         box-shadow: 0 1px 3px alpha(black, 0.12); min-height: 0; padding: 3px 12px; \
+         .nsh-dev-prompt { background: #fafafa; color: rgba(0, 0, 0, 0.8); \
+         border: 1px solid rgba(0, 0, 0, 0.15); border-radius: 999px; \
+         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); min-height: 0; padding: 3px 12px; \
          font-size: 12px; font-weight: 600; }
-         .nsh-dev-prompt:hover { background: mix(@theme_bg_color, @theme_fg_color, 0.06); }
-         .nsh-dev-prompt:active { background: mix(@theme_bg_color, @theme_fg_color, 0.12); }
+         .nsh-dev-prompt:hover { background: #ececec; }
+         .nsh-dev-prompt:active { background: #dedede; }
+         .nsh-dev-prompt.dark { background: #2e2e2e; color: white; \
+         border-color: rgba(255, 255, 255, 0.15); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4); }
+         .nsh-dev-prompt.dark:hover { background: #3a3a3a; }
+         .nsh-dev-prompt.dark:active { background: #464646; }
          .nsh-dev-error { background: rgba(30, 31, 34, 0.98); color: white; }
          .nsh-dev-error label { color: white; }
          .nsh-dev-error .nsh-dev-title { font-size: 14px; font-weight: 700; color: #ff6b6b; }
@@ -529,7 +552,7 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     // Information only: the app below keeps its input.
     label.set_can_target(false);
-    view.overlay().add_overlay(&label);
+    content_overlay(&view).add_overlay(&label);
     ui.status = Some(label);
 }
 
@@ -555,6 +578,11 @@ fn show_prompt(ui: &RefCell<DevUi>) {
     let button = gtk::Button::new();
     button.set_child(Some(&content));
     button.add_css_class("nsh-dev-prompt");
+    // Explicit colors: current GTK themes (4.24) leave `@theme_bg_color`
+    // undefined, which made the pill transparent with unreadable text.
+    if crate::system::system_dark() {
+        button.add_css_class("dark");
+    }
     button.set_halign(gtk::Align::Center);
     button.set_valign(gtk::Align::Start);
     button.set_margin_top(10);
@@ -566,14 +594,17 @@ fn show_prompt(ui: &RefCell<DevUi>) {
             apply_update(&ui);
         }
     });
-    view.overlay().add_overlay(&button);
+    // Ctrl+R on the pill too: the window-wide key of `install_reload_key`
+    // sits on the host view, not in an app `<Window>`.
+    button.add_controller(reload_key(key));
+    content_overlay(&view).add_overlay(&button);
     state.prompt = Some(button);
 }
 
 fn hide_prompt(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
-    if let (Some(button), Some(view)) = (ui.prompt.take(), ui.view.upgrade()) {
-        view.overlay().remove_overlay(&button);
+    if let Some(button) = ui.prompt.take() {
+        remove_overlay(&button);
     }
 }
 
@@ -589,8 +620,8 @@ fn apply_update(ui: &RefCell<DevUi>) {
 
 fn hide_status(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
-    if let (Some(label), Some(view)) = (ui.status.take(), ui.view.upgrade()) {
-        view.overlay().remove_overlay(&label);
+    if let Some(label) = ui.status.take() {
+        remove_overlay(&label);
     }
 }
 
@@ -722,14 +753,14 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     let layer = gtk::Overlay::new();
     layer.add_css_class("nsh-dev-error");
     layer.set_child(Some(&scroll));
-    view.overlay().add_overlay(&layer);
+    content_overlay(&view).add_overlay(&layer);
     ui.borrow_mut().error = Some(layer.upcast());
 }
 
 fn hide_error(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
-    if let (Some(error), Some(view)) = (ui.error.take(), ui.view.upgrade()) {
-        view.overlay().remove_overlay(&error);
+    if let Some(error) = ui.error.take() {
+        remove_overlay(&error);
     }
 }
 
