@@ -699,6 +699,14 @@ pub(crate) fn in_background() -> bool {
     BACKGROUND.get()
 }
 
+/// The window last focused by `set_foreground` in background mode, without
+/// filtering on `IsWindowVisible` (which returns `false` under non-interactive
+/// Windows test sessions even when `WS_VISIBLE` is set).
+#[cfg(test)]
+pub(crate) fn background_key() -> Option<HWND> {
+    BACKGROUND_KEY.get()
+}
+
 /// The window with the keyboard: the foreground window, or in a background
 /// app the one that would be (none while it is hidden or gone).
 pub(crate) fn foreground() -> HWND {
