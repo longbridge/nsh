@@ -109,7 +109,7 @@ use windows::{
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Gdi::DEFAULT_CHARSET,
+            Gdi::ANSI_CHARSET,
         },
         UI::{
             Controls::RichEdit::{
@@ -1034,8 +1034,12 @@ impl InputState {
                 // system message font's, and when a tool has set that to
                 // GB2312 (noMeiryoUI with a Chinese UI font), GDI maps a
                 // Latin-only face (Consolas, Cascadia Mono) to a font with
-                // GB2312 glyphs instead (#3956). `DEFAULT_CHARSET` lets the
-                // face decide; Chinese text still falls back per run.
+                // GB2312 glyphs instead (#3956). And ANSI, not
+                // `DEFAULT_CHARSET`: under a Chinese keyboard layout RichEdit
+                // gives each typed ASCII character its own Latin font
+                // (Calibri) unless the run is ANSI already. Chinese text
+                // still falls back per run, to the face itself when it has
+                // the glyphs.
                 cf.Base.dwMask = CFM_FACE
                     | CFM_CHARSET
                     | CFM_SIZE
@@ -1054,7 +1058,7 @@ impl InputState {
                 cf.Base.crTextColor = colorref(color);
                 cf.sSpacing = (style.letter_spacing.0 * s * twips).round() as i16;
                 copy_face_name(&mut cf.Base.szFaceName, &resolved.gdi_name);
-                cf.Base.bCharSet = DEFAULT_CHARSET;
+                cf.Base.bCharSet = ANSI_CHARSET;
                 let pf = &mut p.para_format;
                 pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
                 pf.Base.wAlignment = match config.align {
@@ -5273,7 +5277,7 @@ mod tests {
 
     /// #3956: a system message font set to GB2312 (noMeiryoUI with a Chinese
     /// UI font) made Consolas inputs draw in another font. The input sets
-    /// `DEFAULT_CHARSET` itself, so the system's character set never applies.
+    /// `ANSI_CHARSET` itself, so the system's character set never applies.
     #[test]
     fn latin_face_ignores_a_cjk_system_charset() {
         use windows::Win32::{
@@ -5309,7 +5313,7 @@ mod tests {
             SCF_SELECTION as usize,
             &mut cf as *mut _ as isize,
         );
-        assert_eq!(cf.Base.bCharSet, DEFAULT_CHARSET);
+        assert_eq!(cf.Base.bCharSet, ANSI_CHARSET);
         assert_eq!(
             render_input(&input).0,
             expected,
@@ -5319,5 +5323,64 @@ mod tests {
         // Chinese still falls back to a font that has it.
         let (_, cjk, _) = make_input_with_family(&surface, 3958, "Consolas", "中文");
         assert!(render_input(&cjk).1.is_some(), "Chinese drew no ink");
+    }
+
+    /// #3956: under a Chinese keyboard layout (Microsoft Pinyin, typing
+    /// Latin letters), RichEdit gave every typed ASCII character Calibri
+    /// unless the run was ANSI. Typed Latin keeps the input's face; typed
+    /// Chinese still falls back, to the face itself when it has the glyphs.
+    #[test]
+    fn typed_latin_keeps_the_face_under_a_chinese_keyboard() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+                Input::KeyboardAndMouse::{
+                    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, ActivateKeyboardLayout, GetKeyboardLayout,
+                    KLF_ACTIVATE, LoadKeyboardLayoutW,
+                },
+            },
+            core::w,
+        };
+        // SAFETY: switches this test thread's layout, restored below.
+        let before = unsafe { GetKeyboardLayout(0) };
+        let chinese = unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        assert_eq!(chinese.0 as usize & 0xffff, 0x0804);
+        let faces = |input: &InputState| {
+            (0..input.with_editor(|e| e.text_units().len()).unwrap_or(0))
+                .map(|i| {
+                    input.send(EM_SETSEL, i, i as isize + 1);
+                    let mut cf = CHARFORMAT2W::default();
+                    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                    input.send(
+                        EM_GETCHARFORMAT,
+                        SCF_SELECTION as usize,
+                        &mut cf as *mut _ as isize,
+                    );
+                    let face = String::from_utf16_lossy(&cf.Base.szFaceName);
+                    face.trim_end_matches(' ').to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let surface = Surface::new(Default::default());
+        for (id, family) in [(3959, "Consolas"), (3960, "SimSun")] {
+            let (_, input, _) = make_input_with_family(&surface, id, family, "ab");
+            input.send(EM_SETSEL, 2, 2);
+            for c in "iiii".chars() {
+                input.send(WM_CHAR, c as usize, 1);
+            }
+            assert_eq!(faces(&input), vec![family; 6], "typed Latin in {family}");
+            input.send(EM_SETSEL, 6, 6);
+            input.send(WM_CHAR, '中' as usize, 1);
+            let faces = faces(&input);
+            assert_eq!(faces.len(), 7);
+            if family == "SimSun" {
+                assert_eq!(faces[6], family, "typed Chinese left SimSun");
+            } else {
+                assert_ne!(faces[6], family, "typed Chinese has no fallback");
+            }
+        }
+        // SAFETY: the layout this thread had.
+        let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
     }
 }
