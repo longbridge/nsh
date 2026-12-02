@@ -190,6 +190,25 @@ test("contexts and untracked reads keep their owner across callbacks", { skip: !
   close();
 });
 
+test("providers reach functions among their children: nested, alone and wrapped", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Group = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const item = id => () => `${id}:${Group()}`;
+  let dispose, nested, alone, wrapped;
+  api.root(stop => {
+    dispose = stop;
+    nested = Group.Provider({ value: "A", get children() { return [item("a0"), () => ["x", "y"].map(id => item(`a-${id}`))]; } });
+    alone = Group.Provider({ value: "B", get children() { return () => ["x", "y"].map(id => item(`b-${id}`)); } });
+    wrapped = Group.Provider({ value: "C", get children() { return [[item("c0"), [item("c-x")]]]; } });
+  });
+  assert.deepEqual(read(nested), ["a0:A", "a-x:A", "a-y:A"]);
+  assert.deepEqual(read(alone), ["b-x:B", "b-y:B"]);
+  assert.deepEqual(read(wrapped), ["c0:C", "c-x:C"]);
+  dispose();
+  close();
+});
+
 test("exceptions restore the graph and comparison callbacks preserve identity", { skip: !path }, async () => {
   const { api, close } = await fixture();
   const signal = api.signal({ n: 1 }, { equals: (a, b) => a.n === b.n });
