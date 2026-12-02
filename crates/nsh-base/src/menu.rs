@@ -1869,32 +1869,47 @@ fn surface(
         Some(At::Trigger(anchor) | At::Pointer(_, anchor)) => Some(*anchor),
         None => None,
     };
+    // The way a Tab that closed the menu went: forward, or back on
+    // Shift+Tab.
+    let tabbed = Rc::new(Cell::new(None::<bool>));
     if let Some(anchor) = trigger {
         // Opened by a pointer, the focus goes back where it was instead.
         crate::popup::note_focus_origin(move || open.get(), anchor);
+        let tabbed = tabbed.clone();
         presence.focus_back_on_close(
             move || open.get(),
             move || {
-                if open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
-                    anchor.focus_back(presence.popup());
+                let tab = tabbed.take();
+                if open.take_closed_by() == Some(OpenChangeReason::PressOutside) {
+                    return;
+                }
+                match tab {
+                    Some(forward) => anchor.focus_past(presence.popup(), forward),
+                    None => anchor.focus_back(presence.popup()),
                 }
             },
         );
     }
     // Tab and Shift+Tab close every level, as WAI-ARIA's menu button
     // does: the items are no focus stops of the window's, and the menu
-    // left open would cover where the focus went. The focus goes back to
-    // the trigger as it does on Escape; the key stops there: the platform
-    // moves the focus on a Tab before the focus comes back, from the
-    // popup's own items.
+    // left open would cover where the focus went. The focus moves on to
+    // the stop after the trigger (before it, on Shift+Tab) in the same
+    // press. The key stops at the menu: on a desktop the popup is a window
+    // of its own, whose Tab the platform would take before the focus came
+    // back, from the popup's own items; the core moves the focus from the
+    // trigger instead (`ElementRef::focus_past`).
     if trigger.is_some() {
         let change = change.clone();
+        let tabbed = tabbed.clone();
         effect(move || {
             if !open.get() {
                 return;
             }
-            for key in ["tab", "shift+tab"] {
+            // A Tab the app's open state did not follow is forgotten.
+            tabbed.set(None);
+            for (key, forward) in [("tab", true), ("shift+tab", false)] {
                 let change = change.clone();
+                let tabbed = tabbed.clone();
                 on_key_with(
                     key,
                     KeyOptions {
@@ -1902,7 +1917,10 @@ fn surface(
                         repeat: false,
                         ..Default::default()
                     },
-                    move |_| change(false, OpenChangeReason::Focus),
+                    move |_| {
+                        tabbed.set(Some(forward));
+                        change(false, OpenChangeReason::Focus);
+                    },
                 );
             }
         });
