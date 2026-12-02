@@ -4,6 +4,35 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
+macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
+again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated
+and rewatched the overlay and hint listener lists. The tree, kind, configuration, hint and visibility changes those
+states are built from now only set two O(1) flags; inserting, moving or releasing a large subtree never scans that
+subtree once per node. A commit that raised a flag runs one pass over the overlays: depths are precomputed once,
+the stable ordering puts outer overlays before inner ones, and the listener lists are rebuilt only when their inputs
+changed. Commits that raised neither flag skip both passes in O(1), and a count of shown overlays skips the placement
+pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200
+commits that change nothing, tooltips twelve views deep):
+
+| Tooltips | Desktop before | Desktop after | Phone before | Phone after |
+|---:|---:|---:|---:|---:|
+| 250 | 13.191 µs | 0.239 µs | 11.726 µs | 0.241 µs |
+| 1,000 | 64.911 µs | 1.721 µs | 53.469 µs | 1.731 µs |
+| 2,000 | 141.652 µs | 4.032 µs | 129.513 µs | 3.896 µs |
+| 4,000 | 308.486 µs | 8.330 µs | 283.148 µs | 8.577 µs |
+
+`bench_overlay_tree_mount_and_move` (`core/tests.rs`, release, the best of five; one unrelated tooltip, rows six
+views deep, the move one commit reinserting every row under another parent):
+
+| Rows | Mount before | Mount after | Move before | Move after |
+|---:|---:|---:|---:|---:|
+| 2,000 | 8.382 ms | 8.432 ms | 1.221 ms | 1.290 ms |
+| 4,000 | 15.653 ms | 15.924 ms | 3.468 ms | 3.400 ms |
+
+`a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
+`hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
+
 Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
 release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
 with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-
