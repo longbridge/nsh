@@ -900,9 +900,13 @@ struct GatePlan {
     /// Why `main` keeps every gate when the bundler could have told which
     /// ones the app uses ([`whole_because`]), and in which code.
     whole: Option<Whole>,
-    /// The names the app imports from one of its sets made of parts that
-    /// no part exports, by set: each keeps every part of its set
-    /// ([`AppSet::gates_of`]).
+    /// The names the app uses of one of its sets made of parts that no
+    /// part exports, by set: each keeps every part of its set
+    /// ([`AppSet::gates_of`]). An import by name is checked against the
+    /// set's exports when the app is built, so these are the members the
+    /// app reads off a namespace import (`ui.Buton`) and the names it
+    /// re-exports (`export { Buton } from`), which the bundle imports by
+    /// name.
     unmatched: BTreeMap<String, BTreeSet<String>>,
 }
 
@@ -913,7 +917,7 @@ impl GatePlan {
         self.unmatched.iter().map(|(specifier, names)| {
             let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
             format!(
-                "no part of the UI set {specifier:?} exports {}: the app keeps every part of the set. Import only what its parts export",
+                "no part of the UI set {specifier:?} exports {}, which the app reads off a namespace import or re-exports, so the app keeps every part of the set",
                 names.join(", ")
             )
         })
@@ -2785,19 +2789,28 @@ mod tests {
         );
         assert_eq!(plan.entry_sides(&published, false), Vec::<String>::new());
         assert!(plan.unmatched.is_empty());
-        // A name no part exports, in the entry or a chunk loaded later:
-        // every part, and a warning naming them.
-        built.entry_native_use = Some(uses(&[("app/ui", Some(&["Button", "Buton"]))]));
+        // A name no part exports (an import by name is checked when the
+        // app is built), read off a namespace import in the entry, or
+        // re-exported in a chunk loaded later (the bundle imports it by
+        // name): every part, and a warning naming them.
+        let read = |code: &str| {
+            let mut uses = nsh_bundler::NativeUse::default();
+            uses.add(code, |s| s.starts_with("app/ui"));
+            uses
+        };
+        built.entry_native_use = Some(read(
+            "import * as ui from \"app/ui\";\nexport const used = [ui.Button, ui.Buton];",
+        ));
         built.chunks.push(chunk(
             "Old.js",
-            uses(&[("app/ui", Some(&["LegacyDialog"]))]),
+            read("import { LegacyDialog as e } from \"app/ui\";\nexport { e as LegacyDialog };"),
         ));
         let plan = GatePlan::with_sets(&built, &sets);
         assert_eq!(ui_gates(&plan.main).len(), 6);
         assert_eq!(
             plan.unmatched_warnings().collect::<Vec<_>>(),
             [
-                "no part of the UI set \"app/ui\" exports `Buton`, `LegacyDialog`: the app keeps every part of the set. Import only what its parts export"
+                "no part of the UI set \"app/ui\" exports `Buton`, `LegacyDialog`, which the app reads off a namespace import or re-exports, so the app keeps every part of the set"
             ]
         );
     }
