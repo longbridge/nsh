@@ -2380,7 +2380,14 @@ fn reveal_focus_by(start: f32, end: f32, viewport: f32) -> f32 {
 /// shows, as iOS and Android do for the focused field; how far it moves
 /// (0 when it shows already). Backends call it on each scroll view around
 /// the field, innermost first, less what the inner ones moved.
+///
+/// A view the user is holding (a content drag or a grabbed indicator)
+/// stays where they put it: a reveal then would end their gesture, and
+/// what they point at is in view anyway.
 pub fn reveal(host: &impl ScrollHost, start: Points, len: Points) -> Points {
+    if matches!(phase(host), Phase::Drag { .. } | Phase::Thumb { .. }) {
+        return Points(0.0);
+    }
     let (start, len) = (start.0, len.0);
     let Some((base, pos, dim, min, max)) = host.scroll(|s, size| {
         let (min, max) = s.limits(size);
@@ -3148,6 +3155,27 @@ mod tests {
             true
         }
         fn start_ticking(&self) {}
+    }
+
+    #[test]
+    fn a_reveal_leaves_a_grabbed_indicator_alone() {
+        // nsh#3976: pointing at a menu row beside the thumb focuses it;
+        // its reveal must not end the thumb drag.
+        let host = TestHost::new(scroll_state((300.0, 10_000.0), false));
+        thumb_begin(&host);
+        assert_eq!(reveal(&host, Points(490.0), Points(32.0)), Points(0.0));
+        assert!(matches!(
+            host.state.borrow().live.phase,
+            Phase::Thumb { .. }
+        ));
+        thumb_move(&host, pt(0.0, 100.0));
+        assert!(host.state.borrow().y.0 > 100.0);
+
+        // Once released, a reveal scrolls again.
+        thumb_end(&host);
+        let y = host.state.borrow().y.0;
+        assert!(reveal(&host, Points(490.0), Points(32.0)).0 > 0.0);
+        assert!(host.state.borrow().goal() > y);
     }
 
     #[test]

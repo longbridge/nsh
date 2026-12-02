@@ -447,17 +447,16 @@ impl ActiveRow {
     /// (or the row shows another item), unless the row the highlight went
     /// to took it already.
     pub(crate) fn follow(self, row: ElementRef, lit: impl Fn() -> Option<usize> + 'static) {
-        let claimed = stored(None::<usize>);
         effect(move || {
             let lit = lit();
             untracked(|| match lit {
                 Some(i) => {
-                    claimed.replace(Some(i));
                     self.0.set(Some((i, row)));
                 }
                 None => {
-                    if let Some(was) = claimed.replace(None)
-                        && self.0.with(|a| a.is_some_and(|(at, _)| at == was))
+                    if self
+                        .0
+                        .with(|a| a.is_some_and(|(_, current)| current == row))
                     {
                         self.0.set(None);
                     }
@@ -500,6 +499,9 @@ pub(crate) struct Listbox {
     list: ElementRef,
     /// Where the pointer last was over the rows.
     pointer: Stored<Option<Point<Points>>>,
+    /// The item the pointer highlighted, until a key moves the highlight:
+    /// the pointer leaving its row takes the highlight with it.
+    pointed: Stored<Option<usize>>,
     typeahead: Stored<Typeahead>,
     /// The item whose row takes the screen reader's focus once it shows.
     pub(crate) a11y: Signal<Option<usize>>,
@@ -566,6 +568,7 @@ impl Listbox {
             reveal: stored(None),
             list: element_ref(),
             pointer: stored(None),
+            pointed: stored(None),
             typeahead: stored(Typeahead::default()),
             a11y: signal(None),
             active_row: ActiveRow::new(),
@@ -649,6 +652,9 @@ impl Listbox {
     /// Highlights `item`: by a key, it is revealed and screen readers hear
     /// of it.
     pub(crate) fn set_highlight(self, item: Option<usize>, via: Via) {
+        if via == Via::Keyboard {
+            self.pointed.replace(None);
+        }
         self.highlighted
             .replace(item.and_then(|i| self.value_of(i)));
         let was = self.highlight.get_untracked();
@@ -738,6 +744,7 @@ impl Listbox {
     /// again.
     pub(crate) fn closed(self) {
         self.open.replace(false);
+        self.pointed.replace(None);
         if !self.there.get() {
             self.own_query.set(self.default_query());
         }
@@ -864,8 +871,35 @@ impl Listbox {
         let enabled = self
             .items
             .with_untracked(|items| items.get(item).is_some_and(|i| !i.disabled));
-        if enabled && self.highlight.get_untracked() != Some(item) {
-            self.set_highlight(Some(item), Via::Pointer);
+        if enabled {
+            // Only a highlight the pointer moved here is the pointer's:
+            // brushing over the row a key highlighted leaves it the key's.
+            if self.highlight.get_untracked() != Some(item) {
+                self.pointed.replace(Some(item));
+                self.set_highlight(Some(item), Via::Pointer);
+            }
+        } else {
+            self.unpointed();
+        }
+    }
+
+    /// The pointer left the row of item `item`: the highlight it gave that
+    /// row goes with it, as `Menu`'s does (the desktops' lists show no row
+    /// highlighted then, and Return chooses nothing). A highlight a key
+    /// gave stays.
+    fn left(self, item: usize) {
+        self.pointer.replace(None);
+        if self.pointed.get() == Some(item) {
+            self.unpointed();
+        }
+    }
+
+    /// The highlight the pointer gave, if it is still the pointer's, goes.
+    fn unpointed(self) {
+        if let Some(item) = self.pointed.replace(None)
+            && self.highlight.get_untracked() == Some(item)
+        {
+            self.set_highlight(None, Via::Pointer);
         }
     }
 
@@ -946,25 +980,19 @@ impl Listbox {
     }
 }
 
-/// The keys typeahead takes: letters and digits.
-const TYPEAHEAD_KEYS: [char; 36] = [
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
-];
-
-/// Binds typeahead's keys (when no text input edits) while `active`
-/// holds, to `typed` with the character: bound once for as long as it
-/// holds, so a trigger's typeahead and its open list's (one `active`)
-/// bind nothing again as the list opens and closes.
+/// Takes typed characters while `active` holds, to `typed` with each
+/// character: what a key types on the layout in use, in its case (Shift's
+/// capitals, a French layout's `é`, a Russian one's `ж`), not while a text
+/// input edits or an input method composes (`on_key_char`). Bound once
+/// for as long as it holds, so a trigger's typeahead and its open list's
+/// (one `active`) bind nothing again as the list opens and closes.
 ///
-/// A letter typed with Shift is the letter (typeahead ignores case, and
-/// `New York` starts with a capital). While a string is being typed (a
-/// key taken less than typeahead's pause ago) Space goes on it too, before
-/// the focused control's or the list's own Space, as WAI-ARIA's typeahead
-/// has it: `new z` reaches `New Zealand` rather than choosing at the
-/// space. What `active` reads changing (the list opening or closing, the
-/// focus moving) ends the string, as the components then start typeahead
-/// again.
+/// While a string is being typed (a character taken less than typeahead's
+/// pause ago) Space goes on it too, before the focused control's or the
+/// list's own Space, as WAI-ARIA's typeahead has it: `new z` reaches
+/// `New Zealand` rather than choosing at the space. What `active` reads
+/// changing (the list opening or closing, the focus moving) ends the
+/// string, as the components then start typeahead again.
 pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn Fn(char)>) {
     let active = Rc::new(active);
     let typing = signal(false);
@@ -1001,21 +1029,18 @@ pub(crate) fn bind_typeahead(active: impl Fn() -> bool + 'static, typed: Rc<dyn 
             if !active.get() {
                 return;
             }
-            for c in TYPEAHEAD_KEYS {
-                let shifted = c.is_ascii_alphabetic().then(|| format!("shift+{c}"));
-                for key in [c.to_string()].into_iter().chain(shifted) {
-                    let took = took.clone();
-                    on_key_with(
-                        &key,
-                        KeyOptions {
-                            when: When::NotEditing,
-                            repeat: false,
-                            ..Default::default()
-                        },
-                        move |_| took(c),
-                    );
-                }
-            }
+            let took = took.clone();
+            on_key_char(
+                KeyOptions {
+                    repeat: false,
+                    ..Default::default()
+                },
+                move |text| {
+                    for c in text.chars() {
+                        took(c);
+                    }
+                },
+            );
         });
     }
     effect(move || {
@@ -1407,6 +1432,11 @@ fn item_row(lb: Listbox, entry: Memo<Option<Row>>, parts: Parts, hooks: Hooks) -
                 && let Some(i) = index.get_untracked()
             {
                 lb.hovered(i, e.page_position);
+            }
+        })
+        .on_mouse_leave(move |_: &MouseEvent| {
+            if let Some(i) = index.get_untracked() {
+                lb.left(i);
             }
         })
         // The desktops choose as the button goes down, so a search field

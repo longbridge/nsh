@@ -762,3 +762,36 @@ fn its_help_line_is_read_on_the_input() {
     // The input takes the focus: the combobox around it is not described.
     assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
 }
+
+#[test]
+fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Ru").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Placing the caret in the query: the list and the query stay.
+    app.press("role:combobox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    assert!(
+        !app.log().contains("openChange:false"),
+        "the log: {}",
+        app.log()
+    );
+}
+
+#[test]
+fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Rub").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Typing highlighted Ruby: the pointer brushing over its row and
+    // leaving the rows does not take the highlight with it.
+    app.see_row(">Ruby");
+    app.hover("role:option[Ruby]").unwrap();
+    app.hover("text:Done").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see_row(">Ruby");
+    app.key("enter");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby");
+}

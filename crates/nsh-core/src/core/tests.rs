@@ -7525,6 +7525,88 @@ fn a_layout_animation_on_the_root_still_animates_every_frame() {
 }
 
 #[test]
+fn a_scoped_layout_animation_closes_before_the_batch_ends() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring {
+            damping_ratio: 0.85,
+        },
+        280.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(24.0))]),
+            Op::Command {
+                id: 2,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let batch1 = c.commit().unwrap();
+    // Simulate a second commit in the same engine mount turn (e.g. recycled
+    // list cells placed after a Tabs indicator's follow_transition commit).
+    apply(
+        &mut c,
+        vec![style_op(4, &[("height", StyleValue::Number(36.0))])],
+    );
+    let batch2 = c.commit().unwrap();
+    let mut current = None;
+    let mut frames = Vec::new();
+    for item in batch1.items.iter().chain(&batch2.items) {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::Frame { id, .. } => frames.push((*id, current)),
+            _ => {}
+        }
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|&(id, anim)| id == 2 && anim == Some(spring)),
+        "scoped node animates in commit 1: {frames:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == 4)
+            .map(|&(_, anim)| anim),
+        Some(None),
+        "commit 2 frames must not inherit commit 1's scoped layout animation: {frames:?}"
+    );
+}
+
+#[test]
 fn view_props_and_gestures_reach_the_platform() {
     let mut c = core();
     apply(
@@ -28945,6 +29027,65 @@ mod views {
         assert!(updated.header_background_on_scroll);
     }
 
+    /// A screen whose `contentBackground` follows `CONTENT_BACKGROUND`.
+    #[derive(Default)]
+    struct ContentBackgroundPage;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct ContentBackgroundPageProps {}
+
+    thread_local! {
+        static CONTENT_BACKGROUND: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    impl Component for ContentBackgroundPage {
+        type Props = ContentBackgroundPageProps;
+        type Event = NoEvent;
+
+        #[allow(deprecated)]
+        fn view(_: ContentBackgroundPageProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let on = signal(false);
+            CONTENT_BACKGROUND.with(|s| s.set(Some(on)));
+            stack().flex_1().child(
+                screen()
+                    .title("Page")
+                    .content_background(move || on.get())
+                    .child(view().flex_1()),
+            )
+        }
+    }
+
+    /// A screen's content background is on by default; `contentBackground` turns it off and on.
+    #[test]
+    fn the_content_background_reaches_the_screens_config() {
+        assert!(crate::ScreenConfig::default().content_background);
+        let mut c = core();
+        c.mount_root(&Root::new::<ContentBackgroundPage>(|| {
+            ContentBackgroundPageProps {}
+        }));
+        let config = |batch: &MountBatch| {
+            batch.items.iter().find_map(|i| match i {
+                MountItem::ScreenConfig { config, .. } => Some((**config).clone()),
+                _ => None,
+            })
+        };
+        assert!(
+            !config(&c.commit().unwrap())
+                .expect("a screen")
+                .content_background
+        );
+        let on = CONTENT_BACKGROUND.with(Cell::get).expect("mounted");
+        {
+            let _entered = c.components.runtime.enter();
+            on.set(true);
+        }
+        assert!(
+            config(&c.commit().unwrap())
+                .expect("updated")
+                .content_background
+        );
+    }
+
     /// A screen whose trailing header button is UIKit's own.
     #[derive(Default)]
     struct SystemItemPage;
@@ -36541,6 +36682,52 @@ mod renders {
         assert_eq!(
             view_style_of(&batch, id).unwrap().background_color,
             Color::from(crate::element::palette::RED.shade(500))
+        );
+    }
+
+    #[component]
+    fn TokenChild() -> impl IntoElement {
+        view().w(px(9.0)).h(px(2.0))
+    }
+
+    #[component]
+    fn TokenParent() -> impl IntoElement {
+        view().child(token_child().app_class(Some(SharedString::from("w-(--width)"))))
+    }
+
+    #[test]
+    fn token_values_restyle_classes_given_to_nested_components() {
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", -1.0);
+        let mut c = core();
+        c.set_tokens(tokens);
+        c.mount_root(&Root::of::<TokenParent>());
+        let batch = c.commit().unwrap();
+        let child = c
+            .nodes
+            .iter()
+            .find_map(|(_, node)| {
+                (node.children.is_empty() && node.frame.size.width.0 == 9.0).then_some(node.id)
+            })
+            .expect("the child keeps its own 9pt width");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(9.0),
+            "{:?}",
+            batch.items
+        );
+
+        let mut tokens = crate::element::tokens::sample();
+        tokens.set_number("width", 4.0);
+        c.set_tokens(tokens);
+        let batch = c
+            .commit()
+            .expect("the token value change restyles the child");
+        assert_eq!(
+            frame_of(&batch, child).map(|frame| frame.size.width.0),
+            Some(4.0),
+            "{:?}",
+            batch.items
         );
     }
 }

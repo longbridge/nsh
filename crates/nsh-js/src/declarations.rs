@@ -134,7 +134,8 @@ export interface ImageProps extends CommonProps<ImageStyle>, ImageHostProps {
 }
 
 /** `<Shader>`: a view whose box a WGSL shader draws, under its children. */
-export interface ShaderProps extends CommonProps, ViewHostProps, ShaderHostProps {
+export interface ShaderProps
+  extends CommonProps, ViewHostProps, ShaderHostProps, ShaderFillHostProps {
   /** The WGSL defining `fn shade(uv: vec2f) -> vec4f`. */
   source: string;
   style?: StyleProp<ViewStyle>;

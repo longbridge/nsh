@@ -523,6 +523,8 @@ struct ShaderNode {
     progress: crate::shader::ShaderProgress,
     /// `maxSampleOffset` (effects and transitions).
     overflow: Points,
+    /// `renderScale` (`<Shader>`; `None`: 1).
+    render_scale: Option<f32>,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
@@ -1577,8 +1579,10 @@ pub struct Core<M: TextEngine> {
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
     /// it comes back from, unless a `focus()` moves it out of that popup
-    /// ([`crate::element::ElementRef::focus_back`]).
-    focus_back: Option<(NodeId, Option<NodeId>)>,
+    /// ([`crate::element::ElementRef::focus_back`]); with the direction
+    /// it moves on past it in the Tab order
+    /// ([`crate::element::ElementRef::focus_past`]).
+    focus_back: Option<(NodeId, Option<NodeId>, Option<bool>)>,
     /// The focus the popups that give it back to these nodes opened
     /// with, when a pointer opened them
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
@@ -3999,7 +4003,7 @@ impl<M: TextEngine> Core<M> {
         // whichever came first: the app's choice outranks a popup's
         // closing. A move inside the popup (its items' keys typed ahead of
         // the choice) or to a view that is gone does not.
-        if let Some((id, from)) = self.focus_back.take() {
+        if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
                 .iter()
@@ -4023,7 +4027,15 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            if !moved {
+            // A Tab that closed the popup moves on from its trigger,
+            // however the popup opened: the key says where the focus goes.
+            let past = past.filter(|_| !moved).and_then(|forward| {
+                let key = self.key(id).ok()?;
+                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
+            });
+            if let Some(to) = past {
+                self.commands.push((to, Command::Focus));
+            } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
                     // to the trigger the keyboard opened it from.
@@ -6208,6 +6220,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderPaused(paused) => state.paused = paused,
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
+            Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -6236,6 +6249,12 @@ impl<M: TextEngine> Core<M> {
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
+            // Effects and transitions picture their children at full
+            // resolution: only a fill renders at a lower one.
+            let layer = match state.render_scale {
+                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
+                _ => layer,
+            };
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -6364,6 +6383,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderPaused(_)
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
+        | Prop::ShaderRenderScale(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -7169,6 +7189,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HidesBottomBarWhenPushed(v) => {
                             c.hides_bottom_bar_when_pushed = v
                         }
+                        ScreenProp::ContentBackground(v) => c.content_background = v,
                         ScreenProp::HeaderBackTitle(v) => c.back_title = v,
                         ScreenProp::HeaderBackVisible(v) => c.back_visible = v,
                         ScreenProp::HeaderRightSystemItem(v) => c.right_system_item = v,
@@ -8423,6 +8444,64 @@ impl<M: TextEngine> Core<M> {
             stack.extend(node.children.iter().rev().copied());
         }
         Ok(found)
+    }
+
+    /// The stop after `key` in the Tab order (`forward`) or before it, as
+    /// the keyboard focus would move from it: of the dialog `key` is in, or
+    /// else its window's root view, depth first in the app's tree (an
+    /// overlay where the app put it), wrapping around at the ends. The
+    /// stops are those of [`Self::first_control`]; not under `skip` (the
+    /// popup closing), another modal, an overlay not shown or a hidden
+    /// subtree. `None` when no other view is a stop.
+    fn tab_neighbor(&self, key: Key, forward: bool, skip: Option<Key>) -> Option<NodeId> {
+        let mut scope = key;
+        while self.nodes[scope as usize].parent != NO_KEY
+            && self.nodes[scope as usize].kind != Kind::Modal
+        {
+            scope = self.nodes[scope as usize].parent;
+        }
+        let mut stops = Vec::new();
+        let mut at = None;
+        let mut stack = vec![scope];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let hidden = (k != scope && node.kind == Kind::Modal)
+                || Some(k) == skip
+                || (node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host.is_none()))
+                || node.layout.is_some_and(|l| self.layout.displays_none(l));
+            if hidden {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            let stop = !disabled
+                && match node.input {
+                    Some(_) => focusable != Some(false),
+                    None => {
+                        focusable == Some(true)
+                            || (focusable.is_none()
+                                && node.mounted_events().contains(EventKind::Press))
+                    }
+                };
+            if k == key {
+                at = Some(stops.len());
+                stops.push(node.id);
+            } else if stop {
+                stops.push(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let at = at?;
+        let n = stops.len();
+        if n < 2 {
+            return None;
+        }
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        Some(stops[next])
     }
 
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {

@@ -185,7 +185,18 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 nsh upgrade
 ```
 
-它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。NSH home（默认 `~/.nsh`，即同一目录）里的内容会保留：已安装的 nshm（`nshms`）、它们共享的构建（`builds`）和 `--source` 的源码（`source`）。重新运行安装脚本同样会保留它们。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+
+### 在 macOS 上从 0.7.x 更新
+
+在 macOS 上，0.7.1 和 0.7.2 的 `nsh update` 会把新版本放到 `~/nsh`，而不是 `~/.nsh`（[#4002](https://github.com/longbridge/nsh/issues/4002)）。之后会提示找不到 `nsh`，因为 `~/.local/bin/nsh` 仍然指向 `~/.nsh`。更新用的是旧版 `nsh` 的更新程序，新版本无法避免这个问题。把发行包移回原处即可；`~/.nsh` 已存在或 `~/nsh` 里没有 `nsh` 时，这条命令不做任何事：
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+然后再运行一次 `nsh update`（0.8 里这条命令更新 `nsh` 本身，相当于现在的 `nsh upgrade`），它会补装更新时没能重新安装的组件。原来在 `~/.nsh/nshms` 里的 nshm，会在各应用下一次构建（`nsh run`、`nsh package`）时按 `nsh.lock` 锁定的版本重新安装。
 
 ## 从源码构建
 
