@@ -5610,12 +5610,15 @@ style text:− opacity 0.5
 absent 2
 # The added line's row in the app's row height.
 frame id:diff-line:new:2 0 0 22 30
+expect PadContent 126
+expect PadHunk 0@54
 covers [events] DiffView.onStatsChange
 covers [props] DiffView.indicators
 covers [props] DiffView.classes
 covers [props] DiffView.styles
 covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
+covers [props] contentInset
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.

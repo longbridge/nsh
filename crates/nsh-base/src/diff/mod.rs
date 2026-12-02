@@ -314,6 +314,11 @@ pub struct DiffViewProps {
     /// sideways; a split row is as tall as its taller side.
     #[prop(default)]
     pub soft_wrap: Prop<bool>,
+    /// Extra space around the diff content in its scroll view (e.g. `top` to
+    /// scroll under a translucent header, `bottom` for controls floating over
+    /// the diff, `left`/`right` for horizontal margins).
+    #[prop(default)]
+    pub content_inset: Prop<EdgeInsets>,
     /// The app's content under lines (review comments), each drawn by
     /// `renderAnnotation`.
     #[prop(default)]
