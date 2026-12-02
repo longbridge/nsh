@@ -669,6 +669,14 @@ impl ShaderView {
         self.set(Prop::MaxSampleOffset(offset))
     }
 
+    /// The fraction of the device's pixels per point a `shader_view`'s
+    /// frames are rendered at (above 0, at most 1; 1 by default), stretched
+    /// over the box (`renderScale`): a soft background at half the pixels
+    /// costs the GPU about a quarter. Effects and transitions ignore it.
+    pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(scale, Prop::ShaderRenderScale)
+    }
+
     /// A transition's value: when it changes, the transition runs (not for
     /// the first one).
     pub fn value(self, value: impl IntoReactive<crate::shader::TransitionKey>) -> Self {

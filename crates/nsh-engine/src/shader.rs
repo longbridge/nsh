@@ -1270,19 +1270,30 @@ impl ShaderView {
         self.frames.collect() || collected
     }
 
-    /// The frame's size in pixels: the box and the overflow around it.
+    /// The frame's size in pixels: the box and the overflow around it, at
+    /// the layer's `render_scale` of the view's scale (at least a pixel a
+    /// side).
     fn pixels(&self) -> (u32, u32) {
         if self.size.width.0 <= 0.0 || self.size.height.0 <= 0.0 {
             return (0, 0);
         }
         let grow = 2.0 * self.overflow().0;
         let (w, h) = (self.size.width.0 + grow, self.size.height.0 + grow);
-        let mut scale = self.scale.max(0.0);
+        let render_scale = self.layer.as_ref().map_or(1.0, |l| l.render_scale);
+        let mut scale = self.scale.max(0.0) * render_scale;
         let side = w.max(h) * scale;
         if side > MAX_SIDE as f32 {
             scale *= MAX_SIDE as f32 / side;
         }
-        ((w * scale).round() as u32, (h * scale).round() as u32)
+        let side = |n: f32| {
+            let pixels = (n * scale).round() as u32;
+            if render_scale < 1.0 && scale > 0.0 {
+                pixels.max(1)
+            } else {
+                pixels
+            }
+        };
+        (side(w), side(h))
     }
 }
 
@@ -1920,6 +1931,61 @@ mod tests {
             "left of the box: progress 1"
         );
         assert_eq!(pixel(&f, 2, 2), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn render_scale_renders_fewer_pixels_at_any_size() {
+        let mut view = ShaderView::default();
+        view.set_size(size(px(100.0), px(50.0)), 3.0);
+        let fill = |scale: f32| {
+            Arc::new(
+                ShaderLayer::new(
+                    Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(1.0); }").unwrap(),
+                    &[],
+                    &mut Vec::new(),
+                )
+                .with_render_scale(scale),
+            )
+        };
+        view.set_layer(Some(fill(1.0)));
+        assert_eq!(view.pixels(), (300, 150));
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (150, 75), "half the pixels a side");
+        view.set_layer(Some(fill(0.0)));
+        assert_eq!(view.pixels(), (1, 1), "never below a pixel");
+        view.set_layer(Some(fill(2.0)));
+        assert_eq!(view.pixels(), (300, 150), "no more than the screen's");
+        // The 4096 limit still holds, on the scaled size.
+        view.set_size(size(px(4000.0), px(100.0)), 3.0);
+        view.set_layer(Some(fill(0.5)));
+        assert_eq!(view.pixels(), (4096, 102));
+    }
+
+    #[test]
+    fn a_lower_render_scale_reports_its_own_nsh_scale() {
+        let Some(renderer) = Renderer::new(PixelFormat::Rgba) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let mut view = ShaderView::default();
+        view.set_size(size(px(8.0), px(4.0)), 2.0);
+        let half = ShaderLayer::new(
+            Shader::compile(
+                "fn shade(uv: vec2f) -> vec4f { return vec4f(nsh.scale * 0.5, nsh.size.x / 16.0, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &[],
+            &mut Vec::new(),
+        )
+        .with_render_scale(0.5);
+        view.set_layer(Some(Arc::new(half)));
+        let f = frame(&mut view, &renderer);
+        assert_eq!((f.width, f.height), (8, 4), "1 pixel per point");
+        let p = pixel(&f, 3, 2);
+        assert!(
+            (126..=129).contains(&p[0]) && (126..=129).contains(&p[1]),
+            "nsh.scale 1, nsh.size still 8 points: {p:?}"
+        );
     }
 
     #[test]
