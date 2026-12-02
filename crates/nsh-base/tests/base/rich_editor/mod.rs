@@ -21,6 +21,7 @@ mod tables;
 mod tiptap;
 mod touch;
 mod typing;
+mod typing_cost;
 mod view_features;
 
 use std::{sync::Arc, time::Duration};

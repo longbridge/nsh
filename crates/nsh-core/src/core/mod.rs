@@ -2307,8 +2307,8 @@ impl<M: TextEngine> Core<M> {
             .set_storage(crate::storage::Store::new(backend));
     }
 
-    /// The app's own data directory, what [`crate::element::data_dir`]
-    /// gives; `None`: it has none.
+    /// The app's data directory used by core services such as updates and
+    /// WebView downloads. Use `None` when the core has no data directory.
     pub fn set_data_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.components.runtime.set_data_dir(dir);
     }
@@ -3055,7 +3055,12 @@ impl<M: TextEngine> Core<M> {
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
                     let relink = node.inline && (pressable(before) || pressable(node.events));
+                    let overlay_listeners = node.is_overlay()
+                        && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
+                    if overlay_listeners {
+                        self.dirty_overlay_listeners();
+                    }
                     if key_events {
                         self.key_ancestry_dirty = true;
                     }
@@ -4321,6 +4326,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.nodes.insert(Node::new(id, kind)) as Key;
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this id for the first time.
+        self.dirty_overlay_listeners();
         Ok(key)
     }
 
@@ -4336,6 +4343,8 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(alias));
         }
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this alias for the first time.
+        self.dirty_overlay_listeners();
         Ok(())
     }
 
@@ -4348,6 +4357,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.dirty_overlay_listeners();
         }
     }
 
@@ -4720,6 +4730,7 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5079,6 +5090,9 @@ impl<M: TextEngine> Core<M> {
             has_logical,
             rtl,
         } = record;
+        let hid_before = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.sticky.as_deref() != sticky.as_ref() {
@@ -5251,6 +5265,12 @@ impl<M: TextEngine> Core<M> {
             if padded && node.inline {
                 self.mark_text_block(key);
             }
+        }
+        let hid_after = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
+        if hid_before != hid_after {
+            self.dirty_overlays();
         }
         let mut flags = 0;
         if view_changed {
@@ -7718,6 +7738,7 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         self.nodes[parent as usize].children.insert(pos, child);
+        self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.rank_noted(child);
@@ -7880,6 +7901,7 @@ impl<M: TextEngine> Core<M> {
             self.queue_positions(parent);
         }
         self.nodes[key as usize].parent = NO_KEY;
+        self.dirty_overlays();
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -8035,6 +8057,10 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
+        if self.nodes[key as usize].is_overlay() {
+            self.dirty_overlays();
+        }
+        self.dirty_overlay_listeners();
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -8076,7 +8102,7 @@ impl<M: TextEngine> Core<M> {
             self.roots.retain(|&k| k != key);
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper);
+            self.overlay_released(key, state.wrapper, state.host.is_some());
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -8576,38 +8602,40 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.inline = inline;
-        if node.kind != Kind::Text {
-            // Other elements inside text are not supported; they are ignored.
-            return;
-        }
-        if inline {
-            // Block -> span: spans have no layout node or native view; the
-            // span keeps the style for when it is a block again.
-            if let Some(l) = node.layout.take() {
-                if node.base_layout.is_none() {
-                    node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+        if node.kind == Kind::Text {
+            if inline {
+                // Block -> span: spans have no layout node or native view; the
+                // span keeps the style for when it is a block again.
+                if let Some(l) = node.layout.take() {
+                    if node.base_layout.is_none() {
+                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    }
+                    self.layout.remove(l);
                 }
-                self.layout.remove(l);
-            }
-            if node.created {
-                node.created = false;
-                self.mount.push(MountItem::Delete { id: node.id });
-            }
-        } else {
-            // A fixed text keeps its style: the layout node takes it with
-            // the position it is fixed at ([`Self::sync_layout_style`]).
-            let style = if node.fixed_view {
-                node.base_layout.as_deref().cloned()
+                if node.created {
+                    node.created = false;
+                    self.mount.push(MountItem::Delete { id: node.id });
+                }
             } else {
-                node.base_layout.take().map(|b| *b)
+                // A fixed text keeps its style: the layout node takes it with
+                // the position it is fixed at ([`Self::sync_layout_style`]).
+                let style = if node.fixed_view {
+                    node.base_layout.as_deref().cloned()
+                } else {
+                    node.base_layout.take().map(|b| *b)
+                }
+                .unwrap_or_default();
+                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let layout = self.layout.new_leaf_with_context(style, cx);
+                self.layout.set_tag(layout, key);
+                node.layout = Some(layout);
+                self.mark(key, dirty::TEXT_BUILD);
             }
-            .unwrap_or_default();
-            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
-            let layout = self.layout.new_leaf_with_context(style, cx);
-            self.layout.set_tag(layout, key);
-            node.layout = Some(layout);
-            self.mark(key, dirty::TEXT_BUILD);
         }
+        // Other elements inside text are not supported; they are ignored. A
+        // watched span changing its inline context can change the block that
+        // listens for its hint.
+        self.dirty_overlay_listeners();
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -8732,6 +8760,7 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
+        self.dirty_overlays();
         if !kind.is_container() {
             return;
         }
@@ -10149,6 +10178,7 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            self.dirty_overlays();
             self.needs_layout = true;
         }
     }

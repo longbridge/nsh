@@ -630,6 +630,9 @@ impl<M: TextEngine> Core<M> {
             order.push(k);
             stack.extend(node.children.iter().copied());
         }
+        if !order.is_empty() {
+            self.dirty_overlays();
+        }
         for &k in order.iter().rev() {
             let node = &mut self.nodes[k as usize];
             node.created = false;

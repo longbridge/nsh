@@ -226,7 +226,7 @@ On the desktops and the web, where Tab reaches the views that take presses, a `T
 | Left | Collapses an expanded folder; on anything else, selects its parent. |
 | Home, End | Selects the first or the last row. |
 | Return | Expands or collapses the selected folder; on an item without children, acts on it (`onAction`). |
-| Space | Expands or collapses the selected folder. |
+| Space | Expands or collapses the selected folder; while letters are being typed, goes on them instead. |
 | Letters, digits | Selects the next row whose label starts with what was typed. |
 
 While the selection is hidden under a collapsed item (the app collapsed it), the keys act on that item's row: Right

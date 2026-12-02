@@ -19,7 +19,7 @@
 //! and quitting only renames.
 //!
 //! The same machinery replaces a plain directory holding an executable
-//! ([`Installation::directory`]): the `nsh` distribution, which `nsh update`
+//! ([`Installation::directory`]): the `nsh` distribution, which `nsh upgrade`
 //! replaces with a release's archive.
 //!
 //! An app installed where the user cannot write (a system package) has no
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(version(&root), "1.0.0");
     }
 
-    /// A directory installation (`nsh update` replacing `~/.nsh` with an
+    /// A directory installation (`nsh upgrade` replacing `~/.nsh` with an
     /// archive whose top entry is `nsh/`) stays where it is on every
     /// platform: only an `.app` takes the name of the new one.
     #[test]
