@@ -958,10 +958,16 @@ define_class!(
             if self.ignores_mouse_events() {
                 return;
             }
-            match self.input_surface() {
-                Some(surface) => crate::input::cursor_update(&surface, Some(event)),
+            let main = self.surface();
+            let own = main.is_none();
+            if let Some(surface) = main.or_else(|| self.ivars().window.borrow().upgrade()) {
+                let root = NshView(self.retain());
+                if !crate::window::blocked(&surface, own.then_some(&root)) {
+                    crate::input::cursor_update(&surface, &root, Some(event));
+                }
+            } else {
                 // SAFETY: NSView's own handling (passes it up).
-                None => unsafe { msg_send![super(self), cursorUpdate: event] },
+                let (): () = unsafe { msg_send![super(self), cursorUpdate: event] };
             }
         }
 
