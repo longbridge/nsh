@@ -168,8 +168,9 @@ selects and date pickers that a phone shows as sheets keep their own limit, and 
 
 A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is. Screen readers hear it as a dialog named
 by `accessibilityLabel` (give it the sheet's title) and keep to it while it shows. On the desktops and the web, the
-keyboard focus leaves what is under it as it opens, Tab goes round the stops in its panel, and the focus goes back
-where it was as it closes. To start with the focus on a control in the panel, focus it in `onOpen`.
+keyboard focus goes to the first enabled control in its panel as it opens, Tab goes round the stops in its panel, and
+the focus goes back where it was as it closes. To start with the focus on another control, give a field `autoFocus` or
+focus it in `onOpen`.
 
 ## Native sheets
 
