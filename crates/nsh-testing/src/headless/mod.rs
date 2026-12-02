@@ -4571,6 +4571,86 @@ mod tests {
         }
     }
 
+    /// A page with a button before the one that opens a dialog that
+    /// focuses nothing as it opens; the dialog counts its confirmations
+    /// and closes on Escape.
+    #[component]
+    fn QuietDialogFromButton() -> impl IntoElement {
+        let open = signal(false);
+        let confirms = signal(0);
+        let button = move |id: &'static str| {
+            view()
+                .test_id(id)
+                .on_press(move || match id {
+                    "confirm" => confirms.update(|n| *n += 1),
+                    _ => open.set(id == "open"),
+                })
+                .child(text(id))
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("confirms {}", confirms.get())))
+            .child(button("other"))
+            .child(button("open"))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .auto_focus(false)
+                        .close_on_escape(true)
+                        .on_close(move || open.set(false))
+                        .child(button("confirm"))
+                        .child(button("close"))
+                })
+            }))
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+        for os in [Os::MacOs, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<QuietDialogFromButton>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let id = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap())
+            {
+                crate::screen::Pick::One(id) => id,
+                _ => panic!("{s} is shown"),
+            };
+            let opener = id(&app, "id:open");
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            // No control of the dialog has the focus: a second Return,
+            // the key the user was pressing, confirms nothing.
+            let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
+            let focus = app.screen().key_focus();
+            assert!(
+                focus != Some(confirm) && focus != Some(closer),
+                "{os:?}: {focus:?}"
+            );
+            app.press_key("return").unwrap();
+            app.wait(Duration::from_millis(100)).unwrap();
+            assert_eq!(app.screen().count("text:confirms 0"), Ok(1), "{os:?}");
+            // Tab goes into the dialog and round inside it.
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("shift+tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            // Closed, the button that opened it has the focus again.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
+        }
+    }
+
     /// A page whose button opens a dialog with a tooltip on its first
     /// control, its close button. The dialog closes on Escape itself
     /// (`by_app` false) or by the app's Escape binding (`by_app`).

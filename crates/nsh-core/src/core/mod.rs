@@ -156,6 +156,9 @@ struct RootState {
     screen: ScreenConfig,
     /// Modal options (modals).
     modal: ModalConfig,
+    /// `autoFocus={false}` (modals): opening it focuses no control in it
+    /// ([`Core::focus_opened_modals`]).
+    keeps_focus: bool,
     /// `transitionShader` (screens and modals), as the platform gets it.
     nav_shader: Option<crate::NavShader>,
     /// Where a header item goes (header items).
@@ -3321,10 +3324,16 @@ impl<M: TextEngine> Core<M> {
                 let options = &mut open.options;
                 // `Window.open` checked it already and threw; this guards
                 // every other way in.
+                // NSH's own windows (the update prompt) are not the app's:
+                // they neither need the grant nor count toward its `max`.
                 let open_now = self
                     .window_ids
                     .values()
-                    .filter(|(node, _)| *node != id && self.key(*node).is_ok())
+                    .filter(|(node, _)| {
+                        *node != id
+                            && self.key(*node).is_ok()
+                            && !self.windows.get(node).is_some_and(|w| w.builtin)
+                    })
                     .count();
                 // The first app window of the run inherits nsh.json's
                 // `"window"` launch defaults and the host's size: the host is
@@ -3365,6 +3374,7 @@ impl<M: TextEngine> Core<M> {
                 // A released app's implicit first window is the main window
                 // it always had, not one of its own: no grant to check.
                 if !open.implicit
+                    && !options.builtin
                     && let Err(message) =
                         self.access
                             .check_window(options.kind, &options.attributes, open_now)
@@ -3396,7 +3406,12 @@ impl<M: TextEngine> Core<M> {
                     .or(options.default_size);
                 self.windows.insert(
                     id,
-                    WindowRecord::opened(options.attributes.clone(), size, open.implicit),
+                    WindowRecord::opened(
+                        options.attributes.clone(),
+                        size,
+                        open.implicit,
+                        options.builtin,
+                    ),
                 );
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
@@ -7193,6 +7208,11 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        // The core's alone: no platform reads it.
+                        ModalProp::AutoFocus(v) => {
+                            root.keeps_focus = !v;
+                            return Ok(());
+                        }
                     }
                     flags |= dirty::MODAL;
                 }
@@ -8276,8 +8296,9 @@ impl<M: TextEngine> Core<M> {
     /// A dialog opening gives the keyboard focus to its first control, as
     /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
     /// is already inside it or goes there in this commit (`autoFocus`, the
-    /// app's `focus()`). Desktops and the web only: a phone would raise
-    /// its keyboard for a field.
+    /// app's `focus()`), or the dialog says not to (its `autoFocus={false}`).
+    /// Desktops and the web only: a phone would raise its keyboard for a
+    /// field.
     fn focus_opened_modals(&mut self) {
         let opened = std::mem::take(&mut self.modals_opened);
         if !self.has_window() {
@@ -8294,6 +8315,7 @@ impl<M: TextEngine> Core<M> {
                 || !self.displayed_in_tree(modal)
                 // A window of the app's own is no dialog.
                 || self.window_ids.values().any(|(root, _)| *root == node.id)
+                || node.root.as_ref().is_some_and(|r| r.keeps_focus)
             {
                 continue;
             }

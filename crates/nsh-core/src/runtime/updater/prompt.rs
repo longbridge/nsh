@@ -308,7 +308,12 @@ pub(super) async fn run(sys: System, options: UpdatePromptOptions) {
         url,
     };
     let presenter = crate::element::global::<Presenters>().with_untracked(|p| p.0.clone());
-    let shown = crate::element::is_desktop() && presenter.is_some_and(|present| present(&prompt));
+    // The prompt's window is NSH's, not the app's: no
+    // `capabilities.windows` grant is needed for it.
+    let shown = crate::element::is_desktop()
+        && presenter.is_some_and(|present| {
+            crate::element::desktop::open_builtin_window(|| present(&prompt))
+        });
     if !shown {
         ask_in_alert(prompt).await;
     }

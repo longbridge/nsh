@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
