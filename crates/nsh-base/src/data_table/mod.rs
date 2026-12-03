@@ -491,7 +491,8 @@ pub struct DataTableProps {
     /// its row (when `rowSelectable`).
     #[prop(default)]
     pub cell_selectable: Prop<bool>,
-    /// With `cellSelectable`, mouse drags and Shift-presses select a rectangle of cells.
+    /// With `cellSelectable`, mouse drags, Shift-presses and Shift with the
+    /// arrows, Page Up, Page Down, Home and End select a rectangle of cells.
     #[prop(default)]
     pub cell_range_selectable: Prop<bool>,
     /// Whether a press with Shift or the platform's secondary modifier
