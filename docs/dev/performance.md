@@ -5,7 +5,7 @@ after `nsh test --trace` timings and item counts (`nsh trace` before it, in the 
 (Apple Silicon except where noted):
 
 The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
-`7d33c400b`'s descendant on `main`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
+`a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
 node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so
 the macOS host presented it over the main window, which never shows, with a slide of about 300 ms; its `onShow` came
 after it, and the test agent, waiting for the platform's animations to end, counted it in the launch. The home now
