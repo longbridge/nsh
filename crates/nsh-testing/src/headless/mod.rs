@@ -3187,7 +3187,7 @@ mod tests {
         view()
             .on_press(move || {
                 count.update(|c| *c += 1);
-                drop(set_clipboard(format!("copied {}", count.get_untracked())));
+                drop(set_clipboard_text(format!("copied {}", count.get_untracked())));
             })
             .child(text("Copy"))
     }
@@ -3233,7 +3233,7 @@ mod tests {
             )
             .child(
                 view()
-                    .on_press(|| drop(set_clipboard("plain")))
+                    .on_press(|| drop(set_clipboard_text("plain")))
                     .child(text("Plain")),
             )
     }

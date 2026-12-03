@@ -108,7 +108,7 @@ pub enum FunctionCall {
     Op(fn(&dyn JsHost) -> Result<OpCall, Thrown>),
     /// As a task started in order with the UI's ops (its arguments
     /// converted in the JS call): it reaches the platform with the same free
-    /// functions views use (`dialog`, `clipboard_string`, ...).
+    /// functions views use (`dialog`, `clipboard_text`, ...).
     Async(AsyncCall),
     /// In the JS call, returning a task's start ([`super::Later`]): JS gets
     /// a promise of the task, rejected with what the call refuses (a
@@ -376,13 +376,25 @@ impl ModuleCx {
 
     /// Puts `text` on the system clipboard (TS: `Clipboard.writeText`).
     /// The answer says whether the system clipboard took it.
-    pub fn set_clipboard(
+    pub fn set_clipboard_text(
         &mut self,
         text: impl Into<String>,
     ) -> super::Answer<super::ClipboardWrite> {
         let (answer, action) = super::services::set_clipboard(text.into());
         self.actions.push(action);
         answer
+    }
+
+    /// Renamed [`Self::set_clipboard_text`], after TS's `Clipboard.writeText`.
+    #[deprecated(
+        since = "0.9.0",
+        note = "renamed `set_clipboard_text`, after TS's `Clipboard.writeText`"
+    )]
+    pub fn set_clipboard(
+        &mut self,
+        text: impl Into<String>,
+    ) -> super::Answer<super::ClipboardWrite> {
+        self.set_clipboard_text(text)
     }
 
     /// Puts `item`, its text and its HTML, on the system clipboard (TS:

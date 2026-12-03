@@ -287,7 +287,7 @@ release (item 3 of the API review); where code differs from one, the rule wins a
     not granted. `null` stays an answer to a query with nothing there (`groupOf`, `posAtCoords` over nothing,
     `Storage.getItem` of an absent key, `ViewRef.measure()` of a view not in the tree), and a cancel resolves empty.
     `host.post` is fire-and-forget, as an event is: with no embedding app it is dropped.
-  - It is the rule of what JS calls: Rust's own API (`clipboard_string`, `pick_images`, `open_url`) answers a
+  - It is the rule of what JS calls: Rust's own API (`clipboard_text`, `pick_images`, `open_url`) answers a
     refusal as it answers a cancel, as GPUI's do.
   - A command that runs at the commit (a component's or ref's method with no result: `DockArea.selectTab`,
     `Diff.goToHunk`) cannot throw: given an unknown id or an index out of range it does nothing and logs a warning;
