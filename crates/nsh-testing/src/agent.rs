@@ -289,6 +289,17 @@ impl Model {
     /// host hands the engine back once it started
     /// ([`Model::engine_started`]).
     pub fn set_up_engine(&self, config: &mut nsh_engine::EngineConfig) {
+        // The views of the app it replaces are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        // Before the engine starts, not once it has: a host whose engine
+        // runs on the host's own thread (the web's) gets the app's first batch
+        // while starting it.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
         config.network = Some(Arc::new(forward::ForwardNetwork {
@@ -348,14 +359,6 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // The views of the app it replaced are gone: an app reloaded in a
-        // development session starts on a fresh screen, in the same window.
-        {
-            let mut state = self.lock();
-            if state.batches > 0 {
-                state.screen = state.screen.restarted();
-            }
-        }
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
             // A test's steps reach every view of a page, below its fold
             // too, as the headless driver's do; an attached session leaves
@@ -3562,6 +3565,41 @@ mod tests {
             "{outcome:?}"
         );
         assert!(pressed.is_empty());
+    }
+
+    #[test]
+    fn an_app_keeps_the_batch_it_sends_while_its_engine_starts() {
+        // The web's engine runs on the page's thread: a Rust app's first
+        // batch comes while the engine starts, before the host hands the
+        // engine over. The views of the app before it are gone; its own
+        // stay (#4087).
+        let model = Model::default();
+        let first = |_: &Model| {
+            let (engine, batches) =
+                crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+            let batch = batches
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (engine, batch)
+        };
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let (old, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(old.control());
+        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        // The app reloads: the next engine's first batch comes before it
+        // started, as on the web.
+        model.set_up_engine(&mut config);
+        let (new, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(new.control());
+        let texts = model.texts().unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Count: 0").count(),
+            1,
+            "{texts:?}"
+        );
     }
 
     #[test]
