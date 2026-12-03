@@ -7875,6 +7875,7 @@ impl<M: TextEngine> Core<M> {
             // Its logical parent changed: find its keyboard override again.
             self.key_ancestry_dirty = true;
         }
+        self.shifting(self.nodes[parent as usize].children.len() - pos);
         self.nodes[parent as usize].children.insert(pos, child);
         self.dirty_overlays();
         self.raise_heights(child);

@@ -4,6 +4,33 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+An `each` mounted in time linear in its rows (`core/views.rs`, `nsh-js` `dom.rs`, 2026-12-04, macOS arm64, release,
+against `7d33c400b`). Mounting n rows cost n² in two places:
+
+- A Rust `each`'s region placed its new nodes from the last, each before the one placed last: every insert moved every
+  row placed so far. New nodes now go in order before the anchor.
+- The renderer looked for the node it inserts before among the parent's children from the front. Rows go before what
+  follows them, near the end, so it now looks from both ends.
+
+`cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`, three alternating
+runs), ms for the first mount:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a view | 4.1–13.8 → 4.7–14.5 | 52.5–55.0 → 47.1–58.6 | 506.9–511.4 → 249.2–306.5 |
+| In a scroll view | 4.3–5.0 → 4.1–4.6 | 56.5–58.7 → 47.9–51.8 | 506.4–524.4 → 259.7–270.4 |
+
+A TSX `<Each>` of texts between two texts in a scroll view, `nsh test --trace` (release, headless, three alternating
+runs), ms for the first frame, with the JS evaluation in it:
+
+| Rows | 20,000 | 80,000 |
+|---|---:|---:|
+| First frame | 131.8–135.3 → 69.2–74.9 | 1,340.5–1,347.9 → 334.1–341.5 |
+| JS evaluation | 91.3–93.9 → 28.9–33.9 | 1,154.7–1,165.3 → 150.2–160.0 |
+
+`examples/counter` and `examples/bench/RowsTs.tsx` keep their counts (56 ops and 50 mount items; 1,040 ops and 915 mount
+items).
+
 Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
 x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
 size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view
