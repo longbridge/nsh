@@ -1037,7 +1037,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     // Cmd+C copies the selected text.
     if let Some(window) = container.window() {
         let responder: &NSResponder = &text;
-        let _ = window.makeFirstResponder(Some(responder));
+        let _ = crate::popup::make_first_responder(&window, Some(responder));
     }
     ui.borrow_mut().error = Some(overlay);
     // The status line stays above the overlay.
