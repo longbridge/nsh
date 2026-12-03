@@ -1531,6 +1531,66 @@ fn the_grabber_changes_the_detent_for_screen_readers_and_presses() {
     app.wait_for("text:picked:Medium").unwrap();
 }
 
+#[test]
+fn grabber_content_renders_inside_the_grabber_and_keeps_press_cycling() {
+    use nsh_base::SheetDetent;
+
+    #[component]
+    fn CustomGrabberSheet() -> impl IntoElement {
+        let picked = signal(String::from("none"));
+        view()
+            .child(text(move || format!("picked:{}", picked.get())))
+            .child(
+                sheet()
+                    .default_open(true)
+                    .detents(vec![SheetDetent::Medium, SheetDetent::Large])
+                    .on_detent_change(move |detent: &SheetDetent| picked.set(format!("{detent:?}")))
+                    .grabber(true)
+                    .grabber_style(|s| s.h(px(28.0)).items_center().justify_center())
+                    .grabber_accessibility_label("Resize")
+                    .grabber_content(view().test_id("grabber-pill").w(px(36.0)).h(px(4.0)))
+                    .child(view().h(px(60.0)).child(text("Sheet body"))),
+            )
+    }
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<CustomGrabberSheet>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+
+    // The decoration mounts inside the grabber node and keeps its own smaller bounds.
+    let grabber_id = app
+        .screen()
+        .press_target("label:Resize")
+        .unwrap()
+        .expect("grabber");
+    let nodes = app.screen().layout_nodes();
+    let grabber = nodes
+        .iter()
+        .find(|n| n.id == grabber_id)
+        .expect("grabber node");
+    let pill = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("grabber-pill"))
+        .expect("grabber-pill");
+    assert_eq!(pill.parent, grabber.id);
+    assert!(
+        pill.bounds.size.height < grabber.bounds.size.height,
+        "decoration height ({}) should stay separate from grabber touch frame ({})",
+        pill.bounds.size.height.0,
+        grabber.bounds.size.height.0
+    );
+
+    // Pressing the decoration inside the grabber still cycles the detent.
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Large").unwrap();
+    app.press("id:grabber-pill").unwrap();
+    app.wait_for("text:picked:Medium").unwrap();
+}
+
 #[derive(Clone, PartialEq, Props)]
 struct PlainProps {
     open: bool,

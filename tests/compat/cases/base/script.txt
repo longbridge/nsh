@@ -1063,6 +1063,7 @@ style parent:parent:text:DetentFooter backgroundColor #234567ff
 listens parent:text:DetentBody onPanEnd
 prop label:Resize role adjustable
 frame label:Resize 175 0 40 6
+frame id:grabber-pill 0 0 24 4
 style label:Resize backgroundColor #123456ff
 event label:Resize onAccessibilityAction actionName=increment
 expect Detent: large
@@ -1075,6 +1076,7 @@ covers [props] detent
 covers [props] grabber
 covers [props] Sheet.grabberClass
 covers [props] Sheet.grabberStyle
+covers [props] Sheet.grabberContent
 covers [props] Sheet.grabberAccessibilityLabel
 covers [props] Sheet.footer
 covers [props] Sheet.footerClass
@@ -4913,7 +4915,7 @@ absent alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi 
 # number; the app's add control shows at the selection's end.
 tap text:42
 expect Selection: new 0-0
-expect Pressed: new 0
+expect Pressed: new 0 #42
 expect Add new 0-0
 # The ref clears and sets the selection (to the side's lines) and reads
 # its text.
@@ -5622,12 +5624,17 @@ style text:− opacity 0.5
 absent 2
 # The added line's row in the app's row height.
 frame id:diff-line:new:2 0 0 22 30
+# Tapping code with selectLineOnPress selects the line and emits onLineNumberPress.
+tap text:B
+expect CodePressed new 1 #2
+expect CodeSelection new 1-1
 covers [events] DiffView.onStatsChange
 covers [props] DiffView.indicators
 covers [props] DiffView.classes
 covers [props] DiffView.styles
 covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
+covers [props] DiffView.selectLineOnPress
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
