@@ -90,6 +90,10 @@ pub(super) struct SharedElements {
     /// The moves running, by the moving view: the views each lifts, and
     /// the timer that sets them back when it settles.
     moving: FxHashMap<NodeId, Move>,
+    /// The pages with an `ios={{ zoomTransition }}` key.
+    pub(super) zooming: Vec<Key>,
+    /// Of those, the ones whose source may have changed in this commit.
+    pub(super) zoom_changed: Vec<Key>,
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -107,7 +111,15 @@ impl<M: TextEngine> Core<M> {
             if let Some(s) = self.shared.views.get_mut(&key)
                 && s.bounds == bounds
             {
-                s.key = None;
+                let old = s.key.take();
+                if let Some(old) = old
+                    && !self.shared.zooming.is_empty()
+                {
+                    self.zoom_sources_changed(&old);
+                }
+                let Some(s) = self.shared.views.get_mut(&key) else {
+                    return;
+                };
                 s.bounds = false;
                 if s.transition.is_none() {
                     self.shared.views.remove(&key);
@@ -118,9 +130,15 @@ impl<M: TextEngine> Core<M> {
         let s = self.shared.views.entry(key).or_default();
         s.bounds = bounds;
         if s.key.as_ref() != Some(&shared) {
-            s.key = Some(shared);
+            let old = s.key.replace(shared.clone());
             let id = self.nodes[key as usize].id;
             self.shared.entering.push((key, id));
+            if !self.shared.zooming.is_empty() {
+                if let Some(old) = old {
+                    self.zoom_sources_changed(&old);
+                }
+                self.zoom_sources_changed(&shared);
+            }
         }
     }
 
@@ -164,7 +182,12 @@ impl<M: TextEngine> Core<M> {
 
     /// View `key` is released: forgotten.
     pub(super) fn shared_released(&mut self, key: Key) {
-        self.shared.views.remove(&key);
+        self.shared.zooming.retain(|&k| k != key);
+        if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
+            && !self.shared.zooming.is_empty()
+        {
+            self.zoom_sources_changed(&name);
+        }
         // A move it was making ends with it: its timer goes with its node.
         if !self.shared.moving.is_empty() {
             let id = self.nodes[key as usize].id;
@@ -372,28 +395,88 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
-    /// the shared element `name` showing in the window outside `screen`
-    /// (on the pages below it), or none.
+    /// the shared element `name` laid out outside `screen`, on the page
+    /// nearest below it when several carry the key, or none.
     pub(super) fn shared_source(&self, name: &str, screen: Key) -> Option<NodeId> {
-        let inside = |mut k: Key| {
+        let stack = self.nodes[screen as usize].parent;
+        let below = |k: Key| -> Option<Option<usize>> {
+            // The page it is on, and that page's place in `screen`'s
+            // stack (`None`: another stack, ranked last).
+            let mut k = k;
+            let mut page = NO_KEY;
             while k != NO_KEY {
                 if k == screen {
-                    return true;
+                    return None;
                 }
-                k = self.nodes[k as usize].parent;
+                let n = &self.nodes[k as usize];
+                if page == NO_KEY && n.kind == super::Kind::Screen {
+                    page = k;
+                }
+                k = n.parent;
             }
-            false
+            if page == NO_KEY || stack == NO_KEY || self.nodes[page as usize].parent != stack {
+                return Some(None);
+            }
+            let children = &self.nodes[stack as usize].children;
+            let at = children.iter().position(|&c| c == page)?;
+            let top = children.iter().position(|&c| c == screen)?;
+            Some((at < top).then_some(at))
         };
         self.shared
             .views
             .iter()
             .filter(|(_, s)| s.key.as_deref() == Some(name))
-            .map(|(&k, _)| k)
-            .filter(|&k| !inside(k) && self.window_frame(k).is_some())
-            // Several showing (a list keyed by mistake): the same one each
-            // time.
-            .min()
-            .map(|k| self.nodes[k as usize].id)
+            .filter_map(|(&k, _)| {
+                // Laid out (a view scrolled away still counts: the page
+                // zooms back into it once the system scrolls it in).
+                self.window_frame_unclipped(k)?;
+                Some((below(k)?, std::cmp::Reverse(k), k))
+            })
+            .max()
+            .map(|(_, _, k)| self.nodes[k as usize].id)
+    }
+
+    /// Shared element `name` was keyed, re-keyed or let go: the pages
+    /// zooming from that key send their options again.
+    pub(super) fn zoom_sources_changed(&mut self, name: &str) {
+        let pages: Vec<Key> = self
+            .shared
+            .zooming
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.nodes[k as usize]
+                    .root
+                    .as_ref()
+                    .is_some_and(|r| r.zoom_transition.as_deref() == Some(name))
+            })
+            .collect();
+        for k in pages {
+            if !self.shared.zoom_changed.contains(&k) {
+                self.shared.zoom_changed.push(k);
+            }
+        }
+    }
+
+    /// The pages whose zoom source may have changed in this commit send
+    /// their options again: after layout, so a view keyed in this commit
+    /// is placed (and mounted earlier in the batch).
+    pub(super) fn send_zoom_sources(&mut self) {
+        for k in std::mem::take(&mut self.shared.zoom_changed) {
+            let node = &self.nodes[k as usize];
+            if !node.created || !self.shared.zooming.contains(&k) {
+                continue;
+            }
+            let id = node.id;
+            if let Some(config) = self.screen_config(k) {
+                self.mount
+                    .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
+                self.mount.push(MountItem::ScreenConfig {
+                    id,
+                    config: Box::new(config),
+                });
+            }
+        }
     }
 
     /// Where `key` shows in the window: `None` when it does not (not laid

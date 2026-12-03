@@ -63516,7 +63516,10 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
     let t = styles[1].transition.expect("a style transition");
     assert!(t.properties.has(crate::TransitionProps::OPACITY));
     assert!(t.properties.has(crate::TransitionProps::SHAPE));
-    assert_eq!(t.duration, super::shared::DEFAULT_SHARED_TRANSITION.duration_ms);
+    assert_eq!(
+        t.duration,
+        super::shared::DEFAULT_SHARED_TRANSITION.duration_ms
+    );
     // The old one fades out: its removal runs a delete phase.
     let at = batch
         .items
@@ -63525,7 +63528,10 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         .expect("the old view is removed");
     assert!(matches!(
         batch.items[at - 1],
-        MountItem::LayoutAnimation(crate::LayoutAnimation { delete: Some(_), .. })
+        MountItem::LayoutAnimation(crate::LayoutAnimation {
+            delete: Some(_),
+            ..
+        })
     ));
     assert!(matches!(
         batch.items[at + 1],
@@ -63541,7 +63547,10 @@ fn a_shared_element_does_not_crossfade() {
     let batch = move_shared(&mut c, Some("photo"));
     assert!(!batch.items.iter().any(|m| matches!(
         m,
-        MountItem::LayoutAnimation(crate::LayoutAnimation { delete: Some(_), .. })
+        MountItem::LayoutAnimation(crate::LayoutAnimation {
+            delete: Some(_),
+            ..
+        })
     )));
     assert!(!batch.items.iter().any(
         |m| matches!(m, MountItem::ViewStyle { id: 10, style } if style.transition.is_some())
@@ -63621,6 +63630,42 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
     );
     let batch = c.commit().unwrap();
     assert_eq!(zoom_of(&batch), Some(Some(4)));
+    // The thumbnail goes (the list below changed): the page's options go
+    // out again, with no source.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 3,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(zoom_of(&batch), Some(None));
+    // Another view takes the key: it is the source.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 7,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(zoom_of(&batch), Some(Some(7)));
     // A key nothing below carries: no source.
     apply(
         &mut c,
