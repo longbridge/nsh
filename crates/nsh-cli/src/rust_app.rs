@@ -2871,6 +2871,11 @@ impl RustApp {
                         String::from_utf8_lossy(&output.stderr),
                     ));
                 }
+                // What failed making a set of its parts (a panic): `-v`
+                // shows it.
+                for line in String::from_utf8_lossy(&output.stderr).lines() {
+                    ui::debug(line);
+                }
                 let text = String::from_utf8(output.stdout)
                     .with_context(|| format!("the description of {what} is not UTF-8"))?;
                 write(

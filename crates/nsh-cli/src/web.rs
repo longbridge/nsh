@@ -955,7 +955,7 @@ impl GatePlan {
             let (all, why, fix) = if *split_changes {
                 (
                     "all ",
-                    "would register something else made of parts: it reads the set while registering (in a helper function or a macro)",
+                    "would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed",
                     "register them in statements of their own, with no code that reads the set before they are all registered",
                 )
             } else if *whole {
@@ -3002,8 +3002,8 @@ mod tests {
         assert_eq!(
             plan(&built),
             [
-                "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro). To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
-                "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro). Only the library can change that: report it to its authors",
+                "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed. To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
+                "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro), or making the set from its parts failed. Only the library can change that: report it to its authors",
                 "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
                 "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s, no `macro_rules!` and no macro statement before them but `log`'s or the standard library's by its crate (`log::info!`), that does not rebind the registry and names it under a `cfg` only in such statements",
             ]
