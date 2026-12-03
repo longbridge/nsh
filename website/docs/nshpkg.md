@@ -1,21 +1,21 @@
 ---
 title: nshpkg
-description: "An nshpkg is your app's TSX, built into a package that installed apps download and run: ship TSX updates without a new app build, or load extra features into an app later. How to build, integrate, test and roll back, with examples such as a closed-source Pro edition."
+description: "An nshpkg is your app's TSX built into one file that an installed app can load: to replace the TSX it shipped with, or to add features beside it. What it carries and where it fits, with a closed-source Pro edition as an example."
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-An nshpkg (`.nshpkg`) is your app's TSX, built by `nsh publish` into a single file. An installed app downloads it
-and runs it: either instead of the TSX it shipped with, to update the app, or next to it, to add features the app
-did not ship with. Before running it, the app checks the package's signature against the keys it trusts.
+An nshpkg (`.nshpkg`) is your app's TSX, built by `nsh publish` into a single file. An installed app can load it in
+two ways:
 
-The most common use is **OTA updates**: ship a fix or a new screen to every installed copy, iOS and Android included,
-without a new app build or a store review.
+- **Instead of the TSX it shipped with.** The app now runs the package's screens and logic. This is how an app gets a
+  new version of its TSX without a new app build.
+- **Next to it.** The package adds pages, tools or menu items to the app it runs in.
 
-This page covers what goes into a package, how to develop for it, how to wire it into an app and a release, and then
-the other things the same mechanism delivers. [OTA updates](./ota-updates.md) is the full reference for each step.
+The package is signed, and the app checks the signature against keys it trusts before running it. Signing protects
+the package; it is not what the package is for.
 
 ## What a package carries
 
@@ -33,135 +33,30 @@ capabilities it declares. Everything else belongs to the installed app.
 Most day-to-day work is TSX, so most releases can be packages. Plan Rust and runtime changes into app builds, and keep
 the TSX that uses them in packages.
 
-On macOS, Windows and Linux the app can restart into a downloaded package at once. On iOS and Android the package runs
-from the next cold start. On the Web a deploy already updates the app, so there is nothing to do.
+## What you can do with it
 
-## Develop
+- **Update the app's TSX.** Ship a fix or a new screen to installed copies, iOS and Android included, without a new
+  app build. [OTA updates](./ota-updates.md) is the guide for building this on nshpkg.
+- **Add features after release.** A screen or tool ships when it is ready, not with the next app build.
+- **Beta and early access.** Users who opt in load a different package.
+- **Customer editions.** Extra pages for one company, delivered as its own package.
+- **Mini apps.** A host app runs other teams' packages, each limited by the
+  [capabilities](./sandbox-and-capabilities.md) it declares and signed under its own app id.
+- **A paid edition of an open-source app**, described below.
 
-A package is not a separate project. You write the app as usual, with `nsh dev` and its hot reload, and the same
-sources become either an app build (`nsh package`) or a package (`nsh publish`). A few habits keep packages safe:
+## Make a package
 
-- **Target the runtime in the field.** Each package records the lowest NSH runtime it needs (`minRuntime`), by default
-  the `nsh` that published it, and older apps are not offered it. Publish with the `nsh` version the installed apps were
-  built with, or pass `--min-runtime` when the TSX only uses what that runtime has
-  ([Which runtimes run a package](./signed-packages.md#which-runtimes-run-a-package)).
-- **Check before using new Rust.** When a screen needs Rust that only newer app builds have, check `shellInfo()`
-  (the installed app's version and build) and fall back or offer the app update.
-- **One build counter.** `build` in `nsh.json` counts both app builds and packages. A package runs only when its build
-  is higher than the installed app's, so raise it for every release of either ([Build numbers](./ota-updates.md#build-numbers)).
-- **Make the first frame cheap and safe.** A new package runs on trial: if its code fails to load, it is deleted and
-  the app goes back to what it ran before. Avoid top-level work that can throw.
-
-## Integrate
-
-### Keys
-
-Make the keys once and keep every `.secret` out of the repository ([Signing and verification](./signed-packages.md#keys-two-levels)):
-
-```sh
-nsh keygen keys/root      # the app trusts it; keep keys/root.secret offline
-nsh keygen keys/release   # signs the packages, in CI
-nsh keygen keys/update    # signs the manifest, in CI
-nsh certify --root keys/root.secret --key keys/release.pub --apps com.example.studio -o keys/release.cert
-```
-
-The app trusts only the root. A new release key or certificate therefore needs no app update.
-
-### nsh.json
-
-```json
-{
-  "id": "com.example.studio",
-  "version": "1.2.0",
-  "build": 12,
-  "updater": {
-    "github": "example/studio",
-    "publicKey": "<contents of keys/update.pub>",
-    "packages": { "roots": ["<contents of keys/root.pub>"] }
-  }
-}
-```
-
-`nsh package` writes this into the app, so only builds made with it take packages: ship one such build before the
-first OTA release. Add `"source": "runtime"` under `packages` when the code picks the feed's URL at run time, for
-example per server or per edition ([A feed chosen at run time](./ota-updates.md#a-feed-chosen-at-run-time)).
-
-### Check, download, restart
-
-Four functions of [`nsh/updater`](../modules/nsh-updater.md#ota-updates) do the work. Call this once the app has
-started:
-
-```tsx
-// src/updates.ts
-import { signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
-import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
-
-/** A package is downloaded and the app can restart into it (the desktops). */
-export const packageReady = signal(false);
-
-export async function checkForUpdates() {
-  try {
-    if (await checkForPackage()) {
-      await downloadPackage();
-      packageReady.set(canRestart); // iOS and Android: it runs from the next cold start
-    }
-  } catch (error) {
-    console.warn("update check failed:", error); // the next check tries again
-  }
-}
-
-export const restart = () => restartToPackage();
-```
-
-Show a small "A new version is ready" banner with a Restart button while `packageReady()` is true. A user who ignores
-it gets the package the next time they open the app. `runningPackage()` reports the package's version and build for an
-About screen or error reports. The updater runs one operation at a time, so retry a call that fails with "already in
-progress" a little later.
-
-### Publish
-
-Raise `version` and `build`, then publish the package and a signed manifest:
+You write the app as usual, with `nsh dev` and hot reload. The same sources become an app build with `nsh package`
+or a package with `nsh publish`:
 
 ```sh
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.studio-13.nshpkg
-nsh update-manifest --package dist/com.example.studio-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
-  --base-url "https://github.com/example/studio/releases/download/v1.2.1"
-gh release create v1.2.1 dist/com.example.studio-13.nshpkg dist/latest.json dist/latest.json.sig --notes-file CHANGES.md
 ```
 
-In practice this runs in CI on a tag; [From GitHub Actions](./ota-updates.md#from-github-actions) has a complete
-workflow. Add `--source-map file` to keep the source map out of the package and map error reports later with
-`nsh symbolicate`. On your own host, upload the package first and the manifest last.
+Keys, certificates and verification are covered in [Signing and verification](./signed-packages.md). How an app finds,
+downloads and switches to a package is covered in [OTA updates](./ota-updates.md).
 
-### Try it locally
-
-Package and install the app, change some TSX, raise `build`, publish to `next.nshpkg`, check it with
-`nsh verify next.nshpkg --root keys/root.pub`, and copy it into the app's `updates` directory. The next start runs it
-([Try it locally](./ota-updates.md#try-it-locally)).
-
-### What happens on the device
-
-A downloaded package is verified again at the next start and runs on trial. Once it has run 10 seconds past its first
-frame it becomes the current code; if it fails to load, it is deleted and the app starts what it ran before. An
-accepted build also raises the floor, so an older package cannot be made to run again. To pull a bad release, publish
-a newer build with the fix, and [revoke](./signed-packages.md#revoke-keys-and-packages) the bad one if needed.
-
-## Beyond fixes: delivering features
-
-A package is the whole app's TSX, not a patch beside it. Once OTA is in place, the same pipeline can deliver more than
-fixes:
-
-- **Features after release.** Ship a new screen or tool the week it is ready, instead of waiting for the next store
-  release.
-- **Beta and early access.** A settings switch points the runtime feed at a beta URL; only users who opt in get those
-  packages.
-- **Customer editions.** An enterprise build with extra pages for one company, published under its own feed.
-- **Mini apps.** A host app runs other teams' apps, each limited by its declared
-  [capabilities](./sandbox-and-capabilities.md) and signed under its own app id.
-- **A Pro edition of an open-source app**, described below.
-
-### Example: a Pro edition of an open-source app
+## Example: a Pro edition of an open-source app
 
 This is a real pattern, from a desktop tool with a free edition on GitHub and a paid Pro edition:
 
@@ -230,29 +125,9 @@ website; the app only signs in.
 > means your sources are not published and entitlements are decided on your server. Keep secrets and paid data
 > behind the server.
 
-**Feed and build numbers.** The app uses `"source": "runtime"` and looks for Pro at a URL derived from its own version
-(for example a prerelease `pro-v0.9.0`, which the free app's own update check ignores), so it always finds the Pro
-package built from the same sources. App releases take builds `version × 1000` (0.9.0 is 900000) and Pro packages of
-that version 900001 to 900999, so Pro fixes fit between app releases and the next app release starts above them.
-
-**Release order.** Publish the Pro package before the app release it belongs to. The app release can then ship it
-beside the program and install it at first start, through the same signature checks, so a new install opens on the
-Pro pages at once. Rust that Pro needs ships in the free app, written as general building blocks; the product logic
-stays in Pro's TSX.
-
-## Checklist
-
-- The installed app was built with `"packages": { "roots" }`, and `checkForUpdates()` runs after start.
-- Every `.secret` is in CI secrets or offline, never in a repository; `root.secret` stays offline.
-- Each release raises `build`, and packages target the runtime of the apps in the field.
-- `nsh verify --root keys/root.pub` passes before a package is uploaded.
-- Changes to Rust, the runtime or app metadata go out as app builds.
-- For a Pro edition: the free app builds and runs from the public repository alone, and access is decided on the server.
-
 ## See also
 
-- [OTA updates](./ota-updates.md): keys, releases from CI, the in-app flow, trial runs and rollback
-- [Signing and verification](./signed-packages.md): keys, certificates, verification and revocation for nshpkg
-- [App updates](./app-updates.md): updating the whole app
+- [OTA updates](./ota-updates.md): updating installed apps with nshpkg
+- [Signing and verification](./signed-packages.md): keys, certificates, verification and revocation
 - [Sandbox and capabilities](./sandbox-and-capabilities.md): what a package may do
 - [nshm](./nshm.md): the Rust that ships with the app

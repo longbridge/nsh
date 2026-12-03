@@ -1,17 +1,18 @@
 ---
 title: nshpkg
-description: "nshpkg 是把应用的 TSX 打成的包，已安装的应用下载后运行：不发新的应用构建就更新 TSX，或在发布后给应用加载新功能。怎样构建、集成、测试和回滚，以及开源应用闭源 Pro 版等例子。"
+description: "nshpkg 是把应用的 TSX 构建成的一个文件，已安装的应用可以加载它：替换随应用发布的 TSX，或在原有 TSX 旁边加上新功能。包里有什么、适合哪些场景，以及开源应用闭源 Pro 版的例子。"
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-nshpkg（`.nshpkg`）是 `nsh publish` 把应用的 TSX 构建成的一个文件。已安装的应用下载后运行它：可以替换随应用发布的 TSX，用来更新应用；也可以和原有 TSX 一起运行，给应用加上发布时没有的功能。运行前，应用会用自己信任的密钥校验它的签名。
+nshpkg（`.nshpkg`）是 `nsh publish` 把应用的 TSX 构建成的一个文件。已安装的应用可以用两种方式加载它：
 
-最常见的用途是 **OTA 更新**：不发新的应用构建、不等商店审核，就能把修复或新页面推到每一份已安装的应用上，iOS 和 Android 也一样。
+- **替换随应用发布的 TSX。** 应用改为运行包里的页面和逻辑。应用就是这样在不发新应用构建的情况下拿到新版 TSX。
+- **和原有 TSX 一起运行。** 包给所在的应用加上页面、工具或菜单项。
 
-本文先讲包里有什么、怎样为它开发、怎样接入应用和发布流程，再讲同一机制还能下发什么。每一步的完整说明见 [OTA 更新](./ota-updates.md)。
+包带有签名，应用运行前会用自己信任的密钥校验。签名用来保护包，不是包的用途。
 
 ## 包里有什么
 
@@ -27,110 +28,26 @@ nshpkg（`.nshpkg`）是 `nsh publish` 把应用的 TSX 构建成的一个文件
 
 日常开发大多改 TSX，所以大多数发布都可以走包。Rust 和运行时的改动排进应用构建，用到它们的 TSX 再通过包下发。
 
-在 macOS、Windows 和 Linux 上，应用下载完可以立即重启进入新包；在 iOS 和 Android 上，包从下次冷启动开始运行。Web 上部署本身就会更新应用，不需要包。
+## 能做什么
 
-## 开发
+- **更新应用的 TSX。** 不发新的应用构建，就把修复或新页面推到已安装的应用上，iOS 和 Android 也一样。基于 nshpkg 做更新见 [OTA 更新](./ota-updates.md)。
+- **发布后加功能。** 新页面或工具做好就能上线，不用等下一次应用构建。
+- **Beta 和抢先体验。** 选择加入的用户加载另一个包。
+- **客户定制版。** 给某家公司的额外页面，作为单独的包下发。
+- **小程序。** 宿主应用运行其他团队的包，每个包受自己声明的[能力](./sandbox-and-capabilities.md)限制，并用各自的应用 id 签名。
+- **开源应用的付费版**，见下文。
 
-包不是单独的项目。照常用 `nsh dev` 和热重载开发应用，同一份源码既能构建成应用（`nsh package`），也能发布成包（`nsh publish`）。几个习惯能让包更安全：
+## 构建一个包
 
-- **按线上应用的运行时发布。** 每个包都记录运行它所需的最低 NSH 运行时（`minRuntime`），默认是发布它的 `nsh` 版本，更旧的应用收不到它。用构建线上应用时的 `nsh` 版本发布；TSX 只用到那个运行时已有的能力时，也可以传 `--min-runtime`（[哪些运行时能运行包](./signed-packages.md#哪些运行时能运行包)）。
-- **用新的 Rust 前先检查。** 某个页面依赖只有新应用构建才有的 Rust 时，先看 `shellInfo()`（已安装应用的版本和构建号），不满足就降级或提示更新应用。
-- **只有一个构建号。** `nsh.json` 里的 `build` 同时给应用构建和包计数。包的 build 必须高于已安装应用的 build 才会运行，所以每次发布应用或包都要加一（[构建号](./ota-updates.md#构建号)）。
-- **首帧保持简单可靠。** 新包会先试运行：代码加载失败就被删除，应用回到之前运行的版本。避免在模块顶层做可能抛错的事。
-
-## 集成
-
-### 密钥
-
-密钥只需生成一次，所有 `.secret` 都不进仓库（[签名与校验](./signed-packages.md#密钥两个层级)）：
-
-```sh
-nsh keygen keys/root      # 应用信任它；keys/root.secret 离线保存
-nsh keygen keys/release   # 在 CI 里给包签名
-nsh keygen keys/update    # 在 CI 里给 manifest 签名
-nsh certify --root keys/root.secret --key keys/release.pub --apps com.example.studio -o keys/release.cert
-```
-
-应用只信任根密钥，所以更换发布密钥或证书不需要更新应用。
-
-### nsh.json
-
-```json
-{
-  "id": "com.example.studio",
-  "version": "1.2.0",
-  "build": 12,
-  "updater": {
-    "github": "example/studio",
-    "publicKey": "<contents of keys/update.pub>",
-    "packages": { "roots": ["<contents of keys/root.pub>"] }
-  }
-}
-```
-
-`nsh package` 会把这些写进应用，所以只有用这份配置构建的应用才能接收包：第一次 OTA 发布前，先发一版这样的应用。如果代码要在运行时决定更新源的 URL（比如按服务器或按版本），在 `packages` 下加 `"source": "runtime"`（[运行时指定的更新源](./ota-updates.md#运行时指定的更新源)）。
-
-### 检查、下载、重启
-
-[`nsh/updater`](../modules/nsh-updater.md#ota-updates) 的四个函数完成这些工作。应用启动后调用一次：
-
-```tsx
-// src/updates.ts
-import { signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
-import { checkForPackage, downloadPackage, restartToPackage } from "nsh/updater";
-
-/** A package is downloaded and the app can restart into it (the desktops). */
-export const packageReady = signal(false);
-
-export async function checkForUpdates() {
-  try {
-    if (await checkForPackage()) {
-      await downloadPackage();
-      packageReady.set(canRestart); // iOS and Android: it runs from the next cold start
-    }
-  } catch (error) {
-    console.warn("update check failed:", error); // the next check tries again
-  }
-}
-
-export const restart = () => restartToPackage();
-```
-
-`packageReady()` 为 true 时显示一条「新版本已就绪」的提示和重启按钮。用户不重启，下次打开应用时也会运行新包。`runningPackage()` 返回当前包的版本和构建号，可用于关于页面或错误报告。更新器同一时间只执行一个操作，遇到 "already in progress" 稍后重试即可。
-
-### 发布
-
-提高 `version` 和 `build`，然后发布包和签名的 manifest：
+照常开发应用，用 `nsh dev` 和热重载。同一份源码用 `nsh package` 构建成应用，用 `nsh publish` 构建成包：
 
 ```sh
 nsh publish --key keys/release.secret --cert keys/release.cert -o dist/com.example.studio-13.nshpkg
-nsh update-manifest --package dist/com.example.studio-13.nshpkg --notes CHANGES.md --key keys/update.secret -o dist \
-  --base-url "https://github.com/example/studio/releases/download/v1.2.1"
-gh release create v1.2.1 dist/com.example.studio-13.nshpkg dist/latest.json dist/latest.json.sig --notes-file CHANGES.md
 ```
 
-实际项目里这一步在 CI 中随 tag 运行，完整 workflow 见[从 GitHub Actions 发布](./ota-updates.md#从-github-actions-发布)。加上 `--source-map file` 可以把 source map 留在包外，之后用 `nsh symbolicate` 还原错误报告。用自己的服务器时，先上传包，最后上传 manifest。
+密钥、证书和校验见[签名与校验](./signed-packages.md)。应用怎样发现、下载并切换到新包，见 [OTA 更新](./ota-updates.md)。
 
-### 在本机试用
-
-打包并安装应用，改一点 TSX，提高 `build`，发布成 `next.nshpkg`，用 `nsh verify next.nshpkg --root keys/root.pub` 校验，再复制到应用的 `updates` 目录。下次启动就会运行它（[在本机试用](./ota-updates.md#在本机试用)）。
-
-### 设备上会发生什么
-
-下载的包在下次启动时再校验一次，然后试运行。首帧之后正常运行 10 秒就成为当前代码；加载失败就被删除，应用启动之前运行的版本。被接受的构建号还会抬高下限，旧包不能再被运行。要撤回有问题的版本，就发布一个修复后的新构建，必要时[吊销](./signed-packages.md#吊销密钥和包)有问题的包。
-
-## 不只是修复：下发功能
-
-包是整个应用的 TSX，而不是挂在旁边的补丁。OTA 接好之后，同一条流水线能下发的不只是修复：
-
-- **发布后的新功能。** 新页面或工具做好就推，不用等下一次商店发布。
-- **Beta 和抢先体验。** 设置里的开关把运行时更新源指向 Beta 地址，只有主动加入的用户收到这些包。
-- **客户定制版。** 给某家企业加几个页面，用单独的更新源发布。
-- **小程序。** 宿主应用运行其他团队的应用，每个应用受自己声明的[能力](./sandbox-and-capabilities.md)限制，并用自己的应用 id 签名。
-- **开源应用的 Pro 版**，见下文。
-
-### 案例：开源应用的 Pro 版
+## 案例：开源应用的 Pro 版
 
 这是一个真实做法，来自一个桌面工具：免费版在 GitHub 开源，另有付费 Pro 版。
 
@@ -189,23 +106,9 @@ export function PlannerTool() {
 > [!NOTE]
 > 包只签名，不加密。有心人可以解开它读到打包后的 JS。这里的闭源是指不公开源码，权益由服务器判定。密钥和付费数据都要留在服务器后面。
 
-**更新源和构建号。** 应用使用 `"source": "runtime"`，按自己的版本号拼出 Pro 的地址（例如 prerelease `pro-v0.9.0`，免费版自己的更新检查会忽略它），因此总能找到用同一份源码构建的 Pro 包。应用版本的 build 取 `version × 1000`（0.9.0 是 900000），该版本的 Pro 包取 900001 到 900999：Pro 修复能排在两次应用发布之间，下一个应用版本又高于它们。
-
-**发布顺序。** 先发布 Pro 包，再发布它对应的应用版本。应用版本可以把 Pro 包随程序一起分发，首次启动时经过同样的签名校验安装，新用户一打开就是 Pro 页面。Pro 需要的 Rust 随免费版发布，写成通用的基础能力；产品逻辑留在 Pro 的 TSX 里。
-
-## 检查清单
-
-- 已安装的应用用 `"packages": { "roots" }` 构建，启动后会调用 `checkForUpdates()`。
-- 所有 `.secret` 都放在 CI secrets 或离线保存，不进任何仓库；`root.secret` 始终离线。
-- 每次发布都提高 `build`，包按线上应用的运行时发布。
-- 上传前 `nsh verify --root keys/root.pub` 通过。
-- Rust、运行时或应用元数据的改动通过应用构建发布。
-- 做 Pro 版时：免费版只用公开仓库就能构建运行，访问权限由服务器决定。
-
 ## 另请参阅
 
-- [OTA 更新](./ota-updates.md)：密钥、CI 发布、应用内流程、试运行和回滚
-- [签名与校验](./signed-packages.md)：nshpkg 的密钥、证书、校验和吊销
-- [应用更新](./app-updates.md)：更新整个应用
+- [OTA 更新](./ota-updates.md)：用 nshpkg 更新已安装的应用
+- [签名与校验](./signed-packages.md)：密钥、证书、校验和吊销
 - [沙箱与能力](./sandbox-and-capabilities.md)：包能做什么
 - [nshm](./nshm.md)：随应用发布的 Rust
