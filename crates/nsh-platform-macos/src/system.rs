@@ -1147,7 +1147,7 @@ fn closed(alert: &NSAlert, response: NSModalResponse) {
 /// responder's view or, for a field's field editor, its nearest NSH
 /// ancestor (the input). `None` when the window or no view holds it.
 fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
-    let responder = window.firstResponder()?;
+    let responder = crate::popup::focus_window(window).firstResponder()?;
     let mut view = responder.downcast::<NSView>().ok()?;
     loop {
         if crate::view::NshView::from_ns(&view).is_some() {
@@ -1197,12 +1197,14 @@ fn restore_focus(surface: &Surface, before: &FocusBefore) {
                 crate::text_input::focus(&view);
                 return;
             }
-        } else if crate::input::is_key_stop(&view) && window.makeFirstResponder(Some(view.ns())) {
+        } else if crate::input::is_key_stop(&view)
+            && crate::popup::make_first_responder(&window, Some(view.ns()))
+        {
             return;
         }
     }
     if now.is_some_and(|v| !std::ptr::eq(&*v, root.ns())) {
-        window.makeFirstResponder(Some(root.ns()));
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 

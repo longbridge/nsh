@@ -26,11 +26,10 @@ use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorSelection, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, Shifts, slot_id},
+    geometry_handle::{LocalGeometry, attach_geometry},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
-    session::{
-        EditorSession, NodeViews, ViewGeometry, ViewRequest, parse_paste, paste_transaction,
-    },
+    session::{EditorSession, NodeViews, ViewRequest, parse_paste, paste_transaction},
     table::{TableGesture, TablePreview},
 };
 use crate::{
@@ -162,7 +161,7 @@ pub(crate) struct SelRects {
 
 /// The content's offset from the page (content less page) and the scroll
 /// offset it was noted at.
-type PageOffset = (Point<Points>, Points);
+pub(super) type PageOffset = (Point<Points>, Points);
 
 /// A press being dragged.
 #[derive(Debug, Clone)]
@@ -437,19 +436,21 @@ impl Rv {
                 notified.update(|n| *n += 1);
             }
         });
-        let geometry = self.session.attach_geometry(Arc::new(GeometryHandle {
-            thread: std::thread::current().id(),
-            geo: self.geo.clone(),
-            tree: self.tree.clone(),
-            state: self.st.clone(),
-            pointer: self.pointer.clone(),
-            scrolled: self.scrolled.clone(),
-        }));
+        let geometry = attach_geometry(
+            &self.session,
+            LocalGeometry {
+                geo: self.geo.clone(),
+                state: self.st.clone(),
+                tree: self.tree.clone(),
+                pointer: self.pointer.clone(),
+                scrolled: self.scrolled.clone(),
+            },
+        );
         let session = self.session.clone();
         cleanup(move || {
             session.unsubscribe(id);
             session.unsubscribe(hook);
-            session.unsubscribe(geometry);
+            drop(geometry);
             session.set_focused(false);
         });
         let rv = self.clone();
@@ -4174,113 +4175,9 @@ impl Wake {
     }
 }
 
-/// The view's geometry, answering the session's queries
-/// ([`ViewGeometry`]) in the content box's points. The geometry lives on
-/// the engine thread the view runs on; asked from any other, it answers
-/// nothing.
-struct GeometryHandle {
-    thread: std::thread::ThreadId,
-    geo: Rc<RefCell<Geometry>>,
-    tree: Rc<RefCell<Tree>>,
-    state: Rc<RefCell<EditorState>>,
-    pointer: Rc<Cell<Option<PageOffset>>>,
-    scrolled: Rc<Cell<Points>>,
-}
-
-// SAFETY: the `Rc`s are only touched on `thread`, the engine thread that
-// made them (every method checks it first); other threads only move the
-// handle and drop the session's `Arc` of it, and the view, which owns the
-// other references, unregisters it on that thread before it goes.
-unsafe impl Send for GeometryHandle {}
-// SAFETY: as for `Send`: shared access reads the `Rc`s on `thread` only.
-unsafe impl Sync for GeometryHandle {}
-
-impl GeometryHandle {
-    fn here(&self) -> bool {
-        std::thread::current().id() == self.thread
-    }
-
-    /// The content point less the page point now: the offset the pointer
-    /// last showed, moved by the scroll since.
-    fn page_shift(&self) -> Option<Point<Points>> {
-        let (shift, scroll) = self.pointer.get()?;
-        Some(Point::new(
-            shift.x,
-            shift.y + (self.scrolled.get() - scroll),
-        ))
-    }
-}
-
-impl ViewGeometry for GeometryHandle {
-    fn coords_at_pos(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        self.geo.borrow().caret_rect(pos, Affinity::Downstream)
-    }
-
-    fn pos_at_coords(&self, point: Point<Points>) -> Option<usize> {
-        if !self.here() {
-            return None;
-        }
-        match self.geo.borrow().hit(point)? {
-            Hit::Text(pos, _) | Hit::Node(pos) => Some(pos),
-        }
-    }
-
-    fn selection_rect(&self) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        let (from, to, node) = {
-            let state = self.state.borrow();
-            let sel = state.selection();
-            (sel.from(), sel.to(), sel.as_node().is_some())
-        };
-        // A node selection's box is its node's: a block atom has no text.
-        if node {
-            return self.node_rect(from);
-        }
-        let geo = self.geo.borrow();
-        if from == to {
-            return geo.caret_rect(from, Affinity::Downstream);
-        }
-        geo.range_rects(from, to)
-            .into_iter()
-            .reduce(|a, b| a.union(&b))
-    }
-
-    fn page_shift(&self) -> Option<Point<Points>> {
-        if !self.here() {
-            return None;
-        }
-        GeometryHandle::page_shift(self)
-    }
-
-    fn table_viewport(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        let id = self.tree.borrow().id_at(pos)?;
-        self.geo.borrow().table_viewport(id)
-    }
-
-    fn node_rect(&self, pos: usize) -> Option<Bounds<Points>> {
-        if !self.here() {
-            return None;
-        }
-        node_box(
-            &self.tree.borrow(),
-            &self.geo.borrow(),
-            &self.state.borrow(),
-            pos,
-        )
-    }
-}
-
 /// The box of the node at `pos` in the content box: a block's, else an
 /// inline leaf's (image, node view, mention) on its line.
-fn node_box(
+pub(super) fn node_box(
     tree: &Tree,
     geo: &Geometry,
     state: &EditorState,

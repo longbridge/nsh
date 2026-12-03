@@ -290,7 +290,7 @@ const open = async () => {
 | `nsh/i18n` | 应用的翻译（它的 `locales/` 文件或运行时加载的翻译）和它显示的语言：`t`、`setLocale`、`availableLocales`、`addTranslations`（[I18n](./i18n.md)、[参考](../modules/nsh-i18n.md)） |
 | `nsh/updater` | 打包后的应用自我更新：`checkForUpdate`、`downloadUpdate`、`installAndRestart`、`installOnQuit`（[参考](../modules/nsh-updater.md)） |
 
-[模块参考](../modules/index.md) 逐一介绍了它们。导入 NSH 没有的模块（`nsh/foo`）会导致构建错误。代码用到、但模块没有导出的名字（`import { Buton } from "nsh/base"`）同样是构建错误：错误指向这条导入，并给出最接近的导出名（``did you mean `Button`?``）。只当作类型用的名字由 `nsh check` 检查。
+[模块参考](../modules/index.md) 逐一介绍了它们。导入 NSH 没有的模块（`nsh/foo`）会导致构建错误。代码用到或重新导出、但模块没有导出的名字（`import { Buton } from "nsh/base"`、`export { Buton } from "nsh/base"`）同样是构建错误：错误指向这个名字，并给出最接近的导出名（``did you mean `Button`?``）。只当作类型用的名字由 `nsh check` 检查；重新导出类型要写 `export type`。
 
 ### npm 包
 
