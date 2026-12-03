@@ -860,6 +860,35 @@ where
             inputs.known_dimensions_are_definite.width = true;
         }
     }
+    // A column whose width comes from its content measures its items'
+    // heights in the space it was offered. When an item that cannot narrow
+    // (a wide table, a scroll of code) makes it wider than that space, its
+    // other items are laid out at the wider width, where text wraps to fewer
+    // lines, but the column kept the heights measured in the narrower space
+    // and leaves a gap below them (#4182). As in CSS, the items are laid out
+    // again at the column's final width. Its parent asks for that width
+    // too, so the answer comes from the cache.
+    if vertical
+        && inputs.axis != RequestedAxis::Horizontal
+        && inputs.known_dimensions.width.is_none()
+        && let AvailableSpace::Definite(space) = inputs.available_space.width
+    {
+        let width = view
+            .compute_child_layout(
+                node,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    axis: RequestedAxis::Horizontal,
+                    ..inputs
+                },
+                None,
+            )
+            .size
+            .width;
+        if width > space {
+            inputs.known_dimensions.width = Some(width);
+        }
+    }
     compute_flexbox_layout(view, node, inputs)
 }
 
