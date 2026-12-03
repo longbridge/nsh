@@ -583,9 +583,16 @@ impl IRawElementProviderFragment_Impl for Root_Impl {
             _ => return none(),
         };
         let kids = super::element_children(&root, true);
+        // The dev host's update prompt comes after the app's elements.
+        let prompt = prompt_fragment(self.key, self.window);
+        if direction == NavigateDirection_LastChild
+            && let Some(prompt) = prompt
+        {
+            return Ok(prompt);
+        }
         match pick(&kids) {
             Some(v) => Ok(element(self.key, v)),
-            None => none(),
+            None => prompt.map_or_else(none, Ok),
         }
     }
 
@@ -625,6 +632,9 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
         };
         // SAFETY: a point to convert.
         let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+        if let Some(prompt) = prompt_at(self.key, self.window, p) {
+            return Ok(prompt);
+        }
         let scale = scale_in(&surface, self.window, hwnd).max(0.01);
         let (px, py) = (p.x as f32 / scale, p.y as f32 / scale);
         let found =
@@ -637,6 +647,9 @@ impl IRawElementProviderFragmentRoot_Impl for Root_Impl {
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
         let (surface, _, _) = self.window()?;
+        if let Some(prompt) = prompt_focus(self.key, self.window) {
+            return Ok(prompt);
+        }
         // Each window keeps its own keyboard focus; a field's is shared.
         let focused =
             crate::keyboard::focused_in(&surface, self.window).or_else(|| super::focused(&surface));
@@ -906,6 +919,7 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
             NavigateDirection_FirstChild => super::element_children(view, false).first().cloned(),
             NavigateDirection_LastChild => super::element_children(view, false).last().cloned(),
             NavigateDirection_NextSibling | NavigateDirection_PreviousSibling => {
+                let top = super::parent_element(view).is_none();
                 let siblings = match super::parent_element(view) {
                     Some(p) => super::element_children(&p, false),
                     None => match window(&t.surface, window_of(&t.surface, view)) {
@@ -913,6 +927,15 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
                         None => Vec::new(),
                     },
                 };
+                // The dev host's update prompt follows the last top
+                // element.
+                if top
+                    && direction == NavigateDirection_NextSibling
+                    && siblings.last() == Some(view)
+                    && let Some(prompt) = prompt_fragment(self.key, window_of(&t.surface, view))
+                {
+                    return Ok(prompt);
+                }
                 siblings.iter().position(|v| v == view).and_then(|i| {
                     if direction == NavigateDirection_NextSibling {
                         siblings.get(i + 1).cloned()
@@ -1251,6 +1274,229 @@ fn view_size(viewport: f32, extent: f32) -> f64 {
         100.0
     } else {
         (viewport / extent * 100.0).min(100.0) as f64
+    }
+}
+
+// --- The dev host's update prompt -------------------------------------------
+
+/// The update prompt of window `window`, when the dev host shows one there.
+#[cfg(feature = "dev")]
+fn prompt_fragment(key: u64, window: NodeId) -> Option<IRawElementProviderFragment> {
+    crate::dev::prompt_element(key)
+        .filter(|p| p.window == window)
+        .map(|_| Prompt { key }.into())
+}
+
+/// The update prompt, when it is at `p` (client pixels) in window `window`.
+#[cfg(feature = "dev")]
+fn prompt_at(key: u64, window: NodeId, p: POINT) -> Option<IRawElementProviderFragment> {
+    let e = crate::dev::prompt_element(key).filter(|e| e.window == window)?;
+    let r = e.rect?;
+    (p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)
+        .then(|| Prompt { key }.into())
+}
+
+/// The update prompt, when it has the keyboard focus in window `window`.
+#[cfg(feature = "dev")]
+fn prompt_focus(key: u64, window: NodeId) -> Option<IRawElementProviderFragment> {
+    crate::dev::prompt_element(key)
+        .filter(|e| e.window == window && e.focused)
+        .map(|_| Prompt { key }.into())
+}
+
+#[cfg(not(feature = "dev"))]
+fn prompt_fragment(_key: u64, _window: NodeId) -> Option<IRawElementProviderFragment> {
+    None
+}
+
+#[cfg(not(feature = "dev"))]
+fn prompt_at(_key: u64, _window: NodeId, _p: POINT) -> Option<IRawElementProviderFragment> {
+    None
+}
+
+#[cfg(not(feature = "dev"))]
+fn prompt_focus(_key: u64, _window: NodeId) -> Option<IRawElementProviderFragment> {
+    None
+}
+
+/// The update prompt showed: the window's tree changed, and assistive
+/// technologies say what it offers.
+#[cfg(feature = "dev")]
+pub(super) fn prompt_shown(surface: &Rc<Surface>) {
+    structure_changed(surface);
+    let p: IRawElementProviderSimple = Prompt { key: surface.key() }.into();
+    let text = format!(
+        "{}. Press {} or F6.",
+        crate::dev::PROMPT_NAME,
+        crate::dev::PROMPT_KEYS
+    );
+    // SAFETY: the strings live through the call.
+    let _ = unsafe {
+        UiaRaiseNotificationEvent(
+            &p,
+            NotificationKind_ActionCompleted,
+            NotificationProcessing_ImportantMostRecent,
+            &BSTR::from(text),
+            &BSTR::from("nsh.dev.update"),
+        )
+    };
+}
+
+/// The update prompt took the keyboard focus.
+#[cfg(feature = "dev")]
+pub(super) fn prompt_focused(surface: &Rc<Surface>) {
+    let p: IRawElementProviderSimple = Prompt { key: surface.key() }.into();
+    // SAFETY: plain call.
+    let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId) };
+}
+
+/// The dev host's update prompt: a button after the app's elements, in the
+/// window it shows in. It holds only the surface's key: each call asks the
+/// dev host again, and a prompt that went away is not available.
+#[cfg(feature = "dev")]
+#[implement(
+    IRawElementProviderSimple,
+    IRawElementProviderFragment,
+    IInvokeProvider
+)]
+struct Prompt {
+    key: u64,
+}
+
+#[cfg(feature = "dev")]
+impl Prompt_Impl {
+    fn shown(&self) -> Result<(Rc<Surface>, crate::dev::PromptElement)> {
+        let surface = surface_of(self.key)?;
+        let e = crate::dev::prompt_element(self.key).ok_or_else(not_available)?;
+        Ok((surface, e))
+    }
+}
+
+#[cfg(feature = "dev")]
+impl IRawElementProviderSimple_Impl for Prompt_Impl {
+    fn ProviderOptions(&self) -> Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading)
+    }
+
+    fn GetPatternProvider(&self, pattern: UIA_PATTERN_ID) -> Result<IUnknown> {
+        self.shown()?;
+        if pattern == UIA_InvokePatternId {
+            let p: IInvokeProvider = Prompt { key: self.key }.into();
+            return Ok(p.into());
+        }
+        none()
+    }
+
+    fn GetPropertyValue(&self, property: UIA_PROPERTY_ID) -> Result<VARIANT> {
+        let (_, e) = self.shown()?;
+        Ok(match property {
+            UIA_ControlTypePropertyId => Var::i32(UIA_ButtonControlTypeId.0),
+            UIA_NamePropertyId => Var::str(crate::dev::PROMPT_NAME),
+            UIA_AcceleratorKeyPropertyId => Var::str(crate::dev::PROMPT_KEYS),
+            UIA_AutomationIdPropertyId => Var::str("nsh.dev.reload"),
+            UIA_IsEnabledPropertyId
+            | UIA_IsKeyboardFocusablePropertyId
+            | UIA_IsControlElementPropertyId
+            | UIA_IsContentElementPropertyId => Var::bool(true),
+            UIA_HasKeyboardFocusPropertyId => Var::bool(e.focused),
+            UIA_IsOffscreenPropertyId => Var::bool(e.rect.is_none()),
+            UIA_FrameworkIdPropertyId | UIA_ProviderDescriptionPropertyId => Var::str("nsh"),
+            _ => Var::empty(),
+        }
+        .into_raw())
+    }
+
+    fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
+        none()
+    }
+}
+
+#[cfg(feature = "dev")]
+impl IRawElementProviderFragment_Impl for Prompt_Impl {
+    fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
+        let (surface, e) = self.shown()?;
+        match direction {
+            NavigateDirection_Parent => Ok(Root {
+                key: self.key,
+                window: e.window,
+            }
+            .into()),
+            NavigateDirection_PreviousSibling => {
+                let Some((root, _)) = window(&surface, e.window) else {
+                    return none();
+                };
+                match super::element_children(&root, true).last() {
+                    Some(v) => Ok(element(self.key, v)),
+                    None => none(),
+                }
+            }
+            _ => none(),
+        }
+    }
+
+    fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
+        // Three parts: no view's id (two parts) is the same.
+        let id = [UiaAppendRuntimeId as i32, -1, 1];
+        // SAFETY: a new array of VT_I4 elements, filled in place and
+        // handed over to the caller.
+        unsafe {
+            let array = SafeArrayCreateVector(VT_I4, 0, id.len() as u32);
+            if array.is_null() {
+                return Err(Error::from_hresult(
+                    windows::Win32::Foundation::E_OUTOFMEMORY,
+                ));
+            }
+            for (i, v) in id.iter().enumerate() {
+                let index = i as i32;
+                SafeArrayPutElement(array, &index, (v as *const i32).cast())?;
+            }
+            Ok(array)
+        }
+    }
+
+    fn BoundingRectangle(&self) -> Result<UiaRect> {
+        let (surface, e) = self.shown()?;
+        let (Some(r), Some((_, hwnd))) = (e.rect, window(&surface, e.window)) else {
+            return Ok(UiaRect::default());
+        };
+        let (ox, oy) = client_origin(hwnd);
+        Ok(UiaRect {
+            left: ox + r.left as f64,
+            top: oy + r.top as f64,
+            width: (r.right - r.left) as f64,
+            height: (r.bottom - r.top) as f64,
+        })
+    }
+
+    fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
+        Ok(std::ptr::null_mut())
+    }
+
+    fn SetFocus(&self) -> Result<()> {
+        self.shown()?;
+        crate::dev::focus_prompt(self.key);
+        Ok(())
+    }
+
+    fn FragmentRoot(&self) -> Result<IRawElementProviderFragmentRoot> {
+        let (_, e) = self.shown()?;
+        Ok(Root {
+            key: self.key,
+            window: e.window,
+        }
+        .into())
+    }
+}
+
+#[cfg(feature = "dev")]
+impl IInvokeProvider_Impl for Prompt_Impl {
+    fn Invoke(&self) -> Result<()> {
+        self.shown()?;
+        let p: IRawElementProviderSimple = Prompt { key: self.key }.into();
+        // SAFETY: plain call.
+        let _ = unsafe { UiaRaiseAutomationEvent(&p, UIA_Invoke_InvokedEventId) };
+        crate::dev::invoke_prompt(self.key);
+        Ok(())
     }
 }
 

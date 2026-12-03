@@ -111,9 +111,16 @@ const ENGINE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// How often the performance monitor is read for `perfStats()` while it
 /// measures.
 const PERF_STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the performance monitor reads what the app holds (a walk of
+/// the JS heap) when no idle collection read it: an app that only changes
+/// what its nodes show collects nothing.
+const PERF_MEMORY_INTERVAL: Duration = IDLE_GC_LONGEST;
 /// Minimum time between idle cycle collections. QuickJS frees acyclic
 /// garbage immediately; only cycles (such as detached node subtrees, whose
-/// parent/child links reference each other) wait for the collector.
+/// parent/child links reference each other) wait for the collector. The
+/// engine collects only after commits that made or detached nodes
+/// ([`State::nodes_changed_since_gc`]): other garbage holds no native view
+/// and is left to QuickJS's own collections, which run as the heap grows.
 const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the engine has had nothing to do (no message, no timer due)
@@ -1289,9 +1296,10 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub support_dir: Option<std::path::PathBuf>,
     /// The app's own data directory, used as it is (no app id appended):
-    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`
-    /// and the `${dataDir}` of its file grants. The desktop runners set it
-    /// from `nsh.json` `"dataDir"`. `None`: `<support_dir>/<app id>`.
+    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`,
+    /// the `${dataDir}` of its file grants, and [`nsh_core::data_dir`]. The
+    /// desktop runners set it from `nsh.json` `"dataDir"`.
+    /// `None`: `<support_dir>/<app id>`.
     pub data_dir: Option<std::path::PathBuf>,
     /// Where the app's caches are kept and how much each keeps: the engine
     /// opens them in `<root>/<app id>/<kind>` ([`Engine::image_cache`]).
@@ -1509,6 +1517,20 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
             .as_ref()
             .map(|root| root.join(app_dir_name(config.app.app_id())))
     })
+}
+
+/// The context for Rust code, with the app's native directories resolved
+/// before the first synchronous module call or component runs.
+fn app_context(config: &EngineConfig) -> EngineContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut dirs = nsh_core::element::AppDirs::default();
+        dirs.data_dir = data_dir(config);
+        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        config.context.clone().with(dirs)
+    }
+    #[cfg(target_arch = "wasm32")]
+    config.context.clone()
 }
 
 /// The storage of the app `config` runs: [`EngineConfig::storage`], or a
@@ -2159,7 +2181,7 @@ const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
-    config: EngineConfig,
+    mut config: EngineConfig,
     make_text_engine: F,
     sink: S,
     messages: (Sender<Message>, Receiver<Message>),
@@ -2169,6 +2191,7 @@ fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
 ) {
     let (tx, rx) = messages;
     raise_thread_priority();
+    config.context = app_context(&config);
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
@@ -2281,7 +2304,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// starts, as [`Engine::start_with`]'s does: the link that launched the
     /// app is there before its code runs.
     pub fn start_with<S: MountSink>(
-        config: EngineConfig,
+        mut config: EngineConfig,
         text_engine: M,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -2295,6 +2318,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             downloads: downloads.clone(),
         };
         setup(&control);
+        config.context = app_context(&config);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
         let mut driver = with_autorelease_pool(|| {
@@ -2492,6 +2516,9 @@ struct Driver<M: TextEngine + 'static> {
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
     last_gc: Instant,
+    /// When the performance monitor last read what the app holds
+    /// ([`PERF_MEMORY_INTERVAL`]).
+    last_memory: Instant,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
@@ -2737,7 +2764,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             perf: None,
             perf_stats_at: None,
             perf_commit: perf::CommitTiming::default(),
-            committed_since_gc: false,
+            nodes_changed_since_gc: false,
             hot: Vec::new(),
             scroll_events: FxHashMap::default(),
             touch_move: None,
@@ -2786,6 +2813,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             assets: config.assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
+            last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
             posts: posts.clone(),
@@ -2925,7 +2953,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
         let gc_deadline =
-            (self.script.is_some() && self.state.committed_since_gc).then(|| self.next_gc());
+            (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
         let due = if self.clock.is_manual() {
             None
         } else {
@@ -2938,7 +2966,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// Reads the performance monitor for `perfStats()` when a reading is
-    /// due, once a second while it measures.
+    /// due, once a second while it measures, and what the app holds when
+    /// no idle collection read it for [`PERF_MEMORY_INTERVAL`].
     fn read_perf_stats(&mut self) {
         let Some(at) = self.state.perf_stats_at else {
             return;
@@ -2948,6 +2977,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             return;
         }
         self.state.perf_stats_at = Some(now + PERF_STATS_INTERVAL);
+        if now >= self.last_memory + PERF_MEMORY_INTERVAL {
+            self.read_memory();
+        }
         let Some(stats) = self.state.perf.as_ref().map(|m| m.snapshot().stats()) else {
             return;
         };
@@ -3031,7 +3063,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A timer that keeps scheduling itself at once (`setTimeout(f,
             // 0)` in `f`) would hold the clock at one time for good.
             let frame = (frames && self.state.frame_requested).then(|| self.next_frame());
-            let next = [self.due(), self.clock.next_alarm(), frame]
+            // What the last round queued (a task an answer of its commit
+            // woke) runs at the time it came, before the clock moves on:
+            // what it schedules counts from there.
+            let queued = (round > 0 && !rx.is_empty()).then(|| self.clock.now());
+            let next = [self.due(), self.clock.next_alarm(), frame, queued]
                 .into_iter()
                 .flatten()
                 .min()
@@ -3283,41 +3319,49 @@ impl<M: TextEngine + 'static> Driver<M> {
         (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
     }
 
-    /// Collects cycles when the engine has been idle long enough, so
-    /// released nodes free their views.
+    /// Collects cycles when the engine has been idle long enough after
+    /// nodes were made or detached, so released nodes free their views.
     fn collect_if_idle(&mut self) {
-        if let Some(script) = &self.script
-            && self.state.committed_since_gc
-            && Instant::now() >= self.next_gc()
-        {
-            let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
-            script.collect_garbage();
-            if let Some(start) = start {
-                let pause = start.elapsed();
-                if self.state.trace {
-                    log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
-                }
-                if let Some(monitor) = &self.state.perf {
-                    monitor.record_gc(pause);
-                }
-            }
-            // What the app holds, for the performance monitor: read here,
-            // when the heap was just walked and nothing waits.
-            if let Some(monitor) = &self.state.perf {
-                let (js_heap, js_objects) = script.heap_usage();
-                monitor.set_memory(perf::MemorySample {
-                    js_heap,
-                    js_objects,
-                    nodes: self.state.core.node_count() as u64,
-                    node_ids: self.state.core.node_id_room() as u64,
-                });
-            }
-            self.last_gc = Instant::now();
-            self.state.committed_since_gc = false;
-            let batch = self.state.commit(Some(script));
-            self.state.submit_mount(&*self.sink, batch);
-            self.state.run_on_main_thread(&*self.sink);
+        let Some(script) = &self.script else {
+            return;
+        };
+        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+            return;
         }
+        let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
+        script.collect_garbage();
+        if let Some(start) = start {
+            let pause = start.elapsed();
+            if self.state.trace {
+                log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
+            }
+            if let Some(monitor) = &self.state.perf {
+                monitor.record_gc(pause);
+            }
+        }
+        // Read here, when the heap was just walked and nothing waits.
+        self.read_memory();
+        self.last_gc = Instant::now();
+        self.state.nodes_changed_since_gc = false;
+        let batch = self.state.commit(self.script.as_ref());
+        self.state.submit_mount(&*self.sink, batch);
+        self.state.run_on_main_thread(&*self.sink);
+    }
+
+    /// What the app holds, for the performance monitor (a walk of the JS
+    /// heap); nothing without one.
+    fn read_memory(&mut self) {
+        let (Some(script), Some(monitor)) = (&self.script, &self.state.perf) else {
+            return;
+        };
+        let (js_heap, js_objects) = script.heap_usage();
+        monitor.set_memory(perf::MemorySample {
+            js_heap,
+            js_objects,
+            nodes: self.state.core.node_count() as u64,
+            node_ids: self.state.core.node_id_room() as u64,
+        });
+        self.last_memory = Instant::now();
     }
 
     fn check_stopped(&mut self) {
@@ -3383,7 +3427,10 @@ struct State<M: TextEngine> {
     /// The core's share of the wake-up being measured (`layout`, `ops`,
     /// `items`; `js` is the rest of the wake-up).
     perf_commit: perf::CommitTiming,
-    committed_since_gc: bool,
+    /// Whether a commit since the last idle collection made or detached
+    /// nodes ([`changes_nodes`]): only then can JS hold node cycles that
+    /// wait for the collector to free their views.
+    nodes_changed_since_gc: bool,
     /// The embedding app's channel: its URL handler sees the app's URLs
     /// first.
     host: HostChannel,
@@ -4138,6 +4185,7 @@ impl<M: TextEngine> State<M> {
             // for Rust classes.
             let mut ops = self.ops.drain(..);
             while let Some(op) = ops.next() {
+                self.nodes_changed_since_gc |= changes_nodes(&op);
                 match self.core.apply(op) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
@@ -4220,7 +4268,6 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
-        self.committed_since_gc |= op_count > 0;
         if self.perf.is_some() && (op_count > 0 || merged.is_some()) {
             let c = &mut self.perf_commit;
             c.layout += start.elapsed().saturating_sub(js);
@@ -4677,7 +4724,12 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::ReleaseStates(id, states, hold) => {
             state.core.release_states_after(id, states, hold);
         }
-        Message::Modality(modality) => state.core.set_input_modality(modality),
+        Message::Modality(modality) => {
+            state.core.set_input_modality(modality);
+            if let Some(script) = script {
+                script.set_input_modality(modality);
+            }
+        }
         Message::FontsChanged => state.core.fonts_changed(),
         Message::Remount => state.core.remount(),
         Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {
@@ -4861,6 +4913,17 @@ fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::Nod
 /// The most ops an emptied op buffer keeps room for.
 const RETAINED_OPS: usize = 16 * 1024;
 
+/// Whether `op` may leave JS node objects that only the cycle collector
+/// frees: a node made (perhaps never inserted) or detached. `Insert` moves
+/// a node that stays reachable, a `Placeholder` follows its own `Create`,
+/// and the rest change what live nodes show.
+fn changes_nodes(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Create { .. } | Op::CreateText { .. } | Op::Remove { .. }
+    )
+}
+
 /// Gives back what a large commit (a screen made at once, a long list
 /// bound) grew the emptied op buffer to: it and the runtime's take turns
 /// ([`Script::take_ops`] swaps them), and each would otherwise hold the
@@ -4932,6 +4995,36 @@ mod tests {
         );
         config.support_dir = None;
         assert_eq!(super::data_dir(&config), None);
+    }
+
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[test]
+    fn android_apps_get_separate_directories_under_the_hosts_roots() {
+        use std::path::Path;
+
+        use nsh_core::element::AppDirs;
+
+        let files = Path::new("host/files");
+        let cache = Path::new("host/cache");
+        // The old Android host supplied these shared paths in the context.
+        let mut host_dirs = AppDirs::default();
+        host_dirs.data_dir = Some(files.to_owned());
+        host_dirs.cache_dir = Some(cache.to_owned());
+        let host_context = super::EngineContext::default().with(host_dirs);
+
+        for id in ["com.example.orders", "com.example.notes"] {
+            let mut config = super::EngineConfig::new(
+                super::Bundle::source(String::new()).with_app_id(Some(id)),
+            );
+            config.support_dir = Some(files.join("nsh"));
+            config.cache = super::CacheOptions::at(super::CacheLocation::Dir(cache.join("nsh")));
+            config.context = host_context.clone();
+            let context = super::app_context(&config);
+            let _entered = context.enter();
+
+            assert_eq!(nsh_core::data_dir(), Some(files.join("nsh").join(id)));
+            assert_eq!(nsh_core::cache_dir(), Some(cache.join("nsh").join(id)));
+        }
     }
 
     #[test]

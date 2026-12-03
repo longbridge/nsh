@@ -24,6 +24,7 @@ use std::{
 
 use nsh_base::{
     ContextMenuEvents, MenuButtonItem, MenuEvent, context_menu, dialog, input, menu, menu_item,
+    submenu,
 };
 use nsh_core::{
     Checked, Command, MountItem, NodeId, Size,
@@ -600,6 +601,67 @@ fn up_on_the_trigger_focuses_the_last_item() {
     app.app.wait_for("text:chose:Quit").unwrap();
 }
 
+/// A Share menu whose one item is a submenu, Mail, with one item. The text
+/// says the item chosen last.
+#[component]
+fn ShareMenu() -> impl IntoElement {
+    let chose = signal("none");
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("share")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("Share")),
+                )
+                .child(
+                    submenu().trigger(text("Mail")).child(
+                        menu_item()
+                            .accessibility_label("To a contact")
+                            .on_select(move || chose.set("contact"))
+                            .child(text("To a contact")),
+                    ),
+                ),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+}
+
+/// With no plain item among them, a submenu's trigger takes the focus an
+/// opening from the keyboard asks for, once it is laid out: the menu's
+/// items are made after the opening, when nothing is there to focus yet.
+/// On a desktop and in a terminal, which draws the trigger as a row of its
+/// own.
+#[test]
+fn opening_from_the_keyboard_focuses_a_submenu_trigger_as_an_item() {
+    for idiom in [Idiom::Desktop, Idiom::Terminal] {
+        for key in ["enter", "space", "down", "up"] {
+            let mut config = EngineConfig {
+                viewport: Size::new(px(390.0), px(844.0)),
+                ..EngineConfig::new(nsh_testing::windowed_root::<ShareMenu>())
+            };
+            config.environment.os = Os::Linux;
+            config.environment.idiom = idiom;
+            let mut app = Headless::start(config).expect("the engine starts");
+            app.first_render().unwrap();
+            app.press_key("tab").unwrap();
+            app.press_key(key).unwrap();
+            app.wait_for("Mail").unwrap();
+            // Right opens the submenu of the trigger with the focus, at its
+            // item.
+            app.press_key("right").unwrap();
+            app.wait_for("To a contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+            app.press_key("space").unwrap();
+            app.wait_for("text:chose:contact")
+                .unwrap_or_else(|e| panic!("{idiom:?} {key}: {e}"));
+        }
+    }
+}
+
 #[test]
 fn escape_and_a_choice_give_the_focus_back_to_the_trigger() {
     let mut app = start_with(nsh_testing::windowed_root::<FileMenu>());
@@ -994,6 +1056,66 @@ fn the_pointer_leaving_the_items_leaves_none_for_the_keys() {
     app.app.wait_for("Open").unwrap();
     app.app.hover("label:Save").unwrap();
     app.app.hover("id:file").unwrap();
+    app.app.press_key("down").unwrap();
+    app.app.press_key("space").unwrap();
+    app.app.wait_for("text:chose:Open").unwrap();
+}
+
+/// A menu whose middle item, Refresh, keeps it open and makes itself
+/// again when chosen: Open, Refresh, Quit. The texts say the item chosen
+/// last and how often Refresh was made.
+#[component]
+fn RefreshMenu() -> impl IntoElement {
+    let (chose, made) = (signal("none"), signal(0u32));
+    let item = move |label: &'static str| {
+        menu_item()
+            .accessibility_label(label)
+            .on_select(move || chose.set(label))
+            .child(text(label))
+    };
+    view()
+        .pt(px(100.0))
+        .pl(px(40.0))
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(80.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(item("Open"))
+                .child(dynamic(move || {
+                    made.get();
+                    vec![
+                        menu_item()
+                            .accessibility_label("Refresh")
+                            .close_on_select(false)
+                            .on_select(move || made.update(|n| *n += 1))
+                            .child(text("Refresh"))
+                            .into_element(),
+                    ]
+                }))
+                .child(item("Quit")),
+        )
+        .child(text(move || format!("chose:{}", chose.get())))
+        .child(text(move || format!("made:{}", made.get())))
+}
+
+#[test]
+fn an_item_made_again_under_a_still_pointer_leaves_the_keys_a_start() {
+    // The pointer on Refresh, which is made again when chosen: the item
+    // the pointer moved over is gone and the pointer has not moved, so
+    // Down starts from none and goes to the first enabled item, not
+    // nowhere.
+    let mut app = start_with(nsh_testing::windowed_root::<RefreshMenu>());
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("Open").unwrap();
+    app.app.hover("label:Refresh").unwrap();
+    app.app.press("label:Refresh").unwrap();
+    app.app.wait_for("text:made:1").unwrap();
+    assert!(app.app.shows("Refresh"), "still open");
     app.app.press_key("down").unwrap();
     app.app.press_key("space").unwrap();
     app.app.wait_for("text:chose:Open").unwrap();

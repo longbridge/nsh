@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -18,13 +18,14 @@ use nsh_core::{
     platform::Os,
     prelude::*,
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
     RichEditorSelection, RichEditorUnreadFile,
-    geometry::{DOC, Geometry, Hit, slot_id},
+    geometry::{DOC, Geometry, Hit, Shifts, slot_id},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
     session::{
@@ -41,8 +42,9 @@ use crate::{
         js::{RichClipboardContent, SliceJson, paste_hooks},
         model::{Fragment, Mark, Node, SchemaSpec, Slice, utf16_len, utf16_slice},
         state::{
-            Affinity, ClickEvent, Decoration, EditorState, EditorStateConfig, GapCursor, KeyEvent,
-            NodeSelection, Plugin, Selection, TextSelection, Transaction, TransactionOrigin,
+            Affinity, ClickEvent, Decoration, DecorationSet, EditorState, EditorStateConfig,
+            GapCursor, KeyEvent, NodeSelection, Plugin, Selection, TextSelection, Transaction,
+            TransactionOrigin,
         },
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
@@ -92,9 +94,15 @@ impl PartialEq for BlockItem {
 /// The blocks' ids, positions and tables.
 #[derive(Default)]
 pub(crate) struct Tree {
-    pub(crate) children: HashMap<u64, Vec<BlockItem>>,
-    pub(crate) positions: rustc_hash::FxHashMap<u64, usize>,
-    pub(crate) by_pos: rustc_hash::FxHashMap<usize, u64>,
+    pub(crate) children: FxHashMap<u64, Vec<BlockItem>>,
+    /// Each block's position and the [`Shifts::epoch`] it was written at:
+    /// read through [`Tree::pos`].
+    pub(crate) positions: rustc_hash::FxHashMap<u64, (usize, u32)>,
+    /// The shifts edits made to the positions after them (as
+    /// [`Geometry::shifts`], kept in step).
+    pub(crate) shifts: Shifts,
+    /// The blocks by position, in document order.
+    pub(crate) by_pos: Vec<(usize, u64)>,
     pub(crate) tables: Vec<(u64, Node)>,
     /// The tables in each box around a table (the blocks and node views'
     /// slots it is in, and the document's box, [`DOC`]): what a move of
@@ -103,15 +111,36 @@ pub(crate) struct Tree {
     /// The boxes the walk is in, outermost first.
     path: Vec<u64>,
     next: u64,
+    /// The blocks the walks have visited: what an edit costs.
+    pub(crate) walked: usize,
+    /// The size of the document's content the tree is of.
+    doc_size: usize,
 }
 
 impl Tree {
     pub(crate) fn pos(&self, id: u64) -> Option<usize> {
-        self.positions.get(&id).copied()
+        self.positions
+            .get(&id)
+            .map(|&(pos, epoch)| self.shifts.at(pos, epoch))
+    }
+
+    /// Applies the pending shifts to every position.
+    pub(crate) fn flush_shifts(&mut self) {
+        if self.shifts.len() == 0 {
+            return;
+        }
+        let shifts = std::mem::take(&mut self.shifts);
+        for (pos, epoch) in self.positions.values_mut() {
+            *pos = shifts.at(*pos, *epoch);
+            *epoch = 0;
+        }
     }
 
     pub(crate) fn id_at(&self, pos: usize) -> Option<u64> {
-        self.by_pos.get(&pos).copied()
+        self.by_pos
+            .binary_search_by_key(&pos, |&(at, _)| at)
+            .ok()
+            .map(|i| self.by_pos[i].1)
     }
 }
 
@@ -211,9 +240,11 @@ impl Sink {
 /// up to words) only over text it sees before the input's caret; in an
 /// empty input it deletes once. On macOS, input methods that put a space
 /// between Chinese and Latin text read the character before the caret
-/// from it.
+/// from it. On Android, Gboard's space-bar cursor control moves the caret
+/// only through text the input reports around it; in an empty input it
+/// does nothing.
 fn sink_holds_context() -> bool {
-    matches!(os(), Os::Ios | Os::MacOs)
+    matches!(os(), Os::Ios | Os::MacOs | Os::Android)
 }
 
 /// How much of the text before the caret the sink holds ([`SINK_CONTEXT`]):
@@ -235,7 +266,9 @@ pub(crate) struct Rv {
     pub(crate) node_views: Rc<RefCell<NodeViews>>,
     pub(crate) tree: Rc<RefCell<Tree>>,
     pub(crate) geo: Rc<RefCell<Geometry>>,
-    pub(crate) decorations: Rc<RefCell<Vec<Decoration>>>,
+    /// The plugins' decoration sets, in the plugins' order, without
+    /// empty ones.
+    pub(crate) decorations: Rc<RefCell<Vec<DecorationSet>>>,
     /// The document changed: the blocks.
     pub(crate) doc_rev: Signal<u64>,
     /// The selection changed.
@@ -244,6 +277,11 @@ pub(crate) struct Rv {
     pub(crate) deco_rev: Signal<u64>,
     /// A block's frame or a text's lines changed.
     pub(crate) layout_rev: Signal<u64>,
+    /// A top-level block's frame changed: the only layout a long
+    /// document's window reads (`render::doc_window`). The blocks inside
+    /// them (a table's cells) and texts' lines change far more often and
+    /// leave it standing.
+    pub(crate) doc_frames_rev: Signal<u64>,
     /// The session has a state the view has not taken yet.
     notified: Signal<u64>,
     pub(crate) focused: Signal<bool>,
@@ -329,6 +367,7 @@ impl Rv {
             sel_rev: signal(0),
             deco_rev: signal(0),
             layout_rev: signal(0),
+            doc_frames_rev: signal(0),
             notified: signal(0),
             focused: signal(false),
             blink: signal(true),
@@ -583,54 +622,26 @@ impl Rv {
         let mut tree = self.tree.borrow_mut();
         let mut geo = self.geo.borrow_mut();
         let views = self.node_views.borrow();
-        let prev_blocks = tree.positions.len();
-        let prev_texts = geo.texts.len();
-        tree.positions.clear();
-        tree.by_pos.clear();
-        tree.tables.clear();
-        tree.table_holders.clear();
-        tree.path.clear();
-        tree.path.push(DOC);
-        geo.text_order.clear();
-        let mut alive = HashSet::with_capacity(prev_blocks);
-        let mut texts = HashMap::with_capacity(prev_texts);
-        let mut atoms = HashMap::new();
-        walk(
-            &mut tree,
-            &views,
-            DOC,
-            DOC,
-            state.doc(),
-            0,
-            &mut alive,
-            &mut texts,
-            &mut geo.text_order,
-            &mut atoms,
-        );
-        tree.path.clear();
-        tree.children
-            .retain(|id, _| *id == DOC || alive.contains(id));
-        geo.frames
-            .retain(|id, _| alive.contains(&(id & !(1 << 62))));
-        let mut old_texts = std::mem::take(&mut geo.texts);
-        for (id, start) in texts {
-            let mut entry = old_texts.remove(&id).unwrap_or_default();
-            entry.start = start;
-            geo.texts.insert(id, entry);
-        }
-        geo.atoms = atoms;
+        sync_blocks(&mut tree, &mut geo, &views, state.doc());
     }
 
     pub(crate) fn block_pos(&self, id: u64) -> Option<usize> {
         self.tree.borrow().pos(id)
     }
 
+    /// Whether block `id` is selected (a node selection holds it) and
+    /// focused, kept up to date by `sync_active_blocks`. One signal per
+    /// block, watched once, by the block's view: whatever else in it needs
+    /// the state shares the block's.
     pub(crate) fn watch_block(&self, id: u64) -> ReadSignal<(bool, bool)> {
         let sig = {
             let mut ab = self.active_blocks.borrow_mut();
             let init = (ab.selected == Some(id), ab.focused.contains(&id));
             let sig = signal(init);
-            ab.signals.insert(id, sig);
+            let old = ab.signals.insert(id, sig);
+            // A second watch would take the first one's place, and its
+            // watchers would no longer follow the block.
+            debug_assert!(old.is_none(), "block {id} is watched twice");
             sig
         };
         let active = self.active_blocks.clone();
@@ -827,14 +838,17 @@ impl Rv {
         }
     }
 
-    /// The plugins' decorations of `state`: whether they changed.
+    /// The plugins' decorations of `state`: whether they changed. A
+    /// plugin that hands out the set it keeps gives the same one while
+    /// it is unchanged, which compares by identity; sets are cheap to
+    /// clone, so nothing is copied per decoration.
     fn sync_decorations(&self, state: &EditorState) -> bool {
-        let mut all = Vec::new();
-        for plugin in state.plugins() {
-            if let Some(set) = plugin.decorations(state) {
-                all.extend(set.iter().cloned());
-            }
-        }
+        let all: Vec<DecorationSet> = state
+            .plugins()
+            .iter()
+            .filter_map(|plugin| plugin.decorations(state))
+            .filter(|set| !set.is_empty())
+            .collect();
         let mut current = self.decorations.borrow_mut();
         if *current == all {
             return false;
@@ -894,7 +908,7 @@ impl Rv {
         self.decorations
             .borrow()
             .iter()
-            .filter(|d| d.from <= to && d.to >= from)
+            .flat_map(|set| set.find(Some(from), Some(to)))
             .cloned()
             .collect()
     }
@@ -3106,6 +3120,221 @@ impl Rv {
     }
 }
 
+/// Gives the blocks of `doc` their ids ([`Rv::sync_tree`]): walks only the
+/// top-level blocks between the unchanged ones at its start and end, and
+/// moves those after them by the size the edit added; the whole document
+/// when that cannot be done (the first document, a table in the change).
+fn sync_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
+    if !sync_changed_blocks(tree, geo, views, doc) {
+        sync_all_blocks(tree, geo, views, doc);
+    }
+}
+
+/// [`sync_blocks`] over the whole document.
+fn sync_all_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) {
+    let prev_blocks = tree.positions.len();
+    let prev_texts = geo.texts.len();
+    tree.positions.clear();
+    tree.shifts.clear();
+    geo.shifts.clear();
+    tree.by_pos.clear();
+    tree.tables.clear();
+    tree.table_holders.clear();
+    tree.path.clear();
+    tree.path.push(DOC);
+    geo.text_order.clear();
+    let mut alive = FxHashSet::with_capacity_and_hasher(prev_blocks, Default::default());
+    let mut texts = FxHashMap::with_capacity_and_hasher(prev_texts, Default::default());
+    let mut atoms = FxHashMap::default();
+    walk(
+        tree,
+        views,
+        DOC,
+        DOC,
+        doc,
+        0,
+        &mut alive,
+        &mut texts,
+        &mut geo.text_order,
+        &mut atoms,
+    );
+    tree.path.clear();
+    tree.children
+        .retain(|id, _| *id == DOC || alive.contains(id));
+    geo.frames
+        .retain(|id, _| alive.contains(&(id & !(1 << 62))));
+    geo.texts.retain(|id, _| texts.contains_key(id));
+    for (id, start) in texts {
+        let g = geo.texts.entry(id).or_default();
+        g.start = start;
+        g.epoch = 0;
+    }
+    geo.atoms = atoms.into_iter().map(|(id, pos)| (id, (pos, 0))).collect();
+    tree.doc_size = doc.content().size();
+}
+
+/// [`sync_blocks`] over the changed top-level blocks; false when it cannot
+/// be done that way.
+fn sync_changed_blocks(tree: &mut Tree, geo: &mut Geometry, views: &NodeViews, doc: &Node) -> bool {
+    let Some(old) = tree.children.get(&DOC) else {
+        return false;
+    };
+    let content = doc.content();
+    let (old_len, new_len) = (old.len(), content.child_count());
+    let mut head = 0;
+    while head < old_len.min(new_len) && old[head].node.ptr_eq(content.child(head)) {
+        head += 1;
+    }
+    let mut tail = 0;
+    while tail < (old_len - head).min(new_len - head)
+        && old[old_len - 1 - tail]
+            .node
+            .ptr_eq(content.child(new_len - 1 - tail))
+    {
+        tail += 1;
+    }
+    let (old_end, new_end) = (old_len - tail, new_len - tail);
+    // Where the changed blocks start (the same before and after), and where
+    // the unchanged ones after them start, before and after: the edit added
+    // what the document grew by.
+    let delta = content.size() as isize - tree.doc_size as isize;
+    let block_end = |item: &BlockItem| tree.pos(item.id).map(|pos| pos + item.node.node_size());
+    let mid_start = match head {
+        0 => Some(0),
+        _ => block_end(&old[head - 1]),
+    };
+    let old_tail_start = match old.get(old_end) {
+        Some(item) => tree.pos(item.id),
+        None => Some(usize::MAX),
+    };
+    let (Some(mid_start), Some(old_tail_start)) = (mid_start, old_tail_start) else {
+        return false;
+    };
+    let mut new = Vec::with_capacity(new_end - head);
+    let mut pos = mid_start;
+    for i in head..new_end {
+        let child = content.child(i);
+        new.push((child.clone(), pos));
+        pos += child.node_size();
+    }
+    // The blocks the change had, however deep.
+    let mut old_mid = Vec::new();
+    for item in &old[head..old_end] {
+        subtree_ids(tree, item.id, &mut old_mid);
+    }
+    // Tables are kept whole-document lists: a change with one walks all.
+    if old_mid
+        .iter()
+        .any(|id| tree.tables.iter().any(|(t, _)| t == id))
+        || new.iter().any(|(n, _)| holds_table(n))
+    {
+        return false;
+    }
+    // The blocks after the change, however deep: the end of the list by
+    // position. The walk adds the change's between those before and them.
+    let first_moved = tree
+        .by_pos
+        .partition_point(|&(pos, _)| pos < old_tail_start);
+    let mut moved = tree.by_pos.split_off(first_moved);
+    // Recorded before the walk, so the positions it writes are past it.
+    if delta != 0 && !moved.is_empty() {
+        tree.shifts.push(old_tail_start, delta);
+        geo.shifts.push(old_tail_start, delta);
+    }
+    let first_mid = tree.by_pos.partition_point(|&(pos, _)| pos < mid_start);
+    tree.by_pos.truncate(first_mid);
+
+    let mut items = tree.children.remove(&DOC).unwrap_or_default();
+    let mut alive = FxHashSet::default();
+    let mut texts = FxHashMap::default();
+    let mut text_order = Vec::new();
+    let mut atoms = FxHashMap::default();
+    tree.path.clear();
+    tree.path.push(DOC);
+    let mid = walk_items(
+        tree,
+        views,
+        DOC,
+        &items[head..old_end],
+        &new,
+        &mut alive,
+        &mut texts,
+        &mut text_order,
+        &mut atoms,
+    );
+    tree.path.clear();
+    items.splice(head..old_end, mid);
+    tree.children.insert(DOC, items);
+
+    for id in old_mid {
+        if alive.contains(&id) {
+            continue;
+        }
+        tree.children.remove(&id);
+        tree.positions.remove(&id);
+        geo.frames.remove(&id);
+        geo.frames.remove(&slot_id(id));
+        geo.texts.remove(&id);
+        geo.atoms.remove(&id);
+    }
+    let shift = |pos: &mut usize| *pos = pos.wrapping_add_signed(delta);
+    // The blocks after the change keep their recorded positions: the shift
+    // applies when one is read (the change's own, written after it, skip it).
+    if delta != 0 {
+        for (pos, _) in &mut moved {
+            shift(pos);
+        }
+    }
+    tree.by_pos.append(&mut moved);
+    let epoch = geo.shifts.epoch();
+    for (id, start) in texts {
+        let g = geo.texts.entry(id).or_default();
+        g.start = start;
+        g.epoch = epoch;
+    }
+    geo.atoms
+        .extend(atoms.into_iter().map(|(id, pos)| (id, (pos, epoch))));
+    // The textblocks in order: those before the change, the change's, those
+    // after it moved.
+    let order = &mut geo.text_order;
+    let before = order.partition_point(|&(start, _)| start <= mid_start);
+    let after = order.partition_point(|&(start, _)| start <= old_tail_start);
+    let mut rest = order.split_off(after);
+    order.truncate(before);
+    order.extend(text_order);
+    for entry in &mut rest {
+        shift(&mut entry.0);
+    }
+    order.append(&mut rest);
+    tree.doc_size = content.size();
+    // Reads pay for each pending shift: past a few, apply them all.
+    if tree.shifts.len() >= MAX_SHIFTS {
+        tree.flush_shifts();
+        geo.flush_shifts();
+    }
+    true
+}
+
+/// How many shifts [`sync_changed_blocks`] leaves pending before applying
+/// them to every position: each costs every later read a comparison, the
+/// flush costs one pass over the blocks.
+const MAX_SHIFTS: usize = 32;
+
+/// Block `id` and the blocks in it, however deep.
+fn subtree_ids(tree: &Tree, id: u64, out: &mut Vec<u64>) {
+    out.push(id);
+    if let Some(children) = tree.children.get(&id) {
+        for child in children {
+            subtree_ids(tree, child.id, out);
+        }
+    }
+}
+
+/// Whether `node` is or holds a table.
+fn holds_table(node: &Node) -> bool {
+    is_table(node) || (!node.is_textblock() && node.content().iter().any(holds_table))
+}
+
 /// The walk of [`Rv::sync_tree`] over `node`'s children (content starting
 /// at `start`), rendered in box `parent`.
 #[allow(clippy::too_many_arguments, reason = "the walk's accumulators")]
@@ -3116,17 +3345,25 @@ fn walk(
     parent: u64,
     node: &Node,
     start: usize,
-    alive: &mut HashSet<u64>,
-    texts: &mut HashMap<u64, usize>,
+    alive: &mut FxHashSet<u64>,
+    texts: &mut FxHashMap<u64, usize>,
     text_order: &mut Vec<(usize, u64)>,
-    atoms: &mut HashMap<u64, usize>,
+    atoms: &mut FxHashMap<u64, usize>,
 ) {
     let old = tree.children.remove(&id).unwrap_or_default();
-    let mut used = vec![false; old.len()];
-    let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
+    let children = child_blocks(node, start);
+    let items = walk_items(
+        tree, views, parent, &old, &children, alive, texts, text_order, atoms,
+    );
+    tree.children.insert(id, items);
+}
+
+/// The blocks among `node`'s children (content starting at `start`), with
+/// their positions.
+fn child_blocks(node: &Node, start: usize) -> Vec<(Node, usize)> {
     // A table's children are its cells, row after row: rows have no view,
     // the table is the grid its cells are placed in.
-    let children: Vec<(Node, usize)> = if is_table(node) {
+    if is_table(node) {
         let mut cells = Vec::new();
         let mut row_pos = start;
         for row in node.content().iter() {
@@ -3148,10 +3385,29 @@ fn walk(
                 (child.clone(), at)
             })
             .collect()
-    };
+    }
+}
+
+/// The blocks `children` are, in box `parent`, reusing the ids of `old`
+/// (the blocks they were).
+#[allow(clippy::too_many_arguments, reason = "the walk's accumulators")]
+fn walk_items(
+    tree: &mut Tree,
+    views: &NodeViews,
+    parent: u64,
+    old: &[BlockItem],
+    children: &[(Node, usize)],
+    alive: &mut FxHashSet<u64>,
+    texts: &mut FxHashMap<u64, usize>,
+    text_order: &mut Vec<(usize, u64)>,
+    atoms: &mut FxHashMap<u64, usize>,
+) -> Vec<BlockItem> {
+    let mut used = vec![false; old.len()];
+    let mut by_ptr: Option<rustc_hash::FxHashMap<usize, VecDeque<usize>>> = None;
     let mut items = Vec::with_capacity(children.len());
     for (index, (child, pos)) in children.iter().enumerate() {
         let (child, pos) = (child, *pos);
+        tree.walked += 1;
         // The same node first (at the same index in O(1), else indexed by
         // pointer), then the node at its index with its type.
         let same_ptr = if old
@@ -3195,8 +3451,9 @@ fn walk(
             }
         };
         alive.insert(child_id);
-        tree.positions.insert(child_id, pos);
-        tree.by_pos.insert(pos, child_id);
+        let epoch = tree.shifts.epoch();
+        tree.positions.insert(child_id, (pos, epoch));
+        tree.by_pos.push((pos, child_id));
         items.push(BlockItem {
             id: child_id,
             node: child.clone(),
@@ -3249,7 +3506,7 @@ fn walk(
             tree.path.truncate(depth);
         }
     }
-    tree.children.insert(id, items);
+    items
 }
 
 /// The session of a view without one: from the `schema`, `content` and
@@ -3680,8 +3937,12 @@ mod tests {
         use crate::rich_editor::tables::test_util::{cell_pos, doc, grid, p};
         let d = doc(vec![p("x"), grid(&[&["a", "b"], &["c", "d"]])]);
         let mut tree = Tree::default();
-        let (mut alive, mut texts, mut text_order, mut atoms) =
-            (HashSet::new(), HashMap::new(), Vec::new(), HashMap::new());
+        let (mut alive, mut texts, mut text_order, mut atoms) = (
+            FxHashSet::default(),
+            FxHashMap::default(),
+            Vec::new(),
+            FxHashMap::default(),
+        );
         let views = NodeViews::default();
         walk(
             &mut tree,
@@ -3711,6 +3972,114 @@ mod tests {
         assert_eq!(texts[&first.id], cell_pos(&d, "a") + 2);
     }
 
+    /// The tree and geometry [`sync_blocks`] gives, comparable.
+    fn synced_state(tree: &Tree, geo: &Geometry) -> impl PartialEq + std::fmt::Debug {
+        let mut positions: Vec<_> = tree
+            .positions
+            .keys()
+            .map(|id| (*id, tree.pos(*id).unwrap()))
+            .collect();
+        positions.sort_unstable();
+        let by_pos = tree.by_pos.clone();
+        let mut children: Vec<(u64, Vec<(u64, u64)>)> = tree
+            .children
+            .iter()
+            .map(|(id, items)| (*id, items.iter().map(|b| (b.id, b.parent)).collect()))
+            .collect();
+        children.sort_unstable();
+        let mut texts: Vec<_> = geo
+            .texts
+            .iter()
+            .map(|(id, g)| (*id, geo.start(g)))
+            .collect();
+        texts.sort_unstable();
+        let mut atoms: Vec<_> = geo
+            .atoms
+            .keys()
+            .map(|id| (*id, geo.atom(*id).unwrap()))
+            .collect();
+        atoms.sort_unstable();
+        let tables: Vec<u64> = tree.tables.iter().map(|(id, _)| *id).collect();
+        (
+            positions,
+            by_pos,
+            children,
+            texts,
+            geo.text_order.clone(),
+            atoms,
+            tables,
+        )
+    }
+
+    #[test]
+    fn an_edit_walks_the_blocks_it_changed() {
+        use crate::rich_editor::tables::test_util::{doc, grid, p, schema};
+        let s = schema();
+        let quote = |text: &str| {
+            s.node(
+                "blockquote",
+                None,
+                Fragment::from(vec![p(text), p("more")]),
+                vec![],
+            )
+            .unwrap()
+        };
+        let views = NodeViews::default();
+        for n in [250, 1000, 4000] {
+            let blocks: Vec<Node> = (0..n)
+                .map(|i| {
+                    if i % 7 == 3 {
+                        quote(&format!("quote {i}"))
+                    } else {
+                        p(&format!("paragraph {i}"))
+                    }
+                })
+                .collect();
+            let (mut tree, mut geo) = (Tree::default(), Geometry::default());
+            sync_blocks(&mut tree, &mut geo, &views, &doc(blocks.clone()));
+            assert!(tree.walked > n);
+
+            // Typing in a paragraph, in a quote, splitting one, deleting one,
+            // and a table: each edit walks its blocks alone (the table, the
+            // whole document), and leaves what a new walk gives.
+            let mut edits: Vec<Vec<Node>> = Vec::new();
+            let mut typed = blocks.clone();
+            typed[10] = p("paragraph 10!");
+            edits.push(typed.clone());
+            typed[3] = quote("quote 3!");
+            edits.push(typed.clone());
+            typed.splice(20..21, [p("para"), p("graph 20")]);
+            edits.push(typed.clone());
+            typed.remove(n / 2);
+            edits.push(typed.clone());
+            typed[n - 10] = p("near the end");
+            edits.push(typed.clone());
+            typed.insert(5, grid(&[&["a", "b"]]));
+            edits.push(typed.clone());
+            typed[40] = p("after a table");
+            edits.push(typed.clone());
+            for (step, blocks) in edits.into_iter().enumerate() {
+                let d = doc(blocks);
+                tree.walked = 0;
+                sync_blocks(&mut tree, &mut geo, &views, &d);
+                let walked = tree.walked;
+                if step != 5 {
+                    assert!(walked <= 3, "{n} blocks, edit {step}: walked {walked}");
+                }
+                let (mut fresh, mut fresh_geo) = (Tree::default(), Geometry::default());
+                // The same ids: a walk from the tree before reuses them.
+                fresh.children = tree.children.clone();
+                fresh.next = tree.next;
+                sync_all_blocks(&mut fresh, &mut fresh_geo, &views, &d);
+                assert_eq!(
+                    synced_state(&tree, &geo),
+                    synced_state(&fresh, &fresh_geo),
+                    "{n} blocks, edit {step}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_boxes_around_a_table_hold_it() {
         use crate::rich_editor::{
@@ -3736,8 +4105,12 @@ mod tests {
             .unwrap();
         let d = doc(vec![p("x"), grid(&[&["top"]]), quote]);
         let mut tree = Tree::default();
-        let (mut alive, mut texts, mut text_order, mut atoms) =
-            (HashSet::new(), HashMap::new(), Vec::new(), HashMap::new());
+        let (mut alive, mut texts, mut text_order, mut atoms) = (
+            FxHashSet::default(),
+            FxHashMap::default(),
+            Vec::new(),
+            FxHashMap::default(),
+        );
         // As `sync_tree` starts it: in the document's box.
         tree.path.push(DOC);
         walk(

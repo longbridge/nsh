@@ -142,6 +142,8 @@ pub(crate) fn compile_native(
     if let Some(key) = hot_key {
         // Before the JSX goes: components are the functions with JSX.
         crate::hot::transform(&allocator, &mut program, source, key);
+        // Rolldown's CommonJS output has no top-level await.
+        crate::hot::defer_awaits(&allocator, &mut program);
     }
     crate::jsx::transform(
         &allocator,

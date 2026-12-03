@@ -426,14 +426,13 @@ mod native {
         time::{Duration, Instant},
     };
 
-    use crate::image::AssetBase;
-
     use tokio::sync::mpsc as channel;
 
     use super::{Child, ChildEvent, ChildProcess, CommandOutput, ExitResult, Payload};
     use crate::{
         access::{Access, env_names_match},
         element::{CallCx, Held, JsError, Later, System, codes},
+        image::AssetBase,
     };
 
     /// Output one VM holds in flight, and what `run` captures per stream
@@ -720,13 +719,22 @@ mod native {
         }
         let host_path = std::env::var_os("PATH")
             .ok_or_else(|| JsError::Error("host PATH is unset".into()).with_code("ENOENT"))?;
-        for directory in std::env::split_paths(&host_path).filter(|p| p.is_absolute()) {
+        resolve_in(command, &host_path)
+    }
+
+    /// Bare name `command` in the absolute directories of `host_path`.
+    pub(super) fn resolve_in(
+        command: &str,
+        host_path: &std::ffi::OsStr,
+    ) -> Result<PathBuf, JsError> {
+        for directory in std::env::split_paths(host_path).filter(|p| p.is_absolute()) {
             let candidate = directory.join(command);
-            if let Ok(path) = executable(&candidate) {
-                return Ok(path);
-            }
-            // Programs only, in PATHEXT's default order: a batch file runs
-            // through a granted cmd.exe, whose quoting the app then controls.
+            // Windows runs no file without an extension: a name without one
+            // is a program, `.com` then `.exe` (PATHEXT's default order), as
+            // Node finds it. The file of that name beside it is not taken
+            // (npm puts a shell script `codex` next to `codex.cmd`). Batch
+            // files are not either: they run through a granted cmd.exe,
+            // whose quoting the app then controls.
             #[cfg(target_os = "windows")]
             if candidate.extension().is_none() {
                 for extension in ["com", "exe"] {
@@ -734,6 +742,10 @@ mod native {
                         return Ok(path);
                     }
                 }
+                continue;
+            }
+            if let Ok(path) = executable(&candidate) {
+                return Ok(path);
             }
         }
         Err(JsError::Error(format!(
@@ -1758,9 +1770,11 @@ mod tests {
         use std::sync::Arc;
 
         use super::native::Launch;
-        use crate::access::{Access, Capabilities};
-        use crate::element::{JsError, System};
-        use crate::image::AssetBase;
+        use crate::{
+            access::{Access, Capabilities},
+            element::{JsError, System},
+            image::AssetBase,
+        };
 
         let temp = std::env::temp_dir();
         let assets = temp.join(format!("nsh-asset-run-{}", std::process::id()));
@@ -1958,5 +1972,32 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!super::native::waitable(pid));
+    }
+
+    /// A bare name on Windows is a program (`.com`, `.exe`): the file of
+    /// that name with no extension beside it (npm's shell script) and a
+    /// batch file are not taken.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_bare_name_on_windows_is_a_program_not_a_file_without_an_extension() {
+        let dir = std::env::temp_dir().join(format!("nsh-resolve-{}", std::process::id()));
+        let npm = dir.join("npm");
+        let native = dir.join("native");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::create_dir_all(&native).unwrap();
+        for file in [
+            npm.join("tool"),
+            npm.join("tool.cmd"),
+            native.join("tool.exe"),
+        ] {
+            std::fs::write(file, b"").unwrap();
+        }
+        let only_npm = super::native::resolve_in("tool", npm.as_os_str());
+        let path = std::env::join_paths([&npm, &native]).unwrap();
+        let found = super::native::resolve_in("tool", &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(only_npm.is_err(), "{only_npm:?}");
+        let found = found.unwrap();
+        assert!(found.ends_with("tool.exe"), "{}", found.display());
     }
 }

@@ -4,6 +4,9 @@
 //! so this test runs without libtest's harness, on the process's own.
 
 #[cfg(target_os = "macos")]
+#[path = "accessibility/actions.rs"]
+mod actions;
+#[cfg(target_os = "macos")]
 #[path = "accessibility/input_confirm.rs"]
 mod input_confirm;
 #[cfg(target_os = "macos")]
@@ -15,6 +18,7 @@ fn main() {
     macos::run();
     table::run();
     input_confirm::run();
+    actions::run();
 }
 
 #[cfg(not(target_os = "macos"))]

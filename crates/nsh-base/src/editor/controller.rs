@@ -442,6 +442,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
+            self.end_snippet();
             self.bump_text();
             self.bump_selection();
             self.schedule_highlight();
@@ -598,6 +599,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
+                self.snippet_edited(&changes);
             }
         }
         self.restart_blink();
@@ -800,6 +802,14 @@ impl Ed {
     /// it holds is what was just typed, which an input method may still
     /// replace).
     fn after_typing(&self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Moved) {
+            // Stepping over an auto-closed character moves the caret without editing the text.
+            self.bump_selection();
+            self.report_selections();
+            self.show_caret();
+            self.restart_blink();
+            return;
+        }
         if let Outcome::Edited(changes) = outcome {
             {
                 let mut st = self.st.borrow_mut();
@@ -814,6 +824,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
+            self.snippet_edited(&changes);
             self.restart_blink();
         }
     }

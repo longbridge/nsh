@@ -413,7 +413,8 @@ fn toolbar_height(frame_height: f64, layout: NSRect, natural: f32) -> f32 {
 /// synchronously to keep every live-resize frame aligned without flicker.
 /// Explicit offsets use the saved AppKit spacing through the same path.
 /// A host toolbar owns its container height. Dropping this gives the
-/// container and the buttons back their frames.
+/// container and the buttons back their frames, the container its height
+/// only while no toolbar has been attached since.
 ///
 /// In full screen AppKit moves the bar into a window of its own above the
 /// app's and reveals it, while the pointer is at the top of the screen, by
@@ -850,7 +851,13 @@ impl Drop for TrafficLights {
         if self.full_screen || full_screen(&window) {
             return;
         }
-        set_top(&self.container, &window, self.container_height);
+        // A toolbar attached since owns the container's height: the
+        // system's bar height from before it would cut the container off
+        // under the toolbar's items, which still draw there but take no
+        // clicks (the container does not clip, `hitTest:` stops at it).
+        if window.toolbar().is_none() {
+            set_top(&self.container, &window, self.container_height);
+        }
         for (button, origin) in &self.buttons {
             button.setFrameOrigin(*origin);
         }
@@ -983,6 +990,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Restart => crate::app::restart_app(),
         DesktopCommand::SetMenu(items) => set_menu(surface, items.clone()),
         DesktopCommand::SetMenuLabels(labels) => relabel(surface, labels),
+        DesktopCommand::PerformMenuRole(role) => perform(*role),
         // The menu bar is the system's.
         DesktopCommand::SetMenuBar(_) => {}
         DesktopCommand::PopupMenu { items, at } => {
@@ -1246,6 +1254,19 @@ pub(crate) fn disabled() -> Sel {
     sel!(nshMenuItemDisabled:)
 }
 
+/// Sends `role`'s action down the responder chain, as its menu item does.
+fn perform(role: MenuRole) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    // SAFETY: a standard action with no target goes to the first responder
+    // that takes it, as the menu item's does.
+    unsafe {
+        app.sendAction_to_from(role_action(role), None, None);
+    }
+}
+
 /// The standard action of a role (sent down the responder chain).
 fn role_action(role: MenuRole) -> Sel {
     match role {
@@ -1394,12 +1415,34 @@ fn standard_windows_menu(bar: &NSMenu) -> Option<Retained<NSMenu>> {
 
 /// Shows the standard menu bar ([`standard_menu`]) as the app's main menu:
 /// the standalone runner's, which [`relabel`] makes again.
+/// Until the core's labels arrive, the bundle's language labels it, so the
+/// first bar does not show in English before them (#3770).
 pub(crate) fn show_standard_menu(surface: &Surface) {
+    if *surface.chrome.labels.borrow() == MenuLabels::default() {
+        let localizations = objc2_foundation::NSBundle::mainBundle().preferredLocalizations();
+        let first = localizations.firstObject().map(|l| l.to_string());
+        if let Some(labels) = first.as_deref().and_then(first_labels) {
+            surface.chrome.labels.replace(labels);
+        }
+    }
     let menu = standard_menu(surface.mtm, &surface.chrome.labels.borrow());
     let app = NSApplication::sharedApplication(surface.mtm);
     app.setMainMenu(Some(&menu));
     app.setWindowsMenu(standard_windows_menu(&menu).as_deref());
     surface.chrome.standard_menu.replace(Some(menu));
+}
+
+/// The labels of the bundle's preferred localization (`zh-Hans`), shown
+/// before the core's; `None` for English, whose labels are the defaults.
+fn first_labels(localization: &str) -> Option<MenuLabels> {
+    let english = localization == "en"
+        || localization.starts_with("en-")
+        || localization.starts_with("en_")
+        || localization == "Base";
+    if english {
+        return None;
+    }
+    MenuLabels::__for_language(localization, true)
 }
 
 /// The core translated new labels ([`DesktopCommand::SetMenuLabels`]): this
@@ -1680,6 +1723,11 @@ fn menu_bar(
     Option<Retained<NSMenu>>,
     Vec<crate::image::Load>,
 ) {
+    // The app's menu, completed with the standard app, Edit and Window
+    // menus the app left out.
+    let mut menus = nsh_core::desktop::menu_bar(items, true);
+    surface.chrome.labels.borrow().title_menus(&mut menus);
+    let items = &menus;
     let bar = NSMenu::new(surface.mtm);
     let mut loads = Vec::new();
     let window_menu = MenuItem::window_menu(items);
@@ -1831,6 +1879,19 @@ pub(crate) fn window_changed(surface: &Surface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first bar takes the bundle's language, and English bundles keep
+    /// the default labels (#3770).
+    #[test]
+    fn the_first_bar_reads_the_bundle_language() {
+        let chinese = first_labels("zh-Hans").expect("Chinese labels");
+        assert_eq!(chinese.window_menu.as_deref(), Some("窗口"));
+        assert!(chinese.role(MenuRole::Copy).is_some());
+        assert_eq!(first_labels("en"), None);
+        assert_eq!(first_labels("en-GB"), None);
+        assert_eq!(first_labels("Base"), None);
+        assert_eq!(first_labels(""), None);
+    }
 
     /// Items with a role and no label of their own read the translated labels,
     /// as they are, and English for the roles it does not label, the app

@@ -1156,6 +1156,15 @@ impl AppView {
             self.surface.wake.notify();
             return Handled::Yes;
         }
+        // A key no binding took types its character for the bindings of
+        // typed characters (a list's typeahead).
+        if self
+            .keyboard
+            .typed(&self.tree, key, stroke, modifiers, repeat, &control)
+        {
+            self.surface.wake.notify();
+            return Handled::Yes;
+        }
         // The focused view and its ancestors hear the key before the
         // terminal's defaults do; a capture of theirs takes it from them.
         if let Some(phase) = phase

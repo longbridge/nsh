@@ -34,6 +34,7 @@ use markdown::{
     mdast::{self, AlignKind, AttributeContent, AttributeValue, Node},
 };
 
+pub use self::incremental::MarkdownStream;
 use self::{container::Segment, offsets::Inserted};
 pub(crate) use self::{
     incremental::{Incremental, Parsed, SharedBlock},
@@ -275,11 +276,16 @@ thread_local! {
     /// The longest text one `markdown-rs` parse read on this thread: a long
     /// text read in parts is never parsed whole.
     static LONGEST_PARSE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many bytes `markdown-rs` parses read on this thread, in all.
+    static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_tree(parser: &Parser, text: &str, first: bool) -> Node {
     #[cfg(test)]
-    LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+    {
+        LONGEST_PARSE.with(|longest| longest.set(longest.get().max(text.len())));
+        PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + text.len()));
+    }
     let mdx = parser.options.mdx;
     match markdown::to_mdast(text, &options(parser, first, mdx)) {
         Ok(root) => root,
@@ -475,6 +481,17 @@ struct Converter<'a> {
     slugger: Slugger,
     /// How deep the reading is.
     depth: usize,
+    /// What the anchors and the footnote numbers of the blocks read depend
+    /// on, recorded when set (`incremental::Edit`).
+    trace: Option<Trace<'a>>,
+}
+
+/// The texts of the headings read (what their anchors are made of) and the
+/// identifiers of the footnotes referred to, each in order.
+#[derive(Default)]
+struct Trace<'a> {
+    headings: Vec<String>,
+    notes: Vec<&'a str>,
 }
 
 impl<'a> Converter<'a> {
@@ -489,6 +506,7 @@ impl<'a> Converter<'a> {
             footnote_index: HashMap::new(),
             slugger: Slugger::default(),
             depth: 0,
+            trace: None,
         };
         for tree in trees {
             converter.collect(tree.source, &tree.root);
@@ -626,6 +644,7 @@ impl<'a> Converter<'a> {
             if !text.trim().is_empty() {
                 out.push(Block::Paragraph {
                     content: vec![Inline::Text { text }],
+                    align: ColumnAlign::None,
                 });
             }
             return;
@@ -641,6 +660,8 @@ impl<'a> Converter<'a> {
             if let Some(block) = self.offer_block(&nodes[i]) {
                 out.push(block);
             } else if let Some(close) = self.html_element(nodes, i, out) {
+                i = close;
+            } else if let Some(close) = self.aligned_element(nodes, i, out) {
                 i = close;
             } else {
                 self.convert_block(&nodes[i], out);
@@ -659,16 +680,21 @@ impl<'a> Converter<'a> {
             Node::Paragraph(p) => {
                 let content = self.content(&p.children);
                 if !is_blank(&content) {
-                    out.push(Block::Paragraph { content });
+                    out.push(Block::paragraph(content));
                 }
             }
             Node::Heading(h) => {
                 let content = self.content(&h.children);
-                let slug = self.slugger.slug(&inlines_text(&content));
+                let text = inlines_text(&content);
+                let slug = self.slugger.slug(&text);
+                if let Some(trace) = &mut self.trace {
+                    trace.headings.push(text);
+                }
                 out.push(Block::Heading {
                     level: h.depth.clamp(1, 6),
                     content,
                     anchor: (!slug.is_empty()).then_some(slug),
+                    align: ColumnAlign::None,
                 });
             }
             Node::Blockquote(quote) => {
@@ -736,6 +762,7 @@ impl<'a> Converter<'a> {
                     } else {
                         out.push(Block::Paragraph {
                             content: literal_lines(&h.value),
+                            align: ColumnAlign::None,
                         });
                     }
                 } else if self.parser.options.html {
@@ -743,6 +770,7 @@ impl<'a> Converter<'a> {
                 } else {
                     out.push(Block::Paragraph {
                         content: literal_lines(&h.value),
+                        align: ColumnAlign::None,
                     });
                 }
             }
@@ -780,7 +808,7 @@ impl<'a> Converter<'a> {
             other => {
                 let content = self.content(std::slice::from_ref(other));
                 if !is_blank(&content) {
-                    out.push(Block::Paragraph { content });
+                    out.push(Block::paragraph(content));
                 }
             }
         }
@@ -889,6 +917,46 @@ impl<'a> Converter<'a> {
             node.text = blocks_text(&node.children);
         }
         out.extend(element);
+        Some(close)
+    }
+
+    /// An aligned HTML block whose opening and closing tags are blocks of
+    /// their own with Markdown between them (a README's `<div
+    /// align="center">`, a blank line, Markdown, `</div>`): the Markdown's
+    /// paragraphs and headings take its alignment, as a browser's
+    /// inherited `text-align`. Returns the index of its closing tag.
+    fn aligned_element(
+        &mut self,
+        nodes: &[Node],
+        at: usize,
+        out: &mut Vec<Block>,
+    ) -> Option<usize> {
+        if !self.parser.options.html {
+            return None;
+        }
+        let Node::Html(open) = &nodes[at] else {
+            return None;
+        };
+        let name = unclosed_element(&open.value).filter(|name| html::is_element(name))?;
+        let align = html::opening_align(self.parser, &open.value);
+        if align.is_none() {
+            return None;
+        }
+        let close = matching_close(nodes, at, name)?;
+        let Node::Html(close_node) = &nodes[close] else {
+            return None;
+        };
+        // What the opening tag's block holds after the tag, aligned by it.
+        out.extend(html::blocks(
+            self.parser,
+            &format!("{}\n</{name}>", open.value),
+        ));
+        let mut inner = Vec::new();
+        self.blocks_into(&nodes[at + 1..close], &mut inner);
+        Block::align_all(&mut inner, align);
+        out.extend(inner);
+        // What follows the closing tag in its block.
+        out.extend(html::blocks(self.parser, &close_node.value));
         Some(close)
     }
 
@@ -1052,6 +1120,9 @@ impl<'a> Converter<'a> {
                 else {
                     return self.literal(node, out);
                 };
+                if let Some(trace) = &mut self.trace {
+                    trace.notes.push(id);
+                }
                 let index = match self.footnote_index.get(id) {
                     Some(&index) => index,
                     None => {

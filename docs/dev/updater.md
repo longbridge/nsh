@@ -95,7 +95,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   same place. A custom host therefore needs `publicKey`; GitHub may have one. The signature has its own context, so a
   signature over a manifest is not valid as anything else signed by a `nsh keygen` key, or the other way around.
 - **`releases/latest/download/`, not the GitHub API.** No 60 requests per hour limit, and it skips drafts and
-  prereleases. The archives' relative URLs resolve next to it.
+  prereleases. The archives' relative URLs resolve next to it, so they follow the newest release too: one published
+  between a check and its download moves them to a release without those files. GitHub releases therefore write
+  absolute URLs under the release's own `releases/download/<tag>/` (`nsh update-manifest --base-url`, which warns
+  without it). The runtime does not chase redirects to find that base itself: it would need the host to report them,
+  a second transport contract next to `UpdaterHost::get` and `set_updater_transport`.
 - **Swapping.** Linux and macOS rename the whole directory or `.app`, which keeps a user's own name for it. Windows
   cannot rename a directory holding the running executable, but can rename the executable: `swap_entries` swaps entry
   by entry, undoes on failure, and the next check removes what was still in use.
@@ -110,9 +114,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   executable, as `installAndRestart`'s swap does: on Windows the entries in use are renamed aside and removed by the
   next run. A swap that fails at exit (the app moved meanwhile) leaves the app as it was, is logged, and does not keep
   the app from exiting; nothing is recorded for the next start, whose check offers the update again. Only a quit
-  installs: a crash or a kill leaves the stage beside the app (`.nsh-updater-staged-<pid>-<name>`), which
-  `remove_leftovers` removes at the app's next check. A process stages one update per app, so calling `installOnQuit`
-  again replaces it, and `installAndRestart` drops it before installing. A view embedded in another app never quits
+  installs: a crash or a kill leaves the stage beside the app (`.nsh-updater-staged-<pid>.<seq>-<name>`), which
+  `remove_leftovers` removes only once the owning process has exited (legacy `<pid>-<name>` stages are cleaned the
+  same way). In Rust, a process may hold multiple `Staged` handles concurrently; `installOnQuit` keeps one exit hook,
+  replacing the earlier staged update only after the newer stage succeeds (and keeping the earlier one if staging
+  fails), while `installAndRestart` drops any staged exit hook before installing. A view embedded in another app never quits
   as an app, but has no installation either, so it cannot stage one.
 - **macOS** checks the new app with `codesign --verify --deep --strict` and starts it with `open -n`. Whether Gatekeeper
   accepts it is the developer's signing and notarization.

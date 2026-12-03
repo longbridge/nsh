@@ -14,7 +14,9 @@
 //! or one animated by values the core can bound (`animation/reach.rs`), as
 //! a section's entrance slides it a few points. A transform it cannot bound
 //! (a scale, a rotation, a gesture's or a scroll view's value) keeps the
-//! view and what it holds made with their parent.
+//! view and what it holds made with their parent, as does `position:
+//! sticky`: its scroll view moves it to its viewport's edge however far its
+//! frame is.
 
 use taffy::Position;
 
@@ -95,8 +97,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] never comes back to).
     pub(super) fn never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.sticky.is_some()
-            || node.follow.is_some()
+        node.follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
@@ -107,11 +108,15 @@ impl<M: TextEngine> Core<M> {
     /// along x and along y (either way): `(0, 0)` without one; `None` when
     /// that cannot be told, for a scale, a rotation, a skew or a
     /// perspective, or a translation by a value without a bound (a
-    /// gesture's, a scroll view's: `animation/reach.rs`). Animated
-    /// opacity and colors move nothing.
+    /// gesture's, a scroll view's: `animation/reach.rs`), and for a sticky
+    /// view, which its scroll view pins. Animated opacity and colors move
+    /// nothing.
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
+        if node.sticky.is_some() {
+            return None;
+        }
         let ops = node.view_style.transform.ops();
         if ops.is_empty() {
             return Some((0.0, 0.0));
@@ -624,6 +629,9 @@ impl<M: TextEngine> Core<M> {
             }
             order.push(k);
             stack.extend(node.children.iter().copied());
+        }
+        if !order.is_empty() {
+            self.dirty_overlays();
         }
         for &k in order.iter().rev() {
             let node = &mut self.nodes[k as usize];

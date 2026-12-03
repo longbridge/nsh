@@ -4,10 +4,12 @@
 //! pastes as blocks, a node view renders an atom, undo takes typing
 //! back, and lists' items show their markers.
 
+mod accessibility;
 mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod edit_cost;
 mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
@@ -19,6 +21,7 @@ mod tables;
 mod tiptap;
 mod touch;
 mod typing;
+mod typing_cost;
 mod view_features;
 
 use std::{sync::Arc, time::Duration};
@@ -999,4 +1002,103 @@ fn a_typed_node_style_applies_when_a_block_takes_its_attribute() {
     assert_ne!(text_color(&app, "id:editor >> text:Head"), RED);
     app.press("text:Level 2").unwrap();
     assert_eq!(text_color(&app, "id:editor >> text:Head"), RED);
+}
+
+/// An editor whose state part `set` puts red in, as a TSX app's style
+/// does (declarations), over a `stock` block that [`StockCard`] renders as
+/// a node view. `Select` puts a node selection on it.
+fn stock_state_node(
+    props: HarnessProps,
+    set: impl FnOnce(&mut nsh_base::rich_editor::view::RichEditorStyles, nsh_core::element::Style),
+) -> impl IntoElement {
+    let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+    set(
+        &mut styles,
+        nsh_core::element::Style::default().with(
+            nsh_core::StyleKey::Color,
+            nsh_core::PropertyValue::Color(Some(rgb(0xff0000).into())),
+        ),
+    );
+    let session = props.session.clone().expect("a session");
+    let select = session.clone();
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(rich_editor().editor(session).styles(styles).size_full()),
+        )
+        .child(text("Select").on_press(move || {
+            let state = select.state();
+            let mut tr = state.tr();
+            tr.set_selection(NodeSelection::create(state.doc(), 7));
+            select.dispatch(tr).unwrap();
+        }))
+        .child(text("Ready"))
+}
+
+/// `selectedNode` over the `stock` block.
+#[component]
+fn SelectedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.selected_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// `focusedNode` over the `stock` block.
+#[component]
+fn FocusedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.focused_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// A paragraph `first` (0..7) and a `stock` block (7..8).
+fn start_stock_node<C: Component<Props = HarnessProps>>() -> Headless {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "first"}]},
+        {"type": "stock", "attrs": {"symbol": "AAPL"}},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || HarnessProps {
+            session: Some(session(doc.clone())),
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// A block a node view renders takes `selectedNode` while a node selection
+/// holds it, as a block of text does, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_selected_node_part() {
+    let mut app = start_stock_node::<SelectedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    assert_ne!(text_color(&app, stock), RED);
+    app.press("text:Select").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+}
+
+/// A block a node view renders takes `focusedNode` while a selection in
+/// the focused editor covers it, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_focused_node_part() {
+    let mut app = start_stock_node::<FocusedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+    app.press_key("ctrl+a").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
 }

@@ -29,7 +29,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! concealed. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it.
+//! the window's color, so a screen sliding over another hides it; a page
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
+//! what is under the stack shows through it.
 //!
 //! Going back (Escape, Alt+Left, Command+[ on macOS, the Browser Back key,
 //! the mouse's back button; Escape in a focused text field only leaves it)
@@ -343,6 +345,12 @@ impl ScreenNav {
         let (w, h) = {
             let f = self.view.state().frame;
             (f.size.width.0, f.size.height.0)
+        };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        let (w, h) = if self.config.content_background {
+            (w, h)
+        } else {
+            (0.0, 0.0)
         };
         set_frame(&self.backdrop, rect(0.0, 0.0, w, h));
         self.backdrop
@@ -1414,6 +1422,16 @@ pub(crate) fn focus_scope(surface: &Surface) -> NshView {
     surface.nav.borrow().focus_scope(surface, window)
 }
 
+/// Whether the focus scope ([`focus_scope`]) is a modal: Tab then wraps
+/// around in it instead of leaving it for the window's other tab stops.
+pub(crate) fn focus_in_modal(surface: &Surface) -> bool {
+    let window = crate::window::entered(surface).unwrap_or(ROOT_ID);
+    let nav = surface.nav.borrow();
+    nav.newest_modal(window)
+        .and_then(|id| nav.modals.get(&id))
+        .is_some_and(|m| m.view.is_some())
+}
+
 /// Whether `view` is in the focus scope ([`focus_scope`]): not under the
 /// newest modal.
 pub(crate) fn in_focus_scope(surface: &Surface, view: &NshView) -> bool {
@@ -1718,7 +1736,7 @@ mod tests {
         };
         // The dialog's binding takes Return, and the covered button is not
         // pressed.
-        assert!(crate::keymap::key_stroke(&surface, &key, false, None));
+        assert!(crate::keymap::key_stroke(&surface, &key, false, None, None));
         assert!(!crate::key_focus::key(&surface, &key));
         crate::key_focus::forget(&surface);
     }

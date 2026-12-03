@@ -289,6 +289,17 @@ impl Model {
     /// host hands the engine back once it started
     /// ([`Model::engine_started`]).
     pub fn set_up_engine(&self, config: &mut nsh_engine::EngineConfig) {
+        // The views of the app it replaces are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        // Before the engine starts, not once it has: a host whose engine
+        // runs on the host's own thread (the web's) gets the app's first batch
+        // while starting it.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
         config.network = Some(Arc::new(forward::ForwardNetwork {
@@ -348,14 +359,6 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // The views of the app it replaced are gone: an app reloaded in a
-        // development session starts on a fresh screen, in the same window.
-        {
-            let mut state = self.lock();
-            if state.batches > 0 {
-                state.screen = state.screen.restarted();
-            }
-        }
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
             // A test's steps reach every view of a page, below its fold
             // too, as the headless driver's do; an attached session leaves
@@ -520,9 +523,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -739,10 +742,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -1101,10 +1104,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1351,8 +1354,9 @@ pub trait Native: Send + Sync {
     }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -3564,6 +3568,41 @@ mod tests {
     }
 
     #[test]
+    fn an_app_keeps_the_batch_it_sends_while_its_engine_starts() {
+        // The web's engine runs on the page's thread: a Rust app's first
+        // batch comes while the engine starts, before the host hands the
+        // engine over. The views of the app before it are gone; its own
+        // stay (#4087).
+        let model = Model::default();
+        let first = |_: &Model| {
+            let (engine, batches) =
+                crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+            let batch = batches
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (engine, batch)
+        };
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let (old, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(old.control());
+        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        // The app reloads: the next engine's first batch comes before it
+        // started, as on the web.
+        model.set_up_engine(&mut config);
+        let (new, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(new.control());
+        let texts = model.texts().unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Count: 0").count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
     fn canvas_nodes_keep_their_centers_in_local_and_remote_scenes() {
         use nsh_core::{
             EventMask, MountItem, ViewKind,
@@ -4143,10 +4182,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {

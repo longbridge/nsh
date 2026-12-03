@@ -595,7 +595,6 @@ impl Decor {
             layer.setShadowPath(None);
         }
         let covered = covers_shadows && kind != Kind::Text;
-        let text = kind == Kind::Text;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -623,12 +622,12 @@ impl Decor {
             .map(|to| CGSize::new(to.size.width.0 as CGFloat, to.size.height.0 as CGFloat));
         match &mut self.visual {
             Some(visual) => visual.apply(
-                view, layer, style, local, radii, text, covered, corner, heading,
+                view, layer, style, local, radii, kind, covered, corner, heading,
             ),
             None => {
                 let mut visual = crate::visual::Visual::default();
                 visual.apply(
-                    view, layer, style, local, radii, text, covered, corner, heading,
+                    view, layer, style, local, radii, kind, covered, corner, heading,
                 );
                 if !visual.is_empty() {
                     self.visual = Some(Box::new(visual));
@@ -846,6 +845,11 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.colors = Some(colors);
     state.decor.blend = blend;
     drop(guard);
+    // Text leaves in a box that gained a backdrop become views above it
+    // (`NshView::takes_leaves`).
+    if reshape && view.has_leaves() && view.has_backdrop() {
+        view.materialize_leaves();
+    }
     if kind == Kind::Image {
         // An image decodes at its view's size, once that is known.
         crate::image::resume(view);
@@ -866,6 +870,32 @@ pub(crate) fn bare(s: &ViewState) -> bool {
         && style.clip_path().is_none()
         && style.blend_mode == Default::default()
         && !s.clips()
+        && s.anim.background.is_none()
+        && s.anim.border_color.is_none()
+        && s.shader.is_none()
+        && s.gpu.is_none()
+}
+
+/// [`bare`] but for a clip to its rectangle (no radii), which a cell
+/// leaf's box does itself (#2066).
+pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
+    let style = &s.style;
+    let rect = {
+        let r = style.radii();
+        r.top_left.0 <= 0.0
+            && r.top_right.0 <= 0.0
+            && r.bottom_left.0 <= 0.0
+            && r.bottom_right.0 <= 0.0
+    };
+    rect && s.background().is_transparent()
+        && !s.borders().is_visible()
+        && style.outline.width.0 <= 0.0
+        && style.effects.is_none()
+        && style.glass_effect == Default::default()
+        && style.macos_backdrop.is_none()
+        && style.tint_color.is_none()
+        && style.clip_path().is_none()
+        && style.blend_mode == Default::default()
         && s.anim.background.is_none()
         && s.anim.border_color.is_none()
         && s.shader.is_none()

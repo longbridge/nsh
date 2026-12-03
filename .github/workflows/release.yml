@@ -14,7 +14,7 @@ name: Release
 #
 # - Every night it builds the latest `main` and publishes it as the release
 #   `nightly`, a prerelease that is never the latest: `install.sh --nightly`
-#   installs it, `nsh update nightly` switches to it (its CLI is
+#   installs it, `nsh upgrade nightly` switches to it (its CLI is
 #   built with `NSH_CHANNEL=nightly`, and `nsh-release.json` names its
 #   revision). A night without new commits
 #   builds nothing. There is one `nightly` tag, moved to each build's commit,
@@ -40,7 +40,9 @@ name: Release
 # runtimes, which an installed nsh downloads from its own release
 # (`nsh component`). x86_64 Windows' archive also holds the release
 # runner's link kit, and its linker is the component
-# `nsh-windows-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
+# `nsh-windows-linker.tar.gz`; Apple silicon's likewise, with
+# `nsh-macos-linker.tar.gz`, and x86_64 Linux's with
+# `nsh-linux-linker.tar.gz`. The embedding SDKs are `nsh-embed-ios.zip` and
 # `nsh-embed-android.zip`. Publishing the draft runs `packages.yml` (Homebrew).
 
 on:
@@ -149,6 +151,8 @@ jobs:
           # apps into the system's Liquid Glass appearance (deployment stays
           # 15); an Intel Mac's last Xcode, 16.4, has the iOS 18 SDK, and its
           # simulators run iOS 18 at most.
+          # Apple silicon's macOS runner comes with its link kit (#1644), as
+          # x86_64 Windows' below.
           - name: macos-arm64
             os: macos-26
             embed: ios
@@ -259,6 +263,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown${{ matrix.name == 'macos-x86_64' && ',x86_64-apple-ios,x86_64-apple-ios-macabi' || '' }}${{ matrix.gnullvm && ',x86_64-pc-windows-gnullvm' || '' }}
+          # The macOS runner's link kit (#1644) takes rustc's metadata out of
+          # the rlibs and reads the runner's imports with the LLVM tools.
+          components: ${{ matrix.name == 'macos-arm64' && 'llvm-tools' || '' }}
 
       # The gnullvm runner's C code (QuickJS, zstd, ring) and its link need a
       # mingw toolchain; bindgen's libclang rejects the gnullvm triple, so it
@@ -352,7 +359,7 @@ jobs:
         with:
           cache: release-${{ matrix.name }}
 
-      # A nightly CLI knows its channel: `nsh update` stays on it.
+      # A nightly CLI knows its channel: `nsh upgrade` stays on it.
       # The release profile's fat LTO over one codegen unit links each of
       # the distribution's ~15 executables single-threaded, 5 to 25 minutes
       # apiece: thin LTO over 16 units takes a fraction of that for little
@@ -511,7 +518,7 @@ jobs:
           SHA: ${{ needs.plan.outputs.ref }}
         run: |
           short="${SHA:0:7}"
-          # What `nsh update nightly` compares its revision with.
+          # What `nsh upgrade nightly` compares its revision with.
           version=$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$SHA" --jq .content | base64 -d |
             sed -n 's/^version = "\(.*\)"$/\1/p' | head -1)
           date=$(date -u +%Y-%m-%d)
@@ -526,7 +533,7 @@ jobs:
           curl -fsSL https://nsh.dev/install.sh | sh -s -- --nightly
           \`\`\`
 
-          An installed nsh switches to it with \`nsh update nightly\`, and back with \`nsh update stable\`.
+          An installed nsh switches to it with \`nsh upgrade nightly\`, and back with \`nsh upgrade stable\`.
           NOTES
           )
           gh release delete nightly --cleanup-tag --yes 2> /dev/null || true

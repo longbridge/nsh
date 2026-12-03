@@ -385,9 +385,9 @@ touch's. In Rust `delta` is a `Percentage` and `phase` a `PinchPhase`.
 `tooltip` gives any element a hint, shown above it on the desktops (macOS, Windows, Linux, the GPUI backend and
 desktop browsers) once the pointer has rested on it for half a second, until the pointer leaves or presses it (at
 once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it), and on
-every device once the keyboard moves the focus to it, until the focus leaves or Escape is pressed (a click or a tap
-that focuses it leaves the hint to the pointer). The hint never takes the pointer or presses, so the element works
-exactly as it does without it.
+every device once the keyboard moves the focus to it, until the focus leaves (a click or a tap that focuses it leaves
+the hint to the pointer). The hint never takes the pointer, presses or keys, so the element works exactly as it does
+without it.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
@@ -499,7 +499,7 @@ its ref's `on_focus_in(..)` and `on_focus_out(..)`: moving between views inside 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). |
+| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). On a component (`<Button focusable={false}>`, `button().focusable(false)`) it goes on the view the component draws as its root. |
 | `onFocus` | `.on_focus(..)` | `() => void` | | Tab (or `focus()`) gave the view the keyboard focus. |
 | `onBlur` | `.on_blur(..)` | `() => void` | | The keyboard focus left the view. |
 | `onKeyDown` / `onKeyUp` | `.on_key_down(..)` / `.on_key_up(..)` | `(e: KeyEvent) => void` | | A hardware key went down on the focused view or inside it / came up on it. `KeyEvent` is `{ key, code, modifiers, repeat, defaultPrevented }`; one event bubbles to the enabled listening ancestors within the native window ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). |

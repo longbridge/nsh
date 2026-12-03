@@ -33,8 +33,8 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing is
-//! never overwritten. Programmatic changes (JS values, swapping editors)
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. Programmatic changes (JS values, swapping editors)
 //! report nothing. Offsets and lengths are UTF-16 units, as `NSString`'s.
 //!
 //! An input method's composition (the editor's marked text) is followed
@@ -3829,8 +3829,9 @@ fn attributed_text(
 
 /// A single-line field's text with its letter spacing and `color`: AppKit
 /// draws an attributed value with the attributes given, so they carry the
-/// font and color too. While the field is edited, its field editor is styled
-/// instead ([`apply_kern`]).
+/// font, color and the field's alignment and writing direction too (without
+/// a paragraph style the idle text is drawn left-aligned, #4165). While the
+/// field is edited, its field editor is styled instead ([`apply_kern`]).
 fn apply_field_text(field: &NSTextField, color: &NSColor, spacing: Points) {
     if field.currentEditor().is_some() {
         return;
@@ -3838,7 +3839,24 @@ fn apply_field_text(field: &NSTextField, color: &NSColor, spacing: Points) {
     let Some(font) = field.font() else {
         return;
     };
-    let text = attributed_text(&field.stringValue(), &font, color, spacing);
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setAlignment(field.alignment());
+    paragraph.setBaseWritingDirection(field.baseWritingDirection());
+    // As the cell's: a paragraph style's default word wrapping would move
+    // an overflowing word onto a hidden second line.
+    paragraph.setLineBreakMode(NSLineBreakMode::ByClipping);
+    let attributes = text_attributes(&font, color, spacing);
+    // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit
+    // attribute key taking an `NSParagraphStyle`.
+    unsafe { attributes.insert(NSParagraphStyleAttributeName, &paragraph) };
+    // SAFETY: a string and a dictionary of valid AppKit text attributes.
+    let text = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &field.stringValue(),
+            Some(&attributes),
+        )
+    };
     if !field
         .attributedStringValue()
         .isEqualToAttributedString(&text)
@@ -4490,18 +4508,21 @@ pub(crate) fn current_text(view: &NshView) -> Option<String> {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`;
-/// during a composition it waits for the composition to end.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// during a composition it waits for the composition to end. True when it
+/// is dropped as stale now: a selection JS set with it is stale too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
     let editor = input.editor.borrow().clone();
     if input.composition.borrow().is_some() || editor.marked_text().is_some() {
         *input.pending_value.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     *input.pending_value.borrow_mut() = None;
+    let stale = count < input.count.get();
     input.apply_value(text, count);
+    stale
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -4626,7 +4647,7 @@ fn commit_marked(view: &NSTextView) {
 
 /// Ends editing and gives the keyboard focus to the root `window` shows.
 /// The window takes it first: the root refuses it while a field edits
-/// during a click (a click elsewhere leaves the focus in the field).
+/// during a click (`input::down` decides where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
     window.makeFirstResponder(None);
     window.makeFirstResponder(Some(crate::input::root_in(surface, window).ns()));

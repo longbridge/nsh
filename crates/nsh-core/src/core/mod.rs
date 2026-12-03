@@ -2,6 +2,7 @@ mod canvas_render;
 mod classes;
 mod components;
 mod cull;
+mod focus_ring;
 mod follow;
 mod layout_scope;
 mod layout_tree;
@@ -155,6 +156,9 @@ struct RootState {
     screen: ScreenConfig,
     /// Modal options (modals).
     modal: ModalConfig,
+    /// `autoFocus={false}` (modals): opening it focuses no control in it
+    /// ([`Core::focus_opened_modals`]).
+    keeps_focus: bool,
     /// `transitionShader` (screens and modals), as the platform gets it.
     nav_shader: Option<crate::NavShader>,
     /// Where a header item goes (header items).
@@ -519,6 +523,8 @@ struct ShaderNode {
     progress: crate::shader::ShaderProgress,
     /// `maxSampleOffset` (effects and transitions).
     overflow: Points,
+    /// `renderScale` (`<Shader>`; `None`: 1).
+    render_scale: Option<f32>,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
@@ -753,6 +759,9 @@ struct Node {
     /// the platform draws one exactly where the layout reserved it. `None`
     /// off a terminal: the border as styled.
     cell_border: Option<u8>,
+    /// Its focus ring was last mounted inside its border box, as an
+    /// ancestor would clip it outside (`focus_ring.rs`).
+    ring_inside: bool,
     /// In a terminal, its layout laid it out as its accessibility label in
     /// place of its content (`terminal_layout`'s icon controls): mounted as
     /// [`ViewStyle::shows_label`], so the platform draws the label exactly
@@ -1090,6 +1099,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
+            ring_inside: false,
             cell_label: terminal_layout::Labelled::No,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
@@ -1156,6 +1166,9 @@ impl Node {
 struct TextContext<P> {
     text: Arc<AttributedText>,
     alignments: crate::AttachmentAlignments,
+    /// What the block asks of its engine beyond its characters
+    /// ([`crate::TextOptions`]: `textIndent`).
+    options: crate::TextOptions,
     /// The UTF-16 offsets of the attachments of [`Self::text`] that are
     /// the horizontal padding of a span ([`span_padding`]), not views.
     spacers: Vec<u32>,
@@ -1227,6 +1240,7 @@ impl<P> TextContext<P> {
         Self {
             layout_hash: text.layout_hash(),
             alignments: Default::default(),
+            options: Default::default(),
             spacers: Vec::new(),
             text,
             prepared: None,
@@ -1275,7 +1289,9 @@ const FIELD_SAMPLE: &str = "00000000000000000000";
 
 /// Measured leaves: text blocks and images with a known natural size.
 enum LeafContext<P> {
-    Text(TextContext<P>),
+    /// Boxed: a text's context is far larger than an image's, and a leaf
+    /// slot of every node would carry the difference.
+    Text(Box<TextContext<P>>),
     Image(Option<Size<Points>>),
     /// A registered native component's own size, once it reported one.
     Native(Option<Size<Points>>),
@@ -1484,6 +1500,10 @@ pub struct Core<M: TextEngine> {
     /// The warning about animated insets of views that are not sticky, or
     /// on the axis their scroll view does not scroll, was logged.
     inset_warned: bool,
+    /// The places a string was put in a view, outside a `Text`, already
+    /// warned about (debug builds: [`Core::warn_text_outside_text`]).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    text_outside_warned: rustc_hash::FxHashSet<Box<str>>,
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
@@ -1515,6 +1535,9 @@ pub struct Core<M: TextEngine> {
     /// when the platform shows them beyond the root view
     /// ([`Core::set_overlay_area`]).
     overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// The distance overlays without a `margin` of their own keep from the
+    /// edges of their room ([`Core::set_snap_to_window_margin`]).
+    snap_to_window_margin: Points,
     list_binds: Vec<ListBind>,
     /// The lists keeping items rendered ([`Core::sync_kept`]).
     kept_lists: Vec<Key>,
@@ -1560,8 +1583,10 @@ pub struct Core<M: TextEngine> {
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
     /// it comes back from, unless a `focus()` moves it out of that popup
-    /// ([`crate::element::ElementRef::focus_back`]).
-    focus_back: Option<(NodeId, Option<NodeId>)>,
+    /// ([`crate::element::ElementRef::focus_back`]); with the direction
+    /// it moves on past it in the Tab order
+    /// ([`crate::element::ElementRef::focus_past`]).
+    focus_back: Option<(NodeId, Option<NodeId>, Option<bool>)>,
     /// The focus the popups that give it back to these nodes opened
     /// with, when a pointer opened them
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
@@ -1640,10 +1665,11 @@ pub struct Core<M: TextEngine> {
     /// The focus shows (`focus-visible:`), decided when it was reported
     /// (`classes::focus_shows`) and again when a key is typed.
     focus_visible: bool,
-    /// The keyboard moved the focus, decided when it was reported
-    /// (`classes::keyboard_moves_focus`) and kept until it moves again,
-    /// whatever is typed meanwhile: only such a focus shows the hint of
-    /// the anchor it comes to (`overlay::focus_hints`).
+    /// The keyboard moved the focus, on a platform whose tooltips follow
+    /// it (`classes::focus_shows_hints`), decided when it was reported
+    /// and kept until it moves again, whatever is typed meanwhile: only
+    /// such a focus shows the hint of the anchor it comes to
+    /// (`overlay::focus_hints`).
     focus_by_keyboard: bool,
     /// A pointer moved the focus where it is (a press, a popup a press
     /// used giving it back), decided when it was reported and kept until
@@ -1660,6 +1686,11 @@ pub struct Core<M: TextEngine> {
     /// Modals made in this commit: each gives the keyboard focus to its
     /// first control as it opens (`focus_opened_modals`).
     modals_opened: Vec<(Key, NodeId)>,
+    /// The control an opening dialog gave the focus to, until the focus
+    /// is reported there or the user acts: that focus shows no hint, as
+    /// a desktop dialog's first control shows no tooltip when it opens,
+    /// so the first Escape closes the dialog (`classes::focus_reported`).
+    modal_focus_given: Option<NodeId>,
     /// The view in the `FOCUS_VISIBLE` state, by key and id
     /// (`classes::update_focus_visible`).
     focus_visible_on: Option<(Key, NodeId)>,
@@ -1897,6 +1928,7 @@ impl<M: TextEngine> Core<M> {
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
+            text_outside_warned: Default::default(),
             shaders: Default::default(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
@@ -1907,6 +1939,7 @@ impl<M: TextEngine> Core<M> {
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
             overlay_bounds: None,
+            snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
             selection_kept: Vec::new(),
@@ -1957,6 +1990,7 @@ impl<M: TextEngine> Core<M> {
             pointer_keymap: None,
             restoring_modal_focus: false,
             modals_opened: Vec::new(),
+            modal_focus_given: None,
             focus_visible_on: None,
             focus_visible_moved: false,
             projected_focus: Vec::new(),
@@ -2019,6 +2053,28 @@ impl<M: TextEngine> Core<M> {
         if self.root_overlay_shown() {
             self.needs_layout = true;
         }
+    }
+
+    /// The distance the overlays without a `margin` of their own (menus,
+    /// popovers, tooltips, popups) keep from the edges of the window's
+    /// safe area ([`crate::element::set_snap_to_window_margin`]): they are placed,
+    /// flipped and shrunk within it, so none touches the window's edge.
+    pub fn set_snap_to_window_margin(&mut self, margin: Points) {
+        let margin = Points(margin.0.max(0.0));
+        if self.snap_to_window_margin == margin {
+            return;
+        }
+        self.snap_to_window_margin = margin;
+        for (_, node) in &mut self.nodes {
+            if let Some(root) = node.root.as_mut()
+                && let Some(overlay) = root.overlay.as_mut()
+                && !overlay.margin_set
+            {
+                overlay.placed = None;
+                root.laid_out = None;
+            }
+        }
+        self.needs_layout = true;
     }
 
     /// The platform presents root `id` (a modal) at `size`, with `insets`
@@ -2260,8 +2316,8 @@ impl<M: TextEngine> Core<M> {
             .set_storage(crate::storage::Store::new(backend));
     }
 
-    /// The app's own data directory, what [`crate::element::data_dir`]
-    /// gives; `None`: it has none.
+    /// The app's data directory used by core services such as updates and
+    /// WebView downloads. Use `None` when the core has no data directory.
     pub fn set_data_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.components.runtime.set_data_dir(dir);
     }
@@ -3008,7 +3064,12 @@ impl<M: TextEngine> Core<M> {
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
                     let relink = node.inline && (pressable(before) || pressable(node.events));
+                    let overlay_listeners = node.is_overlay()
+                        && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
+                    if overlay_listeners {
+                        self.dirty_overlay_listeners();
+                    }
                     if key_events {
                         self.key_ancestry_dirty = true;
                     }
@@ -3277,10 +3338,16 @@ impl<M: TextEngine> Core<M> {
                 let options = &mut open.options;
                 // `Window.open` checked it already and threw; this guards
                 // every other way in.
+                // NSH's own windows (the update prompt) are not the app's:
+                // they neither need the grant nor count toward its `max`.
                 let open_now = self
                     .window_ids
                     .values()
-                    .filter(|(node, _)| *node != id && self.key(*node).is_ok())
+                    .filter(|(node, _)| {
+                        *node != id
+                            && self.key(*node).is_ok()
+                            && !self.windows.get(node).is_some_and(|w| w.builtin)
+                    })
                     .count();
                 // The first app window of the run inherits nsh.json's
                 // `"window"` launch defaults and the host's size: the host is
@@ -3321,6 +3388,7 @@ impl<M: TextEngine> Core<M> {
                 // A released app's implicit first window is the main window
                 // it always had, not one of its own: no grant to check.
                 if !open.implicit
+                    && !options.builtin
                     && let Err(message) =
                         self.access
                             .check_window(options.kind, &options.attributes, open_now)
@@ -3352,7 +3420,12 @@ impl<M: TextEngine> Core<M> {
                     .or(options.default_size);
                 self.windows.insert(
                     id,
-                    WindowRecord::opened(options.attributes.clone(), size, open.implicit),
+                    WindowRecord::opened(
+                        options.attributes.clone(),
+                        size,
+                        open.implicit,
+                        options.builtin,
+                    ),
                 );
                 self.window_ids
                     .insert(options.id.clone(), (id, options.restore_bounds));
@@ -3935,7 +4008,7 @@ impl<M: TextEngine> Core<M> {
         // whichever came first: the app's choice outranks a popup's
         // closing. A move inside the popup (its items' keys typed ahead of
         // the choice) or to a view that is gone does not.
-        if let Some((id, from)) = self.focus_back.take() {
+        if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
                 .iter()
@@ -3959,7 +4032,15 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            if !moved {
+            // A Tab that closed the popup moves on from its trigger,
+            // however the popup opened: the key says where the focus goes.
+            let past = past.filter(|_| !moved).and_then(|forward| {
+                let key = self.key(id).ok()?;
+                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
+            });
+            if let Some(to) = past {
+                self.commands.push((to, Command::Focus));
+            } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
                     // to the trigger the keyboard opened it from.
@@ -4047,6 +4128,9 @@ impl<M: TextEngine> Core<M> {
             // (`Access::media_url`), as an `<Image>` does.
             if let Command::Desktop(desktop) = &mut command {
                 self.check_menu_icons(desktop);
+                if id == crate::ROOT_ID {
+                    self.remember_app_menu(desktop);
+                }
             }
             // Lists resolved theirs in `update_lists`; a scroll view can
             // still scroll to its end.
@@ -4259,6 +4343,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.nodes.insert(Node::new(id, kind)) as Key;
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this id for the first time.
+        self.dirty_overlay_listeners();
         Ok(key)
     }
 
@@ -4274,6 +4360,8 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(alias));
         }
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this alias for the first time.
+        self.dirty_overlay_listeners();
         Ok(())
     }
 
@@ -4286,6 +4374,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.dirty_overlay_listeners();
         }
     }
 
@@ -4658,6 +4747,7 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5017,6 +5107,9 @@ impl<M: TextEngine> Core<M> {
             has_logical,
             rtl,
         } = record;
+        let hid_before = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.sticky.as_deref() != sticky.as_ref() {
@@ -5131,6 +5224,11 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        // Clipping decides whether a nowrap line takes its ellipsis.
+        let clip_changed = !view_same
+            && !node.inline
+            && node.kind == Kind::Text
+            && node.view_style.overflow_hidden != new_view.overflow_hidden;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -5156,6 +5254,9 @@ impl<M: TextEngine> Core<M> {
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if clip_changed {
+            self.mark(key, dirty::TEXT_BUILD);
+        }
         if align_changed {
             self.mark_text_block(key);
         } else if content_align_changed && let Some(place) = self.placed_in_text(key) {
@@ -5189,6 +5290,12 @@ impl<M: TextEngine> Core<M> {
             if padded && node.inline {
                 self.mark_text_block(key);
             }
+        }
+        let hid_after = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
+        if hid_before != hid_after {
+            self.dirty_overlays();
         }
         let mut flags = 0;
         if view_changed {
@@ -5539,6 +5646,26 @@ impl<M: TextEngine> Core<M> {
     /// `desktop`'s menu and tray icons as the app may load them
     /// ([`Self::media_source`]): a refused icon is dropped (the item shows
     /// none) and reported.
+    /// Keeps the application menu and its labels where `MenuBar` reads them
+    /// ([`crate::element::desktop::application_menu`]).
+    fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
+        use crate::desktop::DesktopCommand;
+        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+            DesktopCommand::SetMenu(items) => {
+                let items = items.clone();
+                Box::new(move |m| m.items = items)
+            }
+            DesktopCommand::SetMenuLabels(labels) => {
+                let labels = (**labels).clone();
+                Box::new(move |m| m.labels = labels)
+            }
+            _ => return,
+        };
+        let _entered = self.components.runtime.enter();
+        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
+        signal.update(change);
+    }
+
     fn check_menu_icons(&mut self, desktop: &mut crate::desktop::DesktopCommand) {
         use crate::{
             ImageSource,
@@ -6106,6 +6233,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderPaused(paused) => state.paused = paused,
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
+            Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -6134,6 +6262,12 @@ impl<M: TextEngine> Core<M> {
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
+            // Effects and transitions picture their children at full
+            // resolution: only a fill renders at a lower one.
+            let layer = match state.render_scale {
+                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
+                _ => layer,
+            };
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -6262,6 +6396,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderPaused(_)
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
+        | Prop::ShaderRenderScale(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -6752,6 +6887,10 @@ impl<M: TextEngine> Core<M> {
                 self.set_ui_theme(&json);
                 return Ok(());
             }
+            Prop::SnapToWindowMargin(margin) => {
+                self.set_snap_to_window_margin(margin);
+                return Ok(());
+            }
             Prop::LayoutDirection(rtl) => {
                 // The surface's direction (the root's): the user's language, as
                 // JS or the policy sets it.
@@ -7063,6 +7202,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HidesBottomBarWhenPushed(v) => {
                             c.hides_bottom_bar_when_pushed = v
                         }
+                        ScreenProp::ContentBackground(v) => c.content_background = v,
                         ScreenProp::HeaderBackTitle(v) => c.back_title = v,
                         ScreenProp::HeaderBackVisible(v) => c.back_visible = v,
                         ScreenProp::HeaderRightSystemItem(v) => c.right_system_item = v,
@@ -7070,6 +7210,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HeaderLeftSystemItem(v) => c.left_system_item = v,
                         ScreenProp::HeaderLeftSymbol(v) => c.left_symbol = v,
                         ScreenProp::HeaderRightItems(v) => c.right_items = v,
+                        ScreenProp::HeaderLeftItems(v) => c.left_items = v,
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
@@ -7121,9 +7262,23 @@ impl<M: TextEngine> Core<M> {
                         ModalProp::DefaultDetent(v) => c.default_detent = v,
                         ModalProp::Grabber(v) => c.grabber = v,
                         ModalProp::LargestUndimmedDetent(v) => c.largest_undimmed_detent = v,
+                        // The core's alone: no platform reads it.
+                        ModalProp::AutoFocus(v) => {
+                            root.keeps_focus = !v;
+                            return Ok(());
+                        }
                     }
                     flags |= dirty::MODAL;
                 }
+            }
+            Prop::Overlay(crate::OverlayProp::Trigger(trigger)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.trigger != trigger
+                {
+                    state.trigger = trigger;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
             }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
@@ -7147,7 +7302,16 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
+                    OverlayProp::Trigger(_) => unreachable!(),
                 });
+                if matches!(prop, OverlayProp::Margin(_))
+                    && let Some(state) = self.overlay_mut(key)
+                    && !state.margin_set
+                {
+                    state.margin_set = true;
+                    state.placed = None;
+                    self.needs_layout = true;
+                }
                 return Ok(());
             }
             Prop::Tooltip(content) => {
@@ -7480,6 +7644,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Warns, once per place (the component whose view it is in, else the
+    /// view), that string `child` put in view `parent` is not shown: text
+    /// shows in a `Text`. An empty string (a placeholder JS keeps) is
+    /// fine.
+    #[cfg(debug_assertions)]
+    fn warn_text_outside_text(&mut self, parent: Key, child: Key) {
+        let text = self.nodes[child as usize].text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let component = self.component_name_of(parent_id);
+        let site: Box<str> = match component {
+            Some(name) => name.into(),
+            None => format!("view {parent_id}").into(),
+        };
+        if self.text_outside_warned.contains(&site) {
+            return;
+        }
+        let text: String = text.chars().take(40).collect();
+        match component {
+            Some(name) => log::warn!(
+                target: "js",
+                "\"{text}\" in <{name}> is not shown: <{name}> puts its children in a view, and text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+            None => log::warn!(
+                target: "js",
+                "\"{text}\" in view {parent_id} is not shown: text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+        }
+        self.text_outside_warned.insert(site);
+    }
+
     /// Gives run `id` its node, in its block if it is in one (for any use
     /// other than holding text as a block's only child). Remove it from
     /// `runs` during allocation so the quota counts it only once, and
@@ -7598,6 +7795,15 @@ impl<M: TextEngine> Core<M> {
         // Inside a block or a span (not inside an attachment: its children
         // are its own layout's).
         let inline = p.kind == Kind::Text && !self.nodes[child as usize].fixed_view;
+        // A string in a view shows nothing: said in debug builds, where
+        // it is cheap to look, never in a release.
+        #[cfg(debug_assertions)]
+        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell)
+            && self.nodes[child as usize].kind == Kind::RawText
+        {
+            self.warn_text_outside_text(parent, child);
+        }
+        let p = &self.nodes[parent as usize];
         let pos = match before {
             Some(b) => {
                 let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
@@ -7618,6 +7824,7 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         self.nodes[parent as usize].children.insert(pos, child);
+        self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.rank_noted(child);
@@ -7780,6 +7987,7 @@ impl<M: TextEngine> Core<M> {
             self.queue_positions(parent);
         }
         self.nodes[key as usize].parent = NO_KEY;
+        self.dirty_overlays();
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -7935,6 +8143,10 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
+        if self.nodes[key as usize].is_overlay() {
+            self.dirty_overlays();
+        }
+        self.dirty_overlay_listeners();
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -7976,7 +8188,7 @@ impl<M: TextEngine> Core<M> {
             self.roots.retain(|&k| k != key);
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper);
+            self.overlay_released(key, state.wrapper, state.host.is_some());
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -8196,8 +8408,9 @@ impl<M: TextEngine> Core<M> {
     /// A dialog opening gives the keyboard focus to its first control, as
     /// the web's `<dialog>` and the desktops' dialogs do, unless the focus
     /// is already inside it or goes there in this commit (`autoFocus`, the
-    /// app's `focus()`). Desktops and the web only: a phone would raise
-    /// its keyboard for a field.
+    /// app's `focus()`), or the dialog says not to (its `autoFocus={false}`).
+    /// Desktops and the web only: a phone would raise its keyboard for a
+    /// field.
     fn focus_opened_modals(&mut self) {
         let opened = std::mem::take(&mut self.modals_opened);
         if !self.has_window() {
@@ -8214,6 +8427,7 @@ impl<M: TextEngine> Core<M> {
                 || !self.displayed_in_tree(modal)
                 // A window of the app's own is no dialog.
                 || self.window_ids.values().any(|(root, _)| *root == node.id)
+                || node.root.as_ref().is_some_and(|r| r.keeps_focus)
             {
                 continue;
             }
@@ -8245,15 +8459,20 @@ impl<M: TextEngine> Core<M> {
             // A field that focuses itself (`autoFocus`) is `Err`.
             if let Ok(Some(id)) = self.first_control(modal) {
                 self.commands.push((id, Command::Focus));
+                self.modal_focus_given = Some(id);
             }
         }
     }
 
-    /// The first view under `key` (depth first) the keyboard focus can go
-    /// to: an enabled input, or an enabled view that takes presses or is
-    /// `focusable`. Not in a hidden subtree, an overlay or another modal.
+    /// The first view under modal `key` (depth first) the keyboard focus
+    /// can go to: an enabled input, or an enabled view that takes presses
+    /// or is `focusable`. Not in a hidden subtree, another modal or an
+    /// overlay shown elsewhere (or not at all). An overlay shown in this
+    /// modal's own root view counts where the app put it, as in the Tab
+    /// order: a dialog may draw its panel in one.
     /// `Err` when an input under it focuses itself (`autoFocus`).
     fn first_control(&self, key: Key) -> Result<Option<NodeId>, ()> {
+        let host = self.nodes[key as usize].id;
         let mut found = None;
         let mut stack: Vec<Key> = self.nodes[key as usize]
             .children
@@ -8263,7 +8482,10 @@ impl<M: TextEngine> Core<M> {
             .collect();
         while let Some(k) = stack.pop() {
             let node = &self.nodes[k as usize];
-            if matches!(node.kind, Kind::Overlay | Kind::Modal)
+            let shown_elsewhere =
+                node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host != Some(host));
+            if node.kind == Kind::Modal
+                || shown_elsewhere
                 || node.layout.is_some_and(|l| self.layout.displays_none(l))
             {
                 continue;
@@ -8287,6 +8509,64 @@ impl<M: TextEngine> Core<M> {
             stack.extend(node.children.iter().rev().copied());
         }
         Ok(found)
+    }
+
+    /// The stop after `key` in the Tab order (`forward`) or before it, as
+    /// the keyboard focus would move from it: of the dialog `key` is in, or
+    /// else its window's root view, depth first in the app's tree (an
+    /// overlay where the app put it), wrapping around at the ends. The
+    /// stops are those of [`Self::first_control`]; not under `skip` (the
+    /// popup closing), another modal, an overlay not shown or a hidden
+    /// subtree. `None` when no other view is a stop.
+    fn tab_neighbor(&self, key: Key, forward: bool, skip: Option<Key>) -> Option<NodeId> {
+        let mut scope = key;
+        while self.nodes[scope as usize].parent != NO_KEY
+            && self.nodes[scope as usize].kind != Kind::Modal
+        {
+            scope = self.nodes[scope as usize].parent;
+        }
+        let mut stops = Vec::new();
+        let mut at = None;
+        let mut stack = vec![scope];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let hidden = (k != scope && node.kind == Kind::Modal)
+                || Some(k) == skip
+                || (node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host.is_none()))
+                || node.layout.is_some_and(|l| self.layout.displays_none(l));
+            if hidden {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            let stop = !disabled
+                && match node.input {
+                    Some(_) => focusable != Some(false),
+                    None => {
+                        focusable == Some(true)
+                            || (focusable.is_none()
+                                && node.mounted_events().contains(EventKind::Press))
+                    }
+                };
+            if k == key {
+                at = Some(stops.len());
+                stops.push(node.id);
+            } else if stop {
+                stops.push(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let at = at?;
+        let n = stops.len();
+        if n < 2 {
+            return None;
+        }
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        Some(stops[next])
     }
 
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
@@ -8466,38 +8746,40 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.inline = inline;
-        if node.kind != Kind::Text {
-            // Other elements inside text are not supported; they are ignored.
-            return;
-        }
-        if inline {
-            // Block -> span: spans have no layout node or native view; the
-            // span keeps the style for when it is a block again.
-            if let Some(l) = node.layout.take() {
-                if node.base_layout.is_none() {
-                    node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+        if node.kind == Kind::Text {
+            if inline {
+                // Block -> span: spans have no layout node or native view; the
+                // span keeps the style for when it is a block again.
+                if let Some(l) = node.layout.take() {
+                    if node.base_layout.is_none() {
+                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    }
+                    self.layout.remove(l);
                 }
-                self.layout.remove(l);
-            }
-            if node.created {
-                node.created = false;
-                self.mount.push(MountItem::Delete { id: node.id });
-            }
-        } else {
-            // A fixed text keeps its style: the layout node takes it with
-            // the position it is fixed at ([`Self::sync_layout_style`]).
-            let style = if node.fixed_view {
-                node.base_layout.as_deref().cloned()
+                if node.created {
+                    node.created = false;
+                    self.mount.push(MountItem::Delete { id: node.id });
+                }
             } else {
-                node.base_layout.take().map(|b| *b)
+                // A fixed text keeps its style: the layout node takes it with
+                // the position it is fixed at ([`Self::sync_layout_style`]).
+                let style = if node.fixed_view {
+                    node.base_layout.as_deref().cloned()
+                } else {
+                    node.base_layout.take().map(|b| *b)
+                }
+                .unwrap_or_default();
+                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let layout = self.layout.new_leaf_with_context(style, cx);
+                self.layout.set_tag(layout, key);
+                node.layout = Some(layout);
+                self.mark(key, dirty::TEXT_BUILD);
             }
-            .unwrap_or_default();
-            let cx = LeafContext::Text(TextContext::new(Arc::default()));
-            let layout = self.layout.new_leaf_with_context(style, cx);
-            self.layout.set_tag(layout, key);
-            node.layout = Some(layout);
-            self.mark(key, dirty::TEXT_BUILD);
         }
+        // Other elements inside text are not supported; they are ignored. A
+        // watched span changing its inline context can change the block that
+        // listens for its hint.
+        self.dirty_overlay_listeners();
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -8622,6 +8904,7 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
+        self.dirty_overlays();
         if !kind.is_container() {
             return;
         }
@@ -9343,6 +9626,45 @@ impl<M: TextEngine> Core<M> {
         None
     }
 
+    /// `textIndent` in effect for `key`: the nearest node that sets it,
+    /// with an `em` value resolved against that node's font size (an
+    /// inherited length does not grow with a child's font, as in CSS).
+    fn inherited_text_indent(&self, key: Key) -> Option<Points> {
+        let mut k = key;
+        while k != NO_KEY {
+            let style = &self.nodes[k as usize].text_style;
+            // A node sets one of the two (`textIndent` clears the other).
+            if let Some(em) = style.text_indent_em {
+                return Some(Points(self.font_size_at(k) * em));
+            }
+            if let Some(points) = style.text_indent {
+                return Some(points);
+            }
+            k = self.nodes[k as usize].parent;
+        }
+        None
+    }
+
+    /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
+    /// percentage of the inherited one), else the one it inherits.
+    fn font_size_at(&self, key: Key) -> f32 {
+        let mut em = 1.0f32;
+        let mut k = key;
+        loop {
+            let style = &self.nodes[k as usize].text_style;
+            if let Some(scale) = style.font_size_em {
+                em *= scale;
+            } else if let Some(size) = style.font_size {
+                return size.0 * em;
+            }
+            let parent = self.nodes[k as usize].parent;
+            if parent == NO_KEY {
+                return self.base_text_style().font_size.0 * em;
+            }
+            k = parent;
+        }
+    }
+
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
@@ -9377,10 +9699,20 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         // Its own style's and classes' (`numberOfLines`, `textOverflow`).
         let class = node.class_props.as_deref();
-        let max_lines = class.and_then(|c| c.number_of_lines).unwrap_or(0);
-        let ellipsize = class.and_then(|c| c.ellipsize).unwrap_or_default();
+        let explicit_ellipsize = class.and_then(|c| c.ellipsize);
+        let ellipsize = explicit_ellipsize.unwrap_or_default();
         let inherited = self.inherited_text_style(key);
         let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        // As in CSS, a nowrap line that clips and sets an ellipsis is cut
+        // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
+        let clamps_nowrap = no_wrap == Some(true)
+            && node.view_style.overflow_hidden
+            && explicit_ellipsize.is_some_and(|mode| mode != crate::EllipsizeMode::Clip);
+        let max_lines = match class.and_then(|c| c.number_of_lines) {
+            Some(lines) if lines > 0 => lines,
+            _ if clamps_nowrap => 1,
+            _ => 0,
+        };
         let (align, physical) = node
             .text_style
             .text_align
@@ -9408,6 +9740,10 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
+        let options = crate::TextOptions::default().indent(
+            self.inherited_text_indent(key)
+                .map(|indent| indent * multiplier),
+        );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
@@ -9443,7 +9779,7 @@ impl<M: TextEngine> Core<M> {
             cx.pretty = pretty.then(|| Box::new((f32::NAN, Points::ZERO)));
             cx.laid_out = None;
         }
-        if *cx.text == text && cx.alignments == alignments {
+        if *cx.text == text && cx.alignments == alignments && cx.options == options {
             if inserted {
                 // New attachment views: placed with the next final layout.
                 cx.laid_out = None;
@@ -9453,6 +9789,7 @@ impl<M: TextEngine> Core<M> {
         if !cx.text.metadata_eq(&text)
             && !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && cx.text.rendering_eq(&text)
         {
             cx.text = Arc::new(text);
@@ -9465,6 +9802,7 @@ impl<M: TextEngine> Core<M> {
         // text has a layout of its own text, made again).
         if !inserted
             && cx.alignments == alignments
+            && cx.options == options
             && colors_at_draw
             && cx
                 .laid_out
@@ -9481,8 +9819,10 @@ impl<M: TextEngine> Core<M> {
             return true;
         }
         cx.metadata_changed = false;
-        let same_layout = cx.text.layout_eq(&text) && cx.alignments == alignments;
+        let same_layout =
+            cx.text.layout_eq(&text) && cx.alignments == alignments && cx.options == options;
         cx.alignments = alignments;
+        cx.options = options;
         cx.text = Arc::new(text);
         // Platform typesetting state embeds colors too (unless it draws
         // them from the text, above): rebuild it.
@@ -9493,7 +9833,7 @@ impl<M: TextEngine> Core<M> {
             p.0 = f32::NAN;
         }
         if !same_layout {
-            cx.layout_hash = cx.alignments.layout_hash(&cx.text);
+            cx.layout_hash = text_layout_hash(&cx.alignments, &cx.text, &cx.options);
             cx.cache = None;
             cx.baseline = None;
             cx.same_lines = None;
@@ -9992,6 +10332,7 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            self.dirty_overlays();
             self.needs_layout = true;
         }
     }
@@ -10465,6 +10806,9 @@ impl<M: TextEngine> Core<M> {
         if !right && !config.right_items.is_empty() {
             room -= config.right_items.len() as f32 * BUTTON;
         }
+        if !left && !config.left_items.is_empty() {
+            room -= config.left_items.len() as f32 * BUTTON;
+        }
         // Not the stack's first screen: a back button leads the bar.
         let first = self.nodes[screen.parent as usize].children.first() == Some(&key);
         if !left && config.back_visible && !first {
@@ -10795,8 +11139,15 @@ impl<M: TextEngine> Core<M> {
                 if matches!(&cx.laid_out, Some(l) if l.content == content) {
                     continue;
                 }
-                let text = Arc::new(fitted(engine, &cx.text, &cx.alignments, size, min));
-                let prepared = engine.prepare_aligned(&text, &cx.alignments);
+                let text = Arc::new(fitted(
+                    engine,
+                    &cx.text,
+                    &cx.alignments,
+                    &cx.options,
+                    size,
+                    min,
+                ));
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
                 let text_layout = engine.layout(&prepared, size);
                 cx.laid_out = Some(LaidText {
                     content,
@@ -10838,9 +11189,9 @@ impl<M: TextEngine> Core<M> {
                 // a window's resize does to most text, typeset for nothing.
                 Some(l) if keeps_lines(cx, l, size) => l.layout.clone(),
                 _ => {
-                    let prepared = cx
-                        .prepared
-                        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                    let prepared = cx.prepared.get_or_insert_with(|| {
+                        engine.prepare_with(&cx.text, &cx.alignments, &cx.options)
+                    });
                     let layout =
                         engine.layout(prepared, Size::new(typeset(size.width), size.height));
                     if report_lines {
@@ -11089,6 +11440,7 @@ impl<M: TextEngine> Core<M> {
             self.set_frame(key, frame);
         }
         self.sync_cell_style(key, layout, &unrounded);
+        self.sync_focus_ring(key);
         let kind = self.nodes[key as usize].kind;
         if kind == Kind::Input {
             let content = content_box(&l);
@@ -11491,6 +11843,23 @@ impl<M: TextEngine> Core<M> {
             .expect("list")
             .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
         let mut anchor = 0.0;
+        // Extras first: a footer that shrank moves the content's end, and
+        // rows measured after it are judged against the offset the
+        // shrunk content allows (#3925).
+        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
+            .into_iter()
+            .zip(extras)
+        {
+            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured_extra(kind, size);
+            }
+        }
+
         for &(index, cell) in &ready {
             // Waiting for JS's render: it keeps its estimate (or the size
             // measured last) until the holder arrives and lays it out
@@ -11503,19 +11872,6 @@ impl<M: TextEngine> Core<M> {
                 let size = main_of(self.rounded_layout(cell_layout).size);
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
                 anchor += list.measured(index, size);
-            }
-        }
-        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
-            .into_iter()
-            .zip(extras)
-        {
-            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured_extra(kind, size);
             }
         }
 
@@ -12408,6 +12764,7 @@ fn fitted<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
     alignments: &crate::AttachmentAlignments,
+    options: &crate::TextOptions,
     size: Size<Points>,
     min: f32,
 ) -> AttributedText {
@@ -12431,10 +12788,16 @@ fn fitted<M: TextEngine>(
             max_lines: 0,
             ..t.clone()
         };
-        let full = engine.measure(&engine.prepare_aligned(&all, alignments), Some(size.width));
+        let full = engine.measure(
+            &engine.prepare_with(&all, alignments, options),
+            Some(size.width),
+        );
         let limited = if t.max_lines > 0 {
             engine
-                .measure(&engine.prepare_aligned(t, alignments), Some(size.width))
+                .measure(
+                    &engine.prepare_with(t, alignments, options),
+                    Some(size.width),
+                )
                 .height
         } else {
             Points(f32::INFINITY)
@@ -12658,7 +13021,7 @@ fn text_baseline<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let baseline = engine.first_baseline(prepared, Points(width));
     cx.baseline = Some((width, baseline));
     baseline
@@ -12899,7 +13262,7 @@ fn measure_text<M: TextEngine>(
             }
             let prepared = cx
                 .prepared
-                .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+                .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
             // Round up so rendering never truncates the last glyph, to a
             // device pixel: to a whole point the box grows past the text by
             // up to a point, all of it below the last line.
@@ -12982,7 +13345,7 @@ fn narrower_lines<M: TextEngine>(
     }
     let prepared = cx
         .prepared
-        .get_or_insert_with(|| engine.prepare_aligned(&cx.text, &cx.alignments));
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
     let height = engine.measure(prepared, Some(width)).height;
     // How short the last line is at `w`, `None` past a line more.
     let short = |w: Points| -> Option<bool> {
@@ -13191,6 +13554,20 @@ fn root_style(viewport: Size<Points>) -> taffy::Style {
     };
     crate::style::resolve_normal_alignment(&mut style);
     style
+}
+
+/// The hash of a text context's content, attachments and options: it keys
+/// the measurement caches.
+fn text_layout_hash(
+    alignments: &crate::AttachmentAlignments,
+    text: &crate::AttributedText,
+    options: &crate::TextOptions,
+) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    alignments.layout_hash(text).hash(&mut h);
+    options.indent.map(|indent| indent.0.to_bits()).hash(&mut h);
+    h.finish()
 }
 
 /// `align` in a layout of direction `rtl`: left and right trade places
@@ -13498,7 +13875,9 @@ fn opt_rc_eq<T: PartialEq>(a: Option<&Rc<T>>, b: Option<&Rc<T>>) -> bool {
 /// text, images their image, native components the size they report.
 fn leaf_context<P>(kind: Kind) -> Option<LeafContext<P>> {
     match kind {
-        Kind::Text | Kind::Input => Some(LeafContext::Text(TextContext::new(Arc::default()))),
+        Kind::Text | Kind::Input => Some(LeafContext::Text(Box::new(TextContext::new(
+            Arc::default(),
+        )))),
         Kind::Image => Some(LeafContext::Image(None)),
         Kind::Native => Some(LeafContext::Native(None)),
         _ => None,

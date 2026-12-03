@@ -42,8 +42,10 @@
 //!   which goes on to what is under the pointer, or by Tab), the keyboard
 //!   focus returns to the trigger on the desktops.
 //!
-//! Typeahead binds one key per character, `a`–`z` and `0`–`9`: the
-//! letters and digits of a US layout, without input methods.
+//! Typeahead binds one key per character, `a`–`z` (with Shift too) and
+//! `0`–`9`: the letters and digits of a US layout, without input methods.
+//! While a string is being typed, Space goes on it rather than opening or
+//! choosing (`listbox::bind_typeahead`).
 
 use std::rc::Rc;
 
@@ -265,6 +267,10 @@ pub struct SelectProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes it for screen readers (its error
+    /// or help line), read on the trigger after its name each time it is
+    /// focused, as a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Desktops: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -742,6 +748,7 @@ pub fn Select(props: SelectProps, cx: Scope<SelectEvent>) -> impl IntoElement {
             $t.element_ref(&anchor)
                 .role(AccessibilityRole::Combobox)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 // While the list is open the trigger keeps the keyboard
                 // focus: the highlighted row is its active descendant.
                 .accessibility_active_descendant(

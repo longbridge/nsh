@@ -61,11 +61,11 @@ use nsh_core::{
     Command, EventKind, EventPayload, Points, ScrollBehavior, Size, StickyCell, ViewKind,
     geometry::point,
     scroll::{
-        ease_out, indicator_alpha, indicator_span_within, projected, rate, reveal_focus_delta,
-        snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
+        ease_out, indicator_alpha, indicator_hold_left, indicator_span_within, projected, rate,
+        reveal_focus_delta, snap_duration, sticky_shift, thumb_scroll, wheel_glide::Glide,
     },
 };
-use objc2::{MainThreadOnly, define_class, msg_send, rc::Retained};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained};
 use objc2_app_kit::{NSResponder, NSScroller, NSScrollerStyle, NSView};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGColor;
@@ -365,6 +365,9 @@ pub(crate) struct Live {
     report: bool,
     /// When the indicator was last shown (ms).
     shown: f64,
+    /// A wake-up for the end of the indicator's hold is on its way
+    /// ([`wake_after_hold`]).
+    hold_timer: bool,
     /// The indicator's opacity.
     alpha: f32,
     /// The surface is dark (the indicator's color).
@@ -393,6 +396,10 @@ pub(crate) struct Live {
     commit_at: f64,
     /// A bounds-commit task is scheduled.
     commit_armed: bool,
+    /// Sticky cells pinned while the offset shows as a layer transform:
+    /// their layers moved, their `NSView` frames wait for the bounds
+    /// commit ([`pin_sticky`], [`place_shifted`]).
+    shifted: Shifted,
     /// Since when the armed commit found the view at rest (ms): it waits
     /// for the display link to rest at most [`REST_WAIT`] from then.
     rested_at: Option<f64>,
@@ -1282,6 +1289,31 @@ fn arm_commit(surface: &Rc<Surface>, view: &NshView) {
     later(COMMIT_MS, move || commit(key, id));
 }
 
+/// Views whose layers show a sticky shift their `NSView` frames do not
+/// have yet ([`Live::shifted`]).
+#[derive(Default, Clone)]
+pub(crate) struct Shifted(Vec<NshView>);
+
+impl std::fmt::Debug for Shifted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shifted({})", self.0.len())
+    }
+}
+
+/// Gives the sticky cells of `view` pinned by their layers alone
+/// ([`pin_sticky`]) their `NSView` frames, as its offset reaches its
+/// container's bounds ([`NshView::commit_bounds`]): AppKit's hit tests,
+/// conversions and accessibility read the frames.
+pub(crate) fn place_shifted(view: &NshView) {
+    let cells = match view.state_mut().scroll.as_mut() {
+        Some(s) if !s.live.shifted.0.is_empty() => std::mem::take(&mut s.live.shifted.0),
+        _ => return,
+    };
+    for cell in cells {
+        cell.place();
+    }
+}
+
 /// The longest a bounds commit waits for the display link to rest once the
 /// view is at rest (ms): past the indicator's fade, so a scroll alone
 /// commits when nothing draws, while an animation that keeps the link
@@ -1614,14 +1646,99 @@ fn ensure_ticking(surface: &Rc<Surface>, view: &NshView) {
             fading = !fading;
             surface.cosmetic_frame(fading);
         }
-        if left == Tick::Done
-            && let Some(s) = view.state_mut().scroll.as_mut()
-        {
+        if matches!(left, Tick::Busy | Tick::Fading) {
+            return deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0));
+        }
+        if left == Tick::Hold {
+            // Measure remaining hold from the current monotonic clock, not the
+            // display link timestamp, because `shown` comes from `now()`.
+            let wait = view
+                .state_mut()
+                .scroll
+                .as_mut()
+                .map(|s| indicator_hold_left(self::now() - s.live.shown));
+            match wait {
+                Some(Some(ms)) => {
+                    if let Some(s) = view.state_mut().scroll.as_mut() {
+                        s.live.ticking = false;
+                    }
+                    wake_after_hold(surface, &view, ms);
+                    return Next::Done;
+                }
+                Some(None) => return Next::Frame,
+                None => {}
+            }
+        }
+        if let Some(s) = view.state_mut().scroll.as_mut() {
             s.live.ticking = false;
         }
-        match left {
-            Tick::Done => Next::Done,
-            _ => deadline(&view).map_or(Next::Frame, |ms| Next::At(ms / 1000.0)),
+        Next::Done
+    });
+}
+
+/// What [`wake_after_hold`] should do when its timer fires.
+enum HoldWake {
+    Done,
+    ClearOverlay,
+    Rearm(u64),
+    Fade,
+}
+
+/// Nothing changes on screen until the indicator's hold ends: no frames until
+/// then, or following the end of a stream would run the display link all along.
+fn wake_after_hold(surface: &Rc<Surface>, view: &NshView, ms: u64) {
+    let armed = view
+        .state_mut()
+        .scroll
+        .as_mut()
+        .is_some_and(|s| !std::mem::replace(&mut s.live.hold_timer, true));
+    if !armed {
+        return;
+    }
+    let key = surface.key();
+    let view = dispatch2::MainThreadBound::new(view.clone(), view.mtm());
+    later(ms, move || {
+        let view = view.into_inner(MainThreadMarker::new().expect("main queue"));
+        let attached = mapped(&view);
+        let action = view
+            .state_mut()
+            .scroll
+            .as_mut()
+            .map_or(HoldWake::Done, |s| {
+                s.live.hold_timer = false;
+                // No frames come out of the window: the indicator is gone when it returns.
+                if !attached {
+                    let had_indicator = s.live.alpha > 0.0;
+                    s.live.alpha = 0.0;
+                    if had_indicator {
+                        HoldWake::ClearOverlay
+                    } else {
+                        HoldWake::Done
+                    }
+                } else if s.live.alpha <= 0.0
+                    || s.live.ticking
+                    || matches!(s.live.phase, Phase::Thumb { .. })
+                {
+                    HoldWake::Done
+                } else if let Some(rem) = indicator_hold_left(now() - s.live.shown) {
+                    HoldWake::Rearm(rem)
+                } else {
+                    HoldWake::Fade
+                }
+            });
+        match action {
+            HoldWake::Done => {}
+            HoldWake::ClearOverlay => update_overlays(&view),
+            HoldWake::Rearm(rem) => {
+                if let Some(surface) = Surface::with_key(key) {
+                    wake_after_hold(&surface, &view, rem);
+                }
+            }
+            HoldWake::Fade => {
+                if let Some(surface) = Surface::with_key(key) {
+                    ensure_ticking(&surface, &view);
+                }
+            }
         }
     });
 }
@@ -1673,7 +1790,16 @@ enum Tick {
     Done,
     /// Motion, input it waits for, or the refresh spinner.
     Busy,
+    /// Only the indicator's hold remains.
+    Hold,
     /// Only the indicator's fade.
+    Fading,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Indicator {
+    Gone,
+    Holding,
     Fading,
 }
 
@@ -1843,18 +1969,23 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             return Tick::Done;
         };
         let resampling = s.live.resampled.is_some();
-        let mut fading = false;
+        let mut indicator = Indicator::Gone;
         let mut overlays = false;
         if matches!(s.live.phase, Phase::Thumb { .. }) {
             // A held thumb stays until it is let go (`thumb_end`).
             s.live.shown = now;
         } else if s.live.alpha > 0.0 {
-            let alpha = indicator_alpha(now - s.live.shown);
+            let since = now - s.live.shown;
+            let alpha = indicator_alpha(since);
             if alpha != s.live.alpha {
                 s.live.alpha = alpha;
                 overlays = true;
             }
-            fading = alpha > 0.0;
+            indicator = match indicator_hold_left(since) {
+                Some(_) => Indicator::Holding,
+                None if alpha > 0.0 => Indicator::Fading,
+                None => Indicator::Gone,
+            };
         }
         if matches!(s.live.phase, Phase::Idle) && s.live.dismissing {
             s.live.dismissing = false;
@@ -1876,7 +2007,7 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
             overlays = true;
         }
         (
-            what_is_left(&s.live.phase, resampling, fading, spinning),
+            what_is_left(&s.live.phase, resampling, indicator, spinning),
             overlays,
         )
     };
@@ -1890,19 +2021,21 @@ fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Tick {
 /// (an animated scroll, a glide, a mouse wheel coming to rest, the wait
 /// for momentum), trackpad offsets still to show (`resampling`) or the
 /// refresh spinner (`spinning`) keep it busy; the phases events drive
-/// (a trackpad gesture, a held thumb) wait for them; the indicator's fade
-/// (`fading`) is all that may be left.
-fn what_is_left(phase: &Phase, resampling: bool, fading: bool, spinning: bool) -> Tick {
+/// (a trackpad gesture, a held thumb) wait for them; otherwise only the
+/// indicator's hold or fade may be left.
+fn what_is_left(phase: &Phase, resampling: bool, indicator: Indicator, spinning: bool) -> Tick {
     let moving = !matches!(
         phase,
         Phase::Idle | Phase::Thumb { .. } | Phase::Wheel { gesture: true, .. }
     );
     if moving || resampling || spinning {
         Tick::Busy
-    } else if fading {
-        Tick::Fading
     } else {
-        Tick::Done
+        match indicator {
+            Indicator::Fading => Tick::Fading,
+            Indicator::Holding => Tick::Hold,
+            Indicator::Gone => Tick::Done,
+        }
     }
 }
 
@@ -2205,22 +2338,28 @@ fn with_cell(surface: &Surface, view: &NshView, id: nsh_core::NodeId, f: impl Fn
 
 /// Translates the sticky cells to the offset.
 fn pin_sticky(surface: &Surface, view: &NshView) {
-    let (cells, offset, horizontal) = {
+    let (cells, offset, horizontal, layered) = {
         let state = view.state();
         let Some(s) = &state.scroll else { return };
         if s.sticky.is_empty() {
             return;
         }
+        // While the offset shows as a layer transform (`apply_offset`), the
+        // cells move by their layers too: an `NSView` frame change makes
+        // AppKit walk the window's views at the next commit, several ms a
+        // frame on a long page. Their frames follow with the bounds.
+        let layered = s.live.commit_armed;
         let lead = if s.horizontal {
             s.behavior.content_inset.left.0
         } else {
             s.behavior.content_inset.top.0
         };
-        (s.sticky.clone(), main(s) - lead, s.horizontal)
+        (s.sticky.clone(), main(s) - lead, s.horizontal, layered)
     };
     // An animated offset is the graph's (pinned again with its frames,
     // `pin_animated_sticky`, when it is being written).
     let anim = surface.anim.try_borrow().ok();
+    let mut shifted = Vec::new();
     for c in &cells {
         let extra = c.offset.zip(anim.as_ref()).map_or(0.0, |(n, a)| a.value(n));
         let t = sticky_shift(Points(offset + extra), c.start, c.end).0;
@@ -2230,10 +2369,24 @@ fn pin_sticky(surface: &Surface, view: &NshView) {
                 let mut cs = cell.state_mut();
                 std::mem::replace(&mut cs.shift, shift) != shift
             };
-            if changed {
+            if changed && layered {
+                cell.shift_layer();
+                shifted.push(cell.clone());
+            } else if changed {
                 cell.place();
             }
         });
+    }
+    drop(anim);
+    if !shifted.is_empty() {
+        let mut state = view.state_mut();
+        if let Some(s) = state.scroll.as_mut() {
+            for cell in shifted {
+                if !s.live.shifted.0.contains(&cell) {
+                    s.live.shifted.0.push(cell);
+                }
+            }
+        }
     }
 }
 
@@ -3729,17 +3882,39 @@ mod tests {
             momentum: false,
             end: true,
         };
-        assert_eq!(what_is_left(&gliding, false, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, false), Tick::Fading);
-        assert_eq!(what_is_left(&Phase::Idle, false, false, false), Tick::Done);
-        assert_eq!(what_is_left(&Phase::Idle, true, true, false), Tick::Busy);
-        assert_eq!(what_is_left(&Phase::Idle, false, true, true), Tick::Busy);
+        assert_eq!(
+            what_is_left(&gliding, false, Indicator::Fading, false),
+            Tick::Busy
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Holding, false),
+            Tick::Hold
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, false),
+            Tick::Fading
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Gone, false),
+            Tick::Done
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, true, Indicator::Fading, false),
+            Tick::Busy
+        );
+        assert_eq!(
+            what_is_left(&Phase::Idle, false, Indicator::Fading, true),
+            Tick::Busy
+        );
         let waiting = Phase::AwaitMomentum {
             since: 0.0,
             lift: 0.0,
             speed: Offset::default(),
         };
-        assert_eq!(what_is_left(&waiting, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&waiting, false, Indicator::Fading, false),
+            Tick::Busy
+        );
         let gliding = Phase::Coast {
             start: 0.0,
             x: Motion::Still(0.0),
@@ -3749,7 +3924,10 @@ mod tests {
             },
             momentum: true,
         };
-        assert_eq!(what_is_left(&gliding, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&gliding, false, Indicator::Fading, false),
+            Tick::Busy
+        );
     }
 
     #[test]
@@ -3906,7 +4084,10 @@ mod tests {
             y: Motion::spring(0.0, 0.0, speed, 0.0),
             momentum: true,
         };
-        assert_eq!(what_is_left(&bounce, false, true, false), Tick::Busy);
+        assert_eq!(
+            what_is_left(&bounce, false, Indicator::Fading, false),
+            Tick::Busy
+        );
     }
 
     /// Past an edge a trackpad stretches content as stiffly as

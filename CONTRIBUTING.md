@@ -68,6 +68,14 @@ A new feature, one NSH does not have in any form, is accepted only when all of t
   "unsupported" errors.
 - **Its cost is measured and justified**: dependencies, binary size, build time and start-up time.
 
+**Code, not configuration.** NSH follows convention over configuration and keeps a small, simple API. `nsh.json`
+holds what every app must declare (identity, version, signing, the few packaging choices that have no sensible
+default); it is not a way to reach every option of a platform's manifest or build system. A request for a new
+configuration key that covers one platform feature (an Android `<meta-data>` entry, an extra Info.plist key, a
+Gradle or Xcode setting) is declined: build it in the app's code or a platform extension, or publish an nshm. Every
+key added becomes a format NSH must document, validate and keep compatible on every platform, and a framework that
+grows one per request ends up as large as the Android or Xcode build systems it wraps.
+
 When a proposal fails these points but the feature is still worth sharing, the answer is an nshm, not a smaller
 version in NSH; reviewers point there instead of reviewing the code.
 
@@ -235,6 +243,12 @@ a prop, a style key, a Tailwind utility or variant, an `nsh.json` key, a CLI com
 the SDKs — lists it in the description under a `## Public API` section, grouped by crate or module, with the
 signature as a reviewer would read it in the docs. Say what each item is for in one line; a name alone is not enough.
 The reviewer should be able to judge the API from the description without reading the diff.
+
+**Every new or changed public API must justify itself.** NSH cannot meet every need directly; a framework that does
+becomes bloated and hard to maintain. Maintainers rarely add API themselves, and they review API changes strictly.
+Under `## Public API`, say why each item is needed: the real use case, and why existing API, an app-side
+implementation, a Rust extension or an nshm cannot solve it. If it can be solved another way, it is not added. Do not
+change public API as a side effect of a fix or a feature; propose it on its own and expect it to be questioned.
 
 Changes to existing public items go under `## Breaking Changes` with a `diff` block showing the old and the new
 usage, even when the old form still works. Additive changes are not breaking, but they are still listed.

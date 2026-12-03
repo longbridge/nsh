@@ -40,9 +40,11 @@
 //! batch is in ([`batch_applied`]), unless the app announced the same text
 //! in that batch, or the batch deleted an alert that read it (the app
 //! rebuilt that alert under another parent: it moved);
-//! `AXPress` presses a view that takes presses, as Return does when it
-//! has the keyboard focus (`crate::input::accessibility_press`);
-//! `accessibilityActions` are not exposed.
+//! `AXPress` presses a view that takes presses, or performs its
+//! `activate` action, as Return does when it has the keyboard focus
+//! (`crate::input::accessibility_press`); `increment` and `decrement` are
+//! the element's `AXIncrement` and `AXDecrement`, and its other
+//! `accessibilityActions` are its custom actions ([`custom_actions`]).
 //!
 //! Every update is diffed against what was last given to AppKit
 //! ([`Applied`]): `ViewProps` also carries touch properties, and `Text`
@@ -59,15 +61,19 @@ use std::{
 
 use nsh_core::{
     Accessibility, AccessibilityRole as Role, AttributedText, Checked, EventKind, EventMask,
-    LiveRegion, MountBatch, Point, Points, ViewKind, ViewStyle, geometry::Axis,
-    scroll::reading_order,
+    EventPayload, LiveRegion, MountBatch, NodeId, PayloadValue, Point, Points, ViewKind, ViewStyle,
+    geometry::Axis, scroll::reading_order,
 };
-use objc2::{MainThreadOnly, Message, rc::Retained, runtime::AnyObject};
+use objc2::{
+    AnyThread, MainThreadOnly, Message, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
+};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityAnnouncementKey,
-    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityLayoutChangedNotification,
-    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
-    NSAccessibilityPriorityLevel, NSAccessibilityUIElementsKey, NSView,
+    NSAccessibilityAnnouncementRequestedNotification, NSAccessibilityCustomAction,
+    NSAccessibilityLayoutChangedNotification, NSAccessibilityPostNotificationWithUserInfo,
+    NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilityUIElementsKey, NSView,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSRect, NSString};
 
@@ -87,6 +93,22 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
 /// outermost layer-backed view bridges back to window coordinates, also
 /// when the surface is embedded in another view.
 pub(crate) fn frame(view: &NSView) -> Option<NSRect> {
+    // A cell leaf (#2066) is shown by its box, not its view's layer.
+    // A cell leaf (#2066) is shown by its box, and a leaf in one by its
+    // layer in that box, not by their views' layers: their rectangle is
+    // at the shown layer's origin.
+    let shown = NshView::from_ns(view)
+        .filter(|v| {
+            v.is_leaf_layer()
+                && (v.kind() == nsh_core::ViewKind::View
+                    || v.parent_view().is_some_and(|p| p.is_leaf_layer()))
+        })
+        .and_then(|v| v.shown_layer());
+    if let Some(layer) = shown {
+        let size = view.frame().size;
+        let rect = NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), size);
+        return frame_in(view, &layer, rect);
+    }
     frame_of(view, view.layer()?.bounds())
 }
 
@@ -96,6 +118,41 @@ pub(crate) fn with_leaves(
     view: &NshView,
     children: Option<Retained<NSArray>>,
 ) -> Option<Retained<NSArray>> {
+    if let Some(all) = view.mixed_children() {
+        // In their order: the AppKit children that are views of its
+        // children go where those are.
+        let kids: Vec<Retained<AnyObject>> = children.iter().flat_map(|c| c.iter()).collect();
+        let mut out: Vec<Retained<AnyObject>> = Vec::with_capacity(kids.len() + all.len());
+        let mut used = vec![false; kids.len()];
+        for child in &all {
+            let ns: &NSView = child.ns();
+            if child.is_leaf_layer() {
+                out.push(AsRef::<AnyObject>::as_ref(child.ns()).retain());
+                continue;
+            }
+            for (i, k) in kids.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let inside = k
+                    .downcast_ref::<NSView>()
+                    .map(Message::retain)
+                    .or_else(|| text_spans::owner(k))
+                    .is_some_and(|v| v.isDescendantOf(ns));
+                if inside {
+                    used[i] = true;
+                    out.push(k.clone());
+                }
+            }
+        }
+        out.extend(
+            kids.iter()
+                .zip(used)
+                .filter(|(_, u)| !u)
+                .map(|(k, _)| k.clone()),
+        );
+        return Some(NSArray::from_retained_slice(&out));
+    }
     let leaves = view.leaf_children();
     if leaves.is_empty() {
         return children;
@@ -112,20 +169,26 @@ pub(crate) fn with_leaves(
 /// The view in the window hierarchy that `view` is drawn in: itself, or
 /// for a leaf (#2066), the parent whose layer its layer is in.
 fn hosting(view: &NSView) -> Retained<NSView> {
-    match NshView::from_ns(view)
+    // A leaf's parent may be a leaf too (a cell's text, #2066).
+    let mut at = view.retain();
+    while let Some(parent) = NshView::from_ns(&at)
         .filter(NshView::is_leaf_layer)
         .and_then(|v| v.parent_view())
     {
-        Some(parent) => AsRef::<NSView>::as_ref(parent.ns()).retain(),
-        None => view.retain(),
+        at = AsRef::<NSView>::as_ref(parent.ns()).retain();
     }
+    at
 }
 
 /// A rectangle of a view in AppKit screen coordinates, including layer transforms.
 pub(crate) fn frame_of(view: &NSView, rect: NSRect) -> Option<NSRect> {
+    frame_in(view, &*view.layer()?, rect)
+}
+
+/// [`frame_of`] for a rectangle of `layer`, which shows `view`.
+fn frame_in(view: &NSView, layer: &objc2_quartz_core::CALayer, rect: NSRect) -> Option<NSRect> {
     let host = hosting(view);
     let window = host.window()?;
-    let layer = view.layer()?;
     let mut outer = host.clone();
     let mut parent = superview(&host);
     while let Some(view) = parent {
@@ -1125,6 +1188,152 @@ pub(crate) const INVALID_ATTRIBUTE: &str = "AXInvalid";
 /// (`accessibilityState.invalid`; [`INVALID_ATTRIBUTE`]).
 pub(crate) fn invalid(s: &ViewState) -> bool {
     s.access.ax.invalid
+}
+
+/// Whether `name` is one of the standard actions this backend performs
+/// itself: `activate` is `AXPress`, and `increment` / `decrement` are
+/// `AXIncrement` / `AXDecrement`. Other names are custom actions.
+fn is_standard_action(name: &str) -> bool {
+    matches!(name, "activate" | "increment" | "decrement")
+}
+
+/// Whether the view offers `name` to assistive technologies: it declares
+/// it and is not disabled.
+pub(crate) fn offers(view: &NshView, name: &str) -> bool {
+    view.try_state().is_some_and(|s| {
+        !s.props.accessibility.state.disabled
+            && s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == name)
+    })
+}
+
+/// Performs the action `name` the view declares, if it is enabled: reports
+/// it to the app with `onAccessibilityAction`. True when the view declares
+/// it, whether or not it is enabled, so that a disabled element does not
+/// fall through to AppKit's own handling of the event.
+pub(crate) fn perform_named(view: &NshView, name: &str) -> bool {
+    let (declared, disabled) = match view.try_state() {
+        Some(s) => (
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == name),
+            s.props.accessibility.state.disabled,
+        ),
+        None => return false,
+    };
+    if !declared {
+        return false;
+    }
+    if !disabled && let Some(surface) = view.surface() {
+        send_action(&surface, view.id(), name);
+    }
+    true
+}
+
+/// Sends `onAccessibilityAction` with `name` for `id`.
+pub(crate) fn send_action(surface: &crate::surface::Surface, id: NodeId, name: &str) {
+    surface.event(
+        id,
+        EventKind::AccessibilityAction,
+        EventPayload::Map(vec![("actionName", PayloadValue::Str(name.to_owned()))]),
+    );
+}
+
+/// The view's custom actions: its `accessibilityActions` other than the
+/// standard ones ([`is_standard_action`]), each named by its `label` (or
+/// its name) in VoiceOver's actions rotor.
+///
+/// The handler reports the action's declared name, not the label, so a
+/// label that follows the app's language changes while the name its
+/// `onAccessibilityAction` hears stays. It holds the surface weakly, so the
+/// view and its actions do not keep the surface alive.
+pub(crate) fn custom_actions(
+    view: &NshView,
+) -> Option<Retained<NSArray<NSAccessibilityCustomAction>>> {
+    let state = view.try_state()?;
+    let surface = view.surface().map(|s| std::rc::Rc::downgrade(&s));
+    let id = state.id;
+    let actions: Vec<Retained<NSAccessibilityCustomAction>> = state
+        .props
+        .accessibility
+        .actions
+        .iter()
+        .filter(|action| !is_standard_action(&action.name))
+        .map(|action| {
+            let name = action.name.clone();
+            let label = NSString::from_str(action.label.as_deref().unwrap_or(&action.name));
+            let surface = surface.clone();
+            let handler: block2::RcBlock<dyn Fn() -> Bool> = block2::RcBlock::new(move || {
+                let sent = surface
+                    .as_ref()
+                    .and_then(std::rc::Weak::upgrade)
+                    .is_some_and(|surface| {
+                        send_action(&surface, id, &name);
+                        true
+                    });
+                Bool::from(sent)
+            });
+            let handler: &block2::DynBlock<dyn Fn() -> Bool> = &handler;
+            // AppKit copies the block; the label is an NSString and the
+            // handler matches the block's documented signature.
+            NSAccessibilityCustomAction::initWithName_handler(
+                NSAccessibilityCustomAction::alloc(),
+                &label,
+                Some(handler),
+            )
+        })
+        .collect();
+    (!actions.is_empty()).then(|| NSArray::from_retained_slice(&actions))
+}
+
+/// AppKit's action names for a view, with `AXPress`, `AXIncrement` and
+/// `AXDecrement` added while it offers those actions (its role may not
+/// suggest them: an image that steps through its points).
+pub(crate) fn action_names(
+    view: &NshView,
+    names: Retained<NSArray<NSString>>,
+) -> Retained<NSArray<NSString>> {
+    let mut names = names;
+    let (increment, decrement, activate) = match view.try_state() {
+        Some(s) if !s.props.accessibility.state.disabled => (
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "increment"),
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "decrement"),
+            s.props
+                .accessibility
+                .actions
+                .iter()
+                .any(|a| &*a.name == "activate"),
+        ),
+        _ => return names,
+    };
+    // SAFETY: immutable AppKit action names.
+    let standard = unsafe {
+        [
+            (increment, objc2_app_kit::NSAccessibilityIncrementAction),
+            (decrement, objc2_app_kit::NSAccessibilityDecrementAction),
+            (activate, objc2_app_kit::NSAccessibilityPressAction),
+        ]
+    };
+    for (add, name) in standard {
+        if add && !names.iter().any(|existing| existing.isEqualToString(name)) {
+            // SAFETY: an array of action names, which are strings.
+            names = unsafe { msg_send![&*names, arrayByAddingObject: name] };
+        }
+    }
+    names
 }
 
 /// The value as it compares: which kind of value AppKit was given, and its

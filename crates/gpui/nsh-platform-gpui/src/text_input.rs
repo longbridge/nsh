@@ -1787,16 +1787,20 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// While the input method composes, the value waits for the composition
-/// to end (the newest one; whether it is stale is decided then).
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// to end (the newest one; whether it is stale is decided then). True
+/// when it is dropped as stale now: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
     if input.composing() {
         input.pending.replace(Some((text.to_owned(), count)));
-        return;
+        return false;
     }
+    let stale = count < input.count.get();
     set_value(view, &input, text, count);
+    stale
 }
 
 /// The value JS set that waits for the composition to end (tests).
@@ -2522,15 +2526,24 @@ pub(crate) fn paste_focused(
     Ok(())
 }
 
+/// A clipboard image as `onPaste` hands it over: named and typed by the
+/// format GPUI read it as. Guessed from its bytes (`PastedFile::image`), an
+/// SVG, an ICO or a Netpbm image would be named `image.png`.
+fn pasted_image(image: gpui::Image) -> nsh_core::PastedFile {
+    nsh_core::PastedFile::new(
+        format!("image.{}", image.format.extension()),
+        image.format.mime_type(),
+        image.bytes,
+    )
+}
+
 /// What clipboard `item` holds, for `onPaste`: `text`, its images and its
 /// local files' `file:` URLs.
 fn pasted_content(text: Option<String>, item: Option<gpui::ClipboardItem>) -> nsh_core::PasteEvent {
     let mut paste = nsh_core::PasteEvent::new(text.unwrap_or_default());
     for entry in item.into_iter().flat_map(|item| item.into_entries()) {
         match entry {
-            gpui::ClipboardEntry::Image(image) => {
-                paste.files.push(nsh_core::PastedFile::image(image.bytes));
-            }
+            gpui::ClipboardEntry::Image(image) => paste.files.push(pasted_image(image)),
             gpui::ClipboardEntry::ExternalPaths(paths) => paste.uris.extend(
                 paths
                     .paths()
@@ -2686,6 +2699,38 @@ mod blink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_images_keep_the_format_the_clipboard_gave() {
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+        let ico = b"\0\0\x01\0\x01\0".to_vec();
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let item = gpui::ClipboardItem {
+            entries: vec![
+                gpui::ClipboardEntry::Image(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Svg,
+                    svg.clone(),
+                )),
+                gpui::ClipboardEntry::Image(gpui::Image::from_bytes(gpui::ImageFormat::Ico, ico)),
+                gpui::ClipboardEntry::Image(gpui::Image::from_bytes(gpui::ImageFormat::Png, png)),
+            ],
+        };
+        let paste = pasted_content(None, Some(item));
+        let files: Vec<_> = paste
+            .files
+            .iter()
+            .map(|f| (f.name.as_str(), f.mime.as_str()))
+            .collect();
+        assert_eq!(
+            files,
+            [
+                ("image.svg", "image/svg+xml"),
+                ("image.ico", "image/ico"),
+                ("image.png", "image/png"),
+            ]
+        );
+        assert_eq!(paste.files[0].data, svg);
+    }
 
     #[test]
     fn copy_only_handles_a_selection_it_can_copy() {

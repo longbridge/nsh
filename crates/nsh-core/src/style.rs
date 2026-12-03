@@ -1146,6 +1146,13 @@ pub struct TextStyle {
     /// kept right to left, rather than the start or the end (`start`,
     /// `end`), which right to left is the other side.
     pub text_align_physical: bool,
+    /// How far the first line of each paragraph starts from the leading
+    /// edge (`textIndent`); `None` inherits. A negative value is 0: the
+    /// first line does not hang into the margin.
+    pub text_indent: Option<Points>,
+    /// The same in ems of this node's font size (`"2em"`); overrides
+    /// `text_indent` when set after it.
+    pub text_indent_em: Option<f32>,
     /// Font family; `None` inherits (the system font at the root).
     pub font_family: Option<FontFamily>,
     /// Italic (`fontStyle`).
@@ -1209,6 +1216,8 @@ impl TextStyle {
         line_height: None,
         text_align: None,
         text_align_physical: false,
+        text_indent: None,
+        text_indent_em: None,
         font_family: None,
         italic: None,
         letter_spacing: None,
@@ -1823,7 +1832,7 @@ macro_rules! style_keys {
 style_keys! {
     Display = "display": Layout "\"flex\" | \"grid\" | \"block\" | \"flow-root\" | \"none\"" "`flex` lays the children out in a row unless `flexDirection` (or a class) sets a direction, as in CSS; a view that sets no display lays them out in a column.",
     BoxSizing = "boxSizing": Layout "\"border-box\" | \"content-box\"" "The box that width and height include.",
-    Position = "position": Layout "\"relative\" | \"absolute\" | \"static\" | \"fixed\" | \"sticky\"" "`static` stays in flow and lets absolute descendants use the nearest positioned ancestor as their containing block. `fixed` lays an element out in its root view and mounts it above that root view's children. `sticky`: in the flow, and while its parent shows it stays `top` (in a horizontal scroll view `left`) from the start of the viewport of the scroll view around it, as far as the end of its parent's content box; it draws above its siblings of the same `zIndex`.",
+    Position = "position": Layout "\"relative\" | \"absolute\" | \"static\" | \"fixed\" | \"sticky\"" "`static` stays in flow and lets absolute descendants use the nearest positioned ancestor as their containing block. `fixed` lays an element out in its root view and mounts it above that root view's children. `sticky`: in the flow, and while its parent shows it stays `top` (in a horizontal scroll view `left`) from the start of the viewport of the scroll view around it, as far as the end of its parent's content box, or with `bottom` (`right`) at the viewport's end less the inset while its normal place is past it; it draws above its siblings of the same `zIndex`.",
     FlexDirection = "flexDirection": Layout "\"row\" | \"column\" | \"row-reverse\" | \"column-reverse\"",
     FlexWrap = "flexWrap": Layout "\"wrap\" | \"nowrap\" | \"wrap-reverse\"",
     Flex = "flex": Layout "number | \"none\" | \"auto\" | \"initial\" | (string & {})" "CSS's shorthand: `1` is `1 1 0`, `\"none\"` is `0 0 auto`, `\"auto\"` is `1 1 auto`, or grow, shrink and basis written out (`\"2 0 50%\"`).",
@@ -1964,6 +1973,7 @@ style_keys! {
     TextShadow = "textShadow": Text "string | TextShadowLayer[]" "CSS's `text-shadow`: offsets, blur and color (`\"0 1px 2px rgb(0 0 0 / 0.3)\"`), several separated by commas, drawn as the widest one; or its layers (`[{ x: 0, y: 1, blur: 2, color: \"#0000004d\" }]`); a layer without a color is the text color; `\"none\"`.",
     TextTransform = "textTransform": Text "\"none\" | \"uppercase\" | \"lowercase\" | \"capitalize\"",
     TextAlign = "textAlign": Text "\"auto\" | \"left\" | \"center\" | \"right\" | \"justify\" | \"start\" | \"end\"" "`left` and `right` keep their sides in right-to-left layouts; `start` and `end` follow the direction.",
+    TextIndent = "textIndent": Text "number | `${number}em`" "CSS's `text-indent`: how far the first line of every paragraph starts from the block's leading edge, in points or in `em` of the font size; a negative value is 0 (the first line does not hang into the margin on every platform the same way). Default 0.",
     PlaceholderColor = "placeholderColor": Input "ColorValue" "An input's placeholder (`placeholder:text-*`).",
     SelectionColor = "selectionColor": Text "ColorValue" "An input's or a selectable text's selection highlight (`selection:bg-*`); iOS draws an input's caret in it too, unless `caretColor` is set (UIKit tints both with one color).",
     CaretColor = "caretColor": Input "ColorValue" "CSS's `caret-color`: an input's caret (`caret-*`); on iOS also its selection highlight (UIKit tints both with one color).",
@@ -2102,6 +2112,8 @@ pub enum PropertyValue {
     FontFamily(Option<FontFamily>),
     /// `letterSpacing`: points, or ems of the font size.
     LetterSpacing(Option<Points>, Option<OrderedFloat<f32>>),
+    /// `textIndent`: points, or ems of the font size.
+    TextIndent(Option<Points>, Option<OrderedFloat<f32>>),
     /// `fontSize`: points, or a multiple of the inherited font size.
     FontSize(Option<Points>, Option<OrderedFloat<f32>>),
     /// `textDecorationLine`.
@@ -2240,7 +2252,7 @@ impl std::hash::Hash for PropertyValue {
                 }
             }
             V::FontFamily(f) => f.hash(state),
-            V::LetterSpacing(p, n) | V::FontSize(p, n) => (p, n).hash(state),
+            V::LetterSpacing(p, n) | V::FontSize(p, n) | V::TextIndent(p, n) => (p, n).hash(state),
             V::TextDecoration(d) => d.hash(state),
             V::FontVariant(v) => v.hash(state),
             V::TextShadow(s) => s
@@ -3422,6 +3434,20 @@ impl StyleKey {
                 };
                 PropertyValue::LetterSpacing(points, em)
             }
+            K::TextIndent => {
+                let (points, em) = match value {
+                    StyleValue::Str(s) if s.ends_with("em") && !s.ends_with("rem") => {
+                        let n = css::number(&s[..s.len() - 2]).ok_or(StyleError::InvalidValue)?;
+                        (None, Some(of(n)))
+                    }
+                    StyleValue::Str(s) => (
+                        Some(px(css::length(s).ok_or(StyleError::InvalidValue)?)),
+                        None,
+                    ),
+                    v => (opt_points(v)?, None),
+                };
+                PropertyValue::TextIndent(points, em)
+            }
             K::TextDecorationLine => PropertyValue::TextDecoration(match keyword(value)? {
                 None => None,
                 Some(words) => {
@@ -4186,6 +4212,10 @@ impl Style {
             (K::TextAlign, V::TextAlign(align, physical)) => {
                 self.text.text_align = *align;
                 self.text.text_align_physical = *physical;
+            }
+            (K::TextIndent, V::TextIndent(points, em)) => {
+                self.text.text_indent = *points;
+                self.text.text_indent_em = em.map(|n| n.0);
             }
 
             // Effects

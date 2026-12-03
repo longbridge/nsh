@@ -1075,11 +1075,18 @@ impl StyleRefinement {
             }
             self.entries.push((v.within(variant), d));
         }
-        // Bound parts apply in the variant too.
+        // Bound parts apply in the variant too. They run into whatever
+        // refinement resolves them, so the variant's group goes by name:
+        // its index is only valid in `self.names`.
+        let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
             self.bound.push(Rc::new(move |s| {
                 let mut inner = StyleRefinement::default();
                 part(&mut inner);
+                let mut variant = variant;
+                if let Some(name) = group {
+                    variant.group = s.name(name);
+                }
                 s.extend_as(variant, inner);
             }));
         }
@@ -4280,6 +4287,20 @@ pub trait Styled: Sized {
         self
     }
 
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
+        self
+    }
+
     /// Inside a text, its bottom on the baseline (the default:
     /// `align-baseline`).
     fn align_baseline(mut self) -> Self {
@@ -5287,6 +5308,20 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// A bound value in a named group variant nested in another variant
+    /// keeps its group: its part runs into a fresh refinement, whose
+    /// group names start empty.
+    #[test]
+    fn bound_values_keep_their_named_group_when_nested() {
+        let opacity = 0.5_f32;
+        let mut hovered = s();
+        hovered.extend_as(
+            Variant::HOVER,
+            s().group_active_named("card", |s| s.opacity(move || opacity)),
+        );
+        same(hovered.resolved(), "hover:group-active/card:opacity-50");
     }
 
     /// Styles that differ only in a value, as the widths of a list's rows

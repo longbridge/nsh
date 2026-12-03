@@ -1,4 +1,4 @@
-import { expect, open, test } from "nsh/test";
+import { open, test } from "nsh/test";
 
 for (const platform of ["ios", "android", "macos", "linux", "windows", "web"] as const) {
   for (const trigger of ["View trigger", "More actions"]) {
@@ -11,7 +11,8 @@ for (const platform of ["ios", "android", "macos", "linux", "windows", "web"] as
         await app.keyboard.press("down");
         await app.keyboard.press(key);
         await app.waitFor("Last action: Duplicate");
-        expect(app.shows("Rename")).toBe(false);
+        // A menu presented as a sheet stays until its slide out ends (#3792).
+        await app.waitUntil(() => !app.shows("Rename"));
       });
     }
   }

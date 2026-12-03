@@ -290,7 +290,8 @@ final class ScrollBox extends FrameLayout implements Node {
             View v = mounter.view(stickyCells[i]);
             if (v == null) continue;
             float extra = mounter.stickyOffset(stickyCells[i]);
-            float t = Math.max(0, Math.min(offset + extra - stickyStart[i], stickyEnd[i] - stickyStart[i]));
+            float travel = stickyEnd[i] - stickyStart[i];
+            float t = Math.max(Math.min(travel, 0), Math.min(Math.max(travel, 0), offset + extra - stickyStart[i]));
             if (horizontal) v.setTranslationX(t); else v.setTranslationY(t);
         }
     }
@@ -863,14 +864,16 @@ final class ScrollBox extends FrameLayout implements Node {
      */
     /**
      * Scrolls {@code v} (and {@code margin} px around it) into view, over
-     * {@code motion}: an animator from 0 to 1 the caller starts. False when
-     * there is nothing to scroll (the animator is left alone).
+     * {@code motion}: an animator from 0 to 1 the caller starts. The view is
+     * as tall as its layout puts it, {@code growth} px more than now while
+     * a layout animation still moves it there. False when there is nothing
+     * to scroll (the animator is left alone).
      */
-    boolean reveal(View v, int margin, ValueAnimator motion) {
+    boolean reveal(View v, int margin, int growth, ValueAnimator motion) {
         Rect r = new Rect(0, -margin, v.getWidth(), v.getHeight() + margin);
         scroller.offsetDescendantRectToMyCoords(v, r);
         int top = scroller.getScrollY();
-        int bottom = top + scroller.getHeight() - scroller.getPaddingBottom();
+        int bottom = top + scroller.getHeight() + growth - scroller.getPaddingBottom();
         int dy = r.bottom > bottom ? Math.min(r.bottom - bottom, r.top - top) : Math.min(0, r.top - top);
         if (dy == 0) return false;
         if (!(scroller instanceof ScrollView)) {
@@ -1610,6 +1613,8 @@ final class ScrollBox extends FrameLayout implements Node {
         int action = e.getActionMasked();
         // Where its clip path cuts it away, the touch goes to the views below.
         if (action == MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) return false;
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (action == MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         touching = action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL;
         if (action == MotionEvent.ACTION_DOWN) {
             // The user scrolls now: what was owed no longer applies.
