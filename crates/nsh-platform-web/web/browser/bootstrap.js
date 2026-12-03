@@ -4846,7 +4846,7 @@
 				ms
 			}, []),
 			stagger(ms, list, options) {
-				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [this.delay(Number(ms) * call(506, [
+				return group("parallel", (Array.isArray(list) ? list : []).map((item, index) => group("sequence", [Animated.delay(Number(ms) * call(506, [
 					options,
 					index,
 					list.length
