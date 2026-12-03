@@ -212,7 +212,7 @@ fn mask_atoms(doc: &Document, f: &mut dyn FnMut(Atom, &mut String)) -> Document 
     fn blocks(list: &mut [Block], f: &mut dyn FnMut(Atom, &mut String)) {
         for block in list {
             match block {
-                Block::Paragraph { content } | Block::Heading { content, .. } => {
+                Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                     inlines(content, f)
                 }
                 Block::Blockquote { children, .. } => blocks(children, f),
@@ -450,20 +450,25 @@ impl Cut {
 
     fn block(&mut self, block: &Block) -> Option<Block> {
         match block {
-            Block::Paragraph { content } => {
+            Block::Paragraph { content, align } => {
                 let content = self.inlines(content);
-                (!content.is_empty()).then_some(Block::Paragraph { content })
+                (!content.is_empty()).then_some(Block::Paragraph {
+                    content,
+                    align: *align,
+                })
             }
             Block::Heading {
                 level,
                 content,
                 anchor,
+                align,
             } => {
                 let content = self.inlines(content);
                 (!content.is_empty()).then(|| Block::Heading {
                     level: *level,
                     content,
                     anchor: anchor.clone(),
+                    align: *align,
                 })
             }
             Block::Blockquote { children, alert } => {
@@ -568,9 +573,7 @@ impl Cut {
                     return None;
                 }
                 if children.is_empty() {
-                    return Some(Block::Paragraph {
-                        content: summary_part,
-                    });
+                    return Some(Block::paragraph(summary_part));
                 }
                 Some(Block::Details {
                     open: *open,
@@ -667,7 +670,7 @@ fn md_blocks(blocks: &[Block], indent: &str, out: &mut String) {
 
 fn md_block(block: &Block, indent: &str, out: &mut String) {
     match block {
-        Block::Paragraph { content } => {
+        Block::Paragraph { content, .. } => {
             let from = out.len();
             md_inlines(content, out);
             escape_block_start(out, from);
@@ -976,7 +979,7 @@ fn html_blocks(blocks: &[Block], out: &mut String) {
 
 fn html_block(block: &Block, out: &mut String) {
     match block {
-        Block::Paragraph { content } => {
+        Block::Paragraph { content, .. } => {
             out.push_str("<p>");
             html_inlines(content, out);
             out.push_str("</p>");
@@ -1016,7 +1019,7 @@ fn html_block(block: &Block, out: &mut String) {
                 }
                 // A tight item's paragraph is its text.
                 match item.children.as_slice() {
-                    [Block::Paragraph { content }] => html_inlines(content, out),
+                    [Block::Paragraph { content, .. }] => html_inlines(content, out),
                     children => html_blocks(children, out),
                 }
                 out.push_str("</li>");

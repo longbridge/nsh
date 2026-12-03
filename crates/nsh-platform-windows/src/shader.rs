@@ -461,6 +461,10 @@ thread_local! {
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
 }
 
+pub(crate) fn clear_thread_cache() {
+    let _ = SIGNALS.try_with(|s| s.borrow_mut().clear());
+}
+
 fn is_screen(role: Option<ShaderRole>) -> bool {
     matches!(
         role,

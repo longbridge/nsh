@@ -165,9 +165,9 @@ pub(crate) fn reset_limits() {
 /// Drops every cached decoration bitmap (e.g. when trimming resources while
 /// all windows are hidden or minimized).
 pub(crate) fn clear() {
-    CACHE.with(|cell| {
+    let _ = CACHE.try_with(|cell| {
         *cell.borrow_mut() = Cache {
-            generation: crate::gfx::generation(),
+            generation: 0,
             clock: 0,
             bytes: 0,
             map: FxHashMap::default(),
