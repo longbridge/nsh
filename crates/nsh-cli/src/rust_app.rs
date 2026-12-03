@@ -5802,6 +5802,10 @@ mod tests {
         use std::time::{Duration, SystemTime};
         let base = std::env::temp_dir().join(format!("nsh-built-move-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        // The long form: Windows' temp directory can be an 8.3 short path
+        // (`RUNNER~1`), which the canonical home in the record never matches.
+        fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
         let setup = |home: &Path| {
             let workspace = home.join("builds/abc");
             let member = workspace.join("rust-host");
