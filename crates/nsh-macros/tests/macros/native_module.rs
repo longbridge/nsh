@@ -1,14 +1,14 @@
 //! `#[native_module]`: `registry()` runs the function as written; each
 //! component it registers directly is a part of its own, the rest of the
-//! function one more, `__set`, and the set made of the parts
-//! (`__nsh_native_module_split`) registers what the function does. The
-//! crate's root has a split set; the modules below have the sets of other
-//! bodies, each next to the function as written (`whole`), which the tests
-//! compare them with.
+//! function one more, `__set`, which `__nsh_native_module_split` lists.
+//! The crate's root has a split set; the modules below have the sets of
+//! other bodies, each next to the function as written (`whole`), which the
+//! tests compare the set the parts make with, as nsh's describe program
+//! does.
 
 use nsh_core::element::{
     Registry,
-    description::{self, Description},
+    description::{Description, Split},
 };
 
 /// A set made by `#[native_module]` in a module of its own, and `whole`:
@@ -28,42 +28,56 @@ fn registered(set: Registry) -> Description {
     Description::of(&[set])
 }
 
-/// Checks that `registry()` and the set made of the parts (`split`, if the
-/// function is split) register what `whole` does into a set of
-/// `specifier`.
-fn registers_as_written(
-    specifier: &'static str,
-    registry: fn() -> Registry,
-    split: fn() -> Option<Registry>,
-    whole: fn(&mut Registry),
-) {
+/// The set the parts `split` lists make, one after the other, as a web
+/// runtime that links them all makes it; none when the function is not
+/// split.
+fn made(split: fn() -> Option<Split>) -> Option<Registry> {
+    let (specifier, parts) = split()?;
+    let mut set = Registry::ui_set(specifier);
+    for (_, register) in parts {
+        register(&mut set);
+    }
+    Some(set)
+}
+
+/// The names of the parts `split` lists.
+fn parts(split: fn() -> Option<Split>) -> Vec<&'static str> {
+    split()
+        .map(|(_, parts)| parts.iter().map(|(name, _)| *name).collect())
+        .unwrap_or_default()
+}
+
+/// A set's specifier, its `registry()`, its parts and its function as
+/// written.
+type Case = (
+    &'static str,
+    fn() -> Registry,
+    fn() -> Option<Split>,
+    fn(&mut Registry),
+);
+
+/// The [`Case`] of the set in module `$m`, imported as `$specifier`.
+macro_rules! case {
+    ($m:ident, $specifier:literal) => {
+        (
+            $specifier,
+            $m::registry,
+            $m::__nsh_native_module_split,
+            $m::whole,
+        )
+    };
+}
+
+/// Checks that `registry()` registers what the function does, and that
+/// the parts, if any, make the same set.
+fn registers_as_written((specifier, registry, split, whole): Case) {
     let mut written = Registry::ui_set(specifier);
     whole(&mut written);
     let written = registered(written);
-    assert_eq!(registered(registry()), written);
-    if let Some(split) = split() {
-        assert_eq!(registered(split), written);
+    assert_eq!(registered(registry()), written, "{specifier}");
+    if let Some(made) = made(split) {
+        assert_eq!(registered(made), written, "{specifier}");
     }
-}
-
-/// The parts of the set `split` makes: their names, exports and whether
-/// they are for the set as a whole; none when it is not split.
-fn parts(split: fn() -> Option<Registry>) -> Vec<(String, Vec<String>, bool)> {
-    split()
-        .map(|set| description::parts_of(&set))
-        .unwrap_or_default()
-        .iter()
-        .map(|p| (p.name.clone(), p.exports.clone(), p.set_level))
-        .collect()
-}
-
-/// A part of `parts`.
-fn part(name: &str, exports: &[&str], set_level: bool) -> (String, Vec<String>, bool) {
-    (
-        name.to_owned(),
-        exports.iter().map(|e| (*e).to_owned()).collect(),
-        set_level,
-    )
 }
 
 #[test]
@@ -79,15 +93,21 @@ fn the_set_registers_everything_its_function_does() {
     let set = crate::registry();
     assert_eq!(set.native_value_names(), ["First", "Second"]);
     assert_eq!(registered(set), registered(written.clone()));
-    let split = crate::__nsh_native_module_split().unwrap();
-    assert_eq!(split.native_value_names(), ["First", "Second"]);
-    assert_eq!(registered(split), registered(written));
+    // A chain of the registry's own methods is split: its components are
+    // parts, its other calls `__set`'s, in order.
+    assert_eq!(
+        parts(crate::__nsh_native_module_split),
+        ["__set", "Badge", "Chip"]
+    );
+    let made = made(crate::__nsh_native_module_split).unwrap();
+    assert_eq!(made.native_value_names(), ["First", "Second"]);
+    assert_eq!(registered(made), registered(written));
 }
 
 #[test]
 fn each_part_registers_on_its_own() {
     let mut set = Registry::ui_set("macros-test/ui");
-    crate::__nsh_native_parts::Chip(&mut set);
+    crate::__nsh_native_part_Chip(&mut set);
     assert!(set.native_value_names().is_empty());
     let description = Description::of(&[set]);
     let names: Vec<&str> = description.sets[0]
@@ -96,20 +116,6 @@ fn each_part_registers_on_its_own() {
         .map(|c| c.name.as_str())
         .collect();
     assert_eq!(names, ["Chip"]);
-}
-
-/// A chain of the registry's own methods is split: its components are
-/// parts, its other calls `__set`'s, in order.
-#[test]
-fn the_description_lists_each_part_by_name() {
-    assert_eq!(
-        parts(crate::__nsh_native_module_split),
-        [
-            part("__set", &["First", "Second"], true),
-            part("Badge", &["Badge"], false),
-            part("Chip", &["Chip"], false),
-        ]
-    );
 }
 
 mod side_effect {
@@ -130,9 +136,8 @@ mod side_effect {
     );
 }
 
-/// `__set` is for the set as a whole when it does anything, even only a
-/// side effect: any import of the set keeps it. Each way of making the
-/// set runs it once.
+/// `__set` is kept whenever the function does anything else, even only a
+/// side effect. Each way of making the set runs it once.
 #[test]
 fn the_rest_of_the_function_is_kept_with_the_set() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -141,15 +146,11 @@ fn the_rest_of_the_function_is_kept_with_the_set() {
     assert_eq!(side_effect::INIT.load(SeqCst), before + 1);
     assert_eq!(
         parts(side_effect::__nsh_native_module_split),
-        [part("__set", &[], true), part("Badge", &["Badge"], false)]
+        ["__set", "Badge"]
     );
+    made(side_effect::__nsh_native_module_split);
     assert_eq!(side_effect::INIT.load(SeqCst), before + 2);
-    registers_as_written(
-        "macros-test/side-effect",
-        side_effect::registry,
-        side_effect::__nsh_native_module_split,
-        side_effect::whole,
-    );
+    registers_as_written(case!(side_effect, "macros-test/side-effect"));
 }
 
 mod in_block {
@@ -174,17 +175,9 @@ mod in_block {
 fn a_component_registered_in_a_block_is_kept_with_the_set() {
     assert_eq!(
         parts(in_block::__nsh_native_module_split),
-        [
-            part("__set", &["Chip"], true),
-            part("Badge", &["Badge"], false)
-        ]
+        ["__set", "Badge"]
     );
-    registers_as_written(
-        "macros-test/in-block",
-        in_block::registry,
-        in_block::__nsh_native_module_split,
-        in_block::whole,
-    );
+    registers_as_written(case!(in_block, "macros-test/in-block"));
 }
 
 mod early_return {
@@ -244,20 +237,116 @@ mod local_items {
     );
 }
 
-mod reads {
+mod block_macro_rules {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    pub(super) static SKIP: AtomicBool = AtomicBool::new(true);
+
+    set!(
+        "macros-test/block-macro-rules",
+        fn native(registry: &mut Registry) {
+            {
+                macro_rules! warn {
+                    () => {
+                        return
+                    };
+                }
+                if SKIP.load(SeqCst) {
+                    warn!();
+                }
+            }
+            registry.register::<Badge>();
+        }
+    );
+}
+
+mod macro_first {
+    use nsh_core::element::Registry;
+
+    /// Declares the type the statement after it registers.
+    macro_rules! alias {
+        () => {
+            type Local = crate::ui::Badge;
+        };
+    }
+
+    set!(
+        "macros-test/macro-first",
+        fn native(registry: &mut Registry) {
+            alias!();
+            registry.register::<Local>();
+        }
+    );
+}
+
+mod cfg_helper {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    /// Registers `Chip` when the set has no component yet.
+    pub(super) fn fallback(registry: &mut Registry) {
+        if registry.specs().is_empty() {
+            registry.register::<Chip>();
+        }
+    }
+
+    set!(
+        "macros-test/cfg-helper",
+        fn native(registry: &mut Registry) {
+            registry.register::<Badge>();
+            #[cfg(not(any()))]
+            fallback(registry);
+        }
+    );
+}
+
+mod if_cfg_helper {
     use nsh_core::element::Registry;
 
     use crate::ui::*;
 
     set!(
-        "macros-test/reads",
+        "macros-test/if-cfg-helper",
         fn native(registry: &mut Registry) {
             registry.register::<Badge>();
-            if registry.specs().is_empty() {
-                registry.native_values(&["Empty"]);
+            if cfg!(not(any())) {
+                super::cfg_helper::fallback(registry);
             }
         }
     );
+}
+
+/// A body the split could change in a way the parts would not compile
+/// with, or one nsh's describe program would not see, is not split: it is
+/// one part, linked whole, and it registers what it does as written. Code
+/// that names the registry under a `cfg` may run on one target only, where
+/// the describe program does not make the set.
+#[test]
+fn a_body_the_split_could_change_is_one_part() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for skip in [false, true] {
+        early_return::SKIP.store(skip, SeqCst);
+        registers_as_written(case!(early_return, "macros-test/early-return"));
+        assert!(early_return::__nsh_native_module_split().is_none());
+    }
+    let sets: [Case; 6] = [
+        case!(rebinding, "macros-test/rebinding"),
+        case!(local_items, "macros-test/local-items"),
+        case!(block_macro_rules, "macros-test/block-macro-rules"),
+        // A macro statement could declare what a component's names.
+        case!(macro_first, "macros-test/macro-first"),
+        case!(cfg_helper, "macros-test/cfg-helper"),
+        case!(if_cfg_helper, "macros-test/if-cfg-helper"),
+    ];
+    for case in sets {
+        assert!((case.2)().is_none(), "{}", case.0);
+        registers_as_written(case);
+    }
 }
 
 mod unknown_macro {
@@ -308,20 +397,6 @@ mod log_capture {
     );
 }
 
-mod assert_capture {
-    use nsh_core::element::Registry;
-
-    use crate::ui::*;
-
-    set!(
-        "macros-test/assert-capture",
-        fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
-            assert!(format!("{registry:?}").contains("Badge"), "Badge missing");
-        }
-    );
-}
-
 mod alias_read {
     use nsh_core::element::Registry;
 
@@ -347,6 +422,39 @@ mod ufcs_read {
         fn native(registry: &mut Registry) {
             registry.register::<Badge>();
             let _ = Registry::specs(registry).len();
+        }
+    );
+}
+
+/// Reads of the set, a macro after the components: the parts make the
+/// same set, and nsh's describe program keeps them.
+#[test]
+fn a_body_that_only_reads_the_set_is_split() {
+    let sets: [Case; 5] = [
+        case!(unknown_macro, "macros-test/unknown-macro"),
+        case!(format_capture, "macros-test/format-capture"),
+        case!(log_capture, "macros-test/log-capture"),
+        case!(alias_read, "macros-test/alias-read"),
+        case!(ufcs_read, "macros-test/ufcs-read"),
+    ];
+    for case in sets {
+        assert_eq!(parts(case.2), ["__set", "Badge"], "{}", case.0);
+        registers_as_written(case);
+    }
+}
+
+mod reads {
+    use nsh_core::element::Registry;
+
+    use crate::ui::*;
+
+    set!(
+        "macros-test/reads",
+        fn native(registry: &mut Registry) {
+            registry.register::<Badge>();
+            if registry.specs().is_empty() {
+                registry.native_values(&["Empty"]);
+            }
         }
     );
 }
@@ -382,92 +490,18 @@ mod clone_from {
     );
 }
 
-mod block_macro_rules {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-
+mod assert_capture {
     use nsh_core::element::Registry;
 
     use crate::ui::*;
 
-    pub(super) static SKIP: AtomicBool = AtomicBool::new(true);
-
     set!(
-        "macros-test/block-macro-rules",
+        "macros-test/assert-capture",
         fn native(registry: &mut Registry) {
-            {
-                macro_rules! warn {
-                    () => {
-                        return
-                    };
-                }
-                if SKIP.load(SeqCst) {
-                    warn!();
-                }
-            }
             registry.register::<Badge>();
+            assert!(format!("{registry:?}").contains("Badge"), "Badge missing");
         }
     );
-}
-
-/// A set's specifier, its `registry()`, the set made of its parts and its
-/// function as written.
-type Case = (
-    &'static str,
-    fn() -> Registry,
-    fn() -> Option<Registry>,
-    fn(&mut Registry),
-);
-
-/// The [`Case`] of the set in module `$m`, imported as `$specifier`.
-macro_rules! case {
-    ($m:ident, $specifier:literal) => {
-        (
-            $specifier,
-            $m::registry,
-            $m::__nsh_native_module_split,
-            $m::whole,
-        )
-    };
-}
-
-/// A body whose split could change what it does is not split: it is one
-/// part, linked whole, and it registers what it does as written. Each of
-/// these would register otherwise once split, read the set without its
-/// components, or not compile.
-#[test]
-fn a_body_the_split_could_change_is_one_part() {
-    use std::sync::atomic::Ordering::SeqCst;
-    for skip in [false, true] {
-        early_return::SKIP.store(skip, SeqCst);
-        registers_as_written(
-            "macros-test/early-return",
-            early_return::registry,
-            early_return::__nsh_native_module_split,
-            early_return::whole,
-        );
-        assert!(early_return::__nsh_native_module_split().is_none());
-    }
-    let sets: [Case; 12] = [
-        case!(rebinding, "macros-test/rebinding"),
-        case!(local_items, "macros-test/local-items"),
-        case!(reads, "macros-test/reads"),
-        case!(unknown_macro, "macros-test/unknown-macro"),
-        // A format string's implicit arguments name the parameter.
-        case!(format_capture, "macros-test/format-capture"),
-        case!(log_capture, "macros-test/log-capture"),
-        case!(assert_capture, "macros-test/assert-capture"),
-        // Reads through an alias, a type's or trait's method, a closure.
-        case!(alias_read, "macros-test/alias-read"),
-        case!(ufcs_read, "macros-test/ufcs-read"),
-        case!(closure_read, "macros-test/closure-read"),
-        case!(clone_from, "macros-test/clone-from"),
-        // A macro a block defines.
-        case!(block_macro_rules, "macros-test/block-macro-rules"),
-    ];
-    for (specifier, registry, split, whole) in sets {
-        assert!(split().is_none(), "{specifier}");
-        registers_as_written(specifier, registry, split, whole);
-    }
 }
 
 mod helper_cond {
@@ -518,35 +552,31 @@ mod own_info {
     );
 }
 
-/// A split the macro cannot see through (a helper that registers by what
-/// the set has, a macro of the crate under a safe name) makes the set
-/// otherwise: nsh's describe program finds it, and links the set whole.
+/// A body whose parts register otherwise (it reads the set to decide what
+/// to register, replaces it, returns early through a macro, or asserts
+/// what it has) is split, but the set its parts make differs from the
+/// function's, or making it panics: nsh's describe program finds it, and
+/// links the set whole.
 #[test]
 fn a_split_that_registers_otherwise_is_found_when_described() {
-    let sets: [Case; 2] = [
+    let sets: [Case; 6] = [
+        case!(reads, "macros-test/reads"),
+        case!(closure_read, "macros-test/closure-read"),
+        case!(clone_from, "macros-test/clone-from"),
         case!(helper_cond, "macros-test/helper-cond"),
         case!(own_info, "macros-test/own-info"),
+        case!(assert_capture, "macros-test/assert-capture"),
     ];
     for (specifier, registry, split, whole) in sets {
         let mut written = Registry::ui_set(specifier);
         whole(&mut written);
         assert_eq!(registered(registry()), registered(written), "{specifier}");
-        assert_ne!(
-            registered(split().unwrap()),
-            registered(registry()),
+        let made = std::panic::catch_unwind(|| made(split).map(registered));
+        assert!(
+            made.is_err() || made.unwrap() != Some(registered(registry())),
             "{specifier}"
         );
-        let json = description::describe_split(&[registry()], &[split]);
-        let parts = description::parts_from_json(&json).unwrap();
-        assert!(parts[0].parts.is_empty(), "{specifier}");
-        assert!(parts[0].split_changes, "{specifier}");
     }
-    // A split that registers the same keeps its parts.
-    let json =
-        description::describe_split(&[crate::registry()], &[crate::__nsh_native_module_split]);
-    let parts = description::parts_from_json(&json).unwrap();
-    assert_eq!(parts[0].parts.len(), 3);
-    assert!(!parts[0].split_changes);
 }
 
 #[deny(warnings)]
@@ -581,6 +611,19 @@ mod lints {
         }
     }
 
+    pub(super) mod cfg_off {
+        use super::*;
+
+        // `__set` names the registry only under a `cfg` that is off: it is
+        // not an unused variable there.
+        #[nsh_core::element::native_module("macros-test/lints-cfg-off")]
+        fn native(registry: &mut Registry) {
+            registry.register::<Badge>();
+            #[cfg(any())]
+            registry.register::<Chip>();
+        }
+    }
+
     pub(super) mod expect {
         use super::*;
 
@@ -599,9 +642,9 @@ mod lints {
 /// does, and split.
 #[test]
 fn the_parts_keep_the_functions_lints() {
-    /// A set's `registry()` and the set made of its parts.
-    type Ways = (fn() -> Registry, fn() -> Option<Registry>);
-    let sets: [Ways; 3] = [
+    /// A set's `registry()` and its parts.
+    type Ways = (fn() -> Registry, fn() -> Option<Split>);
+    let sets: [Ways; 4] = [
         (
             lints::before::registry,
             lints::before::__nsh_native_module_split,
@@ -611,15 +654,22 @@ fn the_parts_keep_the_functions_lints() {
             lints::after::__nsh_native_module_split,
         ),
         (
+            lints::cfg_off::registry,
+            lints::cfg_off::__nsh_native_module_split,
+        ),
+        (
             lints::expect::registry,
             lints::expect::__nsh_native_module_split,
         ),
     ];
     for (registry, split) in sets {
-        let split = split().unwrap();
-        assert!(!description::parts_of(&split).is_empty());
-        assert_eq!(registered(split), registered(registry()));
+        assert!(parts(split).len() > 1);
+        assert_eq!(registered(made(split).unwrap()), registered(registry()));
     }
+    assert_eq!(
+        parts(lints::cfg_off::__nsh_native_module_split),
+        ["__set", "Badge"]
+    );
 }
 
 mod twice {
@@ -662,7 +712,7 @@ fn a_part_panics_at_the_line_as_written() {
     }));
     let written = panic::catch_unwind(|| twice::whole(&mut Registry::ui_set("macros-test/twice")));
     let whole = panic::catch_unwind(twice::registry);
-    let split = panic::catch_unwind(twice::__nsh_native_module_split);
+    let split = panic::catch_unwind(|| made(twice::__nsh_native_module_split));
     panic::set_hook(hook);
     assert!(written.is_err() && whole.is_err() && split.is_err());
     assert_eq!(*at.lock().unwrap(), [twice::LINE; 3]);
@@ -701,21 +751,10 @@ mod names {
 fn parts_are_named_after_the_types_registered() {
     assert_eq!(
         parts(names::__nsh_native_module_split),
-        [
-            part("Badge", &["Badge"], false),
-            part("Badge_2", &["Chip"], false),
-            part("type", &["Tag"], false),
-            part("component", &["Dot"], false),
-            part("Of", &["Pin"], false),
-        ]
+        ["Badge", "Badge_2", "type", "component", "Of"]
     );
     let mut set = Registry::ui_set("macros-test/names");
-    names::__nsh_native_parts::r#type(&mut set);
+    names::__nsh_native_part_type(&mut set);
     assert_eq!(registered(set).sets[0].exports[0].name, "Tag");
-    registers_as_written(
-        "macros-test/names",
-        names::registry,
-        names::__nsh_native_module_split,
-        names::whole,
-    );
+    registers_as_written(case!(names, "macros-test/names"));
 }

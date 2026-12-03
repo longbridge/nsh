@@ -340,38 +340,11 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
-    /// Records that `#[native_module]` makes `registry`: each
-    /// of its parts has a function of its own (`app::__nsh_native_parts`),
-    /// so a web runtime made for an app can link it part by part, when
-    /// everything it registers is in a part (`Registry::part`).
-    pub fn native_module_parts(registry: &mut super::Registry) {
-        registry.set_module_form();
-    }
-
-    /// Registers `__set`, the part of a set `#[native_module]` split that
-    /// holds the rest of its function: for the set as a whole, so any
-    /// import of the set keeps it, whatever it registers
-    /// (`super::Registry::part`).
-    pub fn native_module_rest(registry: &mut super::Registry, register: fn(&mut super::Registry)) {
-        registry.part("__set", register);
-        registry.mark_last_part_set_level();
-    }
-
-    /// Stands in for the entry `#[native_module]` makes for the set its
-    /// function makes in parts (`app::__nsh_native_module_split`) when the
-    /// app's crate has none: the set is not split.
-    pub fn native_module_unsplit() -> Option<super::Registry> {
+    /// Stands in for the entry `#[native_module]` makes that lists the
+    /// parts of the set of an app's crate (`app::__nsh_native_module_split`)
+    /// when the crate has none: the set is not split.
+    pub fn native_module_unsplit() -> Option<super::description::Split> {
         None
-    }
-
-    /// Registers part `name` of a set `#[native_module]` split
-    /// (`super::Registry::part`).
-    pub fn native_module_part(
-        registry: &mut super::Registry,
-        name: &'static str,
-        register: fn(&mut super::Registry),
-    ) {
-        registry.part(name, register);
     }
 
     /// Stands in for the entry `#[native_components(…)]` makes for a

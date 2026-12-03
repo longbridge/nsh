@@ -21,16 +21,17 @@ const ENTRY: &str = "__nsh_native_module";
 /// `nsh_base::registry()`).
 const PUBLIC: &str = "registry";
 
-/// The hidden entry that makes the set of the crate from its parts, or
-/// none when `#[native_module]` did not split its function: nsh's describe
-/// program compares it with [`PUBLIC`]'s; keep in sync with `rust_app.rs`.
+/// The hidden entry that lists the parts of the set of the crate, or none
+/// when `#[native_module]` did not split its function: nsh's describe
+/// program compares the set they make with [`PUBLIC`]'s; keep in sync with
+/// `rust_app.rs`.
 const SPLIT: &str = "__nsh_native_module_split";
 
-/// The hidden module of the parts of a set ([`expand_fn`]): a function per
-/// part, by the part's name, which nsh's generated web runtime gates one by
-/// one (`app::__nsh_native_parts::Button`), so a gate links only its part's
-/// code; keep in sync with `rust_app.rs`.
-const PARTS: &str = "__nsh_native_parts";
+/// The prefix of the hidden function of each part of a set
+/// ([`expand_fn`]), by the part's name, which nsh's generated web runtime
+/// gates one by one (`app::__nsh_native_part_Button`), so a gate links
+/// only its part's code; keep in sync with `rust_app.rs`.
+const PART: &str = "__nsh_native_part_";
 
 pub(crate) fn expand(specifier: LitStr, item: Item) -> syn::Result<TokenStream2> {
     check_specifier(&specifier.value()).map_err(|e| syn::Error::new(specifier.span(), e))?;
@@ -91,16 +92,16 @@ fn check_signature(sig: &syn::Signature) -> syn::Result<()> {
 /// statement of its body that registers on its parameter through a chain
 /// of the registry's own methods (`registry.register::<Button>();`,
 /// `registry.register::<A>().module::<M>();`) gives each component it
-/// registers a hidden part of its own, and the rest of the body (the
-/// chains' other calls among it, in order) one more part, `__set`, which
-/// any import of the set keeps: nsh's generated web runtime for a TSX app
-/// gates each part on its own (`app::__nsh_native_parts::Button`), so the
-/// app links only the components it imports. A component registered any
-/// other way (in a loop, a block, a helper function, under an attribute)
-/// is in `__set`. A body the split could change the meaning of
-/// ([`split_body`]) is not split. The set made of the parts
-/// (`__nsh_native_module_split`) is for nsh's describe program, which
-/// keeps the parts only when they register what the function does.
+/// registers a hidden function of its own, a part, and the rest of the
+/// body (the chains' other calls among it, in order) one more, `__set`,
+/// which any import of the set keeps: nsh's generated web runtime for a
+/// TSX app gates each part on its own (`app::__nsh_native_part_Button`),
+/// so the app links only the components it imports. A component
+/// registered any other way (in a loop, a block, a helper function, under
+/// an attribute) is in `__set`. A body the split could change the meaning
+/// of ([`split_body`]) is not split. [`SPLIT`] lists the parts for nsh's
+/// describe program, which keeps them only when the set they make
+/// registers what the function does.
 fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     check_signature(&item.sig)?;
     let ident = item.sig.ident.clone();
@@ -112,22 +113,24 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     let span = Span::call_site();
     let ui = quote!(::nsh_core::element);
     let split_entry = syn::Ident::new(SPLIT, span);
+    let listed = quote!(
+        ::core::option::Option<(&'static str, &'static [(&'static str, fn(&mut #ui::Registry))])>
+    );
     let entries = entries(&specifier, &doc, quote!(#ident(&mut registry);));
     let Some(split) = split_body(&item) else {
         return Ok(quote! {
             #item
 
-            /// The crate's UI set made of parts, for nsh's describe program:
+            /// The parts of the crate's UI set, for nsh's describe program:
             /// `#[native_module]` did not split its function.
             #[doc(hidden)]
-            pub fn #split_entry() -> ::core::option::Option<#ui::Registry> {
+            pub fn #split_entry() -> #listed {
                 ::core::option::Option::None
             }
 
             #entries
         });
     };
-    let parts_mod = syn::Ident::new(PARTS, span);
     let Split {
         param,
         uses,
@@ -140,32 +143,21 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     let unused_imports = (!uses.is_empty()).then(|| quote!(unused_imports,));
     let mut names: Vec<String> = Vec::new();
     let mut fns = Vec::new();
-    let mut wrappers = Vec::new();
-    let mut calls = Vec::new();
+    let mut parts = Vec::new();
     if !rest.is_empty() {
-        let set_fn = syn::Ident::new("__nsh_native_part___set", span);
-        // The user's own code in it warns in the function it was taken from.
-        let unused_param =
-            (!rest.iter().any(|s| mentions(quote!(#s), &param))).then(|| quote!(unused_variables,));
-        let allow = (unused_imports.is_some() || unused_param.is_some()).then(|| {
-            quote!(#[allow(#unused_imports #unused_param reason = "made by `#[native_module]`")])
-        });
+        let set_fn = syn::Ident::new(&format!("{PART}__set"), span);
+        // The function warns of the user's own unused code; the parameter
+        // may be used only under a `cfg` that is off.
         fns.push(quote! {
             #[doc(hidden)]
             #(#lints)*
-            #allow
-            fn #set_fn(#param: &mut #ui::Registry) {
+            #[allow(#unused_imports unused_variables, reason = "made by `#[native_module]`")]
+            pub fn #set_fn(#param: &mut #ui::Registry) {
                 #(#uses)*
                 #(#rest)*
             }
         });
-        wrappers.push(quote! {
-            #[inline]
-            pub fn __set(registry: &mut #ui::Registry) {
-                super::#set_fn(registry)
-            }
-        });
-        calls.push(quote!(#ui::__private::native_module_rest(&mut registry, #parts_mod::__set);));
+        parts.push(("__set".to_owned(), set_fn));
     }
     for (ty, at) in &components {
         let base = type_name(ty);
@@ -176,8 +168,7 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
             name = format!("{base}_{n}");
         }
         names.push(name.clone());
-        let wrapper = syn::Ident::new_raw(&name, span);
-        let inner = syn::Ident::new(&format!("__nsh_native_part_{name}"), span);
+        let part_fn = syn::Ident::new(&format!("{PART}{name}"), span);
         // At the call as written: a panic of `register` (a component
         // registered twice) names the user's line.
         let register = quote_spanned!(*at=> #param.register::<#ty>(););
@@ -185,43 +176,24 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
             #[doc(hidden)]
             #(#lints)*
             #[allow(#unused_imports non_snake_case, reason = "made by `#[native_module]`")]
-            fn #inner(#param: &mut #ui::Registry) {
+            pub fn #part_fn(#param: &mut #ui::Registry) {
                 #(#uses)*
                 #register
             }
         });
-        wrappers.push(quote! {
-            #[inline]
-            #[allow(non_snake_case, reason = "named after its component")]
-            pub fn #wrapper(registry: &mut #ui::Registry) {
-                super::#inner(registry)
-            }
-        });
-        calls.push(
-            quote!(#ui::__private::native_module_part(&mut registry, #name, #parts_mod::#wrapper);),
-        );
+        parts.push((name, part_fn));
     }
-    let specifier_lit = &specifier;
+    let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
     Ok(quote! {
         #item
         #(#fns)*
 
-        /// The parts of the crate's UI set, each on its own: nsh's generated
-        /// web runtime gates them one by one (`#[native_module]`).
+        /// The parts of the crate's UI set, `__set` first: nsh's describe
+        /// program compares the set they make with `registry()`'s.
         #[doc(hidden)]
-        pub mod #parts_mod {
-            #(#wrappers)*
-        }
-
-        /// The crate's UI set made of its parts (`__nsh_native_parts`), as
-        /// a web runtime that links them all makes it: for nsh's describe
-        /// program, which compares it with the set `registry()` makes.
-        #[doc(hidden)]
-        pub fn #split_entry() -> ::core::option::Option<#ui::Registry> {
-            let mut registry = #ui::Registry::ui_set(#specifier_lit);
-            #ui::__private::native_module_parts(&mut registry);
-            #(#calls)*
-            ::core::option::Option::Some(registry)
+        pub fn #split_entry() -> #listed {
+            const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#((#names, #part_fns)),*];
+            ::core::option::Option::Some((#specifier, PARTS))
         }
 
         #entries
@@ -284,8 +256,7 @@ struct Split {
 
 /// The methods of the registry that register into it and return it
 /// (`Registry`'s, and those nsh's crates add to it): a statement of a
-/// chain of them on the parameter is split ([`chain`]), and the body
-/// calls no other method on the parameter ([`Check`]). Keep in sync
+/// chain of them on the parameter is split ([`chain`]). Keep in sync
 /// with `Registry`.
 const CHAIN: &[&str] = &[
     "register",
@@ -306,64 +277,18 @@ const CHAIN: &[&str] = &[
     "rich_extension",
 ];
 
-/// The macros a split body may call outside closures, by their names
-/// alone or under a crate of [`SAFE_ROOTS`]: the standard library's and
-/// `log`'s, and nsh's `assets!`, which expand to an expression that
-/// neither leaves the function nor declares what later statements use.
-/// Any other could ([`Check`]). One of these names the body's crate
-/// defines itself is not told apart: nsh's describe program finds what it
-/// changes ([`SPLIT`]).
-const SAFE_MACROS: &[&str] = &[
-    "assert",
-    "assert_eq",
-    "assert_ne",
-    "debug_assert",
-    "debug_assert_eq",
-    "debug_assert_ne",
-    "format",
-    "format_args",
-    "print",
-    "println",
-    "eprint",
-    "eprintln",
-    "dbg",
-    "vec",
-    "concat",
-    "stringify",
-    "include_str",
-    "include_bytes",
-    "env",
-    "option_env",
-    "line",
-    "column",
-    "file",
-    "module_path",
-    "cfg",
-    "matches",
-    "panic",
-    "unreachable",
-    "todo",
-    "unimplemented",
-    "trace",
-    "debug",
-    "info",
-    "warn",
-    "error",
-    "log",
-    "assets",
-    "asset",
-];
-
-/// The crates [`SAFE_MACROS`] may be named under (`log::info!`).
-const SAFE_ROOTS: &[&str] = &["std", "core", "alloc", "log", "nsh_core", "nsh"];
-
 /// Splits `item`'s body ([`expand_fn`]), or none when it registers no
-/// component directly, or when the split could change what it does
-/// ([`registry()`](PUBLIC) runs `__set` first, then the components): its
-/// parameter is not a plain name, a statement leaves the body early or
-/// rebinds the parameter, it declares an item other than a `use` (the
-/// parts could not name it), or it calls a macro or reads the registry
-/// in a way [`Check`] cannot see through.
+/// component directly, or when the split could change what it does in a
+/// way the parts would not compile with, or nsh's describe program, which
+/// compares the set the parts make (`__set` first, then the components)
+/// with the function's on the machine that builds the app, would not see:
+/// its parameter is not a plain name, a statement declares an item other
+/// than a `use` (the parts could not name it), rebinds the parameter, or
+/// is a macro before a component's statement (it could declare what that
+/// names); the body leaves early or defines a macro ([`Check`]); or it
+/// names the parameter in code a `cfg` keeps or drops per target (under a
+/// `#[cfg]` or `#[cfg_attr]`, by `cfg!`), other than in a chain of the
+/// registry's own methods on it, which registers the same in any order.
 fn split_body(item: &ItemFn) -> Option<Split> {
     let Some(FnArg::Typed(arg)) = item.sig.inputs.first() else {
         return None;
@@ -375,11 +300,15 @@ fn split_body(item: &ItemFn) -> Option<Split> {
         return None;
     }
     let param = pat.ident.clone();
-    let locals = let_bound(&item.block);
-    let mut check = Check::new(&param, &locals);
+    let mut check = Check::default();
+    check.visit_block(&item.block);
+    if check.unsplittable {
+        return None;
+    }
     let mut uses = Vec::new();
     let mut rest = Vec::new();
     let mut components = Vec::new();
+    let mut macros = false;
     for stmt in &item.block.stmts {
         match stmt {
             syn::Stmt::Item(Item::Use(_)) => {
@@ -388,13 +317,15 @@ fn split_body(item: &ItemFn) -> Option<Split> {
             }
             syn::Stmt::Item(_) => return None,
             syn::Stmt::Local(local) if binds(&local.pat, &param) => return None,
+            syn::Stmt::Macro(_) => macros = true,
             _ => {}
         }
-        check.visit_stmt(stmt);
-        if check.unsplittable {
+        let tokens = quote!(#stmt);
+        if per_target(tokens.clone()) && mentions(tokens, &param) && !on_param(stmt, &param) {
             return None;
         }
         match chain(stmt, &param) {
+            Some(_) if macros => return None,
             Some(links) => {
                 for link in links {
                     match link {
@@ -475,6 +406,27 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
     }
 }
 
+/// Whether `stmt` is a chain of the registry's own methods ([`CHAIN`]) on
+/// `param`, attributes and all, whose arguments do not name `param`.
+fn on_param(stmt: &syn::Stmt, param: &syn::Ident) -> bool {
+    let syn::Stmt::Expr(expr, Some(_)) = stmt else {
+        return false;
+    };
+    let mut expr = expr;
+    loop {
+        match expr {
+            syn::Expr::MethodCall(call)
+                if CHAIN.iter().any(|m| call.method == m)
+                    && !call.args.iter().any(|a| mentions(quote!(#a), param)) =>
+            {
+                expr = &call.receiver;
+            }
+            syn::Expr::Path(path) => return path.qself.is_none() && path.path.is_ident(param),
+            _ => return false,
+        }
+    }
+}
+
 /// Whether pattern `pat` binds `name`.
 fn binds(pat: &syn::Pat, name: &syn::Ident) -> bool {
     struct Binds<'a>(&'a syn::Ident, bool);
@@ -489,249 +441,68 @@ fn binds(pat: &syn::Pat, name: &syn::Ident) -> bool {
     binds.1
 }
 
-/// Whether `tokens` name `ident` anywhere, a format string's implicit
-/// argument among them (`"{registry:?}"`).
+/// Whether `tokens` name `ident` anywhere.
 fn mentions(tokens: TokenStream2, ident: &syn::Ident) -> bool {
     tokens.into_iter().any(|t| match t {
         proc_macro2::TokenTree::Ident(i) => i == *ident,
         proc_macro2::TokenTree::Group(g) => mentions(g.stream(), ident),
-        proc_macro2::TokenTree::Literal(l) => {
-            let text = l.to_string();
-            let name = format!("{{{}", ident.unraw());
-            text.match_indices(&name)
-                .any(|(at, _)| matches!(text[at + name.len()..].chars().next(), Some('}' | ':')))
-        }
-        proc_macro2::TokenTree::Punct(_) => false,
+        _ => false,
     })
 }
 
-/// The names `let` statements bind anywhere in `block`: a call of one
-/// may be a closure's ([`Check`]).
-fn let_bound(block: &syn::Block) -> Vec<syn::Ident> {
-    struct Lets(Vec<syn::Ident>);
-    impl<'ast> Visit<'ast> for Lets {
-        fn visit_local(&mut self, local: &'ast syn::Local) {
-            struct Names<'a>(&'a mut Vec<syn::Ident>);
-            impl<'ast> Visit<'ast> for Names<'_> {
-                fn visit_pat_ident(&mut self, pat: &'ast syn::PatIdent) {
-                    self.0.push(pat.ident.clone());
-                    visit::visit_pat_ident(self, pat);
-                }
-            }
-            Names(&mut self.0).visit_pat(&local.pat);
-            visit::visit_local(self, local);
+/// Whether `tokens` have code a `cfg` keeps or drops per target: an
+/// attribute `#[cfg(…)]` or `#[cfg_attr(…)]`, or `cfg!(…)`, anywhere.
+fn per_target(tokens: TokenStream2) -> bool {
+    use proc_macro2::TokenTree;
+    let cfg = |t: Option<&TokenTree>| matches!(t, Some(TokenTree::Ident(i)) if i == "cfg" || i == "cfg_attr");
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    tokens.iter().enumerate().any(|(at, t)| match t {
+        TokenTree::Group(g) => {
+            let attr = g.delimiter() == proc_macro2::Delimiter::Bracket
+                && matches!(at.checked_sub(1).map(|p| &tokens[p]), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+                && cfg(g.stream().into_iter().next().as_ref());
+            attr || per_target(g.stream())
         }
-    }
-    let mut lets = Lets(Vec::new());
-    lets.visit_block(block);
-    lets.0
+        TokenTree::Punct(p) => p.as_char() == '!' && at > 0 && cfg(tokens.get(at - 1)),
+        _ => false,
+    })
 }
 
 /// Finds what in a body makes splitting it unsafe ([`split_body`]): a
-/// `return` or `?` that leaves the body (one in a closure or an `async`
-/// block leaves that), a `break` or `continue` outside a loop, a
-/// `macro_rules!`, a macro other than [`SAFE_MACROS`] outside closures,
-/// one that names the parameter, and any use of the parameter but two:
-/// the root of a statement of a chain of the registry's own methods
-/// ([`CHAIN`]), and an argument, whole, of a call of a function by its
-/// path (a helper, which sees the set as it is at its turn; not a method
-/// of a type or trait, not a closure bound by `let`, not `swap`, `replace`
-/// or `take`). Any other use (an alias, a closure that captures it, a
-/// method that reads the set) could see the order of the parts.
-struct Check<'a> {
-    param: &'a syn::Ident,
-    /// What `let` binds in the body ([`let_bound`]).
-    locals: &'a [syn::Ident],
-    /// The closures and `async` or `const` blocks around what is visited:
-    /// what leaves them does not leave the body.
+/// `return` that leaves the body (one in a closure or an `async` block
+/// leaves that; one a `cfg` keeps on one target only would leave `__set`
+/// alone there), and a `macro_rules!`, which may stand for anything a
+/// later call expands to, under any name. An item in a block is that
+/// block's: what it does is its own.
+#[derive(Default)]
+struct Check {
+    /// The closures and `async` blocks around what is visited.
     inner: usize,
-    /// The loops and labeled blocks around it.
-    loops: usize,
     unsplittable: bool,
 }
 
-impl<'a> Check<'a> {
-    fn new(param: &'a syn::Ident, locals: &'a [syn::Ident]) -> Self {
-        Self {
-            param,
-            locals,
-            inner: 0,
-            loops: 0,
-            unsplittable: false,
-        }
-    }
-
-    /// Whether `expr` is the parameter, or a chain of [`CHAIN`] on it
-    /// (which returns it).
-    fn rooted(&self, expr: &syn::Expr) -> bool {
-        match expr {
-            syn::Expr::Path(p) => p.qself.is_none() && p.path.is_ident(self.param),
-            syn::Expr::MethodCall(c) => {
-                CHAIN.iter().any(|m| c.method == m) && self.rooted(&c.receiver)
-            }
-            syn::Expr::Paren(p) => self.rooted(&p.expr),
-            syn::Expr::Reference(r) => self.rooted(&r.expr),
-            syn::Expr::Unary(u) => matches!(u.op, syn::UnOp::Deref(_)) && self.rooted(&u.expr),
-            _ => false,
-        }
-    }
-
-    /// Visits `expr`, [`Self::rooted`]: the arguments of its calls; the
-    /// parameter at its root is a use the split keeps, outside closures.
-    fn visit_rooted(&mut self, expr: &syn::Expr) {
-        match expr {
-            syn::Expr::Path(_) => self.unsplittable |= self.inner > 0,
-            syn::Expr::MethodCall(c) => {
-                for arg in &c.args {
-                    self.visit_expr(arg);
-                }
-                self.visit_rooted(&c.receiver);
-            }
-            syn::Expr::Paren(p) => self.visit_rooted(&p.expr),
-            syn::Expr::Reference(r) => self.visit_rooted(&r.expr),
-            syn::Expr::Unary(u) => self.visit_rooted(&u.expr),
-            other => self.visit_expr(other),
-        }
-    }
-
-    /// Whether `func` is a function by its path: not a method of a type or
-    /// trait (`Registry::specs`, `<T as Clone>::clone_from`), not a
-    /// closure bound by `let`, not `swap`, `replace` or `take`.
-    fn helper(&self, func: &syn::Expr) -> bool {
-        let syn::Expr::Path(p) = func else {
-            return false;
-        };
-        let segments = &p.path.segments;
-        let Some(last) = segments.last() else {
-            return false;
-        };
-        p.qself.is_none()
-            && !segments.iter().take(segments.len() - 1).any(|s| {
-                s.ident
-                    .unraw()
-                    .to_string()
-                    .starts_with(|c: char| c.is_ascii_uppercase())
-            })
-            && !(segments.len() == 1 && self.locals.contains(&last.ident))
-            && !["swap", "replace", "take"].iter().any(|m| last.ident == m)
-    }
-
-    fn nested(&mut self, visit: impl FnOnce(&mut Self)) {
-        let loops = std::mem::take(&mut self.loops);
-        self.inner += 1;
-        visit(self);
-        self.inner -= 1;
-        self.loops = loops;
-    }
-
-    fn in_loop(&mut self, visit: impl FnOnce(&mut Self)) {
-        self.loops += 1;
-        visit(self);
-        self.loops -= 1;
-    }
-}
-
-impl<'ast> Visit<'ast> for Check<'_> {
-    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
-        match stmt {
-            syn::Stmt::Expr(expr, Some(_)) if self.rooted(expr) => self.visit_rooted(expr),
-            _ => visit::visit_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr_call(&mut self, e: &'ast syn::ExprCall) {
-        if !self.helper(&e.func) {
-            return visit::visit_expr_call(self, e);
-        }
-        for attr in &e.attrs {
-            self.visit_attribute(attr);
-        }
-        self.visit_expr(&e.func);
-        for arg in &e.args {
-            if self.rooted(arg) {
-                self.visit_rooted(arg);
-            } else {
-                self.visit_expr(arg);
-            }
-        }
-    }
-
-    fn visit_expr_path(&mut self, e: &'ast syn::ExprPath) {
-        self.unsplittable |= e.qself.is_none() && e.path.is_ident(self.param);
-        visit::visit_expr_path(self, e);
-    }
-
-    fn visit_expr_closure(&mut self, e: &'ast syn::ExprClosure) {
-        self.nested(|c| visit::visit_expr_closure(c, e));
-    }
-
-    fn visit_expr_async(&mut self, e: &'ast syn::ExprAsync) {
-        self.nested(|c| visit::visit_expr_async(c, e));
-    }
-
-    fn visit_expr_const(&mut self, e: &'ast syn::ExprConst) {
-        self.nested(|c| visit::visit_expr_const(c, e));
-    }
-
-    // An item in a block is that block's: what it does is its own, but a
-    // `macro_rules!` there may stand for anything a later call expands
-    // to, under any name.
-    fn visit_item(&mut self, item: &'ast Item) {
-        if let Item::Macro(m) = item {
-            self.unsplittable |= m.mac.path.is_ident("macro_rules");
-        }
-    }
-
+impl<'ast> Visit<'ast> for Check {
     fn visit_expr_return(&mut self, e: &'ast syn::ExprReturn) {
         self.unsplittable |= self.inner == 0;
         visit::visit_expr_return(self, e);
     }
 
-    fn visit_expr_try(&mut self, e: &'ast syn::ExprTry) {
-        self.unsplittable |= self.inner == 0;
-        visit::visit_expr_try(self, e);
+    fn visit_expr_closure(&mut self, e: &'ast syn::ExprClosure) {
+        self.inner += 1;
+        visit::visit_expr_closure(self, e);
+        self.inner -= 1;
     }
 
-    fn visit_expr_break(&mut self, e: &'ast syn::ExprBreak) {
-        self.unsplittable |= self.loops == 0;
-        visit::visit_expr_break(self, e);
+    fn visit_expr_async(&mut self, e: &'ast syn::ExprAsync) {
+        self.inner += 1;
+        visit::visit_expr_async(self, e);
+        self.inner -= 1;
     }
 
-    fn visit_expr_continue(&mut self, e: &'ast syn::ExprContinue) {
-        self.unsplittable |= self.loops == 0;
-        visit::visit_expr_continue(self, e);
-    }
-
-    fn visit_expr_loop(&mut self, e: &'ast syn::ExprLoop) {
-        self.in_loop(|c| visit::visit_expr_loop(c, e));
-    }
-
-    fn visit_expr_while(&mut self, e: &'ast syn::ExprWhile) {
-        self.in_loop(|c| visit::visit_expr_while(c, e));
-    }
-
-    fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
-        self.in_loop(|c| visit::visit_expr_for_loop(c, e));
-    }
-
-    fn visit_expr_block(&mut self, e: &'ast syn::ExprBlock) {
-        if e.label.is_some() {
-            self.in_loop(|c| visit::visit_expr_block(c, e));
-        } else {
-            visit::visit_expr_block(self, e);
+    fn visit_item(&mut self, item: &'ast Item) {
+        if let Item::Macro(m) = item {
+            self.unsplittable |= m.mac.path.is_ident("macro_rules");
         }
-    }
-
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let segments = &mac.path.segments;
-        let safe = segments
-            .last()
-            .is_some_and(|s| SAFE_MACROS.iter().any(|m| s.ident == m))
-            && (segments.len() == 1 || SAFE_ROOTS.iter().any(|r| segments[0].ident == r));
-        self.unsplittable |= (self.inner == 0 && !safe)
-            || mac.path.is_ident("macro_rules")
-            || mentions(mac.tokens.clone(), self.param);
-        visit::visit_macro(self, mac);
     }
 }
 
@@ -922,7 +693,9 @@ mod tests {
         );
     }
 
-    /// A body whose split could change what it does is not split.
+    /// A body whose split could change what it does in a way the parts
+    /// would not compile with, or the describe program would not see, is
+    /// not split.
     #[test]
     fn a_body_the_split_could_change_is_not_split() {
         let unsplit: Vec<syn::ItemFn> = vec![
@@ -957,114 +730,15 @@ mod tests {
                     r.register::<Local>();
                 }
             ),
+            // A macro statement before a component's, which could declare
+            // what it names.
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
                     my_macro!();
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
                     r.register::<A>();
-                    log::info!("{:?}", r);
                 }
             ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    let n = r.specs().len();
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>().custom(|| ());
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    *r = Registry::ui_set("x");
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    std::mem::swap(r, &mut other);
-                }
-            ),
-            // A format string's implicit arguments.
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    log(format!("{r:?}"));
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    log::warn!("set {r}");
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    assert!(format!("{r:#?}").contains("A"));
-                }
-            ),
-            // An alias, a type's or trait's method, a closure.
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    let alias = &*r;
-                    log(alias.specs().len());
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    let alias = r.register::<A>();
-                    alias.register::<B>();
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    let n = Registry::specs(r).len();
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    Clone::clone_from(r, &other);
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    <Registry as Clone>::clone_from(r, &other);
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    let count = |r: &Registry| r.specs().len();
-                    r.register::<A>();
-                    log(count(r));
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    let mut later = || r.register::<B>();
-                    later();
-                }
-            ),
-            parse_quote!(
-                fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    other.clone_from(r);
-                }
-            ),
-            // A macro a block defines, or one of a safe name in a crate of
-            // its own.
+            // A macro a block defines.
             parse_quote!(
                 fn native(r: &mut Registry) {
                     {
@@ -1078,10 +752,42 @@ mod tests {
                     r.register::<A>();
                 }
             ),
+            // The registry in code a `cfg` keeps on some targets only.
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    common::info!();
                     r.register::<A>();
+                    #[cfg(target_arch = "wasm32")]
+                    helper(r);
+                }
+            ),
+            parse_quote!(
+                fn native(r: &mut Registry) {
+                    r.register::<A>();
+                    if cfg!(target_arch = "wasm32") {
+                        helper(r);
+                    }
+                }
+            ),
+            parse_quote!(
+                fn native(r: &mut Registry) {
+                    r.register::<A>();
+                    {
+                        #[cfg_attr(feature = "web", allow(unused))]
+                        let n = r.specs().len();
+                    }
+                }
+            ),
+            parse_quote!(
+                fn native(r: &mut Registry) {
+                    r.register::<A>();
+                    #[cfg(feature = "web")]
+                    my_macro!(r);
+                }
+            ),
+            parse_quote!(
+                fn native(r: &mut Registry) {
+                    #[cfg(feature = "web")]
+                    r.register::<A>().native_values(names(r));
                 }
             ),
         ];
@@ -1089,7 +795,8 @@ mod tests {
             assert!(split_body(&item).is_none(), "{}", quote::quote!(#item));
         }
         // What leaves a closure, an `async` block or a loop does not leave
-        // the body.
+        // the body. Reads of the set, helpers, macros after the components:
+        // the describe program finds what they change.
         assert_eq!(
             split(parse_quote!(
                 fn native(r: &mut Registry) {
@@ -1105,20 +812,30 @@ mod tests {
                         }
                     }
                     r.register::<A>();
+                    helpers::register(r);
+                    log::info!("{:?} {r:?}", r);
+                    let n = r.specs().len();
+                    Clone::clone_from(r, &other);
+                    my_macro!(r);
                 }
             )),
             Some((vec!["A".into()], true))
         );
-        // A helper given the registry, a format that names another
-        // variable, a safe macro under its crate's path.
+        // A chain on the registry under a `cfg`, or a `cfg` that does not
+        // name it, registers the same on any target; a variable named
+        // `cfg` is no `cfg`.
         assert_eq!(
             split(parse_quote!(
                 fn native(r: &mut Registry) {
-                    helpers::register(r);
-                    helpers::more(&mut *r, r.register::<B>());
-                    log::info!("{rest} {r_2:?} {rr}", rest = 1);
-                    std::println!("done");
+                    #[cfg(feature = "maps")]
+                    use maps::Map;
+                    #[cfg(feature = "maps")]
+                    r.register::<Map>().module::<Maps>();
+                    if cfg!(debug_assertions) {
+                        log::info!("debug");
+                    }
                     r.register::<A>();
+                    helper(r, cfg);
                 }
             )),
             Some((vec!["A".into()], true))

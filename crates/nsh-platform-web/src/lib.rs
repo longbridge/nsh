@@ -131,8 +131,8 @@ pub fn add_ui_set(set: Registry) {
 /// Adds part `part` of the app's UI set imported as `specifier` (one
 /// registered in parts, `#[native_module]`), the set's
 /// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
-/// calls it): `register` registers it into the set of that specifier
-/// (`Registry::part`). Before the app starts, parts register in `index`
+/// calls it): `register` registers it into the set of that specifier.
+/// Before the app starts, parts register in `index`
 /// order, whichever order their gates run in; a part added after joins the
 /// running set last, whatever its `index`. A part added again adds
 /// nothing.
@@ -2408,8 +2408,8 @@ mod typed_key_tests {
     #[test]
     fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
         let any = Keystroke::parse_with("a", false).unwrap();
-        let table = Keymap::new(vec![])
-            .with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        let table =
+            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
         // Shift's capital and another layout's letters, in their case.
         assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
         assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);

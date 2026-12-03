@@ -74,12 +74,12 @@ use crate::{
 /// The function `#[native_module]` makes at the root of the app's crate
 /// (`nsh-macros` `native_module.rs`): the crate's UI set.
 const ENTRY: &str = "__nsh_native_module";
-/// The hidden module `#[native_module]` makes at the crate's
-/// root, with a function per part (nsh-macros `native_module.rs`).
-const PARTS: &str = "__nsh_native_parts";
+/// The prefix of the hidden function `#[native_module]` makes at the
+/// crate's root for each part of its set (nsh-macros `native_module.rs`).
+const PART: &str = "__nsh_native_part_";
 /// The hidden function `#[native_module]` makes at the crate's root: the
-/// set made of its parts, which the describe program compares with the
-/// set (nsh-macros `native_module.rs`).
+/// parts of its set, which the describe program makes the set of and
+/// compares with the set (nsh-macros `native_module.rs`).
 const SPLIT: &str = "__nsh_native_module_split";
 
 /// The prefix of the function `#[native_components(<platform>)]` makes at
@@ -3246,17 +3246,13 @@ codegen-units = 1
                 self.hack_dependency(),
             ),
         )?;
-        let calls: Vec<String> = self
-            .crates
-            .iter()
-            .map(|c| format!("{}()", set_fn(c)))
-            .collect();
+        let calls: Vec<String> = self.crates.iter().map(set_fn).collect();
         let splits: Vec<String> = self.crates.iter().map(split_fn).collect();
         let mut split_fns = String::new();
         for krate in &self.crates {
             split_fns.push_str(&format!(
-                "\n/// The UI set of the crate {} made of its parts, if `#[native_module]` split it.\n\
-                 fn {}() -> Option<nsh_core::element::Registry> {{\n    \
+                "\n/// The parts of the UI set of the crate {}, if `#[native_module]` split it.\n\
+                 fn {}() -> Option<nsh_core::element::description::Split> {{\n    \
                  #[allow(unused_imports)]\n    use {}::*;\n    {SPLIT}()\n}}\n",
                 krate.package,
                 split_fn(krate),
@@ -3273,8 +3269,8 @@ codegen-units = 1
                 "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
                  //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
                  //! is made both ways, and its parts kept only when it registers the same.\n\n\
-                 fn main() {{\n    let sets = vec![{}];\n    \
-                 println!(\"{{}}\", nsh_core::element::description::describe_split(&sets, &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
+                 fn main() {{\n    \
+                 println!(\"{{}}\", nsh_core::element::description::describe_split(&[{}], &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
                 calls.join(", "),
                 splits.join(", "),
                 self.app_sets("")
@@ -4718,7 +4714,7 @@ impl RustApp {
     ///
     /// A set made of parts (`#[native_module]`, as `described`
     /// says) has a gate per part instead, [`crate::web::ui_set_part_gate`],
-    /// which names only its part's function (`app::__nsh_native_parts::maps`),
+    /// which names only its part's function (`app::__nsh_native_part_maps`),
     /// so the runtime keeps and splits off each part's code on its own.
     fn set_gates(&self, cfg: &str, described: &[crate::web::AppSet]) -> String {
         self.crates
@@ -4733,13 +4729,12 @@ impl RustApp {
                         set_fn(krate)
                     );
                 }
-                // `r#`: a part may be named by a keyword (`r#type`).
                 parts
                     .iter()
                     .enumerate()
                     .map(|(index, part)| {
                         format!(
-                            "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PARTS}::r#{});\n",
+                            "{cfg}nsh_platform_web::ui_set_part!({}, {specifier:?}, {:?}, {index}, {}::{PART}{});\n",
                             crate::web::ui_set_part_gate(&specifier, &part.name),
                             part.name,
                             krate.name(),
@@ -5485,10 +5480,13 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        process::Command,
+    };
 
     use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp};
-    use std::{fs, process::Command};
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
@@ -6858,7 +6856,7 @@ mod tests {
                 parts: vec![
                     part("button", &["Button"]),
                     part("date_picker", &["DatePicker"]),
-                    // Named by a keyword: `r#type` in Rust.
+                    // Named by a keyword.
                     part("type", &["Type"]),
                 ],
                 ..crate::web::AppSet::default()
@@ -6874,13 +6872,13 @@ mod tests {
         for line in [
             // Each with its place among the set's parts.
             format!(
-                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__button, \"app_ui\", \"button\", 0, app_ui::__nsh_native_parts::r#button);\n"
+                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__button, \"app_ui\", \"button\", 0, app_ui::__nsh_native_part_button);\n"
             ),
             format!(
-                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__date_picker, \"app_ui\", \"date_picker\", 1, app_ui::__nsh_native_parts::r#date_picker);\n"
+                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__date_picker, \"app_ui\", \"date_picker\", 1, app_ui::__nsh_native_part_date_picker);\n"
             ),
             format!(
-                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__type, \"app_ui\", \"type\", 2, app_ui::__nsh_native_parts::r#type);\n"
+                "{wasm}nsh_platform_web::ui_set_part!(nsh_ui_set_app_ui__type, \"app_ui\", \"type\", 2, app_ui::__nsh_native_part_type);\n"
             ),
             format!(
                 "{wasm}nsh_platform_web::ui_set!(nsh_ui_set_app_app_storage, set_app_app_storage());\n"
@@ -6901,50 +6899,6 @@ mod tests {
         let lib = std::fs::read_to_string(ui.workspace.join("web/lib.rs")).unwrap();
         assert!(!lib.contains("fn set_app_"), "{lib}");
         assert!(!lib.contains("no_native_module"), "{lib}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A set whose parts have no function of their own (`Registry::part`
-    /// without `#[native_module]` splitting it), or that registers something
-    /// outside its parts, keeps one gate for the whole set: its
-    /// description lists no parts.
-    #[test]
-    fn a_set_with_more_than_its_parts_has_one_web_gate() {
-        use nsh_core::element::Registry;
-        let dir =
-            std::env::temp_dir().join(format!("nsh-rust-web-whole-parts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let app = app(
-            &dir,
-            &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
-            None,
-        );
-        app.write_workspace().unwrap();
-        fn button(registry: &mut Registry) {
-            registry.native_values(&["Button"]);
-        }
-        // `#[native_module]` on a function that registers a part itself.
-        let mut function = Registry::ui_set("app_ui");
-        function.native_values(&["Outside"]);
-        nsh_core::element::__private::native_module_part(&mut function, "button", button);
-        // `#[native_module]`, with a registration outside its
-        // parts.
-        let mut module = Registry::ui_set("app_app_storage");
-        nsh_core::element::__private::native_module_parts(&mut module);
-        nsh_core::element::__private::native_module_part(&mut module, "button", button);
-        module.native_values(&["Outside"]);
-        let sets = crate::web::app_sets_of_registries(&[function, module]);
-        assert!(sets.iter().all(|s| s.parts.is_empty()), "{sets:?}");
-        app.write_web_lib(&app.workspace, &sets).unwrap();
-        let lib = std::fs::read_to_string(app.workspace.join("web/lib.rs")).unwrap();
-        for line in [
-            "nsh_platform_web::ui_set!(nsh_ui_set_app_ui, set_app_ui());",
-            "nsh_platform_web::ui_set!(nsh_ui_set_app_app_storage, set_app_app_storage());",
-        ] {
-            assert!(lib.contains(line), "no {line:?} in\n{lib}");
-        }
-        assert!(!lib.contains("__nsh_native_parts"), "{lib}");
-        assert!(!lib.contains("ui_set_part!"), "{lib}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8337,19 +8291,15 @@ panic = \"abort\"
         }
         // The describe program: the app's sets only, and nsh-core.
         let describe = read("describe/main.rs");
-        assert!(
-            describe.contains("let sets = vec![set_app_charts(), set_app_app_storage()];"),
-            "{describe}"
-        );
         // Each set made whole and of its parts, which are kept when they
         // register the same.
         assert!(
-            describe.contains("describe_split(&sets, &[split_app_charts, split_app_app_storage])"),
+            describe.contains("describe_split(&[set_app_charts, set_app_app_storage], &[split_app_charts, split_app_app_storage])"),
             "{describe}"
         );
         assert!(
             describe.contains(
-                "fn split_app_charts() -> Option<nsh_core::element::Registry> {\n    #[allow(unused_imports)]\n    use app_charts::*;\n    __nsh_native_module_split()\n}"
+                "fn split_app_charts() -> Option<nsh_core::element::description::Split> {\n    #[allow(unused_imports)]\n    use app_charts::*;\n    __nsh_native_module_split()\n}"
             ),
             "{describe}"
         );
@@ -8708,24 +8658,16 @@ panic = \"abort\"
             .iter()
             .map(|p| AppCrate::new((*p).into(), PathBuf::from("/app").join(p)))
             .collect();
-        fn part(_: &mut Registry) {}
-        let parted = |specifier: &'static str, parts: &[&'static str]| {
-            let mut set = Registry::ui_set(specifier);
-            nsh_core::element::__private::native_module_parts(&mut set);
-            for name in parts {
-                nsh_core::element::__private::native_module_part(&mut set, name, part);
-            }
-            set
-        };
         // As the describe program writes it: each set's parts under a key
         // of their own.
-        let read = |sets: &[Registry]| {
+        let read = |sets: &[(&'static str, &[&str])]| {
+            let registries: Vec<Registry> = sets.iter().map(|(s, _)| Registry::ui_set(s)).collect();
             let mut value: serde_json::Value =
-                serde_json::from_str(&Description::of(sets).to_json()).unwrap();
-            for (i, set) in sets.iter().enumerate() {
-                let parts: Vec<serde_json::Value> = nsh_core::element::description::parts_of(set)
+                serde_json::from_str(&Description::of(&registries).to_json()).unwrap();
+            for (i, (_, parts)) in sets.iter().enumerate() {
+                let parts: Vec<serde_json::Value> = parts
                     .iter()
-                    .map(|p| serde_json::json!({ "name": p.name, "exports": p.exports }))
+                    .map(|p| serde_json::json!({ "name": p, "exports": [] }))
                     .collect();
                 if !parts.is_empty() {
                     value["sets"][i]["parts"] = parts.into();
@@ -8736,26 +8678,19 @@ panic = \"abort\"
                 .map_err(|e| e.to_string())
         };
         // `nsh_ui_set_app_ui__button` twice: a part and a whole set.
-        let error = read(&[
-            parted("app/ui", &["button"]),
-            Registry::ui_set("app/ui--button"),
-        ])
-        .unwrap_err();
+        let error = read(&[("app/ui", &["button"]), ("app/ui--button", &[])]).unwrap_err();
         assert!(
             error.contains("the part \"button\" of the UI set \"app/ui\" of the crate ui and the UI set \"app/ui--button\" of the crate other have the same name in the web runtime, `nsh_ui_set_app_ui__button`"),
             "{error}"
         );
         // `nsh_ui_set_app_ui___x` twice: two parts.
-        let error = read(&[parted("app/ui", &["_x"]), parted("app/ui_", &["x"])]).unwrap_err();
+        let error = read(&[("app/ui", &["_x"]), ("app/ui_", &["x"])]).unwrap_err();
         assert!(error.contains("`nsh_ui_set_app_ui___x`"), "{error}");
         // Two whole sets written alike.
-        let error = read(&[Registry::ui_set("app/ui"), Registry::ui_set("app-ui")]).unwrap_err();
+        let error = read(&[("app/ui", &[]), ("app-ui", &[])]).unwrap_err();
         assert!(error.contains("`nsh_ui_set_app_ui`"), "{error}");
         assert_eq!(
-            read(&[
-                parted("app/ui", &["button", "dialog"]),
-                Registry::ui_set("app/other")
-            ]),
+            read(&[("app/ui", &["button", "dialog"]), ("app/other", &[])]),
             Ok(())
         );
     }

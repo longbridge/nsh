@@ -952,34 +952,33 @@ impl GatePlan {
                 components,
                 unused,
             } = kept;
-            let (links, why, fix) = if *split_changes {
+            let (all, why, fix) = if *split_changes {
                 (
-                    format!("all {components}"),
-                    "is kept whole: made of parts, it would register something else (it reads the set while registering, through a helper function or a macro of the crate)",
-                    "To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
+                    "all ",
+                    "would register something else made of parts: it reads the set while registering (in a helper function or a macro)",
+                    "register them in statements of their own, with no code that reads the set before they are all registered",
                 )
             } else if *whole {
                 (
-                    format!("all {components}"),
+                    "all ",
                     "is kept whole",
-                    "To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
+                    "register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s, no `macro_rules!` and no macro statement before them, that does not rebind the registry and names it under a `cfg` only in such statements",
                 )
             } else {
                 (
-                    components.to_string(),
+                    "",
                     "registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`)",
-                    "To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
+                    "register each in a statement of its own (`registry.register::<Button>();`)",
                 )
             };
-            if *foreign {
-                format!(
-                    "the library of the UI set {specifier:?} links {links} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function {why}. Only the library can change that: report it to its authors"
-                )
+            let (library, fix) = if *foreign {
+                ("the library of ", "Only the library can change that: report it to its authors".to_owned())
             } else {
-                format!(
-                    "the UI set {specifier:?} links {links} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function {why}. {fix}"
-                )
-            }
+                ("", format!("To link only the components the app imports, {fix}"))
+            };
+            format!(
+                "{library}the UI set {specifier:?} links {all}{components} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function {why}. {fix}"
+            )
         }))
     }
 }
@@ -1383,19 +1382,25 @@ pub(crate) fn described_app_sets() -> Vec<AppSet> {
     )
 }
 
-/// [`app_sets_of`] the sets `sets` as Rust makes them, each split as its
-/// parts are (`description::parts_of`).
+/// [`app_sets_of`] the sets `sets` as Rust makes them, each with the
+/// parts beside it.
 #[cfg(test)]
-pub(crate) fn app_sets_of_registries(sets: &[nsh_core::element::Registry]) -> Vec<AppSet> {
-    let described = nsh_core::element::description::Description::of(sets);
-    let splits: Vec<SetSplit> = sets
-        .iter()
-        .map(|set| SetSplit {
-            specifier: set.specifier().unwrap_or_default().to_owned(),
-            parts: nsh_core::element::description::parts_of(set),
-            ..SetSplit::default()
+pub(crate) fn app_sets_of_registries(
+    sets: Vec<(nsh_core::element::Registry, Vec<PartDescription>)>,
+) -> Vec<AppSet> {
+    let (sets, splits): (Vec<_>, Vec<SetSplit>) = sets
+        .into_iter()
+        .map(|(set, parts)| {
+            let specifier = set.specifier().unwrap_or_default().to_owned();
+            let split = SetSplit {
+                specifier,
+                parts,
+                ..SetSplit::default()
+            };
+            (set, split)
         })
-        .collect();
+        .unzip();
+    let described = nsh_core::element::description::Description::of(&sets);
     app_sets_of(described.sets.iter(), &splits)
 }
 
@@ -2913,16 +2918,14 @@ mod tests {
         // The description lists the submodule as a set: it is folded into
         // the set that serves it.
         let mut ui = Registry::ui_set("app/ui");
-        nsh_core::element::__private::native_module_parts(&mut ui);
-        nsh_core::element::__private::native_module_part(&mut ui, "charts", |r| {
-            let mut charts = Registry::ui_set("app/ui/charts");
-            charts.native_values(&["Chart"]);
-            r.submodule(charts);
-        });
-        let sets = [ui, Registry::ui_set("app/storage")];
-        let described = nsh_core::element::description::Description::of(&sets);
-        assert_eq!(described.sets.len(), 3);
-        let folded: Vec<String> = app_sets_of_registries(&sets)
+        let mut charts = Registry::ui_set("app/ui/charts");
+        charts.native_values(&["Chart"]);
+        ui.submodule(charts);
+        let sets = vec![
+            (ui, vec![set_level_part("__set", &["app/ui/charts"])]),
+            (Registry::ui_set("app/storage"), Vec::new()),
+        ];
+        let folded: Vec<String> = app_sets_of_registries(sets)
             .into_iter()
             .map(|s| s.specifier)
             .collect();
@@ -2933,20 +2936,15 @@ mod tests {
     /// only a side effect: an import of one component keeps it.
     #[test]
     fn the_rest_of_a_split_set_is_kept_with_any_import() {
-        use nsh_core::element::{__private, Registry};
-        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut ui = Registry::ui_set("app/ui");
-        __private::native_module_parts(&mut ui);
-        __private::native_module_rest(&mut ui, |_| {
-            RAN.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-        __private::native_module_part(&mut ui, "Accordion", |r| {
-            r.register::<nsh_base::Accordion>();
-        });
-        __private::native_module_part(&mut ui, "AccordionItem", |r| {
-            r.register::<nsh_base::AccordionItem>();
-        });
-        let sets = app_sets_of_registries(&[ui]);
+        ui.register::<nsh_base::Accordion>()
+            .register::<nsh_base::AccordionItem>();
+        let parts = vec![
+            set_level_part("__set", &[]),
+            part("Accordion", &["Accordion"]),
+            part("AccordionItem", &["AccordionItem"]),
+        ];
+        let sets = app_sets_of_registries(vec![(ui, parts)]);
         let gates = linked_gates_of(Some(&uses(&[("app/ui", Some(&["Accordion"]))])), &sets);
         assert_eq!(ui_gates(&gates), ["__set", "Accordion"]);
         let effects = linked_gates_of(Some(&uses(&[("app/ui", Some(&[]))])), &sets);
@@ -2962,27 +2960,27 @@ mod tests {
     #[test]
     fn a_set_that_links_components_with_any_import_is_warned_of() {
         use nsh_base::{Accordion, AccordionItem, AccordionPanel};
-        use nsh_core::element::{__private, Registry};
         let mut whole = Registry::ui_set("app/whole");
         whole
             .register::<Accordion>()
             .register::<AccordionItem>()
             .register::<AccordionPanel>();
-        let mut split = Registry::ui_set("app/split");
-        __private::native_module_parts(&mut split);
-        __private::native_module_rest(&mut split, |r| {
-            r.register::<AccordionItem>();
-        });
-        __private::native_module_part(&mut split, "Accordion", |r| {
-            r.register::<Accordion>();
-        });
         let one = |specifier: &'static str| {
             let mut set = Registry::ui_set(specifier);
             set.register::<Accordion>().register::<AccordionItem>();
             set
         };
-        let mut sets =
-            app_sets_of_registries(&[whole, split, one("app/changed"), one("app/library")]);
+        let mut set = set_level_part("__set", &[]);
+        set.exports = vec!["AccordionItem".to_owned()];
+        let mut sets = app_sets_of_registries(vec![
+            (whole, Vec::new()),
+            (
+                one("app/split"),
+                vec![set, part("Accordion", &["Accordion"])],
+            ),
+            (one("app/changed"), Vec::new()),
+            (one("app/library"), Vec::new()),
+        ]);
         // Split, its function registers something else: whole.
         sets[2].split_changes = true;
         // A library the app depends on: the app cannot change it.
@@ -3004,10 +3002,10 @@ mod tests {
         assert_eq!(
             plan(&built),
             [
-                "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function is kept whole: made of parts, it would register something else (it reads the set while registering, through a helper function or a macro of the crate). To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
-                "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function is kept whole: made of parts, it would register something else (it reads the set while registering, through a helper function or a macro of the crate). Only the library can change that: report it to its authors",
+                "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro). To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
+                "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function would register something else made of parts: it reads the set while registering (in a helper function or a macro). Only the library can change that: report it to its authors",
                 "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
-                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
+                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s, no `macro_rules!` and no macro statement before them, that does not rebind the registry and names it under a `cfg` only in such statements",
             ]
         );
         for imports in [

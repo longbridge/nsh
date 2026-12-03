@@ -117,7 +117,7 @@ impl AppSets {
         };
         match made {
             Some(set) => {
-                nsh_core::element::__private::native_module_part(set, part, register);
+                register(set);
                 parts.push(gated);
             }
             None => {
@@ -142,15 +142,8 @@ impl AppSets {
                 } => made
                     .get_or_insert_with(|| {
                         let mut set = Registry::ui_set(specifier);
-                        // Only a set `#[native_module]` split has gates
-                        // part by part.
-                        nsh_core::element::__private::native_module_parts(&mut set);
                         for part in parts.iter() {
-                            nsh_core::element::__private::native_module_part(
-                                &mut set,
-                                part.name,
-                                part.register,
-                            );
+                            (part.register)(&mut set);
                         }
                         set
                     })

@@ -51,11 +51,6 @@ fn the_parts_of_a_set_register_in_the_set_s_order() {
         names(&mut sets),
         [(Some("app/ui"), vec!["Theme", "Button", "Dialog"])]
     );
-    // Its parts, as described.
-    let set = &sets.sets()[0];
-    let described = nsh_core::element::description::parts_of(set);
-    let parts: Vec<&str> = described.iter().map(|p| p.name.as_str()).collect();
-    assert_eq!(parts, ["theme", "button", "dialog"]);
 }
 
 #[test]
