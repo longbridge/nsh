@@ -4064,6 +4064,11 @@ pub enum Prop {
     /// borders, so its clip follows the parent's rounded corners.
     #[prop(js = "parentCorners", internal)]
     ParentCorners(bool),
+    /// Set by components whose root holds one view of their own that fills
+    /// it: the root is a box of its own even when nothing styles its
+    /// layout, rather than laid out through (a holder of the app's JSX is).
+    #[prop(js = "ownBox", internal)]
+    OwnBox(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

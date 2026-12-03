@@ -172,3 +172,40 @@ fn an_editor_holds_its_min_height_and_keeps_a_set_height() {
     );
     assert_eq!(height(&app, "fixed"), 120.0);
 }
+
+/// An editor without a height on a phone, in a column that fills the screen
+/// (the compat case's `rich-auto`): as tall as its two lines too, the touch
+/// selection's handle layer over its text adding nothing to its height.
+#[component]
+fn TouchSized(props: SizedProps) -> impl IntoElement {
+    let Ok([auto]) = <[EditorSession; 1]>::try_from(props.sessions.clone()) else {
+        panic!("one session");
+    };
+    view()
+        .flex_1()
+        .flex_col()
+        .child(rich_editor().test_id("auto").editor(auto))
+        .child(text("Ready"))
+}
+
+#[test]
+fn a_touch_editor_without_a_height_is_as_tall_as_its_document() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<TouchSized>(|| {
+            SizedProps {
+                sessions: vec![session(paragraphs(&["one", "two"]))],
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let editor = node(&app, "auto").bounds;
+    let two = text_bounds(&app, "two");
+    assert!(
+        editor.size.height.0 < 100.0 && (editor.bottom() - two.bottom()).0.abs() < 1.0,
+        "{editor:?} ends with its last line {two:?}"
+    );
+}

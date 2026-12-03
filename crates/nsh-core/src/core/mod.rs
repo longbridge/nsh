@@ -7044,6 +7044,13 @@ impl<M: TextEngine> Core<M> {
                     }
                 }
             }
+            Prop::OwnBox(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_boxed(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.backdrop_material != value {
                     node.backdrop_material = value;

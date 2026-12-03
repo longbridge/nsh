@@ -63367,3 +63367,58 @@ fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
         [30.0, 10.0, 10.0, 10.0]
     );
 }
+
+/// A holder that nothing styles and holds one node is laid out through,
+/// that node an item of the holder's parent, unless it is a box of its own
+/// (`Prop::OwnBox`, a component's root holding a view of its own that
+/// fills it): then a `flex: 1` view in it fills the holder, not the
+/// holder's parent (#4258).
+#[test]
+fn an_own_box_holder_keeps_its_flex_item_inside_it() {
+    let laid = |own: bool| {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(300.0))]),
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ComponentSlot("default".into()),
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(20.0))]),
+        ];
+        if own {
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::OwnBox(true),
+            });
+        }
+        for (parent, child) in [(3, 4), (2, 3), (7, 2), (ROOT_ID, 7)] {
+            ops.push(Op::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        frame_of(&batch, 2).map(|f| f.size.height.0)
+    };
+    assert_eq!(laid(false), Some(300.0));
+    assert_eq!(laid(true), Some(20.0));
+}

@@ -145,8 +145,11 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     }
     // On a touch screen, the viewport and the handles' layer over it in a
     // box that does not clip (its corners, the root's inside its borders
-    // and padding, pass on to the viewport).
-    root.child(
+    // and padding, pass on to the viewport). The root, which no longer
+    // clips, stays a box of its own when the app styles none of its layout:
+    // laid out through, the box would fill the editor's parent rather than
+    // the editor (an editor without a height in a `flex: 1` column).
+    root.own_box().child(
         view()
             .relative()
             .flex_auto()
