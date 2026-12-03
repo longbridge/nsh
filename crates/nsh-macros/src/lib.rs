@@ -1653,12 +1653,18 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// named `registry`.
 ///
 /// A TSX app's web runtime links only the components the app imports: each
-/// statement of the function that only registers components
-/// (`registry.register::<Button>();`) gives each of them code of its own,
-/// and the rest of the function (tokens, setups, files) is kept whenever
-/// the app imports the set. A component registered another way (in a loop,
-/// a helper function, under a `cfg`) is kept whenever the app imports the
-/// set. Native runners link the whole set. Nothing to write for it.
+/// statement of the function that registers through the registry's own
+/// methods (`registry.register::<Button>();`,
+/// `registry.register::<A>().module::<M>();`) gives each component it
+/// registers code of its own, and the rest of the function (tokens,
+/// setups, files, modules, other code) is kept whenever the app imports the
+/// set. A component registered another way (in a loop, a helper function,
+/// a block, under a `cfg`) is kept with the rest. A function the split
+/// could change the meaning of (it returns early, declares an item other
+/// than a `use`, rebinds its parameter, calls another method on it or a
+/// macro other than the standard library's and `log`'s) runs as written,
+/// and the set is linked whole. Native runners link the whole set. Nothing
+/// to write for it.
 ///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,

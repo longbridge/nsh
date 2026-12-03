@@ -4,6 +4,8 @@
 //! The binary's root stands in for the root of an app's crate (`lib.rs`),
 //! where `#[native_components]` goes.
 
+#![deny(dead_code)]
+
 use std::cell::RefCell;
 
 mod native_components;
@@ -34,8 +36,10 @@ fn components(components: &RefCell<Vec<&'static str>>) {
 }
 
 // `#[native_module]` as an app's crate has it at its root: each component
-// it registers directly is a part of its own (`native_module`'s tests).
-/// The components of the set.
+// it registers directly is a part of its own (`native_module`'s tests,
+// which have the sets of other bodies in modules of their own). The crate
+// denies dead code: nothing calls the function itself once it is split.
+/// The components of the sets.
 pub mod ui {
     #![allow(missing_docs, reason = "test components")]
     use nsh_core::element::{IntoElement, NoEvent, Props, Scope, component, view};
@@ -57,12 +61,42 @@ pub mod ui {
     pub fn Chip(_props: ChipProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         view()
     }
+
+    /// A tag.
+    #[derive(Clone, PartialEq, Props)]
+    pub struct TagProps {}
+
+    #[component]
+    pub fn Tag(_props: TagProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
+
+    /// A dot.
+    #[derive(Clone, PartialEq, Props)]
+    pub struct DotProps {}
+
+    #[component]
+    pub fn Dot(_props: DotProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
+
+    /// A pin.
+    #[derive(Clone, PartialEq, Props)]
+    pub struct PinProps {}
+
+    #[component]
+    pub fn Pin(_props: PinProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
 }
 
 #[nsh_core::element::native_module("macros-test/ui")]
 fn native(registry: &mut nsh_core::element::Registry) {
     use ui::*;
     registry.native_values(&["First"]);
-    registry.register::<Badge>().register::<ui::Chip>();
+    registry
+        .register::<Badge>()
+        .native_values(&["Second"])
+        .register::<ui::Chip>();
     registry.setup(|| {});
 }
