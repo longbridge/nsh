@@ -946,6 +946,8 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
+While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
+
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
 When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out where it was. The old view fades only when it is the view removed; when its parent goes with it, it leaves with the parent.
