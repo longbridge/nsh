@@ -5013,7 +5013,7 @@ impl BuiltOnce {
     /// The build of `package` in `workspace` that `cmd` runs, when it
     /// links nothing that can change.
     fn of(workspace: &Path, package: &str, cmd: &Command) -> Option<Self> {
-        let home = nsh_bundler::nshm::home().and_then(|d| dunce::canonicalize(d).ok());
+        let home = nsh_bundler::nshm::home();
         Self::of_in(workspace, package, cmd, home.as_deref())
     }
 
@@ -5022,14 +5022,29 @@ impl BuiltOnce {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
+        let given = (workspace, home);
         let workspace = dunce::canonicalize(workspace).ok()?;
         if workspace.join("app-crates").exists() {
             return None;
         }
+        let home = home.and_then(|h| dunce::canonicalize(h).ok());
         let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
-        roots.extend(home.map(|h| (h.to_path_buf(), "$NSH_HOME")));
+        roots.extend(home.map(|h| (h, "$NSH_HOME")));
         roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
-        let portable = |text: &std::ffi::OsStr| relative_to(&roots, text);
+        // The command may name the roots as given rather than canonical
+        // (macOS's `/var` for `/private/var`, a Windows 8.3 short name):
+        // those are the same roots too.
+        let mut aliases = roots.clone();
+        let given = [(Some(given.0), "$WORKSPACE"), (given.1, "$NSH_HOME")];
+        for (path, name) in given {
+            if let Some(path) = path.filter(|p| p.is_absolute())
+                && !aliases.iter().any(|(p, _)| p == path)
+            {
+                aliases.push((path.to_path_buf(), name));
+            }
+        }
+        aliases.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        let portable = |text: &std::ffi::OsStr| relative_to(&aliases, text);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh, by content: another build of it may generate other code.
@@ -5666,7 +5681,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&first, &workspace),
-            Some(&canon(&first)),
+            Some(&first),
         )
         .unwrap();
         once.record(&binary);
@@ -5690,7 +5705,7 @@ mod tests {
             &workspace,
             "rust-host",
             &command(&second, &workspace),
-            Some(&canon(&second)),
+            Some(&second),
         )
         .unwrap();
         assert_eq!(once.built(), Some(canon(&binary)));
