@@ -3717,8 +3717,11 @@ opt-level = \"s\"
         if !build {
             return Ok((runtime.wasm.exists() && runtime.js.exists()).then_some(runtime));
         }
-        // Its gates as the crates were described last: one per part of
-        // each set ([`Self::set_gates`]).
+        // Its gates, one per part of each set ([`Self::set_gates`]), as the
+        // crates are now: described again (from the description `nsh`
+        // keeps when they did not change), so a part a change added since
+        // the command described them is not left out of the runtime.
+        crate::set_app_parts(self.describe()?.parts);
         self.write_web(&self.workspace)?;
         let mut cmd = Command::new(cargo());
         // The C code of the dependencies (zstd) needs an `ar` that knows
@@ -4729,10 +4732,12 @@ impl RustApp {
     }
 
     /// The app's sets in parts for its web runtime ([`Self::set_gates`]):
-    /// as this command described them, else as it last did (the
-    /// description `nsh` keeps), so the runtime's code stays the same from
-    /// one command to the next and is not built again; none before the
-    /// crates were ever described, when every set is one gate.
+    /// as this command described them, which it always does before it
+    /// builds the runtime ([`Self::web_runtime`]); else, for the workspace
+    /// it writes before that, as `nsh` last did (the description it keeps),
+    /// so the runtime's code stays the same from one command to the next
+    /// and is not built again. None before the crates were ever described,
+    /// when every set is one gate.
     fn web_parts(&self) -> Vec<SetParts> {
         let parts = crate::app_parts();
         if parts.len() == self.crates.len() && !parts.is_empty() {

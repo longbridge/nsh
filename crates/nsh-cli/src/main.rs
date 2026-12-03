@@ -107,7 +107,7 @@ pub(crate) fn app_parts() -> Arc<[rust_app::SetParts]> {
 /// [`app_parts`] their parts (described again after a change to its Rust
 /// code).
 pub(crate) fn set_app_sets(described: rust_app::Described) {
-    *APP_PARTS.write().unwrap_or_else(|e| e.into_inner()) = Some(described.parts.into());
+    set_app_parts(described.parts);
     let app = described.sets;
     let sets: Arc<[SetDescription]> = own_sets()
         .iter()
@@ -116,6 +116,12 @@ pub(crate) fn set_app_sets(described: rust_app::Described) {
         .chain(app)
         .collect();
     *UI_SETS.write().unwrap_or_else(|e| e.into_inner()) = Some(sets);
+}
+
+/// Makes [`app_parts`] `parts`, the app's sets in parts as its crates
+/// were just described.
+pub(crate) fn set_app_parts(parts: Vec<rust_app::SetParts>) {
+    *APP_PARTS.write().unwrap_or_else(|e| e.into_inner()) = Some(parts.into());
 }
 
 #[derive(Parser)]
