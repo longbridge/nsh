@@ -1061,6 +1061,12 @@ impl Rv {
         }
     }
 
+    /// Subscribes the caller to session state notifications without exposing
+    /// the raw signal.
+    pub(super) fn track_notified(&self) {
+        self.notified.get();
+    }
+
     /// Whether the document can be edited: the prop and every plugin.
     pub(crate) fn editable(&self) -> bool {
         if !self.props.editable.get_untracked() || !self.session.is_editable() {
@@ -1744,6 +1750,13 @@ impl Rv {
             } else if let Ok(p) = state.doc().resolve(sel.head()) {
                 self.set_selection(Selection::near(&p, 1), false);
             }
+            return;
+        }
+        // Plain Tab / Shift-Tab that no node view, plugin, or keymap handled
+        // moves focus to the next or previous stop in the window, as in
+        // ProseMirror.
+        if event.key == "Tab" && !(event.mod_key || event.ctrl || event.alt || event.meta) {
+            self.input.focus_past(None, !event.shift);
             return;
         }
         if let Some(m) = keys::movement(event) {

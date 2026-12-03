@@ -2475,6 +2475,14 @@ fn sink(rv: Rv) -> impl IntoElement {
             state.selection().resolved_from().parent().ty().is_code()
         })
     };
+    let input_read_only = {
+        let rv = rv.clone();
+        computed(move || {
+            rv.track_notified();
+            rv.props.editable.get();
+            !rv.editable()
+        })
+    };
     let (change, composition, key, paste, focus, blur) = (
         rv.clone(),
         rv.clone(),
@@ -2491,6 +2499,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     let doc_text = Rc::new(RefCell::new(DocText::default()));
     input()
         .element_ref(&rv.input)
+        .focusable(true)
         .absolute()
         .left(move || Length::from(at.get().x))
         .top(move || Length::from(at.get().y))
@@ -2503,6 +2512,7 @@ fn sink(rv: Rv) -> impl IntoElement {
         .text_color(AdaptiveColor::TRANSPARENT)
         .caret(false)
         .multiline(true)
+        .readonly(move || input_read_only.get())
         // The app's scroll bars (`Scrollbar.setTheme`) are for what people
         // see: a thumb here would show at the caret once the text it
         // holds overflows.

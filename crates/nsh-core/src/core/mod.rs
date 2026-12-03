@@ -4271,14 +4271,19 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            // A Tab that closed the popup moves on from its trigger,
-            // however the popup opened: the key says where the focus goes.
-            let past = past.filter(|_| !moved).and_then(|forward| {
-                let key = self.key(id).ok()?;
-                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
-            });
-            if let Some(to) = past {
-                self.commands.push((to, Command::Focus));
+            // A Tab that closed the popup (or left a view unhandled) moves on
+            // from `id`, however it opened: the key says where the focus goes.
+            if let Some(forward) = past {
+                if !moved
+                    && let Ok(key) = self.key(id)
+                    && let Some(to) = self.tab_neighbor(key, forward, from).or_else(|| {
+                        self.focus
+                            .is_none_or(|(_, focused)| focused != id)
+                            .then_some(id)
+                    })
+                {
+                    self.commands.push((to, Command::Focus));
+                }
             } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
@@ -8939,10 +8944,11 @@ impl<M: TextEngine> Core<M> {
         {
             scope = self.nodes[scope as usize].parent;
         }
+        let terminal = self.components.environment.idiom == crate::platform::Idiom::Terminal;
         let mut stops = Vec::new();
         let mut at = None;
-        let mut stack = vec![scope];
-        while let Some(k) = stack.pop() {
+        let mut stack = vec![(scope, false)];
+        while let Some((k, ancestor_disabled)) = stack.pop() {
             let node = &self.nodes[k as usize];
             let hidden = (k != scope && node.kind == Kind::Modal)
                 || Some(k) == skip
@@ -8951,10 +8957,15 @@ impl<M: TextEngine> Core<M> {
             if hidden {
                 continue;
             }
-            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let disabled = ancestor_disabled || node.states & crate::tailwind::state::DISABLED != 0;
             let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            // Inline text spans have no native view of their own (Command::Focus
+            // would be dropped as uncreated), so skip them as targets while
+            // still walking any inline-block attachments beneath them.
             let stop = !disabled
+                && !(node.inline && node.kind == Kind::Text)
                 && match node.input {
+                    Some(ref input) if terminal => focusable.unwrap_or(input.config.editable),
                     Some(_) => focusable != Some(false),
                     None => {
                         focusable == Some(true)
@@ -8968,7 +8979,7 @@ impl<M: TextEngine> Core<M> {
             } else if stop {
                 stops.push(node.id);
             }
-            stack.extend(node.children.iter().rev().copied());
+            stack.extend(node.children.iter().rev().map(|&c| (c, disabled)));
         }
         let at = at?;
         let n = stops.len();

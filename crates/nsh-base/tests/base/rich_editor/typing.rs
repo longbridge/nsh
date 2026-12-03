@@ -1067,9 +1067,10 @@ fn the_placeholder_hides_while_an_input_method_composes() {
 #[test]
 fn a_read_only_editor_ignores_typing_and_deleting() {
     let mut app = start_configured(paragraphs(&["ab"]), None, false);
-    let _ = app.type_text("id:editor", "xyz");
+    keys(&mut app, &["tab"]);
+    assert!(app.type_text("id:editor", "xyz").is_err());
     keys(&mut app, &["end", "backspace", "enter"]);
-    let _ = app.type_text("id:editor", "q");
+    assert!(app.type_text("id:editor", "q").is_err());
     app.wait(Duration::from_millis(200)).unwrap();
     see(&mut app, &doc("ab"));
     see(&mut app, "Types paragraph");
@@ -1078,7 +1079,11 @@ fn a_read_only_editor_ignores_typing_and_deleting() {
 #[test]
 fn a_read_only_editor_reports_typed_text_once_without_changing_it() {
     let mut app = start_configured(paragraphs(&["ab"]), None, false);
-    let _ = app.type_text("id:editor", "x");
+    // The hidden native input is read-only so normal typing is blocked at the
+    // platform boundary; a direct sink change event still reports once without
+    // modifying the document.
+    assert!(app.type_text("id:editor", "x").is_err());
+    sink_text(&mut app, "x");
     see(&mut app, "Heard 1");
     app.wait(Duration::from_millis(200)).unwrap();
     see(&mut app, "Heard 1");
@@ -1088,7 +1093,7 @@ fn a_read_only_editor_reports_typed_text_once_without_changing_it() {
 #[test]
 fn a_read_only_editor_reports_no_deleting() {
     let mut app = start_configured(paragraphs(&["ab"]), None, false);
-    let _ = app.type_text("id:editor", "x");
+    sink_text(&mut app, "x");
     see(&mut app, "Heard 1");
     sink_text(&mut app, "");
     app.wait(Duration::from_millis(200)).unwrap();
@@ -1099,7 +1104,7 @@ fn a_read_only_editor_reports_no_deleting() {
 #[test]
 fn a_read_only_editor_reports_an_input_methods_commit_once() {
     let mut app = start_configured(paragraphs(&["ab"]), None, false);
-    let _ = app.type_text("id:editor", "");
+    keys(&mut app, &["tab"]);
     compose(&mut app, true, "ni");
     sink_text(&mut app, "ni");
     see(&mut app, "Heard 0");
@@ -1121,9 +1126,369 @@ fn an_editable_editor_reports_no_readonly_input() {
 #[test]
 fn a_read_only_editor_still_moves_the_caret() {
     let mut app = start_configured(paragraphs(&["ab"]), None, false);
-    let _ = app.type_text("id:editor", "");
-    keys(&mut app, &["end"]);
+    keys(&mut app, &["tab", "end"]);
     see(&mut app, "Sel 3-3");
+}
+
+#[test]
+fn reactive_editable_updates_sink_input_config() {
+    #[derive(Clone, PartialEq, Props)]
+    struct ReactiveEditableProps {
+        session: Option<EditorSession>,
+    }
+
+    #[component]
+    fn ReactiveEditable(props: ReactiveEditableProps) -> impl IntoElement {
+        let session = props.session.clone().expect("a session");
+        let ready = signal(false);
+        let heard = signal(0usize);
+        let composing = signal(false);
+        let doc_shown = {
+            let session = session.clone();
+            signal(doc_text(session.state().doc()))
+        };
+        let on_change_session = session.clone();
+        view()
+            .child(
+                view()
+                    .test_id("enable")
+                    .on_press(move || ready.set(true))
+                    .child(text("Enable")),
+            )
+            .child(
+                view().test_id("editor").w(px(600.0)).h(px(400.0)).child(
+                    rich_editor()
+                        .editor(session)
+                        .accessibility_label("ReactiveSink")
+                        .editable(move || ready.get())
+                        .size_full()
+                        .on_composition_change(move |c: &bool| composing.set(*c))
+                        .on_readonly_input(move || heard.update(|n| *n += 1))
+                        .on_change(move |_: &_| {
+                            doc_shown.set(doc_text(on_change_session.state().doc()));
+                        }),
+                ),
+            )
+            .child(text(move || format!("Comp {}", composing.get())))
+            .child(text(move || format!("Heard {}", heard.get())))
+            .child(text(move || format!("Doc {:?}", doc_shown.get())))
+    }
+
+    let sess = session(paragraphs(&["ab"]));
+    let sess_for_test = sess.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ReactiveEditable>(
+            move || ReactiveEditableProps {
+                session: Some(sess.clone()),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for(&format!("text:{}", doc("ab"))).unwrap();
+
+    // With editable(false), the mounted sink is read-only and rejects typing.
+    app.wait_until("sink starts readonly", Duration::from_secs(5), |s| {
+        s.enabled("label:ReactiveSink") == Ok(false)
+    })
+    .unwrap();
+    assert!(app.type_text("id:editor", "x").is_err());
+    see(&mut app, &doc("ab"));
+    see(&mut app, "Heard 0");
+
+    // Flipping props.editable to true makes the sink writable again.
+    app.press("id:enable").unwrap();
+    app.wait_until("sink becomes writable", Duration::from_secs(5), |s| {
+        s.enabled("label:ReactiveSink") == Ok(true)
+    })
+    .unwrap();
+    app.type_text("id:editor", "x").unwrap();
+    see(&mut app, &doc("xab"));
+
+    // Mid-composition set_editable(false): ending the composition cleans up
+    // composing state without inserting into the document, and the sink turns
+    // read-only.
+    compose(&mut app, true, "ni");
+    sink_text(&mut app, "ni");
+    see(&mut app, "Comp true");
+    sess_for_test.set_editable(false);
+    app.wait_until(
+        "sink becomes readonly via session",
+        Duration::from_secs(5),
+        |s| s.enabled("label:ReactiveSink") == Ok(false),
+    )
+    .unwrap();
+    sink_text(&mut app, "你");
+    compose(&mut app, false, "");
+    see(&mut app, "Comp false");
+    see(&mut app, &doc("xab"));
+    assert!(app.type_text("id:editor", "y").is_err());
+
+    // session.set_editable(true) restores writing.
+    sess_for_test.set_editable(true);
+    app.wait_until("sink writable via session", Duration::from_secs(5), |s| {
+        s.enabled("label:ReactiveSink") == Ok(true)
+    })
+    .unwrap();
+    app.type_text("id:editor", "y").unwrap();
+    see(&mut app, &doc("xyab"));
+}
+
+#[test]
+fn unhandled_tab_and_shift_tab_fall_through_to_focus_navigation() {
+    #[component]
+    fn TabNavHarness() -> impl IntoElement {
+        let sess = session(json!({"type": "doc", "content": [
+            {"type": "paragraph", "content": [{"type": "text", "text": "intro"}]},
+            {"type": "bulletList", "content": [
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "one"}]}]},
+                {"type": "listItem", "content": [{"type": "paragraph", "content": [{"type": "text", "text": "two"}]}]},
+            ]}
+        ]}));
+        let editable = signal(true);
+        let focus_log = signal(String::from("none"));
+        let doc_shown = signal(sess.state().doc().to_string());
+        let on_change_sess = sess.clone();
+        let before_log = focus_log;
+        let after_log = focus_log;
+        let editor_log = focus_log;
+        on_key_with(
+            "f2",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| editable.update(|v| *v = !*v),
+        );
+        view()
+            .child(text(move || format!("Ed {}", editable.get())))
+            .child(
+                nsh_base::input()
+                    .test_id("before")
+                    .w(px(200.0))
+                    .h(px(32.0))
+                    .on_focus(move || before_log.set("before".into())),
+            )
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(200.0)).child(
+                    rich_editor()
+                        .editor(sess)
+                        .editable(move || editable.get())
+                        .size_full()
+                        .on_focus(move || editor_log.set("editor".into()))
+                        .on_change(move |_: &_| {
+                            doc_shown.set(on_change_sess.state().doc().to_string());
+                        }),
+                ),
+            )
+            .child(
+                nsh_base::input()
+                    .test_id("after")
+                    .w(px(200.0))
+                    .h(px(32.0))
+                    .on_focus(move || after_log.set("after".into())),
+            )
+            .child(text(move || format!("Focus {}", focus_log.get())))
+            .child(text(move || format!("Shape {}", doc_shown.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<TabNavHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Focus none").unwrap();
+
+    // In the plain paragraph, neither Tab nor Shift+Tab is handled by any
+    // keymap command, so both fall through to platform focus navigation.
+    app.type_text("id:editor", "").unwrap();
+    see(&mut app, "Focus editor");
+    keys(&mut app, &["ctrl+home"]);
+    let initial_shape = r#"Shape doc(paragraph("intro"), bulletList(listItem(paragraph("one")), listItem(paragraph("two"))), paragraph)"#;
+    see(&mut app, initial_shape);
+
+    keys(&mut app, &["tab"]);
+    see(&mut app, "Focus after");
+    see(&mut app, initial_shape);
+
+    keys(&mut app, &["shift+tab"]);
+    see(&mut app, "Focus editor");
+    keys(&mut app, &["shift+tab"]);
+    see(&mut app, "Focus before");
+
+    // In the first bullet item ("one"), sinkListItem cannot run (so Tab falls
+    // through to focus navigation), while moving to the second item ("two")
+    // activates sinkListItem and liftListItem.
+    app.type_text("id:editor", "").unwrap();
+    see(&mut app, "Focus editor");
+    keys(&mut app, &["ctrl+home", "down"]);
+    keys(&mut app, &["tab"]);
+    see(&mut app, "Focus after");
+    see(&mut app, initial_shape);
+
+    // Return to editor and move into the second bullet item ("two"): Tab stays
+    // inside the editor and nests "two" under "one", and Shift+Tab lifts it
+    // back out to the outer list.
+    keys(&mut app, &["shift+tab"]);
+    see(&mut app, "Focus editor");
+    keys(&mut app, &["down", "tab"]);
+    see(&mut app, "Focus editor");
+    see(
+        &mut app,
+        r#"Shape doc(paragraph("intro"), bulletList(listItem(paragraph("one"), bulletList(listItem(paragraph("two"))))), paragraph)"#,
+    );
+    keys(&mut app, &["shift+tab"]);
+    see(&mut app, "Focus editor");
+    see(&mut app, initial_shape);
+
+    // When read-only, Tab falls through even while the caret is in the second
+    // list item (where sinkListItem would otherwise apply).
+    keys(&mut app, &["f2"]);
+    see(&mut app, "Ed false");
+    keys(&mut app, &["tab"]);
+    see(&mut app, "Focus after");
+}
+
+#[test]
+fn external_plugin_tab_handler_runs_and_falls_through_when_unhandled() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    use nsh_base::rich_editor::state::{EditorState, KeyEvent, PluginSpec, Transaction};
+
+    struct ConditionalTab {
+        capture: Arc<AtomicBool>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl PluginSpec for ConditionalTab {
+        fn handle_key_down(
+            &self,
+            _state: &EditorState,
+            event: &KeyEvent,
+            _dispatch: &mut dyn FnMut(Transaction),
+        ) -> bool {
+            if event.key == "Tab" && !event.shift && self.capture.load(Ordering::Relaxed) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            false
+        }
+    }
+
+    #[component]
+    fn ExternalPluginHarness() -> impl IntoElement {
+        let capture = Arc::new(AtomicBool::new(true));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let plugin = Arc::new(ConditionalTab {
+            capture: capture.clone(),
+            hits: hits.clone(),
+        });
+        let schema = schema();
+        let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> = vec![plugin];
+        plugins.extend(nsh_base::rich_editor::extensions::starter::plugins(&schema));
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "hello"}]}
+            ]}))
+            .unwrap();
+        let state = EditorState::create(
+            nsh_base::rich_editor::state::EditorStateConfig::new(schema)
+                .doc(doc)
+                .plugins(plugins),
+        )
+        .unwrap();
+        let sess = EditorSession::new(state, NodeViews::new());
+        let focus_log = signal(String::from("none"));
+        let hits_sig = signal(0usize);
+        let editor_log = focus_log;
+        let disabled_log = focus_log;
+        let after_log = focus_log;
+        let toggle_capture = capture.clone();
+        on_key_with(
+            "f2",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| {
+                toggle_capture.fetch_xor(true, Ordering::Relaxed);
+            },
+        );
+        let sync_hits = hits.clone();
+        on_key_with(
+            "f3",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                ..Default::default()
+            },
+            move |_| {
+                hits_sig.set(sync_hits.load(Ordering::Relaxed));
+            },
+        );
+        view()
+            .child(
+                view().test_id("editor").w(px(400.0)).h(px(120.0)).child(
+                    rich_editor()
+                        .editor(sess)
+                        .size_full()
+                        .on_focus(move || editor_log.set("editor".into())),
+                ),
+            )
+            .child(
+                view().disabled(true).child(
+                    view()
+                        .test_id("disabled_child")
+                        .w(px(120.0))
+                        .h(px(32.0))
+                        .on_press(move || {})
+                        .on_focus(move |_: &()| disabled_log.set("disabled".into())),
+                ),
+            )
+            .child(text("See ").child(text("inline link").on_press(move || {})))
+            .child(
+                nsh_base::input()
+                    .test_id("after")
+                    .w(px(200.0))
+                    .h(px(32.0))
+                    .on_focus(move || after_log.set("after".into())),
+            )
+            .child(text(move || format!("Focus {}", focus_log.get())))
+            .child(text(move || format!("Hits {}", hits_sig.get())))
+    }
+
+    let mut config = EngineConfig {
+        viewport: Size::new(px(600.0), px(400.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ExternalPluginHarness>())
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Focus none").unwrap();
+
+    app.type_text("id:editor", "").unwrap();
+    see(&mut app, "Focus editor");
+
+    // While the external PluginSpec returns true for Tab, it receives Tab
+    // without implementing any extra hook and keeps focus in the editor.
+    keys(&mut app, &["tab", "f3"]);
+    see(&mut app, "Hits 1");
+    see(&mut app, "Focus editor");
+
+    // Once the plugin returns false, Tab skips both the button inside the
+    // disabled container and the inline text link span (which has no native
+    // view for Command::Focus) and lands directly on the next focusable control.
+    keys(&mut app, &["f2", "tab"]);
+    see(&mut app, "Focus after");
 }
 
 // Atoms.
