@@ -79,7 +79,7 @@ impl Cell {
     }
 }
 
-fn format_number(n: f64) -> String {
+pub(crate) fn format_number(n: f64) -> String {
     if n.is_nan() {
         String::new()
     } else if n.fract() == 0.0 && n.abs() < 1e15 {
@@ -170,11 +170,18 @@ impl DataTableRows {
     /// `key` that is at `position` among the columns.
     pub(crate) fn cell(&self, row: usize, key: &str, position: usize) -> &Cell {
         static EMPTY: Cell = Cell::Empty;
-        let column = match self.names.get(key) {
+        self.column(key, position)
+            .and_then(|c| c.get(row))
+            .unwrap_or(&EMPTY)
+    }
+
+    /// The cells of the column named `key` that is at `position` among the
+    /// columns.
+    fn column(&self, key: &str, position: usize) -> Option<&Vec<Cell>> {
+        match self.names.get(key) {
             Some(&c) => self.named.get(c),
             None => self.indexed.get(position),
-        };
-        column.and_then(|c| c.get(row)).unwrap_or(&EMPTY)
+        }
     }
 
     fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {

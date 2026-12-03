@@ -9,12 +9,12 @@ use std::{
 };
 
 use nsh_base::{
-    DataTableApi, DataTableCellPosition, DataTableCellRange, DataTableColumn, DataTableColumnGroup,
-    DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection, data_table,
-    resize_handle,
+    DataTableAlign, DataTableApi, DataTableCellPosition, DataTableCellRange, DataTableColumn,
+    DataTableColumnGroup, DataTableRows, DataTableSelection, DataTableSort, DataTableSortDirection,
+    data_table, resize_handle,
 };
 use nsh_core::{
-    Command, MountItem, NodeId, Size,
+    Command, MountItem, NodeId, Size, TextAlign,
     platform::{Environment, Idiom, Os},
     prelude::*,
 };
@@ -1481,6 +1481,425 @@ fn typed_row_styles_merge_in_order_the_later_winning() {
     let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
     assert_eq!(color("text:AAPL"), nsh_core::Color(0xff00_00ff));
     assert_eq!(color("text:MSFT"), nsh_core::Color(0x0000_ffff));
+}
+
+/// A column whose footer cell shows `footer`, as the app computed it.
+fn footer_column(key: &str, footer: &str) -> DataTableColumn {
+    let mut column = column(key);
+    column.footer = Some(footer.to_owned().into());
+    column
+}
+
+/// The x of the text `text` on screen.
+fn text_left(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+        .bounds
+        .origin
+        .x
+        .0
+}
+
+/// The y of the text `text` on screen.
+fn text_top(app: &Headless, text: &str) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+        .bounds
+        .origin
+        .y
+        .0
+}
+
+/// The alignment of the text `text` on screen.
+fn text_align(app: &Headless, text: &str) -> TextAlign {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|node| node.text.as_ref().is_some_and(|t| t.text.text == text))
+        .and_then(|node| node.text.map(|t| t.text.align))
+        .unwrap_or_else(|| panic!("{text} on screen"))
+}
+
+/// Two quotes, the second without a symbol: the app's footer texts show a
+/// count, a sum and an average.
+#[component]
+fn FooterQuotes() -> impl IntoElement {
+    data_table()
+        .h(px(200.0))
+        .columns(vec![
+            footer_column("symbol", "1"),
+            footer_column("qty", "30"),
+            footer_column("last", "3"),
+        ])
+        .data(
+            DataTableRows::new(2)
+                .texts("symbol", ["AAPL"])
+                .numbers("qty", [10.0, 20.0])
+                .numbers("last", [2.0, 4.0]),
+        )
+}
+
+#[test]
+fn a_footer_row_shows_the_texts_the_app_gives() {
+    let mut app = start::<FooterQuotes>();
+    app.wait_for("30").unwrap();
+    assert_eq!(text_top(&app, "1"), text_top(&app, "30"), "one row");
+    assert_eq!(text_top(&app, "3"), text_top(&app, "30"), "one row");
+    assert!(
+        text_top(&app, "30") > text_top(&app, "20"),
+        "under the rows: {:?}",
+        app.screen().texts()
+    );
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .expect("the grid");
+    assert!(
+        grid.children.iter().any(|row| {
+            row.role == Some(AccessibilityRole::Row)
+                && row
+                    .children
+                    .iter()
+                    .any(|cell| cell.role == Some(AccessibilityRole::Cell) && cell.name == "30")
+        }),
+        "the footer's cells are in a row"
+    );
+}
+
+/// A footer's label names the row in its row header.
+#[component]
+fn LabelledFooter() -> impl IntoElement {
+    data_table()
+        .h(px(160.0))
+        .row_header(true)
+        .columns(vec![footer_column("qty", "15")])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+        .footer_label("Total")
+}
+
+#[test]
+fn a_footer_label_names_the_row_in_the_row_header() {
+    let mut app = start::<LabelledFooter>();
+    app.wait_for("Total").unwrap();
+    assert_eq!(text_top(&app, "Total"), text_top(&app, "15"), "one row");
+}
+
+/// Footer texts in columns aligned at the start, in the middle and at the
+/// end.
+#[component]
+fn AlignedFooter() -> impl IntoElement {
+    let mut center = footer_column("center", "middle");
+    center.align = DataTableAlign::Center;
+    let mut end = footer_column("end", "right");
+    end.align = DataTableAlign::End;
+    data_table()
+        .h(px(160.0))
+        .columns(vec![footer_column("start", "left"), center, end])
+        .data(
+            DataTableRows::new(1)
+                .texts("start", ["a"])
+                .texts("center", ["b"])
+                .texts("end", ["c"]),
+        )
+}
+
+#[test]
+fn a_footer_cell_takes_its_columns_alignment() {
+    let mut app = start::<AlignedFooter>();
+    app.wait_for("left").unwrap();
+    assert_eq!(text_align(&app, "left"), TextAlign::Left);
+    assert_eq!(text_align(&app, "middle"), TextAlign::Center);
+    assert_eq!(text_align(&app, "right"), TextAlign::Right);
+}
+
+/// A footer cell takes the `footerCell` part, the label included.
+#[component]
+fn StyledFooter() -> impl IntoElement {
+    use nsh_base::{DataTableStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let color = |c: u32| PartStyle(StyleRefinement::default().text_color(rgb(c)).into());
+    let mut styles = DataTableStyles::default();
+    styles.footer_cell = Some(color(0x00ff00));
+    data_table()
+        .h(px(160.0))
+        .row_header(true)
+        .columns(vec![footer_column("qty", "15")])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+        .footer_label("Total")
+        .styles(styles)
+}
+
+#[test]
+fn a_footer_cell_takes_the_footer_cell_part() {
+    let app = start::<StyledFooter>();
+    let color = |selector: &str| app.screen().span_style(selector).unwrap().color;
+    assert_eq!(color("text:Total"), nsh_core::Color(0x00ff_00ff));
+    assert_eq!(color("text:15"), nsh_core::Color(0x00ff_00ff));
+}
+
+/// A footer cell takes its column's `footerClass` after the part's classes.
+#[component]
+fn ClassedFooter() -> impl IntoElement {
+    let mut qty = footer_column("qty", "15");
+    qty.footer_class = Some("text-[#0000ff]".into());
+    data_table()
+        .h(px(160.0))
+        .columns(vec![qty])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+}
+
+#[test]
+fn a_footer_cell_takes_its_columns_footer_class() {
+    let app = start::<ClassedFooter>();
+    assert_eq!(
+        app.screen().span_style("text:15").unwrap().color,
+        nsh_core::Color(0x0000_ffff)
+    );
+}
+
+/// A wide table whose first column is fixed: the footer's cells sit under
+/// the cells of their own regions, the fixed column's too.
+#[component]
+fn FixedFooter() -> impl IntoElement {
+    let summed = |key: &str, footer: &str, width: f32| {
+        let mut column = footer_column(key, footer);
+        column.width = Some(px(width));
+        column
+    };
+    let mut fixed = summed("a", "20", 100.0);
+    fixed.fixed = nsh_base::data_table::ColumnFixed::Left;
+    data_table()
+        .h(px(160.0))
+        .columns(vec![
+            fixed,
+            summed("b", "4", 300.0),
+            summed("c", "6", 300.0),
+        ])
+        .data(
+            DataTableRows::new(2)
+                .numbers("a", [10.0, 10.0])
+                .numbers("b", [2.0, 2.0])
+                .numbers("c", [3.0, 3.0]),
+        )
+}
+
+#[test]
+fn a_fixed_columns_footer_stays_under_its_cells() {
+    let mut app = start::<FixedFooter>();
+    app.wait_for("20").unwrap();
+    assert_eq!(
+        text_left(&app, "20"),
+        text_left(&app, "10"),
+        "under the fixed column"
+    );
+    assert_eq!(
+        text_left(&app, "4"),
+        text_left(&app, "2"),
+        "under a scrolling column"
+    );
+}
+
+/// Wide footers that move with the columns they belong to.
+#[component]
+fn ScrollingFooter() -> impl IntoElement {
+    let first = signal(0);
+    let mut columns = Vec::new();
+    for (key, footer) in [("a", "a-total"), ("b", "b-total"), ("c", "c-total")] {
+        let mut column = footer_column(key, footer);
+        column.width = Some(px(300.0));
+        columns.push(column);
+    }
+    view()
+        .child(
+            data_table()
+                .h(px(200.0))
+                .columns(columns)
+                .data(
+                    DataTableRows::new(1)
+                        .texts("a", ["Wheel target"])
+                        .texts("b", ["Second"]),
+                )
+                .on_visible_columns_change(move |range: &nsh_base::DataTableRange| {
+                    first.set(range.start);
+                }),
+        )
+        .child(text(move || format!("First column {}", first.get())))
+}
+
+#[test]
+fn a_footer_scrolls_with_its_columns() {
+    let viewport = Size::new(px(600.0), px(300.0));
+    let mut app = Headless::start(EngineConfig {
+        viewport,
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            window: viewport,
+            ..Default::default()
+        },
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrollingFooter>())
+    })
+    .unwrap();
+    app.first_render().unwrap();
+    app.wait_for("First column 0").unwrap();
+    assert_eq!(
+        text_left(&app, "a-total"),
+        text_left(&app, "Wheel target"),
+        "under its column before scrolling"
+    );
+    app.wheel("text:Wheel target", point(px(400.0), px(0.0)))
+        .unwrap();
+    app.wait_for("First column 1").unwrap();
+    assert_eq!(
+        text_left(&app, "b-total"),
+        text_left(&app, "Second"),
+        "under its column after scrolling"
+    );
+}
+
+/// A table with no footer text and no label: its rows, and no footer row.
+#[component]
+fn FooterlessRows() -> impl IntoElement {
+    data_table()
+        .h(px(160.0))
+        .columns(vec![column("qty")])
+        .data(DataTableRows::new(2).numbers("qty", [7.0, 8.0]))
+}
+
+#[test]
+fn no_footer_row_shows_when_nothing_is_set() {
+    let mut app = start::<FooterlessRows>();
+    app.wait_for("7").unwrap();
+    let grid = app
+        .screen()
+        .accessibility(Some("role:grid"))
+        .unwrap()
+        .expect("the grid");
+    let body_rows = grid
+        .children
+        .iter()
+        .filter(|row| {
+            row.role == Some(AccessibilityRole::Row)
+                && row
+                    .children
+                    .iter()
+                    .any(|cell| cell.role == Some(AccessibilityRole::Cell))
+        })
+        .count();
+    assert_eq!(body_rows, 2, "one row for each data row, none for a footer");
+}
+
+/// A quantity that the app changes: the footer shows the text it computes.
+#[component]
+fn LiveFooter() -> impl IntoElement {
+    let qty = signal(5.0);
+    view()
+        .child(dynamic(move || {
+            let mut column = column("qty");
+            column.footer = Some(format!("{}", qty.get() + 1.0).into());
+            data_table()
+                .h(px(160.0))
+                .columns(vec![column])
+                .data(DataTableRows::new(2).numbers("qty", [qty.get(), 1.0]))
+        }))
+        .child(
+            view()
+                .test_id("add")
+                .h(px(20.0))
+                .on_press(move || qty.update(|qty| *qty += 1.0))
+                .child(text("Add")),
+        )
+}
+
+#[test]
+fn a_footer_shows_the_text_the_app_updates() {
+    let mut app = start::<LiveFooter>();
+    app.wait_for("6").unwrap();
+    app.press("id:add").unwrap();
+    app.wait_for("7").unwrap();
+}
+
+/// A hidden column between two footer columns.
+#[component]
+fn HiddenFooter() -> impl IntoElement {
+    let mut hidden = footer_column("hidden", "hidden-total");
+    hidden.hidden = true;
+    data_table()
+        .h(px(160.0))
+        .columns(vec![
+            footer_column("a", "a-total"),
+            hidden,
+            footer_column("c", "c-total"),
+        ])
+        .data(
+            DataTableRows::new(1)
+                .texts("a", ["a-body"])
+                .texts("hidden", ["hidden-body"])
+                .texts("c", ["c-body"]),
+        )
+}
+
+#[test]
+fn a_hidden_column_has_no_footer_cell_and_the_others_stay_aligned() {
+    let mut app = start::<HiddenFooter>();
+    app.wait_for("c-total").unwrap();
+    assert!(!app.shows("hidden-total"));
+    assert_eq!(text_left(&app, "a-total"), text_left(&app, "a-body"));
+    assert_eq!(text_left(&app, "c-total"), text_left(&app, "c-body"));
+}
+
+/// A cell range in a table with footer texts.
+#[component]
+fn FooterCopyRange() -> impl IntoElement {
+    let table = component_ref::<nsh_base::DataTable>();
+    view()
+        .child(
+            data_table()
+                .component_ref(&table)
+                .h(px(160.0))
+                .cell_selectable(true)
+                .columns(vec![
+                    footer_column("a", "a-total"),
+                    footer_column("b", "b-total"),
+                ])
+                .data(
+                    DataTableRows::new(2)
+                        .texts("a", ["A", "B"])
+                        .numbers("b", [1.0, 2.0]),
+                ),
+        )
+        .child(
+            view()
+                .test_id("copy-footer-range")
+                .h(px(20.0))
+                .on_press(move || {
+                    let api = table.api::<DataTableApi>().unwrap();
+                    let mut selected = DataTableSelection::default();
+                    selected.range = Some(DataTableCellRange::new(
+                        DataTableCellPosition::new(0, 0),
+                        DataTableCellPosition::new(1, 1),
+                    ));
+                    api.select(Some(selected));
+                    api.copy();
+                }),
+        )
+}
+
+#[test]
+fn copying_a_cell_range_leaves_out_the_footer_row() {
+    let mut app = start::<FooterCopyRange>();
+    app.wait_for("a-total").unwrap();
+    app.wait_for("b-total").unwrap();
+    app.press("id:copy-footer-range").unwrap();
+    assert_eq!(app.screen().clipboard(), Some("A\t1\nB\t2"));
 }
 
 /// Quotes whose only typed part styles (`StyleRefinement`, as a Rust app

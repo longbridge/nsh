@@ -134,6 +134,22 @@ gallery's demo ticks as gpui-component's data table story does: every 33 ms a th
 and only those are formatted again, so a tick over the million stocks costs what is on screen. The stocks it does not
 show keep the quote they opened with, computed from their id.
 
+## Footer
+
+A footer row (`footerLabel`, or a column's `footer`) is laid out as the header is, in the same regions and over the
+columns' widths (`footer`, `view.rs`), but at the bottom: it moves with the horizontal scroll and stays under the
+rows as they scroll vertically. Its height is `Geo::footer` (a body row's, or a Cell in a terminal), taken from `y`'s
+viewport and from the body, the hit layer and the empty and loading overlays. On the desktops the horizontal bar keeps
+its own band under it (`Geo::strip`, `STRIP`), so the footer never covers the bar; with no footer the bar lies over
+the body's last points as before.
+
+A column's `footer` is text the app computes and passes as a string; the table draws it and aggregates nothing. The
+scope is the app's: the rows held, not `rowCount`, unless the app counts more, as the user page says. `footer_text`
+reads the columns through `layout_rev`, so a change to the props changes the footer. A column's `footerClass` comes
+after the `footerCell` part (`column_parts`), and the label takes the `footerCell` part in the row header's place.
+The footer takes no pointer or keyboard focus and is outside cell selection and range copies; hidden columns have
+no footer cells.
+
 ## Performance
 
 Headless, debug build, the gallery's demo (`nsh test examples/gallery/App.tsx --trace`, 390 × 844): a scroll frame
