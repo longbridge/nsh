@@ -473,7 +473,7 @@ fn svg_drawing(
                 uri: src.uri.as_str().into(),
                 size: None,
                 scales: crate::ImageScales::NONE,
-                data: None,
+                data: src.data,
             }
             .inline();
             let Some(location) = context.locate(&source) else {
@@ -667,6 +667,14 @@ impl ShaderView {
     /// and its pictures reach (`maxSampleOffset`).
     pub fn max_sample_offset(self, offset: Points) -> Self {
         self.set(Prop::MaxSampleOffset(offset))
+    }
+
+    /// The fraction of the device's pixels per point a `shader_view`'s
+    /// frames are rendered at (above 0, at most 1; 1 by default), stretched
+    /// over the box (`renderScale`): a soft background at half the pixels
+    /// costs the GPU about a quarter. Effects and transitions ignore it.
+    pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
     /// A transition's value: when it changes, the transition runs (not for
@@ -1037,6 +1045,15 @@ impl NavPage {
         })
     }
 
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `contentBackground`).
+    pub fn content_background(self, content_background: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(content_background, |v| {
+            Prop::Screen(ScreenProp::ContentBackground(v))
+        })
+    }
+
     /// The orientations the screen may take while the page is shown (iOS
     /// and Android; default: the app's). Of the pages displayed, the one
     /// shown most recently with a setting decides.
@@ -1370,6 +1387,34 @@ impl Overlay {
         self.bind_prop(anchor, |a| Prop::Overlay(OverlayProp::Anchor(a)))
     }
 
+    /// Internal (components): places it against `target` when set and mounted,
+    /// otherwise against what `trigger` draws ([`OverlayAnchor::Content`]),
+    /// and treats only `trigger` (not an external `target`) as inside for
+    /// `onPressOutside`.
+    #[doc(hidden)]
+    pub fn anchor_or_trigger(
+        self,
+        target: impl IntoReactive<Option<super::ElementTarget>>,
+        trigger: &super::ElementRef,
+    ) -> Self {
+        let target = target.into_reactive();
+        let fallback = *trigger;
+        let trigger = *trigger;
+        self.bind_prop(
+            move || match target.get().and_then(|t| t.node()) {
+                Some(id) => OverlayAnchor::Node(id),
+                None => fallback
+                    .node()
+                    .map_or(OverlayAnchor::None, OverlayAnchor::Content),
+            },
+            |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+        .bind_prop(
+            move || Some(trigger.node()),
+            |t| Prop::Overlay(OverlayProp::Trigger(t)),
+        )
+    }
+
     /// The side of the anchor it goes on (default below).
     pub fn placement(self, placement: impl IntoReactive<Placement>) -> Self {
         self.bind_prop(placement, |p| Prop::Overlay(OverlayProp::Placement(p)))
@@ -1412,7 +1457,8 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it. It is placed
+    /// every idiom, until the focus leaves. It binds no key: Escape does
+    /// with it shown what it does without it. It is placed
     /// against the anchor and should not take the pointer
     /// ([`Interactive::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.
@@ -1439,9 +1485,9 @@ impl Overlay {
         )
     }
 
-    /// The pointer left or pressed a hint's anchor, the focus left it,
-    /// Escape was pressed or the hint left the view, after it asked to
-    /// show: it asks to hide, with why.
+    /// The pointer left or pressed a hint's anchor, the focus left it or
+    /// the hint left the view, after it asked to show: it asks to hide,
+    /// with why.
     pub fn on_hint_hide<M>(self, listener: impl IntoListener<HintReason, M>) -> Self {
         self.listen(
             EventKind::Dismiss,

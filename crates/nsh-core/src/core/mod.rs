@@ -523,6 +523,8 @@ struct ShaderNode {
     progress: crate::shader::ShaderProgress,
     /// `maxSampleOffset` (effects and transitions).
     overflow: Points,
+    /// `renderScale` (`<Shader>`; `None`: 1).
+    render_scale: Option<f32>,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
@@ -1498,6 +1500,10 @@ pub struct Core<M: TextEngine> {
     /// The warning about animated insets of views that are not sticky, or
     /// on the axis their scroll view does not scroll, was logged.
     inset_warned: bool,
+    /// The places a string was put in a view, outside a `Text`, already
+    /// warned about (debug builds: [`Core::warn_text_outside_text`]).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    text_outside_warned: rustc_hash::FxHashSet<Box<str>>,
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
@@ -1577,8 +1583,10 @@ pub struct Core<M: TextEngine> {
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
     /// it comes back from, unless a `focus()` moves it out of that popup
-    /// ([`crate::element::ElementRef::focus_back`]).
-    focus_back: Option<(NodeId, Option<NodeId>)>,
+    /// ([`crate::element::ElementRef::focus_back`]); with the direction
+    /// it moves on past it in the Tab order
+    /// ([`crate::element::ElementRef::focus_past`]).
+    focus_back: Option<(NodeId, Option<NodeId>, Option<bool>)>,
     /// The focus the popups that give it back to these nodes opened
     /// with, when a pointer opened them
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
@@ -1920,6 +1928,7 @@ impl<M: TextEngine> Core<M> {
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
+            text_outside_warned: Default::default(),
             shaders: Default::default(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
@@ -3999,7 +4008,7 @@ impl<M: TextEngine> Core<M> {
         // whichever came first: the app's choice outranks a popup's
         // closing. A move inside the popup (its items' keys typed ahead of
         // the choice) or to a view that is gone does not.
-        if let Some((id, from)) = self.focus_back.take() {
+        if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
                 .iter()
@@ -4023,7 +4032,15 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            if !moved {
+            // A Tab that closed the popup moves on from its trigger,
+            // however the popup opened: the key says where the focus goes.
+            let past = past.filter(|_| !moved).and_then(|forward| {
+                let key = self.key(id).ok()?;
+                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
+            });
+            if let Some(to) = past {
+                self.commands.push((to, Command::Focus));
+            } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
                     // to the trigger the keyboard opened it from.
@@ -5207,6 +5224,11 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        // Clipping decides whether a nowrap line takes its ellipsis.
+        let clip_changed = !view_same
+            && !node.inline
+            && node.kind == Kind::Text
+            && node.view_style.overflow_hidden != new_view.overflow_hidden;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -5232,6 +5254,9 @@ impl<M: TextEngine> Core<M> {
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if clip_changed {
+            self.mark(key, dirty::TEXT_BUILD);
+        }
         if align_changed {
             self.mark_text_block(key);
         } else if content_align_changed && let Some(place) = self.placed_in_text(key) {
@@ -6208,6 +6233,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderPaused(paused) => state.paused = paused,
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
+            Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -6236,6 +6262,12 @@ impl<M: TextEngine> Core<M> {
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
+            // Effects and transitions picture their children at full
+            // resolution: only a fill renders at a lower one.
+            let layer = match state.render_scale {
+                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
+                _ => layer,
+            };
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -6364,6 +6396,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderPaused(_)
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
+        | Prop::ShaderRenderScale(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -7169,6 +7202,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HidesBottomBarWhenPushed(v) => {
                             c.hides_bottom_bar_when_pushed = v
                         }
+                        ScreenProp::ContentBackground(v) => c.content_background = v,
                         ScreenProp::HeaderBackTitle(v) => c.back_title = v,
                         ScreenProp::HeaderBackVisible(v) => c.back_visible = v,
                         ScreenProp::HeaderRightSystemItem(v) => c.right_system_item = v,
@@ -7237,6 +7271,15 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::MODAL;
                 }
             }
+            Prop::Overlay(crate::OverlayProp::Trigger(trigger)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.trigger != trigger
+                {
+                    state.trigger = trigger;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7259,6 +7302,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
+                    OverlayProp::Trigger(_) => unreachable!(),
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
@@ -7600,6 +7644,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Warns, once per place (the component whose view it is in, else the
+    /// view), that string `child` put in view `parent` is not shown: text
+    /// shows in a `Text`. An empty string (a placeholder JS keeps) is
+    /// fine.
+    #[cfg(debug_assertions)]
+    fn warn_text_outside_text(&mut self, parent: Key, child: Key) {
+        let text = self.nodes[child as usize].text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let component = self.component_name_of(parent_id);
+        let site: Box<str> = match component {
+            Some(name) => name.into(),
+            None => format!("view {parent_id}").into(),
+        };
+        if self.text_outside_warned.contains(&site) {
+            return;
+        }
+        let text: String = text.chars().take(40).collect();
+        match component {
+            Some(name) => log::warn!(
+                target: "js",
+                "\"{text}\" in <{name}> is not shown: <{name}> puts its children in a view, and text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+            None => log::warn!(
+                target: "js",
+                "\"{text}\" in view {parent_id} is not shown: text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+        }
+        self.text_outside_warned.insert(site);
+    }
+
     /// Gives run `id` its node, in its block if it is in one (for any use
     /// other than holding text as a block's only child). Remove it from
     /// `runs` during allocation so the quota counts it only once, and
@@ -7718,6 +7795,15 @@ impl<M: TextEngine> Core<M> {
         // Inside a block or a span (not inside an attachment: its children
         // are its own layout's).
         let inline = p.kind == Kind::Text && !self.nodes[child as usize].fixed_view;
+        // A string in a view shows nothing: said in debug builds, where
+        // it is cheap to look, never in a release.
+        #[cfg(debug_assertions)]
+        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell)
+            && self.nodes[child as usize].kind == Kind::RawText
+        {
+            self.warn_text_outside_text(parent, child);
+        }
+        let p = &self.nodes[parent as usize];
         let pos = match before {
             Some(b) => {
                 let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
@@ -8423,6 +8509,64 @@ impl<M: TextEngine> Core<M> {
             stack.extend(node.children.iter().rev().copied());
         }
         Ok(found)
+    }
+
+    /// The stop after `key` in the Tab order (`forward`) or before it, as
+    /// the keyboard focus would move from it: of the dialog `key` is in, or
+    /// else its window's root view, depth first in the app's tree (an
+    /// overlay where the app put it), wrapping around at the ends. The
+    /// stops are those of [`Self::first_control`]; not under `skip` (the
+    /// popup closing), another modal, an overlay not shown or a hidden
+    /// subtree. `None` when no other view is a stop.
+    fn tab_neighbor(&self, key: Key, forward: bool, skip: Option<Key>) -> Option<NodeId> {
+        let mut scope = key;
+        while self.nodes[scope as usize].parent != NO_KEY
+            && self.nodes[scope as usize].kind != Kind::Modal
+        {
+            scope = self.nodes[scope as usize].parent;
+        }
+        let mut stops = Vec::new();
+        let mut at = None;
+        let mut stack = vec![scope];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let hidden = (k != scope && node.kind == Kind::Modal)
+                || Some(k) == skip
+                || (node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host.is_none()))
+                || node.layout.is_some_and(|l| self.layout.displays_none(l));
+            if hidden {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            let stop = !disabled
+                && match node.input {
+                    Some(_) => focusable != Some(false),
+                    None => {
+                        focusable == Some(true)
+                            || (focusable.is_none()
+                                && node.mounted_events().contains(EventKind::Press))
+                    }
+                };
+            if k == key {
+                at = Some(stops.len());
+                stops.push(node.id);
+            } else if stop {
+                stops.push(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let at = at?;
+        let n = stops.len();
+        if n < 2 {
+            return None;
+        }
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        Some(stops[next])
     }
 
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
@@ -9555,10 +9699,20 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         // Its own style's and classes' (`numberOfLines`, `textOverflow`).
         let class = node.class_props.as_deref();
-        let max_lines = class.and_then(|c| c.number_of_lines).unwrap_or(0);
-        let ellipsize = class.and_then(|c| c.ellipsize).unwrap_or_default();
+        let explicit_ellipsize = class.and_then(|c| c.ellipsize);
+        let ellipsize = explicit_ellipsize.unwrap_or_default();
         let inherited = self.inherited_text_style(key);
         let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        // As in CSS, a nowrap line that clips and sets an ellipsis is cut
+        // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
+        let clamps_nowrap = no_wrap == Some(true)
+            && node.view_style.overflow_hidden
+            && explicit_ellipsize.is_some_and(|mode| mode != crate::EllipsizeMode::Clip);
+        let max_lines = match class.and_then(|c| c.number_of_lines) {
+            Some(lines) if lines > 0 => lines,
+            _ if clamps_nowrap => 1,
+            _ => 0,
+        };
         let (align, physical) = node
             .text_style
             .text_align

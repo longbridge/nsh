@@ -185,6 +185,29 @@ setContentView(column);
 视图的尺寸就是应用的窗口：NSH 按视图的尺寸布局应用，尺寸变化时重新布局。再次加载会替换正在运行的应用。完整示例见
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`。
 
+### 宿主应用中的安全区域
+
+`NshView` 的安全区域来自它收到的 window insets：系统栏和刘海区域，减去视图没有压在下面的部分。应用用
+`safeAreaInsets()` 读取结果，再加上宿主用 `setAdditionalSafeAreaInsets` 额外设置的部分。
+
+- **窗口要画到系统栏下面。** 目标 Android 15（API 35）的应用默认就是 edge-to-edge。更早的版本要由宿主自己打开，
+  例如用 androidx 的 `EdgeToEdge.enable(activity)`，或 `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`。
+  否则系统栏在窗口外面，安全区域为 0。
+- **让 insets 传到视图。** 父视图上的监听器如果消费了 insets（返回 `WindowInsetsCompat.CONSUMED`，或给父视图加
+  padding 后往下传更小的 insets），`NshView` 的安全区域就是 0。请原样返回 insets。
+- **宿主自己的视图用同样的 insets 对齐。** 和应用并排的宿主视图（例如显示同一页面的 `WebView`）用
+  `ViewCompat.setOnApplyWindowInsetsListener` 读取，并原样返回 insets。insets 的单位是像素；除以
+  `getResources().getDisplayMetrics().density` 得到 dp，也就是默认缩放下 `WebView` 的 CSS 像素：
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // 把 bars.top / density 和 bars.bottom / density 作为 CSS 变量交给页面。
+    return insets;
+});
+```
+
 ## `NshView`
 
 | 方法 | 说明 |

@@ -131,7 +131,7 @@ fn start(
     options: &HostOptions,
     release: bool,
 ) -> Result<DeviceHost, String> {
-    let server = crate::test_host::serve(entry, options, release)?;
+    let server = crate::test_host::serve(entry, options, release, crate::run::Target::Android)?;
     let port = format!("tcp:{}", server.local_addr().port());
     let host = DeviceHost {
         server,

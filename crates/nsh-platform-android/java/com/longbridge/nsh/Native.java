@@ -116,6 +116,12 @@ final class Native {
     static native byte[] svg(byte[] bytes, int maxPx, float density, int[] size, float[] intrinsic);
 
     /**
+     * Fits each SVG in a square of {@code size} physical pixels. Each entry is premultiplied RGBA,
+     * with its width and height in {@code dimensions}, or null if that SVG cannot be drawn.
+     */
+    static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
+
+    /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.
      */
@@ -386,6 +392,12 @@ final class Native {
 
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
+
+    /**
+     * Calls {@link NshView#keyboardSettled} once the engine handled the keyboard height sent before and the batches
+     * the app answered with are posted.
+     */
+    static native void settleKeyboard(long handle);
 
     /** Shader view {@code id} is {@code width} × {@code height} px; whether frames should come. */
     static native boolean shaderSize(long handle, int id, int width, int height);

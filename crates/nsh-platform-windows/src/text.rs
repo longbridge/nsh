@@ -66,7 +66,7 @@ use windows::{
                 DWRITE_HIT_TEST_METRICS, DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES,
                 DWRITE_INLINE_OBJECT_METRICS, DWRITE_LINE_METRICS,
                 DWRITE_LINE_SPACING_METHOD_UNIFORM, DWRITE_MATRIX, DWRITE_MEASURING_MODE,
-                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_OVERHANG_METRICS, DWRITE_PIXEL_GEOMETRY_FLAT,
                 DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT,
                 DWRITE_RENDERING_MODE_ALIASED, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
                 DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2949,8 +2949,8 @@ thread_local! {
 /// Drops the cached DirectWrite rendering params so the next frame picks up
 /// updated ClearType, font-smoothing, or monitor settings.
 pub(crate) fn invalidate_rendering_params() {
-    RENDERING_PARAMS.with_borrow_mut(FxHashMap::clear);
-    RENDERING_PARAMS_GENERATION.with(|g| g.set(g.get() + 1));
+    let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
 }
 
 /// Generation bumped whenever [`invalidate_rendering_params`] runs.
@@ -2985,12 +2985,18 @@ fn font_smoothing_enabled() -> bool {
 /// DirectWrite rendering params for the monitor displaying `hwnd` (or the
 /// default params when `hwnd` is invalid).
 ///
-/// Starts from the monitor's ClearType Tuner settings (preserving pixel
-/// geometry, ClearType level, grid-fit mode, and aliased mode when font
-/// smoothing is disabled), switches smoothed text to symmetric antialiasing
+/// Starts from the monitor's ClearType Tuner settings (preserving gamma,
+/// contrast, grid-fit mode, and aliased mode when font smoothing is
+/// disabled), switches smoothed text to symmetric antialiasing
 /// (`DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC`) so curves and CJK strokes are
 /// antialiased on both axes at 1x and 1.5x DPI, and applies minimum gamma and
 /// contrast floors matching Chromium/Skia.
+///
+/// Text is grayscale-antialiased (ClearType level `0`, flat pixel geometry),
+/// as Windows 11's own title bars and WinUI text: subpixel ClearType leaves
+/// blue and red fringes on light text over dark backgrounds, and would differ
+/// from text drawn where ClearType has no background (translucent layers,
+/// canvas recordings), which is grayscale anyway.
 pub(crate) fn rendering_params(hwnd: HWND) -> Option<IDWriteRenderingParams> {
     let monitor = if hwnd.is_invalid() {
         HMONITOR::default()
@@ -3028,8 +3034,6 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
             .cast::<IDWriteRenderingParams1>()
             .map_or(enhanced_contrast, |p1| p1.GetGrayscaleEnhancedContrast())
             .max(MIN_TEXT_CONTRAST);
-        let cleartype_level = base.GetClearTypeLevel();
-        let pixel_geometry = base.GetPixelGeometry();
         let base_mode = base.GetRenderingMode();
         let grid_fit_mode = base
             .cast::<IDWriteRenderingParams2>()
@@ -3045,8 +3049,8 @@ fn build_rendering_params(monitor: HMONITOR) -> Option<IDWriteRenderingParams> {
                 gamma,
                 enhanced_contrast,
                 grayscale_contrast,
-                cleartype_level,
-                pixel_geometry,
+                0.0,
+                DWRITE_PIXEL_GEOMETRY_FLAT,
                 rendering_mode,
                 grid_fit_mode,
             )
@@ -3071,6 +3075,11 @@ struct Resources {
 
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_thread_cache() {
+    let _ = RESOURCES.try_with(|r| r.borrow_mut().take());
+    invalidate_rendering_params();
 }
 
 fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
@@ -3753,6 +3762,28 @@ pub(crate) fn clear_selected() {
     }
 }
 
+/// Drops any TLS selection owned by `surface_key` when that surface stops or
+/// drops so a removed text view (and its cached D2D shadow effect) cannot
+/// outlive its surface.
+pub(crate) fn clear_selected_for(surface_key: u64) {
+    let removed = SELECTED
+        .try_with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.as_ref().is_some_and(|(k, _)| *k == surface_key) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some((_, view)) = removed
+        && let Some(sel) = view_selection(&view)
+    {
+        sel.range.take();
+    }
+}
+
 /// True when the text can be selected (`selectable`).
 pub(crate) fn selectable(state: &ViewState) -> bool {
     state.text.as_ref().is_some_and(|t| t.text.is_selectable())
@@ -3899,9 +3930,19 @@ fn dragged(key: u64, view: &NshView, s: &Selection, dx: f32, dy: f32, x: f32, y:
         let Some(layout) = drawn.layout.downcast::<WinLayout>() else {
             return;
         };
-        let caret = layout
-            .hit_test(x - drawn.content.origin.x.0, y - drawn.content.origin.y.0)
-            .offset;
+        // Above the text its start, below it its end, as a browser selects
+        // when the pointer leaves a text up or down; beside it, on the
+        // nearest line (past a line's end, its end).
+        let content = drawn.content;
+        let caret = if y < content.top().0 {
+            0
+        } else if y >= content.bottom().0 {
+            drawn.text.text.encode_utf16().count() as u32
+        } else {
+            layout
+                .hit_test(x - content.origin.x.0, y - content.origin.y.0)
+                .offset
+        };
         extend(&drawn.text.text, s.anchor.get(), caret, s.unit.get())
     };
     select(key, view, Some(range));
@@ -5322,7 +5363,7 @@ mod tests {
     }
 
     #[test]
-    fn rendering_params_use_symmetric_antialiasing_and_floors() {
+    fn rendering_params_use_grayscale_symmetric_antialiasing_and_floors() {
         let factory = crate::gfx::dwrite();
         // SAFETY: COM calls on the live DirectWrite factory.
         let base = unsafe { factory.CreateRenderingParams() }.unwrap();
@@ -5333,8 +5374,8 @@ mod tests {
             assert!(params.GetEnhancedContrast() >= MIN_TEXT_CONTRAST);
             let p1: IDWriteRenderingParams1 = params.cast().unwrap();
             assert!(p1.GetGrayscaleEnhancedContrast() >= MIN_TEXT_CONTRAST);
-            assert_eq!(params.GetPixelGeometry(), base.GetPixelGeometry());
-            assert_eq!(params.GetClearTypeLevel(), base.GetClearTypeLevel());
+            assert_eq!(params.GetPixelGeometry(), DWRITE_PIXEL_GEOMETRY_FLAT);
+            assert_eq!(params.GetClearTypeLevel(), 0.0);
             let expected_mode = if base.GetRenderingMode() == DWRITE_RENDERING_MODE_ALIASED
                 || !font_smoothing_enabled()
             {
@@ -5823,5 +5864,64 @@ mod tests {
         assert_eq!(resident_rel, 0);
         assert_eq!(lines_bytes_rel, 0);
         assert_eq!(resident_keep, NODES);
+    }
+
+    #[test]
+    fn dropping_surface_clears_only_its_tls_text_selection() {
+        std::thread::spawn(|| {
+            let engine = engine();
+            let s1 = crate::surface::Surface::new(Default::default());
+            let s2 = crate::surface::Surface::new(Default::default());
+
+            let make_text = |id| {
+                let view = NshView::new(id, nsh_core::ViewKind::Text);
+                let mut t = text(&[("Hello selectable world", plain(15.0))]);
+                t.selectable = Some(true);
+                let t = Arc::new(t);
+                let (size, layout) = layout_of(&engine, &t, None);
+                set(
+                    &view,
+                    &t,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view
+            };
+
+            let v1 = make_text(101);
+            let v2 = make_text(102);
+
+            select(s1.key(), &v1, Some((0, 5)));
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s2 must not clear s1's selection.
+            let s2_key = s2.key();
+            drop(s2);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s1 releases its strong NshView from TLS SELECTED.
+            drop(s1);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+            assert_eq!(view_selection(&v1).unwrap().range.get(), None);
+
+            // Clearing another key when v2 is selected leaves v2 intact.
+            let s3 = crate::surface::Surface::new(Default::default());
+            select(s3.key(), &v2, Some((0, 5)));
+            clear_selected_for(s2_key);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s3.key() && *v == v2))
+            );
+            drop(s3);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+        })
+        .join()
+        .expect("isolated text selection teardown thread panicked");
     }
 }

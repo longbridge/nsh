@@ -141,7 +141,8 @@ Measure the supported CLI package with `node crates/nsh-platform-web/web/browser
 JavaScript and bytecode file, including all optional chunks. `--requests=FILE` accepts a JSON array of URLs
 observed during a cold navigation and separates initial code from optional code. Fonts, media and HTTP headers
 are excluded and must be accounted for separately when discussing total page transfer. The website CI guards
-Gallery's total compressed code at 4,000,000 Brotli bytes; this is a regression ceiling, not the original
+Gallery's total compressed code at 5,000,000 Brotli bytes (4,842,043 on 2026-12-03, of which a cold load of its
+first screen requests 1,571,121); this is a regression ceiling, not the original
 1,000,000-byte product goal.
 
 `browser-check.py` also gives a view a `tooltip` by a function, as a development bundle gives an app's component, and
@@ -854,7 +855,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -1016,8 +1017,9 @@ browsers' touches into what phones report:
   web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. Copying joins
   the area's texts on one row (their boxes overlap vertically: a table's cells) with a tab instead of a newline, joins
   a text whose props have `continuesText` (`ViewProps::continues_text`: a wrapped line's later part) to the one
-  before it with nothing, and gives attachments (U+FFFC) as their copy texts (`copyText`, sent with the text) or
-  leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
+  before it with nothing, puts a blank line between two single-text rows `BLOCK_BREAK` (`nsh-core`'s
+  `selection::BLOCK_BREAK`, 8 points of the area, `areaScale`) or more apart, and gives attachments (U+FFFC) as
+  their copy texts (`copyText`, sent with the text) or leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
   document's `selectionchange`) carries that text, where it starts and `bounds`, the box around the selected
   characters in the area as of the event (`selectionBounds`: the client rects of the selected parts of the runs a
   copy takes, united, in the area's own points), to which the core adds `pageBounds`. It carries no ends yet, so
@@ -1051,7 +1053,8 @@ backends); zoom changes go to `nsh_zoom` (`EngineControl::zoom`) before the offs
   (`refreshIndicator`) there is no spinner, and its height is where a pull refreshes and the room kept. Each change of
   the pull goes to `nsh_pull` (`pullValue`). Only touches pull (mouse
   drags never scroll), through non-passive touch events on the view, since the browser scrolls touches itself: a move past the top is prevented while it can be, and a gesture the browser
-  already scrolls stays the browser's.
+  already scrolls stays the browser's. As on the native backends, a touch takes an axis past the pan slop: one more
+  sideways than vertical never pulls, so a horizontal scroll view inside keeps it.
 - **Zooming**: a zoomable view is `touch-action: none` and pans touches (both axes, with a glide; the mouse does not
   drag it) and pinches itself; what a pan cannot take (an image not zoomed in, or at its edge) moves the nearest scroll
   view around that can go that way, and turning back moves that view back first (`chainDrag`, as UIKit's nesting and
@@ -1215,12 +1218,15 @@ backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
-is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, href]`)
+is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, stop, href]`)
 when its address is one a browser opens from a page (`textLinkAddress`: `http:`, `https:`, `mailto:`, `tel:` and
 paths, under the site's base as a `Link`'s `href`, `linkHref`); an `#anchor` of the document and any other scheme (an
 app's own routes, `javascript:`) stay a span, pressed as before. The `a` keeps its run's shaping, bidi order, color
 and decoration (a rule of the runtime's stylesheet takes the browser's off `a.nsh-link`), is not draggable (a drag
-selects its characters) and keeps `tabindex="-1"`, as Tab passes the web's links of text. Its clicks are a `Link`'s
+selects its characters). A link that is a stop of Tab (`stop`, `TextLink::focus_stop`) is one after its text, its
+first element the stop (`linkStops`); a span drawing one is read as a link. The keyboard focus there is the link's
+(`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
+again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.

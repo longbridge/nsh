@@ -379,6 +379,10 @@ pub struct Headless {
     touches: Vec<touches::HeldTouch>,
     /// Milliseconds since the first of [`Headless::touches`] went down.
     touch_time: f64,
+    /// When [`Headless::touch_time`] last moved, on the app's clock: the
+    /// app's time a later `touch` step finds passed since (a `wait`)
+    /// passed for the fingers down too.
+    touch_at: Option<nsh_core::time::Instant>,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -636,6 +640,7 @@ impl Headless {
             finger: None,
             touches: Vec::new(),
             touch_time: 0.0,
+            touch_at: None,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -2266,8 +2271,9 @@ impl Headless {
         // The finger, as platforms report it to the views around it that
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
@@ -2285,7 +2291,7 @@ impl Headless {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, at);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, at, down);
         }
         self.done()
     }
@@ -2318,15 +2324,16 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2407,8 +2414,9 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         self.send(id, EventKind::PressDown, payload.clone());
@@ -2416,7 +2424,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2434,8 +2442,9 @@ impl Headless {
         let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
@@ -2444,7 +2453,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, None);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, None, down);
         }
         self.done()
     }
@@ -2643,18 +2652,23 @@ impl Headless {
     }
 
     /// A finger going down on (or lifting from) `target`, reported on the
-    /// root with the views around it that listen to touches.
+    /// root with the views around it that listen to touches. Its
+    /// `timestamp` is the milliseconds since it went `down`, on the app's
+    /// clock, as a drag's count from its start: a long press lifts its
+    /// delay after it went down.
     fn send_touch(
         &self,
         target: NodeId,
         phase: nsh_core::TouchPhase,
         path: Vec<NodeId>,
         at: Option<Point<Points>>,
+        down: nsh_core::time::Instant,
     ) {
         let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
+        let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
-            timestamp: 0.0,
+            timestamp: since.as_secs_f64() * 1000.0,
             points: vec![nsh_core::TouchPoint {
                 id: 0,
                 target,
@@ -4200,6 +4214,171 @@ mod tests {
             .drag("Nothing", point(px(1.0), px(1.0)), DragOptions::default())
             .unwrap_err();
         assert!(error.starts_with("no view matches `Nothing`"), "{error}");
+    }
+
+    /// A pan that hears its touches, saying how long after its last move
+    /// the finger lifted (by the touches' `timestamp`) and how fast the pan
+    /// ended, and a key that long-presses after 50 ms.
+    #[component]
+    fn Resting() -> impl IntoElement {
+        let moved = signal(0.0_f64);
+        let lifted = signal(String::from("none"));
+        let speed = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Lifted {}", lifted.get())))
+            .child(text(move || format!("Speed {}", speed.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::End => {
+                            lifted.set(format!("{:.0} ms after", e.timestamp - moved.get()))
+                        }
+                        _ => moved.set(e.timestamp),
+                    })
+                    .on_pan_end(move |e: &PanEvent| {
+                        speed.set(format!("{}", e.velocity_x.round() as i32))
+                    }),
+            )
+            .child(
+                view()
+                    .h(px(40.0))
+                    .long_press_delay(50.0)
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Key")),
+            )
+    }
+
+    /// `Resting` on a manual clock.
+    fn resting_app() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<Resting>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn a_held_finger_lifts_at_rest_after_the_time_it_was_held() {
+        let mut app = resting_app();
+        let shows = |app: &Headless, text: &str| {
+            assert!(app.shows(text), "{text}: {:?}", app.screen().texts());
+        };
+        let right = point(px(100.0), px(0.0));
+        // A drag lifts at once, still moving.
+        app.drag("id:pad", right, DragOptions::default()).unwrap();
+        shows(&app, "Lifted 0 ms after");
+        shows(&app, "Speed 600");
+        // Held while the test waits, the finger lifts that much later, at
+        // rest.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 500 ms after");
+        shows(&app, "Speed 0");
+        // Dropped at once, it rests out the velocity window first.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // A new drag lifts it the same way.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drag("Key", point(px(0.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // It rests still down: a long press due meanwhile comes first.
+        let pressing = DragOptions::default().hold(Duration::ZERO);
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        shows(&app, "Long presses 0 presses 1");
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 1");
+    }
+
+    #[test]
+    fn the_time_between_touch_steps_passes_for_the_fingers_down() {
+        use crate::touch::{TouchAction, TouchPointer};
+        let mut app = resting_app();
+        let down = TouchAction::Down {
+            target: "id:pad".into(),
+            position: None,
+        };
+        app.touch(&[TouchPointer::new(1, vec![down])]).unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        // The step that put it down lasted a frame, then the wait.
+        assert!(
+            app.shows("Lifted 517 ms after"),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+
+    /// A pad that says how long the finger on it was down, from its
+    /// touches' timestamps, and what pressed it.
+    #[component]
+    fn HeldPad() -> impl IntoElement {
+        let down = signal(0.0_f64);
+        let held = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Held {}", held.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .long_press_delay(300.0)
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::Start => down.set(e.timestamp),
+                        nsh_core::TouchPhase::End => {
+                            held.set(format!("{:.0} ms", e.timestamp - down.get()))
+                        }
+                        _ => {}
+                    })
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Pad")),
+            )
+    }
+
+    #[test]
+    fn a_pressing_finger_lifts_after_the_time_it_was_down() {
+        let mut config = EngineConfig::new(crate::windowed_root::<HeldPad>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // A long press holds the finger down for the view's delay.
+        app.long_press("id:pad").unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 0"));
+        // A tap lifts at once.
+        app.press("id:pad").unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 1"));
+        app.long_press_at("id:pad", point(px(5.0), px(5.0)))
+            .unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(5.0), px(5.0))).unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 2 presses 2"));
     }
 
     /// A drawer's pans: one from the window's left edge across a row (a
