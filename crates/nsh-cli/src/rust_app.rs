@@ -2925,13 +2925,15 @@ codegen-units = 1
 strip = true
 panic = \"abort\"
 
-# The release runners `nsh package` builds, as nsh builds its own (nsh's
-# `Cargo.toml`): fat LTO over one codegen unit, for size. A profile of
-# their own, so `nsh run --release` keeps building its host without LTO.
+# The release runners `nsh package` builds: fat LTO over one codegen unit
+# (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
+# profile of their own, so `nsh run --release` keeps building its host
+# without LTO and with its symbols.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
+strip = true
 {web_dev}"),
             false,
         )?;
@@ -7648,13 +7650,13 @@ panic = \"abort\"
     }
 
     #[test]
-    fn release_runners_build_with_fat_lto_in_a_profile_of_their_own() {
+    fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
         let app = app(&dir, &[("app-native", dir.join("native"))], None);
         app.write_workspace().unwrap();
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         let runner = format!(
-            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\n",
+            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n",
             super::RUNNER_PROFILE
         );
         assert!(manifest.contains(&runner), "{manifest}");
