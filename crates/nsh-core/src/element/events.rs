@@ -395,7 +395,8 @@ pub enum HintReason {
     Pointer,
     /// The keyboard focus came to its anchor, or left it.
     Focus,
-    /// Escape was pressed while it was shown.
+    /// Escape was pressed while it was shown. The core no longer asks
+    /// with it: a hint binds no key.
     Escape,
     /// It left the view.
     View,

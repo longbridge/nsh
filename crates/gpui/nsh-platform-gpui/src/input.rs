@@ -490,7 +490,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------
@@ -3001,13 +3001,27 @@ fn hover_link(
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             let (lx, ly) = local(&view, x, y);
             let event = nsh_core::MouseEvent::new(

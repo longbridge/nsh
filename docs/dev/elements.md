@@ -323,10 +323,11 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   (`ElementRef::focus_past`: the window's or the dialog's stops, wrapping around at the ends). The core
   sets `ViewProps::tab_after` on each shown overlay (the view it follows), and the platforms that order Tab
   themselves walk with `nsh_core::input::tab_order`: the headless driver, Windows and GPUI; the TUI orders Tab by
-  `MountItem::TreeOrder`, which has overlays there already. On macOS, Linux and the web the toolkit orders Tab
-  (AppKit's key view loop and GTK's focus chain by position on screen, the browser by the DOM, where an overlay's
-  view is the last of its root view). Dialogs keep the focus inside them (the newest modal is the focus scope)
-  whatever this order.
+  `MountItem::TreeOrder`, which has overlays there already. The web gets it as `tabAfter` and places the overlay
+  in the same walk over the DOM, where an overlay's view is the last of its root view; the browser moves the focus
+  where that order and the DOM's agree, the runtime elsewhere (`overlayTab`). On macOS and Linux the toolkit orders
+  Tab (AppKit's key view loop and GTK's focus chain by position on screen). Dialogs keep the focus inside them (the
+  newest modal is the focus scope) whatever this order.
   A link in text (a nested `<Text>` that takes presses, `AttributedText::links`) is a stop of its own: the core marks
   each `TextLink` with `focus_stop` (the span's `ViewProps::focus_stop(true)`: unless `focusable={false}` or
   disabled), Tab reaches it after its text view, in text order (nested links inside the one around them), the
@@ -817,11 +818,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   including after Escape; the restored focus keeps its ring. The next user action resumes normal
   hint handling, so fresh hover or keyboard navigation can show one again. The hint shows once the keyboard moves the focus to the anchor (a move inside the
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
-  does for `focus-visible:`. While a hint is shown the core binds Escape (`Overlays::hint_escape`, the same
-  `ESCAPE_BINDING`): Escape hides the top shown hint, or goes to `onCancel` when the top overlay is no hint
-  (`overlay_escape`); a hint Escape or a press hid shows for the focus again only once the keyboard brings the focus
-  back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
-  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `Escape`, `View`), and `OverlayConfig::open`
+  does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
+  one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
+  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
   `open` says so. The overlay should not take the pointer (`pointerEvents: "none"`).

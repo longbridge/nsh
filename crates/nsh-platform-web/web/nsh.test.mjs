@@ -4237,6 +4237,8 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   player.selectableText = () => true;
   player.areaOf = () => el;
   const root = { querySelectorAll: () => runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = root;
   const reaching = (first, last, end = null) => ({
     intersectsNode: (run) => runs.indexOf(run) >= first && runs.indexOf(run) <= last,
     startContainer: null,
@@ -4262,8 +4264,9 @@ test("a selection's start counts the copy before it, with the break before its t
   });
   globalThis.getComputedStyle = () => ({ visibility: "visible" });
   const { player } = fakePlayer();
-  // Two paragraphs 10 apart, then a row of two cells on one line: the
-  // area copies as "First para.\n\nSecond para.\nName\tValue".
+  // Two paragraphs, one 10pt under the other (a blank line apart, as a
+  // gap of `BLOCK_BREAK` or more), then a row of two cells on one line:
+  // the area copies as "First para.\n\nSecond para.\nName\tValue".
   const box = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 20 }) });
   const texts = [["First para.", box(0)], ["Second para.", box(30)], ["Name", box(60)], ["Value", box(60)]];
   const runs = texts.map(([text, parentNode], i) => {
@@ -4271,14 +4274,9 @@ test("a selection's start counts the copy before it, with the break before its t
     run.contains = (node) => node === run;
     return run;
   });
-  const area = {
-    contains: (node) => node === area || runs.includes(node),
-    querySelectorAll: () => runs,
-    childNodes: runs,
-    getBoundingClientRect: () => ({ width: 100, height: 100 }),
-    offsetWidth: 100,
-    offsetHeight: 100,
-  };
+  const area = { contains: (node) => node === area || runs.includes(node), querySelectorAll: () => runs, childNodes: runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = area;
   // A DOM range over the runs (each its own text node): a boundary in the
   // area itself is before every run, or after them at its end.
   const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : runs.indexOf(node) * 1000 + offset);
@@ -4341,6 +4339,7 @@ test("a copy puts a blank line between blocks a gap apart, as SelectionModel::te
     const area = { querySelectorAll: () => runs, getBoundingClientRect: () => ({ height: 200 * scale }), offsetHeight: 200 };
     player.selectableText = () => true;
     player.areaOf = () => area;
+    player.root = area;
     return player.selectedText(area, everything);
   };
   // A gap of 8 points or more between two single-text rows is a blank

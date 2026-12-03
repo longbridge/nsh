@@ -44,6 +44,11 @@
 
 #[cfg(feature = "media")]
 mod video;
+
+pub(crate) fn clear_thread_cache() {
+    #[cfg(feature = "media")]
+    video::clear_thread_cache();
+}
 #[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]

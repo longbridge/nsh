@@ -1675,8 +1675,8 @@ mod native {
             JsError::Error("nothing is downloaded: call downloadUpdate first".into())
         })?;
         let installation = pending.installation.clone();
-        // What waited before goes first: it is staged in the same place.
-        crate::restart::set_at_exit(None);
+        // Keep any previously staged exit hook intact until the new stage
+        // succeeds; set_at_exit below replaces and drops the superseded Staged.
         let staged = blocking({
             let archive = archive.clone();
             move || installation.stage(&archive).map_err(|e| e.to_string())
@@ -1896,6 +1896,154 @@ mod native {
                 .block_on(install_on_quit(sys))
                 .unwrap_err();
             assert_eq!(error.code(), Some(codes::UNAVAILABLE));
+        }
+
+        #[cfg(any(
+            all(target_os = "linux", not(target_env = "ohos")),
+            target_os = "macos",
+            windows
+        ))]
+        #[test]
+        fn failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook() {
+            // Run in an isolated child process so mutating process-global
+            // `AT_EXIT` / `PROGRAM` cannot race with parallel `restart` tests.
+            const SUBPROCESS_ENV: &str = "NSH_TEST_INSTALL_ON_QUIT_SUBPROCESS";
+            if std::env::var_os(SUBPROCESS_ENV).is_none() {
+                let exe = std::env::current_exe().unwrap();
+                let out = std::process::Command::new(exe)
+                    .args([
+                        "--exact",
+                        "runtime::updater::native::tests::failed_install_on_quit_refresh_keeps_earlier_staged_exit_hook",
+                        "--nocapture",
+                    ])
+                    .env(SUBPROCESS_ENV, "1")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    out.status.success() && stdout.contains("1 passed"),
+                    "subprocess did not pass test: stdout={stdout} stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc = !0u32;
+                for &b in bytes {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if crc & 1 != 0 {
+                            (crc >> 1) ^ 0xedb8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                !crc
+            }
+
+            fn write_stored_zip(dest: &std::path::Path, entries: &[(&str, &[u8], u32)]) {
+                let mut out = Vec::new();
+                let mut central = Vec::new();
+                for &(name, data, unix_mode) in entries {
+                    let offset = out.len() as u32;
+                    let crc = crc32(data);
+                    let len = data.len() as u32;
+                    let name_bytes = name.as_bytes();
+                    out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                    out.extend_from_slice(&20u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(&crc.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&len.to_le_bytes());
+                    out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                    out.extend_from_slice(&0u16.to_le_bytes());
+                    out.extend_from_slice(name_bytes);
+                    out.extend_from_slice(data);
+
+                    central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                    central.extend_from_slice(&0x0314u16.to_le_bytes());
+                    central.extend_from_slice(&20u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&crc.to_le_bytes());
+                    central.extend_from_slice(&len.to_le_bytes());
+                    central.extend_from_slice(&len.to_le_bytes());
+                    central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&0u16.to_le_bytes());
+                    central.extend_from_slice(&(unix_mode << 16).to_le_bytes());
+                    central.extend_from_slice(&offset.to_le_bytes());
+                    central.extend_from_slice(name_bytes);
+                }
+                let cd_offset = out.len() as u32;
+                let cd_len = central.len() as u32;
+                out.extend_from_slice(&central);
+                out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+                out.extend_from_slice(&cd_len.to_le_bytes());
+                out.extend_from_slice(&cd_offset.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                std::fs::write(dest, out).unwrap();
+            }
+
+            let dir = TempDir::new("refresh-hook");
+            let root = dir.0.join("app");
+            let exe_name = if cfg!(windows) { "App.exe" } else { "App" };
+            let exe = root.join(exe_name);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(&exe, b"1.0.0").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+
+            let archive_v2 = dir.0.join("v2.zip");
+            write_stored_zip(
+                &archive_v2,
+                &[(&format!("app/{exe_name}"), b"2.0.0", 0o100755)],
+            );
+            let bad_v3 = dir.0.join("v3-bad.zip");
+            std::fs::write(&bad_v3, b"not an archive").unwrap();
+
+            let installation = nsh_updater::install::Installation::directory(&root, &exe).unwrap();
+            let make_pending = |version: &str, archive: PathBuf| {
+                let mut available = Available::default();
+                available.version = version.to_owned();
+                Rc::new(Pending {
+                    host: Arc::new(Channels(Default::default())),
+                    available,
+                    dir: dir.0.clone(),
+                    archive: RefCell::new(Some(archive)),
+                    installation: installation.clone(),
+                })
+            };
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let sys = System::default();
+            let found = sys.locals.get::<Found>();
+
+            *found.0.borrow_mut() = Some(make_pending("2.0.0", archive_v2));
+            rt.block_on(install_on_quit(sys.clone())).unwrap();
+
+            *found.0.borrow_mut() = Some(make_pending("3.0.0", bad_v3));
+            assert!(rt.block_on(install_on_quit(sys.clone())).is_err());
+
+            crate::restart::run_at_exit();
+            assert_eq!(std::fs::read(&exe).unwrap(), b"2.0.0");
         }
 
         #[test]

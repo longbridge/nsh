@@ -51,6 +51,8 @@ mod ime;
 #[cfg(all(target_os = "macos", feature = "js"))]
 mod implicit_quit;
 #[cfg(target_os = "macos")]
+mod input_align;
+#[cfg(target_os = "macos")]
 mod input_baseline;
 #[cfg(target_os = "macos")]
 mod input_clip;
@@ -108,6 +110,8 @@ mod refresh_dismiss;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
@@ -224,6 +228,8 @@ fn main() {
                 window_alert::run();
             } else if std::env::var_os("NSH_FOCUS_SELECTION_CHECK_ONLY").is_some() {
                 focus_selection::run();
+            } else if std::env::var_os("NSH_INPUT_ALIGN_CHECK_ONLY").is_some() {
+                input_align::run();
             } else if std::env::var_os("NSH_INPUT_BASELINE_CHECK_ONLY").is_some() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
@@ -274,6 +280,11 @@ fn main() {
                 deleted_tracking::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("deleted_tracking needs --features dev");
+            } else if std::env::var_os("NSH_SCROLL_INDICATOR_HOLD_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("scroll_indicator_hold needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -359,6 +370,7 @@ fn main() {
                 fitting_input::run();
                 input_focus::run();
                 input_baseline::run();
+                input_align::run();
                 input_line_height::run();
                 input_restyle::run();
                 input_press::run();
@@ -374,6 +386,8 @@ fn main() {
                 deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();

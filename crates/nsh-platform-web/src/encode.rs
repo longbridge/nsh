@@ -909,6 +909,11 @@ fn props_json(p: &ViewProps) -> String {
     if p.continues_text {
         s.push_str(",\"continuesText\":true");
     }
+    // A shown overlay's place in the Tab order: after this view
+    // (`overlayTab`).
+    if let Some(after) = p.tab_after {
+        let _ = write!(s, ",\"tabAfter\":{after}");
+    }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
         Some(nsh_core::geometry::Axis::Vertical) => s.push_str(",\"screenOrder\":\"vertical\""),
@@ -2065,6 +2070,14 @@ mod tests {
             .set("clipPath", nsh_core::StyleValue::Str("none"))
             .unwrap();
         assert!(!view_css(&style.view).0.contains("clip-path:inset"));
+    }
+
+    #[test]
+    fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("tabAfter"));
+        props.tab_after = Some(6);
+        assert!(props_json(&props).contains(r#","tabAfter":6"#));
     }
 
     fn commands(id: u32, command: DesktopCommand) -> String {
