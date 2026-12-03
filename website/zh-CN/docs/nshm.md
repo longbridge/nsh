@@ -647,7 +647,7 @@ const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path 
 
 ### Rust nshm
 
-Rust nshm 是普通的 Cargo 库，根部有 `#[native_module("<标识>")]` 入口，与应用自己的 crate 相同：标识就是 TSX 导入它的名字，函数注册它导出的内容（[用 TSX 扩展 Rust 应用](./rust.md#用-tsx-扩展-rust-应用)）。一个小例子：
+Rust nshm 是普通的 Cargo 库，根部有 `#[native_module("<标识>")]` 入口，与应用自己的 crate 相同：标识就是 TSX 导入它的名字，函数注册它导出的内容（[用 TSX 扩展 Rust 应用](./rust.md#用-tsx-扩展-rust-应用)）；用在模块上时由其中的 `#[part]` 函数注册，每个函数是一个部分，Web 运行时单独链接（[分成多个部分的 UI 集合](./rust.md#分成多个部分的-ui-集合)）。一个小例子：
 
 ```toml
 # Cargo.toml
