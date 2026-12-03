@@ -1179,6 +1179,17 @@ impl Owner {
         f()
     }
 
+    /// Makes this root go with `owner` as well, before what `owner` made
+    /// (it may still go first on its own). Nothing when either is gone.
+    pub(crate) fn dispose_with(&self, owner: Owner) {
+        if !self.is_live() || !owner.is_live() {
+            return;
+        }
+        if let (Some(root), Some(keeper)) = (self.0, owner.0) {
+            r::dispose_with(Rust, root.id, keeper.id);
+        }
+    }
+
     /// Disposes it: what was made under it, its cleanups first.
     pub fn dispose(&self) {
         if let Some(h) = self.0
