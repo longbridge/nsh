@@ -863,7 +863,7 @@ thread_local! {
 
 /// Drops all cached rounded-rectangle geometries (on device loss).
 pub(crate) fn clear_geometry_cache() {
-    ROUNDED_GEOMETRIES.with(|cell| {
+    let _ = ROUNDED_GEOMETRIES.try_with(|cell| {
         let mut cache = cell.borrow_mut();
         cache.index.clear();
         cache.index.shrink_to_fit();
