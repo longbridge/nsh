@@ -295,12 +295,12 @@ An app's own UI set reaches its runtime the same way: one gate for a set made of
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
 methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
 after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
-leaves a function whole when splitting it could change what it does; `registry()` always runs the function as
-written, and a hidden entry makes the set from its parts. Each part is registered with `Registry::part`
-(`pub(crate)`, reached through `__private`), which records what it adds. The describe program makes each set both
-ways and keeps the parts only when the two describe the same; they travel under a key of their own in the app's
-description, read through hidden functions of `description`, so `SetDescription` is unchanged and any other set keeps
-one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+leaves a function whole when splitting it could change what it does in a way the build or the check below would
+not see (code under a `cfg` that names the registry among them); `registry()` always runs the function as written,
+and a hidden entry lists its parts. `Registry` knows nothing of parts. The describe program makes each set both ways,
+the parts in a process of its own, and keeps the parts only when the two describe the same: a check made on the
+machine that builds the app. The parts travel under a key of their own in the app's description, read through hidden
+functions of `description`, so `SetDescription` is unchanged and any other set keeps one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
 `nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
 imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
 components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a

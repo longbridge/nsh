@@ -723,16 +723,16 @@ never imports can be registered inside a block. Components that only code loaded
 with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
 whole set.
 
-The split is checked to register the same set: when `nsh` describes the app, it makes the set both ways, from the
-function as written and from its parts, and links the set whole if they differ. Native runners, tests and
+The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
+from the function as written and from its parts, and links the set whole if they differ. Native runners, tests and
 `registry()` run the function as written. In the web runtime the rest of the function runs before the components
 registered in statements of their own, so code that reads the set while registering (a helper function given the
-registry) sees it without them.
+registry) sees it without them, and code that only the web target compiles (a helper function that does something
+else under a `cfg`) is not part of the check.
 
-A function that returns early, declares an item other than a `use` (a type, a constant), rebinds its parameter, uses
-it other than through the registry's own methods or by passing it to a function (an alias, a closure,
-`Registry::specs(registry)`), names it in a macro (`format!("{registry:?}")`), defines a macro or calls a macro other
-than the standard library's and `log`'s is not split, and the app links the whole set. When an app imports only some
+A function that returns early, declares an item other than a `use` (a type, a constant), defines a macro, rebinds its
+parameter, calls a macro in a statement of its own before registering a component, or names the registry in code
+under a `cfg` (other than a statement of the registry's own methods) is not split, and the app links the whole set. When an app imports only some
 components of such a set, `nsh package --target web` names the set and how many of its components every import
 keeps, and says when the set comes from a library the app cannot change.
 
