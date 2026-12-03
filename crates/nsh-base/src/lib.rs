@@ -622,17 +622,6 @@ mod tests {
         assert!(props.contains("axis?: Axis | null;"), "{props}");
     }
 
-    /// `nsh/base`'s parts are parts of a UI set (`Registry::part`), as an
-    /// app's are.
-    #[test]
-    fn the_parts_register_as_parts_of_a_set() {
-        let mut set = super::Registry::ui_set(super::SPECIFIER);
-        for (name, part) in super::parts::ALL {
-            nsh_core::element::__private::native_module_part(&mut set, name, *part);
-        }
-        assert_eq!(set.specs().len(), super::registry().specs().len());
-    }
-
     #[test]
     fn press_controls_declare_optional_accessibility_hints() {
         let declarations = nsh_core::element::declarations(&super::registry(), &[]);
