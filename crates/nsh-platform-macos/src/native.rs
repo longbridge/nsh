@@ -932,7 +932,7 @@ pub(crate) fn web_focused(surface: &Surface) -> bool {
     let Some(responder) = crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| w.firstResponder())
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
     else {
         return false;
     };
@@ -1034,12 +1034,17 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
             continue;
         };
         if let Some(window) = shown.window() {
-            let focused = window.firstResponder().is_some_and(|r| {
-                r.downcast_ref::<NSView>()
-                    .is_some_and(|v| v.isDescendantOf(&shown))
-            });
+            let focused = crate::popup::focus_window(&window)
+                .firstResponder()
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSView>()
+                        .is_some_and(|v| v.isDescendantOf(&shown))
+                });
             if focused {
-                window.makeFirstResponder(Some(crate::input::root_in(surface, &window).ns()));
+                crate::popup::make_first_responder(
+                    &window,
+                    Some(crate::input::root_in(surface, &window).ns()),
+                );
             }
         }
         // SAFETY: NSView's designated initializer.

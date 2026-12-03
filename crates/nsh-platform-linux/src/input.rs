@@ -258,15 +258,8 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let window = window.map(|w| w.downgrade());
     legacy.connect_event(move |_, event| match weak.upgrade() {
         Some(surface) => {
-            if surface.testing() && real_pointer(event.event_type()) {
-                // Under `nsh test --target linux` the agent's pointer
-                // (`simulate`) is the only one: the user's, moving over the
-                // window or resting on it, never changes what a test hovers
-                // or presses, and hosted widgets do not see it either.
-                return glib::Propagation::Stop;
-            }
-            *surface.input.window_root.borrow_mut() = window.as_ref().and_then(|w| w.upgrade());
-            handle(&surface, event)
+            let window = window.as_ref().and_then(|w| w.upgrade());
+            popup_event(&surface, window.as_ref(), event)
         }
         None => glib::Propagation::Proceed,
     });
@@ -276,15 +269,64 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
     motion.connect_leave(move |_| {
-        // The real pointer leaving says nothing of the agent's.
-        if let Some(surface) = weak.upgrade().filter(|s| !s.testing()) {
-            // Where the mouse was last: GTK's leave carries no position.
-            let (x, y) = surface.input.last.get().unwrap_or_default();
-            set_hovered(&surface, Vec::new(), x, y);
-            hover_link(&surface, None, x, y);
+        if let Some(surface) = weak.upgrade() {
+            pointer_left(&surface);
         }
     });
     root.add_controller(motion);
+}
+
+/// Handles `event` of the window whose root view is `window` (`None`: the
+/// surface's root): one on that window, or on a popup of one of its
+/// overlays ([`crate::popup`]), which is the window's at the same point.
+pub(crate) fn popup_event(
+    surface: &Rc<Surface>,
+    window: Option<&NshView>,
+    event: &gdk::Event,
+) -> glib::Propagation {
+    if surface.testing() && real_pointer(event.event_type()) {
+        // Under `nsh test --target linux` the agent's pointer
+        // (`simulate`) is the only one: the user's, moving over the
+        // window or resting on it, never changes what a test hovers
+        // or presses, and hosted widgets do not see it either.
+        return glib::Propagation::Stop;
+    }
+    *surface.input.window_root.borrow_mut() = window.cloned();
+    let propagation = handle(surface, event);
+    use gdk::EventType as T;
+    let ty = event.event_type();
+    if !matches!(
+        ty,
+        T::ButtonPress | T::ButtonRelease | T::TouchBegin | T::TouchEnd
+    ) {
+        return propagation;
+    }
+    // The overlay's hosted widgets (a text field) are in the window, not
+    // under the popup, so GTK cannot give them a press on the popup: a
+    // release on one focuses it, as a click into it does. GTK's own
+    // handling of the press on the popover would take the focus into the
+    // popover, deactivating the window, which closes the overlay
+    // (`popup::watch_focus`): nsh has handled it, so it stops here.
+    if matches!(ty, T::ButtonRelease | T::TouchEnd)
+        && let Some((x, y)) = root_point(&event_root(surface), event)
+        && let Some(native) = pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+    {
+        focus_native(&native);
+    }
+    glib::Propagation::Stop
+}
+
+/// The pointer left a window (or a popup of one of its overlays): nothing
+/// is hovered.
+pub(crate) fn pointer_left(surface: &Surface) {
+    // The real pointer leaving says nothing of the agent's.
+    if surface.testing() {
+        return;
+    }
+    // Where the mouse was last: GTK's leave carries no position.
+    let (x, y) = surface.input.last.get().unwrap_or_default();
+    set_hovered(surface, Vec::new(), x, y);
+    hover_link(surface, None, x, y);
 }
 
 /// Whether events of type `ty` come from a real pointing device (mouse,
@@ -1071,13 +1113,14 @@ fn edit_menu_model(selected: bool) -> gio::Menu {
     menu
 }
 
-/// The event's position in the root's coordinates (`None` for events of
-/// other surfaces, such as popovers of hosted widgets).
+/// The event's position in the root's coordinates: on the root's window,
+/// or on a popup of one of its overlays ([`crate::popup`]); `None` for
+/// events of other surfaces, such as popovers of hosted widgets.
 fn root_point(root: &NshView, event: &gdk::Event) -> Option<(f32, f32)> {
     let (x, y) = event.position()?;
     let native = root.native()?;
     if event.surface() != native.surface() {
-        return None;
+        return crate::popup::root_point(root, event);
     }
     let (sx, sy) = native.surface_transform();
     let p = native.compute_point(
@@ -1287,7 +1330,6 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// field keeps its selection and caret, as a click into it does: its
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
 /// the keys typed next would replace.
-#[cfg(feature = "dev")]
 fn focus_native(widget: &gtk::Widget) {
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
@@ -1314,7 +1356,6 @@ fn focus_native(widget: &gtk::Widget) {
 /// (`get_effective_can_focus`), which NSH turns off on the views a modal
 /// keeps the keyboard from (`ScreenNav::scope_focus`), and a press focuses
 /// the field it lands in regardless.
-#[cfg(feature = "dev")]
 fn focus_text(widget: &gtk::Widget) -> bool {
     if let Some(line) = widget.downcast_ref::<gtk::Text>() {
         return line.grab_focus_without_selecting();
@@ -1333,7 +1374,6 @@ fn focus_text(widget: &gtk::Widget) -> bool {
 
 /// The text field in `widget`: a line's `GtkText`, an area's
 /// `GtkTextView`, or the first of either inside it.
-#[cfg(feature = "dev")]
 fn text_inside(widget: &gtk::Widget) -> Option<gtk::Widget> {
     if widget.is::<gtk::Text>() || widget.is::<gtk::TextView>() {
         return Some(widget.clone());
@@ -1467,7 +1507,10 @@ fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
         let mut child = view.last_child();
         while let Some(widget) = child {
             child = widget.prev_sibling();
-            if !takes_pointer(&widget) {
+            // A popup of an overlay shown beyond the window (`crate::popup`)
+            // is a child of its root view but a surface of its own: its
+            // overlay's view, not the popover, takes the press.
+            if !takes_pointer(&widget) || widget.is::<gtk::Native>() {
                 continue;
             }
             let Some(cp) = view.compute_point(&widget, &p) else {
@@ -1612,9 +1655,11 @@ fn rects_in(
         child = widget.next_sibling();
         match widget.downcast_ref::<NshView>() {
             Some(child) => rects_in(child, root, limit, out),
-            // A hosted native widget.
+            // A hosted native widget; an overlay's popup is a surface of
+            // its own, outside this window's input region.
             None => {
                 if takes_pointer(&widget)
+                    && !widget.is::<gtk::Native>()
                     && let Some(b) = widget.compute_bounds(root)
                     && let Some(r) = within(b, limit)
                 {

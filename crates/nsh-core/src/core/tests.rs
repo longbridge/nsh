@@ -39077,6 +39077,222 @@ fn anchored_overlays_go_within_the_area_the_platform_shows_them_in() {
 }
 
 #[test]
+fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
+    use StyleValue::Number;
+    // The same 320 × 480 root and trigger as above; another root view
+    // (a desktop window of the app's own) is node 900.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(420.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", Number(80.0)),
+            ("height", Number(40.0)),
+            ("marginLeft", Number(120.0)),
+        ],
+    );
+    add(&mut c, 10, Tag::Overlay, 4, &[]);
+    add(
+        &mut c,
+        12,
+        Tag::View,
+        10,
+        &[("width", Number(360.0)), ("height", Number(200.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                10,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(4)),
+            ),
+            overlay_prop(10, crate::OverlayProp::Align(crate::overlay::Align::Start)),
+            overlay_prop(10, crate::OverlayProp::Margin(px(8.0))),
+            Op::Listen {
+                id: 10,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+
+    // Another root view's area leaves this one's overlays where they are:
+    // nothing to commit.
+    c.set_root_overlay_area(900, Some(rect(-100.0, -50.0, 1280.0, 800.0)));
+    assert!(
+        c.commit()
+            .is_none_or(|batch| frame_of(&batch, 10).is_none())
+    );
+
+    // Whether a batch marks the overlay shown beyond its root view.
+    let beyond = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id: 10, props } => Some(props.beyond_root),
+            _ => None,
+        })
+    };
+
+    // Its own, given by root, is `set_overlay_area`'s; the overlay placed
+    // in it is marked shown beyond the root view.
+    c.set_root_overlay_area(ROOT_ID, Some(rect(-100.0, -50.0, 1280.0, 800.0)));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 460.0, 360.0, 200.0)));
+    assert_eq!(beyond(&batch), Some(true));
+
+    // A press beyond this root view is outside its overlay; one beyond the
+    // other root view is not.
+    js_events(&mut c);
+    let page = point(px(500.0), px(-20.0));
+    assert!(c.presses_beyond_root_of(900, page).is_empty());
+    let pressed = c.presses_beyond_root_of(ROOT_ID, page);
+    assert_eq!(pressed.len(), 1);
+    assert_eq!(pressed[0].0, 10);
+
+    // Back to the root view, and no longer marked.
+    c.set_root_overlay_area(ROOT_ID, None);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+    assert_eq!(beyond(&batch), Some(false));
+}
+
+#[test]
+fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() {
+    use StyleValue::Number;
+    // The same 320 × 480 root and trigger: the trigger's bottom is at 460.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(420.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", Number(80.0)),
+            ("height", Number(40.0)),
+            ("marginLeft", Number(120.0)),
+        ],
+    );
+    add(&mut c, 10, Tag::Overlay, 4, &[]);
+    add(
+        &mut c,
+        12,
+        Tag::View,
+        10,
+        &[("width", Number(360.0)), ("height", Number(200.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                10,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(4)),
+            ),
+            overlay_prop(10, crate::OverlayProp::Align(crate::overlay::Align::Start)),
+            overlay_prop(10, crate::OverlayProp::Margin(px(8.0))),
+            Op::Listen {
+                id: 10,
+                event: EventKind::Position,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    js_events(&mut c);
+
+    let anchor = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id: 10, props } => {
+                Some((props.beyond_root, props.overlay_anchor))
+            }
+            _ => None,
+        })
+    };
+    let told = |c: &mut Core<FakeEngine>| {
+        js_events(c).into_iter().rev().find_map(|e| match e {
+            (10, EventKind::Position, payload) => Some(payload),
+            _ => None,
+        })
+    };
+
+    // The platform places them: on the side asked for, from the trigger's
+    // start, as if nothing were in the way (past the root's bottom and
+    // right edge), told the display's room less the margin.
+    c.set_root_overlay_room(ROOT_ID, Some(crate::geometry::size(px(1920.0), px(1080.0))));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 460.0, 360.0, 200.0)));
+    let (beyond, placed) = anchor(&batch).unwrap();
+    assert!(beyond);
+    let placed = placed.unwrap();
+    assert_eq!(placed.bounds, rect(120.0, 420.0, 80.0, 40.0));
+    assert_eq!(placed.placement, crate::overlay::Placement::Bottom);
+    let payload = told(&mut c).unwrap();
+    assert!(format!("{payload:?}").contains("1904"));
+
+    // It flipped it above the trigger to keep it on screen: the frame and
+    // `onPosition` follow, and the anchor carries the side it went on.
+    c.set_overlay_placed(
+        10,
+        point(px(120.0), px(220.0)),
+        crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(200.0)),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 220.0, 360.0, 200.0)));
+    assert_eq!(
+        anchor(&batch).unwrap().1.unwrap().placement,
+        crate::overlay::Placement::Top
+    );
+    assert!(format!("{:?}", told(&mut c).unwrap()).contains("top"));
+
+    // It had only 150 of its height on screen there (a compositor shrinks
+    // such a popup): that is its room beside this trigger, told as
+    // `available`, so a list scrolls within it.
+    c.set_overlay_placed(
+        10,
+        point(px(120.0), px(270.0)),
+        crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(150.0)),
+    );
+    c.commit().unwrap();
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(payload.contains("150"), "{payload}");
+    assert!(payload.contains("1904"), "{payload}");
+
+    // The trigger moved: what it said was for the old one, so the overlay
+    // goes on its side of the new one until the platform says again.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[
+                ("width", Number(80.0)),
+                ("height", Number(40.0)),
+                ("marginLeft", Number(40.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(40.0, 460.0, 360.0, 200.0)));
+    // The room it had beside the old one went with it.
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(
+        payload.contains("1064") && !payload.contains("150"),
+        "{payload}"
+    );
+
+    // Back to the root view.
+    c.set_root_overlay_room(ROOT_ID, None);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+    assert_eq!(anchor(&batch).map(|a| a.0), Some(false));
+}
+
+#[test]
 fn anchored_overlays_keep_clear_of_the_software_keyboard() {
     use StyleValue::{Number, Str};
     // A 320 × 480 root with a 34 point bottom safe area, and a 40 point
