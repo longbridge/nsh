@@ -57,6 +57,12 @@ pub trait HostInput: Sized {
             .and_then(|v| v.as_number())
             .map(|n| n as crate::animation::NodeId)
     }
+    /// A decoded canvas path with constant coordinates, shared by a native
+    /// recorder. Paths with animated slots must be decoded for each drawing:
+    /// their slot indices belong to that drawing alone.
+    fn canvas_path(&self) -> Option<crate::canvas::Path> {
+        None
+    }
 }
 
 /// A JS array, read by index.
