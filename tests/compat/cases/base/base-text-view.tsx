@@ -19,7 +19,8 @@
 // (`TextView.parse`, `TextView.parseHtml`, `TextView.plainText`; emphasis
 // beside CJK text read by the CJK-friendly rule, a tag that names no
 // element read as text, bare URLs ending at CJK text, escaped brackets
-// around reference numbers read as text, links and images left out). Each
+// around reference numbers read as text, links and images left out;
+// HTML block alignment read into a paragraph's and a heading's `align`). Each
 // document's texts are its own, so the script finds them. Its script
 // checks each.
 import { Text, View, signal } from "nsh";
@@ -80,6 +81,10 @@ function App() {
   // A span's color read into a text style.
   const colored = TextView.parseHtml('<p><span style="color: red">x</span></p>').blocks[0];
   // Links and images left out: their text and `alt` text.
+  // HTML block alignment: `align`, `text-align` and `<center>`.
+  const aligned = TextView.parseHtml(
+    '<p align="center">Centered</p><h2 style="text-align: right">Right</h2><center><p>Old center</p></center><p>Plain</p>',
+  ).blocks.map((b) => (b.type === "paragraph" || b.type === "heading" ? `${b.type} ${b.align ?? "none"}` : b.type));
   const plain = TextView.parse("[a](https://a.com) ![i](i.png)", { links: false, images: false }).blocks[0];
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
@@ -166,6 +171,13 @@ function App() {
       <Text>{`Links off: ${plain.type === "paragraph" ? plain.content.map((i) => (i.type === "text" ? i.text : i.type)).join(",") : plain.type}`}</Text>
       <Text>{`From HTML: ${TextView.plainText(TextView.parseHtml("<p>Hi <i>there</i></p>"))}`}</Text>
       <Text>{`Text style: ${colored.type === "paragraph" ? colored.content.map((i) => (i.type === "textStyle" ? `${i.type} ${i.color}` : i.type)).join(",") : colored.type}`}</Text>
+      <Text>{`Aligned: ${aligned.join(", ")}`}</Text>
+      <TextView
+        document={{ blocks: [
+          { type: "heading", level: 2, align: "center", content: [{ type: "text", text: "Centered heading" }] },
+          { type: "paragraph", align: "right", content: [{ type: "text", text: "Right paragraph" }] },
+        ] }}
+      />
       <Text>{`Unknown tag: ${TextView.plainText(TextView.parse("<US tech> up"))}`}</Text>
       <TextView
         document={{ blocks: [{ type: "codeBlock", id: "annotated", code: "Annotated code", wrap: true,
