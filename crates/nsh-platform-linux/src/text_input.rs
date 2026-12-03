@@ -43,7 +43,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{
     AutoCapitalize, Bounds, EventKind, EventPayload, InputConfig, KeyboardType, PayloadValue,
     Points, ResolvedTextStyle, SubmitBehavior, TextAlign,
@@ -180,6 +180,7 @@ impl Editor {
     }
 
     fn focus(&self) {
+        choose_focus(&self.widget());
         match self {
             // Selecting everything on focus is GtkEntry's habit, not an
             // app's.
@@ -468,6 +469,7 @@ impl Ctx {
         {
             old.disconnect(handler);
         }
+        track_user_input(&window);
         let c = self.clone();
         let handler = window.connect_focus_widget_notify(move |_| c.focus_changed());
         *watched = Some((window.downgrade(), handler));
@@ -544,6 +546,13 @@ impl Ctx {
             .root()
             .and_then(|r| r.focus())
             .is_some_and(|f| f == widget || f.is_ancestor(&widget));
+        // GTK hands the focus to the first field as a window shows: an
+        // input without `autoFocus` gives it back, or its caret would blink
+        // (and repaint) until the user does something.
+        if focused && !input.config.borrow().auto_focus && !focus_chosen(&widget) {
+            unfocus(&widget);
+            return;
+        }
         if input.focused.replace(focused) == focused {
             return;
         }
@@ -734,6 +743,55 @@ impl InputState {
             cx.selection_changed();
         }
     }
+}
+
+/// The window data key set once the focus in a window was chosen: by the
+/// user (a press or key) or by the app (`focus()`, `autoFocus`).
+const FOCUS_CHOSEN: &str = "nsh-focus-chosen";
+/// The window data key of [`track_user_input`]'s controller.
+const INPUT_TRACKED: &str = "nsh-input-tracked";
+
+/// Records that the focus in `widget`'s window is chosen from now on, so
+/// it no longer counts as GTK's own hand-out as the window shows.
+pub(crate) fn choose_focus(widget: &gtk::Widget) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        // SAFETY: the key is only ever set to a `bool`.
+        unsafe { window.set_data(FOCUS_CHOSEN, true) };
+    }
+}
+
+/// Whether the focus in `widget`'s window was chosen ([`choose_focus`]).
+fn focus_chosen(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(FOCUS_CHOSEN).is_some() })
+}
+
+/// Marks the focus in `window` chosen at its first press, touch or key,
+/// before GTK moves the focus for it.
+fn track_user_input(window: &gtk::Window) {
+    // SAFETY: the key is only ever set to a `bool`.
+    unsafe {
+        if window.data::<bool>(INPUT_TRACKED).is_some() {
+            return;
+        }
+        window.set_data(INPUT_TRACKED, true);
+    }
+    let controller = gtk::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk::PropagationPhase::Capture);
+    controller.connect_event(|controller, event| {
+        if matches!(
+            event.event_type(),
+            gdk::EventType::ButtonPress | gdk::EventType::TouchBegin | gdk::EventType::KeyPress
+        ) && let Some(widget) = controller.widget()
+        {
+            choose_focus(&widget);
+        }
+        glib::Propagation::Proceed
+    });
+    window.add_controller(controller);
 }
 
 /// Takes the focus from `widget` if it has it.
