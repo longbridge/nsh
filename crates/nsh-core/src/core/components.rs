@@ -8055,17 +8055,12 @@ impl<M: TextEngine> Core<M> {
                     _ => return false,
                 };
                 let binding = binding as u32;
-                if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_escape();
-                    return true;
-                }
-                // Hints take no key: an Escape the app or a view takes
-                // hides them as it goes on.
-                if self.overlay_state.hint_escape && self.binds_escape(binding) {
-                    self.escape_hints();
-                }
                 if binding < crate::element::keys::FIRST_ID {
                     return false;
+                }
+                if binding == super::overlay::ESCAPE_BINDING {
+                    self.overlay_cancel();
+                    return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
                 // A binding removed since the platform matched it.
@@ -8529,11 +8524,6 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.escape_to_focus = escape_to_focus;
             self.components.executor.keys.borrow_mut().changed = true;
         }
-        let escape_captured = self.focus_captures_escape();
-        if escape_captured != self.overlay_state.escape_captured {
-            self.overlay_state.escape_captured = escape_captured;
-            self.components.executor.keys.borrow_mut().changed = true;
-        }
         let rust = {
             // The windows' refs read the graph.
             let _entered = self.components.runtime.enter();
@@ -8553,42 +8543,16 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust
-                || self.components.js_keys
-                || self.overlay_state.cancel
-                || self.overlay_state.hint_escape,
+            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
         });
-    }
-
-    /// Whether binding `id` of the app or a view is Escape's: the shown
-    /// hints hide as it fires (`Core::escape_hints`).
-    pub(super) fn binds_escape(&self, id: u32) -> bool {
-        let keystroke = if id < crate::element::keys::FIRST_ID {
-            self.components
-                .js_keymap
-                .bindings()
-                .iter()
-                .find(|b| b.id == id)
-                .map(|b| b.keystroke)
-        } else {
-            self.components
-                .executor
-                .keys
-                .borrow()
-                .list
-                .iter()
-                .find(|k| k.binding.id == id)
-                .map(|k| k.binding.keystroke)
-        };
-        keystroke == Some(super::overlay::escape_keystroke())
     }
 
     /// The surface's table: JS's bindings, then the views' (the newest that
     /// may fire wins, so a view's wins over JS's of the same keystroke).
     fn keymap(&self) -> Arc<crate::keymap::Keymap> {
         let mut keys = self.components.executor.keys.borrow_mut();
-        let (under, over) = self.overlay_key_bindings();
-        if keys.list.is_empty() && under == [None, None] && over.is_none() {
+        let overlay = self.overlay_key_binding();
+        if keys.list.is_empty() && overlay.is_none() {
             keys.unplaced = false;
             return self.components.js_keymap.clone();
         }
@@ -8610,17 +8574,16 @@ impl<M: TextEngine> Core<M> {
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // a popup's Escape (closing it) stays last, and the hints' comes
-        // first: it takes only an Escape nothing else does.
+        // the overlay's Escape (a popup closing) stays last.
         let js = self.components.js_keymap.bindings();
-        let bindings = under
-            .into_iter()
-            .flatten()
-            .chain(js.iter().copied().filter(|b| !b.comes_after_views()))
-            .chain(views.iter().copied().filter(|b| !b.comes_after_views()))
-            .chain(js.iter().copied().filter(|b| b.comes_after_views()))
-            .chain(views.iter().copied().filter(|b| b.comes_after_views()))
-            .chain(over)
+        let bindings = js
+            .iter()
+            .filter(|b| !b.comes_after_views())
+            .chain(views.iter().filter(|b| !b.comes_after_views()))
+            .chain(js.iter().filter(|b| b.comes_after_views()))
+            .chain(views.iter().filter(|b| b.comes_after_views()))
+            .copied()
+            .chain(overlay)
             .collect();
         Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }

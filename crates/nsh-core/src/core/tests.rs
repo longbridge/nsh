@@ -40767,7 +40767,7 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
 }
 
 #[test]
-fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() {
+fn a_press_ends_the_tooltips_grace_period_and_the_focus_starts_none() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
@@ -40787,14 +40787,6 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
         c.run_component_tasks();
         c.commit();
     };
-    let escape = |c: &mut Core<FakeEngine>| {
-        c.component_event(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            &EventPayload::Value(PayloadValue::Number(overlay::ESCAPE_BINDING as f64)),
-        );
-        c.commit();
-    };
     // Shown on the first tool, then at once on the second.
     c.component_event(2, EventKind::MouseEnter, &mouse);
     wait(&mut c, 500);
@@ -40811,20 +40803,6 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
     c.component_event(2, EventKind::MouseEnter, &mouse);
     c.commit();
     assert!(!tooltip_shown(&c, 2), "a press ends the grace period");
-    wait(&mut c, 500);
-    assert!(tooltip_shown(&c, 2));
-    // Escape the same: shown at once on the second, Escape hides it, and
-    // the first waits again.
-    c.component_event(2, EventKind::MouseLeave, &mouse);
-    c.component_event(8, EventKind::MouseEnter, &mouse);
-    c.commit();
-    assert!(tooltip_shown(&c, 8));
-    escape(&mut c);
-    assert!(!tooltip_shown(&c, 8), "Escape hides it");
-    c.component_event(8, EventKind::MouseLeave, &mouse);
-    c.component_event(2, EventKind::MouseEnter, &mouse);
-    c.commit();
-    assert!(!tooltip_shown(&c, 2), "Escape ends the grace period");
     wait(&mut c, 500);
     assert!(tooltip_shown(&c, 2));
     c.component_event(2, EventKind::MouseLeave, &mouse);
@@ -40931,7 +40909,7 @@ fn fire_binding(c: &mut Core<FakeEngine>, id: u32) -> bool {
 }
 
 #[test]
-fn a_tooltip_leaves_escape_to_the_focused_fields_binding_and_hides_as_it_fires() {
+fn a_tooltip_binds_no_key_and_leaves_escape_as_it_is_without_one() {
     use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
@@ -40939,92 +40917,87 @@ fn a_tooltip_leaves_escape_to_the_focused_fields_binding_and_hides_as_it_fires()
     // took the place of the one that opened the search, under the pointer.
     let mut c = escape_tooltip_core();
     let mut mounted = None;
-    apply(&mut c, vec![app_escape(true)]);
     c.set_input_modality(InputModality::Pointer);
     c.set_states(8, FOCUSED);
     commit_keymap(&mut c, &mut mounted);
-    assert_eq!(escape_match(&mounted, true, false), KeyMatch::Fire(1));
+    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
+    // The pointer's tooltip binds nothing: an Escape nothing takes goes on
+    // to the platform as without it.
     rest_pointer(&mut c, &clock, 2, &mut mounted);
     assert!(tooltip_shown(&c, 2));
-    assert_eq!(
-        escape_match(&mounted, true, false),
-        KeyMatch::Fire(1),
-        "the field's Escape is not the tooltip's"
-    );
+    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
+    assert_eq!(escape_match(&mounted, true, false), KeyMatch::None);
+    // The field's Escape is the field's on the first press, and the
+    // tooltip stays: it follows the pointer only.
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(escape_match(&mounted, true, false), KeyMatch::Fire(1));
     assert!(!fire_binding(&mut c, 1), "JS's binding goes on to JS");
     commit_keymap(&mut c, &mut mounted);
-    assert!(!tooltip_shown(&c, 2), "the first Escape hides the tooltip");
+    assert!(tooltip_shown(&c, 2), "Escape is not the tooltip's");
 }
 
 #[test]
-fn a_tooltip_on_a_view_a_click_focused_leaves_escape_to_the_app() {
+fn a_tooltip_on_a_view_a_click_focused_binds_no_key() {
     use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = escape_tooltip_core();
     let mut mounted = None;
-    apply(&mut c, vec![app_escape(true)]);
     // A click focused the button; its tooltip is the resting pointer's.
     c.set_input_modality(InputModality::Pointer);
     c.set_states(2, FOCUSED);
     commit_keymap(&mut c, &mut mounted);
     rest_pointer(&mut c, &clock, 2, &mut mounted);
     assert!(tooltip_shown(&c, 2));
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::None);
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
     assert_eq!(escape_match(&mounted, false, true), KeyMatch::Fire(1));
     assert!(!fire_binding(&mut c, 1));
     commit_keymap(&mut c, &mut mounted);
-    assert!(!tooltip_shown(&c, 2));
+    assert!(tooltip_shown(&c, 2));
 }
 
 #[test]
-fn a_tooltip_the_keyboard_focus_shows_leaves_escape_to_the_app_too() {
+fn a_tooltip_the_keyboard_focus_shows_binds_no_key() {
     use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = escape_tooltip_core();
     let mut mounted = None;
-    apply(&mut c, vec![app_escape(true)]);
     commit_keymap(&mut c, &mut mounted);
-    // Tab brings the focus to the button: its tooltip shows at once.
+    // Tab brings the focus to the button: its tooltip shows at once, until
+    // the focus leaves.
     c.set_input_modality(InputModality::Keyboard);
     c.set_states(2, FOCUSED);
     commit_keymap(&mut c, &mut mounted);
     assert!(tooltip_shown(&c, 2));
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::None);
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
     assert_eq!(escape_match(&mounted, false, true), KeyMatch::Fire(1));
     assert!(!fire_binding(&mut c, 1));
     commit_keymap(&mut c, &mut mounted);
-    assert!(!tooltip_shown(&c, 2));
-    // Without the app's Escape, the tooltip's own binding hides it.
-    apply(&mut c, vec![app_escape(false)]);
+    assert!(tooltip_shown(&c, 2), "Escape is not the tooltip's");
     c.set_states(2, 0);
     c.set_states(8, FOCUSED);
     commit_keymap(&mut c, &mut mounted);
-    c.set_states(8, 0);
-    c.set_states(2, FOCUSED);
-    commit_keymap(&mut c, &mut mounted);
-    assert!(tooltip_shown(&c, 2));
-    assert_eq!(
-        escape_match(&mounted, false, true),
-        KeyMatch::Fire(overlay::ESCAPE_BINDING)
-    );
-    assert!(fire_binding(&mut c, overlay::ESCAPE_BINDING));
-    commit_keymap(&mut c, &mut mounted);
-    assert!(!tooltip_shown(&c, 2));
+    assert!(!tooltip_shown(&c, 2), "the focus leaving hides it");
 }
 
 #[test]
-fn escape_closes_a_popup_and_hides_a_tooltip_in_one_press() {
+fn escape_closes_a_popup_on_the_first_press_with_a_tooltip_up() {
     use crate::keymap::KeyMatch;
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
     let mut c = escape_tooltip_core();
     let mut mounted = None;
-    // A popup listening to `onCancel` at the field, and the app's Escape.
+    // A popup listening to `onCancel` at the field.
     add(&mut c, 20, Tag::Overlay, 8, &[]);
     apply(
         &mut c,
         vec![
-            app_escape(true),
             overlay_prop(
                 20,
                 crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(8)),
@@ -41043,75 +41016,14 @@ fn escape_closes_a_popup_and_hides_a_tooltip_in_one_press() {
     );
     rest_pointer(&mut c, &clock, 2, &mut mounted);
     assert!(tooltip_shown(&c, 2));
-    // The tooltip changes nothing: Escape is still the popup's.
-    assert_eq!(
-        escape_match(&mounted, false, false),
-        KeyMatch::Fire(overlay::ESCAPE_BINDING)
-    );
     js_events(&mut c);
     assert!(fire_binding(&mut c, overlay::ESCAPE_BINDING));
     commit_keymap(&mut c, &mut mounted);
     let events = js_events(&mut c);
     assert!(
         events.contains(&(20, EventKind::Cancel, EventPayload::None)),
-        "the first Escape closes the popup: {events:?}"
+        "the first Escape is the popup's: {events:?}"
     );
-    assert!(!tooltip_shown(&c, 2), "and hides the tooltip");
-}
-
-#[test]
-fn escape_nothing_else_takes_only_hides_a_tooltip() {
-    use crate::{
-        KeyCapture,
-        keymap::{KeyMatch, Keystroke},
-        platform::InputModality,
-        tailwind::state::FOCUSED,
-    };
-    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
-    let _clock = clock.enter();
-    let mut c = escape_tooltip_core();
-    let mut mounted = None;
-    c.set_input_modality(InputModality::Pointer);
-    c.set_states(8, FOCUSED);
-    commit_keymap(&mut c, &mut mounted);
-    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
-    rest_pointer(&mut c, &clock, 2, &mut mounted);
-    assert!(tooltip_shown(&c, 2));
-    // Taken, so the platform does not alert for an Escape nobody wants.
-    assert_eq!(
-        escape_match(&mounted, false, false),
-        KeyMatch::Fire(overlay::ESCAPE_BINDING)
-    );
-    // A text input keeps its Escape: the tooltip's binding passes it on.
-    assert_eq!(
-        escape_match(&mounted, true, false),
-        KeyMatch::Notify(overlay::ESCAPE_BINDING)
-    );
-    // So does a focused view capturing Escape.
-    let escape = Keystroke::parse_with("escape", false).unwrap();
-    apply(
-        &mut c,
-        vec![Op::SetProp {
-            id: 8,
-            prop: Prop::KeyCapture(KeyCapture::keys([escape])),
-        }],
-    );
-    commit_keymap(&mut c, &mut mounted);
-    assert_eq!(
-        escape_match(&mounted, false, false),
-        KeyMatch::Notify(overlay::ESCAPE_BINDING)
-    );
-    js_events(&mut c);
-    assert!(fire_binding(&mut c, overlay::ESCAPE_BINDING));
-    commit_keymap(&mut c, &mut mounted);
-    assert!(!tooltip_shown(&c, 2));
-    let events = js_events(&mut c);
-    assert!(
-        !events.iter().any(|(_, kind, _)| *kind == EventKind::Cancel),
-        "{events:?}"
-    );
-    // Hidden, the tooltip binds Escape no more.
-    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
 }
 
 #[test]

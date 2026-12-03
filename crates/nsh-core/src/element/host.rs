@@ -1457,9 +1457,8 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it without taking
-    /// the key from the app's bindings, a text input or an overlay's
-    /// `onCancel`, which get it as without the hint. It is placed
+    /// every idiom, until the focus leaves. It binds no key: Escape does
+    /// with it shown what it does without it. It is placed
     /// against the anchor and should not take the pointer
     /// ([`Interactive::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.
@@ -1486,9 +1485,9 @@ impl Overlay {
         )
     }
 
-    /// The pointer left or pressed a hint's anchor, the focus left it,
-    /// Escape was pressed or the hint left the view, after it asked to
-    /// show: it asks to hide, with why.
+    /// The pointer left or pressed a hint's anchor, the focus left it or
+    /// the hint left the view, after it asked to show: it asks to hide,
+    /// with why.
     pub fn on_hint_hide<M>(self, listener: impl IntoListener<HintReason, M>) -> Self {
         self.listen(
             EventKind::Dismiss,

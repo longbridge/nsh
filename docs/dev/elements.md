@@ -818,12 +818,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   including after Escape; the restored focus keeps its ring. The next user action resumes normal
   hint handling, so fresh hover or keyboard navigation can show one again. The hint shows once the keyboard moves the focus to the anchor (a move inside the
   anchor decides nothing again). Before any input the focus counts as the keyboard's (an `autoFocus`), as it
-  does for `focus-visible:`. Hints take no key, as the desktops' tooltips do: Escape hides every shown hint and still
-  does what it does without one. The focused view's and the app's bindings, a text input, a view capturing Escape
-  (`captureKeys`) and an overlay's `onCancel` get it as before, all in the same press; only an Escape nothing else
-  would take is taken to hide the hints, so the platform does not alert for it. A hint Escape or a press hid shows for
-  the focus again only once the keyboard brings the focus back. The overlay hears what the pointer and the focus ask
-  for (`Show`, `Dismiss`: `on_hint_show` / `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `Escape`, `View`), and `OverlayConfig::open`
+  does for `focus-visible:`. A hint binds no key, as the desktops' tooltips take none: Escape does with
+  one shown what it does without it. A hint a press hid shows for the focus again only once the keyboard brings the
+  focus back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
   `open` says so. The overlay should not take the pointer (`pointerEvents: "none"`).
