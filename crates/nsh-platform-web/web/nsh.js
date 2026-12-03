@@ -898,6 +898,18 @@ function runPoint(run, offset) {
 
 /** The character standing for an attachment in a text's content. */
 const ATTACHMENT = String.fromCharCode(0xfffc);
+/** How much the browser's measures of `area` are scaled on screen, across
+ * and down: a transform around it (a scaled player, a zoomed scroll view)
+ * scales them, and dividing by these gives the area's own points. */
+function areaScale(area) {
+  const box = area.getBoundingClientRect();
+  return [area.offsetWidth ? box.width / area.offsetWidth : 1, area.offsetHeight ? box.height / area.offsetHeight : 1];
+}
+
+/** The gap (points) between two single-text rows of a selection from
+ * which a copy puts a blank line between them (`nsh-core`'s
+ * `selection::BLOCK_BREAK`): two paragraphs, two messages. */
+const BLOCK_BREAK = 8;
 
 /**
  * The copy texts (`copyText`) of a text's attachments that a copy puts
@@ -10071,9 +10083,10 @@ class Player {
    * selectable view, texts on one row (their boxes overlap vertically: a
    * table's cells) are joined by a tab instead, a text that continues the
    * one before it (`continuesText`: a wrapped line's later part) by
-   * nothing, attachments (which the runs do not hold) give their copy texts
+   * nothing, two single-text rows at least `BLOCK_BREAK` apart by a blank
+   * line, attachments (which the runs do not hold) give their copy texts
    * (`copyText`) where the layout put them among the runs, and hidden runs
-   * are left out, as the native platforms copy. */
+   * are left out, as the native platforms copy (`SelectionModel::text`). */
   copyText(e) {
     if (e.target.closest?.(".nsh-field")) return;
     const out = this.selectedText();
@@ -10106,6 +10119,8 @@ class Player {
     // run of its line is copied only when the selection goes on past it.
     const reached = [];
     const covered = new Map();
+    // The copy's rows, each its cells and whether a block gap lies above it.
+    const rows = [];
     for (const run of (only ?? this.root).querySelectorAll(".nsh-run")) {
       // Text that cannot be selected is not copied, as by the browser.
       if (!range.intersectsNode(run) || !this.selectableText(run)) continue;
@@ -10126,16 +10141,22 @@ class Player {
       const area = this.areaOf(run.parentNode);
       if (last !== run.parentNode) {
         const box = area ? run.parentNode.getBoundingClientRect() : null;
-        if (last && area && area === lastArea && run.parentNode._props?.continuesText) {
-          out = out.replace(/\n$/, "");
-        } else if (last && area && area === lastArea && box.top < lastBox.bottom && lastBox.top < box.bottom) {
-          out = out.replace(/\n$/, "") + "\t";
-        } else if (last && !out.endsWith("\n")) out += "\n";
+        const row = rows.at(-1);
+        const inArea = last && area && area === lastArea;
+        if (inArea && run.parentNode._props?.continuesText) {
+          row.cells.push(row.cells.pop().replace(/\n$/, ""));
+        } else if (inArea && box.top < lastBox.bottom && lastBox.top < box.bottom) {
+          row.cells.push(row.cells.pop().replace(/\n$/, ""), "");
+        } else {
+          const gap = inArea && (box.top - lastBox.bottom) / areaScale(area)[1] >= BLOCK_BREAK;
+          rows.push({ gap, cells: [""] });
+        }
         last = run.parentNode;
         lastArea = area;
         lastBox = box;
       }
-      out += s;
+      const cells = rows.at(-1).cells;
+      cells[cells.length - 1] += s;
     };
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
@@ -10154,6 +10175,13 @@ class Player {
       if (from < to && to === text.length && run._after) write(run, run._after);
     }
     if (!found) return null;
+    rows.forEach((row, n) => {
+      if (n > 0) {
+        if (!out.endsWith("\n")) out += "\n";
+        if (row.gap && row.cells.length === 1 && rows[n - 1].cells.length === 1) out += "\n";
+      }
+      out += row.cells.join("\t");
+    });
     return given ? out : out.replace(/\s+$/, "");
   }
 
@@ -10208,11 +10236,8 @@ class Player {
       }
     }
     if (left > right) return null;
-    // In the area's own points: a transform around it (a scaled player,
-    // a zoomed scroll view) scales what the browser measures on screen.
     const box = area.getBoundingClientRect();
-    const sx = area.offsetWidth ? box.width / area.offsetWidth : 1;
-    const sy = area.offsetHeight ? box.height / area.offsetHeight : 1;
+    const [sx, sy] = areaScale(area);
     return [(left - box.left) / sx, (top - box.top) / sy, (right - left) / sx, (bottom - top) / sy];
   }
 
