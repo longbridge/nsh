@@ -1445,6 +1445,20 @@ pub struct Core<M: TextEngine> {
     /// with where it is in the scroll view's content and how far the
     /// transforms around it may move it (`cull.rs`).
     cull_scratch: Vec<(Key, f32, f32, f32, f32)>,
+    /// The walk of `queue_overlays_in`, kept for its buffer.
+    overlay_scratch: Vec<Key>,
+    /// Raised by whatever may move a scroll view's content or change which
+    /// of its views are made other than [`Core::sync_culled`] itself: an
+    /// op, a layout, a frame set, a view made elsewhere. The columns
+    /// culling found are kept while it stays (`cull.rs`).
+    cull_epoch: u64,
+    /// [`Core::sync_culled`] is making views: those it makes it notes in
+    /// its columns itself.
+    cull_walking: bool,
+    /// The long columns culling found in the scroll views' content, by
+    /// parent, as of [`Core::cull_epoch`] `columns_epoch` (`cull.rs`).
+    columns: rustc_hash::FxHashMap<Key, cull::Column>,
+    columns_epoch: u64,
     /// How far the animation graph's values may go: how far an animated
     /// transform may move a view culling looks at
     /// (`animation/reach.rs`).
@@ -1909,6 +1923,11 @@ impl<M: TextEngine> Core<M> {
             cull_made: false,
             cells_framed: false,
             cull_scratch: Vec::new(),
+            overlay_scratch: Vec::new(),
+            cull_epoch: 0,
+            cull_walking: false,
+            columns: rustc_hash::FxHashMap::default(),
+            columns_epoch: 0,
             pace: pace::Pace::default(),
             list_motion: list_motion::ListMotion::default(),
             placeholders: Vec::new(),
@@ -2570,10 +2589,13 @@ impl<M: TextEngine> Core<M> {
             .filter(|&(key, id)| self.nodes.get(key as usize).is_some_and(|n| n.id == id))
             .map(|(key, _)| key);
         holders.extend(focus);
-        holders.extend(self.overlays.iter().copied().filter(|&key| {
+        // A shown overlay is in the view: not every hint of a document.
+        let at = holders.len();
+        holders.extend(self.overlay_state.near.iter().copied().filter(|&key| {
             self.overlay(key)
                 .is_some_and(|o| o.host.is_some() && o.config.hint.is_none())
         }));
+        holders[at..].sort_unstable();
         let mut kept: Vec<(Key, u32)> = Vec::new();
         for &holder in &holders {
             let mut key = holder;
@@ -2958,6 +2980,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op as is (also for the nodes components expand).
     fn apply_op(&mut self, op: Op) -> Result<(), ApplyError> {
+        self.cull_epoch += 1;
         if !self.runs.is_empty()
             && let Op::Evaluate { id, .. }
             | Op::Draw { id, .. }
@@ -3871,6 +3894,7 @@ impl<M: TextEngine> Core<M> {
         let relayout = self.needs_layout;
         if relayout {
             self.needs_layout = false;
+            self.cull_epoch += 1;
             let settling = std::mem::take(&mut self.resize_settling);
             let anchors = if settling || self.measure_cache.resizing.is_some() {
                 self.resize_anchors()
@@ -8793,6 +8817,9 @@ impl<M: TextEngine> Core<M> {
         }
         node.created = true;
         self.pace.made += 1;
+        if !self.cull_walking {
+            self.cull_epoch += 1;
+        }
         // The frame it was given while culled, its view's first.
         let culled_frame = std::mem::take(&mut node.culled)
             .then_some(node.frame)
@@ -8905,7 +8932,11 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
-        self.dirty_overlays();
+        // What the listeners are built from may be in it (a link a hint's
+        // anchor is in); they are built from the overlays in the view.
+        self.dirty_overlay_listeners();
+        // The overlays its view hosts now (in it, or in its spans).
+        self.queue_overlays_in(key, false);
         if !kind.is_container() {
             return;
         }
@@ -11579,6 +11610,7 @@ impl<M: TextEngine> Core<M> {
         if node.frame != frame {
             let resized = node.frame.size != frame.size;
             node.frame = frame;
+            self.cull_epoch += 1;
             self.note_resized(key, resized);
             // What views follow may have moved.
             self.follow_changed |= !self.followers.is_empty();
