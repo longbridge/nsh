@@ -4,7 +4,8 @@
 use std::ops::Range;
 
 use nsh_core::{
-    AttributedText, Points, ResolvedTextStyle, Size, TextEngine, TextLayout, geometry::point,
+    AttributedText, EllipsizeMode, Points, ResolvedTextStyle, Size, TextEngine, TextLayout,
+    geometry::point,
 };
 
 use crate::text::{WebLayout, WebTextEngine};
@@ -40,7 +41,7 @@ fn drawn_runs(layout: &TextLayout) -> Vec<(String, f32, f32, f32, Range<u32>)> {
         .runs
         .iter()
         .map(|run| {
-            let start = run.start.unwrap();
+            let start = run.start.unwrap_or(0);
             let font = &layout.styles[run.style as usize].font;
             let width = run.text.chars().count() as f32 * (8.0 + (font.len() % 3) as f32);
             (
@@ -62,7 +63,10 @@ fn runs(layout: &TextLayout) -> Vec<(f32, Range<u32>)> {
 }
 
 fn assert_hits_own_run(engine: &WebTextEngine, layout: &TextLayout) {
-    for (_, x, y, width, range) in drawn_runs(layout) {
+    for (text, x, y, width, range) in drawn_runs(layout) {
+        if text.contains('…') {
+            continue;
+        }
         let at = x + width / 2.0;
         let hit = engine.hit_test(layout, point(Points(at), Points(y + 1.0)));
         assert!(
@@ -185,6 +189,34 @@ fn a_number_after_rtl_text_keeps_its_paragraph_weak_type_on_the_next_line() {
     let number = run_at(&runs, "2026");
     let hebrew = run_at(&runs, "אב");
     assert!(hebrew.0 < number.0, "{runs:?}");
+    assert_hits_own_run(&engine, &layout);
+}
+
+#[test]
+fn an_override_spanning_into_a_clamped_line_keeps_its_direction() {
+    let mut text = AttributedText {
+        max_lines: 2,
+        ellipsize: EllipsizeMode::Tail,
+        ..AttributedText::default()
+    };
+    text.push("\u{202E}abc ", ResolvedTextStyle::default());
+    text.push(
+        "def ",
+        ResolvedTextStyle {
+            font_size: Points(20.0),
+            ..ResolvedTextStyle::default()
+        },
+    );
+    text.push("ghi jkl\u{202C}", ResolvedTextStyle::default());
+    let engine = WebTextEngine::default();
+    let prepared = engine.prepare(&text);
+    let size = engine.measure(&prepared, Some(Points(75.0)));
+    let layout = engine.layout(&prepared, size);
+    assert_eq!(engine.lines(&layout).len(), 2);
+    let runs = drawn_runs(&layout);
+    let def = run_at(&runs, "def");
+    let gh = run_at(&runs, "gh");
+    assert!(gh.0 < def.0, "{runs:?}");
     assert_hits_own_run(&engine, &layout);
 }
 

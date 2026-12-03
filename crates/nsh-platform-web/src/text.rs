@@ -508,7 +508,16 @@ impl Broken {
     fn bidi(&self, p: &Prepared) -> Rc<bidi::BidiLines> {
         let mut cache = self.bidi.borrow_mut();
         Rc::clone(cache.get_or_insert_with(|| {
-            Rc::new(bidi::BidiLines::new(self.atoms(p), p.rtl, &self.lines))
+            let clamped = (p.max_lines > 0
+                && self.lines.len() > p.max_lines as usize
+                && p.ellipsize != EllipsizeMode::Clip)
+                .then(|| p.max_lines as usize - 1);
+            Rc::new(bidi::BidiLines::new(
+                self.atoms(p),
+                p.rtl,
+                &self.lines,
+                clamped,
+            ))
         }))
     }
 }
@@ -1478,12 +1487,14 @@ impl TextEngine for WebTextEngine {
                 }
             }
             let slices = match &bidi {
-                Some(bidi) if bidi.needed() && !clamped => {
+                Some(bidi) if bidi.needed() => {
                     let (start, runs) = bidi.line(n).unwrap_or((0, &[]));
-                    bidi::visual_slices(&pieces, start, runs)
+                    if clamped {
+                        bidi::clamped_visual_slices(&pieces, start, runs, prepared.rtl)
+                    } else {
+                        bidi::visual_slices(&pieces, start, runs)
+                    }
                 }
-                // The clamped line's ellipsis belongs to no paragraph text.
-                Some(bidi) if bidi.needed() => bidi::line_visual_slices(&pieces, prepared.rtl),
                 _ => bidi::whole_pieces(&pieces, unicode_bidi::Level::ltr()),
             };
             let mut visual = Vec::with_capacity(slices.len());

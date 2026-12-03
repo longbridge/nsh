@@ -40,7 +40,12 @@ pub(super) struct VisualRun {
 impl BidiLines {
     /// Resolves the levels of `atoms`' paragraphs once for all of `lines`.
     /// A purely LTR text keeps its logical order without asking for bidi.
-    pub(super) fn new(atoms: &[Atom], rtl: bool, lines: &[LineBox]) -> Self {
+    pub(super) fn new(
+        atoms: &[Atom],
+        rtl: bool,
+        lines: &[LineBox],
+        clamped: Option<usize>,
+    ) -> Self {
         if !rtl
             && !atoms.iter().any(|atom| {
                 atom.text.chars().any(|c| {
@@ -81,9 +86,17 @@ impl BidiLines {
         let bidi = BidiInfo::new(&text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
         let lines = lines
             .iter()
-            .map(|line| {
+            .enumerate()
+            .map(|(i, line)| {
+                // A clamped line holds the rest of its paragraph, cut after
+                // the layout knows how much of it the ellipsis leaves.
+                let end = if clamped == Some(i) {
+                    super::paragraph_end(atoms, line.end)
+                } else {
+                    line.end
+                };
                 // A line's trailing spaces do not take part in it.
-                let mut end = line.end;
+                let mut end = end;
                 while end > line.start && atoms[end - 1].kind == AtomKind::Space {
                     end -= 1;
                 }
@@ -289,36 +302,31 @@ pub(super) fn visual_slices(pieces: &[Part], start: usize, runs: &[VisualRun]) -
     out
 }
 
-/// The visual slices of one line on its own, for the clamped line whose
-/// ellipsis replaces the rest of its paragraph. Other lines take the
-/// paragraph-wide runs in [`BidiLines`].
-pub(super) fn line_visual_slices(pieces: &[Part], rtl: bool) -> Vec<VisualSlice> {
-    if pieces.is_empty() {
+/// The visual slices of a clamped line. Its shown text takes the paragraph's
+/// runs, cut at the retained characters; the synthetic ellipsis stands at the
+/// paragraph direction's visual end.
+pub(super) fn clamped_visual_slices(
+    pieces: &[Part],
+    start: usize,
+    runs: &[VisualRun],
+    rtl: bool,
+) -> Vec<VisualSlice> {
+    let Some((ellipsis, shown)) = pieces.split_last() else {
         return Vec::new();
-    }
-    let mut text = String::new();
-    for part in pieces {
-        if matches!(part.kind, AtomKind::Attachment(..)) {
-            text.push(super::OBJECT);
-        } else {
-            text.push_str(&part.text);
-        }
-    }
-    let bidi = BidiInfo::new(&text, Some(if rtl { Level::rtl() } else { Level::ltr() }));
-    let Some(paragraph) = bidi.paragraphs.first() else {
-        return whole_pieces(pieces, if rtl { Level::rtl() } else { Level::ltr() });
     };
-    let (levels, runs) = bidi.visual_runs(paragraph, 0..text.len());
-    let runs: Vec<VisualRun> = runs
-        .into_iter()
-        .filter_map(|run| {
-            levels
-                .get(run.start)
-                .copied()
-                .map(|level| VisualRun { bytes: run, level })
-        })
-        .collect();
-    visual_slices(pieces, 0, &runs)
+    debug_assert!(ellipsis.ellipsis);
+    let mut out = visual_slices(shown, start, runs);
+    let slice = VisualSlice {
+        piece: shown.len(),
+        bytes: 0..ellipsis.text.len(),
+        level: if rtl { Level::rtl() } else { Level::ltr() },
+    };
+    if rtl {
+        out.insert(0, slice);
+    } else {
+        out.push(slice);
+    }
+    out
 }
 
 pub(super) fn whole_pieces(pieces: &[Part], level: Level) -> Vec<VisualSlice> {
