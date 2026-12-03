@@ -190,7 +190,10 @@ impl<M: TextEngine> Core<M> {
 
     /// View `key` is released: forgotten.
     pub(super) fn shared_released(&mut self, key: Key) {
+        // A page released after the shared element it zoomed from (in the
+        // same commit) has no options left to send: its key is freed.
         self.shared.zooming.retain(|&k| k != key);
+        self.shared.zoom_changed.retain(|&k| k != key);
         if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
             && !self.shared.zooming.is_empty()
         {
@@ -490,8 +493,13 @@ impl<M: TextEngine> Core<M> {
     /// is placed (and mounted earlier in the batch).
     pub(super) fn send_zoom_sources(&mut self) {
         for k in std::mem::take(&mut self.shared.zoom_changed) {
+            // Only live pages are zooming: a key of a released one may be
+            // free.
+            if !self.shared.zooming.contains(&k) {
+                continue;
+            }
             let node = &self.nodes[k as usize];
-            if !node.created || !self.shared.zooming.contains(&k) {
+            if !node.created {
                 continue;
             }
             let id = node.id;
