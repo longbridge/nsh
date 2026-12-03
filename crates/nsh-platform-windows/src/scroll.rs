@@ -379,6 +379,13 @@ pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) 
     shared::drag_end(&Host::new(surface, view), vx, vy);
 }
 
+/// The scroll view left the tree: cancel any active drag, thumb, wheel, or
+/// zoom gesture without firing release actions or duplicating frame callbacks,
+/// clamping rubber-banded zoom and offset back to rest limits.
+pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    shared::cancel_input(&Host::new(surface, view));
+}
+
 /// True when [`draw_indicator`] may draw something for `state` (its
 /// indicator shows, or it is pulled down).
 pub(crate) fn indicates(state: &ViewState) -> bool {

@@ -1276,6 +1276,45 @@ pub fn detached(host: &impl ScrollHost) {
     });
 }
 
+/// Cancels an active input gesture (drag, thumb, wheel, or pinch) when its
+/// scroll view leaves the tree: returns to idle without firing release actions
+/// such as pull-to-refresh or starting a glide or zoom spring, and clamps any
+/// rubber-banded zoom or offset back within rest limits.
+///
+/// Unlike [`detached`], this leaves `live.ticking` untouched so an already
+/// registered frame callback is not duplicated if the view is re-inserted.
+pub fn cancel_input(host: &impl ScrollHost) {
+    set_phase(host, Phase::Idle);
+    let clamped = host.scroll(|s, size| {
+        let zoom = if s.zooms() {
+            limit_zoom(&s.behavior, s.zoom, false)
+        } else {
+            s.zoom
+        };
+        if zoom != s.zoom {
+            let center = Offset::new(size.width.0 / 2.0, size.height.0 / 2.0);
+            (Some((zoom, s.content_at(size, center), center)), None)
+        } else {
+            let pos = s.pos();
+            let rest = pos.clamp(s.range(size));
+            (None, (rest != pos).then_some(rest))
+        }
+    });
+    if let Some((Some((zoom, c, center)), _)) = clamped {
+        zoom_at(host, zoom, c, center);
+    } else if let Some((None, Some(rest))) = clamped {
+        moved_to(host, rest);
+    }
+    host.scroll_mut(|s, _| {
+        s.live.dismissing = false;
+        if !s.live.refreshing {
+            s.live.spin_start = None;
+            s.live.spin = Radians(0.0);
+        }
+    });
+    report(host);
+}
+
 fn tick(host: &impl ScrollHost, now: f64) -> bool {
     let Some((phase, pos, rate, (min, max))) =
         host.scroll(|s, size| (s.live.phase, s.pos(), rate(&s.behavior), s.range(size)))
@@ -3098,10 +3137,12 @@ mod tests {
         state: std::cell::RefCell<ScrollState>,
         clock: std::cell::Cell<f64>,
         redraws: std::cell::Cell<u32>,
+        ticks_started: std::cell::Cell<u32>,
         /// What it reported, in order: `zoom <scale>` and `scroll <x> <y>`.
         reports: std::cell::RefCell<Vec<String>>,
         /// The key moves it was told of, in order.
         key_moves: std::cell::RefCell<Vec<KeyMove>>,
+        events: std::cell::RefCell<Vec<EventKind>>,
     }
 
     impl TestHost {
@@ -3110,8 +3151,10 @@ mod tests {
                 state: std::cell::RefCell::new(state),
                 clock: std::cell::Cell::new(0.0),
                 redraws: std::cell::Cell::new(0),
+                ticks_started: std::cell::Cell::new(0),
                 reports: Default::default(),
                 key_moves: Default::default(),
+                events: Default::default(),
             }
         }
 
@@ -3134,7 +3177,9 @@ mod tests {
         fn listens(&self, _: EventKind) -> bool {
             true
         }
-        fn event(&self, _: EventKind, _: EventPayload) {}
+        fn event(&self, kind: EventKind, _: EventPayload) {
+            self.events.borrow_mut().push(kind);
+        }
         fn report(&self, offset: Point<Points>, _: u32) {
             let line = format!("scroll {} {}", offset.x.0, offset.y.0);
             self.reports.borrow_mut().push(line);
@@ -3154,7 +3199,9 @@ mod tests {
         fn attached(&self) -> bool {
             true
         }
-        fn start_ticking(&self) {}
+        fn start_ticking(&self) {
+            self.ticks_started.set(self.ticks_started.get() + 1);
+        }
     }
 
     #[test]
@@ -3542,5 +3589,35 @@ mod tests {
         frame(&host, 0.0);
         let reports = host.reports.borrow();
         assert_eq!(reports[reports.len() - 2..], ["zoom 1", "scroll 0 0"]);
+    }
+
+    #[test]
+    fn cancel_input_clamps_overzoom_and_overscroll_without_refresh_or_duplicate_ticker() {
+        let host = zooming((300.0, 500.0));
+        host.state.borrow_mut().behavior.max_zoom = 2.0;
+        host.state.borrow_mut().behavior.bounces_zoom = true;
+        pinch_begin(&host);
+        pinch(&host, 3.0, pt(150.0, 250.0));
+        assert!(host.state.borrow().zoom > 2.0);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        cancel_input(&host);
+        assert_eq!(host.state.borrow().zoom, 2.0);
+        assert!(matches!(host.state.borrow().live.phase, Phase::Idle));
+        assert!(host.state.borrow().live.ticking);
+        assert_eq!(host.ticks_started.get(), 1);
+
+        let pull = TestHost::new(scroll_state((300.0, 1000.0), false));
+        drag_begin(&pull);
+        drag_move(&pull, pt(0.0, 250.0));
+        assert!(pull.state.borrow().y.0 < 0.0);
+        assert_eq!(pull.ticks_started.get(), 1);
+
+        cancel_input(&pull);
+        assert_eq!(pull.state.borrow().y.0, 0.0);
+        assert!(matches!(pull.state.borrow().live.phase, Phase::Idle));
+        assert!(!pull.state.borrow().live.refreshing);
+        assert!(!pull.events.borrow().contains(&EventKind::Refresh));
+        assert_eq!(pull.ticks_started.get(), 1);
     }
 }
