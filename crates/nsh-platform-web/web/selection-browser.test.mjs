@@ -60,9 +60,11 @@ test('a drag beside a text\'s lines and a triple click select as on a page', { s
         const same = (got, node, offset, what) => {
           if (!got || got[0] !== node || got[1] !== offset) throw Error(what + ': ' + (got ? got[0].data + '@' + got[1] : got));
         };
-        // The browser's own hit beside a line: the text's element, before every run.
+        // The browser's own hit beside a line misses that line's end: older
+        // Chromium answers the text's element before every run, newer ones the
+        // end of another line's run.
         const hit = document.caretPositionFromPoint(box(1).right + 50, mid(1));
-        if (hit.offsetNode !== text || hit.offset !== 0) throw Error('the browser hit ' + hit.offsetNode.nodeName + '@' + hit.offset);
+        if (hit.offsetNode === runs[1].firstChild && hit.offset === 'pricing page.'.length) throw Error('the browser hit line 2 itself');
         const first = (i) => runs[i].firstChild;
         // Past a line's end: its end; left of it: its start.
         same(textCaretAt(text, box(1).right + 50, mid(1)), first(1), 'pricing page.'.length, 'past the end of line 2');
