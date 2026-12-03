@@ -1173,6 +1173,34 @@ pub(crate) fn rust_app_platform(platform: &str) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
+/// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
+/// target; not dev or build dependencies), by its key or the table it
+/// opens (`[dependencies.nsh-base]`). A renamed dependency (`package = …`)
+/// is not told.
+fn declares(dir: &Path, name: &str) -> bool {
+    let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let normal = |table: &str| {
+        table == "dependencies"
+            || table.ends_with(".dependencies")
+            || table.starts_with("dependencies.")
+            || table.contains(".dependencies.")
+    };
+    toml_tables(&manifest).any(|(table, line)| {
+        if !normal(table) {
+            return false;
+        }
+        if table.rsplit('.').next() == Some(name) && !table.ends_with("dependencies") {
+            return true;
+        }
+        line.split('=')
+            .next()
+            .and_then(|key| key.trim().split('.').next())
+            .is_some_and(|key| key.trim().trim_matches('"') == name)
+    })
+}
+
 /// The checkout of nsh the crate directory `path` is in: the nearest
 /// directory above it with `crates/nsh-core` (GPUI's crates are in
 /// `crates/gpui`, a level deeper).
@@ -1432,7 +1460,7 @@ pub(crate) fn of(
     };
     let retargeted = retargeted(&crates, &nsh)?;
     let root = if is_root(&entry) {
-        Some(root_config(dir, &config, &workspace)?)
+        Some(root_config(dir, &config, &workspace, target)?)
     } else {
         None
     };
@@ -1948,6 +1976,7 @@ fn root_config(
     dir: &Path,
     config: &serde_json::Value,
     workspace: &Path,
+    target: Option<nsh_core::platform::Os>,
 ) -> anyhow::Result<RootConfig> {
     let component = config
         .get("root")
@@ -2078,12 +2107,22 @@ fn root_config(
         Some(path)
     };
     let package = PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let app_info = app_info_json(dir, config, package)?;
+    let entry = dir.join("nsh.json");
+    let android_id = if target == Some(nsh_core::platform::Os::Android) {
+        crate::package::configured_id(
+            config.get("id").and_then(serde_json::Value::as_str),
+            target,
+            package.as_ref().and_then(|p| p.id.as_deref()),
+        )?
+    } else {
+        None
+    };
+    let app_info = app_info_json(dir, config, package, android_id.as_deref())?;
     Ok(RootConfig {
         component,
         theme,
         appearance,
-        app_id: crate::package::app_id(&dir.join("nsh.json")).ok(),
+        app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
         status_bar,
         url_schemes,
         links,
@@ -2107,12 +2146,13 @@ fn app_info_json(
     dir: &Path,
     config: &serde_json::Value,
     package: Option<PackageIdentity>,
+    android_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let info = match package {
         Some(identity) => {
             let entry = dir.join("nsh.json");
             let mut app = crate::package::read_config(&entry)?;
-            app.id = identity.id.or(app.id);
+            app.id = android_id.map(str::to_owned).or(identity.id).or(app.id);
             app.name = identity.name.or(app.name);
             app.version = identity.version.or(app.version);
             app.build = identity.build.or(app.build);
@@ -2128,7 +2168,7 @@ fn app_info_json(
         None => {
             let text = |key: &str| config.get(key).and_then(|v| v.as_str());
             serde_json::json!({
-                "id": text("id"),
+                "id": android_id.or_else(|| text("id")),
                 "name": text("name"),
                 "version": text("version"),
                 "build": config.get("build").and_then(|v| v.as_u64()),
@@ -3249,10 +3289,10 @@ codegen-units = 1
                 self.bin("rust-android"),
                 self.android_lib(true),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
                 self.nsh.dep(
                     "nsh-platform-android",
-                    &rust_app_platform("nsh-platform-android")
+                    &self.rust_platform_keys("nsh-platform-android")
                 ),
             ),
         )?;
@@ -3390,8 +3430,8 @@ codegen-units = 1
                 self.bin(dir),
                 self.nsh.dep(lib, ", default-features = false"),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
-                self.nsh.dep(platform, &rust_app_platform(platform)),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
+                self.nsh.dep(platform, &self.rust_platform_keys(platform)),
             ),
         )?;
         let lib = lib.replace('-', "_");
@@ -3435,6 +3475,41 @@ codegen-units = 1
             write_link_args(&ws.join(dir), &[])?;
         }
         Ok(())
+    }
+
+    /// Whether one of the app's own crates (`nsh.json` `"rust"` or
+    /// `"dependencies"`) depends on `name` ([`declares`]).
+    fn declares(&self, name: &str) -> bool {
+        self.crates
+            .iter()
+            .any(|c| c.link == Link::Listed && declares(&c.dir, name))
+    }
+
+    /// The keys of a Rust app's runner's dependency on the platform crate
+    /// `platform` (#3961): none of its features when the app's crates
+    /// depend on it themselves, so the features they turn on (their
+    /// defaults, or `default-features = false` and a few) are the
+    /// runner's; Cargo adds features, so naming any here would keep them
+    /// in every package. An app whose crates do not name it gets all but
+    /// `js` ([`rust_app_platform`]).
+    fn rust_platform_keys(&self, platform: &str) -> String {
+        if self.declares(platform) {
+            ", default-features = false".to_owned()
+        } else {
+            rust_app_platform(platform)
+        }
+    }
+
+    /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
+    /// its features when the app's crates depend on it (theirs are the
+    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
+    /// highlighting.
+    fn rust_base_keys(&self) -> String {
+        if self.declares("nsh-base") {
+            ", default-features = false".to_owned()
+        } else {
+            HIGHLIGHT.to_owned()
+        }
     }
 
     /// The Rust app's web runtime's library name ([`Self::web_lib`]).
@@ -6136,6 +6211,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "shell::Gallery", "appearance": "dark" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.component, "shell::Gallery");
@@ -6146,6 +6222,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "appearance": "system" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.appearance, None);
@@ -6155,7 +6232,7 @@ mod tests {
             r#"{ "root": 1 }"#,
         ] {
             assert!(
-                super::root_config(&dir, &config(bad), &ws).is_err(),
+                super::root_config(&dir, &config(bad), &ws, None).is_err(),
                 "{bad}"
             );
         }
@@ -6164,6 +6241,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "appearance": "dim" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.appearance, None);
@@ -6171,6 +6249,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "statusBar": { "foreground": "light" } }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -6184,7 +6263,7 @@ mod tests {
         ] {
             let json = format!(r#"{{ "root": "App", "statusBar": {bad} }}"#);
             assert!(
-                super::root_config(&dir, &config(&json), &ws).is_ok(),
+                super::root_config(&dir, &config(&json), &ws, None).is_ok(),
                 "{bad}"
             );
         }
@@ -6240,7 +6319,7 @@ mod tests {
         let read = |json: &str, package| {
             std::fs::write(dir.join("nsh.json"), json).unwrap();
             let config = serde_json::from_str(json).unwrap();
-            let info = super::app_info_json(&dir, &config, package).unwrap();
+            let info = super::app_info_json(&dir, &config, package, None).unwrap();
             serde_json::from_str::<serde_json::Value>(&info).unwrap()
         };
         let json = r#"{ "root": "App", "id": "com.example.orders", "name": "Orders", "version": "2.1.0" }"#;
@@ -6276,12 +6355,32 @@ mod tests {
     }
 
     #[test]
+    fn an_android_rust_root_uses_the_platform_identity() {
+        use nsh_core::platform::Os;
+        let dir = std::env::temp_dir().join(format!("nsh-rust-android-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = r#"{ "root": "App", "id": "com.acme.notes-app.2x" }"#;
+        std::fs::write(dir.join("nsh.json"), config).unwrap();
+        let config = serde_json::from_str(config).unwrap();
+        for (target, id) in [
+            (Os::Android, "com.acme.notes_app.a2x"),
+            (Os::Ios, "com.acme.notes-app.2x"),
+        ] {
+            let root = super::root_config(&dir, &config, &dir, Some(target)).unwrap();
+            assert_eq!(root.app_id.as_deref(), Some(id));
+            let info: serde_json::Value = serde_json::from_str(&root.app_info).unwrap();
+            assert_eq!(info["id"], id);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_rust_app_declares_its_capabilities() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-caps-{}", std::process::id()));
         let ws = dir.join(".nsh/rust");
         std::fs::create_dir_all(&ws).unwrap();
         let config = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
-        let root = super::root_config(&dir, &config(r#"{ "root": "App" }"#), &ws).unwrap();
+        let root = super::root_config(&dir, &config(r#"{ "root": "App" }"#), &ws, None).unwrap();
         assert_eq!(root.capabilities, None);
         // What this NSH does not know is not granted; the rest is kept.
         let root = super::root_config(
@@ -6290,6 +6389,7 @@ mod tests {
                 r#"{ "root": "App", "capabilities": { "openUrl": { "schemes": ["https"] }, "bluetooth": true } }"#,
             ),
             &ws,
+            None,
         )
         .unwrap();
         let json = root.capabilities.clone().unwrap();
@@ -6309,11 +6409,43 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "capabilities": 1 }"#),
             &ws,
+            None,
         )
         .unwrap();
         let read = nsh_core::access::Capabilities::from_json(&config(&root.capabilities.unwrap()))
             .unwrap();
         assert_eq!(read, nsh_core::access::Capabilities::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-features-{}", std::process::id()));
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"app-native\"\n\n[dependencies]\n\
+             nsh-base = { version = \"0.8\", default-features = false }\n\n\
+             [target.'cfg(target_os = \"android\")'.dependencies]\n\
+             nsh-platform-android = { version = \"0.8\", default-features = false, features = [\"svg\"] }\n\n\
+             [dev-dependencies]\nnsh-platform-linux = \"0.8\"\n",
+        )
+        .unwrap();
+        assert!(super::declares(&native, "nsh-base"));
+        assert!(super::declares(&native, "nsh-platform-android"));
+        // Dev dependencies are not in a package.
+        assert!(!super::declares(&native, "nsh-platform-linux"));
+        let app = app(&dir, &[("app-native", native.clone())], None);
+        // Cargo adds features: the runner names none of its own (#3961).
+        let android = app.rust_platform_keys("nsh-platform-android");
+        assert_eq!(android, ", default-features = false");
+        assert_eq!(app.rust_base_keys(), ", default-features = false");
+        // A platform crate the app does not name keeps all but `js`.
+        assert_eq!(
+            app.rust_platform_keys("nsh-platform-linux"),
+            super::rust_app_platform("nsh-platform-linux")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

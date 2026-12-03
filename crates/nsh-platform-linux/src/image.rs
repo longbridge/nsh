@@ -290,9 +290,26 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     Ok(Picture::still(texture(image.into_rgba8())))
 }
 
-/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)),
-/// taken as it is: no decode, at its own size.
-fn from_rgba((w, h, rgba): (u32, u32, &[u8])) -> Result<Picture, String> {
+/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)):
+/// no decode, at its own size, or shrunk to `target` like a decoded image
+/// when shown smaller.
+fn from_rgba((w, h, rgba): (u32, u32, &[u8]), target: &Target) -> Result<Picture, String> {
+    let longest = target.longest;
+    if 0 < longest && longest < w.max(h) {
+        let image = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, rgba)
+            .ok_or("RGBA of the wrong size")?;
+        let scale = longest as f64 / w.max(h) as f64;
+        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        let picture = Picture::still(texture(image::imageops::thumbnail(
+            &image,
+            side(w),
+            side(h),
+        )));
+        return Ok(Picture {
+            natural: Natural::Pixels(w, h),
+            ..picture
+        });
+    }
     let rgba = image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or("RGBA of the wrong size")?;
     Ok(Picture::still(texture(rgba)))
 }
@@ -304,7 +321,7 @@ fn images() -> &'static Images<Picture> {
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
                 let picture = match bytes.rgba() {
-                    Some(rgba) => from_rgba(rgba)?,
+                    Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
                 let cost = picture.cost();
@@ -1378,10 +1395,31 @@ mod tests {
 
     #[test]
     fn takes_rgba_buffers_as_they_are() {
-        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128])).unwrap();
+        let target = Target {
+            natural: Some(Natural::Pixels(2, 1)),
+            longest: 2,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]), &target).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 1));
         // Downloaded as premultiplied BGRA.
         assert_eq!(pixels(&picture.texture), [0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn shrinks_rgba_buffers_shown_smaller() {
+        let rgba = vec![255u8; 400 * 200 * 4];
+        let target = Target {
+            natural: Some(Natural::Pixels(400, 200)),
+            longest: 100,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((400, 200, &rgba), &target).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(400, 200));
+        assert_eq!(
+            (picture.texture.width(), picture.texture.height()),
+            (100, 50)
+        );
     }
 
     #[test]

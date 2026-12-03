@@ -85,7 +85,7 @@ fn resolve_target_dir(mut metadata: Command) -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
+    use std::{env, path::PathBuf};
 
     use super::{command, metadata, resolve_target_dir, unlocked};
     use crate::android::root;
@@ -118,7 +118,7 @@ mod tests {
         let mut cmd = metadata(&root());
         cmd.env("CARGO_TARGET_DIR", &dir)
             .env_remove("CARGO_BUILD_TARGET_DIR");
-        assert_eq!(resolve_target_dir(cmd).unwrap(), dir);
+        assert_eq!(resolve_target_dir(cmd).unwrap(), resolved(dir));
     }
 
     #[test]
@@ -132,6 +132,20 @@ mod tests {
                 "build.target-dir={}",
                 serde_json::Value::from(dir.to_str().unwrap())
             ));
-        assert_eq!(resolve_target_dir(cmd).unwrap(), dir);
+        assert_eq!(resolve_target_dir(cmd).unwrap(), resolved(dir));
+    }
+
+    /// The target directory Cargo resolves when `dir` is asked for: `dir`,
+    /// except with huacnlee/cargo, which ignores the setting and always
+    /// keeps the checkout's `target/` (what it reports with none).
+    fn resolved(dir: PathBuf) -> PathBuf {
+        let version = unlocked("-V").output().unwrap();
+        if !String::from_utf8_lossy(&version.stdout).contains("huacnlee/cargo") {
+            return dir;
+        }
+        let mut cmd = metadata(&root());
+        cmd.env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR");
+        resolve_target_dir(cmd).unwrap()
     }
 }

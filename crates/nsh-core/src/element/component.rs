@@ -577,8 +577,9 @@ pub(crate) trait AnyInstance {
     fn failure_owner(&self) -> super::Owner;
     /// Made by JS (where no owner is): its view will be made under
     /// `parent`, the owner of the nearest component above it in the tree,
-    /// so it sees that one's context.
-    fn adopt(&mut self, parent: super::Owner);
+    /// so it sees that one's context, and goes with `keeper`, that
+    /// component's view.
+    fn adopt(&mut self, parent: super::Owner, keeper: super::Owner);
     /// It is the component of `host`, made where `parent` owns.
     fn place(&mut self, host: crate::NodeId, parent: super::Owner);
 }

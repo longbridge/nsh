@@ -1075,11 +1075,18 @@ impl StyleRefinement {
             }
             self.entries.push((v.within(variant), d));
         }
-        // Bound parts apply in the variant too.
+        // Bound parts apply in the variant too. They run into whatever
+        // refinement resolves them, so the variant's group goes by name:
+        // its index is only valid in `self.names`.
+        let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
             self.bound.push(Rc::new(move |s| {
                 let mut inner = StyleRefinement::default();
                 part(&mut inner);
+                let mut variant = variant;
+                if let Some(name) = group {
+                    variant.group = s.name(name);
+                }
                 s.extend_as(variant, inner);
             }));
         }
@@ -5301,6 +5308,20 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// A bound value in a named group variant nested in another variant
+    /// keeps its group: its part runs into a fresh refinement, whose
+    /// group names start empty.
+    #[test]
+    fn bound_values_keep_their_named_group_when_nested() {
+        let opacity = 0.5_f32;
+        let mut hovered = s();
+        hovered.extend_as(
+            Variant::HOVER,
+            s().group_active_named("card", |s| s.opacity(move || opacity)),
+        );
+        same(hovered.resolved(), "hover:group-active/card:opacity-50");
     }
 
     /// Styles that differ only in a value, as the widths of a list's rows

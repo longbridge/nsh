@@ -12,7 +12,7 @@ demo: counter
 
 `nsh package --target web` 把应用发布成可放在任何 Web 服务器或 CDN 上的静态站点（[发布应用](#发布应用)），`nsh run --target web` 在你编辑时把它运行在浏览器里（[在浏览器里开发](#在浏览器里开发)）。本站每一个实时演示都使用这个 Web 后端。
 
-发布的 TSX 应用使用浏览器的 JavaScript 引擎。打包时为每个应用链接一个专属运行时，只包含应用导入的 `nsh/base` 组件和标准模块：只用基础组件的应用下载约 1.1 MB。语法高亮数据在首次高亮代码时加载。
+发布的 TSX 应用使用浏览器的 JavaScript 引擎。打包时为每个应用链接一个专属运行时，只包含应用导入的 `nsh/base` 组件和标准模块：只用基础组件的应用下载约 1.2 MB 代码（Brotli 压缩后）。语法高亮数据在首次高亮代码时加载。
 
 ## 各部分在哪里运行
 
@@ -157,7 +157,7 @@ nsh package App.tsx --target web --run
 |---|---|
 | `index.html` | 应用的页面：以应用名作为标题，带图标、按 `appearance` 设定的颜色、加载指示，以及应用无法加载或启动时的提示 |
 | `manifest.webmanifest` | 浏览器安装应用时使用的名称、id、图标和颜色 |
-| `nsh.<digest>.js` | DOM 运行时，已压缩（79 KB，brotli 后 22.5 KB） |
+| `nsh.<digest>.js` | DOM 运行时，已压缩（226 KB，brotli 后 62 KB） |
 | `nsh.<digest>.wasm` | Rust 引擎、布局和组件，以及 Rust 应用自己的 crate。TSX 应用使用浏览器 JS；打包时只链接应用首屏导入的组件和标准模块。 |
 | `nsh-<name>.<digest>.wasm` | 应用在首屏之外用到的组件、标准模块和着色器：首屏显示后在后台下载 |
 | `<file>.br`、`<file>.gz` | 每个文件预先压缩的副本，供能直接发送预压缩文件的托管服务使用 |
@@ -199,8 +199,8 @@ polyfill，现代浏览器因此不必多下载任何内容。
 
 | 应用 | 用到的功能 | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
-| `examples/counter` | 基础组件 | 3.96 MB | 1.32 MB | 0.97 MB |
-| `examples/gallery` | 全部组件、`zlib` 和着色器 | 4.13 MB | 1.36 MB | 1.01 MB |
+| `examples/counter` | 基础组件 | 4.45 MB | 1.53 MB | 1.13 MB |
+| `examples/gallery` | 全部组件、`zlib` 和着色器 | 6.03 MB | 1.93 MB | 1.41 MB |
 
 #### 多个应用共用一个运行时
 
@@ -288,7 +288,7 @@ cargo xtask web --out target/play     # 输出到其他目录
 
 | 文件 | 内容 |
 |---|---|
-| `gallery/nsh.<digest>.wasm` | gallery 的运行时，由 `nsh package` 为它链接（它用到全部组件和 `zlib`：约 11.8 MB，gzip 后 3.6 MB） |
+| `gallery/nsh.<digest>.wasm` | gallery 的运行时，由 `nsh package` 为它链接，包含首屏用到的部分（约 6.0 MB，gzip 后 1.9 MB）；其他页面的组件、`zlib` 和着色器是它旁边的副模块 |
 | `gallery/nsh-syntaxes.<digest>.bin` | 运行时高亮代码用的语法定义，演示第一次显示某种语言的代码时下载 |
 | `nsh-playground.wasm` | 同上，另含 NSH 的 TSX 编译器，供[在线试用](#在线试用)使用（约 8 MB，gzip 后 2.4 MB） |
 | `gallery/nsh.<digest>.js` | DOM 运行时（已压缩）：加载 wasm，应用批次，把输入转成事件 |
