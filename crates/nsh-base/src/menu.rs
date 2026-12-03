@@ -3239,7 +3239,7 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
     let items = menu.as_ref().map(|m| m.items.clone());
     let sheet = menu.filter(|m| m.sheet);
     let (made, seen) = (rows.clone(), rows);
-    virtual_list(
+    nsh_core::element::list(
         move || count.get() as usize,
         move |at: Position| {
             let cell = made.next_cell.get() + 1;

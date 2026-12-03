@@ -628,7 +628,7 @@ fn props(input: DeriveInput) -> syn::Result<TokenStream2> {
                     }
                 }),
                 (Kind::Items, _) => Some(quote! {
-                    $($vis)* fn #ident(self, list: #ui::VirtualList) -> Self {
+                    $($vis)* fn #ident(self, list: #ui::List) -> Self {
                         Self(self.0.items(list))
                     }
                 }),
