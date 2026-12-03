@@ -23647,6 +23647,76 @@ mod components {
         );
     }
 
+    #[test]
+    fn a_link_hint_shows_at_the_same_place_each_time() {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            idiom: crate::platform::Idiom::Desktop,
+            ..crate::element::Environment::default()
+        });
+        c.mount_root(&crate::element::Root::new::<HintedLink>(|| ()));
+        let mut paragraph = None;
+        for _ in 0..2 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Text { text, .. } = item
+                        && text.text.starts_with("Read")
+                    {
+                        paragraph = Some(text.clone());
+                    }
+                }
+            }
+        }
+        let link = paragraph.expect("the paragraph").links[0];
+        let mouse = |x: f32, y: f32| {
+            EventPayload::Mouse(crate::MouseEvent::new(
+                crate::geometry::point(px(x - 40.0), px(y)),
+                crate::geometry::point(px(x), px(y)),
+                crate::keymap::Modifiers::default(),
+                None,
+            ))
+        };
+        let rest = mouse(90.0, 12.0);
+        let mut origins = Vec::new();
+        // The pointer comes over the link's line at its top, then at its
+        // bottom, and rests at the same point both times.
+        for came in [mouse(60.0, 2.0), mouse(60.0, 15.0)] {
+            c.component_event(link.node, EventKind::MouseEnter, &came);
+            c.run_component_tasks();
+            c.component_event(link.node, EventKind::MouseMove, &rest);
+            c.run_component_tasks();
+            clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+            c.run_component_tasks();
+            let batch = c.commit().expect("the hint shows");
+            let overlay = inserts(&batch)
+                .into_iter()
+                .find(|&(p, ..)| p == ROOT_ID)
+                .map(|(_, child, _)| child)
+                .expect("the hint in the root view");
+            if let Some(frame) = frame_of(&batch, overlay) {
+                origins.push(frame.origin);
+            } else {
+                // Not moved since it last showed.
+                origins.push(*origins.last().expect("placed the first time"));
+            }
+            // Moving on while it shows leaves it where it is.
+            c.component_event(link.node, EventKind::MouseMove, &mouse(120.0, 14.0));
+            assert!(c.commit().is_none_or(|b| frame_of(&b, overlay).is_none()));
+            c.component_event(link.node, EventKind::MouseLeave, &rest);
+            c.commit();
+            // Past the grace period: the next comes after its delay.
+            clock.advance_to(crate::time::now() + std::time::Duration::from_secs(5));
+            c.run_component_tasks();
+            c.commit();
+        }
+        // Below where it rested, the same both times.
+        assert_eq!(origins[0].y, px(12.0), "{origins:?}");
+        assert_eq!(origins[0], origins[1], "{origins:?}");
+    }
+
     /// A link of a text that takes no presses (as a `RichEditor`'s link
     /// mark: the editor's touches place the caret), in a scroll view, with
     /// a hint; beside a span taking presses with one inside it.

@@ -971,13 +971,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id` or left it (`kind`), at `at` in its
-    /// root view: the hints it anchors wait for it to rest, or hide.
+    /// The pointer came over node `id`, moved on it or left it (`kind`), at
+    /// `at` in its root view: the hints it anchors wait for it to rest, or
+    /// hide. A hint on a link of a text follows the pointer while it waits,
+    /// so it shows below where the pointer rests, as the systems' tooltips
+    /// do, not where it happened to come over the link's line.
     pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
         if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 {
+            return;
+        }
+        if kind == EventKind::MouseMove {
+            if at.is_none() || !self.is_link_span(anchor) {
+                return;
+            }
+            let hints: Vec<Key> = self
+                .overlays
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    self.overlay(k).is_some_and(|s| s.config.hint.is_some())
+                        && self.hint_anchor(k) == Some(anchor)
+                })
+                .collect();
+            for key in hints {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.waiting.is_some()
+                    && !state.hint_shown()
+                {
+                    state.pointer = at;
+                }
+            }
             return;
         }
         let hints: Vec<Key> = self

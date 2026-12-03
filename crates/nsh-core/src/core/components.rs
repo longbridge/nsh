@@ -22,9 +22,9 @@ use crate::{
     element::{
         Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead, ComponentError,
         ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer, ImageSize, IntoElement,
-        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn, Position, Posts,
-        Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement, Task, Tokens,
-        caught,
+        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn,
+        Position, Posts, Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement,
+        Task, Tokens, caught,
         responder::ResponderEl,
         services::FetchFailure,
         view,
@@ -6416,7 +6416,10 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         // Hints follow the pointer on their anchors, whoever else listens.
-        if matches!(kind, EventKind::MouseEnter | EventKind::MouseLeave) {
+        if matches!(
+            kind,
+            EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
+        ) {
             let at = match payload {
                 EventPayload::Mouse(mouse) => Some(mouse.page_position),
                 _ => None,
