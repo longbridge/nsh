@@ -1524,7 +1524,12 @@ impl<M: TextEngine> Core<M> {
                 let name = crate::element::component::export_name(c.name);
                 match PART_REQUESTER.with(|r| r.get()) {
                     Some(request) => request(name),
-                    None => log::debug!("`{name}` waits for the part that registers it"),
+                    // No part to ask for (a TSX app's runtime links only
+                    // the components the app imports): it shows nothing
+                    // until a part loaded later registers it, if one does.
+                    None => log::warn!(
+                        "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+                    ),
                 }
             }
         }

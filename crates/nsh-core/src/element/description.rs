@@ -91,13 +91,17 @@ pub struct AssetDescription {
     pub targets: Vec<crate::platform::Os>,
 }
 
-/// A part of a UI set (`Registry::part`; `#[native_module]` on a
-/// module): what it registers, which a web runtime made for an app links
-/// on its own.
+/// A part of a UI set (`Registry::part`; `#[native_module]` splits its
+/// function into one per component it registers directly, and `__set`):
+/// what it registers, which a web runtime made for an app links on its
+/// own.
+///
+/// For nsh's tools; it may change.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PartDescription {
-    /// Its name (`#[native_module]`: its function's).
+    /// Its name: the component's type as registered, or `__set`.
     pub name: String,
     /// The names of the exports it registers.
     pub exports: Vec<String>,
@@ -139,8 +143,12 @@ pub struct SetDescription {
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
     /// Its parts, in order, when a web runtime can link it part by part:
-    /// `#[native_module]` made it, and everything it registers
-    /// is in a part (`Registry::part`). None: the set is one part.
+    /// `#[native_module]` split the function that made it, and everything
+    /// it registers is in a part (`Registry::part`). None: the set is one
+    /// part.
+    ///
+    /// For nsh's tools; it may change.
+    #[doc(hidden)]
     pub parts: Vec<PartDescription>,
 }
 
@@ -641,8 +649,10 @@ mod tests {
             r.submodule(charts);
         }
         let mut parted = Registry::ui_set("test/parts");
-        // As `#[native_module]` makes it.
+        // As `#[native_module]` makes it: the rest of its function first,
+        // for the set as a whole even when it registers nothing.
         crate::element::__private::native_module_parts(&mut parted);
+        crate::element::__private::native_module_rest(&mut parted, |_| {});
         parted
             .part("badges", badges)
             .part("values", values)
@@ -663,6 +673,7 @@ mod tests {
         assert_eq!(
             description.sets[0].parts,
             [
+                part("__set", &[], true, &[]),
                 part("badges", &["Badge"], false, &[]),
                 // Its values; types are not imported at run time.
                 part("values", &["safeArea", "Stack"], false, &[]),
@@ -682,12 +693,12 @@ mod tests {
         // A part written without what a later format added reads as one
         // with no set-level registration.
         let mut value = value;
-        let first = &mut value["sets"][0]["parts"][0];
+        let first = &mut value["sets"][0]["parts"][1];
         first.as_object_mut().unwrap().remove("set_level");
         first.as_object_mut().unwrap().remove("submodules");
         let read = Description::from_json(&value.to_string()).unwrap();
         assert_eq!(
-            read.sets[0].parts[0],
+            read.sets[0].parts[1],
             part("badges", &["Badge"], false, &[])
         );
     }
@@ -705,7 +716,7 @@ mod tests {
         let mut set = Registry::ui_set("test/parts");
         set.part("badges", badges);
         assert_eq!(parts(set), 0);
-        // A module's set with something registered outside its parts,
+        // A split set with something registered outside its parts,
         // before them or after.
         for after in [false, true] {
             let mut set = Registry::ui_set("test/parts");

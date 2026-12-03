@@ -348,6 +348,15 @@ pub mod __private {
         registry.set_module_form();
     }
 
+    /// Registers `__set`, the part of a set `#[native_module]` split that
+    /// holds the rest of its function: for the set as a whole, so any
+    /// import of the set keeps it, whatever it registers
+    /// (`super::Registry::part`).
+    pub fn native_module_rest(registry: &mut super::Registry, register: fn(&mut super::Registry)) {
+        registry.part("__set", register);
+        registry.mark_last_part_set_level();
+    }
+
     /// Registers part `name` of a set `#[native_module]` split
     /// (`super::Registry::part`).
     pub fn native_module_part(

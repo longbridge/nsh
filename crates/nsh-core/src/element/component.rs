@@ -1407,13 +1407,22 @@ impl Registry {
         self
     }
 
+    /// Records that the last part registered is for the set as a whole,
+    /// whatever it registered (`__private::native_module_rest`).
+    pub(crate) fn mark_last_part_set_level(&mut self) {
+        if let Some(part) = Arc::make_mut(&mut self.parts).last_mut() {
+            part.set_level = true;
+        }
+    }
+
     /// The parts the set was registered in (`Registry::part`), in order.
     pub(crate) fn part_records(&self) -> &[PartRecord] {
         &self.parts
     }
 
     /// Whether a web runtime can link the set part by part: `#[native_module]`
-    /// on a module made it, and everything it registers is in a part.
+    /// split the function that made it, and everything it registers is in
+    /// a part.
     pub(crate) fn linked_by_part(&self) -> bool {
         self.module_form && !self.outside_parts
     }
