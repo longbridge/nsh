@@ -86,6 +86,8 @@ function App() {
     '<p align="center">Centered</p><h2 style="text-align: right">Right</h2><center><p>Old center</p></center><p>Plain</p>',
   ).blocks.map((b) => (b.type === "paragraph" || b.type === "heading" ? `${b.type} ${b.align ?? "none"}` : b.type));
   const plain = TextView.parse("[a](https://a.com) ![i](i.png)", { links: false, images: false }).blocks[0];
+  // Single line breaks kept as hard breaks instead of flowing as spaces.
+  const preserved = TextView.parse("one\ntwo", { preserveLineBreaks: true }).blocks[0];
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <TextView
@@ -179,6 +181,7 @@ function App() {
         ] }}
       />
       <Text>{`Unknown tag: ${TextView.plainText(TextView.parse("<US tech> up"))}`}</Text>
+      <Text>{`Line breaks: ${preserved.type === "paragraph" ? preserved.content.map((i) => (i.type === "text" ? i.text : i.type)).join(",") : preserved.type}`}</Text>
       <TextView
         document={{ blocks: [{ type: "codeBlock", id: "annotated", code: "Annotated code", wrap: true,
           content: [{ type: "strong", content: [{ type: "text", text: "Annotated code" }] }] }] }}
