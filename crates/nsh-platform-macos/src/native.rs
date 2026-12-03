@@ -286,6 +286,7 @@ impl NativeState {
 
     /// Whether a hosted web view is still being made, loading its page or
     /// painting the finished page for the first time.
+    #[cfg(feature = "dev")]
     pub(crate) fn hosted_content_loading(&self) -> bool {
         let waiting = self.waiting.borrow();
         self.hosts.borrow().iter().any(|(id, host)| match host {
@@ -1921,6 +1922,7 @@ struct WebIvars {
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// A navigation whose page may not have painted yet is under way.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     loading: Rc<Cell<bool>>,
 }
 
@@ -2467,6 +2469,7 @@ impl WebHost {
     }
 
     /// Whether this view's page is still being made, loaded or first painted.
+    #[cfg(feature = "dev")]
     fn busy(&self) -> bool {
         self.hold_load || self.load_pending || self.loading.get()
     }
