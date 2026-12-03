@@ -441,6 +441,19 @@ pub(crate) fn fps_follow_any(surface: &Surface) {
     }
 }
 
+/// The content overlay of the app's first top-level `<Window>`, the one
+/// the performance monitor follows too.
+#[cfg(feature = "dev")]
+pub(crate) fn main_content_overlay(surface: &Surface) -> Option<gtk::Overlay> {
+    let windows = surface.windows.borrow();
+    let mut all: Vec<_> = windows.iter().collect();
+    all.sort_by_key(|(id, _)| **id);
+    all.iter()
+        .find(|(_, w)| w.parent.is_none())
+        .or(all.first())
+        .map(|(_, w)| w.overlay.clone())
+}
+
 /// The window the surface is in.
 fn main_window(surface: &Surface) -> Option<gtk::Window> {
     surface.root.root().and_downcast::<gtk::Window>()
@@ -605,6 +618,10 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         },
     );
     set_attributes(surface, id, &options.attributes);
+    // The app's appearance was settled before this window opened (under
+    // `run_app`, on the invisible host): it takes it now, or its menus stay
+    // light in a dark app until the appearance changes once more.
+    apply_scheme(surface, id);
     if surface.fps_window().is_none() {
         surface.fps_follow(Some((window.upcast_ref(), &overlay_of(surface, id))));
     }
@@ -1795,7 +1812,13 @@ fn state_of(
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal.unwrap_or(bounds)));
     state.mode = mode;
     state.minimized = minimized;
-    state.visible = window.is_visible() && !minimized;
+    // A suspended toplevel (on another workspace or fully covered on
+    // Wayland) is not visible either, though it is not minimized.
+    let suspended = gdk_surface
+        .as_ref()
+        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
+        .is_some_and(|s| s.contains(gdk::ToplevelState::SUSPENDED));
+    state.visible = window.is_visible() && !minimized && !suspended;
     state.focused = is_focused(window);
     state.content_bounds = content_bounds;
     state.display = gdk_surface

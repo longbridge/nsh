@@ -47,6 +47,9 @@
 //!   page's URL and origin are the base URL's and relative URLs resolve
 //!   against it, as with `loadHTMLString:baseURL:`. Without a base URL the
 //!   HTML is loaded with `NavigateToString`.
+//! - `url_scheme`: the URL schemes the app serves are registered on the
+//!   environment as it is made and answered per web view
+//!   (`super::web_scheme`).
 //! - `scrollable={false}`: the wheel goes to the scroll views around the
 //!   web view instead of the page, and a style keeps the page's viewport
 //!   from scrolling (`overflow: hidden` on its root element) while scripts
@@ -104,6 +107,7 @@ use nsh_core::{
 };
 use webview2_com::{
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler,
     CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, CursorChangedEventHandler,
     DownloadStartingEventHandler, FocusChangedEventHandler,
@@ -143,8 +147,8 @@ use webview2_com::{
     },
     MoveFocusRequestedEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
-    PermissionRequestedEventHandler, StateChangedEventHandler, WebMessageReceivedEventHandler,
-    WebResourceRequestedEventHandler, take_pwstr,
+    PermissionRequestedEventHandler, ProcessFailedEventHandler, StateChangedEventHandler,
+    WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
@@ -168,7 +172,6 @@ use windows::{
                     POINTER_INFO, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
                 },
             },
-            Shell::SHCreateMemStream,
             WindowsAndMessaging::{HCURSOR, IsChild, SetCursor},
         },
     },
@@ -566,6 +569,8 @@ pub(crate) struct WebItem {
     html: RefCell<Option<(String, Arc<str>)>>,
     /// The document requests are watched (for `html`).
     serving: Cell<bool>,
+    /// Serves the URL schemes of its first props (`url_scheme`).
+    schemes: RefCell<Option<super::web_scheme::SchemeServer>>,
     /// Where the last frame put it.
     at: Cell<Option<Placement>>,
     /// The controller's bounds applied (window pixels; `None`: hidden).
@@ -590,6 +595,8 @@ pub(crate) struct WebItem {
     active_downloads: RefCell<HashMap<String, Rc<DownloadWatch>>>,
     /// This runtime reports downloads (`DownloadStarting`).
     downloads_supported: Cell<bool>,
+    /// The page's `evaluate` requests.
+    evaluations: Rc<super::web_evaluation::Evaluations>,
 }
 
 impl WebItem {
@@ -619,6 +626,7 @@ impl WebItem {
             default_agent: RefCell::new(None),
             html: RefCell::new(None),
             serving: Cell::new(false),
+            schemes: RefCell::new(None),
             at: Cell::new(None),
             bounds: Cell::new(None),
             raster: Cell::new(0.0),
@@ -630,6 +638,16 @@ impl WebItem {
             downloads: RefCell::default(),
             active_downloads: RefCell::default(),
             downloads_supported: Cell::new(false),
+            evaluations: super::web_evaluation::Evaluations::new({
+                // The core waits for every reply, listened for or not.
+                let surface = Rc::downgrade(surface);
+                let id = view.id();
+                Box::new(move |kind, payload| {
+                    if let Some(surface) = surface.upgrade() {
+                        surface.event(id, kind, payload);
+                    }
+                })
+            }),
         });
         *item.me.borrow_mut() = Rc::downgrade(&item);
         item
@@ -850,9 +868,15 @@ impl WebItem {
         }
         self.listen_downloads(&webview);
         self.listen(&webview);
+        if let (Some(props), Some(env)) = (self.props.borrow().as_ref(), self.env.borrow().as_ref())
+        {
+            *self.schemes.borrow_mut() =
+                super::web_scheme::serve(&webview, env, &props.url_schemes);
+        }
         self.listen_input(&composition, &controller);
         *self.composition.borrow_mut() = Some(composition);
         *self.controller.borrow_mut() = Some(controller);
+        self.evaluations.set_web(Some(webview.clone()));
         *self.webview.borrow_mut() = Some(webview);
         self.paint_background();
         self.apply_color_scheme();
@@ -901,6 +925,7 @@ impl WebItem {
                 item.navigation_refused(&url);
                 return Ok(());
             }
+            item.evaluations.navigated();
             let mut state = navigation(&sender, true);
             state.url = url;
             item.emitter.emit(EventKind::LoadStart, || state.payload());
@@ -984,6 +1009,13 @@ impl WebItem {
             unsafe { args.SetState(state) }
         }));
         let weak = Rc::downgrade(self);
+        let failed = ProcessFailedEventHandler::create(Box::new(move |_, _| {
+            if let Some(item) = weak.upgrade() {
+                item.evaluations.process_terminated();
+            }
+            Ok(())
+        }));
+        let weak = Rc::downgrade(self);
         let popup = NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             // A new window (`target="_blank"`, `window.open`) opens nothing,
@@ -1015,6 +1047,7 @@ impl WebItem {
             let _ = webview.add_NavigationStarting(&starting, &mut token);
             let _ = webview.add_NavigationCompleted(&completed, &mut token);
             let _ = webview.add_WebMessageReceived(&message, &mut token);
+            let _ = webview.add_ProcessFailed(&failed, &mut token);
         }
     }
 
@@ -1616,8 +1649,15 @@ impl WebItem {
 
     pub(crate) fn set(self: &Rc<Self>, surface: &Rc<Surface>, view: &NshView, p: &WebProps) {
         self.background.set(view.state().style.background_color);
-        *self.props.borrow_mut() = Some(p.clone());
-        // The core keeps `incognito` from changing once it is made.
+        let first = self.props.borrow_mut().replace(p.clone()).is_none();
+        if first && !p.url_schemes.is_empty() {
+            // Before any web view of this mount starts the environment,
+            // which registers the schemes once (`web_scheme`).
+            let folder = profile_folder(&surface.native.app_id.borrow());
+            super::web_scheme::want(&folder, &p.url_schemes);
+        }
+        // The core keeps `incognito` and the URL schemes from changing once
+        // it is made.
         if self.host.get().is_some() {
             self.start(surface);
         } else {
@@ -1798,7 +1838,7 @@ impl WebItem {
                 return Ok(());
             };
             // SAFETY: WebView2 calls on the event's live objects; the
-            // stream holds a copy of the bytes.
+            // response holds the HTML.
             unsafe {
                 let request = args.Request()?;
                 let mut uri = PWSTR::null();
@@ -1806,14 +1846,12 @@ impl WebItem {
                 if !same_document(&take_pwstr(uri), &base) {
                     return Ok(());
                 }
-                let Some(stream) = SHCreateMemStream(Some(html.as_bytes())) else {
-                    return Ok(());
-                };
-                let response = env.CreateWebResourceResponse(
-                    &stream,
+                let response = super::web_scheme::response(
+                    &env,
+                    Some(Arc::from(html)),
                     200,
-                    w!("OK"),
-                    w!("Content-Type: text/html; charset=utf-8"),
+                    "OK",
+                    "Content-Type: text/html; charset=utf-8",
                 )?;
                 args.SetResponse(&response)?;
             }
@@ -1838,6 +1876,9 @@ impl WebItem {
         }
         if self.closed.get() || self.closing.get() {
             // The page is going: nothing may run on it.
+            if let Command::Evaluate { request, .. } = command {
+                self.evaluations.abort(*request, "the web view went away");
+            }
             return;
         }
         if self.downloads_unavailable() && inert_refuses(command) {
@@ -1847,9 +1888,32 @@ impl WebItem {
         let Some(webview) = self.webview.borrow().clone() else {
             if !self.failed.get() {
                 self.queued.borrow_mut().push(command.clone());
+            } else if let Command::Evaluate { request, .. } = command {
+                self.evaluations
+                    .abort(*request, "the web view is not available");
             }
             return;
         };
+        match command {
+            Command::Evaluate { request, script } => {
+                let scripts = self
+                    .applied
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|p| p.javascript_enabled);
+                self.evaluations.start(*request, script, scripts);
+                return;
+            }
+            Command::CancelEvaluate { request } => {
+                self.evaluations.cancel(*request);
+                return;
+            }
+            Command::SendInput(input) => {
+                self.send_input(&webview, input);
+                return;
+            }
+            _ => {}
+        }
         let none = None::<&ICoreWebView2ExecuteScriptCompletedHandler>;
         // SAFETY: WebView2 calls on the live web view, on its thread.
         let _ = unsafe {
@@ -2123,11 +2187,14 @@ impl WebItem {
         if self.closed.replace(true) {
             return;
         }
+        self.evaluations.dispose();
         self.active_downloads.borrow_mut().clear();
         self.downloads.borrow_mut().clear();
         if self.focused.get() {
             self.focus_window();
         }
+        // Its requests under way are cancelled with the page.
+        self.schemes.borrow_mut().take();
         self.webview.borrow_mut().take();
         self.queued.borrow_mut().clear();
         self.composition.borrow_mut().take();
@@ -2250,6 +2317,89 @@ impl WebItem {
             composition
                 .SendPointerInput(COREWEBVIEW2_POINTER_EVENT_KIND(kind), &p)
                 .is_ok()
+        }
+    }
+
+    /// `sendInput()`: a click as the user's mouse gives it, keys and text
+    /// through the browser's own key path ([`super::web_input`]).
+    fn send_input(&self, webview: &ICoreWebView2, input: &nsh_core::WebInput) {
+        use super::web_input::{KeyEvent, named, typing};
+        let keys = |events: Vec<KeyEvent>| {
+            for event in events {
+                for kind in ["keyDown", "keyUp"] {
+                    let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(
+                        |result, _| {
+                            if let Err(err) = result {
+                                log::debug!("web view: input not sent: {err}");
+                            }
+                            Ok(())
+                        },
+                    ));
+                    // SAFETY: a WebView2 call on the live web view, on its
+                    // thread; the protocol handles its messages in order.
+                    let _ = unsafe {
+                        webview.CallDevToolsProtocolMethod(
+                            w!("Input.dispatchKeyEvent"),
+                            &HSTRING::from(event.params(kind)),
+                            &done,
+                        )
+                    };
+                }
+            }
+        };
+        match input {
+            nsh_core::WebInput::Click { x, y } => {
+                let Some(composition) = self.composition.borrow().clone() else {
+                    return;
+                };
+                // CSS pixels are points at the page's zoom, in the window's
+                // pixels.
+                let mut zoom = 1.0f64;
+                if let Some(controller) = self.controller.borrow().as_ref() {
+                    // SAFETY: a WebView2 call on the live controller.
+                    let _ = unsafe { controller.ZoomFactor(&mut zoom) };
+                }
+                let s = f64::from(self.scale()) * zoom;
+                let point = POINT {
+                    x: (f64::from(x.0) * s).round() as i32,
+                    y: (f64::from(y.0) * s).round() as i32,
+                };
+                // A click gives the page the keyboard focus, as the user's.
+                if !self.focused.get() {
+                    self.take_focus();
+                }
+                for (kind, keys) in [
+                    (COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE, 0),
+                    (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN, 0x1),
+                    (COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP, 0),
+                ] {
+                    // SAFETY: a WebView2 call on the live controller.
+                    let sent = unsafe {
+                        composition.SendMouseInput(
+                            kind,
+                            COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS(keys),
+                            0,
+                            point,
+                        )
+                    };
+                    if let Err(err) = sent {
+                        log::debug!("web view: input not sent: {err}");
+                    }
+                }
+            }
+            nsh_core::WebInput::Text(text) => {
+                if !self.focused.get() {
+                    self.take_focus();
+                }
+                keys(text.chars().map(typing).collect());
+            }
+            nsh_core::WebInput::Key(key) => {
+                if !self.focused.get() {
+                    self.take_focus();
+                }
+                keys(named(*key).into_iter().collect());
+            }
+            _ => {}
         }
     }
 
@@ -2754,14 +2904,19 @@ fn start_environment(folder: &str) {
             }
             Ok(())
         }));
+    // The URL schemes are registered now, for the browser process.
+    let options = super::web_scheme::environment_options(folder);
     let folder = HSTRING::from(folder);
-    // SAFETY: valid strings; the handler is an owned COM object the loader
-    // keeps until it calls it.
+    // SAFETY: valid strings; the options and the handler are owned COM
+    // objects that live through the call, and the loader keeps the handler
+    // until it calls it.
     let result = unsafe {
         create_environment(
             PCWSTR::null(),
             PCWSTR(folder.as_ptr()),
-            std::ptr::null_mut(),
+            options
+                .as_ref()
+                .map_or(std::ptr::null_mut(), windows::core::Interface::as_raw),
             windows::core::Interface::as_raw(&handler),
         )
     };

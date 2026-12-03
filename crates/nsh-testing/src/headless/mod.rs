@@ -45,6 +45,7 @@ mod menus;
 mod net;
 mod pointer;
 mod selection;
+mod touches;
 mod windows;
 
 pub use audio::AudioCall;
@@ -62,9 +63,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
-    ApproxTextEngine, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, MountBatch,
-    MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size, SubmitBehavior,
-    TextEngine,
+    AlertDialogRequest, ApproxTextEngine, Command, DialogButtonStyle, EventKind, EventPayload,
+    MountBatch, MountItem, NodeId, PayloadValue, Point, Points, PressEvent, ROOT_ID, Size,
+    SubmitBehavior, TextEngine,
     geometry::{point, px},
     platform::{InputModality, Os},
     text_edit::{char_len, clip_chars},
@@ -245,7 +246,7 @@ where
 type Observer = Box<dyn FnMut(&str, &MountBatch) + Send>;
 
 /// Answers a dialog ([`Headless::on_dialog`]).
-type DialogHandler = Box<dyn FnMut(&Dialog) -> DialogAnswer + Send>;
+type DialogHandler = Box<dyn FnMut(&AlertDialogRequest) -> DialogAnswer + Send>;
 
 /// Takes the app's `nsh/host` calls ([`Headless::on_host_call`]): their
 /// id, the host's function and its argument.
@@ -299,7 +300,8 @@ enum Dialogs {
 
 /// What [`Headless::pump`] saw.
 enum Pumped {
-    /// A batch, applied.
+    /// A batch, applied, or a stub route's function answered: something
+    /// came, so the caller looks again.
     Batch,
     /// The app threw.
     Error,
@@ -356,6 +358,9 @@ const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// app with fakes must not start one with others: it would wait for itself.
 pub struct Headless {
     engine: Engine,
+    /// The stub network's answers still to come, and its route functions'
+    /// answers as they come ([`Headless::watch_stub`]).
+    stub: Option<(Arc<stub::Awaited>, Receiver<()>)>,
     batches: Receiver<MountBatch>,
     errors: Receiver<AppError>,
     /// The app's errors seen while waiting, for the next check.
@@ -370,6 +375,14 @@ pub struct Headless {
     focus_before: Vec<(NodeId, Option<NodeId>)>,
     /// The finger a `dragAndHold` left down, until `drop()`.
     finger: Option<pointer::Finger>,
+    /// The fingers `touch` steps put down, in the order they went down.
+    touches: Vec<touches::HeldTouch>,
+    /// Milliseconds since the first of [`Headless::touches`] went down.
+    touch_time: f64,
+    /// When [`Headless::touch_time`] last moved, on the app's clock: the
+    /// app's time a later `touch` step finds passed since (a `wait`)
+    /// passed for the fingers down too.
+    touch_at: Option<nsh_core::time::Instant>,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -397,6 +410,10 @@ pub struct Headless {
     audio: Option<audio::FakeAudio>,
     step: String,
     applied: u64,
+    /// How many times finished native animations were reported to the
+    /// engine: what their ends set off (a sheet that leaves once its slide
+    /// out ends) is work it has not run yet when the report goes.
+    reported: u64,
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
@@ -613,6 +630,7 @@ impl Headless {
             screen.set_window_hidden(ROOT_ID, true);
         }
         Ok(Headless {
+            stub: None,
             engine,
             batches,
             errors,
@@ -620,6 +638,9 @@ impl Headless {
             held: nsh_core::keymap::Modifiers::default(),
             focus_before: Vec::new(),
             finger: None,
+            touches: Vec::new(),
+            touch_time: 0.0,
+            touch_at: None,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -634,6 +655,7 @@ impl Headless {
             audio,
             step: "open".to_owned(),
             applied: 0,
+            reported: 0,
             exited: false,
             environment,
             viewport,
@@ -951,7 +973,10 @@ impl Headless {
 
     /// Answers the dialogs steps show with `handler`, instead of
     /// [`default_answer`].
-    pub fn on_dialog(&mut self, handler: impl FnMut(&Dialog) -> DialogAnswer + Send + 'static) {
+    pub fn on_dialog(
+        &mut self,
+        handler: impl FnMut(&AlertDialogRequest) -> DialogAnswer + Send + 'static,
+    ) {
         self.dialogs = Dialogs::Handler(Box::new(handler));
     }
 
@@ -963,7 +988,7 @@ impl Headless {
     }
 
     /// The oldest dialog shown and not answered yet.
-    pub fn pending_dialog(&self) -> Option<&Dialog> {
+    pub fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.screen.pending_dialog()
     }
 
@@ -1435,6 +1460,7 @@ impl Headless {
         let finished = self.animator.take_finished();
         if !finished.is_empty() {
             self.engine.control().animations_finished(finished);
+            self.reported += 1;
         }
     }
 
@@ -1498,6 +1524,9 @@ impl Headless {
                     }
                     Err(_) => return Pumped::Timeout,
                 },
+                recv(self.stub.as_ref().map_or(&crossbeam_channel::never(), |(_, rx)| rx)) -> _ => {
+                    return Pumped::Batch;
+                }
                 default(timeout) => {}
             }
             if framed {
@@ -1575,11 +1604,18 @@ impl Headless {
                 self.drain();
                 continue;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let idle = self.flush(end);
             self.drain();
-            if self.applied != applied || self.wants_frames() || !self.errors.is_empty() {
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.applied != applied
+                || self.reported != reported
+                || self.wants_frames()
+                || !self.errors.is_empty()
+            {
                 continue;
             }
             if idle && self.host.calls_in_flight() == 0 {
@@ -1590,6 +1626,13 @@ impl Headless {
                 }
                 return true;
             }
+            // The stub network's answers all wait for the clock to move:
+            // waiting in real time brings none of them.
+            if self.host.calls_in_flight() == 0
+                && self.stub.as_ref().is_some_and(|(a, _)| a.only_on_clock())
+            {
+                return true;
+            }
             // What comes from elsewhere comes in real time.
             match self.pump((Instant::now() + QUIET).min(end)) {
                 Pumped::Batch => {}
@@ -1598,6 +1641,15 @@ impl Headless {
                 Pumped::Timeout => return Instant::now() < end,
             }
         }
+    }
+
+    /// Settles steps by `network`'s answers still to come: on a manual
+    /// clock a step does not wait in real time for answers that wait for
+    /// the clock, and a route function's answer ends a wait at once.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn watch_stub(&mut self, network: &StubNetwork) {
+        let rx = network.awaited.subscribe();
+        self.stub = Some((network.awaited.clone(), rx));
     }
 
     /// Applies batches until the app is done with a step, or for 2 s at
@@ -1636,12 +1688,18 @@ impl Headless {
             if Instant::now() >= end {
                 return false;
             }
-            let applied = self.applied;
+            let (applied, reported) = (self.applied, self.reported);
             let answered = self.host.calls_answered();
             let (idle, due) = self.flush_until_due(end);
             self.drain();
             if self.applied != applied || !self.errors.is_empty() {
                 last = Instant::now();
+                continue;
+            }
+            // An animation that ended in the drain was reported after the
+            // engine said it was idle: the next flush runs what its end
+            // sets off.
+            if self.reported != reported {
                 continue;
             }
             let framing = self.frames.load(Ordering::SeqCst) > 0 || self.animator.finishing();
@@ -2213,8 +2271,9 @@ impl Headless {
         // The finger, as platforms report it to the views around it that
         // listen to touches (an overlay's `onPressOutside` among them).
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), at, down);
         }
         // A text field that listens to presses (a combobox's) takes the
         // focus as a tap's does, then hears the press.
@@ -2232,7 +2291,7 @@ impl Headless {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, at);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, at, down);
         }
         self.done()
     }
@@ -2265,15 +2324,16 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         for kind in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
             self.send(id, kind, payload.clone());
         }
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2289,11 +2349,17 @@ impl Headless {
         let stop = (self.environment.idiom == nsh_core::platform::Idiom::Terminal)
             .then(|| self.screen.stop_around(view))
             .flatten();
+        let desktop = self.environment.idiom == nsh_core::platform::Idiom::Desktop;
         if let Some(stop) = stop {
             self.move_focus(Some(stop));
-        } else if self.screen.key_focus().is_some_and(|id| id != view) {
+        } else if self.screen.key_focus().is_some_and(|id| id != view)
+            || (desktop
+                && self.screen.focused().is_some_and(|id| id != view)
+                && !self.screen.keeps_focus(view))
+        {
             // A pointer's press takes the keyboard focus off the view Tab
-            // gave it to.
+            // gave it to, and on the desktops off a field it is outside of
+            // (unless pressed in a `focusable={false}` view).
             self.move_focus(None);
         }
         let Some(bounds) = self.screen.bounds_in_root(view) else {
@@ -2348,8 +2414,9 @@ impl Headless {
         };
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), page, down);
         }
         let payload = self.press_payload(id, Some(at));
         self.send(id, EventKind::PressDown, payload.clone());
@@ -2357,7 +2424,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, page);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, page, down);
         }
         self.done()
     }
@@ -2375,8 +2442,9 @@ impl Headless {
         let delay = self.screen.long_press_delay(id).unwrap_or(500.0).max(0.0);
         self.activate_window_of(id);
         let path = self.screen.touch_path(id);
+        let down = self.clock.now();
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None);
+            self.send_touch(id, nsh_core::TouchPhase::Start, path.clone(), None, down);
         }
         let inside = self.screen.press_point(&parsed, id);
         let payload = self.press_payload(id, inside);
@@ -2385,7 +2453,7 @@ impl Headless {
         self.send(id, EventKind::LongPress, payload.clone());
         self.send(id, EventKind::PressUp, payload);
         if !path.is_empty() {
-            self.send_touch(id, nsh_core::TouchPhase::End, path, None);
+            self.send_touch(id, nsh_core::TouchPhase::End, path, None, down);
         }
         self.done()
     }
@@ -2584,18 +2652,23 @@ impl Headless {
     }
 
     /// A finger going down on (or lifting from) `target`, reported on the
-    /// root with the views around it that listen to touches.
+    /// root with the views around it that listen to touches. Its
+    /// `timestamp` is the milliseconds since it went `down`, on the app's
+    /// clock, as a drag's count from its start: a long press lifts its
+    /// delay after it went down.
     fn send_touch(
         &self,
         target: NodeId,
         phase: nsh_core::TouchPhase,
         path: Vec<NodeId>,
         at: Option<Point<Points>>,
+        down: nsh_core::time::Instant,
     ) {
         let location = at.and_then(|p| self.screen.bounds_in_root(target).map(|b| p - b.origin));
+        let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
-            timestamp: 0.0,
+            timestamp: since.as_secs_f64() * 1000.0,
             points: vec![nsh_core::TouchPoint {
                 id: 0,
                 target,
@@ -2963,7 +3036,7 @@ fn no_windows() -> String {
 /// out does: its cancel button, else closed when it can be; a dialog that
 /// can only be answered by one of its other buttons needs the test's
 /// answer ([`Headless::on_dialog`]).
-pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
+pub fn default_answer(dialog: &AlertDialogRequest) -> Result<DialogAnswer, String> {
     if let Some(cancel) = dialog
         .buttons
         .iter()
@@ -2981,7 +3054,7 @@ pub fn default_answer(dialog: &Dialog) -> Result<DialogAnswer, String> {
 }
 
 /// A dialog, as errors name it: its title, else its message.
-fn describe(dialog: &Dialog) -> String {
+fn describe(dialog: &AlertDialogRequest) -> String {
     format!(
         "{:?}",
         dialog
@@ -3515,6 +3588,88 @@ mod tests {
         // `QUIET` each at least.
         let took = started.elapsed();
         assert!(took < QUIET * STEPS, "{took:?}");
+    }
+
+    /// A press that fetches `https://api.test/x`, showing the answer.
+    #[component]
+    fn Fetcher() -> impl IntoElement {
+        let status = signal(String::from("idle"));
+        view()
+            .child(text(move || format!("Status: {}", status.get())))
+            .child(
+                view()
+                    .on_press(move || {
+                        spawn(async move {
+                            let answer = nsh_core::element::fetch("https://api.test/x").await;
+                            status.set(answer.map_or_else(|e| e, |r| r.text()));
+                        });
+                    })
+                    .child(text("Go")),
+            )
+            .child(view().on_press(|| {}).child(text("Noop")))
+    }
+
+    /// `Fetcher` on a manual clock, its requests answered by `route`.
+    fn fetcher_on_stub(route: StubRoute) -> Headless {
+        let clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let network = Arc::new(
+            StubNetwork::new([("GET https://api.test/x".to_owned(), route)])
+                .with_clock(clock.clone()),
+        );
+        let mut config = EngineConfig::new(crate::windowed_root::<Fetcher>());
+        config.clock = clock;
+        config.network = Some(network.clone());
+        let mut app = Headless::start(config).unwrap();
+        app.watch_stub(&network);
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_step_does_not_wait_for_a_response_due_on_the_clock() {
+        const STEPS: u32 = 20;
+        let mut app = fetcher_on_stub(StubRoute::Response(StubResponse {
+            body: b"done".to_vec(),
+            delay: Duration::from_secs(10),
+            ..StubResponse::default()
+        }));
+        let started = Instant::now();
+        app.press("Go").unwrap();
+        for _ in 0..STEPS {
+            app.press("Noop").unwrap();
+        }
+        // Waiting in real time brings no response the clock holds back:
+        // no step waits for a quiet window.
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
+        assert!(app.shows("Status: idle"), "{:?}", app.screen().texts());
+        app.wait(Duration::from_secs(10)).unwrap();
+        assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+    }
+
+    #[test]
+    fn on_a_manual_clock_a_route_function_answer_ends_the_step() {
+        const STEPS: u32 = 20;
+        let handler: StubHandler = Arc::new(|_request, reply: StubReply| {
+            // Answered from elsewhere, a little later.
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                reply.send(StubResponse {
+                    body: b"done".to_vec(),
+                    ..StubResponse::default()
+                });
+            });
+        });
+        let mut app = fetcher_on_stub(StubRoute::Handler(handler));
+        let started = Instant::now();
+        for _ in 0..STEPS {
+            app.press("Go").unwrap();
+            assert!(app.shows("Status: done"), "{:?}", app.screen().texts());
+        }
+        // Each step ended once the answer came, not a quiet window later
+        // (the answers after the first change nothing on screen).
+        let took = started.elapsed();
+        assert!(took < QUIET * STEPS / 2, "{took:?}");
     }
 
     /// An avatar that falls back to initials when its picture fails, and a
@@ -4061,6 +4216,171 @@ mod tests {
         assert!(error.starts_with("no view matches `Nothing`"), "{error}");
     }
 
+    /// A pan that hears its touches, saying how long after its last move
+    /// the finger lifted (by the touches' `timestamp`) and how fast the pan
+    /// ended, and a key that long-presses after 50 ms.
+    #[component]
+    fn Resting() -> impl IntoElement {
+        let moved = signal(0.0_f64);
+        let lifted = signal(String::from("none"));
+        let speed = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Lifted {}", lifted.get())))
+            .child(text(move || format!("Speed {}", speed.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::End => {
+                            lifted.set(format!("{:.0} ms after", e.timestamp - moved.get()))
+                        }
+                        _ => moved.set(e.timestamp),
+                    })
+                    .on_pan_end(move |e: &PanEvent| {
+                        speed.set(format!("{}", e.velocity_x.round() as i32))
+                    }),
+            )
+            .child(
+                view()
+                    .h(px(40.0))
+                    .long_press_delay(50.0)
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Key")),
+            )
+    }
+
+    /// `Resting` on a manual clock.
+    fn resting_app() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<Resting>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn a_held_finger_lifts_at_rest_after_the_time_it_was_held() {
+        let mut app = resting_app();
+        let shows = |app: &Headless, text: &str| {
+            assert!(app.shows(text), "{text}: {:?}", app.screen().texts());
+        };
+        let right = point(px(100.0), px(0.0));
+        // A drag lifts at once, still moving.
+        app.drag("id:pad", right, DragOptions::default()).unwrap();
+        shows(&app, "Lifted 0 ms after");
+        shows(&app, "Speed 600");
+        // Held while the test waits, the finger lifts that much later, at
+        // rest.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 500 ms after");
+        shows(&app, "Speed 0");
+        // Dropped at once, it rests out the velocity window first.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // A new drag lifts it the same way.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drag("Key", point(px(0.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // It rests still down: a long press due meanwhile comes first.
+        let pressing = DragOptions::default().hold(Duration::ZERO);
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        shows(&app, "Long presses 0 presses 1");
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 1");
+    }
+
+    #[test]
+    fn the_time_between_touch_steps_passes_for_the_fingers_down() {
+        use crate::touch::{TouchAction, TouchPointer};
+        let mut app = resting_app();
+        let down = TouchAction::Down {
+            target: "id:pad".into(),
+            position: None,
+        };
+        app.touch(&[TouchPointer::new(1, vec![down])]).unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        // The step that put it down lasted a frame, then the wait.
+        assert!(
+            app.shows("Lifted 517 ms after"),
+            "{:?}",
+            app.screen().texts()
+        );
+    }
+
+    /// A pad that says how long the finger on it was down, from its
+    /// touches' timestamps, and what pressed it.
+    #[component]
+    fn HeldPad() -> impl IntoElement {
+        let down = signal(0.0_f64);
+        let held = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Held {}", held.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .long_press_delay(300.0)
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::Start => down.set(e.timestamp),
+                        nsh_core::TouchPhase::End => {
+                            held.set(format!("{:.0} ms", e.timestamp - down.get()))
+                        }
+                        _ => {}
+                    })
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Pad")),
+            )
+    }
+
+    #[test]
+    fn a_pressing_finger_lifts_after_the_time_it_was_down() {
+        let mut config = EngineConfig::new(crate::windowed_root::<HeldPad>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        // A long press holds the finger down for the view's delay.
+        app.long_press("id:pad").unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 0"));
+        // A tap lifts at once.
+        app.press("id:pad").unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 1 presses 1"));
+        app.long_press_at("id:pad", point(px(5.0), px(5.0)))
+            .unwrap();
+        assert!(app.shows("Held 300 ms"), "{:?}", app.screen().texts());
+        app.press_at("id:pad", point(px(5.0), px(5.0))).unwrap();
+        assert!(app.shows("Held 0 ms"), "{:?}", app.screen().texts());
+        assert!(app.shows("Long presses 2 presses 2"));
+    }
+
     /// A drawer's pans: one from the window's left edge across a row (a
     /// strip at the edge, a block in the middle), and one that opens it to
     /// the right over a page of a pager, each saying what it heard.
@@ -4340,8 +4660,8 @@ mod tests {
             _ => panic!("{s} is shown"),
         };
         let (confirm, close) = (id(&app, "id:confirm"), id(&app, "id:close"));
-        // Into the dialog, around inside it, never to the page under it.
-        app.press_key("tab").unwrap();
+        // Opened with its first control focused, Tab goes around inside
+        // it, never to the page under it.
         assert_eq!(app.screen().key_focus(), Some(confirm));
         app.press_key("tab").unwrap();
         assert_eq!(app.screen().key_focus(), Some(close));
@@ -4406,11 +4726,9 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
                 app.press_key("return").unwrap();
                 app.wait_for("id:close").unwrap();
-                // The focus leaves the page under the dialog: Return
-                // presses nothing there.
-                assert_eq!(app.screen().key_focus(), None, "{os:?}");
+                // The focus leaves the page under the dialog for the
+                // dialog's first control.
                 let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
-                app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
                 app.press_key("tab").unwrap();
                 assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
@@ -4430,6 +4748,180 @@ mod tests {
                 assert_eq!(app.screen().key_focus(), Some(opener), "{os:?} {close}");
             }
         }
+    }
+
+    /// A page with a button before the one that opens a dialog that
+    /// focuses nothing as it opens; the dialog counts its confirmations
+    /// and closes on Escape.
+    #[component]
+    fn QuietDialogFromButton() -> impl IntoElement {
+        let open = signal(false);
+        let confirms = signal(0);
+        let button = move |id: &'static str| {
+            view()
+                .test_id(id)
+                .on_press(move || match id {
+                    "confirm" => confirms.update(|n| *n += 1),
+                    _ => open.set(id == "open"),
+                })
+                .child(text(id))
+        };
+        view()
+            .flex_1()
+            .child(text(move || format!("confirms {}", confirms.get())))
+            .child(button("other"))
+            .child(button("open"))
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .auto_focus(false)
+                        .close_on_escape(true)
+                        .on_close(move || open.set(false))
+                        .child(button("confirm"))
+                        .child(button("close"))
+                })
+            }))
+    }
+
+    #[test]
+    fn a_dialog_without_auto_focus_waits_for_tab_and_gives_the_focus_back() {
+        for os in [Os::MacOs, Os::Linux, Os::Web] {
+            let mut config = EngineConfig::new(crate::windowed_root::<QuietDialogFromButton>());
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            let id = |app: &Headless, s: &str| match app.screen().view(&Selector::parse(s).unwrap())
+            {
+                crate::screen::Pick::One(id) => id,
+                _ => panic!("{s} is shown"),
+            };
+            let opener = id(&app, "id:open");
+            app.press_key("tab").unwrap();
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            // No control of the dialog has the focus: a second Return,
+            // the key the user was pressing, confirms nothing.
+            let (confirm, closer) = (id(&app, "id:confirm"), id(&app, "id:close"));
+            let focus = app.screen().key_focus();
+            assert!(
+                focus != Some(confirm) && focus != Some(closer),
+                "{os:?}: {focus:?}"
+            );
+            app.press_key("return").unwrap();
+            app.wait(Duration::from_millis(100)).unwrap();
+            assert_eq!(app.screen().count("text:confirms 0"), Ok(1), "{os:?}");
+            // Tab goes into the dialog and round inside it.
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            app.press_key("tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(confirm), "{os:?}");
+            app.press_key("shift+tab").unwrap();
+            assert_eq!(app.screen().key_focus(), Some(closer), "{os:?}");
+            // Closed, the button that opened it has the focus again.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap();
+            assert_eq!(app.screen().key_focus(), Some(opener), "{os:?}");
+        }
+    }
+
+    /// A page whose button opens a dialog with a tooltip on its first
+    /// control, its close button. The dialog closes on Escape itself
+    /// (`by_app` false) or by the app's Escape binding (`by_app`).
+    fn dialog_with_tooltip_button(by_app: bool) -> impl IntoElement {
+        let open = signal(false);
+        if by_app {
+            on_key_with(
+                "escape",
+                KeyOptions {
+                    when: nsh_core::keymap::When::Always,
+                    ..Default::default()
+                },
+                move |_| open.set(false),
+            );
+        }
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("open")
+                    .on_press(move || open.set(true))
+                    .child(text("Open")),
+            )
+            .child(dynamic(move || {
+                open.get().then(|| {
+                    nsh_base::dialog()
+                        .close_on_escape(!by_app)
+                        .on_close(move || open.set(false))
+                        .child(
+                            view()
+                                .test_id("close")
+                                .on_press(move || open.set(false))
+                                .tooltip(nsh_base::tooltip().child(text("Close tip")))
+                                .child(text("Close")),
+                        )
+                })
+            }))
+    }
+
+    #[component]
+    fn DialogClosingOnEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(false)
+    }
+
+    #[component]
+    fn DialogClosedByAppEscape() -> impl IntoElement {
+        dialog_with_tooltip_button(true)
+    }
+
+    /// Opens the dialog from the keyboard, then one Escape closes it.
+    fn escape_closes_dialog_with_tooltip(config: impl Fn() -> EngineConfig) {
+        for os in [Os::MacOs, Os::Windows, Os::Linux, Os::Web] {
+            let mut config = config();
+            config.environment.os = os;
+            config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+            let mut app = Headless::start(config).unwrap();
+            app.first_render().unwrap();
+            // Opened from the keyboard: the dialog's close button takes
+            // the focus as it opens, and its tooltip stays hidden.
+            app.press_key("tab").unwrap();
+            app.press_key("return").unwrap();
+            app.wait_for("id:close").unwrap();
+            let crate::screen::Pick::One(close) =
+                app.screen().view(&Selector::parse("id:close").unwrap())
+            else {
+                panic!("one close button");
+            };
+            assert_eq!(app.screen().key_focus(), Some(close), "{os:?}");
+            assert!(
+                app.wait_for_within("Close tip", Duration::from_millis(300))
+                    .is_err(),
+                "{os:?}: the tooltip shows for the focus the dialog gave"
+            );
+            // The first Escape closes the dialog: no tooltip takes it.
+            app.press_key("escape").unwrap();
+            app.wait_for_gone("id:close", Duration::from_secs(2))
+                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn escape_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosingOnEscape>())
+        });
+    }
+
+    #[test]
+    fn the_apps_escape_binding_closes_a_dialog_whose_first_control_has_a_tooltip() {
+        escape_closes_dialog_with_tooltip(|| {
+            EngineConfig::new(crate::windowed_root::<DialogClosedByAppEscape>())
+        });
     }
 
     /// A stack whose first page has a button with a tooltip that pushes
@@ -4491,10 +4983,13 @@ mod tests {
             config.environment.idiom = nsh_core::platform::Idiom::Desktop;
             let mut app = Headless::start(config).unwrap();
             app.first_render().unwrap();
-            // Tab to the button: its tooltip shows for the keyboard's focus.
+            // Tab to the button: its tooltip shows for the keyboard's focus
+            // (not on macOS, whose tooltips follow only the pointer).
             app.press_key("tab").unwrap();
-            app.wait_for("Opens the next page")
-                .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            if os != Os::MacOs {
+                app.wait_for("Opens the next page")
+                    .unwrap_or_else(|e| panic!("{os:?}: {e}"));
+            }
             app.press_key("return").unwrap();
             app.wait_for("Second page").unwrap();
             // The covered page's button lost the focus, as the platforms

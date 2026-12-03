@@ -1057,7 +1057,7 @@ unsafe extern "C" fn node_finalize(rt: *mut qjs::JSRuntime, obj: JsValue) {
             // Not the op queue: a finalizer may run while it is borrowed.
             d.shared.releases.borrow_mut().push(data.id);
         }
-        // Trailing header bar handlers live as long as the page, a
+        // Header bar handlers live as long as the page, a
         // selection menu's as long as its view.
         if data.tag == Some(Tag::Screen) || data.selection_menu {
             crate::desktop::clear_header_rt(rt, data.id);
@@ -1547,8 +1547,8 @@ fn set_prop(
         unsafe { (*p).selection_menu = true };
         return crate::desktop::set_selection_menu(cx, id, value);
     }
-    if name == "headerRightItems" {
-        return crate::desktop::set_header_right_items(cx, id, value);
+    if name == "headerLeftItems" || name == "headerRightItems" {
+        return crate::desktop::set_header_items(cx, id, name == "headerLeftItems", value);
     }
     if let Some(prop) = nsh_core::js::host::style_patch_prop(name) {
         let prop = prop(part_style(cx, name, value)?);
@@ -4290,6 +4290,11 @@ pub(crate) const RT_EXPORTS: &[crate::modules::Item] = &[
     ("font", Export::Function(font, 2), Ts::Internal),
     ("metaUrl", Export::Function(meta_url, 1), Ts::Internal),
     ("ref", Export::Function(ref_, 3), Ts::Internal),
+    (
+        "target",
+        Export::Function(crate::env::set_target, 1),
+        Ts::Internal,
+    ),
 ];
 
 /// `metaUrl(path)`: what `import.meta.url` of the app's module `path`
@@ -4717,6 +4722,41 @@ mod tests {
         host.eval_script("body.js", "failBody = true; reset()")
             .unwrap();
         assert_eq!(texts(&host), ["outer caught body"]);
+    }
+
+    #[test]
+    fn reentrant_memo_failure_still_routes_to_its_error_boundary() {
+        let host = Host::new().unwrap();
+        host.eval_source(&format!(
+            r#"{BOUNDARY}
+            import {{ computed, untracked }} from "nsh";
+            const s = signal(0);
+            globalThis.s = s;
+            const Reentrant = () => {{
+                const m = computed(() => {{
+                    const v = s();
+                    if (v === 1) {{
+                        s.set(2);
+                        untracked(m);
+                        throw new Error("binding");
+                    }}
+                    return v;
+                }});
+                const t = element("text");
+                insert(t, () => "v" + m());
+                return t;
+            }};
+            mount(() => {{
+                const v = element("view");
+                insert(v, boundary(() => component(Reentrant, {{}}), "outer"));
+                return v;
+            }});
+            "#
+        ))
+        .unwrap();
+        assert_eq!(texts(&host), ["v0"]);
+        assert!(host.eval_script("reenter.js", "s.set(1)").is_ok());
+        assert_eq!(texts(&host), ["set v2", "outer caught binding"]);
     }
 
     /// A function fallback is called with the error and the reset whatever

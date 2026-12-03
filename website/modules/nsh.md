@@ -327,6 +327,14 @@ brand("#e11d48");
 setTheme(null); // the app's theme again
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+Sets how far overlays stay from the window's edges: menus and their submenus, popovers, tooltips, hover cards and popups are placed, flipped and shrunk inside the window's safe area minus this margin, so none touches the edge. The default is 8 points; `0` lets them reach the edges. An overlay's own `margin` prop wins. Rust: `set_snap_to_window_margin(px(points))`.
+
 ## appInfo
 
 ```ts
@@ -1231,6 +1239,31 @@ What the monitor measured over the last second, read once a second while it meas
 <If when={perfStats()}>
   <Text>{`${Math.round(perfStats()!.fps)} FPS`}</Text>
 </If>
+```
+
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+What the user last gave the app input with: `"keyboard"` after a key press (a modifier alone does not count), `"pointer"` after a mouse button, a pen or a finger went down, and `null` before any input. It is the input [`focus-visible:`](../docs/tailwind.md) follows. Each input is reported before it acts, so an event handler reads the input that caused its event: a press reads `"pointer"`, the Return or Space that pressed a focused control reads `"keyboard"`. Reactive; it changes when the user switches between the two. Rust: `input_modality() -> Option<InputModality>`.
+
+On phones and tablets a finger is `"pointer"` and a hardware keyboard's keys are `"keyboard"`. Whether an on-screen keyboard's keys count is the platform's (the web counts every `keydown`), so let the choices that depend on it come from presses and keys rather than typing there.
+
+A menu that closes on a choice can give the focus back the way the user came: to the button that opened it when the keyboard chose (the WAI-ARIA menu button pattern), to the field the user works in when a pointer did.
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
 ```
 
 ### shadersAvailable
@@ -3070,6 +3103,9 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  load(table: string | KeymapSection[]): void;
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
 };
 
 interface KeyBindingOptions {
@@ -3092,6 +3128,39 @@ interface KeyBindingOptions {
 A binding made inside a `<Window>` is window-scoped: it fires only while that window has the focus. A binding made in the app root is app-wide; `scope: "app"` makes that explicit, and `scope: "window"` in the app root is an error (there is no window to scope to). A Rust binding lives as long as the component (the owner) that made it; the handler gets the keystroke as written.
 
 Shortcuts work on macOS, Windows, Linux and in browsers (the browser's own keys, such as Ctrl+T or Cmd+W, never reach the page), and on iOS and Android with a hardware keyboard: an iPad's, a Mac's running an iPad app, a tablet's or a Chromebook's, the simulator's and the emulator's. The same code runs everywhere; without a keyboard, no key fires the bindings.
+
+### Actions and the JSON keymap
+
+An **action** is a named command, `namespace::Name` (`editor::Rename`, `menu::SelectNext`). The keymap maps keystrokes to actions, and the code that does the work handles the action, not the key. Users and apps can then change a key without touching that code.
+
+```tsx
+import { keymap } from "nsh";
+
+keymap.load([
+  { bindings: { "mod+k": "workspace::Search" } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+]);
+keymap.onAction("workspace::Search", () => openSearch());
+keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
+
+keymap.bind("mod+p", "workspace::Search");  // rebind
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // unbind
+```
+
+| TS | Rust (`nsh_core::actions`) |
+|---|---|
+| `keymap.load(table)` | `ActionKeymap::load_json(json)` |
+| `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
+| `keymap.onAction(name, handler)` | — (handlers on components come with the component migration) |
+
+- **Defaults per platform.** The keymap starts with the platform's table (macOS, Windows, Linux; iOS follows macOS, Android follows Linux, a browser follows the OS it runs on). Redo, for example, is `cmd+shift+z` on macOS, `ctrl+y` on Windows (which also accepts `ctrl+shift+z`) and `ctrl+shift+z` on Linux. `ActionKeymap::defaults(os, apple_keyboard)` gives it in Rust. [`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) lists every default action with its keys on the three platforms side by side.
+- **Built-in contexts.** The default tables cover every built-in component: `Editor` (and `Editor && completing`), `TextField`, `RichEditor`, `Slider`, `NumberInput`, `TimeField`, `Tabs`, `Select`, `Combobox`, `Listbox`, `Tree`, `DataTable`, `Calendar`, `EmojiPicker`, `Menu`, `MenuBar`, `CommandPalette`, and `Dialog`, `Popover`, `Sheet`, `Tooltip` (Escape is `overlay::Dismiss`, so it can be unbound per context). Each platform keeps its own conventions: macOS uses Command and arrow combinations (`cmd+left` for line start, `ctrl+cmd+e` for rename) and no function keys; Windows and Linux use `home`, `ctrl+home`, `f2` and `f12`.
+- **Overrides.** Tables load in order. The same keystroke in the same context, loaded later, rebinds it; `null` unbinds it.
+- **Contexts.** A section's `context` is a predicate tested against the key contexts of the focused element and its ancestors, innermost first: a name (`Editor`), `!`, `&&`, `||`, `key == value`, `key != value` and parentheses. The innermost context with a binding of the keystroke decides, even when it unbinds it; bindings without a context belong to the root and come last.
+- **Arguments.** An action is its name or `[name, args]`; the handler gets `{ action, args, keystroke }`.
+
+> [!NOTE]
+> Elements do not carry key contexts yet, so only root bindings (no `context`) fire at runtime for now. Context bindings already load, override and resolve (`ActionKeymap::resolve`), and the built-in components move to them next.
 
 ### keymap.bind
 

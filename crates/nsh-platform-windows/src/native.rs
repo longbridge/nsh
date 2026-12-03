@@ -44,8 +44,19 @@
 
 #[cfg(feature = "media")]
 mod video;
+
+pub(crate) fn clear_thread_cache() {
+    #[cfg(feature = "media")]
+    video::clear_thread_cache();
+}
 #[cfg(feature = "webview")]
 mod web;
+#[cfg(feature = "webview")]
+mod web_evaluation;
+#[cfg(feature = "webview")]
+mod web_input;
+#[cfg(feature = "webview")]
+mod web_scheme;
 
 use std::{
     cell::{Cell, RefCell},

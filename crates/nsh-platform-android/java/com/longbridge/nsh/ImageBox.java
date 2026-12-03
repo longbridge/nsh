@@ -30,6 +30,8 @@ final class ImageBox extends View implements Node {
 
     @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        // Under a sibling that takes touches there, the touch is that one's (Box.covered).
+        if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && Box.covered(this)) return false;
         if (e.getActionMasked() == android.view.MotionEvent.ACTION_DOWN && decor.clipsOut(this, e.getX(), e.getY())) {
             return false;
         }
@@ -42,7 +44,11 @@ final class ImageBox extends View implements Node {
      * applies per draw op and the shadow fades with the content. */
     @Override
     public boolean hasOverlappingRendering() {
-        return !decor.hasOuterShadows();
+        if (decor.hasOuterShadows()) return false;
+        return previous != null
+                || decor.hasAnyDecoration()
+                || getForeground() != null
+                || (getBackground() != null && getBackground() != decor);
     }
 
     final int id;
@@ -190,7 +196,11 @@ final class ImageBox extends View implements Node {
         if (fading > 0) {
             alpha = Math.min(1, (android.os.SystemClock.uptimeMillis() - fadeStart) / (float) fading);
             if (alpha < 1) postInvalidateOnAnimation();
-            else previous = null;
+            else {
+                // The fade is over: its shader would keep the old bitmap.
+                previous = null;
+                previousPaint.setShader(null);
+            }
         }
         if (previous != null) draw(canvas, previous, previousWidth, previousHeight, previousPaint, 255);
         if (content != null) draw(canvas, content, contentWidth, contentHeight, paint, Math.round(alpha * 255));

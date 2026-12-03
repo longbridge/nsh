@@ -175,6 +175,21 @@ fn window_bar() -> impl IntoElement {
 
 ## 文件和文件夹
 
+用 `nsh_core::data_dir()` 查找存放 SQLite 数据库等持久文件的目录，用 `nsh_core::cache_dir()` 查找
+存放可重新生成文件的目录。Rust 组件和 `#[native_module]` 中的同步、异步函数都可以调用这两个函数。
+
+两个路径都属于当前加载的 NSH 应用。数据目录与 `process.dataDir` 以及组件中调用的
+`nsh_core::prelude::data_dir()` 一致。缓存目录是所配置的缓存根目录下该应用的子目录。
+Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
+
+在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
+写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
 每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
 （`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
@@ -366,7 +381,10 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 （`Callback<A, R>`：Rust 在调用中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`）。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
-或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。事件处理函数
+或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
+用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
+（`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的

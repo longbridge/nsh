@@ -5,7 +5,11 @@ use std::rc::Rc;
 use nsh_core::{
     ResizeMode,
     color::Hsla,
-    element::{InContext, Reactive, Renderer, StyleRefinement},
+    desktop::MenuRole,
+    element::{
+        InContext, Reactive, Renderer, StyleRefinement,
+        desktop::{MenuItem, popup_menu_at},
+    },
     geometry::{DefiniteLength, Length},
     keymap::Modifiers,
     prelude::*,
@@ -64,10 +68,28 @@ pub struct TextViewProps {
     /// it), while anchors in the document (`#…`) are only reported.
     #[prop(default)]
     pub links: Prop<TextViewLinks>,
+    /// The items of the menu a right click opens on the desktops, in
+    /// order. Built in: `{ id: "openLink" }` (does what a press on the link
+    /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
+    /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
+    /// the app's, shown everywhere in the view. Every choice is reported
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// The default is the link's two items; `[]` leaves every right click
+    /// to the platform. Whether the text outside links listens (an item
+    /// that is not a link's) is read when the view is made.
+    #[prop(default = default_context_menu())]
+    pub context_menu: Prop<Vec<TextViewMenuItem>>,
     /// Whether code blocks show the scroll indicator of their horizontal
     /// scroll view (default true).
     #[prop(default = true)]
     pub code_block_scrollbar: Prop<bool>,
+    /// Whether code blocks name their language where the view shows it:
+    /// in a terminal, a label above the code (default true). Off where the
+    /// app names the language itself, around the view (a header of its
+    /// own over a view that shows only the code); the code is highlighted
+    /// by its language either way.
+    #[prop(default = true)]
+    pub code_block_language_label: Prop<bool>,
     /// Whether tables show the scroll indicator of their horizontal scroll
     /// view (default true).
     #[prop(default = true)]
@@ -141,6 +163,66 @@ pub struct TextViewMath {
     pub display: bool,
 }
 
+/// The items of a [`TextView`]'s context menu by default: the link's.
+fn default_context_menu() -> Vec<TextViewMenuItem> {
+    vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+    ]
+}
+
+/// An item of a [`TextView`]'s context menu (`contextMenu`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewMenuItem {
+    /// Which it is: `"openLink"`, `"copyLink"` and `"copy"` are built in,
+    /// other ids are the app's.
+    pub id: SharedString,
+    /// What it shows; a built-in item has its own.
+    #[prop(skip_none)]
+    pub label: Option<SharedString>,
+}
+
+impl TextViewMenuItem {
+    /// Opens the link as a press on it does (`onLinkPress`, and `links`).
+    pub const OPEN_LINK: &str = "openLink";
+    /// Copies the link's URL.
+    pub const COPY_LINK: &str = "copyLink";
+    /// The platform's Copy of the selection.
+    pub const COPY: &str = "copy";
+
+    /// Item `id`.
+    pub fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: None,
+        }
+    }
+
+    /// Showing `label`.
+    pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Whether it is one of the link's built-in items.
+    fn of_link(&self) -> bool {
+        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+}
+
+/// An item of a [`TextView`]'s context menu was chosen
+/// (`onContextMenuSelect`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewContextMenuSelectEvent {
+    /// The item's id.
+    pub id: SharedString,
+    /// The URL of the link the menu was opened on, none outside links.
+    #[prop(skip_none)]
+    pub url: Option<SharedString>,
+}
+
 /// What a press on a link of a [`TextView`] does (`links`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
 pub enum TextViewLinks {
@@ -182,6 +264,10 @@ pub enum TextViewEvent {
     /// view's selection is the one there is, and it reports it.
     #[args(event)]
     SelectionChange(TextViewSelectionEvent),
+    /// An item of the context menu was chosen (after a built-in one did
+    /// its part): its id, and the link's URL when it was opened on one.
+    #[args(event)]
+    ContextMenuSelect(TextViewContextMenuSelectEvent),
 }
 
 /// The methods of a [`TextView`]'s ref.
@@ -378,7 +464,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         reported: reported.clone(),
     });
+    // The text outside links listens only when the items have some for it:
+    // without a listener the platform's own menu shows there.
+    let text_menu = context_menu(
+        &props.context_menu.get_untracked(),
+        None,
+        cx,
+        TextViewLinks::Report,
+    );
     view()
+        .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
         .gap(px(BLOCK_GAP))
         .text_size(px(BODY_SIZE))
@@ -419,13 +514,32 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
             |row: &Row| (row.index, row.block.kind().to_owned()),
             move |row, _| {
                 let plugins = row_plugins.clone();
+                // The runs of a long list this row has shown (`deferred_list`):
+                // kept by the row, so a render of it again keeps them shown.
+                let shown = ShownRuns::default();
                 // A node as the row's root: an `Each` keeps rows by their
                 // root's key, which a region has none of. The block takes
                 // the row's place among the blocks (`first:`, `last:`).
+                let table_shape = row
+                    .with_untracked(|r| matches!(&*r.block, Block::Table(_)))
+                    .then(|| computed(move || row.with(|r| regular_table_shape(&r.block))));
                 view().__pass_position(true).child(dynamic(move || {
                     let cx = Cx::read(&props, cx, plugins.clone(), math_loaded);
+                    if !is_terminal()
+                        && props.options.get().streaming
+                        && cx.caret.is_none()
+                        && cx.render_table_actions.is_none()
+                        && let Some((width, align)) = table_shape.and_then(|shape| shape.get())
+                    {
+                        return cx.streaming_grid(row, width, align);
+                    }
                     let row = row.get();
                     cx.task.set(row.tasks_before);
+                    if !props.options.get().streaming
+                        && let Some(list) = cx.deferred_list(&row, &shown)
+                    {
+                        return list;
+                    }
                     cx.block(&row.block, &row.index.to_string(), row.last, row.before)
                 }))
             },
@@ -535,6 +649,8 @@ struct Cx {
     styles: TextViewStyles,
     selectable: bool,
     code_scroll_indicator: bool,
+    /// Whether a terminal's code block names its language above it.
+    code_language_label: bool,
     table_scrollbar: bool,
     caret: Option<Slot>,
     render_custom: Option<Renderer<CustomNode>>,
@@ -564,6 +680,7 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
+    context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
 }
 
@@ -579,6 +696,7 @@ impl Cx {
             styles: props.styles.get(),
             selectable: props.selectable.get(),
             code_scroll_indicator: props.code_block_scrollbar.get(),
+            code_language_label: props.code_block_language_label.get(),
             table_scrollbar: props.table_scrollbar.get(),
             caret: props.streaming_caret.get(),
             render_custom: props.render_custom.get(),
@@ -598,6 +716,7 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
+            context_menu: props.context_menu.get(),
             scope,
         }
     }
@@ -614,17 +733,16 @@ impl Cx {
     /// the app when `links` says so.
     fn link_press(&self, url: SharedString) -> impl Fn(&PressEvent) + Clone + 'static {
         let (scope, links) = (self.scope, self.links);
-        move |press: &PressEvent| {
-            scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
-                url: url.clone(),
-                modifiers: press.modifiers,
-            }));
-            if links == TextViewLinks::Open && !url.starts_with('#') {
-                // Whether it opened is the platform's to show; a refused
-                // URL or capability is logged.
-                drop(open_url(url.to_string()));
-            }
-        }
+        move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
+    }
+
+    /// The context menu of a link to `url` (none outside links), when its
+    /// items have any for it.
+    fn link_menu(
+        &self,
+        url: Option<SharedString>,
+    ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -966,18 +1084,36 @@ impl Cx {
         key: &str,
         tail: bool,
     ) -> AnyElement {
-        let n = items.len();
+        self.list_column(ordered)
+            .children(self.list_rows((ordered, start, loose), items, key, tail, 0..items.len()))
+            .into_element()
+    }
+
+    fn list_column(&self, ordered: bool) -> View {
         let kind = if ordered {
             Part::OrderedList
         } else {
             Part::UnorderedList
         };
+        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
+    }
+
+    fn list_rows(
+        &self,
+        (ordered, start, loose): (bool, u32, bool),
+        items: &[ListItem],
+        key: &str,
+        tail: bool,
+        range: std::ops::Range<usize>,
+    ) -> Vec<View> {
+        let n = items.len();
         let depth = self.list_depth.get();
         let terminal = is_terminal();
         // A terminal's numbers right-aligned to the widest, so the items'
         // content stays in line.
         let digits = (start as usize + n.saturating_sub(1)).to_string().len();
-        let rows = items.iter().enumerate().map(|(i, item)| {
+        let rows = range.map(|i| {
+            let item = &items[i];
             let key = format!("{key}.{i}");
             // A press on a task's box reports it; the item's first line
             // names the box to an assistive technology.
@@ -1147,11 +1283,153 @@ impl Cx {
         self.list_depth.set(depth.saturating_add(1));
         let rows: Vec<_> = rows.collect();
         self.list_depth.set(depth);
-        // Loose or not, items are as close (Allsum's paragraphs in items
-        // have no margins); a loose item's own blocks are a gap apart.
-        self.parts(view().flex_col().gap(px(ITEM_GAP)), &[Part::List, kind])
-            .children(rows)
-            .into_element()
+        rows
+    }
+
+    fn deferred_list(&self, row: &Row, shown: &ShownRuns) -> Option<AnyElement> {
+        const RUN: usize = 16;
+        let Block::List {
+            ordered,
+            start,
+            loose,
+            items,
+        } = &*row.block
+        else {
+            return None;
+        };
+        if items.len() < 6 * RUN
+            || is_terminal()
+            || self.caret.is_some()
+            || !self.typed.is_empty()
+            || self.classes != TextViewClasses::default()
+            || self.styles.changes_copy()
+        {
+            return None;
+        }
+        // Every unvisited run is a real text in reading order. Only use this
+        // representation when a native copy consists of the list markers and
+        // paragraph texts: task controls, attachments and custom renderers
+        // keep their own views.
+        let shape = (*ordered, *start, *loose);
+        let count = items.len();
+        let key = Rc::<str>::from(row.index.to_string());
+        let context = Rc::new(self.clone());
+        let mut column = self.list_column(*ordered);
+        // Permanent endpoints let Select All keep its anchor and focus while
+        // intervening runs gain their styled rows.
+        column = column.children(self.list_rows(shape, items, &key, false, 0..1));
+        for from in (1..count - 1).step_by(RUN) {
+            let end = (from + RUN).min(count - 1);
+            let mut copy = String::new();
+            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+                let [Block::Paragraph { content }] = &item.children[..] else {
+                    return false;
+                };
+                if item.checked.is_some() || !copyable_inlines(content) {
+                    return false;
+                }
+                if i != 0 {
+                    copy.push('\n');
+                }
+                let line_start = copy.len();
+                let marker = if *ordered {
+                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
+                } else {
+                    std::borrow::Cow::Borrowed(bullet(0))
+                };
+                // Match `nsh_core::selection::marker_of`: copies prepend markers up to 4 chars.
+                if marker.chars().count() <= 4 {
+                    copy.push_str(&marker);
+                    copy.push(' ');
+                }
+                let text_start = copy.len();
+                super::document::inline_text(content, &mut copy);
+                if copy.len() == text_start {
+                    // Empty items have no selected characters, so `SelectionModel` omits their marker.
+                    copy.truncate(line_start);
+                }
+                true
+            });
+            if !plain {
+                column = column.children(self.list_rows(shape, items, &key, false, from..end));
+                continue;
+            }
+            let copy: SharedString = copy.into();
+            let revealed = shown.run(from);
+            let block = row.block.clone();
+            let cx = context.clone();
+            let key = key.clone();
+            let lines = end - from;
+            let shown = shown.clone();
+            column = column.child(dynamic(move || {
+                if revealed.get() {
+                    let Block::List { items, .. } = &*block else {
+                        unreachable!()
+                    };
+                    return cx
+                        .list_rows(shape, items, &key, false, from..end)
+                        .into_iter()
+                        .map(IntoElement::into_element)
+                        .collect();
+                }
+                // Plain texts supply wrapping and the complete copy until
+                // the parent's overscan reaches this run. The probe asks for the rows once, after this render: a
+                // render writes no state.
+                let asked = std::cell::Cell::new(false);
+                let shown = shown.clone();
+                let probe = virtual_list(1, move |_| {
+                    if !asked.replace(true) {
+                        shown.show(from);
+                    }
+                    view()
+                })
+                .viewport(ListViewport::Parent)
+                .estimated_item_size(px(
+                    lines as f32 * (BODY_SIZE * BODY_LINE + ITEM_GAP) - ITEM_GAP
+                ))
+                .absolute()
+                .inset_0()
+                .pointer_events(PointerEvents::None);
+                // A text a row: laid out as the rows are (each its own
+                // line box, so rounded as theirs; the gaps between them;
+                // bold and code runs as wide as theirs), so showing them
+                // moves nothing after the run. Its characters are the
+                // copy's, the marker and the item's text.
+                let Block::List { items, .. } = &*block else {
+                    unreachable!()
+                };
+                let rows = items[from..end]
+                    .iter()
+                    .zip(copy.split('\n'))
+                    .enumerate()
+                    .map(|(i, (item, line))| {
+                        let [Block::Paragraph { content }] = &item.children[..] else {
+                            unreachable!()
+                        };
+                        let mut plain = String::new();
+                        super::document::inline_text(content, &mut plain);
+                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
+                        text("")
+                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
+                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                            .when(cx.selectable, |t| t.select_text())
+                    });
+                vec![
+                    view()
+                        .flex_col()
+                        .gap(px(ITEM_GAP))
+                        .ps(px(LIST_INDENT))
+                        .children(rows)
+                        .child(probe)
+                        .into_element(),
+                ]
+            }));
+        }
+        Some(
+            column
+                .children(self.list_rows(shape, items, &key, row.last, count - 1..count))
+                .into_element(),
+        )
     }
 
     /// A GitHub alert: a box tinted with its kind's color, its icon before
@@ -1319,7 +1597,7 @@ impl Cx {
     /// a Cell each side (at most the text's width, its longer lines
     /// wrapping), from the text's left edge, with no rows of padding; its
     /// language named above it in reverse (` ts `, bold, on the border
-    /// color).
+    /// color), unless the app names it (`codeBlockLanguageLabel`).
     fn terminal_code_block(&self, code: &CodeBlock, tail: bool) -> AnyElement {
         let body = match &self.highlighter {
             Some(h) => text("").children(h.spans(code)),
@@ -1337,7 +1615,7 @@ impl Cx {
             .language
             .as_deref()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
+            .filter(|l| self.code_language_label && !l.is_empty())
             .map(|l| {
                 self.chrome(text(format!(" {l} ")))
                     .flex_none()
@@ -1567,34 +1845,14 @@ impl Cx {
                 column_floor(cells.filter_map(|row| at(row, c).map(|i| &row[i])))
             })
             .collect();
-        let tracks = floors
-            .iter()
-            .map(|f| format!("minmax({f:.2}rem, auto)"))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let tracks = grid_tracks(&floors);
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
         // Row 0 is the header's, when there is one.
         let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
         for (r, cells) in rows.enumerate().skip(headless) {
-            let head = r == 0;
             let line = i16::try_from(r + 1 - headless).unwrap_or(i16::MAX);
-            let row_parts: &[Part] = if head {
-                &[Part::TableRow, Part::TableHead]
-            } else {
-                &[Part::TableRow]
-            };
-            let cell_parts: &[Part] = if head {
-                &[Part::TableCell, Part::TableHeaderCell]
-            } else {
-                &[Part::TableCell]
-            };
-            // First, so the cells are drawn over it.
-            let row = view()
-                .row_start(line)
-                .col_span_full()
-                .when(head, |v| v.bg(move || theme().muted));
-            grid.push(self.parts(row, row_parts).into_element());
+            grid.push(self.grid_row_background(r, line));
             // Each cell where it starts, as wide as it spans; the columns no
             // cell covers (a short row) are empty cells.
             let mut placed = Vec::new();
@@ -1610,59 +1868,177 @@ impl Cx {
             placed.extend((col..columns).map(|c| (c, 1, &[][..])));
             grid.extend(placed.into_iter().map(|(c, span, content)| {
                 let end = tail && r == last_row && c + span == columns;
-                let key = format!("{key}.{r}.{c}");
-                let t = match only_images(content) {
-                    Some(images) => {
-                        let column = self.image_column(&images, &key);
-                        match align(c) {
-                            ColumnAlign::Center => column.items_center(),
-                            ColumnAlign::Right => column.items_end(),
-                            ColumnAlign::Left | ColumnAlign::None => column,
-                        }
-                        .into_element()
-                    }
-                    None => {
-                        let t = self.paragraph(content, &key, end);
-                        match align(c) {
-                            ColumnAlign::Center => t.text_center(),
-                            ColumnAlign::Right => t.text_right(),
-                            ColumnAlign::Left => t.text_left(),
-                            ColumnAlign::None => t,
-                        }
-                        .into_element()
-                    }
-                };
-                // On the cell, so its classes can set another weight. Each
-                // cell draws its right and bottom lines, the grid the top
-                // and left ones: no line is drawn twice.
-                let cell = view()
-                    .row_start(line)
-                    // Start and end lines: a span would replace the start.
-                    .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
-                    .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
-                    .py(px(8.0))
-                    .px(px(12.0))
-                    .border_r_1()
-                    .border_b_1()
-                    .border_color(move || theme().border)
-                    .when(head, |v| {
-                        v.text_size(px(CODE_SIZE))
-                            .text_color(move || theme().muted_foreground)
-                    });
-                self.parts(cell, cell_parts).child(t).into_element()
+                let content = self.grid_content(content, &format!("{key}.{r}.{c}"), end, align(c));
+                self.grid_cell(r, line, c, span)
+                    .child(content)
+                    .into_element()
             }));
         }
         let actions = self.render_table_actions.as_ref().map(|r| {
             self.chrome(view())
                 .child(r.render(format!("table:{key}"), table.clone()))
         });
+        self.grid_frame(
+            tracks,
+            Length::from(rems(floors.iter().sum())),
+            actions,
+            grid,
+        )
+    }
+
+    /// Keep the grid and the cells of completed Markdown rows mounted while
+    /// their last sibling is being written. Other document shapes (including
+    /// spanning HTML cells), action slots and carets use the general renderer.
+    fn streaming_grid(
+        &self,
+        row: ReadSignal<Row>,
+        columns: usize,
+        align: Vec<ColumnAlign>,
+    ) -> AnyElement {
+        let cache = std::cell::RefCell::new(GridRowCache::default());
+        let projection = computed(move || {
+            row.with(|r| {
+                let Block::Table(table) = &*r.block else {
+                    return Vec::new();
+                };
+                cache.borrow_mut().update(table, columns)
+            })
+        });
+        let floors = computed(move || {
+            projection.with(|rows| rows.last().map(|r| r.floors.clone()).unwrap_or_default())
+        });
+        let key = row.with_untracked(|r| r.index.to_string());
+        let cx = self.clone();
+        cx.line.set(TABLE_SIZE * TABLE_LINE);
+        let rows = each(
+            projection,
+            |r| r.index,
+            move |item, _| {
+                let r = item.with_untracked(|r| r.index);
+                let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
+                let mut cells = Vec::with_capacity(columns + 1);
+                cells.push(cx.grid_row_background(r, line));
+                for c in 0..columns {
+                    let cx = cx.clone();
+                    let text_key = format!("{key}.{r}.{c}");
+                    let alignment = align.get(c).copied().unwrap_or_default();
+                    let cell = cx.grid_cell(r, line, c, 1);
+                    cells.push(
+                        cell.child(dynamic(move || {
+                            item.with(|record| {
+                                cx.grid_content(
+                                    record
+                                        .cells
+                                        .get(c)
+                                        .map_or(&[], |cell| cell.content.as_slice()),
+                                    &text_key,
+                                    false,
+                                    alignment,
+                                )
+                            })
+                        }))
+                        .into_element(),
+                    );
+                }
+                cells
+            },
+        );
+        self.grid_frame(
+            move || floors.with(|f| grid_tracks(f)),
+            move || Length::from(rems(floors.with(|f| f.iter().sum()))),
+            None,
+            vec![rows],
+        )
+    }
+
+    fn grid_row_background(&self, r: usize, line: i16) -> AnyElement {
+        let head = r == 0;
+        let parts: &[Part] = if head {
+            &[Part::TableRow, Part::TableHead]
+        } else {
+            &[Part::TableRow]
+        };
+        self.parts(
+            view()
+                .row_start(line)
+                .col_span_full()
+                .when(head, |v| v.bg(move || theme().muted)),
+            parts,
+        )
+        .into_element()
+    }
+
+    fn grid_content(
+        &self,
+        content: &[Inline],
+        key: &str,
+        end: bool,
+        align: ColumnAlign,
+    ) -> AnyElement {
+        match only_images(content) {
+            Some(images) => {
+                let column = self.image_column(&images, key);
+                match align {
+                    ColumnAlign::Center => column.items_center(),
+                    ColumnAlign::Right => column.items_end(),
+                    ColumnAlign::Left | ColumnAlign::None => column,
+                }
+                .into_element()
+            }
+            None => {
+                let t = self.paragraph(content, key, end);
+                match align {
+                    ColumnAlign::Center => t.text_center(),
+                    ColumnAlign::Right => t.text_right(),
+                    ColumnAlign::Left => t.text_left(),
+                    ColumnAlign::None => t,
+                }
+                .into_element()
+            }
+        }
+    }
+
+    fn grid_cell(&self, r: usize, line: i16, c: usize, span: usize) -> View {
+        let head = r == 0;
+        let cell_parts: &[Part] = if head {
+            &[Part::TableCell, Part::TableHeaderCell]
+        } else {
+            &[Part::TableCell]
+        };
+        // On the cell, so its classes can set another weight. Each
+        // cell draws its right and bottom lines, the grid the top
+        // and left ones: no line is drawn twice.
+        let cell = view()
+            .row_start(line)
+            // Start and end lines: a span would replace the start.
+            .col_start(i16::try_from(c + 1).unwrap_or(i16::MAX))
+            .col_end(i16::try_from(c + 1 + span).unwrap_or(i16::MAX))
+            .py(px(8.0))
+            .px(px(12.0))
+            .border_r_1()
+            .border_b_1()
+            .border_color(move || theme().border)
+            .when(head, |v| {
+                v.text_size(px(CODE_SIZE))
+                    .text_color(move || theme().muted_foreground)
+            });
+        self.parts(cell, cell_parts)
+    }
+
+    fn grid_frame(
+        &self,
+        tracks: impl IntoReactive<SharedString>,
+        minimum: impl IntoReactive<Length>,
+        actions: Option<View>,
+        grid: Vec<AnyElement>,
+    ) -> AnyElement {
         // As wide as the view, never narrower than the floors: past them,
         // the scroll view moves it.
         let frame = view()
             .grid()
-            .grid_template_columns(SharedString::from(tracks))
+            .grid_template_columns(tracks)
             .w_full()
-            .min_w(rems(floors.iter().sum()))
+            .min_w(minimum)
             .border_t_1()
             .border_l_1()
             .border_color(move || theme().border);
@@ -1877,6 +2253,9 @@ impl Cx {
                     // draws its characters as an `<a href>`), as a `Link`
                     // carries its `href`.
                     .__link_href(Reactive::Static(Some(url.clone())))
+                    .when_some(self.link_menu(Some(url.clone())), |t, menu| {
+                        t.on_context_menu(menu)
+                    })
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }
@@ -2188,6 +2567,82 @@ fn inline_image_shift(height: Points, line: f32) -> Points {
 /// A link's URL and title.
 type LinkTo = (SharedString, Option<SharedString>);
 
+/// A press on the link to `url`: reported, and opened outside the app
+/// when `links` says so.
+fn press_link(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    url: &SharedString,
+    modifiers: Modifiers,
+) {
+    scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
+        url: url.clone(),
+        modifiers,
+    }));
+    if links == TextViewLinks::Open && !url.starts_with('#') {
+        // Whether it opened is the platform's to show; a refused URL or
+        // capability is logged.
+        drop(open_url(url.to_string()));
+    }
+}
+
+/// What a right click shows of `items`: over the link to `url`, every
+/// item; outside links, all but the link's. None when that is nothing, so
+/// the platform's own menu shows.
+fn context_menu(
+    items: &[TextViewMenuItem],
+    url: Option<SharedString>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+    let items: Vec<TextViewMenuItem> = items
+        .iter()
+        .filter(|item| url.is_some() || !item.of_link())
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(move |e: &ContextMenuEvent| {
+        let menu = items
+            .iter()
+            .map(|item| {
+                let id = item.id.clone();
+                let url = url.clone();
+                let chosen = move || {
+                    match (&*id, &url) {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                            press_link(scope, links, url, Modifiers::default())
+                        }
+                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                            drop(set_clipboard(url.to_string()))
+                        }
+                        _ => {}
+                    }
+                    scope.emit(TextViewEvent::ContextMenuSelect(
+                        TextViewContextMenuSelectEvent {
+                            id: id.clone(),
+                            url: url.clone(),
+                        },
+                    ));
+                };
+                let entry = match &*item.id {
+                    TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
+                    TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
+                    TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
+                    other => MenuItem::new(other),
+                };
+                let entry = match &item.label {
+                    Some(label) => entry.label(label.to_string()),
+                    None => entry,
+                };
+                entry.on_select(chosen)
+            })
+            .collect();
+        drop(popup_menu_at(menu, e.page_position));
+    })
+}
+
 /// A link's URL and title, borrowed from its document.
 type LinkRef<'a> = (&'a str, Option<&'a str>);
 
@@ -2478,6 +2933,69 @@ const TASK_BOX: f32 = 15.0;
 /// The size of an alert's icon.
 const ALERT_ICON: f32 = 16.0;
 
+/// A grid of one cell per column can keep the same positioned cell nodes.
+fn regular_table_shape(block: &Block) -> Option<(usize, Vec<ColumnAlign>)> {
+    let Block::Table(table) = block else {
+        return None;
+    };
+    let n = table.head.len();
+    (n > 0
+        && table.align.len() <= n
+        && std::iter::once(&table.head)
+            .chain(&table.rows)
+            .all(|row| row.len() == n && row.iter().all(|c| c.span() == 1)))
+    .then(|| (n, table.align.clone()))
+}
+
+fn grid_tracks(floors: &[f32]) -> SharedString {
+    floors
+        .iter()
+        .map(|f| format!("minmax({f:.2}rem, auto)"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .into()
+}
+
+#[derive(Clone, PartialEq)]
+struct GridRow {
+    index: usize,
+    cells: Rc<[super::TableCell]>,
+    // Column floors through this row, so replacing even the widest last
+    // cell restores the right minimum without measuring earlier cells.
+    floors: Rc<[f32]>,
+}
+
+#[derive(Default)]
+struct GridRowCache(Vec<GridRow>);
+
+impl GridRowCache {
+    fn update(&mut self, table: &Table, columns: usize) -> Vec<GridRow> {
+        let rows = std::iter::once(&table.head).chain(&table.rows);
+        let same = self
+            .0
+            .iter()
+            .zip(rows.clone())
+            .take_while(|(old, row)| old.cells.as_ref() == row.as_slice())
+            .count();
+        self.0.truncate(same);
+        for (index, cells) in rows.enumerate().skip(same) {
+            let mut floors = self
+                .0
+                .last()
+                .map_or_else(|| vec![0.0; columns], |r| r.floors.to_vec());
+            for (floor, cell) in floors.iter_mut().zip(cells) {
+                *floor = floor.max(column_floor(std::iter::once(cell)));
+            }
+            self.0.push(GridRow {
+                index,
+                cells: cells.clone().into(),
+                floors: floors.into(),
+            });
+        }
+        self.0.clone()
+    }
+}
+
 /// A block of the top level, as its row gets it.
 #[derive(Clone, PartialEq)]
 struct Row {
@@ -2490,6 +3008,61 @@ struct Row {
     before: Before,
     /// Whether it is the last block, which the caret follows.
     last: bool,
+}
+
+/// Inlines whose rendered copy is exactly their document text.
+fn copyable_inlines(inlines: &[Inline]) -> bool {
+    inlines.iter().all(|inline| match inline {
+        Inline::Text { .. } | Inline::Code { .. } | Inline::Keyboard { .. } | Inline::Break => true,
+        Inline::Strong { content }
+        | Inline::Emphasis { content }
+        | Inline::Strikethrough { content }
+        | Inline::Underline { content }
+        | Inline::Highlight { content, .. }
+        | Inline::TextStyle { content, .. }
+        | Inline::Superscript { content }
+        | Inline::Subscript { content }
+        | Inline::Small { content } => copyable_inlines(content),
+        _ => false,
+    })
+}
+
+/// The runs of a long list (`Cx::deferred_list`) a row has shown, by their
+/// first item: made with the row, outside its renders, so a render again
+/// (a theme, a prop) keeps the rows a scroll brought in.
+#[derive(Clone)]
+struct ShownRuns {
+    owner: Owner,
+    runs: Rc<std::cell::RefCell<std::collections::HashMap<usize, Signal<bool>>>>,
+}
+
+impl Default for ShownRuns {
+    fn default() -> Self {
+        Self {
+            owner: Owner::current(),
+            runs: Rc::default(),
+        }
+    }
+}
+
+impl ShownRuns {
+    /// Whether the run from item `from` is shown, made in the row's scope.
+    fn run(&self, from: usize) -> Signal<bool> {
+        *self
+            .runs
+            .borrow_mut()
+            .entry(from)
+            .or_insert_with(|| self.owner.run(|| signal(false)))
+    }
+
+    /// Shows the run from item `from` at the next frame, not in the render
+    /// that asks: a task of the row's, so it outlives the probe that asked.
+    fn show(&self, from: usize) {
+        let run = self.run(from);
+        self.owner.run(|| {
+            request_animation_frame(move |_| run.set(true));
+        });
+    }
 }
 
 /// What comes before a block in its column, for the room above it.
@@ -2715,6 +3288,31 @@ mod tests {
     use nsh_core::geometry::{Percentage, Points};
 
     use super::*;
+
+    #[test]
+    fn streaming_table_retains_completed_cells_and_restores_column_floors() {
+        let cell =
+            |text: &str| super::super::TableCell::new(vec![Inline::Text { text: text.into() }]);
+        let mut table = Table {
+            head: vec![cell("H")],
+            rows: vec![vec![cell("a")]],
+            ..Default::default()
+        };
+        let mut cache = GridRowCache::default();
+        let initial = cache.update(&table, 1);
+        table.rows.push(vec![cell(&"宽".repeat(40))]);
+        let wider = cache.update(&table, 1);
+        assert!(Rc::ptr_eq(&initial[1].cells, &wider[1].cells));
+        assert!(wider[2].floors[0] > initial[1].floors[0]);
+        table.rows[1] = vec![cell("")];
+        let narrower = cache.update(&table, 1);
+        assert!(Rc::ptr_eq(&initial[1].cells, &narrower[1].cells));
+        assert_eq!(narrower[2].floors, initial[1].floors);
+        table.rows.clear();
+        let truncated = cache.update(&table, 1);
+        assert_eq!(truncated.len(), 1);
+        assert!(Rc::ptr_eq(&initial[0].cells, &truncated[0].cells));
+    }
 
     fn image(src: &str) -> Inline {
         Inline::Image(Image::new(src))

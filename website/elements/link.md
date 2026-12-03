@@ -98,8 +98,8 @@ destination before following it, whatever the link's text says.
   `docs/intro`) or an `#anchor` shows as written, with control, bidirectional and invisible characters as
   percent-escapes. A disabled link shows no hint.
 - A link's `title` shows above the destination in the same hint (`<Link href="https://nsh.dev/docs" title="The
-  guide">`). It is optional: without it the hint shows the destination alone. It names the page; the link's content
-  and `accessibilityLabel` are still what it reads as.
+  guide">`). It is optional: without it the hint shows the destination alone, and without `href` the hint still
+  shows the title alone. It names the page; the link's content and `accessibilityLabel` are still what it reads as.
 - Links in text show it the same way: a [TextView](./text-view.md) document's links show their Markdown title
   (`[docs](https://example.com "The guide")`) above the destination.
 - An app's [`tooltip`](./tooltip.md) on a link is a separate overlay of its own, not the link's title. It shows above by

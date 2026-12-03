@@ -9,7 +9,12 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use ratatui_core::layout::Position;
 
-use crate::{Handled, key_scheme::Action, mount::Mounter, render::Geometry};
+use crate::{
+    Handled,
+    key_scheme::{Action, typed_text},
+    mount::Mounter,
+    render::Geometry,
+};
 
 /// A link of a text that is a stop of Tab (`TextLink::focus_stop`): no
 /// view of its own, it stands after its text `view` in the focus order,
@@ -897,13 +902,60 @@ impl Keyboard {
         found.consumed()
     }
 
+    /// A key no binding took (`stroke`, or none the keymap can name) that
+    /// types `key` (the terminal's character, in its case and layout:
+    /// [`typed_text`]) goes to the app's bindings of typed characters (a
+    /// list's typeahead, [`nsh_core::keymap::Keymap::find_typed`]); one
+    /// that fires is reported with the text. True when the key is consumed.
+    /// The terminal composes text itself: only what it committed comes.
+    pub(crate) fn typed(
+        &self,
+        tree: &Mounter,
+        key: &str,
+        stroke: Option<Keystroke>,
+        modifiers: nsh_core::keymap::Modifiers,
+        repeat: bool,
+        control: &EngineControl,
+    ) -> bool {
+        if !tree.keymap.takes_typed() {
+            return false;
+        }
+        let Some(text) = typed_text(key) else {
+            return false;
+        };
+        let editing = self
+            .focused
+            .and_then(|id| tree.get(id))
+            .is_some_and(|v| v.kind == ViewKind::Input);
+        // A binding passing the key through took it.
+        if stroke.is_some_and(|stroke| tree.keymap.find(stroke, editing, repeat) != KeyMatch::None) {
+            return false;
+        }
+        let mut focus = nsh_core::keymap::KeyFocus::default();
+        focus.editing = editing;
+        match tree
+            .keymap
+            .find_typed(ROOT_ID, text, modifiers, focus, repeat, false)
+        {
+            KeyMatch::Fire(id) => {
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    nsh_core::keymap::typed_payload(id, text),
+                );
+                true
+            }
+            KeyMatch::Held => true,
+            KeyMatch::None | KeyMatch::Notify(_) => false,
+        }
+    }
+
     pub(crate) fn action(
         &mut self,
         action: Action,
         tree: &mut Mounter,
         geometry: &[Geometry],
         control: &EngineControl,
-        modifiers: nsh_core::keymap::Modifiers,
     ) -> Handled {
         match action {
             Action::Next | Action::Previous | Action::Left | Action::Right => {
@@ -1030,18 +1082,14 @@ impl Keyboard {
                 if !has_press(events) {
                     return Handled::Ignored;
                 }
-                let position =
-                    nsh_core::Point::new(g.frame.size.width / 2.0, g.frame.size.height / 2.0);
-                let payload = EventPayload::Press(nsh_core::PressEvent {
-                    position,
-                    page_position: g.frame.origin + position,
-                    modifiers,
-                    // A keyboard activation, not a click.
-                    clicks: 0,
-                });
+                // A keyboard activation has no pointer to report: no
+                // payload, as the other backends and the headless driver
+                // press a control from the keyboard, so an app's listener
+                // reads it the same way everywhere (typed listeners and
+                // scripts get `PressEvent::default()`, no clicks).
                 for event in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                     if events.contains(event) {
-                        control.dispatch_event(g.id, event, payload.clone());
+                        control.dispatch_event(g.id, event, EventPayload::None);
                     }
                 }
                 Handled::Yes

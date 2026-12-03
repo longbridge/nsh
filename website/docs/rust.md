@@ -200,6 +200,23 @@ the app's own, and the module has the menus (`set_application_menu`,
 
 ## Files and folders
 
+Use `nsh_core::data_dir()` for files you need to keep, such as a SQLite database, and
+`nsh_core::cache_dir()` for files you can regenerate. These functions work in Rust components and in
+synchronous and asynchronous `#[native_module]` calls.
+
+Both paths are scoped to the loaded NSH app. The data path matches `process.dataDir` and
+`nsh_core::prelude::data_dir()` in components. The cache path is the app's directory under the configured cache
+root. On Android the defaults are `filesDir/nsh/<app id>` and `cacheDir/nsh/<app id>`.
+
+Handle `None` when a path is unavailable, such as on the web, in headless tests without configured paths,
+or for the cache path when disk caching is off. Create the directory before writing. To use a path in background
+work, read it on the engine thread and pass the returned `PathBuf` to the worker.
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 On the desktops, Rust code shows the system's file dialogs and hands local paths to
 the system, each answer awaited in a task: `pick_paths` with an `OpenDialog`
 (`OpenDialog::files()`, `::folders()` or `::files_and_folders()`), `pick_save_path`
@@ -403,7 +420,11 @@ returning a value gives `Promise<T>`. Arguments and results are typed from the s
 `(value: number) => void` for a `Callback<f64>`, and `#[args(balance)] listener: Callback<f64>` names the argument,
 `(balance: number) => void`). A function that starts listening is named `on(event, listener)` and returns `Stop`
 (`Stop::new(|| …)`), which TSX gets as a function that stops it (`() => void`); it runs once, when TSX calls it or
-when what called `on` goes (a component, or the module's run under hot reload). An event's handler gets one object: a variant's value is its field `value`, which
+when what called `on` goes (a component, or the module's run under hot reload). State the app shares that Rust owns
+(a session, a sync engine's status) is a `Signal<T>` or `Memo<T>` a function with `cx` (or an `async` one) returns,
+often `global::<T>()`: TSX gets `Accessor<T>` (`const copies = await Ledger.copies()`), a read-only `() => T` its
+reactive graph tracks, so `{copies().count}` updates when Rust sets it, one JS turn later; TSX writes through the
+module's functions. An event's handler gets one object: a variant's value is its field `value`, which
 `#[args(price)]` on the variant names (`onSelect({ price })`), and `#[args(open, reason)]` names the fields of a
 variant of several. An argument of
 the wrong type throws a `TypeError` in the call, or rejects the Promise of one that returns a Promise; an `Err`

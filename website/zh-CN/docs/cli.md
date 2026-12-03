@@ -218,11 +218,12 @@ nsh package [ENTRY] --target ios|ios-simulator|android|macos|linux|windows|web [
 | `--build <BUILD>` | 构建号。 |
 | `--icon <ICON>` | 应用图标：正方形 PNG，最好是 1024×1024。 |
 | `--sign <IDENTITY>` | iOS 设备和 macOS：代码签名身份，例如 `"Apple Development: …"` 或 `"Developer ID Application: …"`。在 macOS 上启用 Hardened Runtime 和安全时间戳。 |
-| `--profile <FILE>` | iOS 设备：描述文件（`.mobileprovision`），entitlements 取自其中。可以重复传入，给每个应用扩展（`nsh.json` `ios.extensions`）各传一个。 |
+| `--profile <FILE>` | iOS 设备：描述文件（`.mobileprovision`），entitlements 取自其中。可以重复传入，给每个应用扩展（`nsh.json` `ios.extensions`）各传一个。macOS：应用的描述文件（`.provisionprofile`），会被嵌入，授予只有描述文件才能授予的 entitlements 和应用身份；配合 `--format pkg` 时为 Mac App Store 描述文件（见[打包](./packaging.md#the-mac-app-store)）。 |
+| `--installer-sign <IDENTITY>` | macOS `--format pkg`：为安装包签名的身份，例如 `"3rd Party Mac Developer Installer: …"`。 |
 | `--keystore <FILE>` | Android：release keystore。默认使用 `~/.android/debug.keystore` 中的调试密钥（不存在时创建）。 |
 | `--key-alias <ALIAS>` | Android：keystore 中的密钥别名。 |
 | `--keystore-password <PASSWORD>` | Android：keystore 密码，也可从 `NSH_KEYSTORE_PASSWORD` 读取。 |
-| `--format <FORMAT>` | Android：`apk`（默认）或 `aab`，即用于 Google Play 的 Android App Bundle，使用 `jarsigner` 签名。Linux：`appimage`、`flatpak`、`deb` 或 `rpm`，在目录和压缩包之外另行生成（见 [Linux](./linux.md)）。不能与 `--run` 同时使用。 |
+| `--format <FORMAT>` | Android：`apk`（默认）或 `aab`，即用于 Google Play 的 Android App Bundle，使用 `jarsigner` 签名。Linux：`appimage`、`flatpak`、`deb` 或 `rpm`，在目录和压缩包之外另行生成（见 [Linux](./linux.md)）。macOS：`pkg`，在 `.app` 之外另行生成 Mac App Store 安装包，需要 `--sign`、`--profile` 和 `--installer-sign`（见[打包](./packaging.md#the-mac-app-store)）。不能与 `--run` 同时使用。 |
 | `--abi <ABI>` | Android：APK 包含的 ABI（`arm64-v8a`、`armeabi-v7a`、`x86_64`），可重复或用逗号分隔。默认：`arm64-v8a` 和 `armeabi-v7a`，加上 `--run` 时还有设备的 ABI。 |
 | `--arch <ARCH>` | macOS：应用运行的处理器，`arm64`（Apple 芯片）、`x86_64`（Intel）或 `universal`（两者合在一个可执行文件里）。默认：本机的。为另一种处理器编 runner 需要它的 Rust target（`rustup target add x86_64-apple-darwin`）。 |
 | `--run` | 打包完成后安装并启动应用：在模拟器中（`ios-simulator`）或在已连接的 Android 设备上；`macos`、`linux` 和 `windows` 则直接启动它；`web` 在本机提供站点服务，并打印其地址。 |
@@ -252,12 +253,12 @@ nsh package my-app --target miniprogram --out dist
 
 名字由小写字母、数字和短横线组成，以字母开头。`PATH` 上没有对应程序时，`nsh` 会说明这一点并列出自带的 target。[构建平台](./platform-extensions.md)介绍了这样的平台需要实现什么。
 
-## nsh update
+## nsh upgrade
 
 把已安装的 `nsh` 更新到所在渠道的最新构建；指定渠道即切换（与 `rustup update nightly` 一致）（[安装](./installation.md#更新)）。
 
 ```sh
-nsh update [stable|nightly]
+nsh upgrade [stable|nightly]
 ```
 
 ## nsh add
@@ -282,12 +283,14 @@ nsh add nsh-extra --features camera                  # 开启 crate 的 Cargo fe
 
 nshm 的构建脚本和过程宏会在应用构建时执行，它的代码以应用的权限运行：请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
 
-## nsh upgrade
+## nsh update
 
-把应用的 nshm（全部或指定的几个）升级到其要求接受的最新版本，并锁定在 `nsh.lock`；Rust nshm 在应用 crate 中的依赖随之更新。要越过某个要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
+把应用的 nshm（全部或指定的几个）更新到 `nsh.json` 中要求接受的最新版本，并锁定在 `nsh.lock`，与 `cargo update` 一致；Rust nshm 在应用 crate 中的依赖随之更新。
+
+`nsh.json` 保持不变，只有一种情况例外：随 nsh 发布的 nshm（`nsh-extra`）的版本要求已被当前 `nsh` 超出时，没有别的版本可选，会先改为要求当前 nsh 的版本（nsh 0.8 下 `"^0.7.0"` 变成 `"^0.8"`）。要越过其他要求，在 `nsh.json` 中修改它，或用新的要求运行 `nsh add`。
 
 ```sh
-nsh upgrade [NAME]...
+nsh update [NAME]...
 ```
 
 ## nsh remove
@@ -300,7 +303,7 @@ nsh remove <NAME>...
 
 ## nsh component
 
-添加、删除或列出已安装 `nsh` 旁边的运行时：它所在平台之外的那些（`android`、`android-symbols`、`ios`、`web`、`gpui`、`tui`），以及 Windows 上 `nsh package` 用的链接器（`windows-linker`）。需要某个运行时的命令第一次运行时会自己添加它（[安装](./installation.md#组件)）。
+添加、删除或列出已安装 `nsh` 旁边的运行时：它所在平台之外的那些（`android`、`android-symbols`、`ios`、`web`、`gpui`、`tui`），以及 Windows、Apple 芯片 Mac 和 Linux 上 `nsh package` 用的链接器（`windows-linker`、`macos-linker`、`linux-linker`）。需要某个运行时的命令第一次运行时会自己添加它（[安装](./installation.md#组件)）。
 
 ```sh
 nsh component list
@@ -329,6 +332,7 @@ nsh update-manifest [<ARCHIVE>...] [--package <FILE.nshpkg>] [--entry <DIR>] [--
 根据各平台 `nsh package` 产出的压缩包写出 `latest.json`（加 `--key` 时还有 `latest.json.sig`）；加 `--package` 时还写入应用代码的签名包（`nsh publish` 产出），写入前会按应用 id 和 `updater.packages.roots` 校验它，详见 [OTA 更新](/zh-CN/docs/ota-updates)。一个版本可以只有包。
 `--notes <TAG>=<FILE>` 加入另一种语言（BCP 47 标签）的更新说明，写在清单旁边的 `notes.<TAG>.md`；需要同时给不带标签的 `--notes`。
 `--previous <ARCHIVE>` 传入上一版本某平台的压缩包，在清单旁写出从它到新版本的补丁（`<压缩包>.from-<版本>.patch`）；运行那个版本的应用会下载补丁，而不是整个压缩包。
+`--base-url <URL>` 让压缩包、补丁和多语言说明的地址写成它下面的绝对地址，而不是清单旁的相对地址；在 GitHub 上传这个 Release 自己的 `https://github.com/<owner>/<repo>/releases/download/<tag>`，这样发布新版本后地址不会跟着移动（见[应用更新](/zh-CN/docs/app-updates#publish-a-release)）。
 
 ### nsh certify
 
@@ -497,3 +501,11 @@ nsh publish ios <IPA> [--app-id <ID>] [--issuer-id <ID>] [--key-id <ID>] [--priv
 `NSH_APP_STORE_APP_ID`、`NSH_APP_STORE_ISSUER_ID`、`NSH_APP_STORE_KEY_ID` 和
 `NSH_APP_STORE_PRIVATE_KEY` 环境变量提供。App ID 默认读 `nsh.json` 的 `store.ios.appId`，私钥默认读
 `~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8`，配置好的应用只需 `nsh publish ios <IPA>`。签名、凭据和处理流程见[发布到 App Store](./publish.md#upload-to-testflight)。
+
+## nsh publish macos
+
+```sh
+nsh publish macos <PKG> [--app-id <ID>] [--issuer-id <ID>] [--key-id <ID>] [--private-key <PATH>]
+```
+
+把 Mac App Store 安装包（`nsh package --target macos --format pkg`）上传到 App Store Connect，处理范围与 `nsh publish ios` 处理 IPA 相同，参数和环境变量也相同。App ID 默认读 `nsh.json` 的 `store.macos.appId`。`nsh publish status macos` 与 `nsh publish doctor macos` 报告发布状态并检查配置。见[发布到 Mac App Store](./publish.md#publish-to-the-mac-app-store)。

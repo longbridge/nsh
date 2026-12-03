@@ -1023,10 +1023,15 @@ pub(crate) fn after(wait: Duration, f: impl FnOnce() + 'static) -> Option<usize>
 }
 
 /// Stops a timer of [`after`].
-fn cancel(id: usize) {
+pub(crate) fn cancel(id: usize) {
     // SAFETY: a thread timer this thread made.
     let _ = unsafe { KillTimer(None, id) };
-    TIMERS.with(|t| t.borrow_mut().remove(&id));
+    let _ = TIMERS.try_with(|t| t.borrow_mut().remove(&id));
+}
+
+#[cfg(test)]
+pub(crate) fn pending_timer_count() -> usize {
+    TIMERS.with(|t| t.borrow().len())
 }
 
 unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
@@ -1608,6 +1613,11 @@ impl Effects {
 
 thread_local! {
     static EFFECTS: RefCell<Option<Effects>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_thread_cache() {
+    let _ = EFFECTS.try_with(|e| e.borrow_mut().take());
+    let _ = BITMAPS.try_with(|b| b.borrow_mut().clear());
 }
 
 /// True when `dc` records into a command list: what it draws is played back

@@ -93,11 +93,11 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     // Return and Space on a focused control fire only the focus' own
     // bindings; else the control takes them (`input::key`).
     let control = crate::input::control_activation_target(surface, event).is_some();
-    let Some(keystroke) = keystroke(event) else {
-        return false;
-    };
+    // A key another layout types no US key for (`keystroke` is none) can
+    // still type text.
+    let stroke = keystroke(event);
     // The dev host's Cmd+R reloads, whatever the app binds.
-    if cfg!(feature = "dev") && keystroke.reloads(Os::MacOs) {
+    if cfg!(feature = "dev") && stroke.is_some_and(|k| k.reloads(Os::MacOs)) {
         return false;
     }
     // Only the bindings of the window the key is in (and JS's) take it.
@@ -107,13 +107,32 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     focus.editing = editing;
     focus.control = control;
     focus.covered = crate::input::focus_covered(surface);
-    let found = table.find_with(window_root, keystroke, focus, event.isARepeat());
+    let repeat = event.isARepeat();
+    let found = match stroke {
+        Some(keystroke) => table.find_with(window_root, keystroke, focus, repeat),
+        None => nsh_core::keymap::KeyMatch::None,
+    };
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(id as f64)),
         );
+    }
+    if found == nsh_core::keymap::KeyMatch::None && table.takes_typed() {
+        // What the key types on the layout in use, in its case (Option's
+        // characters too); a dead key types none yet.
+        let text = event.characters().map(|t| t.to_string()).unwrap_or_default();
+        let modifiers = crate::input::modifiers(event.modifierFlags());
+        let typed = table.find_typed(window_root, &text, modifiers, focus, repeat, true);
+        if let Some(id) = typed.fired() {
+            surface.event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, &text),
+            );
+        }
+        return typed.consumed();
     }
     found.consumed()
 }
@@ -189,7 +208,7 @@ pub(crate) fn keystroke(event: &NSEvent) -> Option<Keystroke> {
         121 => Key::PageDown,
         _ => match function_key(code) {
             Some(n) => Key::F(n),
-            None => Key::Char(character(event, modifiers.shift)?),
+            None => Key::Char(character(event, modifiers)?),
         },
     };
     Some(Keystroke { modifiers, key })
@@ -203,8 +222,14 @@ pub(crate) fn reloads(event: &NSEvent) -> bool {
 
 /// The character `event`'s key types without modifiers (Shift included:
 /// Shift+/ is `shift+/`), in lower case; on a layout that types no ASCII
-/// there, the US layout's character of the key, as menus match it.
-fn character(event: &NSEvent, shift: bool) -> Option<char> {
+/// there, the US layout's character of the key, as menus match it. With
+/// Command or Control, a number row key is its US digit, as menus match it
+/// too: Czech types `+` on the 1 key and AZERTY `&` (#3859).
+fn character(event: &NSEvent, modifiers: Modifiers) -> Option<char> {
+    if let Some(digit) = shortcut_digit(event.keyCode(), modifiers) {
+        return Some(digit);
+    }
+    let shift = modifiers.shift;
     // A letter is the same key with Shift or without: the event's own
     // letter, as without Shift. Applying no modifiers translates the key
     // code again through the current layout, which for a key code from
@@ -224,6 +249,15 @@ fn character(event: &NSEvent, shift: bool) -> Option<char> {
         Some(c) if c.is_ascii_graphic() => Some(c.to_ascii_lowercase()),
         _ => crate::input::us_key(event.keyCode()),
     }
+}
+
+/// The US digit of the number row key `code` when `modifiers` make the key
+/// a shortcut (Command or Control): none for another key or without them.
+fn shortcut_digit(code: u16, modifiers: Modifiers) -> Option<char> {
+    if !(modifiers.cmd || modifiers.ctrl) {
+        return None;
+    }
+    crate::input::us_key(code).filter(char::is_ascii_digit)
 }
 
 /// The letter, in lower case, that `typed` (an event's characters) starts
@@ -281,5 +315,37 @@ mod tests {
         assert_eq!(super::letter("1"), None);
         assert_eq!(super::letter("é"), None);
         assert_eq!(super::letter(""), None);
+    }
+
+    /// With Command or Control, a number row key is its US digit whatever
+    /// the layout types there (Czech `+` on 1, #3859); without them, the
+    /// layout's own character decides.
+    #[test]
+    fn a_number_row_shortcut_is_its_us_digit() {
+        use nsh_core::keymap::Modifiers;
+        let cmd = Modifiers {
+            cmd: true,
+            ..Modifiers::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let cmd_shift = Modifiers { shift: true, ..cmd };
+        // kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_0.
+        assert_eq!(super::shortcut_digit(18, cmd), Some('1'));
+        assert_eq!(super::shortcut_digit(19, ctrl), Some('2'));
+        assert_eq!(super::shortcut_digit(29, cmd_shift), Some('0'));
+        // Not the number row: kVK_ANSI_A, kVK_ANSI_Equal.
+        assert_eq!(super::shortcut_digit(0, cmd), None);
+        assert_eq!(super::shortcut_digit(24, cmd), None);
+        // No shortcut modifier.
+        assert_eq!(super::shortcut_digit(18, Modifiers::default()), None);
+        let alt_shift = Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(super::shortcut_digit(18, alt_shift), None);
     }
 }

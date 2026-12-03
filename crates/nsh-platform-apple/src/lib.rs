@@ -27,6 +27,11 @@ pub mod image_source;
 #[doc(hidden)]
 pub mod network;
 pub mod notifications;
+// ImageIO's decoding and encoding of the images the macOS and iOS pickers
+// prepare, no API of apps': hidden from the docs, so it stays out of what
+// NSH keeps compatible.
+#[doc(hidden)]
+pub mod picked_image;
 // Whether a view shows through the ancestors that clip it, for the backends'
 // view trees, no API of apps': hidden from the docs, so it stays out of what
 // NSH keeps compatible.

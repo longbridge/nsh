@@ -727,6 +727,10 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        // As with the main window: the window server shows a commit a
+        // frame or two after it is made.
+        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
+        std::thread::sleep(PRESENT);
         self.on_main(move |surface, _| {
             let window =
                 crate::window::window_of(surface, window).ok_or("no such window is open")?;

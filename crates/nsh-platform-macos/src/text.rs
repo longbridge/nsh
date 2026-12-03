@@ -44,7 +44,7 @@ use rustc_hash::FxHashMap;
 
 mod raster;
 
-pub(crate) use raster::{Rasters, State as RasterState, prerender};
+pub(crate) use raster::{Rasters, State as RasterState, UNIT as UNIT_RECT, prerender};
 
 /// Identifies a font: size bits, weight, family, italic, OpenType features.
 type FontKey = (u32, u16, Option<FontFamily>, bool, u8);
@@ -556,6 +556,7 @@ impl CoreTextEngine {
         &self,
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
+        indent: Option<Points>,
     ) -> CFRetained<CFMutableAttributedString> {
         let string =
             CFMutableAttributedString::new(None, 0).expect("CFAttributedStringCreateMutable");
@@ -585,6 +586,7 @@ impl CoreTextEngine {
         let paragraph = self.paragraphs.get(paragraph_key(
             text,
             self.tallest_attachment_line(text, alignments),
+            indent.map_or(0.0, |indent| indent.0 as CGFloat),
         ));
         // No colors: [`draw`] takes them from the text it draws, so a text
         // that only changes its colors keeps this typesetting
@@ -799,11 +801,11 @@ fn line_height(text: &AttributedText) -> CGFloat {
 
 /// The paragraph settings of a text: its alignment, writing direction and
 /// fixed line height bounds. The key of [`ParagraphStyles`].
-type ParagraphKey = (u8, i8, u64, u64);
+type ParagraphKey = (u8, i8, u64, u64, u64);
 
 /// `tallest`: the height a line holding an attachment needs (see
 /// `CoreTextEngine::tallest_attachment_line`); lines may grow up to it.
-fn paragraph_key(text: &AttributedText, tallest: CGFloat) -> ParagraphKey {
+fn paragraph_key(text: &AttributedText, tallest: CGFloat, indent: CGFloat) -> ParagraphKey {
     let alignment = match text.align {
         // React Native: the right side in right-to-left layouts.
         TextAlign::Auto if text.rtl => CTTextAlignment::Right,
@@ -825,6 +827,7 @@ fn paragraph_key(text: &AttributedText, tallest: CGFloat) -> ParagraphKey {
         direction.0,
         line_height.to_bits(),
         line_height.max(tallest).to_bits(),
+        indent.to_bits(),
     )
 }
 
@@ -833,6 +836,7 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
     let direction = CTWritingDirection(key.1);
     let line_height = CGFloat::from_bits(key.2);
     let max_line_height = CGFloat::from_bits(key.3);
+    let indent = CGFloat::from_bits(key.4);
     let setting = |spec, value: *const c_void, size| CTParagraphStyleSetting {
         spec,
         valueSize: size,
@@ -859,6 +863,13 @@ fn paragraph_style(key: ParagraphKey) -> CFRetained<CTParagraphStyle> {
         settings.push(setting(
             CTParagraphStyleSpecifier::MaximumLineHeight,
             (&raw const max_line_height).cast(),
+            size_of::<CGFloat>(),
+        ));
+    }
+    if indent != 0.0 {
+        settings.push(setting(
+            CTParagraphStyleSpecifier::FirstLineHeadIndent,
+            (&raw const indent).cast(),
             size_of::<CGFloat>(),
         ));
     }
@@ -1157,11 +1168,59 @@ fn cut_line_x(
     }
 }
 
+/// The prepared text with an optional first-line indent.
+fn prepare_options(
+    engine: &CoreTextEngine,
+    text: &AttributedText,
+    alignments: &nsh_core::AttachmentAlignments,
+    indent: Option<Points>,
+) -> Prepared {
+    let string = engine.attributed_string(text, alignments, indent);
+    let attributed: &CFAttributedString = &string;
+    // SAFETY: a valid attributed string.
+    let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
+    Prepared {
+        framesetter,
+        typesetting: Default::default(),
+        length: text.text.encode_utf16().count() as CFIndex,
+        string,
+        max_lines: text.max_lines,
+        ellipsize: text.ellipsize,
+        align: text.align,
+        rtl: text.rtl,
+        writing_direction: text.writing_direction,
+        strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
+        strut_up: if line_height(text) > 0.0 {
+            let style = text.paragraph_strut_or_first();
+            let font = engine.fonts.get(&style);
+            // SAFETY: a valid font.
+            let (ascent, descent, leading) =
+                unsafe { (font.ascent(), font.descent(), font.leading()) };
+            // CoreText reports fixed-height line ascents in whole
+            // points; quantize the strut the same way so a line of only
+            // smaller spans lands exactly on a root-font line's baseline.
+            Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
+        } else {
+            None
+        },
+        attachments: text
+            .attachments
+            .iter()
+            .map(|a| {
+                (
+                    a.index as CFIndex,
+                    engine.attachment_metrics(text, a, alignments).0,
+                )
+            })
+            .collect(),
+    }
+}
+
 impl TextEngine for CoreTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
+        prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
     }
 
     fn prepare_aligned(
@@ -1169,45 +1228,16 @@ impl TextEngine for CoreTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        let string = self.attributed_string(text, alignments);
-        let attributed: &CFAttributedString = &string;
-        // SAFETY: a valid attributed string.
-        let framesetter = unsafe { CTFramesetter::with_attributed_string(attributed) };
-        Prepared {
-            framesetter,
-            typesetting: Default::default(),
-            length: text.text.encode_utf16().count() as CFIndex,
-            string,
-            max_lines: text.max_lines,
-            ellipsize: text.ellipsize,
-            align: text.align,
-            rtl: text.rtl,
-            writing_direction: text.writing_direction,
-            strut_size: text.paragraph_strut_or_first().font_size.0 as CGFloat,
-            strut_up: if line_height(text) > 0.0 {
-                let style = text.paragraph_strut_or_first();
-                let font = self.fonts.get(&style);
-                // SAFETY: a valid font.
-                let (ascent, descent, leading) =
-                    unsafe { (font.ascent(), font.descent(), font.leading()) };
-                // CoreText reports fixed-height line ascents in whole
-                // points; quantize the strut the same way so a line of only
-                // smaller spans lands exactly on a root-font line's baseline.
-                Some((ascent + (line_height(text) - (ascent + descent + leading)) / 2.0).round())
-            } else {
-                None
-            },
-            attachments: text
-                .attachments
-                .iter()
-                .map(|a| {
-                    (
-                        a.index as CFIndex,
-                        self.attachment_metrics(text, a, alignments).0,
-                    )
-                })
-                .collect(),
-        }
+        prepare_options(self, text, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        prepare_options(self, text, alignments, options.indent)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -2493,6 +2523,23 @@ pub(crate) fn caret_at(state: &crate::view::ViewState, x: f32, y: f32) -> u32 {
         .offset
 }
 
+/// Where a selecting drag at `(x, y)` (view coordinates) puts the caret:
+/// above the text its start, below it its end, as a browser selects when
+/// the pointer leaves a text up or down; beside it, on the nearest line
+/// ([`caret_at`]: past a line's end, its end).
+fn drag_caret_at(state: &crate::view::ViewState, x: f32, y: f32) -> u32 {
+    if let Some(drawn) = state.text.as_ref() {
+        let content = drawn.content;
+        if y < content.top().0 {
+            return 0;
+        }
+        if y >= content.bottom().0 {
+            return drawn.text.text.encode_utf16().count() as u32;
+        }
+    }
+    caret_at(state, x, y)
+}
+
 /// The rectangles (view coordinates) the characters `start..end` of the
 /// text view with `state` cover, one per line (the box of a selectable
 /// view's selection, the test agent's spans).
@@ -2734,7 +2781,7 @@ pub(crate) fn selection_drag(
     }
     let range = {
         let state = view.state();
-        let caret = caret_at(&state, x, y);
+        let caret = drag_caret_at(&state, x, y);
         with_selection(view, |s, drawn| {
             extend(&drawn.text.text, s.anchor.get(), caret, s.unit.get())
         })
@@ -3450,7 +3497,7 @@ mod tests {
                 Size::new(Points(12.0), Points(10.0)),
                 ResolvedTextStyle::default(),
             );
-            let string = engine.attributed_string(&text, &Default::default());
+            let string = engine.attributed_string(&text, &Default::default(), None);
             assert_eq!(
                 super::CFAttributedString::length(&string) as usize,
                 text.text.encode_utf16().count()
@@ -3467,6 +3514,82 @@ mod tests {
             let layout = engine.layout(&prepared, size);
             assert!(!engine.lines(&layout).is_empty());
         }
+    }
+
+    /// CSS's `text-indent`: CoreText starts the first line of each
+    /// paragraph `indent` in from the leading edge.
+    #[test]
+    fn text_indent_starts_each_paragraphs_first_line_in() {
+        use nsh_core::TextOptions;
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push(
+            "one two three four five six seven eight nine ten\
+             \nsecond paragraph starts here too",
+            ResolvedTextStyle {
+                font_size: Points(16.0),
+                ..Default::default()
+            },
+        );
+        let width = Points(220.0);
+        let lines = |indent: f32| {
+            let options = TextOptions::default().indent(Points(indent));
+            let prepared = engine.prepare_with(&text, &Default::default(), &options);
+            let size = engine.measure(&prepared, Some(width));
+            let layout = engine.layout(&prepared, size);
+            let layout = layout
+                .downcast::<super::CoreTextLayout>()
+                .expect("a CoreText layout");
+            (
+                layout
+                    .lines
+                    .iter()
+                    .map(|line| line.origin.x)
+                    .collect::<Vec<_>>(),
+                layout
+                    .lines
+                    .iter()
+                    // SAFETY: a valid line.
+                    .map(|line| unsafe { line.line.string_range() }.location)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (plain, _) = lines(0.0);
+        let (indented, starts) = lines(48.0);
+        assert!(plain[0].abs() < 0.5, "flush left by default");
+        assert!(
+            (indented[0] - 48.0).abs() < 0.5,
+            "the first line starts 48 in: {indented:?}"
+        );
+        // A measure counts the indent in, as the box the text draws in
+        // has to hold it.
+        let measured = |indent: f32| {
+            let options = TextOptions::default().indent(Points(indent));
+            let prepared = engine.prepare_with(&text, &Default::default(), &options);
+            engine.measure(&prepared, None).width.0
+        };
+        assert!(
+            (measured(48.0) - measured(0.0) - 48.0).abs() < 0.5,
+            "{} wide indented, {} flush",
+            measured(48.0),
+            measured(0.0)
+        );
+        // The paragraph after the break starts in too.
+        let second = text.text.find('\n').map_or(0, |at| at as isize + 1);
+        let at = starts
+            .iter()
+            .position(|start| *start >= second)
+            .expect("a second paragraph");
+        assert!(
+            (indented[at] - 48.0).abs() < 0.5,
+            "the second paragraph's first line starts 48 in: {indented:?}"
+        );
+        // A negative one is no indent: the first line keeps its edge.
+        let (hanging, _) = lines(-48.0);
+        assert!(
+            hanging[0].abs() < 0.5,
+            "a negative indent does not hang the first line: {hanging:?}"
+        );
     }
 
     /// A `fontFamily` list sets text in the first family the Mac has, the

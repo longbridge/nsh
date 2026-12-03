@@ -31,11 +31,11 @@ use objc2_foundation::{
     NSString,
 };
 use objc2_ui_kit::{
-    NSFontAttributeName, NSForegroundColorAttributeName, NSTextAlignment, UIColor, UIControl,
-    UIControlEvents, UIEdgeInsets, UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress,
-    UIPressesEvent, UIResponder, UIReturnKeyType, UITextAutocapitalizationType,
-    UITextAutocorrectionType, UITextField, UITextSmartDashesType, UITextSmartQuotesType,
-    UITextView, UIView, UIViewAutoresizing,
+    NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
+    UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets,
+    UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
+    UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
+    UITextSmartDashesType, UITextSmartQuotesType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -89,6 +89,9 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// `autoFocus` was asked for while the view had no window, where UIKit
+    /// answers `false` to `becomeFirstResponder`: taken once it is in one.
+    focus_when_shown: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -115,6 +118,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_when_shown: Cell::new(false),
         }
     }
 }
@@ -269,6 +273,13 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
         }
     }
 );
@@ -525,6 +536,13 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
         }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
+        }
     }
 );
 
@@ -756,6 +774,32 @@ fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
+/// `becomeFirstResponder` for a view that has no window yet, and that answer
+/// used to be dropped: an input mounted together with the container it arrives
+/// in (a field made with the panel it sits in) got no keyboard at all, and
+/// nothing tried again, since configuration runs once. What UIKit refuses is
+/// kept on the input and taken in `didMoveToWindow`.
+fn auto_focus_now(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    } else {
+        ivars.focus_when_shown.set(true);
+    }
+}
+
+/// Takes a focus UIKit refused while the input had no window, now that it has
+/// one (`didMoveToWindow`).
+fn take_owed_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.focus_when_shown.get() && view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    }
 }
 
 /// What a component's edit menu offers of `action`, while it has one open
@@ -1318,6 +1362,8 @@ impl Input {
         if config.multiline != multiline {
             let text = self.text();
             let focused = self.editor_view().isFirstResponder();
+            let label = self.editor_view().accessibilityLabel(mtm);
+            let identifier = self.editor_view().accessibilityIdentifier();
             self.editor_view().removeFromSuperview();
             self.editor = if config.multiline {
                 Editor::Area {
@@ -1328,6 +1374,10 @@ impl Input {
                 Editor::Line(Field::new(mtm))
             };
             self.attach(target);
+            self.editor_view()
+                .setAccessibilityLabel(label.as_deref(), mtm);
+            self.editor_view()
+                .setAccessibilityIdentifier(identifier.as_deref());
             self.set_text(&text);
             self.set_content(self.content);
             if focused {
@@ -1416,7 +1466,7 @@ impl Input {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            auto_focus_now(self.editor_view());
         }
     }
 
@@ -1464,16 +1514,19 @@ impl Input {
     }
 
     /// Sets the text from JS unless the user typed since JS saw `count`;
-    /// during a composition the value waits for it to end.
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
+    /// during a composition the value waits for it to end. True when it is
+    /// dropped as stale now: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
         // The marked text is read too: the callback reporting a composition
         // that just started may still be queued behind this batch.
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
             self.pending = Some((text.to_owned(), count));
-            return;
+            return false;
         }
         self.pending = None;
+        let stale = count != self.count;
         self.apply_value(text, count);
+        stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
@@ -1805,5 +1858,30 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    /// An `autoFocus` asked for while the input had no window: UIKit answers
+    /// `false` to `becomeFirstResponder` for a view without one, and that
+    /// answer used to be dropped, since configuration runs once. The ask is
+    /// kept on the input and taken when it is in a window, which the keyboard
+    /// suite cannot show: a simulator with a hardware keyboard has UIKit take
+    /// the field itself.
+    #[test]
+    fn a_focus_asked_for_without_a_window_is_kept_until_the_view_has_one() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees it. (A `UIWindow` cannot be
+        // made here, and would check for the main thread.)
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let field = Field::new(mtm);
+
+        // No window holds it: the refusal is kept rather than dropped.
+        auto_focus_now(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+
+        // Still no window: the ask survives instead of being taken and lost.
+        take_owed_focus(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
     }
 }

@@ -7,9 +7,10 @@
 //! windows: they stay with the surface when it is embedded in another
 //! GPUI app's window, never block the main loop (the engine and
 //! animations keep going), and look the same on every desktop. They follow
-//! the Windows backend's content dialogs: a rounded card over a dimmed
-//! backdrop, the text above a footer of buttons, the default action in the
-//! accent color; action sheets are cards at the bottom. The root keeps
+//! the Windows backend's content dialogs: a rounded card (the window behind
+//! an alert is not dimmed, as with a macOS sheet), the text above a footer
+//! of buttons, the default action in the accent color; action sheets are
+//! cards at the bottom over a dimmed backdrop. The root keeps
 //! them after its other hosted items ([`end_batch`]), so nothing mounted
 //! later covers them.
 //!
@@ -82,7 +83,7 @@ use gpui::{
     WindowAppearance, px,
 };
 use nsh_core::{
-    Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
+    Color, Command, AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, NodeId, PayloadValue,
     Points, ROOT_ID,
     platform::{Appearance, clipboard},
 };
@@ -1532,6 +1533,12 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
+        // The app's design tokens, for the platform's own controls: the
+        // dialogs drawn here keep the Windows backend's colors and the
+        // system's accent (`Palette`), the menus and title row their own
+        // (`chrome::Theme`), and the app's views already have the tokens
+        // resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("gpui", &other),
     }
 }
@@ -2679,7 +2686,11 @@ impl Hosted for DialogItem {
         let g = self.geometry(cx.window, size);
         let p = Palette::new(cx.dark);
         cx.push_opacity(opacity);
-        cx.fill_rect(rect(0.0, 0.0, size.0, size.1), [0.0; 4], p.scrim);
+        // An alert sits over the window undimmed, as a macOS sheet does:
+        // its card's shadow sets it apart. An action sheet dims it.
+        if self.sheet {
+            cx.fill_rect(rect(0.0, 0.0, size.0, size.1), [0.0; 4], p.scrim);
+        }
         for card in &g.cards {
             draw_shadow(cx, *card, RADIUS, 8.0, if cx.dark { 0.6 } else { 0.25 });
             fill_rounded(cx, *card, RADIUS, p.card);
@@ -2831,7 +2842,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-fn show_dialog(surface: &Rc<Surface>, dialog: &Dialog) {
+fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];

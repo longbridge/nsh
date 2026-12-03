@@ -1151,16 +1151,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
     };
     let uri = String::from(uri);
     let held = host.inline_images.lock().expect("inline images").get(&uri);
+    // A held image's bytes go to Java as they are, not through a copy.
+    let decoded;
     let bytes = match &held {
-        Some(data) => Ok(data.bytes().to_vec()),
-        None => nsh_core::image::decode_data_uri(&uri).map(|(_, bytes)| bytes),
+        Some(data) => data.bytes(),
+        None => match nsh_core::image::decode_data_uri(&uri) {
+            Ok((_, bytes)) => {
+                decoded = bytes;
+                &decoded[..]
+            }
+            Err(_) => return JByteArray::default(),
+        },
     };
-    match bytes {
-        Ok(bytes) => env
-            .byte_array_from_slice(&bytes)
-            .unwrap_or_else(|_| JByteArray::default()),
-        Err(_) => JByteArray::default(),
-    }
+    env.byte_array_from_slice(bytes)
+        .unwrap_or_else(|_| JByteArray::default())
 }
 
 #[unsafe(no_mangle)]
@@ -1427,6 +1431,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
     }
 }
 
+/// The software keyboard moved in the surface's window, and `environment`
+/// sent its height: once the engine handled that and posted the batches the
+/// app answered with, `NshView.keyboardSettled()` posts after them, so what
+/// the keyboard still covers is measured on the app's layout.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_settleKeyboard(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(control) = host.control() else {
+        return;
+    };
+    let view = host.view.clone();
+    control.flush(move |_| {
+        with_env(|env| {
+            // SAFETY: matches the signature checked in `java::init`.
+            unsafe {
+                env.call_method_unchecked(
+                    view.as_obj(),
+                    java().view_keyboard_settled,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[],
+                )
+            }
+            .map(|_| ())
+        });
+    });
+}
+
 /// A native event. The payload depends on `kind` (`EventKind` order):
 /// scroll ends carry `(x, y)`, image loads `(width, height)`, errors
 /// `text`, text inputs `(text, count)`.
@@ -1625,7 +1661,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
     let mut merged = vec![0.0; env.get_array_length(&samples).unwrap_or(0).max(0) as usize];
     if targets.len() != n
         || path_lengths.len() != n
-        || merged.len() % SAMPLE_STRIDE != 0
+        || !merged.len().is_multiple_of(SAMPLE_STRIDE)
         || env.get_float_array_region(&coords, 0, &mut c).is_err()
         || env
             .get_double_array_region(&samples, 0, &mut merged)
@@ -1672,7 +1708,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_touch(
             }
         })
         .collect();
-    for s in merged.chunks_exact(SAMPLE_STRIDE) {
+    for s in merged.as_chunks::<SAMPLE_STRIDE>().0 {
         if let Some(p) = points.get_mut(s[0] as usize) {
             p.push_coalesced(
                 point(px(s[1] as f32), px(s[2] as f32)),
@@ -2791,7 +2827,22 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
     data: jni::objects::JObjectArray<'_>,
     sizes: jni::objects::JIntArray<'_>,
     lengths: jni::objects::JLongArray<'_>,
+    prepare: jboolean,
+    max_dimension: jint,
+    quality: jfloat,
+    current: jboolean,
 ) {
+    // The pick's request, as `encode.rs` sent it to `Picker.java`.
+    let request = (prepare != 0).then(|| {
+        let mut request = nsh_core::picker::PickRequest::default();
+        request.max_dimension =
+            (max_dimension > 0).then_some(nsh_core::geometry::DevicePixels(max_dimension));
+        request.quality = (quality >= 0.0).then_some(nsh_core::geometry::Percentage(quality));
+        if current != 0 {
+            request.format = nsh_core::picker::PickFormat::Current;
+        }
+        request
+    });
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let count = env.get_array_length(&data).unwrap_or(0).max(0);
@@ -2817,6 +2868,23 @@ extern "system" fn Java_com_longbridge_nsh_Native_picked(
         if bytes.is_null() {
             let len = u64::try_from(lens[i as usize]).unwrap_or(0);
             files.push(nsh_core::picker::PickedFile::too_large(name, mime, len));
+            continue;
+        }
+        // An image: prepared as the pick asked, in a frame of its own
+        // for the local references reading it makes.
+        if let Some(request) = &request {
+            let prepared = env.with_local_frame(8, |env| {
+                Ok::<_, jni::errors::Error>(crate::picker::prepare_picked(
+                    env,
+                    JByteArray::from(bytes),
+                    &name,
+                    &mime,
+                    request,
+                ))
+            });
+            if let Ok(Some(file)) = prepared {
+                files.push(file);
+            }
             continue;
         }
         let Ok(bytes) = env.convert_byte_array(JByteArray::from(bytes)) else {

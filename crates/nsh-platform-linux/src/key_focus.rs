@@ -118,14 +118,12 @@ pub(crate) fn focus(view: &NshView) {
 }
 
 /// `blur()` on a view that is not an input, when it has the focus.
-pub(crate) fn blur(view: &NshView) -> bool {
-    if !view.is_focus() {
-        return false;
-    }
-    if let Some(root) = view.root() {
+pub(crate) fn blur(view: &NshView) {
+    if view.is_focus()
+        && let Some(root) = view.root()
+    {
         root.set_focus(None::<&gtk::Widget>);
     }
-    true
 }
 
 /// Follows the focus of the surface's window, and takes the keys of a
@@ -443,6 +441,9 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -462,6 +463,11 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        // A key no binding takes may be typed text one takes (a list's
+        // typeahead).
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -474,6 +480,9 @@ pub(crate) fn press(
     if let Some(event) = event {
         match crate::keymap::raw(surface, event, repeat) {
             crate::keymap::RawFire::Consumed => return true,
+            crate::keymap::RawFire::None if crate::keymap::typed(surface, event, repeat) => {
+                return true;
+            }
             crate::keymap::RawFire::None | crate::keymap::RawFire::Passed => {}
         }
     }
@@ -1471,7 +1480,7 @@ mod tests {
             assert!(!plain.is_focus());
             focus(&first);
             assert!(first.is_focus());
-            assert!(blur(&first));
+            blur(&first);
             assert!(!first.is_focus());
             window.destroy();
         });

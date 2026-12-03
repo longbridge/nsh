@@ -71,6 +71,14 @@
 //! costs more than its length does, a read from the boundary on what its
 //! tail's does. A text the boundary cannot cross is read about as one parse
 //! reads it, and one that may define a link or a footnote is read whole.
+//! The exception is a strict GFM pipe table: unindented, explicit leading
+//! pipes at the start of every row, no other block after it, no `$` or
+//! private marker
+//! characters, and no plugins. GFM reads a body row as a row of the same
+//! table wherever it is, so bounded groups of rows are parsed with the same
+//! header and delimiter and stitched; rows that ended are kept while the
+//! table grows. A lazy row, a changed delimiter, a definition, trailing
+//! Markdown or anything else outside those rules takes the general parse.
 //!
 //! Plugins are shown what one parse shows them: the whole text as parsed
 //! (`ParseContext::source`) and positions in it, in the order one parse
@@ -91,7 +99,7 @@ use super::{
 use crate::text_view::{
     Parser,
     common::Slugger,
-    document::{Block, Document, Footnote},
+    document::{Block, ColumnAlign, Document, Footnote, Table, TableCell},
     extension::ConversionId,
 };
 
@@ -162,8 +170,51 @@ impl From<Document> for Parsed {
     }
 }
 
-/// What a `TextView` keeps of the Markdown it read, to read only the end of
-/// a text that grew (the module's documentation).
+/// A Markdown text an app reads again as it changes, such as a streaming
+/// reply it edits before giving the `Document` to a `TextView`. Each
+/// [`update`](Self::update) gets the whole current text and returns what
+/// [`Parser::markdown`] makes of it, reading again only what follows the
+/// blocks that cannot change any more, as `TextView` does with its own
+/// `markdown` (the module's documentation). A text that was edited, not
+/// only extended, is read again where needed.
+///
+/// ```
+/// use nsh_base::text_view::{MarkdownStream, Parser};
+///
+/// let mut stream = MarkdownStream::new(Parser::new());
+/// stream.update("First paragraph.");
+/// let document = stream.update("First paragraph.\n\nMore text.");
+/// assert_eq!(
+///     document,
+///     Parser::new().markdown("First paragraph.\n\nMore text.")
+/// );
+/// ```
+pub struct MarkdownStream {
+    parser: Parser,
+    state: Incremental,
+}
+
+impl MarkdownStream {
+    /// A stream read with `parser` (its options and plugins).
+    pub fn new(parser: Parser) -> Self {
+        Self {
+            parser,
+            state: Incremental::default(),
+        }
+    }
+
+    /// The document `source`, the whole text so far, makes. Blocks the
+    /// stream keeps are copied into it, so the app may change it freely.
+    pub fn update(&mut self, source: impl Into<SharedString>) -> Document {
+        self.state
+            .parse(&self.parser, &source.into())
+            .into_document()
+    }
+}
+
+/// What a `TextView` (or a [`MarkdownStream`]) keeps of the Markdown it
+/// read, to read only the end of a text that grew (the module's
+/// documentation).
 #[derive(Default)]
 pub(crate) struct Incremental {
     /// The parser the text was read with; `None` before the first text.
@@ -172,6 +223,8 @@ pub(crate) struct Incremental {
     /// given, shared with it, unless it had other line endings.
     text: SharedString,
     prefix: Prefix,
+    /// The text read whole, kept for a replacement of a part of it.
+    edit: Option<Edit>,
 }
 
 /// The part of a text that is final.
@@ -191,6 +244,10 @@ struct Prefix {
     /// The text holds what needs all of it read on every change (a
     /// definition): so will every text it starts.
     whole: bool,
+    /// What a read of the whole text kept for an edit of a part of it.
+    edit: Option<Edit>,
+    /// Complete GFM rows at the start of the open block.
+    table: Option<TablePrefix>,
 }
 
 impl Incremental {
@@ -204,6 +261,8 @@ impl Incremental {
     /// It is one conversion for plugins, whatever parts it is read in.
     fn parse_in_steps(&mut self, parser: &Parser, source: &SharedString, step: usize) -> Parsed {
         let conversion = ConversionId::next();
+        // What it keeps is of the last text only.
+        let edit = self.edit.take();
         if !incremental(parser) {
             self.clear();
             return parse_whole_in(parser, source, conversion).into();
@@ -219,6 +278,23 @@ impl Incremental {
         let grew = parser.plugins.is_empty()
             && self.parser.as_ref().is_some_and(|p| same(p, parser))
             && text.starts_with(self.text.as_str());
+        // A text that does not start with the last one, read whole last
+        // time (it defines a link or a footnote): only the blocks around
+        // what changed are read (`Edit`).
+        if !grew
+            && parser.plugins.is_empty()
+            && self.parser.as_ref().is_some_and(|p| same(p, parser))
+            && let Some(edit) = &edit
+            && let Some((parsed, next)) = edit.apply(parser, conversion, text.as_str())
+        {
+            self.text = text;
+            self.prefix = Prefix {
+                whole: true,
+                ..Prefix::default()
+            };
+            self.edit = Some(next);
+            return parsed;
+        }
         let read = if grew {
             self.text.len()
         } else {
@@ -236,6 +312,7 @@ impl Incremental {
             self.prefix
                 .advance(parser, conversion, &self.text, whole, read, step);
             if let Some(parsed) = self.prefix.read(parser, conversion, &self.text, whole) {
+                self.edit = self.prefix.edit.take();
                 return parsed;
             }
         }
@@ -284,6 +361,292 @@ fn incremental(parser: &Parser) -> bool {
 
 fn same(a: &Parser, b: &Parser) -> bool {
     a.options == b.options && a.extensions == b.extensions && a.plugins == b.plugins
+}
+
+/// A large strict table is read in fragments of at most this many rows (and
+/// about this many bytes), so the table parser's nonlinear growth in one
+/// fragment stays bounded. Each fragment has the same header and delimiter
+/// row; GFM parses every body row as a row of that table, independent of the
+/// rows before and after it.
+const TABLE_CHUNK_ROWS: usize = 128;
+const TABLE_CHUNK_BYTES: usize = 8 * 1024;
+
+/// The canonical source and parsed cells through the last complete row of a
+/// strict pipe table. The normal streaming repair and TeX rewrite still run
+/// before this comparison: a repair reaching back into an earlier row
+/// invalidates the cached prefix.
+struct TablePrefix {
+    source: String,
+    header_end: usize,
+    align: Vec<ColumnAlign>,
+    head: Vec<TableCell>,
+    rows: Vec<Vec<TableCell>>,
+}
+
+impl TablePrefix {
+    /// `source` read as one strict pipe table, and the rows of it that are
+    /// complete. `None` when the general parser must read it (the type's
+    /// safety rules below).
+    fn parse(parser: &Parser, conversion: ConversionId, source: &str) -> Option<(Table, Self)> {
+        if !Self::local(source) {
+            return None;
+        }
+        let (header_end, row_count) = Self::shape(source)?;
+        let body = &source[header_end..];
+        let table = Self::parse_rows(parser, conversion, &source[..header_end], body)?;
+        // This is not a shortcut row grammar: every line after the
+        // delimiter must be a body row of the same table, exactly as the
+        // GFM parser reads it. Anything else is for the general parser.
+        if table.rows.len() != row_count {
+            return None;
+        }
+        let complete = Self::complete_lines(body);
+        let cached = source.rfind('\n').map_or(0, |at| at + 1);
+        let cache = Self {
+            source: source[..cached].to_owned(),
+            header_end,
+            align: table.align.clone(),
+            head: table.head.clone(),
+            rows: table.rows[..complete].to_vec(),
+        };
+        Some((table, cache))
+    }
+
+    /// `source`, whose one open block the general parser already read as
+    /// `table`, as a checkpoint of its complete rows. GFM does not require
+    /// the delimiter to start with a pipe; the strict row fragments do, but
+    /// here the parser has confirmed what the lines mean. The rows still
+    /// need explicit leading pipes: those are what makes a completed row
+    /// independent of the rows around it.
+    fn from_read(source: &str, table: &Table) -> Option<Self> {
+        if !Self::local(source) {
+            return None;
+        }
+        let (header_end, row_count) = Self::shape_with(source, false)?;
+        if row_count != table.rows.len() {
+            return None;
+        }
+        let body = &source[header_end..];
+        let complete = Self::complete_lines(body);
+        let cached = source.rfind('\n').map_or(0, |at| at + 1);
+        Some(Self {
+            source: source[..cached].to_owned(),
+            header_end,
+            align: table.align.clone(),
+            head: table.head.clone(),
+            rows: table.rows[..complete].to_vec(),
+        })
+    }
+
+    /// The end of the header of a strict pipe table and how many body lines
+    /// it has: an unindented header and delimiter with explicit leading pipes,
+    /// then only lines with an explicit leading pipe to the end of the
+    /// source. Tables with lazy rows, indentation, trailing blocks or even a
+    /// trailing blank line are valid Markdown but not this shape; the general
+    /// parser reads them.
+    fn shape(source: &str) -> Option<(usize, usize)> {
+        Self::shape_with(source, true)
+    }
+
+    /// [`Self::shape`], with the delimiter's leading pipe required only for
+    /// parsing row fragments before the table is confirmed (`strict`).
+    fn shape_with(source: &str, strict: bool) -> Option<(usize, usize)> {
+        let mut lines = source.split_inclusive('\n');
+        let head = lines.next()?;
+        let rule = lines.next()?;
+        if !head.starts_with('|')
+            || (strict && !rule.starts_with('|'))
+            || !rule.ends_with('\n')
+            || !rule.contains('-')
+            || !rule
+                .trim()
+                .bytes()
+                .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+        {
+            return None;
+        }
+        let mut rows = 0;
+        for line in lines {
+            if !line.starts_with('|') {
+                return None;
+            }
+            rows += 1;
+        }
+        Some((head.len() + rule.len(), rows))
+    }
+
+    /// Never elide source that can affect whole-tree math or the converter's
+    /// private character offsets.
+    fn local(text: &str) -> bool {
+        !text.contains(['$', super::cjk::MARK, super::autolink::END]) && !private_entity(text)
+    }
+
+    /// `rows` of the table whose header (with its delimiter row) is `header`,
+    /// parsed in bounded fragments and stitched together.
+    fn parse_rows(
+        parser: &Parser,
+        conversion: ConversionId,
+        header: &str,
+        rows: &str,
+    ) -> Option<Table> {
+        let mut merged: Option<Table> = None;
+        let mut start = 0;
+        loop {
+            let end = if start == rows.len() {
+                start
+            } else {
+                Self::chunk_end(rows, start)
+            };
+            let part = Self::parse_fragment(parser, conversion, header, &rows[start..end])?;
+            if let Some(table) = &mut merged {
+                // The same header and delimiter are given to every fragment.
+                // A difference would mean the rows did not all belong to one
+                // table; do not guess which one is right.
+                if table.align != part.align || table.head != part.head {
+                    return None;
+                }
+                table.rows.extend(part.rows);
+            } else {
+                merged = Some(part);
+            }
+            if end == rows.len() {
+                return merged;
+            }
+            start = end;
+        }
+    }
+
+    /// The end of the fragment starting at `start`: at most
+    /// [`TABLE_CHUNK_ROWS`] row lines and about [`TABLE_CHUNK_BYTES`] bytes,
+    /// always at a line end (or the end of the rows).
+    fn chunk_end(rows: &str, start: usize) -> usize {
+        let mut end = start;
+        let mut count = 0;
+        while end < rows.len() && count < TABLE_CHUNK_ROWS {
+            let next = rows[end..].find('\n').map_or(rows.len(), |i| end + i + 1);
+            if count > 0 && next - start > TABLE_CHUNK_BYTES {
+                break;
+            }
+            end = next;
+            count += 1;
+            if end - start >= TABLE_CHUNK_BYTES {
+                break;
+            }
+        }
+        end
+    }
+
+    /// `header` and `rows` parsed as one GFM table. The same parser still
+    /// decides the delimiter's validity, the cells, escaped pipes, inline
+    /// code and short or long rows; this fast path only bounds how much of an
+    /// append-only row sequence one parse sees.
+    fn parse_fragment(
+        parser: &Parser,
+        conversion: ConversionId,
+        header: &str,
+        rows: &str,
+    ) -> Option<Table> {
+        let fragment = [header, rows].concat();
+        let tree = tree(parser, &fragment, false);
+        let nodes = tree.root.children()?.as_slice();
+        if !matches!(nodes, [Node::Table(_)]) {
+            return None;
+        }
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = tree.source;
+        // Go through the same top-level block conversion as one parse: its
+        // depth accounting decides what nested inline content still is.
+        let mut blocks = Vec::new();
+        converter.blocks_into(nodes, &mut blocks);
+        if blocks.len() != 1 {
+            return None;
+        }
+        let Some(Block::Table(table)) = blocks.pop() else {
+            return None;
+        };
+        Some(table)
+    }
+
+    fn complete_lines(lines: &str) -> usize {
+        lines
+            .split_inclusive('\n')
+            .filter(|line| line.ends_with('\n'))
+            .count()
+    }
+
+    /// The table grown to `source`, reusing the rows completed before. The
+    /// mutable suffix is still parsed by the GFM parser; only rows ending in
+    /// a newline enter the checkpoint, and any change to the canonical prefix
+    /// (including one made by streaming repair) rejects the reuse.
+    fn append(&mut self, parser: &Parser, conversion: ConversionId, source: &str) -> Option<Table> {
+        let suffix = source.strip_prefix(&self.source)?;
+        if !Self::local(suffix) || !suffix.lines().all(|line| line.starts_with('|')) {
+            return None;
+        }
+        let parsed = Self::parse_rows(parser, conversion, &self.source[..self.header_end], suffix)?;
+        if parsed.align != self.align
+            || parsed.head != self.head
+            || parsed.rows.len() != suffix.lines().count()
+        {
+            return None;
+        }
+        let complete = Self::complete_lines(suffix);
+        let complete_bytes = suffix.rfind('\n').map_or(0, |at| at + 1);
+        self.rows.extend_from_slice(&parsed.rows[..complete]);
+        self.source.push_str(&suffix[..complete_bytes]);
+        let mut rows = self.rows.clone();
+        rows.extend_from_slice(&parsed.rows[complete..]);
+        Some(Table {
+            align: self.align.clone(),
+            head: self.head.clone(),
+            rows,
+        })
+    }
+}
+
+/// Whether `text` holds a numeric character reference that Markdown decodes
+/// to the private emphasis mark. A fragment cannot tell that character from
+/// one inserted before parsing, so the strict table path leaves such source
+/// to the general parser. (Numeric references to the URL end, a C1 control,
+/// decode to the replacement character instead.)
+fn private_entity(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at + 2 < bytes.len() {
+        if bytes[at] != b'&' || bytes[at + 1] != b'#' {
+            at += 1;
+            continue;
+        }
+        let mut i = at + 2;
+        let (radix, max) = match bytes.get(i) {
+            Some(b'x' | b'X') => {
+                i += 1;
+                (16, 6)
+            }
+            Some(b'0'..=b'9') => (10, 7),
+            _ => {
+                at += 2;
+                continue;
+            }
+        };
+        let start = i;
+        let mut value = 0;
+        while i < bytes.len() && i - start < max {
+            let digit = match bytes[i] {
+                b @ b'0'..=b'9' => u32::from(b - b'0'),
+                b @ b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
+                b @ b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
+                _ => break,
+            };
+            value = value * radix + digit;
+            i += 1;
+        }
+        if i > start && bytes.get(i) == Some(&b';') && value == super::cjk::MARK as u32 {
+            return true;
+        }
+        at += 2;
+    }
+    false
 }
 
 /// What a read of a text gives besides the blocks before the boundary.
@@ -338,11 +701,24 @@ impl Prefix {
             return;
         }
         let mut to = cut + step;
+        let mut probed = false;
         while !self.whole {
             // A read ends where a boundary may: after a line that follows
             // a blank line. Lines with none between them (a long list, a
-            // table, code) are not read for nothing.
-            let Some(next) = after_blank(text, to) else {
+            // table, code) are not read for nothing. When there is no such
+            // line ahead, one bounded look behind the step may still find
+            // the start of a strict table, whose own reader can keep what it
+            // reads. It happens once: probing again where the boundary did
+            // not move would defeat the doubling below.
+            let next = match after_blank(text, to) {
+                Some(next) => Some(next),
+                None if !probed => {
+                    probed = true;
+                    table_probe(text, cut, to)
+                }
+                None => None,
+            };
+            let Some(next) = next else {
                 return;
             };
             if text.len() - next < step {
@@ -419,6 +795,31 @@ impl Prefix {
             *self = Self::default();
             return self.settle(parser, conversion, text, whole, open);
         }
+        // A strict pipe table is the one large block whose rows can be read
+        // independently with confidence: its delimiter is fixed, every row
+        // is one line with an explicit leading pipe, no other block follows,
+        // and no definition or plugin can change what a row means. Anything
+        // outside that shape falls through to the tree of the whole tail.
+        // A checkpoint is append-only state, so it is reused while moving the
+        // boundary too; fragmenting an unconfirmed tail is for the final read,
+        // where its table is converted.
+        if parser.plugins.is_empty() {
+            let mut cached_table = self.table.take();
+            if let Some(cache) = &mut cached_table
+                && let Some(table) = cache.append(parser, conversion, &source)
+            {
+                self.table = cached_table;
+                return Some(Read::Open(if open {
+                    vec![Block::Table(table)]
+                } else {
+                    Vec::new()
+                }));
+            }
+            if open && let Some((table, cache)) = TablePrefix::parse(parser, conversion, &source) {
+                self.table = Some(cache);
+                return Some(Read::Open(vec![Block::Table(table)]));
+            }
+        }
         let mut tree = tree(parser, &source, first);
         let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
         if let Some((last, before)) = nodes.split_last() {
@@ -441,6 +842,11 @@ impl Prefix {
                 // is the document, with no second parse.
                 let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
                 converter.source = tree.source;
+                if let Some(read) = Edit::read(&mut converter, parser, tree.source, nodes) {
+                    let (document, edit) = read;
+                    self.edit = Some(edit);
+                    return Some(Read::Whole(document));
+                }
                 let mut blocks = Vec::new();
                 converter.blocks_into(nodes, &mut blocks);
                 let footnotes = converter.footnotes();
@@ -499,6 +905,12 @@ impl Prefix {
             converter.blocks_into(&nodes[count..], &mut after);
             converter.slugger.rewind();
         }
+        if open
+            && parser.plugins.is_empty()
+            && let [Block::Table(table)] = after.as_slice()
+        {
+            self.table = TablePrefix::from_read(&source[to..], table);
+        }
         self.slugger = std::mem::take(&mut converter.slugger);
 
         self.end += at;
@@ -507,6 +919,318 @@ impl Prefix {
         self.blocks.extend(done.into_iter().map(SharedBlock::new));
         Some(Read::Open(after))
     }
+}
+
+/// A text read whole because it defines a link or a footnote, kept so that
+/// a text that replaces a part of it (an edit, not more text at the end) is
+/// read only around what changed: the top-level blocks from the paragraph
+/// before the change to the paragraph after it, with the document's
+/// definitions after them, as a part a container cut apart is read
+/// (`super::parse_whole_in`). The blocks around them stay when what they
+/// depend on did not change: the region defines nothing, before or after
+/// the change, its headings have the same texts (the anchors of the
+/// headings after it) and it refers to the same footnotes in the same order
+/// (their numbers). Otherwise the text is read whole, as before.
+struct Edit {
+    /// The text as parsed (`super::prepare`).
+    source: String,
+    /// Its top-level nodes, in order.
+    spans: Vec<Span>,
+    blocks: Vec<SharedBlock>,
+    footnotes: Vec<Footnote>,
+    /// The source of its definitions, each followed by a blank line, and
+    /// how many there are.
+    definitions: String,
+    defined: usize,
+    /// The texts of its headings and the identifiers of the footnotes its
+    /// blocks refer to, in order (`super::Trace`).
+    headings: Vec<String>,
+    notes: Vec<String>,
+    /// The footnotes' identifiers in the order of their first reference.
+    order: Vec<String>,
+}
+
+/// A top-level node of an [`Edit`]'s text: where it is, and how many blocks,
+/// headings and footnote references there are up to its end.
+#[derive(Clone, Copy)]
+struct Span {
+    start: usize,
+    end: usize,
+    blocks: usize,
+    headings: usize,
+    notes: usize,
+    paragraph: bool,
+    defines: bool,
+}
+
+impl Edit {
+    /// The document of the whole text `source`, its top-level `nodes`
+    /// converted one at a time to know where each block comes from, and
+    /// what an edit needs of it. `None` (nothing converted) when an edit
+    /// could not keep its blocks: an HTML block may pair with another, a
+    /// definition is not of the top level.
+    fn read<'a>(
+        converter: &mut Converter<'a>,
+        parser: &Parser,
+        source: &'a str,
+        nodes: &'a [Node],
+    ) -> Option<(Document, Edit)> {
+        if !parser.plugins.is_empty() {
+            return None;
+        }
+        let mut definitions = String::new();
+        let mut defined = 0;
+        let mut positions = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            let p = node.position()?;
+            positions.push((p.start.offset, p.end.offset));
+            match node {
+                Node::Html(_) => return None,
+                Node::Definition(_) | Node::FootnoteDefinition(_) => {
+                    let p = node.position()?;
+                    definitions.push_str(source.get(p.start.offset..p.end.offset)?);
+                    definitions.push_str("\n\n");
+                    defined += 1;
+                }
+                _ if defines(node) => return None,
+                _ => {}
+            }
+        }
+        converter.trace = Some(super::Trace::default());
+        let mut blocks = Vec::new();
+        let mut spans = Vec::with_capacity(nodes.len());
+        for (node, &(start, end)) in nodes.iter().zip(&positions) {
+            converter.blocks_into(std::slice::from_ref(node), &mut blocks);
+            let (headings, notes) = traced(converter);
+            spans.push(Span {
+                start,
+                end,
+                blocks: blocks.len(),
+                headings,
+                notes,
+                paragraph: matches!(node, Node::Paragraph(_)),
+                defines: matches!(node, Node::Definition(_) | Node::FootnoteDefinition(_)),
+            });
+        }
+        let trace = converter.trace.take().unwrap_or_default();
+        let order = converter
+            .footnote_order
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        let footnotes = converter.footnotes();
+        let edit = Edit {
+            source: source.to_owned(),
+            spans,
+            blocks: blocks.iter().cloned().map(SharedBlock::new).collect(),
+            footnotes: footnotes.clone(),
+            definitions,
+            defined,
+            headings: trace.headings,
+            notes: trace.notes.into_iter().map(str::to_owned).collect(),
+            order,
+        };
+        Some((Document { blocks, footnotes }, edit))
+    }
+
+    /// `text` (its line endings `\n`), which replaces this edit's text, read
+    /// around what changed, and what the next edit needs. `None` when it is
+    /// to be read whole (the type's documentation).
+    fn apply(
+        &self,
+        parser: &Parser,
+        conversion: ConversionId,
+        text: &str,
+    ) -> Option<(Parsed, Edit)> {
+        if self.definitions.is_empty() {
+            return None;
+        }
+        let new = super::prepare(parser, Cow::Borrowed(text));
+        let old = self.source.as_str();
+        let (old_bytes, new_bytes) = (old.as_bytes(), new.as_bytes());
+        let common = old_bytes.len().min(new_bytes.len());
+        let before = old_bytes
+            .iter()
+            .zip(new_bytes)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let after = old_bytes
+            .iter()
+            .rev()
+            .zip(new_bytes.iter().rev())
+            .take(common - before)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = old.len() - after;
+        let spans = &self.spans;
+
+        // The region starts at the line of a node after a paragraph and a
+        // blank line (or at the start), at or before the first change; it
+        // ends at the line of a node after a paragraph and a blank line (or
+        // at the end), past the last change.
+        let starts = |i: usize| {
+            i == 0
+                || spans[i - 1].paragraph
+                    && blank_gap(&old[spans[i - 1].end..line_start(old, spans[i].start)])
+        };
+        let mut first = spans
+            .partition_point(|s| line_start(old, s.start) <= before)
+            .saturating_sub(1);
+        while first > 0 && !starts(first) {
+            first -= 1;
+        }
+        let mut last = spans
+            .partition_point(|s| line_start(old, s.start) < changed)
+            .max(first);
+        while last < spans.len() && !starts(last) {
+            last += 1;
+        }
+        let at = if first == 0 {
+            0
+        } else {
+            line_start(old, spans[first].start)
+        };
+        let (old_end, new_end) = match spans.get(last) {
+            Some(span) => {
+                let end = line_start(old, span.start);
+                (end, end + new.len() - old.len())
+            }
+            None => (old.len(), new.len()),
+        };
+        if old_end < changed || spans[first..last].iter().any(|s| s.defines) {
+            return None;
+        }
+
+        // The region read with the document's definitions after it.
+        let mut region = new[at..new_end].to_owned();
+        if last == spans.len() && !region.ends_with("\n\n") {
+            region.push_str(if region.ends_with('\n') { "\n" } else { "\n\n" });
+        }
+        let defined_at = region.len();
+        region.push_str(&self.definitions);
+        let tree = tree(parser, &region, at == 0);
+        let nodes = tree.root.children().map_or(&[][..], Vec::as_slice);
+        let count = nodes
+            .iter()
+            .take_while(|n| n.position().is_some_and(|p| p.start.offset < defined_at))
+            .count();
+        let (inside, defined) = nodes.split_at(count);
+        if defined.len() != self.defined
+            || !defined
+                .iter()
+                .all(|n| matches!(n, Node::Definition(_) | Node::FootnoteDefinition(_)))
+            || inside.iter().any(|n| {
+                matches!(n, Node::Html(_))
+                    || defines(n)
+                    || n.position().is_none_or(|p| p.end.offset > defined_at)
+            })
+        {
+            return None;
+        }
+        // Before the blocks kept after it, the region ends in a paragraph
+        // and a blank line, as the text it replaces did.
+        if last < spans.len() {
+            let end = inside.last()?;
+            let gap = &region[end.position()?.end.offset..defined_at];
+            if !matches!(end, Node::Paragraph(_)) || !blank_gap(gap) {
+                return None;
+            }
+        }
+
+        // Its blocks, read with the anchors and footnote numbers of the
+        // blocks before it.
+        let kept = |i: usize, f: fn(&Span) -> usize| if i == 0 { 0 } else { f(&spans[i - 1]) };
+        let headings = kept(first, |s| s.headings)..kept(last, |s| s.headings);
+        let notes = kept(first, |s| s.notes)..kept(last, |s| s.notes);
+        let blocks = kept(first, |s| s.blocks)..kept(last, |s| s.blocks);
+        let mut converter = Converter::new(parser, std::slice::from_ref(&tree), conversion);
+        converter.source = tree.source;
+        for heading in &self.headings[..headings.start] {
+            converter.slugger.slug(heading);
+        }
+        for (i, id) in self.order.iter().enumerate() {
+            converter.footnote_order.push(id.as_str());
+            converter.footnote_index.insert(id.as_str(), i as u32 + 1);
+        }
+        converter.trace = Some(super::Trace::default());
+        let mut read = Vec::new();
+        let mut region_spans = Vec::with_capacity(inside.len());
+        for node in inside {
+            converter.blocks_into(std::slice::from_ref(node), &mut read);
+            let (h, n) = traced(&converter);
+            let p = node.position()?;
+            region_spans.push(Span {
+                start: at + p.start.offset,
+                end: at + p.end.offset,
+                blocks: blocks.start + read.len(),
+                headings: headings.start + h,
+                notes: notes.start + n,
+                paragraph: matches!(node, Node::Paragraph(_)),
+                defines: false,
+            });
+        }
+        let trace = converter.trace.take().unwrap_or_default();
+        if trace.headings[..] != self.headings[headings]
+            || !trace
+                .notes
+                .iter()
+                .copied()
+                .eq(self.notes[notes].iter().map(String::as_str))
+        {
+            return None;
+        }
+
+        let shift = |n: usize| n + new.len() - old.len();
+        let moved = blocks.end;
+        let read_len = read.len();
+        let mut next_blocks = Vec::with_capacity(self.blocks.len() + read_len - blocks.len());
+        next_blocks.extend(self.blocks[..blocks.start].iter().cloned());
+        next_blocks.extend(read.into_iter().map(SharedBlock::new));
+        next_blocks.extend(self.blocks[moved..].iter().cloned());
+        let mut next_spans = Vec::with_capacity(first + region_spans.len() + spans.len() - last);
+        next_spans.extend_from_slice(&spans[..first]);
+        next_spans.extend(region_spans);
+        next_spans.extend(spans[last..].iter().map(|s| Span {
+            start: shift(s.start),
+            end: shift(s.end),
+            blocks: s.blocks - moved + blocks.start + read_len,
+            ..*s
+        }));
+        let parsed = Parsed {
+            blocks: next_blocks.clone(),
+            footnotes: self.footnotes.clone(),
+        };
+        let next = Edit {
+            source: new.into_owned(),
+            spans: next_spans,
+            blocks: next_blocks,
+            footnotes: self.footnotes.clone(),
+            definitions: self.definitions.clone(),
+            defined: self.defined,
+            headings: self.headings.clone(),
+            notes: self.notes.clone(),
+            order: self.order.clone(),
+        };
+        Some((parsed, next))
+    }
+}
+
+/// How many headings and footnote references `converter` traced so far.
+fn traced(converter: &Converter<'_>) -> (usize, usize) {
+    converter
+        .trace
+        .as_ref()
+        .map_or((0, 0), |t| (t.headings.len(), t.notes.len()))
+}
+
+/// Whether `gap`, between two blocks, is blank and holds a blank line.
+fn blank_gap(gap: &str) -> bool {
+    gap.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n')) && gap.matches('\n').count() >= 2
+}
+
+/// Where the line of `at` starts in `text`.
+fn line_start(text: &str, at: usize) -> usize {
+    text[..at].rfind('\n').map_or(0, |i| i + 1)
 }
 
 /// The last line of `tail` a boundary can move to (the module's
@@ -527,9 +1251,16 @@ fn boundary(
         // item's marker (which the scans read as blank).
         let before = &tail[..at.checked_sub(1)?];
         let blank = &before[before.rfind('\n').map_or(0, |i| i + 1)..];
-        // The line has ended, shows text, and is as written.
+        // The line has ended, shows text, and is as written. It does not
+        // start with a byte-order mark: `markdown-rs` ignores one at the
+        // start of what it parses, so cutting there would change the line.
         let end = at + tail[at..].find('\n')?;
-        if !blank.trim().is_empty() || tail[at..end].trim().is_empty() || end >= unchanged {
+        let line = &tail[at..end];
+        if !blank.trim().is_empty()
+            || line.trim().is_empty()
+            || line.starts_with('\u{feff}')
+            || end >= unchanged
+        {
             return None;
         }
         // Where the line is in the text as parsed.
@@ -672,6 +1403,39 @@ fn after_blank(text: &str, from: usize) -> Option<usize> {
     }
 }
 
+/// The end of the header line of what looks like a pipe table, found after
+/// a blank line no further than `before`; `None` for the ordinary blocks
+/// the exponential scan alone reads. This is a cheap syntactic probe only:
+/// the Markdown parse still decides whether the lines are a table, and the
+/// strict table reader decides whether their rows can be fragmented.
+fn table_probe(text: &str, from: usize, before: usize) -> Option<usize> {
+    let mut from = from;
+    while let Some(end) = after_blank(text, from) {
+        if end > before {
+            return None;
+        }
+        let newline = end.checked_sub(1)?;
+        let start = text[..newline].rfind('\n').map_or(0, |i| i + 1);
+        if text[start..newline].starts_with('|')
+            && let Some(rule_end) = text[end..].find('\n').map(|i| end + i)
+        {
+            let rule = &text[end..rule_end];
+            if rule.contains('-')
+                && rule
+                    .trim()
+                    .bytes()
+                    .all(|b| matches!(b, b'|' | b':' | b'-' | b' ' | b'\t'))
+            {
+                return Some(end);
+            }
+        }
+        // Stay on the candidate's newline: the scan after it must see a
+        // blank line that immediately follows it.
+        from = end.saturating_sub(1);
+    }
+    None
+}
+
 /// `line` after the marker of a list item it starts with, if any.
 fn list_marker(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
@@ -805,6 +1569,350 @@ mod tests {
             streaming,
             ..MarkdownOptions::default()
         })
+    }
+
+    #[test]
+    fn a_stream_reuses_settled_blocks_and_returns_an_owned_document() {
+        let parser = parser(true);
+        let mut stream = MarkdownStream::new(parser.clone());
+        let first = "See https://example.org.\n\nA settled paragraph.\n\nLast paragraph\ngrowing";
+        let mut document = stream.update(shared(first));
+        assert_eq!(document, parser.markdown(first));
+        assert_eq!(
+            stream.state.boundary(),
+            first.find("Last paragraph").unwrap()
+        );
+        let stable = stream.state.prefix.blocks[0].clone();
+        let Block::Paragraph { content } = &mut document.blocks[0] else {
+            panic!("expected the settled paragraph");
+        };
+        content.clear();
+
+        let next = format!("{first}!");
+        assert_eq!(stream.update(next.clone()), parser.markdown(&next));
+        assert!(Rc::ptr_eq(&stream.state.prefix.blocks[0].0, &stable.0));
+
+        let edited = next.replace("settled", "edited");
+        assert_eq!(stream.update(edited.clone()), parser.markdown(&edited));
+    }
+
+    #[test]
+    fn a_stream_tracks_references_footnotes_rewrites_and_plugin_context() {
+        for parser in [parser(true), parser(true).plugin(Where)] {
+            let mut stream = MarkdownStream::new(parser.clone());
+            for source in [
+                "[guide][r] and [^n].\n\nNext\nline",
+                "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /one\n\n[^n]: Note",
+                "[guide][r] and [^n].\n\nNext\nline\n\n[r]: /two\n\n[^n]: Edit",
+                "[guide][r]",
+                "One.\n\nTwo\nlines",
+                "One.\n\nTwo\nlines now.",
+                "",
+            ] {
+                assert_eq!(stream.update(source), parser.markdown(source));
+            }
+        }
+    }
+
+    /// `source` arriving `step` bytes at a time, checked against one full
+    /// parse of every prefix (not the optimized public entry point).
+    #[track_caller]
+    fn grow_whole(parser: &Parser, source: &str, step: usize) -> Incremental {
+        let mut incremental = Incremental::default();
+        let mut end = 0;
+        while end < source.len() {
+            end = (end + step).min(source.len());
+            while !source.is_char_boundary(end) {
+                end += 1;
+            }
+            let text = &source[..end];
+            assert_eq!(
+                incremental.parse(parser, &shared(text)).document(),
+                parse_whole(parser, text),
+                "after {end} bytes of {} in steps of {step}: {text:?}",
+                source.len()
+            );
+        }
+        incremental
+    }
+
+    /// A strict pipe table whose rows exercise inline constructs, escaped
+    /// pipes, missing and extra cells, references and CJK preprocessing.
+    fn varied_pipe_table(rows: usize) -> String {
+        let mut source = String::from("| Name | Detail | Notes |\n|:---|---:|---|\n");
+        for n in 0..rows {
+            match n % 8 {
+                0 => source.push_str(&format!("| `code_{n}` | a \\| b | **bold {n}** |\n")),
+                1 => source.push_str(&format!(
+                    "| [missing_{n}] | [link](https://example.com/{n} \"title\") | `a\\|b` |\n"
+                )),
+                2 => source.push_str(&format!("| short {n} |\n")),
+                3 => source.push_str(&format!("| extra {n} | cells | here | beyond |\n")),
+                4 => source.push_str(&format!(
+                    "| 中文 **重点：** | https://example.com。下一句{n} | &vert; |\n"
+                )),
+                5 => source.push_str(&format!("| <em>html</em> | [^{n}] | *emphasis {n}* |\n")),
+                6 => source.push_str(&format!("| `raw | pipe` | x {n} | y |\n")),
+                _ => source.push_str(&format!("|| empty {n} ||\n")),
+            }
+        }
+        source
+    }
+
+    #[test]
+    fn table_row_appends_match_fresh_parses() {
+        let p = parser(true);
+        for intro in ["", "Earlier **paragraph**.\n\n", "[doc]: /resolved\n\n"] {
+            let mut read = Incremental::default();
+            let mut text = format!("{intro}| Name | Detail |\n| :--- | ---: |\n| A | 123 |\n");
+            for part in [
+                "| 中",
+                "文 | **宽",
+                "度** |\n",
+                "| [链接](https://example.org) | `a\\|b` |\n",
+                "| [doc] | $$$ |\n",
+                "| incomplete",
+                " |\n",
+                "\n[doc]: /new\n",
+                "\n# Next",
+            ] {
+                let got = read.parse(&p, &shared(&text)).document();
+                assert_eq!(got, parse_whole(&p, &text), "{text}");
+                if intro.is_empty() && text.ends_with("| A | 123 |\n") {
+                    assert!(read.prefix.table.is_some());
+                }
+                text.push_str(part);
+            }
+            assert_eq!(
+                read.parse(&p, &shared(&text)).document(),
+                parse_whole(&p, &text)
+            );
+            for replacement in ["| H |\n|---|\n| different |", "plain text"] {
+                assert_eq!(
+                    read.parse(&p, &shared(replacement)).document(),
+                    parse_whole(&p, replacement)
+                );
+            }
+        }
+    }
+
+    /// A table of more than one row chunk has the document of the full
+    /// parse, byte for byte in its cells (through their owned inline nodes).
+    #[test]
+    fn chunked_pipe_tables_match_whole_parses() {
+        let source = varied_pipe_table(TABLE_CHUNK_ROWS * 2 + 17);
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert!(read.prefix.table.is_some());
+        }
+    }
+
+    /// A strict pipe table is checked against full reparses while it grows
+    /// byte by byte and in larger chunks, including the starts of rows.
+    #[test]
+    fn streaming_pipe_tables_match_whole_parses() {
+        let source = format!("Earlier **paragraph**.\n\n{}", varied_pipe_table(14));
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            for step in [1, 7, 24] {
+                let read = grow_whole(&parser, &source, step);
+                assert!(read.prefix.table.is_some(), "streaming {streaming}");
+                grow(&parser.clone().plugin(Where), &source, step);
+            }
+        }
+    }
+
+    /// A long strict table after prose is still a strict table: the first
+    /// boundary before its header is enough for the row chunks, even when
+    /// the table itself has no blank line for the usual boundary scan.
+    #[test]
+    fn long_pipe_tables_after_prose_use_row_chunks() {
+        let source = table(2_000);
+        let table_at = source.find('|').unwrap();
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert_eq!(read.boundary(), table_at, "streaming {streaming}");
+            assert!(read.prefix.table.is_some(), "streaming {streaming}");
+        }
+    }
+
+    /// A GFM delimiter need not start with a pipe. Such a table is not
+    /// fragmented before the parser confirms it, but completed rows are
+    /// cached once it has been confirmed.
+    #[test]
+    fn delimiter_without_leading_pipe_keeps_completed_rows() {
+        let make = |rows: usize| {
+            let mut source = String::from("| a | b |\n---|---\n");
+            for n in 0..rows {
+                source.push_str(&format!("| value_{n} | {n} |\n"));
+            }
+            source
+        };
+        assert!(
+            TablePrefix::parse(&parser(false), ConversionId::next(), &make(1_000)).is_none(),
+            "a delimiter without a leading pipe is outside the strict fragments"
+        );
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            let source = make(1_000);
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            let cached = read
+                .prefix
+                .table
+                .as_ref()
+                .expect("the confirmed table caches its completed rows");
+            assert_eq!(cached.rows.len(), 1_000, "streaming {streaming}");
+            let source = make(1_030);
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            let cached = read
+                .prefix
+                .table
+                .as_ref()
+                .expect("the checkpoint survives an append");
+            assert_eq!(cached.rows.len(), 1_030, "streaming {streaming}");
+        }
+    }
+
+    /// A fragment converted as a top-level block keeps the depth accounting
+    /// of one parse: deeply nested emphasis in a cell is text, as in the
+    /// whole document, not a link one level shallower.
+    #[test]
+    fn fragmented_tables_keep_top_level_depth() {
+        let marks = "*".repeat(62);
+        let source = format!("| a |\n|---|\n| {marks}[click](url){marks} |\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            let mut read = Incremental::default();
+            let document = read.parse(&parser, &shared(&source)).document();
+            assert_eq!(document, whole, "streaming {streaming}");
+        }
+    }
+
+    /// An entity can decode to the private characters inserted for CJK
+    /// emphasis and URL ends. Since a fragment cannot tell those from the
+    /// characters it inserted itself, such a table stays on the general
+    /// parser instead of stitching cells with different text.
+    #[test]
+    fn private_entities_in_tables_fall_back() {
+        for entity in [
+            "&#xFDD0;",
+            "&#XFDD0;",
+            "&#x00fdd0;",
+            "&#64976;",
+            "&#064976;",
+        ] {
+            assert!(private_entity(entity), "{entity}");
+        }
+        for entity in ["&#xFDD0", "&#x110000;", "&#133;", "&#x85;"] {
+            assert!(!private_entity(entity), "{entity}");
+        }
+        let mut source = String::from("| a | b |\n|---|---|\n| a&#xFDD0;b | x |\n");
+        for n in 0..127 {
+            source.push_str(&format!("| value_{n} | x |\n"));
+        }
+        source.push_str("| https://a.dev。后 | x |\n");
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                parse_whole(&parser, &source),
+                "streaming {streaming}"
+            );
+            assert!(
+                read.prefix.table.is_none(),
+                "streaming {streaming}: the table must not be fragmented"
+            );
+        }
+    }
+
+    /// Valid GFM shapes outside the strict fast path (lazy rows, blocks
+    /// after the table, nesting, definitions and math) fall back to the
+    /// general parser. The document is the full parse's either way.
+    #[test]
+    fn pipe_table_fallbacks_match_whole_parses() {
+        let base = varied_pipe_table(8);
+        let indented = base.replacen('|', " |", 1);
+        let mismatched = base.replacen("|:---|---:|---|", "|:---|", 1);
+        let with_math = format!("{base}| math | $x^2$ | **fallback** |\n");
+        let cases = [
+            format!("{base}still a row without pipes\n"),
+            format!("{base}\nAfter the table.\n"),
+            format!("{base}\n# After the table\n"),
+            format!("{base}\n[docs]: /guide\n\nAfter [docs].\n"),
+            format!("> A quote.\n\n{base}"),
+            format!("- an item\n\n{base}"),
+            "> | a | b |\n> |---|---|\n> | 1 | 2 |\n".to_owned(),
+            "- | a | b |\n  |---|---|\n  | 1 | 2 |\n".to_owned(),
+            format!("<details>\n\n{base}\n</details>\n"),
+            "[docs]: /guide\n\n| Name |\n|---|\n| [docs] |\n".to_owned(),
+            indented,
+            mismatched,
+            with_math,
+        ];
+        for source in cases {
+            for streaming in [false, true] {
+                grow_whole(&parser(streaming), &source, 13);
+            }
+        }
+    }
+
+    /// Replacing the header, the delimiter or an old row is not an append:
+    /// the checkpoint is dropped and the replacement is read as a whole.
+    #[test]
+    fn pipe_table_edits_match_whole_parses() {
+        let original = varied_pipe_table(40);
+        let replacements = [
+            original.replacen("| Name |", "| Renamed |", 1),
+            original.replacen("|:---|---:|---|", "|---|:---:|---|", 1),
+            original.replacen("`code_8`", "`changed`", 1),
+            original.replacen("| short 10 |", "| short 10 | edited |", 1),
+            "plain text".to_owned(),
+        ];
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&original)).document(),
+                parse_whole(&parser, &original)
+            );
+            assert!(read.prefix.table.is_some());
+            for replacement in &replacements {
+                assert_eq!(
+                    read.parse(&parser, &shared(replacement)).document(),
+                    parse_whole(&parser, replacement),
+                    "streaming {streaming}: {replacement:?}"
+                );
+                let appended = format!("{replacement}| after | edit | row |\n");
+                assert_eq!(
+                    read.parse(&parser, &shared(&appended)).document(),
+                    parse_whole(&parser, &appended),
+                    "streaming {streaming}: {appended:?}"
+                );
+            }
+        }
     }
 
     /// A plugin that shows what it is given. Paragraphs, headings, code,
@@ -1517,6 +2625,63 @@ mod tests {
         assert_eq!(steps(&format!("{TYPICAL}\n\n{DEFINITIONS}")), 0);
     }
 
+    /// `markdown-rs` ignores a byte-order mark only at the start of the
+    /// text it is given. A boundary there would make the same line a
+    /// heading in the tail although it is text in the whole document.
+    #[test]
+    fn boundaries_reject_leading_byte_order_marks() {
+        let source = format!("Intro.\n\n\u{feff}# Result\n{}\n", "x".repeat(66_000));
+        assert!(source.len() > 2 * STEP);
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            assert!(
+                matches!(
+                    whole.blocks.as_slice(),
+                    [Block::Paragraph { .. }, Block::Paragraph { .. }]
+                ),
+                "streaming {streaming}: {:?}",
+                whole.blocks
+            );
+            let mut read = Incremental::default();
+            assert_eq!(
+                read.parse(&parser, &shared(&source)).document(),
+                whole,
+                "streaming {streaming}"
+            );
+            assert_eq!(read.boundary(), 0, "streaming {streaming}");
+        }
+    }
+
+    /// Blank lines inside a fenced block are no boundaries. Probing behind
+    /// the exponential scan for a table must not turn their parse attempts
+    /// back into a linear walk of the block.
+    #[test]
+    fn blanked_code_keeps_exponential_backoff() {
+        use super::super::PARSED_BYTES;
+        let mut source = String::from("Intro.\n\n```rust\n");
+        for _ in 0..600 {
+            source.push_str("    value += compute();\n\n");
+        }
+        for _ in 0..4_500 {
+            source.push_str("    xx += 1;\n");
+        }
+        source.push_str("```\n");
+        assert!(source.len() > 2 * STEP, "{} bytes", source.len());
+        for streaming in [false, true] {
+            let parser = parser(streaming);
+            let whole = parse_whole(&parser, &source);
+            PARSED_BYTES.with(|bytes| bytes.set(0));
+            assert_eq!(super::super::parse(&parser, &source), whole);
+            let parsed = PARSED_BYTES.with(|bytes| bytes.get());
+            assert!(
+                parsed <= 4 * source.len(),
+                "streaming {streaming}: parses read {parsed} of {} bytes in all",
+                source.len()
+            );
+        }
+    }
+
     /// A long text is never parsed whole: one parse grows faster than the
     /// text does, so each parse reads about a [`STEP`] of it.
     #[test]
@@ -1552,6 +2717,12 @@ mod tests {
         assert_eq!(after_blank("a\nb\n \t\nc\nd\n", 3), Some(9));
         assert_eq!(after_blank("a\nb\nc\n", 0), None);
         assert_eq!(after_blank("a\n\nc", 0), None);
+        let table_text = "One.\n\nTwo.\n\n| a |\n|---|\n| 1 |\n";
+        assert_eq!(
+            table_probe(table_text, 0, table_text.len()),
+            Some(table_text.find("|---|").unwrap())
+        );
+        assert_eq!(table_probe("One.\n\nTwo.\n\nThree.\n", 0, 24), None);
         let parser = parser(false);
         let typical = TYPICAL.repeat(4);
         let step = typical.len() / 3;
@@ -1828,6 +2999,137 @@ mod tests {
         (reads, moved, panicked)
     }
 
+    /// `before`, then `after` that replaces part of it, read by one
+    /// [`Incremental`] and by `parser` whole: the documents are the same.
+    #[track_caller]
+    fn edit(parser: &Parser, incremental: &mut Incremental, before: &str, after: &str) {
+        for text in [before, after] {
+            assert_eq!(
+                incremental.parse(parser, &shared(text)).document(),
+                parser.markdown(text),
+                "{text:?} after {before:?}"
+            );
+        }
+    }
+
+    /// Texts with definitions edited anywhere, each edit read around what
+    /// changed when it can be (`Edit`), as one parse of the whole text.
+    #[test]
+    fn edits_of_texts_with_definitions() {
+        let footnotes_first = format!("{FOOTNOTES}\n{DEFINITIONS}");
+        let typical = format!(
+            "{TYPICAL}.\n\n{DEFINITIONS}\n## Section\n\nNote[^a] and [docs].\n\n[^a]: A [docs] note.\n\nLast.\n"
+        );
+        let edits: [fn(&str, usize) -> String; 6] = [
+            |t, at| format!("{}x{}", &t[..at], &t[at..]),
+            |t, at| format!("{}\n\n{}", &t[..at], &t[at..]),
+            |t, at| format!("{}[docs]{}", &t[..at], &t[at..]),
+            |t, at| format!("{}[^a]{}", &t[..at], &t[at..]),
+            |t, at| format!("{}# {}", &t[..at], &t[at..]),
+            |t, at| {
+                let end = (at + 7).min(t.len());
+                let end = (end..=t.len()).find(|&e| t.is_char_boundary(e)).unwrap();
+                format!("{}{}", &t[..at], &t[end..])
+            },
+        ];
+        for source in [
+            DEFINITIONS,
+            FOOTNOTES,
+            footnotes_first.as_str(),
+            typical.as_str(),
+        ] {
+            for streaming in [true, false] {
+                let parser = parser(streaming);
+                let mut incremental = Incremental::default();
+                for at in (0..=source.len()).filter(|&at| source.is_char_boundary(at)) {
+                    for edited in &edits {
+                        edit(&parser, &mut incremental, source, &edited(source, at));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random documents of [`FRAGMENTS`] with a definition, a random part
+    /// replaced by random fragments, read both ways.
+    #[test]
+    fn random_edits() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        for _ in 0..3000 {
+            let parser = parser(rng.below(2) == 0);
+            let piece = |rng: &mut Rng, count: usize| -> String {
+                (0..count)
+                    .map(|_| FRAGMENTS[rng.below(FRAGMENTS.len())])
+                    .collect()
+            };
+            let count = 4 + rng.below(40);
+            let mut source = piece(&mut rng, count);
+            source.push_str("\n\n[id]: https://a.dev\n\n[^n]: note\n");
+            let mut incremental = Incremental::default();
+            for _ in 0..4 {
+                let mut at = rng.below(source.len() + 1);
+                while !source.is_char_boundary(at) {
+                    at -= 1;
+                }
+                let mut end = (at + rng.below(12)).min(source.len());
+                while !source.is_char_boundary(end) {
+                    end += 1;
+                }
+                let count = rng.below(3);
+                let replaced = format!(
+                    "{}{}{}",
+                    &source[..at],
+                    piece(&mut rng, count),
+                    &source[end..]
+                );
+                let Ok(whole) = catch_unwind(AssertUnwindSafe(|| parser.markdown(&replaced)))
+                else {
+                    break;
+                };
+                let read = incremental.parse(&parser, &shared(&source)).document();
+                assert_eq!(read, parser.markdown(&source), "{source:?}");
+                let read = incremental.parse(&parser, &shared(&replaced)).document();
+                assert_eq!(read, whole, "{replaced:?} after {source:?}");
+                source = replaced;
+            }
+        }
+    }
+
+    /// An edit of a long text with definitions parses the blocks around it
+    /// and the definitions, not the whole text (the `MarkdownDefinitions`
+    /// bench: 40 KB, a word near its start replaced back and forth).
+    #[test]
+    fn edits_parse_around_the_change() {
+        use super::super::LONGEST_PARSE;
+        let section = "## Part\n\nSome **bold** text with `code`, [docs] and a note[^a].\n\n";
+        let body = section.repeat(40_000 / section.len() + 1);
+        let source =
+            format!("{body}[docs]: https://example.com/guide\n\n[^a]: A note with [docs].");
+        let middle = source.len() / 2;
+        let middle = middle + source[middle..].find("Some").unwrap();
+        let near_end = source.rfind("Some").unwrap();
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            let mut incremental = Incremental::default();
+            incremental.parse(&parser, &shared(&source));
+            for at in [source.find("Some").unwrap(), middle, near_end] {
+                let replaced = format!("{}More{}", &source[..at], &source[at + 4..]);
+                for text in [&replaced, &source] {
+                    LONGEST_PARSE.with(|longest| longest.set(0));
+                    let read = incremental.parse(&parser, &shared(text)).document();
+                    let longest = LONGEST_PARSE.with(|longest| longest.get());
+                    assert!(
+                        longest < 300,
+                        "one parse read {longest} of {} bytes",
+                        text.len()
+                    );
+                    assert_eq!(read, parser.markdown(text));
+                }
+            }
+        }
+    }
+
     #[test]
     fn random_documents() {
         let (reads, moved, _) = random(0x9E37_79B9_7F4A_7C15, 400);
@@ -1964,6 +3266,35 @@ mod tests {
             }
         }
         ms.map(|ms| ms / 30.0)
+    }
+
+    /// An edit of a 40 KB text with definitions (the `MarkdownDefinitions`
+    /// bench), read whole and around the change (`Edit`).
+    /// `cargo test --release -p nsh-base --lib bench_edit -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_edit() {
+        let section = "## Part\n\nSome **bold** text with `code`, [docs] and a note[^a].\n\n";
+        let body = section.repeat(40_000 / section.len() + 1);
+        let source =
+            format!("{body}[docs]: https://example.com/guide\n\n[^a]: A note with [docs].");
+        let middle = source.len() / 2;
+        let middle = middle + source[middle..].find("Some").unwrap();
+        println!("mean ms of 30 runs; setup, comparison and drop excluded");
+        for streaming in [true, false] {
+            let parser = parser(streaming);
+            for (name, at) in [
+                ("near the start", source.find("Some").unwrap()),
+                ("in the middle", middle),
+                ("near the end", source.rfind("Some").unwrap()),
+            ] {
+                let replaced = format!("{}More{}", &source[..at], &source[at + 4..]);
+                let [whole, kept] = bench_set(&parser, Some(&source), &replaced);
+                println!(
+                    "{name:<15} streaming {streaming:<5} | whole {whole:>7.3} | edit {kept:>7.3}"
+                );
+            }
+        }
     }
 
     /// `cargo test --release -p nsh-base --lib bench_streaming_set -- --ignored --nocapture`

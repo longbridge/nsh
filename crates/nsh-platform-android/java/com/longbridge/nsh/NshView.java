@@ -949,13 +949,17 @@ public class NshView extends FrameLayout {
         // A modal holding the keyboard owns the inset: this window's own ime is
         // zero while a dialog has the focus, and reporting that would take the
         // app's fields back under the keys.
+        boolean settle = false;
         if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
-            // Nothing to do when the system pans the window instead.
-            int[] at = new int[2];
+            // Nothing to do when the app asked the system to pan the window instead. The keyboard's top on the
+            // screen comes from the view's top without the window's pan ({@link WindowGaps}): the pan moves the
+            // views, not the keyboard.
+            int[] at = new int[2], rootAt = new int[2];
             getLocationOnScreen(at);
-            mounter.keyboard(ime > 0 && !systemPans()
-                    ? at[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
+            getRootView().getLocationInWindow(rootAt);
+            settle = mounter.keyboard(ime > 0 && !systemPans()
+                    ? at[1] - rootAt[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
         }
         // The host's own floating UI (setAdditionalSafeAreaInsets), on top of
         // the system bars'; the keyboard keeps measuring from the view's edge.
@@ -994,6 +998,8 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+        // What the keyboard covers is measured once the app answered its height.
+        if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
@@ -1373,6 +1379,13 @@ public class NshView extends FrameLayout {
         });
     }
 
+    /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
+    void keyboardSettled() {
+        main.post(() -> {
+            if (handle != 0) mounter.keyboardSettled();
+        });
+    }
+
     /** The app's functions for the UI thread wait in Rust: run them after the batches before. */
     void runMainThreadTasks() {
         main.post(() -> {
@@ -1495,27 +1508,25 @@ public class NshView extends FrameLayout {
     }
 
     /**
-     * Between the view and its window's edges (px: left, top, right, bottom). None before the window's first layout:
-     * the view's own frame is still the one it had in the window it was in before, if any (the activity made again
-     * for a configuration change), and the layout publishes the environment again ({@link #onLayout}).
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
+     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
+     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
+     * environment again ({@link #onLayout}).
      */
     private int[] gaps() {
         View window = getRootView();
         if (window == this || window.getWidth() == 0 && window.getHeight() == 0) return new int[4];
-        int[] at = new int[2];
+        int[] at = new int[2], rootAt = new int[2];
         getLocationInWindow(at);
-        return new int[] {
-            at[0], at[1], window.getWidth() - at[0] - getWidth(), window.getHeight() - at[1] - getHeight(),
-        };
+        window.getLocationInWindow(rootAt);
+        return WindowGaps.of(at, getWidth(), getHeight(), rootAt, window.getWidth(), window.getHeight());
     }
 
     /** How far the system bars reach into this view from the top (0 when embedded below them). */
     private int topInset() {
         WindowInsets insets = getRootWindowInsets();
         if (insets == null) return 0;
-        int[] at = new int[2];
-        getLocationInWindow(at);
-        return Math.max(0, insets.getSystemWindowInsetTop() - at[1]);
+        return Math.max(0, insets.getSystemWindowInsetTop() - gaps()[1]);
     }
 
     /** Development: a status line over the app, or none. */

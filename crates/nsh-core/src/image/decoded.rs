@@ -21,49 +21,17 @@ use std::{
 };
 
 use super::{
-    Budget, ImageData, Lease, MemoryCache,
+    Budget, ImageData, Lease, MemoryCache, Natural,
     loader::{Context, Loader, Location, Priority, Progress, Ticket, loader},
     memory::{bucket, wanted},
 };
 use crate::{
     ResizeMode,
-    geometry::{Points, Size, size},
+    geometry::{Points, Size},
 };
 
 /// The longest side an SVG is drawn at (`svg::MAX_SIDE`).
 const VECTOR_SIDE: u32 = 8192;
-
-/// An image's own size.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Natural {
-    /// A bitmap's pixels.
-    Pixels(u32, u32),
-    /// An SVG's intrinsic size in points.
-    Vector(Size<Points>),
-}
-
-impl Natural {
-    /// Its size in points: a bitmap's pixels over its file name's
-    /// `density`.
-    pub fn points(self, density: f32) -> Size<Points> {
-        match self {
-            Natural::Pixels(w, h) => size(Points(w as f32 / density), Points(h as f32 / density)),
-            Natural::Vector(points) => points,
-        }
-    }
-
-    /// The natural size of the encoded `bytes`, from their header (an SVG:
-    /// parsed), when it can be read without decoding them.
-    pub fn of(bytes: &[u8]) -> Option<Natural> {
-        #[cfg(feature = "svg")]
-        if crate::svg::sniff(bytes) {
-            return crate::svg::size(bytes).ok().map(Natural::Vector);
-        }
-        let size = imagesize::blob_size(bytes).ok()?;
-        let side = |n: usize| u32::try_from(n).ok().filter(|n| *n > 0);
-        Some(Natural::Pixels(side(size.width)?, side(size.height)?))
-    }
-}
 
 /// Which frames of an animated image a decode keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -202,7 +170,7 @@ struct Shared<V> {
 
 struct Pending<V> {
     waiters: Vec<(u64, Done<V>)>,
-    ticket: Option<Ticket>,
+    ticket: Ticket,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -370,54 +338,51 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             .or_else(|| bytes.rgba().map(|(w, h, _)| Natural::Pixels(w, h)))
             .or_else(|| Natural::of(&bytes));
         let (key, target) = self.key(request, &source, natural);
-        {
+        // Lock order is strictly stage -> pending -> loader.decodes so a
+        // concurrent give_up cannot slip between recording s.decode and
+        // inserting the waiter + decode ticket into pending.
+        let (read, hit) = {
             let mut s = lock(stage);
             if s.cancelled {
                 return;
             }
-            s.read = None;
-            s.decode = Some(key.clone());
-        }
-        // Under the lock a decode ends with (after keeping its image): one
-        // decode per key.
-        let mut pending = lock(&self.shared.pending);
-        if let Some(hit) = self.memory.get(&key) {
-            drop(pending);
+            let read = s.read.take();
+            let mut pending = lock(&self.shared.pending);
+            if let Some(hit) = self.memory.get(&key) {
+                (read, Some((done, hit)))
+            } else {
+                s.decode = Some(key.clone());
+                if let Some(p) = pending.get_mut(&key) {
+                    p.waiters.push((id, done));
+                } else {
+                    let images = self.clone();
+                    let job_key = key.clone();
+                    let ticket = self.loader.decode(request.priority, move || {
+                        let result = (images.shared.decoder)(&bytes, &target);
+                        images.decoded(job_key, result);
+                    });
+                    pending.insert(
+                        key,
+                        Pending {
+                            waiters: vec![(id, done)],
+                            ticket,
+                        },
+                    );
+                }
+                (read, None)
+            }
+        };
+        drop(read);
+        if let Some((done, hit)) = hit {
             done(Ok(hit));
-            return;
-        }
-        if let Some(p) = pending.get_mut(&key) {
-            p.waiters.push((id, done));
-            return;
-        }
-        pending.insert(
-            key.clone(),
-            Pending {
-                waiters: vec![(id, done)],
-                ticket: None,
-            },
-        );
-        drop(pending);
-        let images = self.clone();
-        let job_key = key.clone();
-        let ticket = self.loader.decode(request.priority, move || {
-            let result = (images.shared.decoder)(&bytes, &target);
-            images.decoded(job_key, result);
-        });
-        if let Some(p) = lock(&self.shared.pending).get_mut(&key) {
-            p.ticket = Some(ticket);
-        } else {
-            ticket.detach();
         }
     }
 
     /// A decode ended: keeps the image and hands it to who waits.
     fn decoded(&self, key: Key, result: Result<(V, Natural, usize), String>) {
         let take = |key: &Key| {
-            lock(&self.shared.pending)
-                .remove(key)
-                .map(|p| p.waiters)
-                .unwrap_or_default()
+            let entry = lock(&self.shared.pending).remove(key);
+            entry.map(|p| p.waiters).unwrap_or_default()
         };
         match result {
             Ok((value, natural, cost)) => {
@@ -463,7 +428,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             if !p.waiters.is_empty() {
                 return;
             }
-            pending.remove(&key).and_then(|p| p.ticket)
+            pending.remove(&key).map(|p| p.ticket)
         };
         drop(ticket);
     }

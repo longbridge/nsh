@@ -13,9 +13,11 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing
-//! is never overwritten. The report waits until the main loop is idle (or
-//! the input submits or loses the focus), so an edit GTK makes in steps
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. The report
+//! waits until the main loop is idle (or the input submits, loses the focus,
+//! or a shortcut, menu item or focus-keeping press acts on it), so an edit
+//! GTK makes in steps
 //! reports its result once: a text view replaces a selection (a paste,
 //! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
 //! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
@@ -1014,8 +1016,20 @@ fn new_editor(multiline: bool) -> Editor {
         scroller.set_child(Some(&view));
         Editor::Area { scroller, view }
     } else {
-        Editor::Line(gtk::Text::new())
+        // GTK gives a bare `GtkText` no role (its entries speak for it),
+        // so assistive technologies would skip it.
+        Editor::Line(
+            gtk::glib::Object::builder::<gtk::Text>()
+                .property("accessible-role", gtk::AccessibleRole::TextBox)
+                .build(),
+        )
     }
+}
+
+/// The widget assistive technologies know as the input's text box.
+pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
+    let input = view.state().input.clone()?;
+    Some(input.editor.borrow().widget())
 }
 
 /// `Input`.
@@ -1034,6 +1048,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
+        crate::access::editor_replaced(view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1594,18 +1609,24 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// True when it is dropped as stale: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
-    if count < input.count.get() || input.editor.borrow().text() == text {
-        return;
+    if count < input.count.get() {
+        return true;
+    }
+    if input.editor.borrow().text() == text {
+        return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     input.replace_text(text);
+    false
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -1669,14 +1690,34 @@ pub(crate) fn blur_all(surface: &Rc<Surface>) {
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
     for root in roots {
-        let root = root.upcast_ref::<gtk::Widget>();
-        if let Some(window) = root.root()
-            && let Some(focus) = window.focus()
-            && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
-            && focus.is_ancestor(root)
-        {
-            window.set_focus(None::<&gtk::Widget>);
-        }
+        blur_in(root.upcast_ref());
+    }
+}
+
+/// Unfocuses the input under `root` that has its window's focus, if any.
+pub(crate) fn blur_in(root: &gtk::Widget) {
+    if let Some(window) = root.root()
+        && let Some(focus) = window.focus()
+        && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
+        && focus.is_ancestor(root)
+    {
+        window.set_focus(None::<&gtk::Widget>);
+    }
+}
+
+/// Reports any pending edit of the focused input under `root` before the
+/// main loop reaches idle, so a shortcut, menu item or press that keeps the
+/// field focused sees the text already typed.
+pub(crate) fn flush_in(root: &gtk::Widget) {
+    if let Some(cx) = root
+        .root()
+        .and_then(|window| window.focus())
+        .filter(|focus| focus.is_ancestor(root))
+        .and_then(|focus| focus.ancestor(NshView::static_type()))
+        .and_downcast::<NshView>()
+        .and_then(|view| view.state().input.as_ref()?.cx.get().cloned())
+    {
+        cx.flush_change();
     }
 }
 
@@ -2061,5 +2102,85 @@ mod tests {
         assert_eq!(xalign(TextAlign::Auto, false), 0.0);
         assert_eq!(xalign(TextAlign::Auto, true), 1.0);
         assert_eq!(xalign(TextAlign::Center, true), 0.5);
+    }
+
+    /// A pending user edit waits for the main loop to be idle, and `flush_in`
+    /// reports it immediately for the focused input under `root` without
+    /// touching an input in a sibling subtree of the same window.
+    #[test]
+    fn flush_in_reports_pending_edits_under_root_only() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view, wait_until};
+
+        run(|| {
+            for multiline in [false, true] {
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        MountItem::Input {
+                            id: 2,
+                            config: Box::new(InputConfig {
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let field = view(&surface, 2);
+                surface.root.set_hexpand(true);
+                surface.root.set_vexpand(true);
+                let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let other = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                host.append(&surface.root);
+                host.append(&other);
+                let window = gtk::Window::new();
+                window.set_default_size(200, 200);
+                window.set_child(Some(&host));
+                window.present();
+                assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+                focus(&field);
+                assert!(wait_until(|| {
+                    RootExt::focus(&window).is_some_and(|f| f.is_ancestor(&field))
+                }));
+                let input = field.state().input.clone().expect("input state");
+                let editor = input.editor.borrow().clone();
+                // User edit (outside `applying`): queues `flush_change` for idle.
+                editor.set_text("hello");
+                assert!(
+                    input.pending.get(),
+                    "edit waits for idle (multiline={multiline})"
+                );
+
+                // A sibling root in the same window does not flush this input.
+                flush_in(other.upcast_ref());
+                assert!(
+                    input.pending.get(),
+                    "sibling root leaves edit pending (multiline={multiline})"
+                );
+
+                // Flushing the input's own root reports the edit synchronously.
+                flush_in(surface.root.upcast_ref());
+                assert!(
+                    !input.pending.get(),
+                    "flush_in clears pending before idle (multiline={multiline})"
+                );
+                window.destroy();
+            }
+        });
     }
 }

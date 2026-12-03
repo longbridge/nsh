@@ -1289,9 +1289,10 @@ pub struct EngineConfig {
     #[doc(hidden)]
     pub support_dir: Option<std::path::PathBuf>,
     /// The app's own data directory, used as it is (no app id appended):
-    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`
-    /// and the `${dataDir}` of its file grants. The desktop runners set it
-    /// from `nsh.json` `"dataDir"`. `None`: `<support_dir>/<app id>`.
+    /// its storage (`nsh/storage`, `storage.json` there), `process.dataDir`,
+    /// the `${dataDir}` of its file grants, and [`nsh_core::data_dir`]. The
+    /// desktop runners set it from `nsh.json` `"dataDir"`.
+    /// `None`: `<support_dir>/<app id>`.
     pub data_dir: Option<std::path::PathBuf>,
     /// Where the app's caches are kept and how much each keeps: the engine
     /// opens them in `<root>/<app id>/<kind>` ([`Engine::image_cache`]).
@@ -1509,6 +1510,20 @@ fn data_dir(config: &EngineConfig) -> Option<std::path::PathBuf> {
             .as_ref()
             .map(|root| root.join(app_dir_name(config.app.app_id())))
     })
+}
+
+/// The context for Rust code, with the app's native directories resolved
+/// before the first synchronous module call or component runs.
+fn app_context(config: &EngineConfig) -> EngineContext {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut dirs = nsh_core::element::AppDirs::default();
+        dirs.data_dir = data_dir(config);
+        dirs.cache_dir = config.cache.app_dir(config.app.app_id());
+        config.context.clone().with(dirs)
+    }
+    #[cfg(target_arch = "wasm32")]
+    config.context.clone()
 }
 
 /// The storage of the app `config` runs: [`EngineConfig::storage`], or a
@@ -2047,7 +2062,7 @@ impl Engine {
             .spawn(move || {
                 run(
                     config,
-                    make_text_engine(),
+                    make_text_engine,
                     sink,
                     (engine_tx, rx),
                     engine_stop,
@@ -2128,6 +2143,22 @@ fn raise_thread_priority() {
     }
 }
 
+/// Runs `f` inside an Objective-C autorelease pool on Apple platforms.
+///
+/// The engine thread has no run loop, so objects autoreleased by CoreText,
+/// Foundation, AppKit or UIKit during startup or a turn would otherwise stay
+/// allocated until the thread exits.
+fn with_autorelease_pool<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc2::rc::autoreleasepool(|_| f())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        f()
+    }
+}
+
 /// How long the engine runs the app's quit listeners at most.
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_core::element::desktop::QUIT_TIMEOUT;
@@ -2142,9 +2173,9 @@ const QUIT_GRACE: Duration = Duration::from_millis(20);
 const RESIZE_BURST_GAP: Duration = Duration::from_millis(120);
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run<M: TextEngine + 'static, S: MountSink>(
-    config: EngineConfig,
-    text_engine: M,
+fn run<M: TextEngine + 'static, F: FnOnce() -> M, S: MountSink>(
+    mut config: EngineConfig,
+    make_text_engine: F,
     sink: S,
     messages: (Sender<Message>, Receiver<Message>),
     stop: Arc<std::sync::atomic::AtomicBool>,
@@ -2153,10 +2184,13 @@ fn run<M: TextEngine + 'static, S: MountSink>(
 ) {
     let (tx, rx) = messages;
     raise_thread_priority();
+    config.context = app_context(&config);
     // The thread's time is the engine's from its first line of JS on.
     let _clock = config.clock.enter();
     let _context = config.context.enter();
-    let Some(mut driver) = Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop) else {
+    let Some(mut driver) = with_autorelease_pool(|| {
+        Driver::start(config, make_text_engine(), Rc::new(sink), tx, &rx, stop)
+    }) else {
         return;
     };
     driver.state.core.set_download_cleanup(downloads);
@@ -2168,6 +2202,7 @@ fn run<M: TextEngine + 'static, S: MountSink>(
     if let Some(trial) = &driver.trial {
         trial.healthy();
     }
+    with_autorelease_pool(|| drop(driver));
 }
 
 /// Tells `trial` the app is healthy [`TRIAL_PERIOD`] after its first frame
@@ -2205,23 +2240,29 @@ fn drive<M: TextEngine + 'static>(driver: &mut Driver<M>, rx: &Receiver<Message>
                 Err(_) => return,
             },
         };
-        let started = driver.state.perf.is_some().then(Instant::now);
-        if let Some(message) = message {
-            if !driver.handle(message, rx) {
-                return;
-            }
-            // Coalesce everything already queued into this frame.
-            while let Ok(message) = rx.try_recv() {
+        let running = with_autorelease_pool(|| {
+            let started = driver.state.perf.is_some().then(Instant::now);
+            if let Some(message) = message {
                 if !driver.handle(message, rx) {
-                    return;
+                    return false;
+                }
+                // Coalesce everything already queued into this frame.
+                while let Ok(message) = rx.try_recv() {
+                    if !driver.handle(message, rx) {
+                        return false;
+                    }
                 }
             }
-        }
-        driver.turn();
-        driver.state.record_perf(started);
-        driver.read_perf_stats();
-        if rx.is_empty() {
-            driver.collect_if_idle();
+            driver.turn();
+            driver.state.record_perf(started);
+            driver.read_perf_stats();
+            if rx.is_empty() {
+                driver.collect_if_idle();
+            }
+            true
+        });
+        if !running {
+            return;
         }
     }
 }
@@ -2256,7 +2297,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     /// starts, as [`Engine::start_with`]'s does: the link that launched the
     /// app is there before its code runs.
     pub fn start_with<S: MountSink>(
-        config: EngineConfig,
+        mut config: EngineConfig,
         text_engine: M,
         sink: S,
         setup: impl FnOnce(&EngineControl),
@@ -2270,9 +2311,12 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             downloads: downloads.clone(),
         };
         setup(&control);
+        config.context = app_context(&config);
         let _clock = config.clock.enter();
         let _context = config.context.enter();
-        let mut driver = Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop)?;
+        let mut driver = with_autorelease_pool(|| {
+            Driver::start(config, text_engine, Rc::new(sink), tx, &rx, stop)
+        })?;
         driver.state.core.set_download_cleanup(downloads);
         Some(LocalEngine {
             driver: ManuallyDrop::new(driver),
@@ -2354,16 +2398,19 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
     ) -> bool {
         let _clock = self.driver.clock.enter();
         let _context = self.driver.context.enter();
-        let prevented = match &mut payload {
-            EventPayload::Key(event) => {
-                event.default_prevented = self.driver.state.core.key_captured(id, stroke.as_ref());
-                event.default_prevented
-            }
-            _ => false,
-        };
-        self.driver
-            .handle(Message::Event(id, kind, payload), &self.rx);
-        prevented
+        with_autorelease_pool(|| {
+            let prevented = match &mut payload {
+                EventPayload::Key(event) => {
+                    event.default_prevented =
+                        self.driver.state.core.key_captured(id, stroke.as_ref());
+                    event.default_prevented
+                }
+                _ => false,
+            };
+            self.driver
+                .handle(Message::Event(id, kind, payload), &self.rx);
+            prevented
+        })
     }
 
     /// Whether `id` has a key listener or a capture rule on itself or an
@@ -2386,18 +2433,22 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
         // Bounded: messages sent while handling (a task waking another)
         // are handled in the same call, a loop that never settles is not.
         for _ in 0..4 {
-            let started = self.driver.state.perf.is_some().then(Instant::now);
-            while let Ok(message) = self.rx.try_recv() {
-                self.driver.handle(message, &self.rx);
-            }
-            self.driver.turn();
-            self.driver.state.record_perf(started);
+            with_autorelease_pool(|| {
+                let started = self.driver.state.perf.is_some().then(Instant::now);
+                while let Ok(message) = self.rx.try_recv() {
+                    self.driver.handle(message, &self.rx);
+                }
+                self.driver.turn();
+                self.driver.state.record_perf(started);
+            });
             if self.rx.is_empty() {
                 break;
             }
         }
-        self.driver.read_perf_stats();
-        self.driver.collect_if_idle();
+        with_autorelease_pool(|| {
+            self.driver.read_perf_stats();
+            self.driver.collect_if_idle();
+        });
         self.pumping
             .store(false, std::sync::atomic::Ordering::SeqCst);
         // What the bound left waits for the next pump: soon, not at the
@@ -2428,7 +2479,7 @@ impl<M: TextEngine + 'static> LocalEngine<M> {
             if !self.driver.state.core.has_quit_listeners() {
                 return;
             }
-            self.driver.state.core.start_quit();
+            with_autorelease_pool(|| self.driver.state.core.start_quit());
         }
         self.pump();
     }
@@ -2440,9 +2491,11 @@ impl<M: TextEngine + 'static> Drop for LocalEngine<M> {
         // engine's context. `run` keeps its guard across the driver's
         // drop; this path enters for the drop itself.
         let _context = self.driver.context.enter();
-        // SAFETY: `driver` is dropped once, here. `ManuallyDrop` keeps
-        // the field drop from dropping it again.
-        unsafe { ManuallyDrop::drop(&mut self.driver) };
+        with_autorelease_pool(|| {
+            // SAFETY: `driver` is dropped once, here. `ManuallyDrop` keeps
+            // the field drop from dropping it again.
+            unsafe { ManuallyDrop::drop(&mut self.driver) };
+        });
     }
 }
 
@@ -2778,6 +2831,11 @@ impl<M: TextEngine + 'static> Driver<M> {
                         ),
                         app_url: app_url.clone(),
                         data_dir: data_dir(&config),
+                        // Nowhere on the web, where no file runs.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        asset_base: config.assets.as_ref().and_then(|a| a.base()),
+                        #[cfg(target_arch = "wasm32")]
+                        asset_base: None,
                         paths: bundle_system_paths(bundle),
                         wake: Arc::new(move || {
                             let _ = system_tx.send(Message::Wake);
@@ -2982,7 +3040,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     fn advance(&mut self, by: std::time::Duration, rx: &Receiver<Message>, frames: bool) -> bool {
         if !self.clock.is_manual() {
             // What the messages before it did is submitted before `done`.
-            self.turn();
+            with_autorelease_pool(|| self.turn());
             return true;
         }
         let to = self.clock.now() + by;
@@ -2990,7 +3048,11 @@ impl<M: TextEngine + 'static> Driver<M> {
             // A timer that keeps scheduling itself at once (`setTimeout(f,
             // 0)` in `f`) would hold the clock at one time for good.
             let frame = (frames && self.state.frame_requested).then(|| self.next_frame());
-            let next = [self.due(), self.clock.next_alarm(), frame]
+            // What the last round queued (a task an answer of its commit
+            // woke) runs at the time it came, before the clock moves on:
+            // what it schedules counts from there.
+            let queued = (round > 0 && !rx.is_empty()).then(|| self.clock.now());
+            let next = [self.due(), self.clock.next_alarm(), frame, queued]
                 .into_iter()
                 .flatten()
                 .min()
@@ -3003,18 +3065,24 @@ impl<M: TextEngine + 'static> Driver<M> {
             }
             let at = next.unwrap_or(to);
             self.clock.advance_to(at);
-            while let Ok(message) = rx.try_recv() {
-                if !self.handle(message, rx) {
-                    return false;
+            let running = with_autorelease_pool(|| {
+                while let Ok(message) = rx.try_recv() {
+                    if !self.handle(message, rx) {
+                        return false;
+                    }
                 }
+                // Once: what was handled meanwhile may have run it already.
+                if frame.is_some_and(|f| f <= at && self.last_frame.is_none_or(|last| last < f))
+                    && self.state.frame_requested
+                {
+                    self.frame();
+                }
+                self.turn();
+                true
+            });
+            if !running {
+                return false;
             }
-            // Once: what was handled meanwhile may have run it already.
-            if frame.is_some_and(|f| f <= at && self.last_frame.is_none_or(|last| last < f))
-                && self.state.frame_requested
-            {
-                self.frame();
-            }
-            self.turn();
             if next.is_none() {
                 break;
             }
@@ -3184,11 +3252,14 @@ impl<M: TextEngine + 'static> Driver<M> {
         }
         let deadline = Instant::now() + QUIT_TIMEOUT;
         self.quitting = true;
-        self.state.core.start_quit();
+        with_autorelease_pool(|| self.state.core.start_quit());
         let mut kept = Vec::new();
         loop {
-            self.turn();
-            if !self.state.core.quit_pending() || self.stopped {
+            let done = with_autorelease_pool(|| {
+                self.turn();
+                !self.state.core.quit_pending() || self.stopped
+            });
+            if done {
                 break;
             }
             let wake = self.deadline().map_or(deadline, |at| at.min(deadline));
@@ -3196,7 +3267,9 @@ impl<M: TextEngine + 'static> Driver<M> {
                 Ok(Message::Shutdown) => {}
                 Ok(message @ Message::HostEvent(..)) => kept.push(message),
                 Ok(message) => {
-                    self.handle(message, rx);
+                    with_autorelease_pool(|| {
+                        self.handle(message, rx);
+                    });
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -4625,7 +4698,12 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::ReleaseStates(id, states, hold) => {
             state.core.release_states_after(id, states, hold);
         }
-        Message::Modality(modality) => state.core.set_input_modality(modality),
+        Message::Modality(modality) => {
+            state.core.set_input_modality(modality);
+            if let Some(script) = script {
+                script.set_input_modality(modality);
+            }
+        }
         Message::FontsChanged => state.core.fonts_changed(),
         Message::Remount => state.core.remount(),
         Message::Fetch(who, hop, event) => match (who, state.net.event(who, hop, event)) {
@@ -4882,6 +4960,36 @@ mod tests {
         assert_eq!(super::data_dir(&config), None);
     }
 
+    #[cfg(all(feature = "js-core", not(target_arch = "wasm32")))]
+    #[test]
+    fn android_apps_get_separate_directories_under_the_hosts_roots() {
+        use std::path::Path;
+
+        use nsh_core::element::AppDirs;
+
+        let files = Path::new("host/files");
+        let cache = Path::new("host/cache");
+        // The old Android host supplied these shared paths in the context.
+        let mut host_dirs = AppDirs::default();
+        host_dirs.data_dir = Some(files.to_owned());
+        host_dirs.cache_dir = Some(cache.to_owned());
+        let host_context = super::EngineContext::default().with(host_dirs);
+
+        for id in ["com.example.orders", "com.example.notes"] {
+            let mut config = super::EngineConfig::new(
+                super::Bundle::source(String::new()).with_app_id(Some(id)),
+            );
+            config.support_dir = Some(files.join("nsh"));
+            config.cache = super::CacheOptions::at(super::CacheLocation::Dir(cache.join("nsh")));
+            config.context = host_context.clone();
+            let context = super::app_context(&config);
+            let _entered = context.enter();
+
+            assert_eq!(nsh_core::data_dir(), Some(files.join("nsh").join(id)));
+            assert_eq!(nsh_core::cache_dir(), Some(cache.join("nsh").join(id)));
+        }
+    }
+
     #[test]
     fn an_emptied_op_buffer_gives_back_what_a_large_commit_grew() {
         let mut ops: Vec<super::Op> = Vec::with_capacity(super::RETAINED_OPS * 8);
@@ -4972,8 +5080,13 @@ mod tests {
         let root = std::env::var_os("TMPDIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                    .join(".cache/nsh-benchs-test-tmp")
+                // Windows names the home `USERPROFILE`.
+                std::path::PathBuf::from(
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .expect("HOME or USERPROFILE"),
+                )
+                .join(".cache/nsh-benchs-test-tmp")
             });
         assert!(root.is_absolute() && !root.starts_with("/tmp"));
         let directory = root.join(format!("nsh-bundle-anchors-{}", std::process::id()));
@@ -5609,5 +5722,290 @@ mod updater_range_tests {
         let (events, body) = collect(&host, &url, payload.len() as u64).unwrap();
         assert_eq!(events, ["unsatisfiable"]);
         assert!(body.is_empty());
+    }
+}
+
+#[cfg(all(test, target_vendor = "apple"))]
+mod autorelease_pool_tests {
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+
+    use crossbeam_channel::Sender;
+    use nsh_core::{
+        ApproxTextEngine, AttributedText, MountBatch, MountItem, Points, Size, TextEngine,
+        TextLayout, prelude::*,
+    };
+    use objc2::{AnyThread, define_class, msg_send, rc::Retained, runtime::NSObject};
+
+    use super::*;
+
+    struct ProbeGuard(Arc<AtomicUsize>);
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "NshEngineAutoreleaseProbe"]
+        #[ivars = ProbeGuard]
+        struct AutoreleaseProbe;
+    );
+
+    impl AutoreleaseProbe {
+        fn autorelease(
+            created: &AtomicUsize,
+            live: &Arc<AtomicUsize>,
+            peak_live: Option<&AtomicUsize>,
+        ) {
+            created.fetch_add(1, Ordering::SeqCst);
+            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(peak) = peak_live {
+                peak.fetch_max(now, Ordering::SeqCst);
+            }
+            let this = Self::alloc().set_ivars(ProbeGuard(live.clone()));
+            // SAFETY: NSObject's designated initializer.
+            let object: Retained<Self> = unsafe { msg_send![super(this), init] };
+            let _ = Retained::autorelease_ptr(object);
+        }
+    }
+
+    struct AutoreleasingTextEngine {
+        inner: ApproxTextEngine,
+        created: Arc<AtomicUsize>,
+        live: Arc<AtomicUsize>,
+        peak_live: Option<Arc<AtomicUsize>>,
+    }
+
+    impl TextEngine for AutoreleasingTextEngine {
+        type Prepared = <ApproxTextEngine as TextEngine>::Prepared;
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            AutoreleaseProbe::autorelease(&self.created, &self.live, self.peak_live.as_deref());
+            self.inner.prepare(text)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+            AutoreleaseProbe::autorelease(&self.created, &self.live, self.peak_live.as_deref());
+            self.inner.measure(prepared, max_width)
+        }
+
+        fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> TextLayout {
+            self.inner.layout(prepared, size)
+        }
+    }
+
+    struct BatchSink(Sender<MountBatch>);
+
+    impl MountSink for BatchSink {
+        fn submit(&self, batch: MountBatch) {
+            let _ = self.0.send(batch);
+        }
+    }
+
+    #[component]
+    fn Counter() -> impl IntoElement {
+        let count = signal(0u32);
+        view()
+            .on_press(move |_: &()| count.update(|c| *c += 1))
+            .child(text(move || format!("round {}", count.get())))
+    }
+
+    #[component]
+    fn Ticker() -> impl IntoElement {
+        let tick = signal(0u32);
+        set_interval(Duration::from_millis(10), move || tick.update(|t| *t += 1));
+        view().child(text(move || format!("tick {}", tick.get())))
+    }
+
+    fn flush_sync(control: &EngineControl) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        control.flush(move |_| {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("engine flush");
+    }
+
+    #[test]
+    fn engine_thread_drains_autorelease_pool_on_startup_and_each_turn() {
+        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+        let created = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let engine_created = created.clone();
+        let engine_live = live.clone();
+        let engine = Engine::start(
+            EngineConfig::new(App::Rust(Root::of::<Counter>())),
+            move || {
+                AutoreleaseProbe::autorelease(&engine_created, &engine_live, None);
+                AutoreleasingTextEngine {
+                    inner: ApproxTextEngine,
+                    created: engine_created,
+                    live: engine_live,
+                    peak_live: None,
+                }
+            },
+            BatchSink(batch_tx),
+        )
+        .unwrap();
+
+        let first = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let button = first
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Events { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("counter button id");
+
+        // Flush runs on the next drive() iteration, after startup's pool has popped.
+        flush_sync(&engine.control());
+        let after_start = created.load(Ordering::SeqCst);
+        assert!(after_start > 0, "expected startup probes");
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "startup autoreleased objects leaked while engine thread stayed alive"
+        );
+
+        let mut prev_created = after_start;
+        for round in 1..=5 {
+            engine
+                .control()
+                .dispatch_event(button, EventKind::Press, EventPayload::None);
+            let batch = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(
+                batch.items.iter().any(|item| matches!(
+                    item,
+                    MountItem::Text { text, .. } if text.text == format!("round {round}")
+                )),
+                "round {round} batch did not update text"
+            );
+            // The batch was submitted inside turn(); this flush runs on the next
+            // iteration, after that turn's pool has popped.
+            flush_sync(&engine.control());
+            let now_created = created.load(Ordering::SeqCst);
+            assert!(
+                now_created > prev_created,
+                "expected probes in round {round}"
+            );
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "round {round} autoreleased objects leaked while engine thread stayed alive"
+            );
+            prev_created = now_created;
+        }
+
+        drop(engine);
+    }
+
+    #[test]
+    fn advance_clock_drains_autorelease_pool_each_round() {
+        let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+        let created = Arc::new(AtomicUsize::new(0));
+        let live = Arc::new(AtomicUsize::new(0));
+        let peak_live = Arc::new(AtomicUsize::new(0));
+        let mut config = EngineConfig::new(App::Rust(Root::of::<Ticker>()));
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let engine_created = created.clone();
+        let engine_live = live.clone();
+        let engine_peak = peak_live.clone();
+        let engine = Engine::start(
+            config,
+            move || AutoreleasingTextEngine {
+                inner: ApproxTextEngine,
+                created: engine_created,
+                live: engine_live,
+                peak_live: Some(engine_peak),
+            },
+            BatchSink(batch_tx),
+        )
+        .unwrap();
+
+        let _ = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        flush_sync(&engine.control());
+        let before = created.load(Ordering::SeqCst);
+        peak_live.store(0, Ordering::SeqCst);
+
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let done_live = live.clone();
+        engine
+            .control()
+            .advance_clock(Duration::from_millis(50), move || {
+                // Runs before drive()'s outer pool pops: advance must already
+                // have drained each round's inner pool.
+                let _ = done_tx.send(done_live.load(Ordering::SeqCst));
+            });
+        let live_on_done = done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(live_on_done, 0, "advance_clock left objects live on return");
+
+        let added = created.load(Ordering::SeqCst) - before;
+        let peak = peak_live.load(Ordering::SeqCst);
+        assert!(
+            added >= 10,
+            "expected probes across 5 timer rounds, got {added}"
+        );
+        assert!(
+            peak < added,
+            "advance_clock accumulated all {added} probes across rounds (peak {peak})"
+        );
+        drop(engine);
+    }
+
+    #[test]
+    fn local_engine_drains_autorelease_pool_on_startup_and_pump() {
+        // Run on a plain thread with no outer autorelease pool.
+        std::thread::spawn(|| {
+            let (batch_tx, batch_rx) = crossbeam_channel::unbounded();
+            let created = Arc::new(AtomicUsize::new(0));
+            let live = Arc::new(AtomicUsize::new(0));
+            let mut engine = LocalEngine::start(
+                EngineConfig::new(App::Rust(Root::of::<Counter>())),
+                AutoreleasingTextEngine {
+                    inner: ApproxTextEngine,
+                    created: created.clone(),
+                    live: live.clone(),
+                    peak_live: None,
+                },
+                BatchSink(batch_tx),
+            )
+            .expect("local engine");
+
+            let first = batch_rx.try_recv().expect("first batch");
+            let button = first
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Events { id, .. } => Some(*id),
+                    _ => None,
+                })
+                .expect("counter button id");
+            let after_start = created.load(Ordering::SeqCst);
+            assert!(after_start > 0);
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "LocalEngine::start leaked autoreleased objects"
+            );
+
+            engine
+                .control()
+                .dispatch_event(button, EventKind::Press, EventPayload::None);
+            engine.pump();
+            assert!(created.load(Ordering::SeqCst) > after_start);
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "LocalEngine::pump leaked autoreleased objects"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

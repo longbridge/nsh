@@ -1075,11 +1075,18 @@ impl StyleRefinement {
             }
             self.entries.push((v.within(variant), d));
         }
-        // Bound parts apply in the variant too.
+        // Bound parts apply in the variant too. They run into whatever
+        // refinement resolves them, so the variant's group goes by name:
+        // its index is only valid in `self.names`.
+        let group = (variant.group != 0).then(|| self.names[variant.group as usize - 1]);
         for part in other.bound {
             self.bound.push(Rc::new(move |s| {
                 let mut inner = StyleRefinement::default();
                 part(&mut inner);
+                let mut variant = variant;
+                if let Some(name) = group {
+                    variant.group = s.name(name);
+                }
                 s.extend_as(variant, inner);
             }));
         }
@@ -4280,6 +4287,20 @@ pub trait Styled: Sized {
         self
     }
 
+    /// The first line of every paragraph indented by `indent` from the
+    /// leading edge (CSS's `text-indent`); a negative value is 0, the first
+    /// line not hanging into the margin.
+    fn text_indent(mut self, indent: impl IntoReactive<AbsoluteLength>) -> Self {
+        self.style()
+            .bind_value(indent, |s, indent: AbsoluteLength| {
+                s.value(
+                    StyleKey::TextIndent,
+                    PropertyValue::TextIndent(Some(crate::geometry::px(points(indent))), None),
+                );
+            });
+        self
+    }
+
     /// Inside a text, its bottom on the baseline (the default:
     /// `align-baseline`).
     fn align_baseline(mut self) -> Self {
@@ -5287,5 +5308,56 @@ mod tests {
         let mut nested = s();
         nested.extend_as(Variant::ACTIVE, s().dark(|s| s.opacity(0.5)));
         same(nested, "dark:active:opacity-50");
+    }
+
+    /// A bound value in a named group variant nested in another variant
+    /// keeps its group: its part runs into a fresh refinement, whose
+    /// group names start empty.
+    #[test]
+    fn bound_values_keep_their_named_group_when_nested() {
+        let opacity = 0.5_f32;
+        let mut hovered = s();
+        hovered.extend_as(
+            Variant::HOVER,
+            s().group_active_named("card", |s| s.opacity(move || opacity)),
+        );
+        same(hovered.resolved(), "hover:group-active/card:opacity-50");
+    }
+
+    /// Styles that differ only in a value, as the widths of a list's rows
+    /// do, hash apart: the core caches their lowered rules by them, and
+    /// styles hashing alike leave its table one long probe.
+    #[test]
+    fn styles_that_differ_in_a_value_hash_apart() {
+        use std::hash::BuildHasher;
+        let hash = |s: &StyleRefinement| rustc_hash::FxBuildHasher.hash_one(s);
+        let styles: [fn(f32) -> StyleRefinement; 9] = [
+            |v| s().w(px(v)),
+            |v| s().h(relative(v / 100.0)),
+            |v| s().p(px(v)),
+            |v| s().ml(px(v)),
+            |v| s().top(px(v)),
+            |v| s().basis(px(v)),
+            |v| s().gap(px(v)),
+            |v| s().text_size(px(v)),
+            |v| s().line_height(LineHeight::Multiple(v / 10.0)),
+        ];
+        for style in styles {
+            let hashes = (1..=64)
+                .map(|v| hash(&style(v as f32)))
+                .collect::<rustc_hash::FxHashSet<_>>();
+            assert_eq!(hashes.len(), 64, "{:?}", style(1.0));
+            assert_eq!(hash(&style(8.0)), hash(&style(8.0)));
+        }
+        // Keywords as well.
+        let pairs = [
+            (s().flex_row(), s().flex_col()),
+            (s().items_start(), s().items_center()),
+            (s().relative(), s().absolute()),
+            (s().cursor(Cursor::Pointer), s().cursor(Cursor::Text)),
+        ];
+        for (a, b) in pairs {
+            assert_ne!(hash(&a), hash(&b), "{a:?}");
+        }
     }
 }

@@ -154,6 +154,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
+  whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
+  sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
+  input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
+  there (`exact_deletion`).
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
@@ -538,6 +543,23 @@ Things that were found the hard way. Read the section of the area you change bef
   (hover targets, whether it is hovered itself) and sends no exit or enter when only `pointerEvents` changes, so `Box`
   sends itself the exit when it turns inert while hovered, and the enter when it stops being `box-none` under the
   pointer. `tests/hover-routing/run.py` checks the routing on a device or emulator.
+- **Android, touches on overlapping siblings**: `ViewGroup` offers a DOWN to every child under it, top to bottom, until
+  one takes it, so a press on a box that takes none itself (a sheet panel's text or padding) reached a pressable
+  sibling under it (the dialog's backdrop, which closed the sheet, #3866). UIKit's hit test stops at the topmost view.
+  `Box` therefore notes, while it dispatches a DOWN, the topmost child there that it or a view inside it takes
+  touches (`coverAt` with `TouchTracker.deepest`: a box, text, image, scroll or stack view), and the box, input, text,
+  image, scroll and stack children under it refuse the DOWN (`Box.covered`): untaken, it goes to the parent. A child
+  with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
+  other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
+  emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
+  its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
+  with keys, and on the first key after touches (in touch mode no button has focus until then).
+  `SystemUi.focusByDefault` takes the last shown default button, else a cancel button, from `OnShowListener` (a
+  focus requested right after `show()` is lost as the window takes focus): `requestFocus` for keys,
+  `setFocusedByDefault` for the first key after touches from Android 9, and for Android 8, whose first key searches
+  down from the top instead, a focus posted from the touch mode listener, which runs just before that search.
+  `tests/alert-focus/run.py` checks both on a device or emulator.
 - **Android, inputs**: `EditText` reconfiguration (input type, filters, single line) sets the same text again and fires
   `afterTextChanged`: only text that differs from the last known one counts as an edit, or JS values are rejected as stale.
   Soft keyboards edit through the input connection (`KeyConnection`: composing text, commits, deletes), hardware keys arrive
@@ -1083,15 +1105,13 @@ Things that were found the hard way. Read the section of the area you change bef
   before `clipboard.write` loses. `writeClipboardImage` (`nsh.js`) starts the write at once with a promise of the
   PNG, the image encoded again when it is another format, and logs a failure with a warning. It decodes a `data:` URI
   itself: the `connect-src` of a published page whose app restricts `network` refuses `fetch` of `data:` URIs.
-- **Canvas `measureText` gives color emoji their 1x advance, the DOM draws them at the screen's pixel ratio**:
-  Apple Color Emoji at 14px measures 18 px on canvas and draws 14 at DPR 2 (16.8 at 1.25; Chrome 156 on macOS;
-  emulating the ratio over the DevTools protocol does not show it, `--force-device-scale-factor` does), so a line of
-  22 emoji was laid out 88 px too wide. Emoji clusters are measured in the DOM (`text.rs`, `emoji_excess`).
-- **Canvas `measureText` hints a font at a pixel ratio of 1, the DOM at the screen's**: a hinted font rounds its
-  advances to device pixels, so at 1.25 or 1.5 the DOM draws it narrower or wider than canvas measures it. NSimSun,
-  Chrome's `monospace` and its fallback for Han on Chinese Windows, measures 7 px per character at 13px and draws 6.5
-  at DPR 1.5 (Chrome 158 on Windows, `--force-device-scale-factor`), so runs of code stood up to 9 px apart. Canvas measures at
-  the font size times the ratio and scales back (`measureWidth` in `nsh.js`), which gives the DOM's width.
+- **Canvas `measureText` measures some text other than as the DOM draws it**: it has no numeric variants, places
+  glyphs as at a pixel ratio of 1 (hinted fonts and color emoji draw narrower or wider at other ratios), and the
+  system font on Apple platforms, which has optical sizes, can draw at a different optical size than canvas measured
+  it at (Chrome on a 2x Mac: lines drawn several percent wider than laid out, their last characters clipped). Text is
+  measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), figures by their characters. A check of this
+  needs a real pixel ratio (`--force-device-scale-factor`, or a Retina screen): emulating it over the DevTools
+  protocol does not show every case.
 - **A field paints an input method's marks on its composing text whatever its colors**: an editor's sink (transparent
   text, no caret, 1 px wide) showed a bar at the caret while composing (Chrome 156, `Input.imeSetComposition`). A
   field that shows nothing is `opacity: 0` (`encode/input.rs`, `shows_nothing`); it keeps the focus and the input

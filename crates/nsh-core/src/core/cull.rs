@@ -4,12 +4,19 @@
 //! (`Op::Placeholder`): JS renders a row once its placeholder would be
 //! made (`JsEvent::Rows`).
 //!
+//! While the user scrolls, the window reaches further ahead the way the
+//! scroll moves, by its last steps (within a bound): the platform moves the
+//! content in the frames before what a step makes arrives, so a fast scroll
+//! finds its content made rather than empty.
+//!
 //! A view whose transform moves it culls with its rectangle widened by how
 //! far the transform may take it ([`Core::reach_of`]): a static translation
 //! or one animated by values the core can bound (`animation/reach.rs`), as
 //! a section's entrance slides it a few points. A transform it cannot bound
 //! (a scale, a rotation, a gesture's or a scroll view's value) keeps the
-//! view and what it holds made with their parent.
+//! view and what it holds made with their parent, as does `position:
+//! sticky`: its scroll view moves it to its viewport's edge however far its
+//! frame is.
 
 use taffy::Position;
 
@@ -24,6 +31,21 @@ const OVERSCAN: f32 = 1.0;
 /// viewports on each side: further than [`OVERSCAN`], so a view scrolled
 /// a little out and back stays.
 const RECLAIM: f32 = 3.0;
+
+/// How many of its last steps a scrolling view's culling window reaches
+/// ahead, the way it moves: what a step makes shows a frame or two later
+/// (the engine's commit, the platform's next frame), when the platform
+/// has moved on as far again.
+pub(super) const LEAD_STEPS: f32 = 3.0;
+
+/// How many steps ahead what is made counts as in sight, made at once
+/// rather than within the turn's budget (`pace.rs`): where the next frame
+/// shows. What lies further comes nearest first, as the budget allows.
+pub(super) const SIGHT_STEPS: f32 = 1.0;
+
+/// The furthest a scrolling view reaches ahead, in viewports; a longer
+/// step is a jump (a scroll bar dragged across), which reaches no further.
+const LEAD_MAX: f32 = 8.0;
 
 /// The most views a subtree given up may have: a larger one is kept, so
 /// the check stays cheap on every scroll.
@@ -75,8 +97,7 @@ impl<M: TextEngine> Core<M> {
     /// [`Core::sync_culled`] never comes back to).
     pub(super) fn never_culled(&self, key: Key) -> bool {
         let node = &self.nodes[key as usize];
-        node.sticky.is_some()
-            || node.follow.is_some()
+        node.follow.is_some()
             || node.decoration
             || node.is_overlay()
             || node.is_layout_root()
@@ -87,11 +108,15 @@ impl<M: TextEngine> Core<M> {
     /// along x and along y (either way): `(0, 0)` without one; `None` when
     /// that cannot be told, for a scale, a rotation, a skew or a
     /// perspective, or a translation by a value without a bound (a
-    /// gesture's, a scroll view's: `animation/reach.rs`). Animated
-    /// opacity and colors move nothing.
+    /// gesture's, a scroll view's: `animation/reach.rs`), and for a sticky
+    /// view, which its scroll view pins. Animated opacity and colors move
+    /// nothing.
     pub(super) fn reach_of(&self, key: Key) -> Option<(f32, f32)> {
         use crate::{animation::AnimationProp, transform::TransformKind};
         let node = &self.nodes[key as usize];
+        if node.sticky.is_some() {
+            return None;
+        }
         let ops = node.view_style.transform.ops();
         if ops.is_empty() {
             return Some((0.0, 0.0));
@@ -318,18 +343,21 @@ impl<M: TextEngine> Core<M> {
         }
         let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
         let (x, y) = scroll.offset;
-        let window = (
+        // Each reaches ahead of a scroll as far as its next frames take it.
+        let ahead = scroll.lead(w, h, LEAD_STEPS);
+        let window = ahead.widen((
             x - w * OVERSCAN,
             y - h * OVERSCAN,
             x + w * (1.0 + OVERSCAN),
             y + h * (1.0 + OVERSCAN),
-        );
-        let far = (
+        ));
+        let far = ahead.widen((
             x - w * RECLAIM,
             y - h * RECLAIM,
             x + w * (1.0 + RECLAIM),
             y + h * (1.0 + RECLAIM),
-        );
+        ));
+        let sight = scroll.lead(w, h, SIGHT_STEPS).widen((x, y, x + w, y + h));
         let holders = self.view_holders();
         let mut made = false;
         let mut stack = std::mem::take(&mut self.cull_scratch);
@@ -392,9 +420,9 @@ impl<M: TextEngine> Core<M> {
                     self.ask_row(child);
                     continue;
                 }
-                // In the overscan, not in sight: within the turn's budget
-                // (`pace.rs`).
-                let seen = meets((x, y, x + w, y + h));
+                // In the overscan, not in sight (nor where the scroll goes
+                // next): within the turn's budget (`pace.rs`).
+                let seen = meets(sight);
                 if self.culls_content
                     && !seen
                     && !f.origin.x.0.is_nan()
@@ -602,6 +630,9 @@ impl<M: TextEngine> Core<M> {
             order.push(k);
             stack.extend(node.children.iter().copied());
         }
+        if !order.is_empty() {
+            self.dirty_overlays();
+        }
         for &k in order.iter().rev() {
             let node = &mut self.nodes[k as usize];
             node.created = false;
@@ -739,4 +770,34 @@ fn near(dimension: taffy::Dimension, value: f32) -> bool {
     let raw = dimension.into_raw();
     raw.tag() == taffy::CompactLength::LENGTH_TAG
         && (raw.value() - value).abs() < (value * 0.05).max(1.0)
+}
+
+/// How far a scrolling view reaches ahead the way it moves, in points
+/// along x and y (`ScrollState::lead`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Lead(f32, f32);
+
+impl Lead {
+    /// Rectangle `r` (left, top, right, bottom) reaching as far ahead.
+    pub(super) fn widen(self, r: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+        (
+            r.0 + self.0.min(0.0),
+            r.1 + self.1.min(0.0),
+            r.2 + self.0.max(0.0),
+            r.3 + self.1.max(0.0),
+        )
+    }
+}
+
+impl super::ScrollState {
+    /// How far ahead of its viewport (`w` by `h`) `steps` of the user's
+    /// last step reach, at most [`LEAD_MAX`] viewports; none after a
+    /// longer step (a jump).
+    pub(super) fn lead(&self, w: f32, h: f32, steps: f32) -> Lead {
+        let along = |step: f32, size: f32| match step.abs() <= size * LEAD_MAX {
+            true => (step * steps).clamp(-size * LEAD_MAX, size * LEAD_MAX),
+            false => 0.0,
+        };
+        Lead(along(self.step.0, w), along(self.step.1, h))
+    }
 }

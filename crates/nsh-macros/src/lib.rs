@@ -1418,7 +1418,11 @@ pub fn asset(input: TokenStream) -> TokenStream {
 /// Every file of the crate's `assets/` directory, as `&'static
 /// [AssetFile]`: what `Registry::assets` ships with the app (`nsh run`
 /// serves them, `nsh package` copies them; the engine registers the
-/// fonts).
+/// fonts). A crate without the directory fails the build (as `asset!` of
+/// a missing file does: one listing nothing silently would ship no
+/// files), and a changed one builds the crate again (a newly added file
+/// joins on the crate's next build: cargo tracks the files a macro read,
+/// and a new one has not been read yet).
 #[proc_macro]
 pub fn assets(input: TokenStream) -> TokenStream {
     if !input.is_empty() {
