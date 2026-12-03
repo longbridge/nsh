@@ -3340,7 +3340,14 @@ class Player {
       if (e.pointerType !== "mouse") return;
       const link = e.type === "pointerleave" ? null : (e.target?._link ?? null);
       const old = el._linkHover;
-      if ((old?.node ?? null) === (link?.node ?? null)) return;
+      if ((old?.node ?? null) === (link?.node ?? null)) {
+        // Moving on the same link: a hint waiting on it follows the
+        // pointer, to show below where it rests.
+        if (e.type === "pointermove" && link?.events.has("onMouseEnter")) {
+          this.event(link.node, "onMouseMove", this.mouseEvent(el, e, true));
+        }
+        return;
+      }
       el._linkHover = link;
       if (old?.events.has("onMouseLeave")) this.event(old.node, "onMouseLeave", this.mouseEvent(el, e, true));
       if (link?.events.has("onMouseEnter")) this.event(link.node, "onMouseEnter", this.mouseEvent(el, e, true));

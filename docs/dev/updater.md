@@ -114,9 +114,11 @@ packages' are removed at launch). `runningPackage()` is `Bundle::package`. `shel
   executable, as `installAndRestart`'s swap does: on Windows the entries in use are renamed aside and removed by the
   next run. A swap that fails at exit (the app moved meanwhile) leaves the app as it was, is logged, and does not keep
   the app from exiting; nothing is recorded for the next start, whose check offers the update again. Only a quit
-  installs: a crash or a kill leaves the stage beside the app (`.nsh-updater-staged-<pid>-<name>`), which
-  `remove_leftovers` removes at the app's next check. A process stages one update per app, so calling `installOnQuit`
-  again replaces it, and `installAndRestart` drops it before installing. A view embedded in another app never quits
+  installs: a crash or a kill leaves the stage beside the app (`.nsh-updater-staged-<pid>.<seq>-<name>`), which
+  `remove_leftovers` removes only once the owning process has exited (legacy `<pid>-<name>` stages are cleaned the
+  same way). In Rust, a process may hold multiple `Staged` handles concurrently; `installOnQuit` keeps one exit hook,
+  replacing the earlier staged update only after the newer stage succeeds (and keeping the earlier one if staging
+  fails), while `installAndRestart` drops any staged exit hook before installing. A view embedded in another app never quits
   as an app, but has no installation either, so it cannot stage one.
 - **macOS** checks the new app with `codesign --verify --deep --strict` and starts it with `open -n`. Whether Gatekeeper
   accepts it is the developer's signing and notarization.
