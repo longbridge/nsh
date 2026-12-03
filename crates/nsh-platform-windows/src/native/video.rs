@@ -883,6 +883,10 @@ thread_local! {
     static MANAGER: RefCell<Option<(IMFDXGIDeviceManager, u32, u64)>> = const { RefCell::new(None) };
 }
 
+pub(super) fn clear_thread_cache() {
+    let _ = MANAGER.try_with(|slot| slot.borrow_mut().take());
+}
+
 /// The thread's DXGI device manager, holding the current device.
 fn device_manager() -> Result<IMFDXGIDeviceManager> {
     let gfx = gfx::get()?;

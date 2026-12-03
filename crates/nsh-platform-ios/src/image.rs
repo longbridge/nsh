@@ -171,6 +171,7 @@ fn on_main(notify: &Notify, event: LoadEvent) {
 struct Inflight {
     uri: String,
     decoding: Decoding,
+    transient: bool,
     waiters: Vec<NodeId>,
 }
 
@@ -279,11 +280,15 @@ impl ImageLoader {
         look: Look,
     ) -> Request {
         let key = Self::key(uri, max_pixels, look);
+        let transient = data.is_some_and(|d| d.rgba().is_some());
         // SAFETY: NSString key and CachedImage value, as declared.
-        if let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) } {
+        if !transient
+            && let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) }
+        {
             return Request::Ready(cached.ivars().clone());
         }
         if let Some(inflight) = self.inflight.get_mut(&key) {
+            inflight.transient &= transient;
             if !inflight.waiters.contains(&view) {
                 inflight.waiters.push(view);
             }
@@ -300,6 +305,7 @@ impl ImageLoader {
             Inflight {
                 uri: uri.to_owned(),
                 decoding,
+                transient,
                 waiters: vec![view],
             },
         );
@@ -565,14 +571,16 @@ impl ImageLoader {
             return Vec::new();
         };
         if let Ok(decoded) = result {
-            // SAFETY: NSString key and CachedImage value, as declared.
-            unsafe {
-                self.cache.setObject_forKey_cost(
-                    &CachedImage::new(decoded.clone()),
-                    &NSString::from_str(key),
-                    decoded.cost,
-                )
-            };
+            if !inflight.transient {
+                // SAFETY: NSString key and CachedImage value, as declared.
+                unsafe {
+                    self.cache.setObject_forKey_cost(
+                        &CachedImage::new(decoded.clone()),
+                        &NSString::from_str(key),
+                        decoded.cost,
+                    )
+                };
+            }
             // Shown now: the encoded bytes are not needed any more.
             // SAFETY: an NSString key, as declared.
             unsafe {
@@ -962,7 +970,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
 }
 
 /// A CGImage of premultiplied sRGB RGBA pixels.
-fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
+pub(crate) fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
         CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -1648,5 +1656,74 @@ mod tests {
         let image = cg(&inverted);
         assert_eq!(pixel(&image, 24, 24), [255, 255, 255, 255]);
         assert_eq!(pixel(&image, 1, 1)[3], 0);
+    }
+
+    fn mount_image_source(src: nsh_core::element::ImageSrc) -> nsh_core::ImageSource {
+        use std::cell::RefCell;
+
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Points, Size, element::Root, prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<nsh_core::element::ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.with_borrow_mut(|s| *s = Some(src));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        core.commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("image mount item")
+    }
+
+    #[test]
+    fn rgba_sources_skip_nscache_while_static_sources_cache() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+
+        let rgba = mount_image_source(nsh_core::element::ImageSrc::rgba(2, 2, vec![255u8; 16]));
+        let rgba_key = ImageLoader::key(&rgba.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(1, &rgba.uri, rgba.data.as_ref(), 0, 1.0, Look::default()),
+            Request::Pending
+        ));
+        assert!(loader.inflight[&rgba_key].transient);
+        assert_eq!(loader.finish(&rgba_key, &Ok(decoded.clone())), vec![1]);
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&rgba_key)) }.is_none());
+
+        let static_src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
+            std::str::from_utf8(ICON).unwrap(),
+        ));
+        let static_key = ImageLoader::key(&static_src.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(
+                2,
+                &static_src.uri,
+                static_src.data.as_ref(),
+                0,
+                1.0,
+                Look::default()
+            ),
+            Request::Pending
+        ));
+        assert!(!loader.inflight[&static_key].transient);
+        assert_eq!(loader.finish(&static_key, &Ok(decoded)), vec![2]);
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&static_key)) }.is_some());
     }
 }

@@ -572,6 +572,7 @@ and the rows and sides grow with it.
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | Draws the separators of collapsed lines. |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | The app's actions on each change. |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | Long lines wrap at the side's width. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Extra space around the rows in the scroll content (for example `top` to scroll under a translucent header, `bottom` for controls floating over the diff, and `left`/`right` for horizontal margins). |
 | `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | A tap on code selects that line like a tap in the gutter and emits `onLineNumberPress` (long presses keep text selection). |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | The app's content under lines: `{ id, side, line }`. |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | Draws an annotation under its line. |

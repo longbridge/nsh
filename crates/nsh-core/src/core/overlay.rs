@@ -33,8 +33,8 @@
 //! after it left one whose hint it showed, or while one it showed is still
 //! in the view, shows it at once ([`Core::hint_skips_delay`],
 //! `gpui-base`'s `TooltipDefaults` grace period, Radix's
-//! `skipDelayDuration`); a press on an anchor or Escape ends the period,
-//! and the focus starts none. In every idiom the focus the keyboard moved
+//! `skipDelayDuration`); a press on an anchor ends the period, and the
+//! focus starts none. In every idiom the focus the keyboard moved
 //! shows it too, as WAI-ARIA's tooltips: the focus that Tab, an arrow, a
 //! shortcut or the app's `focus()` after a key brought to its anchor (or
 //! into it, outside an overlay, the nearest hint's) shows it at once until
@@ -43,9 +43,9 @@
 //! A press, a tap or a click that brings the focus leaves the hint to the
 //! pointer, as Radix's tooltips do: the press hid it, and it shows again
 //! when the pointer comes back and rests, so nothing stays up once the
-//! pointer left. Escape hides a hint that is shown
-//! ([`Core::overlay_escape`]). The overlay hears what it asks for (`Show`,
-//! `Dismiss`, with the [`HintReason`]), so a component owning it
+//! pointer left. A hint binds no key, as the desktops' tooltips take none:
+//! Escape does with one shown what it does without it. The overlay hears
+//! what it asks for (`Show`, `Dismiss`, with the [`HintReason`]), so a component owning it
 //! (`nsh-base`'s `Tooltip`) can decide instead ([`OverlayConfig::open`]). An element's `tooltip` is a
 //! hint overlay the core makes inside the element ([`Core::set_tooltip`]).
 
@@ -140,8 +140,8 @@ pub(super) struct OverlayState {
     /// A hint: the focus is on its anchor, whatever brought it there.
     pub(super) focus_on: bool,
     /// A hint: the focus on its anchor shows it, the keyboard having
-    /// brought it there (`Core::focus_by_keyboard`), and no Escape or
-    /// press hid it since.
+    /// brought it there (`Core::focus_by_keyboard`), and no press hid it
+    /// since.
     pub(super) focus_shown: bool,
     /// A hint on a link of a text (a span, which has no frame of its own):
     /// where the pointer came over it, in its root view's coordinates,
@@ -181,8 +181,6 @@ pub(super) struct Overlays {
     /// A shown overlay listens to `onCancel`: Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
-    /// A hint is shown: Escape is bound (it hides it).
-    pub(super) hint_escape: bool,
     /// The keyboard focus is inside the top overlay listening to
     /// `onCancel`, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
@@ -193,7 +191,7 @@ pub(super) struct Overlays {
     pub(super) hinting: Vec<(Key, NodeId)>,
     /// When the hints' grace period started: the pointer left an anchor
     /// whose hint it showed, in the view. `None`: none runs (a press on an
-    /// anchor or Escape ended it).
+    /// anchor ended it).
     pub(super) grace_from: Option<crate::time::Instant>,
     /// The elements with a `tooltip`, by id: the nodes made for it.
     pub(super) tooltips: FxHashMap<NodeId, CoreTooltip>,
@@ -746,7 +744,6 @@ impl<M: TextEngine> Core<M> {
     fn sync_overlay_listeners(&mut self) {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
-        let mut hint_escape = false;
         let watching = self.overlays.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
                 && self.nodes[k as usize]
@@ -760,7 +757,6 @@ impl<M: TextEngine> Core<M> {
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
             cancel |= node.events.contains(EventKind::Cancel);
-            hint_escape |= state.config.hint.is_some();
             if !watching {
                 continue;
             }
@@ -819,10 +815,6 @@ impl<M: TextEngine> Core<M> {
             // The root's table and back listener are made again.
             self.components.executor.keys.borrow_mut().changed = true;
             self.components.executor.back.borrow_mut().changed = true;
-        }
-        if hint_escape != self.overlay_state.hint_escape {
-            self.overlay_state.hint_escape = hint_escape;
-            self.components.executor.keys.borrow_mut().changed = true;
         }
     }
 
@@ -971,13 +963,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The pointer came over node `id` or left it (`kind`), at `at` in its
-    /// root view: the hints it anchors wait for it to rest, or hide.
+    /// The pointer came over node `id`, moved on it or left it (`kind`), at
+    /// `at` in its root view: the hints it anchors wait for it to rest, or
+    /// hide. A hint on a link of a text follows the pointer while it waits,
+    /// so it shows below where the pointer rests, as the systems' tooltips
+    /// do, not where it happened to come over the link's line.
     pub(super) fn overlay_hover(&mut self, id: NodeId, kind: EventKind, at: Option<Point<Points>>) {
         let Ok(anchor) = self.key(id) else {
             return;
         };
         if self.nodes[anchor as usize].overlay_watched & watch::HINT == 0 {
+            return;
+        }
+        if kind == EventKind::MouseMove {
+            if at.is_none() || !self.is_link_span(anchor) {
+                return;
+            }
+            let hints: Vec<Key> = self
+                .overlays
+                .iter()
+                .copied()
+                .filter(|&k| {
+                    self.overlay(k).is_some_and(|s| s.config.hint.is_some())
+                        && self.hint_anchor(k) == Some(anchor)
+                })
+                .collect();
+            for key in hints {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.waiting.is_some()
+                    && !state.hint_shown()
+                {
+                    state.pointer = at;
+                }
+            }
             return;
         }
         let hints: Vec<Key> = self
@@ -1419,51 +1437,16 @@ impl<M: TextEngine> Core<M> {
         let _ = self.release(made.overlay);
     }
 
-    /// Escape's binding, while an overlay listens to `onCancel` or a hint
-    /// is shown.
+    /// Escape's binding, while an overlay listens to `onCancel`. Hints
+    /// bind no key, as the desktops' tooltips take none: Escape does with
+    /// one shown what it does without it.
     pub(super) fn overlay_key_binding(&self) -> Option<KeyBinding> {
-        if !self.overlay_state.cancel && !self.overlay_state.hint_escape {
-            return None;
-        }
         // The focused content takes Escape itself: no binding above it.
-        if self.overlay_state.escape_to_focus && !self.overlay_state.hint_escape {
+        if !self.overlay_state.cancel || self.overlay_state.escape_to_focus {
             return None;
         }
         let escape = Keystroke::parse_with("escape", false).ok()?;
         Some(KeyBinding::new(ESCAPE_BINDING, escape, When::Always, false))
-    }
-
-    /// Escape: the top shown overlay that is a hint hides (it asks to,
-    /// [`HintReason::Escape`]), else `onCancel` of the top overlay
-    /// listening to it.
-    pub(super) fn overlay_escape(&mut self) {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| {
-                s.host.is_some()
-                    && (s.config.hint.is_some()
-                        || self.nodes[k as usize].events.contains(EventKind::Cancel))
-            })
-        });
-        let Some(key) = top else {
-            return;
-        };
-        if self.overlay(key).is_some_and(|s| s.config.hint.is_none()) {
-            // Bound for a hint lower down: the focused content of this
-            // overlay keeps Escape.
-            if !self.overlay_state.escape_to_focus {
-                self.overlay_cancel();
-            }
-            return;
-        }
-        let state = self.overlay_mut(key).expect("overlay");
-        state.waiting = None;
-        state.hinted = false;
-        state.focus_shown = false;
-        // Dismissed: the next anchor waits its delay.
-        self.overlay_state.grace_from = None;
-        // Shown by the app (`open`) or the pointer and focus: it asks to
-        // hide either way.
-        self.hint_changed(key, false, HintReason::Escape);
     }
 
     /// Whether the keyboard focus is inside the top shown overlay listening
