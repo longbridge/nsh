@@ -125,14 +125,16 @@ const PART_FN: &str = "__nsh_native_module_part_";
 const BASE_FN: &str = "__nsh_native_module_base";
 
 /// The methods of `Registry` a part of its own registers: each call of one
-/// in the function's chains is a part on the web.
-const PART_METHODS: &[&str] = &["register", "module", "class"];
+/// in the function's chains is a part on the web. `view` is `register`'s
+/// new name: both split, so a crate on either side of the rename keeps
+/// its parts.
+const PART_METHODS: &[&str] = &["register", "view", "module", "class"];
 
 /// `__nsh_native_module_parts()`: the set in parts, which an app's web
 /// runtime registers one gate each, so it links only those the app uses
 /// (`nsh-cli` `web.rs`). The function's body is split when it is only
 /// chains of calls on its parameter (`registry.register::<A>().module::<B>();`):
-/// each `register`, `module` and `class` call with only a type
+/// each `register` (or `view`), `module` and `class` call with only a type
 /// (`::<Button>()`) is a part named by the type (`button`), and the other
 /// calls make the base part (`""`), in their order. Any other body is the
 /// base part alone: the set whole, as on native targets, which register
@@ -395,6 +397,20 @@ mod tests {
             parts[1].1,
             ". module :: < foundation :: labels :: Labels > ()"
         );
+    }
+
+    #[test]
+    fn a_view_is_a_part_as_a_registration_is() {
+        let Text { base, parts } = parts_of(syn::parse_quote! {
+            fn native(registry: &mut Registry) {
+                registry.view::<AlertDialog>().module::<Theme>().class::<Tally>();
+            }
+        })
+        .unwrap();
+        assert!(base.is_empty());
+        let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["alert_dialog", "theme", "tally"]);
+        assert_eq!(parts[0].1, ". view :: < AlertDialog > ()");
     }
 
     #[test]

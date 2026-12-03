@@ -381,7 +381,7 @@ after the workspace's `Cargo.lock` changes, so a rebuild does not wait for `carg
 crate's assets, the dev server) already knows the set, from its description (`docs/dev/tooling.md`).
 
 An app's set is linked in parts, as `nsh/base` is. `#[native_module]` splits a body that is only chains of calls on
-its parameter (`registry.register::<A>().module::<B>();`) into a part per `register::<T>()`, `module::<T>()` and
+its parameter (`registry.register::<A>().module::<B>();`) into a part per `register::<T>()` (or `view::<T>()`), `module::<T>()` and
 `class::<T>()`, named by the type in snake case, and a base part of the other calls; each is a hidden function of its
 own at the crate's root (`__nsh_native_module_part_<name>`, `__nsh_native_module_base`), listed by
 `__nsh_native_module_parts()`. A body of any other shape, statements under `#[cfg]` included, is one part: the set

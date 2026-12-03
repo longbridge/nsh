@@ -1654,7 +1654,7 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 ///
 /// On the web, an app links only the parts of the set it imports: when the
 /// body is only chains of calls on its parameter, as above, each
-/// `register::<T>()`, `module::<T>()` and `class::<T>()` is a part of its
+/// `register::<T>()` (or `view::<T>()`), `module::<T>()` and `class::<T>()` is a part of its
 /// own, and the other calls are the part every app that imports the set
 /// links. The parts an app does not import load when Rust code first
 /// makes one of their components by name (`ComponentElement::by_name`).
