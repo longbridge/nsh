@@ -4532,7 +4532,11 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    out.push(Expanded::js(id, Part::JsChild));
+                    let mut e = Expanded::js(id, Part::JsChild);
+                    // An `Each` row returning its JS child unwrapped keeps the
+                    // row's key so a later update finds it (`NewChild::Kept`).
+                    e.key = el.key;
+                    out.push(e);
                 }
             }
             // Expanded above.
