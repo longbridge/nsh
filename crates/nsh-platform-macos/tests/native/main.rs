@@ -108,6 +108,8 @@ mod refresh_dismiss;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
@@ -274,6 +276,11 @@ fn main() {
                 deleted_tracking::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("deleted_tracking needs --features dev");
+            } else if std::env::var_os("NSH_SCROLL_INDICATOR_HOLD_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("scroll_indicator_hold needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -374,6 +381,8 @@ fn main() {
                 deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();

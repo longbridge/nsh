@@ -490,7 +490,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------

@@ -546,16 +546,18 @@ thread_local! {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds, from the
 /// message loop (a thread timer: no window and no frames needed).
-pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
+/// Returns `false` if `SetTimer` fails.
+pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     // SAFETY: a thread timer with a callback; `on_timer` only touches this
     // thread's table.
     let id = unsafe { SetTimer(None, 0, ms.min(u32::MAX as u64) as u32, Some(on_timer)) };
     if id == 0 {
         log::warn!(target: "nsh::input", "SetTimer failed");
-        return;
+        return false;
     }
     TIMERS.with(|t| t.borrow_mut().insert(id, Box::new(f)));
+    true
 }
 
 unsafe extern "system" fn on_timer(
