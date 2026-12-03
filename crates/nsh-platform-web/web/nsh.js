@@ -7530,8 +7530,12 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
+    // Back to what had the focus when it came in, unless a modal or dialog
+    // left over it keeps that out of reach: closing a modal opened from
+    // another, the focus returns into the one under it.
     const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {
