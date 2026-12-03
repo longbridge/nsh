@@ -382,7 +382,7 @@ fn a_slots_own_attributes_win_over_ones_given_its_fill_after_they_change() {
 /// it.
 fn js_host<C: Component>(c: &mut Core<FakeEngine>, props: Vec<crate::Prop>) {
     let mut registry = crate::element::Registry::new();
-    registry.add::<C>();
+    registry.view::<C>();
     c.set_components(registry);
     let mut ops = vec![
         Op::Create {

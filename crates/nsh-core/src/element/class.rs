@@ -1246,12 +1246,12 @@ export declare const Tools: ToolsModule;
         let class_first = std::panic::catch_unwind(|| {
             Registry::ui_set("test/ui")
                 .class::<Tally>()
-                .add::<view::Tally>();
+                .view::<view::Tally>();
         });
         assert!(class_first.is_err(), "a component after a class");
         let component_first = std::panic::catch_unwind(|| {
             Registry::ui_set("test/ui")
-                .add::<view::Tally>()
+                .view::<view::Tally>()
                 .class::<Tally>();
         });
         assert!(component_first.is_err(), "a class after a component");

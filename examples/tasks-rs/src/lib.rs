@@ -12,7 +12,7 @@ use nsh_core::{element::desktop::window as app_window, prelude::*};
 /// The app's UI set (`nsh.json` `"rust"`).
 #[native_module("tasks/native")]
 fn native(registry: &mut Registry) {
-    registry.add::<App>();
+    registry.view::<App>();
 }
 
 /// The app's root: the whole surface, on the theme's background. On the

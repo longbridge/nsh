@@ -27,7 +27,7 @@ use super::{
 /// It is registered under its type's full path ([`std::any::type_name`]:
 /// its crate, modules and name) and exported to JS as the type's own name
 /// (the last segment), so neither is written by hand
-/// ([`Registry::add`]).
+/// ([`Registry::view`]).
 ///
 /// ```ignore
 /// #[component]
@@ -1093,14 +1093,14 @@ impl Registry {
     /// (two versions of one crate), or another component of the set has the
     /// same export: a mistake in the code, caught by the app's first run.
     #[track_caller]
-    pub fn add<C: Component>(&mut self) -> &mut Self {
+    pub fn view<C: Component>(&mut self) -> &mut Self {
         let spec = ComponentSpec::of::<C>();
         let mut refs = Vec::new();
         (C::METHODS.refs)(&mut refs);
         self.register_erased(spec, make_instance::<C>, TypeId::of::<C>(), refs)
     }
 
-    /// [`Self::add`] past what depends on the component's type: once,
+    /// [`Self::view`] past what depends on the component's type: once,
     /// not once per component.
     #[track_caller]
     #[inline(never)]
@@ -1192,7 +1192,7 @@ impl Registry {
     /// from the members that return one. The classes its members'
     /// signatures name are registered with it, as are those a module's
     /// functions or a component's methods name ([`Registry::module`],
-    /// [`Registry::add`]): their objects reach JS, so they are
+    /// [`Registry::view`]): their objects reach JS, so they are
     /// exported and declared. Registering a class again does nothing.
     ///
     /// # Panics
@@ -2181,7 +2181,7 @@ mod tests {
     #[test]
     fn the_declarations_come_from_the_types() {
         let mut registry = Registry::new();
-        registry.add::<Stepper>();
+        registry.view::<Stepper>();
         let ts = declarations(&registry, &[]);
         for line in [
             "  /** The value. */\n  value: number;",
@@ -2244,7 +2244,7 @@ mod tests {
     #[test]
     fn exports_without_docs_are_listed() {
         let mut registry = Registry::new();
-        registry.add::<Stepper>();
+        registry.view::<Stepper>();
         // `size`, `maxValue`, `children`, `onLimit`, `onReset` and the
         // ref's `value` have no doc comment.
         assert_eq!(
@@ -2423,7 +2423,7 @@ mod tests {
     #[test]
     fn components_are_named_after_their_types() {
         let mut registry = Registry::ui_set("test/ui");
-        registry.add::<Stepper>();
+        registry.view::<Stepper>();
         let specs = registry.specs();
         assert_eq!(
             specs[0].name,
@@ -2457,8 +2457,8 @@ mod tests {
     )]
     fn two_components_of_one_set_cannot_share_an_export() {
         Registry::ui_set("test/ui")
-            .add::<Stepper>()
-            .add::<other::Stepper>();
+            .view::<Stepper>()
+            .view::<other::Stepper>();
     }
 
     #[test]
@@ -2466,7 +2466,7 @@ mod tests {
         expected = "component `nsh_core::element::component::tests::Stepper` is registered twice"
     )]
     fn a_component_is_registered_once() {
-        Registry::new().add::<Stepper>().add::<Stepper>();
+        Registry::new().view::<Stepper>().view::<Stepper>();
     }
 
     /// A set's submodules come with it, under paths of its specifier, and
@@ -2474,7 +2474,7 @@ mod tests {
     #[test]
     fn a_sets_submodules_come_with_it() {
         let mut sub = Registry::ui_set("test/set/sub");
-        sub.add::<Stepper>();
+        sub.view::<Stepper>();
         let mut set = Registry::ui_set("test/set");
         set.submodule(sub);
         let specifiers: Vec<_> = set.sets().iter().map(|s| s.specifier()).collect();
@@ -2490,9 +2490,9 @@ mod tests {
     #[test]
     fn sets_may_share_exports_but_not_components() {
         let mut a = Registry::ui_set("test/a");
-        a.add::<Stepper>();
+        a.view::<Stepper>();
         let mut b = Registry::ui_set("test/b");
-        b.add::<other::Stepper>();
+        b.view::<other::Stepper>();
         let merged = Registry::merged(&[a.clone(), b]);
         assert_eq!(merged.specs().len(), 2);
         let twice = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

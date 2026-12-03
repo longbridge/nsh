@@ -812,7 +812,7 @@ use nsh_core::prelude::*;
 
 #[native_module("my-gauge")]
 fn native(registry: &mut Registry) {
-    registry.add::<Gauge>();
+    registry.view::<Gauge>();
 }
 
 #[derive(Clone, PartialEq, Props)]

@@ -107,7 +107,7 @@ badge()
 
 函数只在组件创建时运行**一次**，并且不跟踪它读取的内容：不存在重新渲染。函数体中的代码（创建 signal、启动 effect、计算常量）只运行一次。它返回的元素会和它们读取的 props 与 signal 保持关联，所以上面的 `Badge` 会在 `unread` 变化时更新文本，而不必再次运行 `Badge`。
 
-当界面有自己的 props 或事件，或者 TSX 入口要导入它时，写成 `#[component]`：Rust 组件按类型注册（`registry.add::<Badge>()`），props 的类型由结构体生成（[用 Rust 开发](./rust.md#用-tsx-扩展-rust-应用)）。只在 Rust 中使用的一段界面，用一个返回 `impl IntoElement` 的普通函数就够了，它的参数就是 props。在 TSX 中，组件可以返回元素、字符串或数字、数组、`null`，或者返回上述任意值的函数（渲染器会跟踪它）；`nsh` 中的 `Component<P>` 类型描述了这样的组件：
+当界面有自己的 props 或事件，或者 TSX 入口要导入它时，写成 `#[component]`：Rust 组件按类型注册（`registry.view::<Badge>()`），props 的类型由结构体生成（[用 Rust 开发](./rust.md#用-tsx-扩展-rust-应用)）。只在 Rust 中使用的一段界面，用一个返回 `impl IntoElement` 的普通函数就够了，它的参数就是 props。在 TSX 中，组件可以返回元素、字符串或数字、数组、`null`，或者返回上述任意值的函数（渲染器会跟踪它）；`nsh` 中的 `Component<P>` 类型描述了这样的组件：
 
 ```tsx tabs
 import type { Component, JSX } from "nsh";

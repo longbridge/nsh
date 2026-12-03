@@ -355,7 +355,7 @@ fn content_size_follows_width_and_font_not_scroll_and_stops_at_idle_and_unmount(
 #[test]
 fn content_size_event_declares_only_content_size() {
     let mut registry = nsh_core::element::Registry::new();
-    registry.add::<nsh_base::rich_editor::view::RichEditor>();
+    registry.view::<nsh_base::rich_editor::view::RichEditor>();
     let declarations = nsh_core::element::declarations(&registry, &[]);
     assert!(
         declarations.contains("onContentSizeChange?: (event: { contentSize: Size }) => void;"),

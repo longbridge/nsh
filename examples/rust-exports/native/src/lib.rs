@@ -43,8 +43,8 @@ pub fn TextChild(props: TextChildProps) -> impl IntoElement {
 #[native_module("rust-exports/native")]
 fn native(registry: &mut Registry) {
     registry
-        .add::<Gauge>()
-        .add::<TextChild>()
+        .view::<Gauge>()
+        .view::<TextChild>()
         .module::<Ledger>()
         .class::<Account>();
 }

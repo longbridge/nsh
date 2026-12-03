@@ -107,23 +107,23 @@ pub const SPECIFIER: &str = "nsh/base/plot";
 pub fn registry() -> Registry {
     let mut registry = Registry::ui_set(SPECIFIER);
     registry
-        .add::<Plot>()
-        .add::<PlotAppearScope>()
-        .add::<Line>()
-        .add::<Area>()
-        .add::<Bar>()
-        .add::<Rule>()
-        .add::<Dot>()
-        .add::<Cell>()
-        .add::<Grid>()
-        .add::<Pie>()
-        .add::<Arc>()
-        .add::<RadialLine>()
-        .add::<RadialGrid>()
-        .add::<PlotAxis>()
-        .add::<PlotLabel>()
-        .add::<Sankey>()
-        .add::<Treemap>();
+        .view::<Plot>()
+        .view::<PlotAppearScope>()
+        .view::<Line>()
+        .view::<Area>()
+        .view::<Bar>()
+        .view::<Rule>()
+        .view::<Dot>()
+        .view::<Cell>()
+        .view::<Grid>()
+        .view::<Pie>()
+        .view::<Arc>()
+        .view::<RadialLine>()
+        .view::<RadialGrid>()
+        .view::<PlotAxis>()
+        .view::<PlotLabel>()
+        .view::<Sankey>()
+        .view::<Treemap>();
     registry
 }
 

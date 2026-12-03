@@ -79,7 +79,7 @@ pub fn registries() -> &'static [Registry] {
             .reexport(&["safeArea", "safeAreaInsets", "keyboardFrame"], &[]);
         let mut mobile = Registry::runtime("nsh/mobile");
         mobile
-            .add::<crate::mobile::TabBar>()
+            .view::<crate::mobile::TabBar>()
             .module::<android::BackHandler>()
             .module::<haptics::Haptics>()
             .module::<app_settings::AppSettings>();

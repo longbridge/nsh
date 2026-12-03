@@ -886,7 +886,7 @@ fn a_tap_on_a_grip_reports_it_on_touch_screens() {
 #[test]
 fn the_generated_js_event_passes_the_table_menu() {
     let mut registry = nsh_core::element::Registry::new();
-    registry.add::<nsh_base::rich_editor::view::RichEditor>();
+    registry.view::<nsh_base::rich_editor::view::RichEditor>();
     let declarations = nsh_core::element::declarations(&registry, &[]);
     for wanted in [
         "onTableMenu?: (event: RichEditorTableMenu)",

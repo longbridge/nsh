@@ -403,34 +403,34 @@ pub mod parts {
     /// web runtime linked for an app leaves out those it does not use.
     pub fn core(registry: &mut Registry) {
         registry
-            .add::<Accordion>()
-            .add::<AccordionItem>()
-            .add::<AccordionHeader>()
-            .add::<AccordionTrigger>()
-            .add::<AccordionPanel>()
-            .add::<Avatar>()
-            .add::<AvatarGroup>()
-            .add::<Button>()
-            .add::<Link>()
-            .add::<Checkbox>()
-            .add::<Collapsible>()
-            .add::<Pagination>()
-            .add::<Radio>()
-            .add::<RadioGroup>()
-            .add::<Slider>()
-            .add::<Scrollbar>()
+            .view::<Accordion>()
+            .view::<AccordionItem>()
+            .view::<AccordionHeader>()
+            .view::<AccordionTrigger>()
+            .view::<AccordionPanel>()
+            .view::<Avatar>()
+            .view::<AvatarGroup>()
+            .view::<Button>()
+            .view::<Link>()
+            .view::<Checkbox>()
+            .view::<Collapsible>()
+            .view::<Pagination>()
+            .view::<Radio>()
+            .view::<RadioGroup>()
+            .view::<Slider>()
+            .view::<Scrollbar>()
             .module::<Scrollbar>()
             .scrollbars_from(crate::scrollbar::built_in)
-            .add::<Switch>()
-            .add::<Progress>()
-            .add::<Tab>()
-            .add::<Tabs>()
-            .add::<Toggle>()
-            .add::<ToggleGroup>()
-            .add::<TitleBar>()
-            .add::<Toolbar>()
-            .add::<ToolbarGroup>()
-            .add::<ToolbarSeparator>()
+            .view::<Switch>()
+            .view::<Progress>()
+            .view::<Tab>()
+            .view::<Tabs>()
+            .view::<Toggle>()
+            .view::<ToggleGroup>()
+            .view::<TitleBar>()
+            .view::<Toolbar>()
+            .view::<ToolbarGroup>()
+            .view::<ToolbarSeparator>()
             .module::<AlertDialog>();
     }
 
@@ -438,98 +438,98 @@ pub mod parts {
     /// system's menu).
     pub fn menu(registry: &mut Registry) {
         registry
-            .add::<ContextMenu>()
-            .add::<Menu>()
-            .add::<crate::MenuBar>()
-            .add::<MenuButton>()
-            .add::<MenuItem>()
-            .add::<MenuSeparator>()
-            .add::<Submenu>();
+            .view::<ContextMenu>()
+            .view::<Menu>()
+            .view::<crate::MenuBar>()
+            .view::<MenuButton>()
+            .view::<MenuItem>()
+            .view::<MenuSeparator>()
+            .view::<Submenu>();
     }
 
     /// `Popover`, `HoverCard`, `Sheet` and `Tooltip`.
     pub fn overlays(registry: &mut Registry) {
         registry
-            .add::<Popover>()
-            .add::<HoverCard>()
-            .add::<Sheet>()
-            .add::<Tooltip>();
+            .view::<Popover>()
+            .view::<HoverCard>()
+            .view::<Sheet>()
+            .view::<Tooltip>();
     }
 
     /// `Select`.
     pub fn select(registry: &mut Registry) {
-        registry.add::<Select>();
+        registry.view::<Select>();
     }
 
     /// `Command`: a command palette.
     pub fn command(registry: &mut Registry) {
-        registry.add::<Command>();
+        registry.view::<Command>();
     }
 
     /// `Combobox`.
     pub fn combobox(registry: &mut Registry) {
-        registry.add::<Combobox>();
+        registry.view::<Combobox>();
     }
 
     /// `Toast`, `ToastStack` and the toast manager.
     pub fn toast(registry: &mut Registry) {
         registry
-            .add::<Toast>()
-            .add::<ToastStack>()
+            .view::<Toast>()
+            .view::<ToastStack>()
             .class::<crate::toast::ToastManagerClass>();
     }
 
     /// `Calendar`, `DatePicker` and `TimeField`: dates and times.
     pub fn pickers(registry: &mut Registry) {
         registry
-            .add::<Calendar>()
-            .add::<DatePicker>()
-            .add::<TimeField>();
+            .view::<Calendar>()
+            .view::<DatePicker>()
+            .view::<TimeField>();
     }
 
     /// `ColorPicker` and its parts.
     pub fn color_picker(registry: &mut Registry) {
         registry
-            .add::<ColorPicker>()
-            .add::<ColorArea>()
-            .add::<ColorSlider>()
-            .add::<ColorField>()
-            .add::<ColorSwatch>()
-            .add::<ColorEyeDropper>();
+            .view::<ColorPicker>()
+            .view::<ColorArea>()
+            .view::<ColorSlider>()
+            .view::<ColorField>()
+            .view::<ColorSwatch>()
+            .view::<ColorEyeDropper>();
     }
 
     /// `EmojiPicker`: a search field over every emoji, with the emoji's
     /// data (fetched by the web runtime the first time a picker shows).
     #[cfg(feature = "emoji-picker")]
     pub fn emoji_picker(registry: &mut Registry) {
-        registry.add::<EmojiPicker>();
+        registry.view::<EmojiPicker>();
     }
 
     /// `Carousel` and its parts.
     pub fn carousel(registry: &mut Registry) {
         registry
-            .add::<Carousel>()
-            .add::<CarouselContent>()
-            .add::<CarouselItem>()
-            .add::<CarouselPrevious>()
-            .add::<CarouselNext>()
-            .add::<CarouselPagination>()
-            .add::<CarouselPaginationItem>();
+            .view::<Carousel>()
+            .view::<CarouselContent>()
+            .view::<CarouselItem>()
+            .view::<CarouselPrevious>()
+            .view::<CarouselNext>()
+            .view::<CarouselPagination>()
+            .view::<CarouselPaginationItem>();
     }
 
     /// `Tree`: items that hold items.
     pub fn tree(registry: &mut Registry) {
-        registry.add::<Tree>();
+        registry.view::<Tree>();
     }
 
     /// `NumberInput` and `OtpInput`.
     pub fn fields(registry: &mut Registry) {
-        registry.add::<NumberInput>().add::<OtpInput>();
+        registry.view::<NumberInput>().view::<OtpInput>();
     }
 
     /// `TextView`: Markdown and HTML documents.
     pub fn text_view(registry: &mut Registry) {
-        registry.add::<TextView>().module::<TextView>();
+        registry.view::<TextView>().module::<TextView>();
         // The window of `promptForUpdate`, which shows the notes in a
         // `TextView`. Apps on the web do not update.
         #[cfg(not(target_arch = "wasm32"))]
@@ -539,58 +539,58 @@ pub mod parts {
     /// The `Editor`: a code editor.
     #[cfg(feature = "editor")]
     pub fn editor(registry: &mut Registry) {
-        registry.add::<Editor>();
+        registry.view::<Editor>();
     }
 
     /// `DiffView`: the changes between two texts or of a patch.
     #[cfg(feature = "editor")]
     pub fn diff(registry: &mut Registry) {
-        registry.add::<DiffView>();
+        registry.view::<DiffView>();
     }
 
     /// `RichEditor`, with its schema, session and plugin classes and its
     /// module.
     #[cfg(feature = "rich-editor")]
     pub fn rich_editor(registry: &mut Registry) {
-        registry.add::<rich_editor::view::RichEditor>();
+        registry.view::<rich_editor::view::RichEditor>();
         rich_editor::js::register(registry);
     }
 
     /// `Terminal`.
     #[cfg(feature = "term")]
     pub fn term(registry: &mut Registry) {
-        registry.add::<crate::Terminal>();
+        registry.view::<crate::Terminal>();
     }
 
     /// `DataTable`.
     pub fn data_table(registry: &mut Registry) {
-        registry.add::<DataTable>();
+        registry.view::<DataTable>();
     }
 
     /// `Table` and its parts.
     pub fn table(registry: &mut Registry) {
         registry
-            .add::<Table>()
-            .add::<TableHeader>()
-            .add::<TableBody>()
-            .add::<TableFooter>()
-            .add::<TableRow>()
-            .add::<TableHead>()
-            .add::<TableCell>()
-            .add::<TableCaption>();
+            .view::<Table>()
+            .view::<TableHeader>()
+            .view::<TableBody>()
+            .view::<TableFooter>()
+            .view::<TableRow>()
+            .view::<TableHead>()
+            .view::<TableCell>()
+            .view::<TableCaption>();
     }
 
     /// `DockArea`: a dockable workspace; and `SplitView`, whose columns
     /// are the area's outside iOS.
     pub fn dock(registry: &mut Registry) {
-        registry.add::<DockArea>().add::<SplitView>();
+        registry.view::<DockArea>().view::<SplitView>();
     }
 
     /// `ResizablePanelGroup` and `ResizablePanel`.
     pub fn resizable(registry: &mut Registry) {
         registry
-            .add::<ResizablePanelGroup>()
-            .add::<ResizablePanel>();
+            .view::<ResizablePanelGroup>()
+            .view::<ResizablePanel>();
     }
 
     /// Charts' parts, a module of their own: `nsh/base/plot`.

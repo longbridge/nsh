@@ -65,7 +65,7 @@ use nsh_core::prelude::*;
 /// The components available to TSX through `app/native`.
 #[native_module("app/native")]
 fn native(registry: &mut Registry) {
-    registry.add::<App>();
+    registry.view::<App>();
 }
 
 #[component]
@@ -267,7 +267,7 @@ nsh add github:longbridge/nsh-oauth2
 ## Extending a Rust app with TSX
 
 The crate's `#[native_module("app/native")]` function names what TSX may import: components
-(`registry.add::<Chart>()`), modules of functions (`registry.module::<Portfolio>()`, `#[module]` on a unit struct and its `impl`),
+(`registry.view::<Chart>()`), modules of functions (`registry.module::<Portfolio>()`, `#[module]` on a unit struct and its `impl`),
 classes (`registry.class::<Ledger>()`, `#[class]` on a struct and its `impl`) and assets; the attribute also makes
 `pub fn registry()` at the crate's root, the same set for your tests and other Rust code (`my_app_native::registry()`,
 next to `nsh_base::registry()`). In a `#[module]` or
