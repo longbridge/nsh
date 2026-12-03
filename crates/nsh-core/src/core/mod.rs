@@ -6590,6 +6590,7 @@ impl<M: TextEngine> Core<M> {
             }
             Prop::Scroll(prop) => {
                 if let Some(scroll) = node.scroll.as_mut() {
+                    let centered = centers_content(&scroll.behavior);
                     let b = &mut scroll.behavior;
                     match prop {
                         ScrollProp::Paging(on) => b.paging = on,
@@ -6647,6 +6648,14 @@ impl<M: TextEngine> Core<M> {
                                 },
                             ));
                         }
+                    }
+                    // Its content extent is measured another way
+                    // (`scroll_extent`): laid out again to report it.
+                    if centers_content(&scroll.behavior) != centered
+                        && let Some(layout) = node.layout
+                    {
+                        self.layout.mark_dirty(layout);
+                        self.needs_layout = true;
                     }
                     flags |= dirty::SCROLL_BEHAVIOR;
                 }
@@ -11570,11 +11579,13 @@ impl<M: TextEngine> Core<M> {
             }
         }
         if kind == Kind::Scroll {
-            let horizontal = self.nodes[key as usize]
+            let (horizontal, centers) = self.nodes[key as usize]
                 .scroll
                 .as_ref()
-                .is_some_and(|s| s.horizontal);
-            self.set_scroll_content(key, scroll_extent(&l, horizontal));
+                .map_or((false, false), |s| {
+                    (s.horizontal, centers_content(&s.behavior))
+                });
+            self.set_scroll_content(key, scroll_extent(&l, horizontal, centers));
         }
         // List cells are positioned by `update_lists`, roots by
         // `layout_roots`.
@@ -12672,6 +12683,14 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
     Points(if up < value.0 { up + 1.0 / ratio } else { up })
 }
 
+/// Whether a scroll view with `behavior` centers content smaller than its
+/// viewport: a zoomable one with `centerContent` ([`ScrollState::centered`]).
+///
+/// [`ScrollState::centered`]: crate::scroll::ScrollState::centered
+fn centers_content(behavior: &ScrollBehavior) -> bool {
+    behavior.zooms() && behavior.center_content
+}
+
 /// A scroll view's scrollable extent from its rounded layout. The overflow
 /// rectangle is CSS's scrollable overflow, measured from the padding box
 /// origin: a scroll container's in-flow content reaches its trailing
@@ -12682,10 +12701,17 @@ fn ceil_to_pixel(value: Points, ratio: f32) -> Points {
 /// is the content's own extent, below the viewport too: a platform adds its
 /// own insets around the viewport (iOS's bars under a large title), and a
 /// floor there gives it a range to scroll over content that fits.
-fn scroll_extent(l: &taffy::Layout, horizontal: bool) -> Size<Points> {
+///
+/// A zoomable view that `centers` its content ([`centers_content`]) takes
+/// the content's own extent on the cross axis too: content narrower than
+/// the viewport (an image) is what it centers, which a viewport-wide
+/// extent would leave at the leading edge.
+fn scroll_extent(l: &taffy::Layout, horizontal: bool, centers: bool) -> Size<Points> {
     let o = l.scrollable_overflow_rect;
     let (width, height) = (l.border.left + o.right(), l.border.top + o.bottom());
-    if horizontal {
+    if centers {
+        size_pt(width, height)
+    } else if horizontal {
         size_pt(width, height.max(l.size.height))
     } else {
         size_pt(width.max(l.size.width), height)
