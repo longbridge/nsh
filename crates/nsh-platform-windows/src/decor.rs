@@ -37,6 +37,13 @@ pub(crate) fn clear_caches() {
     layer::clear();
 }
 
+/// Drops every thread-local Direct2D resource cached by decoration drawing.
+pub(crate) fn clear_thread_cache() {
+    clear_caches();
+    gradient::clear_thread_cache();
+    let _ = STROKES.try_with(|s| s.borrow_mut().take());
+}
+
 use std::{cell::RefCell, hash::Hasher};
 
 use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};
