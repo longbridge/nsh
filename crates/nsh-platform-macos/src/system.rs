@@ -1149,7 +1149,7 @@ fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
         if crate::view::NshView::from_ns(&view).is_some() {
             return Some(view);
         }
-        view = view.superview()?;
+        view = crate::view::superview(&view)?;
     }
 }
 
