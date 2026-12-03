@@ -400,6 +400,23 @@ covers [props] Menu.trigger
 covers [props] Menu.offset
 tap id:icon-trigger
 absent IconItem
+# A popover anchored to an external ViewRef (160, 414, 60 × 24): placed
+# centered 4 points below the external anchor (170, 442), while a second
+# tap on the trigger still closes it cleanly and tapping the separate
+# anchor counts as a press outside.
+tap id:external-trigger
+expect ExternalBody
+frame parent:text:ExternalBody 170 442 40 20
+covers [props] Popover.anchor
+touch start id:external-trigger 10 10
+touch end
+tap id:external-trigger
+absent ExternalBody
+tap id:external-trigger
+expect ExternalBody
+touch start id:external-anchor 10 10
+touch end
+absent ExternalBody
 # base-tooltip-grace-period-desktop
 tap id:case-base-tooltip-grace-period-desktop
 # A tooltip after the pointer rested on its trigger for its delay.

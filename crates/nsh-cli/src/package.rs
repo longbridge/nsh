@@ -917,6 +917,8 @@ pub(crate) struct PackageOptions<'a> {
     pub(crate) target: PackageTarget,
     pub(crate) out: &'a Path,
     pub(crate) config: AppConfig,
+    /// `--id`, which takes precedence over the ID in `nsh.json`.
+    pub(crate) id: Option<&'a str>,
     /// Code signing identity (iOS device builds and macOS packages).
     pub(crate) sign: Option<&'a str>,
     /// Provisioning profiles (device builds): the app's, and one for each of
@@ -1453,6 +1455,22 @@ pub(crate) fn name_and_id(entry: &Path, config: &AppConfig) -> (String, String) 
     (name, id)
 }
 
+/// The ID for `target`, using `--id` verbatim or adapting the app ID for Android.
+pub(crate) fn configured_id(
+    config_id: Option<&str>,
+    target: Option<nsh_core::platform::Os>,
+    cli_id: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    if target != Some(nsh_core::platform::Os::Android) {
+        return Ok(cli_id.or(config_id).map(str::to_owned));
+    }
+    if let Some(id) = cli_id {
+        android::check_application_id(id, "--id")?;
+        return Ok(Some(id.to_owned()));
+    }
+    config_id.map(android::derive_application_id).transpose()
+}
+
 /// The app's id (`nsh.json` `"id"`, else made up from its name as
 /// [`name_and_id`] does): it travels with the bundle (`app.json`, the dev
 /// server's messages) and names where the app keeps its data.
@@ -1619,6 +1637,13 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             bail!("a macOS package takes one --profile, the app's");
         }
     }
+    // The bundle's appInfo(), updater metadata and platform package all
+    // use the identity selected for this build.
+    options.config.id = configured_id(
+        options.config.id.as_deref(),
+        options.target.asset_target(),
+        options.id,
+    )?;
     let entry = dunce::canonicalize(options.entry)?;
     // What the app's crates and nshm declare for the package (an
     // `Info.plist` key, a manifest entry), under what `nsh.json` sets.
@@ -2568,14 +2593,82 @@ fn macos_signing(
 }
 
 /// Removes the extended attributes of `app` and everything in it.
+///
+/// Walks the bundle and removes each attribute through the system calls,
+/// rather than running `xattr -cr`: the `xattr` first on `PATH` need not be
+/// the system's, and the one Python's `xattr` package installs refuses `-r`.
+/// Symbolic links are cleared themselves and never followed.
+#[cfg(target_os = "macos")]
 fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
-    let status = Command::new("xattr")
-        .arg("-cr")
-        .arg(app)
-        .status()
-        .context("run xattr")?;
-    if !status.success() {
-        bail!("cannot clear the extended attributes of {}", app.display());
+    clear_path_attributes(app)?;
+    let metadata = fs::symlink_metadata(app).with_context(|| format!("read {}", app.display()))?;
+    if metadata.is_dir() {
+        for entry in fs::read_dir(app).with_context(|| format!("read {}", app.display()))? {
+            let entry = entry.with_context(|| format!("read {}", app.display()))?;
+            clear_extended_attributes(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clear_extended_attributes(app: &Path) -> anyhow::Result<()> {
+    bail!(
+        "cannot clear the extended attributes of {}: a Mac App Store package is made on macOS",
+        app.display()
+    );
+}
+
+/// Removes the extended attributes of `path` itself.
+#[cfg(target_os = "macos")]
+fn clear_path_attributes(path: &Path) -> anyhow::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+    let error = |action: &str| {
+        anyhow::anyhow!(
+            "cannot {action} the extended attributes of {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )
+    };
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .with_context(|| format!("{} has a NUL byte", path.display()))?;
+    let options = libc::XATTR_NOFOLLOW;
+    // SAFETY: `c_path` is a NUL-terminated path; a null buffer asks for the
+    // size of the names.
+    let size = unsafe { libc::listxattr(c_path.as_ptr(), std::ptr::null_mut(), 0, options) };
+    if size < 0 {
+        return Err(error("list"));
+    }
+    if size == 0 {
+        return Ok(());
+    }
+    let mut names = vec![0u8; size as usize];
+    // SAFETY: `names` holds `names.len()` bytes.
+    let size = unsafe {
+        libc::listxattr(
+            c_path.as_ptr(),
+            names.as_mut_ptr().cast(),
+            names.len(),
+            options,
+        )
+    };
+    if size < 0 {
+        return Err(error("list"));
+    }
+    names.truncate(size as usize);
+    for name in names
+        .split(|&byte| byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        let c_name = CString::new(name).expect("split at NUL bytes");
+        // SAFETY: both are NUL-terminated strings.
+        if unsafe { libc::removexattr(c_path.as_ptr(), c_name.as_ptr(), options) } != 0 {
+            let removed = std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOATTR);
+            if !removed {
+                return Err(error("remove"));
+            }
+        }
     }
     Ok(())
 }
@@ -3818,6 +3911,7 @@ mod tests {
                 target,
                 out: Path::new(".nsh/out"),
                 config: AppConfig::default(),
+                id: None,
                 sign: None,
                 profiles: &[],
                 installer_sign: None,
@@ -3859,6 +3953,7 @@ mod tests {
             target: PackageTarget::Macos,
             out: Path::new(".nsh/out"),
             config,
+            id: None,
             sign,
             profiles,
             installer_sign,
@@ -3948,6 +4043,7 @@ mod tests {
             target,
             out: Path::new(".nsh/out"),
             config: AppConfig::default(),
+            id: None,
             sign: None,
             profiles: &[],
             installer_sign: None,
@@ -4083,6 +4179,91 @@ mod tests {
             36
         );
         assert!(target(serde_json::json!({ "android": { "targetSdk": 21 } })).is_err());
+    }
+
+    #[test]
+    fn only_android_derives_an_application_id_and_the_flag_wins() {
+        let id = Some("com.my-app.1x");
+        for target in <PackageTarget as clap::ValueEnum>::value_variants() {
+            let expected = if *target == PackageTarget::Android {
+                "com.my_app.a1x"
+            } else {
+                "com.my-app.1x"
+            };
+            assert_eq!(
+                configured_id(id, target.asset_target(), None)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                configured_id(id, target.asset_target(), Some("com.acme.Flag_2"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.Flag_2"),
+            );
+        }
+    }
+
+    #[test]
+    fn android_ids_map_hyphens_and_prefix_every_digit_leading_segment() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, expected) in [
+            (
+                "io.github.duskriver.nsh-music",
+                "io.github.duskriver.nsh_music",
+            ),
+            ("1x.my-app.20-beta.3", "a1x.my_app.a20_beta.a3"),
+            ("com.acme.App_2", "com.acme.App_2"),
+        ] {
+            assert_eq!(
+                configured_id(Some(id), target, None).unwrap().as_deref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(configured_id(None, target, None).unwrap(), None);
+    }
+
+    #[test]
+    fn invalid_android_ids_are_rejected_with_their_source() {
+        let target = PackageTarget::Android.asset_target();
+        for (id, derived) in [
+            ("", ""),
+            ("app", "app"),
+            (".app", ".app"),
+            ("com.", "com."),
+            ("com..app", "com..app"),
+            ("com._app", "com._app"),
+            ("com.-app", "com._app"),
+            ("com.é", "com.é"),
+            ("com.app ", "com.app "),
+            ("com.app\n", "com.app\n"),
+            ("com.app/other", "com.app/other"),
+        ] {
+            let error = configured_id(Some(id), target, None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("nsh.json id {id:?}")), "{error}");
+            assert!(
+                error.contains(&format!(
+                    "{derived:?} is not a valid Android application ID"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                configured_id(Some(id), target, Some("com.acme.flag"))
+                    .unwrap()
+                    .as_deref(),
+                Some("com.acme.flag"),
+            );
+        }
+        let error = configured_id(Some("com.acme.app"), target, Some("com.my-app.1x"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("--id: \"com.my-app.1x\" is not a valid Android application ID"),
+            "{error}"
+        );
     }
 
     /// `ios.privacyManifest` is read with the rest of `nsh.json`; what is
@@ -5382,6 +5563,83 @@ mod tests {
         // An entry named without its directory is in the working directory
         // (the crate's, under `cargo test`).
         assert!(web_host_module(Path::new("App.tsx"), Path::new("Cargo.toml")).is_ok());
+    }
+
+    /// A Mac App Store app keeps no extended attribute anywhere in its
+    /// bundle, without the `xattr` tool, and without following links out
+    /// of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn clears_extended_attributes_through_the_bundle() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+        let c = |path: &Path| CString::new(path.as_os_str().as_bytes()).unwrap();
+        let set = |path: &Path, name: &str| {
+            let (path, name) = (c(path), CString::new(name).unwrap());
+            let value = b"0081;00000000;Safari;";
+            let status = unsafe {
+                libc::setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    value.as_ptr().cast(),
+                    value.len(),
+                    0,
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            assert_eq!(status, 0, "{}", std::io::Error::last_os_error());
+        };
+        // The names `path` keeps, but `com.apple.provenance`: macOS keeps
+        // that one on every file a sandboxed process writes, `xattr -c` too,
+        // and App Store Connect does not refuse it.
+        let kept = |path: &Path| {
+            let path = c(path);
+            let mut names = vec![0u8; 4096];
+            let size = unsafe {
+                libc::listxattr(
+                    path.as_ptr(),
+                    names.as_mut_ptr().cast(),
+                    names.len(),
+                    libc::XATTR_NOFOLLOW,
+                )
+            };
+            assert!(size >= 0, "{}", std::io::Error::last_os_error());
+            names.truncate(size as usize);
+            names
+                .split(|&byte| byte == 0)
+                .filter(|name| !name.is_empty() && *name != b"com.apple.provenance")
+                .map(|name| String::from_utf8_lossy(name).into_owned())
+                .collect::<Vec<_>>()
+        };
+
+        let dir = std::env::temp_dir().join(format!("nsh-xattr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let app = dir.join("Sample.app");
+        let resources = app.join("Contents/Resources/nested");
+        fs::create_dir_all(&resources).unwrap();
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "kept").unwrap();
+        let profile = app.join("Contents/embedded.provisionprofile");
+        fs::write(&profile, "profile").unwrap();
+        let asset = resources.join("asset.png");
+        fs::write(&asset, "asset").unwrap();
+        let link = app.join("Contents/Resources/outside");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        set(&outside, "com.apple.quarantine");
+        for path in [&app, &resources, &profile, &asset] {
+            set(path, "com.apple.quarantine");
+            set(path, "org.nsh.test");
+        }
+        set(&link, "org.nsh.test");
+
+        super::clear_extended_attributes(&app).unwrap();
+        for path in [&app, &resources, &profile, &asset, &link] {
+            assert_eq!(kept(path), Vec::<String>::new(), "{}", path.display());
+        }
+        // The link was cleared, not the file it points to.
+        assert_eq!(kept(&outside), ["com.apple.quarantine"]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     /// App icons are drawn at 1024 pixels, which `sips` alone cannot

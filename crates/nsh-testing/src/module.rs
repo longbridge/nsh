@@ -2307,7 +2307,10 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
-    /// Lifts the finger `dragAndHold` left down, where it is.
+    /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
+    /// finger held still: the time the steps between let pass (a `wait`)
+    /// passed for it, so its touch's `timestamp` comes that much after its
+    /// last move, and the gesture ends with no speed.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
     }
@@ -2319,8 +2322,10 @@ impl App {
     /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
     /// `pointerType` `"touch"`, with each finger's `id` as its
     /// `identifier`. Fingers stay down across steps until they lift or are
-    /// cancelled. Native presses, pans and scroll views do not take these
-    /// touches (`press` and `drag` drive those). Headless only for now.
+    /// cancelled, and the time between steps (a `wait`) passes for them:
+    /// their touches' `timestamp` counts it. Native presses, pans and
+    /// scroll views do not take these touches (`press` and `drag` drive
+    /// those). Headless only for now.
     pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
         let pointers = pointers
             .into_iter()
@@ -2488,7 +2493,9 @@ impl App {
 
     /// Holds a finger on what `selector` names (or the nearest view around
     /// it that hears long presses or presses) for its `delayLongPress`
-    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`.
+    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`. The finger's
+    /// touches' `timestamp` count the hold: it lifts that long after it
+    /// went down.
     pub async fn long_press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.long_press(&selector)).await
     }

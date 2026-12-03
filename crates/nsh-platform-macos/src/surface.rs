@@ -1069,6 +1069,7 @@ impl Surface {
         self.anim.borrow().finishing()
             || self.frame_callbacks.borrow().len() > self.cosmetic_frames.get()
             || !self.queued.borrow().is_empty()
+            || self.native.hosted_content_loading()
     }
 
     /// Keeps the model the agent's steps see of the app
@@ -1112,6 +1113,15 @@ impl Surface {
     /// that shows ([`crate::window::link_root`]): the window it followed
     /// may have hidden, closed or been covered since it last ran, and its
     /// link would not fire.
+    /// Whether the surface's display link is currently unpaused and ticking.
+    #[cfg(feature = "dev")]
+    pub(crate) fn display_link_running(&self) -> bool {
+        self.link
+            .borrow()
+            .as_ref()
+            .is_some_and(|l| !l.link.isPaused())
+    }
+
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
             if self.perf.borrow().is_none() {

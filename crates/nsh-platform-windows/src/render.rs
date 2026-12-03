@@ -193,9 +193,13 @@ pub(crate) struct DrawCx<'a> {
     /// The pass draws the window's frame: views record where they were
     /// painted (not in snapshots, which leave the screen as it is).
     pub(crate) records: bool,
+    /// The views whose `backdropFilter` this pass drew: they read what is
+    /// behind them, so a partial frame that meets one draws all of it
+    /// ([`crate::shader::backdrop_areas`]).
+    pub(crate) filter_readers: Vec<nsh_core::NodeId>,
     /// True when the active target uses `D2D1_ALPHA_MODE_IGNORE` (an opaque
     /// window back buffer), so opaque geometric clip layers can initialize
-    /// from the background and preserve ClearType subpixel antialiasing.
+    /// from the background and draw text as on the window itself.
     opaque_target: bool,
     /// Number of currently open layers pushed with `D2D1_LAYER_OPTIONS1_NONE`
     /// (opacity layers or layers on a premultiplied target). While non-zero,
@@ -276,6 +280,7 @@ impl<'a> DrawCx<'a> {
             clip_skip: 0,
             group_area: None,
             records: false,
+            filter_readers: Vec::new(),
             opaque_target: false,
             translucent_layers: 0,
         })
@@ -514,14 +519,14 @@ impl<'a> DrawCx<'a> {
 
     /// Clips what follows to `geometry` as [`Self::push_clip_geometry`],
     /// for clipped drawing that holds no text (fills, borders, images):
-    /// the background copy that keeps ClearType buys nothing then.
+    /// the background copy that keeps text as on the window buys nothing then.
     pub(crate) fn push_clip_shapes(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
         self.push_layer(1.0, Some(geometry.clone()), bounds, false);
     }
 
     /// Pushes a layer of `opacity` masked by `mask`, its content inside
     /// `bounds` (current coordinates); `text` whether the content may
-    /// hold text worth keeping ClearType for.
+    /// hold text worth keeping as on the window.
     fn push_layer(
         &mut self,
         opacity: f32,
@@ -531,8 +536,8 @@ impl<'a> DrawCx<'a> {
     ) {
         // On an opaque target with no open alpha-preserving layers, an opaque
         // geometric clip layer (rounded corners, multi-rect partial frames) can
-        // initialize from the background and ignore alpha so Direct2D keeps
-        // ClearType subpixel antialiasing instead of falling back to grayscale.
+        // initialize from the background and ignore alpha so Direct2D draws
+        // text as on the window, not with its alpha-layer text antialiasing.
         let opaque_clip = text
             && opacity >= 1.0
             && mask.is_some()
@@ -2183,7 +2188,10 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         return false;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
-    let redraw = chain.to_draw(changed.as_deref()).map(merged);
+    let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
+        let readers = crate::shader::backdrop_areas(surface);
+        with_backdrops(merged(rects), &pixel_rects(&readers, scale, size))
+    });
     let areas = redraw.as_deref().map(|rects| dip_rects(rects, scale));
     let window = Some((root, size));
     let fps = surface.fps();
@@ -2368,6 +2376,14 @@ pub(crate) fn draw_into(
     let items = std::mem::take(&mut cx.drawn);
     let composed = std::mem::take(&mut cx.composed);
     let backdrops = cx.backdrops.take().unwrap_or_default();
+    if !cx.filter_readers.is_empty() {
+        let mut readers = surface.backdrop_readers.borrow_mut();
+        for id in cx.filter_readers.drain(..) {
+            if !readers.contains(&id) {
+                readers.push(id);
+            }
+        }
+    }
     let (layers, error) = match cx.split.take() {
         Some(s) => (s.layers, s.error),
         None => (Vec::new(), None),
@@ -4119,10 +4135,9 @@ mod tests {
 
     /// Text inside an opaque rounded-clip container (`overflow: hidden` +
     /// `borderRadius`) renders identically to unclipped text in its interior,
-    /// preserving ClearType subpixel antialiasing instead of falling back to
-    /// grayscale.
+    /// grayscale-antialiased with no color fringes.
     #[test]
-    fn rounded_clip_on_opaque_target_preserves_cleartype() {
+    fn rounded_clip_on_opaque_target_matches_unclipped_text() {
         use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};
         let Ok(gfx) = gfx::get() else {
             return;
@@ -4134,7 +4149,7 @@ mod tests {
             color: Color::BLACK,
             ..Default::default()
         };
-        let label = "ClearType inside rounded card";
+        let label = "Grayscale inside rounded card";
         let text = std::sync::Arc::new(AttributedText {
             text: label.into(),
             spans: vec![TextSpan {
@@ -4204,27 +4219,12 @@ mod tests {
         }
         assert_eq!(diffs, 0, "rounded clip altered interior text pixels");
         assert!(ink > 0, "expected rendered text pixels");
-        let cleartype_enabled = crate::text::rendering_params(Default::default())
-            // SAFETY: COM call on live rendering params.
-            .is_some_and(|p| unsafe {
-                use windows::Win32::Graphics::DirectWrite::{
-                    DWRITE_PIXEL_GEOMETRY_FLAT, DWRITE_RENDERING_MODE_ALIASED,
-                };
-                p.GetClearTypeLevel() > 0.0
-                    && p.GetPixelGeometry() != DWRITE_PIXEL_GEOMETRY_FLAT
-                    && p.GetRenderingMode() != DWRITE_RENDERING_MODE_ALIASED
-            });
-        if cleartype_enabled {
-            assert!(
-                fringe > 0,
-                "expected ClearType RGB subpixel fringe inside rounded clip"
-            );
-        }
+        assert_eq!(fringe, 0, "expected grayscale text inside rounded clip");
     }
 
     /// A multi-rect partial frame on an opaque target (which clips through
     /// `push_clip_geometry`) renders text identically to a whole frame,
-    /// avoiding a ClearType-to-grayscale flicker when several areas redraw.
+    /// avoiding text flickering when several areas redraw.
     #[test]
     fn multi_rect_partial_frame_matches_whole_frame_for_text_on_opaque_target() {
         use nsh_core::{AttributedText, ResolvedTextStyle, TextEngine, TextSpan};

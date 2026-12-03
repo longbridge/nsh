@@ -490,7 +490,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------
@@ -1412,7 +1412,13 @@ pub(crate) fn key_now_raw(
     let editing = crate::text_input::focused(surface).is_some();
     let mut handled = shortcut
         || crate::system::key(surface, &event)
-        || crate::keymap::key_stroke(surface, &event, editing, source);
+        || crate::keymap::key_stroke(
+            surface,
+            &event,
+            editing,
+            source,
+            raw.as_ref().and_then(|r| r.typed()),
+        );
     // The focused view hears the key as the source reported it, and a
     // capture rule over it runs no native default. A text field or a
     // native component owns its keys: its ancestors hear none of them.
@@ -1585,7 +1591,7 @@ pub(crate) fn component_key(
         crate::text_input::disarm(surface);
     }
     let handled = surface.shortcuts.borrow().iter().any(|f| f(&event))
-        || crate::keymap::key_stroke(surface, &event, true, source)
+        || crate::keymap::key_stroke(surface, &event, true, source, raw.and_then(|r| r.typed()))
         || crate::chrome::shortcut(surface, &event);
     if handled && event.modifiers.alt {
         surface.input.alt_combo.set(true);
@@ -1599,7 +1605,8 @@ pub(crate) fn component_key(
 /// its text selected, as in Windows' dialogs. Past the last field (the
 /// first with Shift) the key is not taken: the window's focus moves on to
 /// the embedding app's next tab stop, or wraps around when there is none
-/// ([`crate::app`], [`tab_to_edge`]).
+/// ([`crate::app`], [`tab_to_edge`]). In a modal it wraps around: nothing
+/// behind the modal takes the focus.
 fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if event.vk != VK_TAB || m.ctrl || m.alt || m.meta {
@@ -1618,8 +1625,10 @@ fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         .or_else(|| crate::native::focused_component(surface).and_then(|id| surface.view(id)))
         .or_else(|| crate::key_focus::focused(surface));
     let current = focused.and_then(|f| stops.iter().position(|v| *v == f));
-    // Past the ends the window's focus moves on ([`tab_to_edge`]).
-    let Some(next) = input::tab_stop(current, stops.len(), m.shift, false) else {
+    // Past the ends the window's focus moves on ([`tab_to_edge`]), except
+    // in a modal, which keeps it.
+    let wrap = crate::navigation::focus_in_modal(surface);
+    let Some(next) = input::tab_stop(current, stops.len(), m.shift, wrap) else {
         return false;
     };
     focus_stop(surface, &stops[next]);

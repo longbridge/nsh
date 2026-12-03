@@ -394,10 +394,11 @@ enum Command {
         /// Path and name of the key files, e.g. `keys/root`.
         name: PathBuf,
     },
-    /// Update this nsh to the latest release, or to the latest nightly
-    /// build of `main` (`nsh update nightly`, as `rustup update nightly`);
-    /// it stays on the channel it was installed from unless one is named.
-    Update {
+    /// Upgrade this nsh itself to the latest release, or to the latest
+    /// nightly build of `main` (`nsh upgrade nightly`), as `bun upgrade`
+    /// upgrades Bun; it stays on the channel it was installed from unless
+    /// one is named.
+    Upgrade {
         /// `stable` (the releases) or `nightly` (every night `main` changes);
         /// default: the channel this nsh is on.
         #[arg(value_enum)]
@@ -441,11 +442,13 @@ enum Command {
         #[arg(required = true)]
         names: Vec<String>,
     },
-    /// Upgrade the app's nshm to the newest versions their requirements in
+    /// Update the app's nshm to the newest versions their requirements in
     /// `nsh.json` accept, and lock them in `nsh.lock` (all of them, or
-    /// those named).
-    Upgrade {
-        /// The nshm to upgrade, by package name (default: all).
+    /// those named), as `cargo update` does. A requirement on nsh's own
+    /// nshm (such as nsh-extra) that this nsh has outgrown is first raised
+    /// to this nsh's version, as that is the only one to take.
+    Update {
+        /// The nshm to update, by package name (default: all).
         names: Vec<String>,
     },
     /// Add, remove or list the runtimes installed beside this nsh: those
@@ -715,7 +718,7 @@ struct PackageArgs {
     /// Display name.
     #[arg(long)]
     name: Option<String>,
-    /// Bundle identifier, e.g. `com.example.app`.
+    /// Bundle identifier or Android application ID, e.g. `com.example.app`.
     #[arg(long)]
     id: Option<String>,
     /// Version, e.g. `1.2.0`.
@@ -840,11 +843,11 @@ impl Command {
             Command::Package(args) => Some(&mut args.entry),
             Command::Init { .. }
             | Command::Keygen { .. }
+            | Command::Upgrade { .. }
             | Command::Update { .. }
             | Command::Component { .. }
             | Command::Add { .. }
             | Command::Remove { .. }
-            | Command::Upgrade { .. }
             | Command::UpdateManifest { .. }
             | Command::Certify { .. }
             | Command::Verify { .. }
@@ -1282,7 +1285,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             no_limits_for_rust(&entry, limits)?;
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits)?;
+                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -1329,7 +1332,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
-            config.id = id.or(config.id);
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.icon = icon.map(package::AppIcon::All).or(config.icon);
@@ -1338,6 +1340,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 target,
                 out: &out,
                 config,
+                id: id.as_deref(),
                 sign: sign.as_deref(),
                 profiles: &profile,
                 installer_sign: installer_sign.as_deref(),
@@ -1397,7 +1400,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             )
         }
         Command::Keygen { name } => sign::keygen(&name),
-        Command::Update { channel } => self_update::update(channel),
+        Command::Upgrade { channel } => self_update::update(channel),
         Command::Add {
             source,
             path,
@@ -1409,7 +1412,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             nshm::Added::parse(source, path, tag, rev, features)?,
         ),
         Command::Remove { names } => nshm::remove(&std::env::current_dir()?, &names),
-        Command::Upgrade { names } => nshm::upgrade(&std::env::current_dir()?, &names),
+        Command::Update { names } => nshm::update(&std::env::current_dir()?, &names),
         Command::Component { action } => match action {
             ComponentAction::List => component::list(),
             ComponentAction::Add { names } => component::add_named(&names),

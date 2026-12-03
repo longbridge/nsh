@@ -179,6 +179,7 @@ Sheet 由 NSH 在应用的窗口中绘制，样式由应用决定。要使用平
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的 | 没有 `detent` 时，初始的停靠高度。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 在面板顶部显示拖动条。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 拖动条的外观。 |
+| `grabberContent` | `grabber_content` | `JSX.Element` | 无 | 拖动条内部渲染的视觉内容，与其触控和无障碍热区分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 读屏软件对拖动条的称呼。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在面板底部的内容；有停靠高度时显示在可见部分的底部。 |
 | `footerClass`、`footerStyle` | `footer_class`、`footer_style` | `string`、`StyleProp<ViewStyle>` | 无 | 底栏的外观。 |
