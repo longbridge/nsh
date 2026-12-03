@@ -3,7 +3,7 @@
 //! (`nsh-cli` `rust_app.rs`) finds by a fixed name.
 
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::{quote, quote_spanned};
+use quote::{format_ident, quote, quote_spanned};
 use syn::{FnArg, ItemFn, LitStr, ReturnType, spanned::Spanned};
 
 /// The entry the generated workspace calls
@@ -84,6 +84,7 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
             }
         };
     };
+    let parts = parts(&item, &ui);
     let public = syn::Ident::new(PUBLIC, span);
     let doc = format!(
         " The crate's UI set: what TSX imports as `{}` (`#[native_module]` on `{ident}`), as \
@@ -107,8 +108,182 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
             #public()
         }
 
+        #parts
+
         #at_root
     })
+}
+
+/// The entry that lists the set's parts on the web (`rust_app.rs` calls
+/// it next to [`ENTRY`]); keep in sync with `rust_app.rs`.
+const PARTS: &str = "__nsh_native_module_parts";
+
+/// The methods of `Registry` a part of its own registers: each call of one
+/// in the function's chains is a part on the web.
+const PART_METHODS: &[&str] = &["register", "module", "class"];
+
+/// `__nsh_native_module_parts()`: the set in parts, which an app's web
+/// runtime registers one gate each, so it links only those the app uses
+/// (`nsh-cli` `web.rs`). The function's body is split when it is only
+/// chains of calls on its parameter (`registry.register::<A>().module::<B>();`):
+/// each `register`, `module` and `class` call with only a type
+/// (`::<Button>()`) is a part named by the type (`button`), and the other
+/// calls make the base part (`""`), in their order. Any other body is the
+/// base part alone: the set whole, as on native targets, which register
+/// [`PUBLIC`]'s set.
+fn parts(item: &ItemFn, ui: &TokenStream2) -> TokenStream2 {
+    let entry = syn::Ident::new(PARTS, Span::call_site());
+    let (base, split) = match split(item) {
+        Some(Split { param, base, parts }) => {
+            let base = quote! {
+                #[allow(unused_variables)]
+                fn base(#param: &mut #ui::Registry) { #(#param #base;)* }
+            };
+            let parts: Vec<_> = parts
+                .into_iter()
+                .map(|(name, call)| (name, param.clone(), call))
+                .collect();
+            (base, parts)
+        }
+        None => {
+            let ident = &item.sig.ident;
+            (
+                quote!(fn base(registry: &mut #ui::Registry) { #ident(registry) }),
+                Vec::new(),
+            )
+        }
+    };
+    let names = split.iter().map(|(name, ..)| name);
+    let fns: Vec<syn::Ident> = (0..split.len())
+        .map(|i| format_ident!("part_{i}"))
+        .collect();
+    let bodies = split
+        .iter()
+        .zip(&fns)
+        .map(|((_, param, call), f)| quote!(fn #f(#param: &mut #ui::Registry) { #param #call; }));
+    quote! {
+        /// The set in parts, for an app's web runtime (`#[native_module]`).
+        #[doc(hidden)]
+        pub fn #entry() -> &'static [#ui::__private::NativeModulePart] {
+            #base
+            #(#bodies)*
+            const PARTS: &[#ui::__private::NativeModulePart] = &[("", base), #((#names, #fns)),*];
+            PARTS
+        }
+    }
+}
+
+/// A body split into parts ([`split`]): each call as `.method::<T>(args)`.
+struct Split {
+    /// The function's parameter, which every call is on.
+    param: syn::Ident,
+    /// The calls of the base part.
+    base: Vec<TokenStream2>,
+    /// The other parts: name, call.
+    parts: Vec<(String, TokenStream2)>,
+}
+
+/// `item`'s body in parts, when it is only chains of calls on its
+/// parameter.
+fn split(item: &ItemFn) -> Option<Split> {
+    let param = match item.sig.inputs.first()? {
+        FnArg::Typed(typed) => match &*typed.pat {
+            syn::Pat::Ident(p)
+                if p.attrs.is_empty() && p.by_ref.is_none() && p.subpat.is_none() =>
+            {
+                p.ident.clone()
+            }
+            _ => return None,
+        },
+        FnArg::Receiver(_) => return None,
+    };
+    let mut base = Vec::new();
+    let mut parts: Vec<(String, TokenStream2)> = Vec::new();
+    for stmt in &item.block.stmts {
+        let syn::Stmt::Expr(expr, _) = stmt else {
+            return None;
+        };
+        let mut calls = Vec::new();
+        let mut at = expr;
+        while let syn::Expr::MethodCall(call) = at {
+            if !call.attrs.is_empty() {
+                return None;
+            }
+            calls.push(call);
+            at = &call.receiver;
+        }
+        match at {
+            syn::Expr::Path(path)
+                if path.attrs.is_empty() && path.qself.is_none() && path.path.is_ident(&param) => {}
+            _ => return None,
+        }
+        if calls.is_empty() {
+            return None;
+        }
+        for call in calls.into_iter().rev() {
+            let method = &call.method;
+            let turbofish = &call.turbofish;
+            let args = &call.args;
+            let tokens = quote!(.#method #turbofish (#args));
+            match part_name(call) {
+                Some(name) => {
+                    let mut unique = name.clone();
+                    let mut n = 1;
+                    while parts.iter().any(|(taken, _)| *taken == unique) {
+                        n += 1;
+                        unique = format!("{name}_{n}");
+                    }
+                    parts.push((unique, tokens));
+                }
+                None => base.push(tokens),
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(Split { param, base, parts })
+}
+
+/// The name of the part `call` registers on its own (`register::<AlertDialog>()`:
+/// `alert_dialog`), if it is one of [`PART_METHODS`] with only a type.
+fn part_name(call: &syn::ExprMethodCall) -> Option<String> {
+    if !call.args.is_empty() || !PART_METHODS.iter().any(|m| call.method == m) {
+        return None;
+    }
+    let turbofish = call.turbofish.as_ref()?;
+    let mut args = turbofish.args.iter();
+    let (Some(syn::GenericArgument::Type(syn::Type::Path(ty))), None) = (args.next(), args.next())
+    else {
+        return None;
+    };
+    if ty.qself.is_some() {
+        return None;
+    }
+    Some(snake_case(&ty.path.segments.last()?.ident.to_string()))
+}
+
+/// `name` (`AlertDialog`, `HTTPClient`) in snake case (`alert_dialog`,
+/// `http_client`): the name of a part.
+fn snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if c.is_uppercase() {
+            let after_lower =
+                i > 0 && (chars[i - 1].is_lowercase() || chars[i - 1].is_ascii_digit());
+            let before_lower = i > 0
+                && chars[i - 1].is_uppercase()
+                && chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if (after_lower || before_lower) && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim_matches('_').to_owned()
 }
 
 /// Whether `specifier` is one an import can name the set by: a bare
@@ -157,7 +332,145 @@ fn check_specifier(specifier: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::check_specifier;
+    use super::{check_specifier, snake_case, split};
+
+    /// The base calls and the parts (name, call) [`split`] makes of `item`,
+    /// as text.
+    struct Text {
+        base: Vec<String>,
+        parts: Vec<(String, String)>,
+    }
+
+    fn parts_of(item: syn::ItemFn) -> Option<Text> {
+        let split = split(&item)?;
+        Some(Text {
+            base: split.base.iter().map(ToString::to_string).collect(),
+            parts: split
+                .parts
+                .into_iter()
+                .map(|(n, c)| (n, c.to_string()))
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn a_chain_is_a_part_per_registration_and_a_base_of_the_rest() {
+        let Text { base, parts } = parts_of(syn::parse_quote! {
+            fn native(registry: &mut Registry) {
+                registry
+                    .register::<AlertDialog>()
+                    .reexport(&["x"], &[])
+                    .module::<foundation::labels::Labels>()
+                    .class::<Account>();
+                registry.assets(assets!());
+                registry.register::<components::toast::Toaster>();
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            base,
+            [". reexport (& [\"x\"] , & [])", ". assets (assets ! ())"]
+        );
+        let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["alert_dialog", "labels", "account", "toaster"]);
+        assert_eq!(
+            parts[1].1,
+            ". module :: < foundation :: labels :: Labels > ()"
+        );
+    }
+
+    #[test]
+    fn parts_of_the_same_name_are_numbered() {
+        let Text { parts, .. } = parts_of(syn::parse_quote! {
+            fn native(r: &mut Registry) {
+                r.module::<a::Toasts>().module::<b::Toasts>().register::<Toasts>();
+            }
+        })
+        .unwrap();
+        let names: Vec<&str> = parts.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["toasts", "toasts_2", "toasts_3"]);
+    }
+
+    #[test]
+    fn other_bodies_are_not_split() {
+        for item in [
+            // Not only chains on the parameter.
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    let r = registry;
+                    r.register::<A>();
+                }
+            },
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    registry.register::<A>();
+                    helper(registry);
+                }
+            },
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    for _ in 0..1 { registry.register::<A>(); }
+                }
+            },
+            // Statements under `#[cfg]`.
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    #[cfg(feature = "a")]
+                    registry.register::<A>();
+                }
+            },
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    #[cfg(feature = "a")]
+                    {
+                        registry.register::<A>();
+                    }
+                }
+            },
+            // Nothing a part of its own registers.
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {
+                    registry.assets(assets!());
+                }
+            },
+            syn::parse_quote! {
+                fn native(registry: &mut Registry) {}
+            },
+            // A pattern, not a name.
+            syn::parse_quote! {
+                fn native(_: &mut Registry) {}
+            },
+        ] {
+            let text = quote::ToTokens::to_token_stream(&item).to_string();
+            assert!(parts_of(item).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_registration_with_arguments_or_without_a_type_is_the_bases() {
+        let Text { base, parts } = parts_of(syn::parse_quote! {
+            fn native(registry: &mut Registry) {
+                registry.register::<A>().module::<B, C>().class::<<D as E>::F>();
+            }
+        })
+        .unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(base.len(), 2);
+    }
+
+    #[test]
+    fn part_names_are_snake_case() {
+        for (name, snake) in [
+            ("AlertDialog", "alert_dialog"),
+            ("Button", "button"),
+            ("HTTPClient", "http_client"),
+            ("Tab2Strip", "tab2_strip"),
+            ("snake_already", "snake_already"),
+            ("OTPInput", "otp_input"),
+        ] {
+            assert_eq!(snake_case(name), snake, "{name}");
+        }
+    }
 
     #[test]
     fn specifiers_are_bare_and_not_nshs() {

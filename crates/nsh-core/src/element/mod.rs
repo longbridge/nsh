@@ -334,6 +334,18 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
+    /// A part of an app's UI set on the web (`#[native_module]`'s
+    /// `__nsh_native_module_parts`): its name, `""` for the base part, and
+    /// what it registers into the set.
+    pub type NativeModulePart = (&'static str, fn(&mut super::Registry));
+
+    /// Stands in for `__nsh_native_module_parts` (as [`no_native_module`]):
+    /// the generated workspace calls it next to the entry, which already
+    /// fails the build without `#[native_module]`.
+    pub fn no_native_module_parts<R: NoNativeModule>() -> R {
+        unreachable!("never compiles")
+    }
+
     /// Stands in for `crate::__nsh_native_module` when `#[native_module]`
     /// is not at the crate's root (as [`no_native_module`]).
     pub fn native_module_not_at_root<R: NotAtRoot>() -> R {

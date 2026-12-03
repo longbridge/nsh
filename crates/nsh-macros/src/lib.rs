@@ -1652,6 +1652,15 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
+/// On the web, an app links only the parts of the set it imports: when the
+/// body is only chains of calls on its parameter, as above, each
+/// `register::<T>()`, `module::<T>()` and `class::<T>()` is a part of its
+/// own, and the other calls are the part every app that imports the set
+/// links. The parts an app does not import load when Rust code first
+/// makes one of their components by name (`ComponentElement::by_name`).
+/// Any other body, statements under `#[cfg]` included, is one part: the
+/// set whole. Native targets always register the set whole.
+///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,
 /// `nsh/...`). A crate has one, at its root: it generates a hidden entry
