@@ -380,6 +380,24 @@ would rebuild every dependency instead of sharing nsh's builds). The kinds build
 after the workspace's `Cargo.lock` changes, so a rebuild does not wait for `cargo metadata`); `nsh.js` is nsh's. Everything else (bundling, the
 crate's assets, the dev server) already knows the set, from its description (`docs/dev/tooling.md`).
 
+An app's set is linked in parts, as `nsh/base` is. `#[native_module]` splits a body that is only chains of calls on
+its parameter (`registry.register::<A>().module::<B>();`) into a part per `register::<T>()`, `module::<T>()` and
+`class::<T>()`, named by the type in snake case, and a base part of the other calls; each is a hidden function of its
+own at the crate's root (`__nsh_native_module_part_<name>`, `__nsh_native_module_base`), listed by
+`__nsh_native_module_parts()`. A body of any other shape, statements under `#[cfg]` included, is one part: the set
+whole. The describe program prints the sets' parts after their description (`__private::describe_parts`: what each
+part exports, and which of those are components; `rust_app::SetParts`), and `RustApp::set_gates` writes a gate per
+part, `nsh_ui_set_<specifier>__<part>` (`nsh_platform_web::ui_set_part!`). The set's own gate registers the base
+part and tells the runtime which gate registers each component of the other parts; the runtime merges the parts of a
+set into one. The runtime's `lib.rs` is written again before it is built, from the crates' last description
+(`RustApp::web_parts`), so it stays the same from one command to the next. `linked_gates_of` keeps, of a set the
+code imports by name, the set's own gate and the gates of the parts that export those names; every part when it
+takes the set whole or keeps everything (`whole_because`). The parts no code imports are side modules
+(`web::parts_on_demand`): Rust code that makes one of their components by name (`ComponentElement::by_name`) asks
+for its part (`request_part`, which every runtime installs, then `loadData("ui_set:<set>__<part>")`). Two gates of
+one name, as `app/charts` and `app_charts`, or a set's part and another set, fail the description
+(`rust_app::check_gates`). Native targets register the set whole (`registry()`).
+
 `web::ui_sets` (the sets the runtime serves, which `package` checks the app's imports against and the dev page sends
 in its hello) are the command line's own (`crate::ui_sets`). The dev host's files include `nsh.version` (a digest of
 `nsh.js` and the wasm), which `dev.html` also has inlined: a change of the app's Rust code ends the session, the app's

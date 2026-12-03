@@ -19,7 +19,10 @@ fn exports(registry: &Registry) -> Vec<String> {
 fn each_registration_is_a_part_and_together_they_are_the_set() {
     let parts = rust_exports_native::__nsh_native_module_parts();
     let names: Vec<&str> = parts.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, ["", "gauge", "text_child", "ledger", "account"]);
+    assert_eq!(
+        names,
+        ["", "gauge", "text_child", "hint", "ledger", "account"]
+    );
     let mut whole = Registry::ui_set("rust-exports/native");
     for (_, part) in parts {
         part(&mut whole);
