@@ -902,6 +902,22 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
             let target = crate::selectable_view::area_of(v).unwrap_or_else(|| v.clone());
             edit_menu(surface, &target, x, y)
         }
+        Some(ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers(state),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            surface.event(
+                views[i].state().id,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(event),
+            );
+            true
+        }
         Some(ContextMenuTarget::Field(_)) | None => false,
     }
 }
@@ -913,6 +929,7 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
         field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
+        press_outside: state.events.contains(EventKind::PressOutside),
     }
 }
 

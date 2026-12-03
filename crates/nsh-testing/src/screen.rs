@@ -3185,7 +3185,23 @@ impl Screen {
 
     /// The view a right click on `id` asks for a context menu: it, or the
     /// nearest around it listening to `onContextMenu`.
+    ///
+    /// Outside the overlays watching presses shown in its root view, the
+    /// root hears it, which only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
+    /// pick it).
     pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
+            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
+            at = view.1.parent;
+        }
+        if let Some(((root, true), inner)) = chain.split_last()
+            && !inner.iter().any(|&(_, p)| p)
+        {
+            return Some(*root);
+        }
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
     }
 
