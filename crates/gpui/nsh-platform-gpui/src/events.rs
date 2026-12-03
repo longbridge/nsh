@@ -39,6 +39,31 @@ pub(crate) const LINE: f32 = 10.0;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const LINE: f32 = 16.0;
 
+/// GPUI's Wayland client multiplies a touchpad's scroll amounts by this
+/// (`gpui-fast-linux`, `wl_pointer::Event::Axis`), so the content moves three
+/// times as far as the fingers and as other apps. Its X11 client does not.
+const WAYLAND_PIXEL_GAIN: f32 = 3.0;
+
+/// GPUI's scroll delta as nsh's `(dx, dy, precise)`. GPUI's deltas move the
+/// content (positive: down / right); nsh's scroll toward the end. On Wayland
+/// the pixel amounts lose the gain GPUI adds.
+fn scroll_amounts(delta: ScrollDelta, wayland: bool) -> (f32, f32, bool) {
+    match delta {
+        ScrollDelta::Pixels(p) => {
+            let gain = if wayland { WAYLAND_PIXEL_GAIN } else { 1.0 };
+            (-f32::from(p.x) / gain, -f32::from(p.y) / gain, true)
+        }
+        ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
+    }
+}
+
+/// Whether a scroll is the fingers leaving the touchpad. GPUI's Wayland client
+/// reports every touchpad scroll as `Moved` and the lift as an empty one, the
+/// only sign of the gesture's end.
+fn wayland_touchpad_lift(dx: f32, dy: f32, precise: bool, wayland: bool) -> bool {
+    wayland && precise && dx == 0.0 && dy == 0.0
+}
+
 fn gesture_phase(phase: TouchPhase) -> GesturePhase {
     match phase {
         TouchPhase::Started => GesturePhase::Began,
@@ -350,18 +375,14 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
 
     let s = surface.clone();
     let h = hitbox.clone();
+    let wayland = cx.compositor_name() == "Wayland";
     window.on_mouse_event(move |e: &ScrollEvent, phase, window, cx| {
         let _in = crate::window::enter(&s, root);
         if phase != DispatchPhase::Bubble || !h.should_handle_scroll(window) {
             return;
         }
         let (x, y) = root_point(&s, e.position);
-        // GPUI's deltas move the content (positive: down / right); nsh's
-        // scroll toward the end.
-        let (dx, dy, precise) = match e.delta {
-            ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y), true),
-            ScrollDelta::Lines(l) => (-l.x * LINE, -l.y * LINE, false),
-        };
+        let (dx, dy, precise) = scroll_amounts(e.delta, wayland);
         let event = WheelEvent {
             x,
             y,
@@ -371,7 +392,12 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
             modifiers: crate::keys::modifiers(&e.modifiers),
             time: s.clock(),
         };
-        let phase = gesture_phase(e.touch_phase);
+        let lifted = wayland_touchpad_lift(dx, dy, precise, wayland);
+        let phase = if lifted {
+            GesturePhase::Ended
+        } else {
+            gesture_phase(e.touch_phase)
+        };
         // `onWheel` keeps GPUI's unit; positive toward the end, as `dx`.
         let delta = match e.delta {
             ScrollDelta::Pixels(_) => nsh_core::WheelDelta::Points(nsh_core::geometry::point(
@@ -390,9 +416,15 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
                     dy: 0.0,
                     ..event
                 };
-                crate::input::touchpad(&s, end, phase);
+                if lifted {
+                    crate::input::touchpad_lifted(&s, end);
+                } else {
+                    crate::input::touchpad(&s, end, phase);
+                }
             }
             true
+        } else if lifted {
+            crate::input::touchpad_lifted(&s, event)
         } else if precise {
             crate::input::touchpad(&s, event, phase)
         } else {
@@ -513,7 +545,9 @@ pub(crate) fn install<V: gpui::EntityInputHandler>(
 
 #[cfg(test)]
 mod tests {
-    use super::takes_focus;
+    use gpui::{ScrollDelta, point, px};
+
+    use super::{LINE, scroll_amounts, takes_focus, wayland_touchpad_lift};
 
     #[test]
     fn press_keeps_the_hosts_focus_on_unfocusable_content() {
@@ -524,5 +558,27 @@ mod tests {
         assert!(takes_focus(false, false, || false));
         // Already focused: nothing to do.
         assert!(!takes_focus(true, false, || true));
+    }
+
+    #[test]
+    fn wayland_touchpad_scrolls_as_far_as_the_fingers() {
+        let pixels = ScrollDelta::Pixels(point(px(6.0), px(-12.0)));
+        // GPUI's Wayland client tripled these: the content follows the fingers again.
+        assert_eq!(scroll_amounts(pixels, true), (-2.0, 4.0, true));
+        // X11, macOS and Windows report them as they are.
+        assert_eq!(scroll_amounts(pixels, false), (-6.0, 12.0, true));
+        // A wheel's lines are not touched on Wayland.
+        let lines = ScrollDelta::Lines(point(0.0, -1.0));
+        assert_eq!(scroll_amounts(lines, true), scroll_amounts(lines, false));
+        assert_eq!(scroll_amounts(lines, true), (0.0, LINE, false));
+    }
+
+    #[test]
+    fn an_empty_wayland_touchpad_scroll_is_the_fingers_lifting() {
+        assert!(wayland_touchpad_lift(0.0, 0.0, true, true));
+        // A move, a wheel's empty line, or another backend: no lift.
+        assert!(!wayland_touchpad_lift(0.0, 1.5, true, true));
+        assert!(!wayland_touchpad_lift(0.0, 0.0, false, true));
+        assert!(!wayland_touchpad_lift(0.0, 0.0, true, false));
     }
 }

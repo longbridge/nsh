@@ -3513,6 +3513,16 @@ pub(crate) fn touchpad(surface: &Rc<Surface>, event: WheelEvent, phase: GestureP
     handled || ongoing
 }
 
+/// The fingers left the touchpad. GPUI's Wayland client reports every scroll
+/// as `Moved`, and this as an empty one: the gesture glides on as a phased
+/// one does. No system momentum follows on Linux, so a quick next gesture is
+/// not taken for it.
+pub(crate) fn touchpad_lifted(surface: &Rc<Surface>, event: WheelEvent) -> bool {
+    let handled = touchpad(surface, event, GesturePhase::Ended);
+    surface.input.momentum.set(None);
+    handled
+}
+
 /// A touchpad pinch event in `phase` at `(x, y)`: `delta` is GPUI's (the
 /// change of the scale: relative to the last one on macOS and Windows, of
 /// the gesture's absolute scale on Linux). Pinches the view under the
