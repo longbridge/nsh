@@ -514,6 +514,7 @@ const drafting = signal<DiffLineRange | null>(null);
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | 绘制折叠行的分隔行。 |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | 应用在每处改动上的操作。 |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | 长行在这一侧的宽度处换行。 |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | 滚动内容中差异行周围的额外留白（例如 `top` 让内容滚到半透明顶栏下方，`bottom` 为底部悬浮控件留白，`left`/`right` 为左右留白）。 |
 | `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | 点击代码时像点击行号一样选中该行并触发 `onLineNumberPress`（长按仍归文本选择）。 |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | 放在行下方的应用内容：`{ id, side, line }`。 |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | 在所在行的下方绘制一条批注。 |
