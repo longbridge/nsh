@@ -196,6 +196,21 @@ impl Keymap {
         event: &KeyEvent,
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
+        self.dispatch_key(state, event, Some(dispatch))
+    }
+
+    /// Whether a command bound to `event` applies in `state` (ProseMirror
+    /// dry-run with `dispatch = None`).
+    pub fn can_handle(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        self.dispatch_key(state, event, None)
+    }
+
+    fn dispatch_key(
+        &self,
+        state: &EditorState,
+        event: &KeyEvent,
+        mut dispatch: Option<&mut dyn FnMut(Transaction)>,
+    ) -> bool {
         let name = if event.key == "Space" {
             " "
         } else {
@@ -206,7 +221,10 @@ impl Keymap {
         let mut run = |name: String| {
             bindings
                 .get(&name)
-                .is_some_and(|command| command(state, Some(&mut *dispatch)))
+                .is_some_and(|command| match &mut dispatch {
+                    Some(dispatch) => command(state, Some(&mut **dispatch)),
+                    None => command(state, None),
+                })
         };
         // The name with Shift spelled out first, as `prosemirror-keymap`
         // looks it up: `Mod-Shift-b` (a quote) must win over `Mod-B`
@@ -250,6 +268,10 @@ impl PluginSpec for KeymapPlugin {
         dispatch: &mut dyn FnMut(Transaction),
     ) -> bool {
         self.keymap.handle(state, event, dispatch)
+    }
+
+    fn can_handle_key_down(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        self.keymap.can_handle(state, event)
     }
 }
 

@@ -27,6 +27,10 @@ pub(crate) struct KeySpec {
     /// elsewhere): with nothing selected in the editor it goes on to the
     /// platform, which copies what is selected around the editor.
     pub(crate) copy: bool,
+    /// Plain `Tab` or `Shift+Tab` (no Ctrl/Alt/Meta): bound only while
+    /// editable and a plugin handles it in the current state, so unhandled
+    /// presses fall through to platform focus navigation.
+    pub(crate) focus_tab: bool,
 }
 
 /// Named keys: `nsh/keymap`'s name, the web's, whether held ones repeat.
@@ -71,21 +75,30 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
             cmd: bits & 8 != 0,
         })
         .collect();
-    let mut push = |keystroke: String, event: KeyEvent, repeat: bool, copy: bool| {
-        // Keys the platform keeps (Command+Q, ...) cannot be bound.
-        match Keystroke::parse_with(&keystroke, apple) {
-            Ok(parsed) if parsed.reserved(os).is_none() => out.push(KeySpec {
-                keystroke,
-                event,
-                repeat,
-                copy,
-            }),
-            _ => {}
-        }
-    };
+    let mut push =
+        |keystroke: String, event: KeyEvent, repeat: bool, copy: bool, focus_tab: bool| {
+            // Keys the platform keeps (Command+Q, ...) cannot be bound.
+            match Keystroke::parse_with(&keystroke, apple) {
+                Ok(parsed) if parsed.reserved(os).is_none() => out.push(KeySpec {
+                    keystroke,
+                    event,
+                    repeat,
+                    copy,
+                    focus_tab,
+                }),
+                _ => {}
+            }
+        };
     for (name, key, repeat) in NAMED {
         for m in &combos {
-            push(keystroke(*m, name), event(key, *m, apple), *repeat, false);
+            let focus_tab = *key == "Tab" && !(m.ctrl || m.alt || m.cmd);
+            push(
+                keystroke(*m, name),
+                event(key, *m, apple),
+                *repeat,
+                false,
+                focus_tab,
+            );
         }
     }
     for c in CHARS.chars() {
@@ -106,6 +119,7 @@ pub(crate) fn key_table() -> Vec<KeySpec> {
                 event(&key, *m, apple),
                 false,
                 c == 'c' && plain_mod,
+                false,
             );
         }
     }

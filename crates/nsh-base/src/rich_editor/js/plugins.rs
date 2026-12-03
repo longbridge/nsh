@@ -15,7 +15,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::ThreadId,
@@ -111,6 +111,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) struct HookRef {
     id: u64,
     thread: ThreadId,
+    key_wakers: Mutex<Vec<Weak<dyn Fn() + Send + Sync>>>,
 }
 
 impl HookRef {
@@ -120,7 +121,39 @@ impl HookRef {
         Arc::new(Self {
             id,
             thread: std::thread::current().id(),
+            key_wakers: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Registers a weak callback fired when captured keys or `capturing`
+    /// change, deduplicated by pointer identity.
+    pub(crate) fn subscribe_keys(&self, waker: Weak<dyn Fn() + Send + Sync>) {
+        if let Ok(mut wakers) = self.key_wakers.lock() {
+            wakers.retain(|w| w.strong_count() > 0);
+            if !wakers.iter().any(|w| Weak::ptr_eq(w, &waker)) {
+                wakers.push(waker);
+            }
+        }
+    }
+
+    pub(crate) fn notify_keys(&self) {
+        let live: Vec<Arc<dyn Fn() + Send + Sync>> = match self.key_wakers.lock() {
+            Ok(mut wakers) => {
+                let mut out = Vec::new();
+                wakers.retain(|w| match w.upgrade() {
+                    Some(cb) => {
+                        out.push(cb);
+                        true
+                    }
+                    None => false,
+                });
+                out
+            }
+            Err(_) => return,
+        };
+        for cb in live {
+            cb();
+        }
     }
 
     /// The functions (cloned out, so a call into JS holds no borrow), when
@@ -845,6 +878,17 @@ impl PluginSpec for JsPlugin {
         };
         keymap.handle(state, event, dispatch)
     }
+
+    fn can_handle_key_down(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        if !self.capturing.load(Ordering::Relaxed) {
+            return false;
+        }
+        let keymap = match self.keys.lock() {
+            Ok(keys) => keys.clone(),
+            Err(_) => return false,
+        };
+        keymap.can_handle(state, event)
+    }
 }
 
 fn decoration_from_json(item: &Value) -> Option<Decoration> {
@@ -1038,6 +1082,7 @@ impl RichEditorPlugin {
             }
             p.hooks.update(|h| h.keys = Some(handler));
         });
+        hooks.notify_keys();
         Ok(this)
     }
 
@@ -1051,7 +1096,9 @@ impl RichEditorPlugin {
     /// Starts or stops consuming the captured keys.
     #[setter]
     pub(crate) fn set_capturing(&mut self, capturing: bool) {
-        self.capturing.store(capturing, Ordering::Relaxed);
+        if self.capturing.swap(capturing, Ordering::Relaxed) != capturing {
+            self.hooks.notify_keys();
+        }
     }
 }
 
