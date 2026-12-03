@@ -93,6 +93,25 @@ views deep, the move one commit reinserting every row under another parent):
 `a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
 `hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
 
+Strict fenced code blocks read in line fragments (`text_view/markdown/incremental.rs`, 2026-12-03, Apple Silicon,
+release, other Rust work on the machine): a strict top-level fenced code block reuses its completed, newline-
+terminated literal lines while it streams. The opening line is still parsed by markdown-rs once, so information
+and meta strings, character references, the `math` fence conversion and declarative language extensions are the
+general converter's. Tab-expanded indentation, byte-order marks, private preprocessing characters and anything
+but blank lines after the closer fall back to the general parser, as does every plugin. In three repeats of
+`cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture --test-threads=1`,
+`one code block, 20,000 lines` read in parts without a plugin took 3.9, 3.8 and 4.6 ms after (80.2, 81.7 and
+81.4 ms before; medians 3.9 and 81.4 ms). One parse took 80.5, 75.0 and 90.9 ms after (78.4, 79.2 and 77.8 ms
+before), the same work within load noise. With a plugin the block still reads from its start: 82.0, 76.4 and
+87.7 ms after (80.1, 79.5 and 84.4 ms before). In three repeats of
+`cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-line code reply's kept parse was 9.2 / 0.019, 9.3 / 0.021 and 11.3 / 0.023 ms total over the stream /
+average of the last ten updates after (168.2 / 0.462, 158.4 / 0.355 and 166.3 / 0.366 ms before; medians
+9.3 / 0.021 and 166.3 / 0.366 ms). Reading both memos with it added nothing measurable: 9.2 / 0.019,
+9.3 / 0.021 and 11.4 / 0.023 ms. The probe that finds a large strict block behind blank lines skips blocks
+already closed before it: `short code, then 20,000 rows` reads in parts in 140.3 ms, the pure table's
+145.5 ms (one parse 10222.7 ms).
+
 Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
 release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
 with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-

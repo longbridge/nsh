@@ -1487,7 +1487,7 @@ fn other() -> Point<Points> {
 }
 
 #[test]
-fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
+fn a_secondary_click_on_the_trigger_of_an_open_context_menu_only_closes_it() {
     for controlled in [false, true] {
         let mut app = start_on(
             nsh_testing::windowed_root_with::<RowMenu>(move || RowMenuProps { controlled }),
@@ -1496,20 +1496,17 @@ fn a_secondary_click_on_the_trigger_of_an_open_context_menu_opens_it_there() {
         right_click_at(&mut app, "row", row(), point(px(50.0), px(110.0)));
         app.app.wait_for("Rename").unwrap();
         app.app.wait_for("text:at:50 110").unwrap();
-        // Again on the row, somewhere else: the menu goes there, open.
+        // Again on the row, somewhere else: the click closes the menu and
+        // opens none, as a click outside a platform's menu does.
+        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
+        app.app
+            .wait_for_gone("Rename", std::time::Duration::from_secs(5))
+            .unwrap_or_else(|e| panic!("controlled {controlled}: {e}"));
+        app.app.wait_for("text:changes:oc").unwrap();
+        // The next one opens it there.
         right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
         app.app.wait_for("text:at:200 130").unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
-        // And again on the same spot.
-        right_click_at(&mut app, "row", row(), point(px(200.0), px(130.0)));
-        app.app.idle(std::time::Duration::from_millis(300)).unwrap();
-        assert!(
-            app.app.shows("Rename"),
-            "controlled {controlled}: still open"
-        );
+        app.app.wait_for("text:changes:oco").unwrap();
         assert_eq!(
             app.app.screen().count("Rename").unwrap(),
             1,

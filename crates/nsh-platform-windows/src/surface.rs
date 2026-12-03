@@ -303,6 +303,9 @@ pub(crate) struct Surface {
     pub(crate) shortcuts: RefCell<Vec<ShortcutHandler>>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
+    /// The popup windows its windows' anchored overlays show in
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The app's taskbar badge count, reapplied when its buttons are made anew.
     pub(crate) notification_badge: Cell<u32>,
     /// The app's icon, an `.ico` file, for its own windows' title bars and
@@ -384,6 +387,7 @@ impl Surface {
             resize_late: Cell::new(false),
             shortcuts: RefCell::default(),
             windows: RefCell::default(),
+            popups: Default::default(),
             notification_badge: Cell::new(0),
             icon: RefCell::default(),
             input_root: RefCell::default(),
@@ -973,7 +977,11 @@ impl Surface {
             let _guard = PaintingGuard(&self.painting);
             // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
             // `invalid` stays set (no second `WM_PAINT` meanwhile).
-            crate::render::frame(self)
+            let deferred = crate::render::frame(self);
+            // Lifted overlays that changed with the rest of the tree: their
+            // popup windows draw them (each deferred on its own).
+            crate::popup::paint(self);
+            deferred
         };
         if self.pending_release.replace(false) && !crate::window::is_paintable(self.hwnd()) {
             self.release_surface();
@@ -1611,7 +1619,10 @@ impl Damage {
     /// `view` and its subtree changed: where it was drawn and where it
     /// draws now.
     pub(crate) fn view(&self, view: &NshView) {
-        if !self.full.get() {
+        // An overlay shown beyond its root view is its popup's to draw
+        // ([`crate::popup`]): the window it is in has nothing there to draw
+        // again, unless it drew it before it went there (its area clears).
+        if !self.full.get() && !(view.in_popup() && view.painted_subtree().is_none()) {
             view.set_queued(true);
             self.dirty.borrow_mut().push(view.clone());
         }
@@ -1620,7 +1631,7 @@ impl Damage {
     /// `rect` of `view` (in its own coordinates) changed.
     pub(crate) fn view_rect(&self, view: &NshView, rect: Bounds<Points>) {
         // A whole redraw of the view already on its way covers it.
-        if !self.full.get() && !view.is_queued() {
+        if !self.full.get() && !view.is_queued() && !view.in_popup() {
             self.partial.borrow_mut().push((view.clone(), rect));
         }
     }

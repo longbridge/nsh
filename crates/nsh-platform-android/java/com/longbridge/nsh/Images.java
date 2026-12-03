@@ -187,6 +187,12 @@ final class Images {
         });
     }
 
+    /**
+     * The size requested for a view that has none yet (an app sizing it from {@code onLoad}'s natural size): an SVG
+     * drawn at its intrinsic size, a bitmap decoded to at most the display's longer side.
+     */
+    static final int UNSIZED = -1;
+
     static String key(String uri, int maxPx, int blurPx) {
         return blurPx > 0 ? maxPx + "@" + blurPx + "@" + uri : maxPx + "@" + uri;
     }
@@ -293,12 +299,14 @@ final class Images {
             return;
         }
         if (request == null || inflight.get(request.key) != request) return;
-        int maxPx = request.maxPx, blurPx = request.blurPx;
+        boolean unsized = request.maxPx == UNSIZED;
+        int svgPx = unsized ? 0 : request.maxPx, blurPx = request.blurPx;
+        int maxPx = unsized ? displayPx() : request.maxPx;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
             try {
-                image = maybeSvg(bytes) ? decodeSvg(bytes, maxPx, blurPx) : null;
+                image = maybeSvg(bytes) ? decodeSvg(bytes, svgPx, blurPx) : null;
                 if (image == null && animated(bytes)) image = decodeAnimated(bytes, maxPx);
                 if (image == null) image = decode(bytes, maxPx, blurPx);
                 if (image == null) error = "cannot decode " + uri;
@@ -689,6 +697,12 @@ final class Images {
             }
         }
         return pairs.toArray(new String[0]);
+    }
+
+    /** The display's longer side, in pixels. */
+    private static int displayPx() {
+        android.util.DisplayMetrics metrics = android.content.res.Resources.getSystem().getDisplayMetrics();
+        return Math.max(1, Math.max(metrics.widthPixels, metrics.heightPixels));
     }
 
     private static Image decode(byte[] bytes, int maxPx, int blurPx) {

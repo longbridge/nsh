@@ -227,6 +227,7 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                     .on_position(move |p: &OverlayPosition| {
                         cx.emit(PopoverEvent::Position(p.placement, p.bounds, p.available))
                     })
+                    .stays_open_on_press_outside(move || !props.close_on_press_outside.get())
                     .on_press_outside(move |_: &Point<Points>| {
                         // Touch screens: the backdrop took it.
                         if desktop {
