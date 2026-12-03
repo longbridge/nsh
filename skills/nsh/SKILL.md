@@ -290,7 +290,7 @@ use nsh_core::prelude::*;
 
 #[native_module("app/native")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>();
+    registry.add::<App>();
 }
 
 #[component]

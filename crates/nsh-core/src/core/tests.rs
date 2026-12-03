@@ -15921,7 +15921,7 @@ mod components {
         use crate::element::{RustCall, RustOp, json_host::JsonHost};
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Knob>();
+        registry.add::<Knob>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -15989,7 +15989,7 @@ mod components {
         use crate::element::{RustCall, RustOp, json_host::JsonHost};
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Knob>();
+        registry.add::<Knob>();
         c.set_components(registry);
         let methods = <KnobApi as crate::element::Api>::METHODS;
         let turn = |by: i32| {
@@ -16091,7 +16091,7 @@ mod components {
     fn a_prop_set_to_an_equal_value_runs_nothing() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Echo>();
+        registry.add::<Echo>();
         c.set_components(registry);
         let label = |v: &str| Op::SetProp {
             id: 2,
@@ -16179,7 +16179,7 @@ mod components {
         ANSWERED.with(|a| a.borrow_mut().clear());
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Pick>();
+        registry.add::<Pick>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -16346,7 +16346,7 @@ mod components {
     fn core_with_tally() -> Core<FakeEngine> {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Tally>();
+        registry.add::<Tally>();
         c.set_components(registry);
         c
     }
@@ -16557,7 +16557,7 @@ mod components {
     fn children_go_before_a_region_that_fills_later() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Panel>();
+        registry.add::<Panel>();
         c.set_components(registry);
         let child = |id| {
             vec![
@@ -16668,7 +16668,7 @@ mod components {
     fn mount_host<C: Component>() -> Core<FakeEngine> {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<C>();
+        registry.add::<C>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -17658,8 +17658,8 @@ mod components {
         use crate::AccessibilityRole;
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Disclosure>();
-        registry.register::<Tally>();
+        registry.add::<Disclosure>();
+        registry.add::<Tally>();
         c.set_components(registry);
         let component = |id, name: &str| Op::SetProp {
             id,
@@ -17752,8 +17752,8 @@ mod components {
     fn a_rooted_components_host_in_a_slot_takes_its_listeners() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Disclosure>();
-        registry.register::<RootedTally>();
+        registry.add::<Disclosure>();
+        registry.add::<RootedTally>();
         c.set_components(registry);
         let component = |id, name: &str| Op::SetProp {
             id,
@@ -17810,7 +17810,7 @@ mod components {
     fn slots_are_the_glues_nodes_placed_by_the_render() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Card>();
+        registry.add::<Card>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -17930,7 +17930,7 @@ mod components {
     fn nested_components_render_and_report_to_their_parent() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Tally>().register::<Outer>();
+        registry.add::<Tally>().add::<Outer>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -18057,7 +18057,7 @@ mod components {
     fn theme_colors_and_press_styles_switch_natively() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Swatch>().tokens_from(test_tokens);
+        registry.add::<Swatch>().tokens_from(test_tokens);
         c.set_components(registry);
         apply(
             &mut c,
@@ -18141,7 +18141,7 @@ mod components {
     fn a_style_prop_set_with_a_closure_follows_the_theme_and_its_signals() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Pills>().tokens_from(test_tokens);
+        registry.add::<Pills>().tokens_from(test_tokens);
         c.set_components(registry);
         apply(
             &mut c,
@@ -18207,7 +18207,7 @@ mod components {
     fn a_text_parts_style_prop_takes_a_closure_and_reaches_the_part() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Captioned>();
+        registry.add::<Captioned>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -18243,7 +18243,7 @@ mod components {
     fn the_host_theme_wins_over_the_apps_until_cleared() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Swatch>().tokens_from(test_tokens);
+        registry.add::<Swatch>().tokens_from(test_tokens);
         c.set_components(registry);
         apply(
             &mut c,
@@ -18379,7 +18379,7 @@ mod components {
     fn the_apps_token_classes_on_a_component_follow_the_theme() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Swatch>().tokens_from(test_tokens);
+        registry.add::<Swatch>().tokens_from(test_tokens);
         c.set_components(registry);
         apply(
             &mut c,
@@ -18456,7 +18456,7 @@ mod components {
     fn children_each_wraps_every_js_child_and_follows_changes() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Rows>();
+        registry.add::<Rows>();
         c.set_components(registry);
         let child = |id: NodeId| {
             vec![
@@ -18611,7 +18611,7 @@ mod components {
         TOLD.with(|t| t.borrow_mut().clear());
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Labels>();
+        registry.add::<Labels>();
         c.set_components(registry);
         // `<Labels>Save<Text>As</Text><View /></Labels>`.
         apply(
@@ -18729,7 +18729,7 @@ mod components {
     fn a_string_in_a_view_is_warned_about_once_per_place() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Plain>();
+        registry.add::<Plain>();
         c.set_components(registry);
         // `<Plain>Apply</Plain>`, an empty string beside it, and a string
         // in a plain view.
@@ -18933,7 +18933,7 @@ mod components {
             .unwrap();
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Profile>();
+        registry.add::<Profile>();
         c.set_components(registry);
         c.set_task_runtime(runtime.handle().clone());
         apply(
@@ -19001,7 +19001,7 @@ mod components {
             .unwrap();
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Clock>().register::<Loader>();
+        registry.add::<Clock>().add::<Loader>();
         c.set_components(registry);
         c.set_task_runtime(runtime.handle().clone());
         let mount = |c: &mut Core<FakeEngine>, id: NodeId, name: &str| {
@@ -19138,7 +19138,7 @@ mod components {
     fn host_elements_take_typed_props_and_events() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Form>();
+        registry.add::<Form>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -19279,7 +19279,7 @@ mod components {
     fn element_refs_measure_with_the_commits_layout() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Ruler>();
+        registry.add::<Ruler>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -19345,7 +19345,7 @@ mod components {
     fn element_refs_read_the_text_they_show() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Reader>();
+        registry.add::<Reader>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -19418,7 +19418,7 @@ mod components {
     fn context_flows_down_and_globals_reach_their_readers() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Theming>().register::<AccentSwatch>();
+        registry.add::<Theming>().add::<AccentSwatch>();
         c.set_components(registry);
         // <Theming><view><Swatch/></view></Theming> and a second Swatch
         // outside it.
@@ -19540,7 +19540,7 @@ mod components {
     fn released_provider_first<P: Component>() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<P>().register::<OrphanSwatch>();
+        registry.add::<P>().add::<OrphanSwatch>();
         c.set_components(registry);
         ORPHAN_READS.with(|r| r.borrow_mut().clear());
         // <Provider><view><Swatch/></view></Provider> and a second Swatch
@@ -19638,7 +19638,7 @@ mod components {
             .unwrap();
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Sheet>();
+        registry.add::<Sheet>();
         c.set_components(registry);
         c.set_task_runtime(runtime.handle().clone());
         apply(
@@ -19775,7 +19775,7 @@ mod components {
     fn handles_outlived_by_what_binds_them_do_nothing() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Outlived>();
+        registry.add::<Outlived>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -19926,7 +19926,7 @@ mod components {
     fn repeated_presses_do_not_grow_the_graph() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Repeated>();
+        registry.add::<Repeated>();
         c.set_components(registry);
         let mount = |c: &mut Core<FakeEngine>, id| {
             apply(
@@ -20018,7 +20018,7 @@ mod components {
     fn a_listener_closing_its_own_view_leaves_nothing() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<SelfClosing>();
+        registry.add::<SelfClosing>();
         c.set_components(registry);
         let mount = |c: &mut Core<FakeEngine>, id| {
             apply(
@@ -23379,7 +23379,7 @@ mod components {
     fn errors_of_components_go_to_the_nearest_boundary() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Boundary>().register::<Faulty>();
+        registry.add::<Boundary>().add::<Faulty>();
         c.set_components(registry);
         let host = |id, name: &str| {
             vec![
@@ -24037,8 +24037,8 @@ mod touch {
         SLOT_TOUCH_LOG.with(|log| log.borrow_mut().clear());
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<TouchSlot>();
-        registry.register::<TouchTrigger>();
+        registry.add::<TouchSlot>();
+        registry.add::<TouchTrigger>();
         c.set_components(registry);
         let component = |id, name: &str| Op::SetProp {
             id,
@@ -26538,7 +26538,7 @@ mod views {
     fn a_prop_from_js_reaches_only_what_reads_it() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Counter>();
+        registry.add::<Counter>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -28270,7 +28270,7 @@ mod views {
     fn a_raw_text_child_of_a_component_is_placed() {
         let mut c = core();
         let mut registry = crate::element::Registry::new();
-        registry.register::<Holder>();
+        registry.add::<Holder>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -28457,7 +28457,7 @@ mod views {
     fn positional_js_children_a_component_places_are_styled_before_the_commit_reads_them() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Forward>();
+        registry.add::<Forward>();
         c.set_components(registry);
         let mut ops = vec![
             Op::Create {
@@ -28502,7 +28502,7 @@ mod views {
     fn js_children_through_a_forward() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Forward>();
+        registry.add::<Forward>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -30048,8 +30048,8 @@ mod views {
     fn a_js_host_of_a_rooted_component_takes_the_apps_styles_events_and_children() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Tray>();
-        registry.register::<Plaque>();
+        registry.add::<Tray>();
+        registry.add::<Plaque>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -33788,7 +33788,7 @@ mod rust_windows {
         });
         c.set_viewport(size(px(800.0), px(600.0)));
         let mut registry = Registry::new();
-        registry.register::<EscapeCount>();
+        registry.add::<EscapeCount>();
         c.set_components(registry);
         let mut open = OpenWindow::default();
         open.options.id = "panel".into();
@@ -36277,7 +36277,7 @@ mod renders {
     fn core_with_shelf(inline: bool) -> Core<FakeEngine> {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Shelf>();
+        registry.add::<Shelf>();
         c.set_components(registry);
         let mut ops = vec![
             Op::Create {
@@ -36513,7 +36513,7 @@ mod renders {
     fn a_render_in_a_paragraph_sits_by_its_contents_vertical_align() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Mention>();
+        registry.add::<Mention>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -36642,7 +36642,7 @@ mod renders {
     fn a_lists_rows_drawn_by_js_are_measured_once_their_drawing_arrives() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Picker>();
+        registry.add::<Picker>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -36734,7 +36734,7 @@ mod renders {
     fn a_row_drawn_by_js_stays_in_its_cell_when_rows_before_it_go() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Picker>();
+        registry.add::<Picker>();
         c.set_components(registry);
         let fruits = [
             "a:Apple", "b:Banana", "c:Cherry", "d:Date", "e:Elder", "f:Fig",
@@ -36854,7 +36854,7 @@ mod renders {
     fn core_with_card(class: &str) -> Core<FakeEngine> {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Card>();
+        registry.add::<Card>();
         c.set_components(registry);
         apply(
             &mut c,
@@ -42062,10 +42062,10 @@ mod rust_slot_context {
         // trigger={<Label />} /></Menu></Frame>`.
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Frame>();
-        registry.register::<Menu>();
-        registry.register::<SubMenu>();
-        registry.register::<Label>();
+        registry.add::<Frame>();
+        registry.add::<Menu>();
+        registry.add::<SubMenu>();
+        registry.add::<Label>();
         c.set_components(registry);
         let host = |id: NodeId, name: &str| {
             [
@@ -52055,7 +52055,7 @@ mod terminal_layout {
         let mut c = core();
         terminal(&mut c, true);
         let mut registry = crate::element::Registry::new();
-        registry.register::<Strip>();
+        registry.add::<Strip>();
         c.set_components(registry);
         let mut ops = view(2, ROOT_ID, &[("width", V::Number(240.0))]);
         ops.extend([
@@ -60778,7 +60778,7 @@ mod by_name {
         let batch = c.commit().unwrap();
         assert_eq!(super::views::texts(&batch), ["first"]);
         let mut registry = Registry::new();
-        registry.register::<Later>();
+        registry.add::<Later>();
         c.extend_components(registry);
         let batch = c.commit().unwrap();
         assert_eq!(super::views::texts(&batch), ["later"]);
@@ -60789,7 +60789,7 @@ mod by_name {
     fn a_registered_component_made_by_name_is_made_at_once() {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<Later>();
+        registry.add::<Later>();
         c.set_components(registry);
         c.mount_root(&Root::new::<Page>(|| ()));
         let batch = c.commit().unwrap();
@@ -60829,7 +60829,7 @@ mod resolved_style_cache {
     fn setup_core() -> Core<FakeEngine> {
         let mut c = core();
         let mut registry = Registry::new();
-        registry.register::<StyledBox>();
+        registry.add::<StyledBox>();
         c.set_components(registry);
         c.set_safe_area(crate::EdgeInsets {
             top: px(12.0),

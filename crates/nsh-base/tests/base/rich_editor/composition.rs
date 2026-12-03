@@ -138,7 +138,7 @@ fn a_cancel_observer_can_remove_the_editor_after_its_state_settles() {
 #[test]
 fn the_generated_js_event_payload_names_the_composing_state() {
     let mut registry = nsh_core::element::Registry::new();
-    registry.register::<nsh_base::rich_editor::view::RichEditor>();
+    registry.add::<nsh_base::rich_editor::view::RichEditor>();
     let declarations = nsh_core::element::declarations(&registry, &[]);
     assert!(
         declarations.contains("onCompositionChange?: (event: { composing: boolean }) => void;"),

@@ -1642,7 +1642,7 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// ```ignore
 /// #[native_module("gallery/native")]
 /// fn native(registry: &mut Registry) {
-///     registry.register::<Gallery>();
+///     registry.add::<Gallery>();
 ///     registry.assets(assets!());
 /// }
 /// ```

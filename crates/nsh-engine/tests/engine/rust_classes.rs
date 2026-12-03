@@ -483,9 +483,9 @@ fn registry() -> Registry {
         .class::<Dial>()
         .module::<Tools>()
         .module::<Ints>()
-        .register::<Gauge>()
-        .register::<Fragile>()
-        .register::<Framed>();
+        .add::<Gauge>()
+        .add::<Fragile>()
+        .add::<Framed>();
     r
 }
 

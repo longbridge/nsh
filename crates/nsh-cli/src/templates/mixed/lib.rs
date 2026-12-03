@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 #[native_module("__SPECIFIER__")]
 fn native(registry: &mut Registry) {
     registry
-        .register::<Badge>()
+        .add::<Badge>()
         .module::<Format>()
         .class::<Counter>();
 }

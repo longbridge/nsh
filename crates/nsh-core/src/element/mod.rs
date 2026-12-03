@@ -313,7 +313,7 @@ pub mod __private {
     #[diagnostic::on_unimplemented(
         message = "a crate of the app (nsh.json \"rust\") has no `#[native_module(\"…\")]` at its root",
         label = "the crate's UI set",
-        note = "add to the crate's lib.rs, with the specifier its TSX imports the set by: `#[native_module(\"my-app/native\")] fn native(registry: &mut Registry) {{ registry.register::<MyComponent>(); }}` (`use nsh_core::prelude::*`)"
+        note = "add to the crate's lib.rs, with the specifier its TSX imports the set by: `#[native_module(\"my-app/native\")] fn native(registry: &mut Registry) {{ registry.add::<MyComponent>(); }}` (`use nsh_core::prelude::*`)"
     )]
     pub trait NoNativeModule {}
 

@@ -67,7 +67,7 @@ fn native(registry: &mut Registry) {
     #[cfg(feature = "photos")]
     {
         registry.module::<photos::Photos>();
-        registry.register::<photos::PhotosPicker>();
+        registry.add::<photos::PhotosPicker>();
     }
     #[cfg(feature = "push")]
     {

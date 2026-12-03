@@ -31,7 +31,7 @@ TSX edits are hot updates; Rust edits rebuild and restart the app. The first bui
 A function or a member runs the way its Rust signature says: one that is not `async` runs inside the TSX call and
 returns its value (`Format.times(2)`, `counter.count`); an `async fn` returns a Promise and runs as a task with NSH's
 services; a module function taking `cx: &mut ModuleCx` reaches the platform in order with the UI and returns a Promise.
-Register more in `__EXT__/src/lib.rs` with `registry.register::<…>()` (components), `registry.module::<…>()` and
+Register more in `__EXT__/src/lib.rs` with `registry.add::<…>()` (components), `registry.module::<…>()` and
 `registry.class::<…>()`.
 
 The `nsh` commands build the app's hosts with the nshm linked in, from the NSH crates its `Cargo.toml` depends on: crates.io's at the version of the

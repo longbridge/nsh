@@ -65,7 +65,7 @@ the examples below come from it, and the crate code is the same in both.
 #[native_module("rust-exports/native")]
 fn native(registry: &mut Registry) {
     registry
-        .register::<Gauge>()
+        .add::<Gauge>()
         .module::<Ledger>()
         .class::<Account>();
 }
@@ -159,7 +159,7 @@ and passes `value={spent()}`; Rust only asks for a change, through `onChange`.
 
 | Export | Use for | Registered with | TSX |
 | --- | --- | --- | --- |
-| Component, `#[component]` | Something drawn, with props and events | `.register::<T>()` | `<Gauge … />` |
+| Component, `#[component]` | Something drawn, with props and events | `.add::<T>()` | `<Gauge … />` |
 | Module, `#[module]` | Stateless functions, and calls to the platform | `.module::<T>()` | `Ledger.format(..)` |
 | Class, `#[class]` | State with a lifetime TSX holds: many instances, disposal | `.class::<T>()` | `new Account(..)` |
 

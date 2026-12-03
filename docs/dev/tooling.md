@@ -970,7 +970,7 @@ use nsh_core::prelude::*;
 #[native_module("rust-exports/native")]
 fn native(registry: &mut Registry) {
     registry
-        .register::<Gauge>()
+        .add::<Gauge>()
         .module::<Ledger>()
         .class::<Account>();
 }

@@ -1081,7 +1081,7 @@ mod rust_keys {
     /// The set the app imports `Shortcut` from.
     pub(super) fn registry() -> Registry {
         let mut registry = Registry::ui_set("test/keys");
-        registry.register::<Shortcut>();
+        registry.add::<Shortcut>();
         registry
     }
 

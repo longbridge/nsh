@@ -54,7 +54,7 @@ use nsh_core::prelude::*;
 /// TSX 通过 `app/native` 可以使用的组件。
 #[native_module("app/native")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>();
+    registry.add::<App>();
 }
 
 #[component]
@@ -239,7 +239,7 @@ core 已删除 `nsh_core::element::open_auth_session` 和 `close_auth_session`�
 
 ## 用 TSX 扩展 Rust 应用
 
-crate 的 `#[native_module("app/native")]` 函数声明 TSX 可以导入的内容：组件（`registry.register::<Chart>()`）、函数模块
+crate 的 `#[native_module("app/native")]` 函数声明 TSX 可以导入的内容：组件（`registry.add::<Chart>()`）、函数模块
 （`registry.module::<Portfolio>()`，在单元结构体及其 `impl` 上标注 `#[module]`）、类（`registry.class::<Ledger>()`，在结构体及其 `impl` 上标注
 `#[class]`）和资源；这个属性还会在 crate 根部生成 `pub fn registry()`，给测试和其他 Rust 代码使用同一个集合
 （`my_app_native::registry()`，与 `nsh_base::registry()` 并列）。在 `#[module]` 或 `#[class]` 的 `impl` 中，`pub fn`（包括 `pub(crate)`）会被导出；没有可见性修饰的函数是

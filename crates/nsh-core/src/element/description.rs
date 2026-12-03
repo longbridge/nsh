@@ -31,7 +31,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// module exports) see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
-    /// A Rust component (`registry.register::<C>()`), with the functions of
+    /// A Rust component (`registry.add::<C>()`), with the functions of
     /// a module of the same name if the set has one.
     Component,
     /// A module object (`registry.module::<M>()`).
@@ -438,7 +438,7 @@ mod tests {
 
     fn set() -> Registry {
         let mut r = Registry::ui_set("test/description");
-        r.register::<Badge>();
+        r.add::<Badge>();
         r.reexport(&["safeArea"], &["Insets"]);
         r.native_values(&["Stack"]);
         r
@@ -475,7 +475,7 @@ mod tests {
         assert!(set.undocumented.is_empty());
         // What TS sees without a doc comment, which `nsh` warns of.
         let mut plain = Registry::ui_set("test/plain");
-        plain.register::<Plain>();
+        plain.add::<Plain>();
         assert_eq!(SetDescription::of(&plain).unwrap().undocumented, ["Plain"]);
         // A registry of no set has no description.
         assert!(SetDescription::of(&Registry::new()).is_none());

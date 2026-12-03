@@ -74,7 +74,7 @@ use nsh_core::prelude::*;
 /// The app's UI set; what a TSX entry could import, and `registry()` for tests.
 #[native_module("my-app/native")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>();
+    registry.add::<App>();
 }
 
 #[component]

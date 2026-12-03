@@ -16,19 +16,19 @@ pub(crate) const SPECIFIER: &str = "test/ui";
 pub(crate) fn registry() -> Registry {
     let mut registry = Registry::ui_set(SPECIFIER);
     registry
-        .register::<Button>()
-        .register::<Card>()
-        .register::<Disclosure>()
-        .register::<Field>()
-        .register::<Group>()
-        .register::<ListView>()
-        .register::<Pick>()
-        .register::<Stepper>()
-        .register::<TextField>()
-        .register::<Sheet>()
-        .register::<Shortcut>()
-        .register::<WindowArea>()
-        .register::<HidesTitleBar>();
+        .add::<Button>()
+        .add::<Card>()
+        .add::<Disclosure>()
+        .add::<Field>()
+        .add::<Group>()
+        .add::<ListView>()
+        .add::<Pick>()
+        .add::<Stepper>()
+        .add::<TextField>()
+        .add::<Sheet>()
+        .add::<Shortcut>()
+        .add::<WindowArea>()
+        .add::<HidesTitleBar>();
     registry
 }
 

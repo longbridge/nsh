@@ -93,7 +93,7 @@ use nsh_core::{element::desktop::window as app_window, prelude::*};
 /// What a TSX entry may import from the crate.
 #[native_module("my-app/native")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>().assets(assets!());
+    registry.add::<App>().assets(assets!());
 }
 
 #[component]
