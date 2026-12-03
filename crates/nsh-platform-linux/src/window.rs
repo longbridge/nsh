@@ -1812,7 +1812,13 @@ fn state_of(
     let mut state = WindowState::new(bounds, WindowPlacement::new(mode, normal.unwrap_or(bounds)));
     state.mode = mode;
     state.minimized = minimized;
-    state.visible = window.is_visible() && !minimized;
+    // A suspended toplevel (on another workspace or fully covered on
+    // Wayland) is not visible either, though it is not minimized.
+    let suspended = gdk_surface
+        .as_ref()
+        .and_then(|s| s.downcast_ref::<gdk::Toplevel>().map(|t| t.state()))
+        .is_some_and(|s| s.contains(gdk::ToplevelState::SUSPENDED));
+    state.visible = window.is_visible() && !minimized && !suspended;
     state.focused = is_focused(window);
     state.content_bounds = content_bounds;
     state.display = gdk_surface
