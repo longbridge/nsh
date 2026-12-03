@@ -99,8 +99,8 @@ fn native(registry: &mut nsh_core::element::Registry) {
     use ui::*;
     registry.native_values(&["First"]);
     registry
-        .register::<Badge>()
+        .view::<Badge>()
         .native_values(&["Second"])
-        .register::<ui::Chip>();
+        .view::<ui::Chip>();
     registry.setup(|| {});
 }

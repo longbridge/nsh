@@ -701,17 +701,17 @@ crate they depend on by path, rebuilds the app and restarts it.
 
 On the web, a TSX app links only the components of a Rust set that its code imports, so an app that uses one
 component of a large library does not ship the whole library. Nothing changes in how the set is written: each
-statement of the `#[native_module]` function that registers through the registry's own methods (`register`, `module`,
+statement of the `#[native_module]` function that registers through the registry's own methods (`view`, `module`,
 `setup`, …) gives each component it registers code of its own.
 
 ```rust
 #[native_module("acme/ui")]
 fn native(registry: &mut Registry) {
     registry.tokens_from(read_tokens); // kept whenever the app imports `acme/ui`
-    registry.register::<Button>(); // kept when the app imports `Button`
+    registry.view::<Button>(); // kept when the app imports `Button`
     registry
-        .register::<DatePicker>() // each component on its own
-        .register::<DateRangePicker>()
+        .view::<DatePicker>() // each component on its own
+        .view::<DateRangePicker>()
         .module::<Dates>(); // kept whenever the app imports `acme/ui`
 }
 ```

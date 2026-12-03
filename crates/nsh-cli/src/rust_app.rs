@@ -5068,7 +5068,7 @@ fn check_specifiers(
         for (gate, what) in named {
             if let Some((_, other)) = gates.iter().find(|(g, _)| *g == gate) {
                 bail!(
-                    "{other} and {what} have the same name in the web runtime, `{gate}`: give the set another specifier, or register the component by another name (a part is named after the type as its `register` call writes it, so a `use … as` alias renames it)"
+                    "{other} and {what} have the same name in the web runtime, `{gate}`: give the set another specifier, or register the component by another name (a part is named after the type as its `view` call writes it, so a `use … as` alias renames it)"
                 );
             }
             gates.push((gate, what));

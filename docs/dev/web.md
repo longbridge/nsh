@@ -294,7 +294,7 @@ there.
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
 methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
-after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
+after the component's type as the `view` call writes it, so a `use … as` alias changes the gate's name. The macro
 leaves a function whole when splitting it could change what it does; `registry()` always runs the function as
 written, and a hidden entry makes the set from its parts. Each part is registered with `Registry::part`
 (`pub(crate)`, reached through `__private`), which records what it adds. The describe program makes each set both

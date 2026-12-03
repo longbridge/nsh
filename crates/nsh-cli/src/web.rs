@@ -962,13 +962,13 @@ impl GatePlan {
                 (
                     format!("all {components}"),
                     "is kept whole",
-                    "To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
+                    "To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.view::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
                 )
             } else {
                 (
                     components.to_string(),
                     "registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`)",
-                    "To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
+                    "To link only the components the app imports, register each in a statement of its own (`registry.view::<Button>();`)",
                 )
             };
             if *foreign {
@@ -2941,10 +2941,10 @@ mod tests {
             RAN.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         __private::native_module_part(&mut ui, "Accordion", |r| {
-            r.register::<nsh_base::Accordion>();
+            r.view::<nsh_base::Accordion>();
         });
         __private::native_module_part(&mut ui, "AccordionItem", |r| {
-            r.register::<nsh_base::AccordionItem>();
+            r.view::<nsh_base::AccordionItem>();
         });
         let sets = app_sets_of_registries(&[ui]);
         let gates = linked_gates_of(Some(&uses(&[("app/ui", Some(&["Accordion"]))])), &sets);
@@ -2965,20 +2965,20 @@ mod tests {
         use nsh_core::element::{__private, Registry};
         let mut whole = Registry::ui_set("app/whole");
         whole
-            .register::<Accordion>()
-            .register::<AccordionItem>()
-            .register::<AccordionPanel>();
+            .view::<Accordion>()
+            .view::<AccordionItem>()
+            .view::<AccordionPanel>();
         let mut split = Registry::ui_set("app/split");
         __private::native_module_parts(&mut split);
         __private::native_module_rest(&mut split, |r| {
-            r.register::<AccordionItem>();
+            r.view::<AccordionItem>();
         });
         __private::native_module_part(&mut split, "Accordion", |r| {
-            r.register::<Accordion>();
+            r.view::<Accordion>();
         });
         let one = |specifier: &'static str| {
             let mut set = Registry::ui_set(specifier);
-            set.register::<Accordion>().register::<AccordionItem>();
+            set.view::<Accordion>().view::<AccordionItem>();
             set
         };
         let mut sets =
@@ -3006,8 +3006,8 @@ mod tests {
             [
                 "the UI set \"app/changed\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function is kept whole: made of parts, it would register something else (it reads the set while registering, through a helper function or a macro of the crate). To link only the components the app imports, register them in statements of their own, with no code that reads the set before they are all registered",
                 "the library of the UI set \"app/library\" links all 2 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function is kept whole: made of parts, it would register something else (it reads the set while registering, through a helper function or a macro of the crate). Only the library can change that: report it to its authors",
-                "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
-                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
+                "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.view::<Button>();`)",
+                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.view::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s, which uses the registry only through them or by passing it to a function",
             ]
         );
         for imports in [

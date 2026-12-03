@@ -72,9 +72,9 @@ fn the_set_registers_everything_its_function_does() {
     let mut written = Registry::ui_set("macros-test/ui");
     written
         .native_values(&["First"])
-        .register::<Badge>()
+        .view::<Badge>()
         .native_values(&["Second"])
-        .register::<Chip>()
+        .view::<Chip>()
         .setup(|| {});
     let set = crate::registry();
     assert_eq!(set.native_value_names(), ["First", "Second"]);
@@ -125,7 +125,7 @@ mod side_effect {
         "macros-test/side-effect",
         fn native(registry: &mut Registry) {
             INIT.fetch_add(1, SeqCst);
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     );
 }
@@ -161,9 +161,9 @@ mod in_block {
         "macros-test/in-block",
         fn native(registry: &mut Registry) {
             {
-                registry.register::<Chip>();
+                registry.view::<Chip>();
             }
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     );
 }
@@ -199,11 +199,11 @@ mod early_return {
     set!(
         "macros-test/early-return",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             if SKIP.load(SeqCst) {
                 return;
             }
-            registry.register::<Chip>();
+            registry.view::<Chip>();
         }
     );
 }
@@ -216,11 +216,11 @@ mod rebinding {
     set!(
         "macros-test/rebinding",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             let main = registry;
             let mut sub = Registry::ui_set("macros-test/rebinding/sub");
             let registry = &mut sub;
-            registry.register::<Chip>();
+            registry.view::<Chip>();
             main.submodule(sub);
         }
     );
@@ -239,7 +239,7 @@ mod local_items {
             struct Marker;
             let _ = Marker;
             registry.native_values(NAMES);
-            registry.register::<Local>();
+            registry.view::<Local>();
         }
     );
 }
@@ -252,7 +252,7 @@ mod reads {
     set!(
         "macros-test/reads",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             if registry.specs().is_empty() {
                 registry.native_values(&["Empty"]);
             }
@@ -267,14 +267,14 @@ mod unknown_macro {
 
     macro_rules! register {
         ($registry:ident, $component:ty) => {
-            $registry.register::<$component>();
+            $registry.view::<$component>();
         };
     }
 
     set!(
         "macros-test/unknown-macro",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             register!(registry, Chip);
         }
     );
@@ -288,7 +288,7 @@ mod format_capture {
     set!(
         "macros-test/format-capture",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             let _ = format!("{registry:?}");
         }
     );
@@ -302,7 +302,7 @@ mod log_capture {
     set!(
         "macros-test/log-capture",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             log::warn!("set {registry:?}");
         }
     );
@@ -316,7 +316,7 @@ mod assert_capture {
     set!(
         "macros-test/assert-capture",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             assert!(format!("{registry:?}").contains("Badge"), "Badge missing");
         }
     );
@@ -330,7 +330,7 @@ mod alias_read {
     set!(
         "macros-test/alias-read",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             let r = &*registry;
             let _ = r.specs().len();
         }
@@ -345,7 +345,7 @@ mod ufcs_read {
     set!(
         "macros-test/ufcs-read",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             let _ = Registry::specs(registry).len();
         }
     );
@@ -360,7 +360,7 @@ mod closure_read {
         "macros-test/closure-read",
         fn native(registry: &mut Registry) {
             let count = |r: &Registry| r.specs().len();
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             if count(registry) == 0 {
                 registry.native_values(&["Empty"]);
             }
@@ -376,7 +376,7 @@ mod clone_from {
     set!(
         "macros-test/clone-from",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             Clone::clone_from(registry, &Registry::ui_set("macros-test/clone-from"));
         }
     );
@@ -404,7 +404,7 @@ mod block_macro_rules {
                     warn!();
                 }
             }
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     );
 }
@@ -478,14 +478,14 @@ mod helper_cond {
     /// Registers `Chip` when the set has no component yet.
     fn fallback(registry: &mut Registry) {
         if registry.specs().is_empty() {
-            registry.register::<Chip>();
+            registry.view::<Chip>();
         }
     }
 
     set!(
         "macros-test/helper-cond",
         fn native(registry: &mut Registry) {
-            registry.register::<Badge>();
+            registry.view::<Badge>();
             fallback(registry);
         }
     );
@@ -513,7 +513,7 @@ mod own_info {
             if SKIP.load(SeqCst) {
                 info!();
             }
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     );
 }
@@ -566,8 +566,8 @@ mod lints {
         #[allow(deprecated)]
         #[nsh_core::element::native_module("macros-test/lints-before")]
         fn native(registry: &mut Registry) {
-            registry.register::<OldBadge>();
-            registry.register::<Chip>();
+            registry.view::<OldBadge>();
+            registry.view::<Chip>();
         }
     }
 
@@ -577,7 +577,7 @@ mod lints {
         #[nsh_core::element::native_module("macros-test/lints-after")]
         #[allow(deprecated)]
         fn native(registry: &mut Registry) {
-            registry.register::<OldBadge>().register::<Chip>();
+            registry.view::<OldBadge>().view::<Chip>();
         }
     }
 
@@ -590,7 +590,7 @@ mod lints {
         fn native(registry: &mut Registry) {
             let mut values: &[&str] = &["Values"];
             registry.native_values(values);
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     }
 }
@@ -627,16 +627,16 @@ mod twice {
 
     use crate::ui::*;
 
-    /// The line of the second `register` below.
+    /// The line of the second `view` below.
     pub(super) const LINE: u32 = line!() + 8;
 
     set!(
         "macros-test/twice",
         fn native(registry: &mut Registry) {
             {
-                registry.register::<Badge>();
+                registry.view::<Badge>();
             }
-            registry.register::<Badge>();
+            registry.view::<Badge>();
         }
     );
 }
@@ -685,11 +685,11 @@ mod names {
         "macros-test/names",
         fn native(registry: &mut Registry) {
             registry
-                .register::<crate::ui::Badge>()
-                .register::<alias::Badge>()
-                .register::<r#type>()
-                .register::<Pünktchen>()
-                .register::<Of<crate::ui::Pin>>();
+                .view::<crate::ui::Badge>()
+                .view::<alias::Badge>()
+                .view::<r#type>()
+                .view::<Pünktchen>()
+                .view::<Of<crate::ui::Pin>>();
         }
     );
 }

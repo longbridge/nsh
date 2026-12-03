@@ -1654,8 +1654,8 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 ///
 /// A TSX app's web runtime links only the components the app imports: each
 /// statement of the function that registers through the registry's own
-/// methods (`registry.register::<Button>();`,
-/// `registry.register::<A>().module::<M>();`) gives each component it
+/// methods (`registry.view::<Button>();`,
+/// `registry.view::<A>().module::<M>();`) gives each component it
 /// registers code of its own, and the rest of the function (tokens,
 /// setups, files, modules, other code) is kept whenever the app imports the
 /// set. A component registered another way (in a loop, a helper function,

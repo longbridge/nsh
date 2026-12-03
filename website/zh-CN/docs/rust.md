@@ -631,16 +631,16 @@ crate，都会重新构建并重启应用。
 ## 只链接应用导入的组件
 
 在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：
-`#[native_module]` 函数中通过注册表自身方法（`register`、`module`、`setup` 等）注册的语句，会让其中每个组件拥有独立的代码。
+`#[native_module]` 函数中通过注册表自身方法（`view`、`module`、`setup` 等）注册的语句，会让其中每个组件拥有独立的代码。
 
 ```rust
 #[native_module("acme/ui")]
 fn native(registry: &mut Registry) {
     registry.tokens_from(read_tokens); // 只要应用导入 `acme/ui` 就保留
-    registry.register::<Button>(); // 应用导入 `Button` 时保留
+    registry.view::<Button>(); // 应用导入 `Button` 时保留
     registry
-        .register::<DatePicker>() // 每个组件各自独立
-        .register::<DateRangePicker>()
+        .view::<DatePicker>() // 每个组件各自独立
+        .view::<DateRangePicker>()
         .module::<Dates>(); // 只要应用导入 `acme/ui` 就保留
 }
 ```

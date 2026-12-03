@@ -89,8 +89,8 @@ fn check_signature(sig: &syn::Signature) -> syn::Result<()> {
 
 /// The set of one function: `registry()` runs it as written. Each
 /// statement of its body that registers on its parameter through a chain
-/// of the registry's own methods (`registry.register::<Button>();`,
-/// `registry.register::<A>().module::<M>();`) gives each component it
+/// of the registry's own methods (`registry.view::<Button>();`,
+/// `registry.view::<A>().module::<M>();`) gives each component it
 /// registers a hidden part of its own, and the rest of the body (the
 /// chains' other calls among it, in order) one more part, `__set`, which
 /// any import of the set keeps: nsh's generated web runtime for a TSX app
@@ -178,16 +178,16 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
         names.push(name.clone());
         let wrapper = syn::Ident::new_raw(&name, span);
         let inner = syn::Ident::new(&format!("__nsh_native_part_{name}"), span);
-        // At the call as written: a panic of `register` (a component
+        // At the call as written: a panic of `view` (a component
         // registered twice) names the user's line.
-        let register = quote_spanned!(*at=> #param.register::<#ty>(););
+        let view = quote_spanned!(*at=> #param.view::<#ty>(););
         fns.push(quote! {
             #[doc(hidden)]
             #(#lints)*
             #[allow(#unused_imports non_snake_case, reason = "made by `#[native_module]`")]
             fn #inner(#param: &mut #ui::Registry) {
                 #(#uses)*
-                #register
+                #view
             }
         });
         wrappers.push(quote! {
@@ -274,7 +274,7 @@ fn lint_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
 
 /// A body [`split_body`] splits: its parameter, its `use`s (each part
 /// repeats them), its statements left for `__set` and the components it
-/// registers directly, in order, each with the span of its `register`.
+/// registers directly, in order, each with the span of its `view`.
 struct Split {
     param: syn::Ident,
     uses: Vec<syn::Stmt>,
@@ -288,7 +288,7 @@ struct Split {
 /// calls no other method on the parameter ([`Check`]). Keep in sync
 /// with `Registry`.
 const CHAIN: &[&str] = &[
-    "register",
+    "view",
     "module",
     "class",
     "reexport",
@@ -419,7 +419,7 @@ fn split_body(item: &ItemFn) -> Option<Split> {
 
 /// A call of a chain on the parameter ([`chain`]).
 enum Link {
-    /// `.register::<C>()`: a part of its own, and where `register` is.
+    /// `.view::<C>()`: a part of its own, and where `view` is.
     Component(syn::Type, Span),
     /// Any other, on the parameter: `registry.module::<M>();`, for `__set`.
     Call(syn::Stmt),
@@ -427,7 +427,7 @@ enum Link {
 
 /// The calls of `stmt`, in order, when it is a chain of the registry's
 /// own methods ([`CHAIN`]) on `param` that registers a component:
-/// `param.register::<A>().module::<M>().register::<B>();`, without
+/// `param.view::<A>().module::<M>().view::<B>();`, without
 /// attributes.
 fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
     let syn::Stmt::Expr(expr, Some(semi)) = stmt else {
@@ -440,7 +440,7 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
             syn::Expr::MethodCall(call)
                 if call.attrs.is_empty() && CHAIN.iter().any(|m| call.method == m) =>
             {
-                if call.method == "register" {
+                if call.method == "view" {
                     let turbofish = call.turbofish.as_ref()?;
                     let mut args = turbofish.args.iter();
                     let (Some(syn::GenericArgument::Type(ty)), None) = (args.next(), args.next())
@@ -863,8 +863,8 @@ mod tests {
             split(parse_quote!(
                 fn native(registry: &mut Registry) {
                     use crate::ui::*;
-                    registry.register::<Button>().register::<ui::DatePicker>();
-                    registry.register::<Badge>();
+                    registry.view::<Button>().view::<ui::DatePicker>();
+                    registry.view::<Badge>();
                 }
             )),
             Some((
@@ -876,9 +876,9 @@ mod tests {
         let item: syn::ItemFn = parse_quote!(
             fn native(r: &mut Registry) {
                 r.tokens_from(TOKENS)
-                    .register::<Button>()
+                    .view::<Button>()
                     .module::<Labels>()
-                    .register::<Chart>()
+                    .view::<Chart>()
                     .gpu_renderer("scene", Scene::new);
                 r.setup(|| ());
             }
@@ -900,13 +900,13 @@ mod tests {
         assert_eq!(
             split(parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<Button>();
+                    r.view::<Button>();
                     #[cfg(feature = "maps")]
-                    r.register::<Map>();
+                    r.view::<Map>();
                     for f in ALL {
                         f(r);
                     }
-                    other.register::<Badge>();
+                    other.view::<Badge>();
                     log::info!("registered");
                 }
             )),
@@ -931,135 +931,135 @@ mod tests {
                     if SKIP {
                         return;
                     }
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
                     let Some(x) = X else { return };
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
                     let r = &mut *OTHER;
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
             parse_quote!(
                 fn native(mut r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
                     type Local = A;
-                    r.register::<Local>();
+                    r.view::<Local>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     my_macro!();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     log::info!("{:?}", r);
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     let n = r.specs().len();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>().custom(|| ());
+                    r.view::<A>().custom(|| ());
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     *r = Registry::ui_set("x");
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     std::mem::swap(r, &mut other);
                 }
             ),
             // A format string's implicit arguments.
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     log(format!("{r:?}"));
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     log::warn!("set {r}");
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     assert!(format!("{r:#?}").contains("A"));
                 }
             ),
             // An alias, a type's or trait's method, a closure.
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     let alias = &*r;
                     log(alias.specs().len());
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    let alias = r.register::<A>();
-                    alias.register::<B>();
+                    let alias = r.view::<A>();
+                    alias.view::<B>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     let n = Registry::specs(r).len();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     Clone::clone_from(r, &other);
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     <Registry as Clone>::clone_from(r, &other);
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
                     let count = |r: &Registry| r.specs().len();
-                    r.register::<A>();
+                    r.view::<A>();
                     log(count(r));
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
-                    let mut later = || r.register::<B>();
+                    r.view::<A>();
+                    let mut later = || r.view::<B>();
                     later();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
-                    r.register::<A>();
+                    r.view::<A>();
                     other.clone_from(r);
                 }
             ),
@@ -1075,13 +1075,13 @@ mod tests {
                         }
                         warn!();
                     }
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
             parse_quote!(
                 fn native(r: &mut Registry) {
                     common::info!();
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             ),
         ];
@@ -1104,7 +1104,7 @@ mod tests {
                             break;
                         }
                     }
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             )),
             Some((vec!["A".into()], true))
@@ -1115,10 +1115,10 @@ mod tests {
             split(parse_quote!(
                 fn native(r: &mut Registry) {
                     helpers::register(r);
-                    helpers::more(&mut *r, r.register::<B>());
+                    helpers::more(&mut *r, r.view::<B>());
                     log::info!("{rest} {r_2:?} {rr}", rest = 1);
                     std::println!("done");
-                    r.register::<A>();
+                    r.view::<A>();
                 }
             )),
             Some((vec!["A".into()], true))

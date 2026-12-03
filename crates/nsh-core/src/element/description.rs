@@ -877,7 +877,7 @@ mod tests {
     #[test]
     fn the_parts_of_a_set_are_described_by_what_they_register() {
         fn badges(r: &mut Registry) {
-            r.register::<Badge>();
+            r.view::<Badge>();
         }
         fn values(r: &mut Registry) {
             r.native_values(&["Stack"]);
@@ -888,7 +888,7 @@ mod tests {
         }
         fn charts(r: &mut Registry) {
             let mut charts = Registry::ui_set("test/parts/charts");
-            charts.register::<Plain>();
+            charts.view::<Plain>();
             r.submodule(charts);
         }
         let mut parted = Registry::ui_set("test/parts");
@@ -932,13 +932,13 @@ mod tests {
 
     /// `badges`, the set `describe_split`'s test splits.
     fn badges(r: &mut Registry) {
-        r.register::<Badge>();
+        r.view::<Badge>();
     }
 
     /// The set of `describe_split`'s test as its function makes it.
     fn whole() -> Registry {
         let mut set = Registry::ui_set("test/split");
-        set.native_values(&["Stack"]).register::<Badge>();
+        set.native_values(&["Stack"]).view::<Badge>();
         set
     }
 
@@ -1035,7 +1035,7 @@ mod tests {
             let mut set = Registry::ui_set("test/parts");
             crate::element::__private::native_module_parts(&mut set);
             if !after {
-                set.register::<Plain>();
+                set.view::<Plain>();
             }
             set.part("badges", badges);
             if after {
