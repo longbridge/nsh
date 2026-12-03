@@ -1448,6 +1448,15 @@ fn draw_children(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
         for child in children {
             let place = {
                 let s = child.state();
+                // An overlay shown beyond its root view is its popup
+                // window's to draw, not its window's ([`crate::popup`]):
+                // where the window drew it before is drawn again without it
+                // (`Damage::view`), and nothing of it is recorded there now.
+                if s.props.beyond_root && cx.records {
+                    drop(s);
+                    child.forget_painted();
+                    continue;
+                }
                 view.state().child_place(s.frame, s.shift)
             };
             draw_view(cx, child, world, place);
@@ -2072,6 +2081,10 @@ fn device_lost(surface: &Rc<Surface>) {
         c.device_lost();
     }
     gfx::lost();
+    // The popups of overlays shown beyond their windows showed frames of the lost device: drawn
+    // again with the frame `invalidate` asks for (their swap chains are
+    // stale now, made anew).
+    crate::popup::device_lost(surface);
     surface.invalidate();
 }
 
@@ -2248,6 +2261,161 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         }
     }
     false
+}
+
+/// The popup window of an overlay shown beyond its window, as its frame
+/// draws it ([`crate::popup`]).
+pub(crate) struct PopupFrame<'a> {
+    /// The overlay's view, in its window's tree.
+    pub(crate) view: &'a NshView,
+    /// Its popup window.
+    pub(crate) hwnd: windows::Win32::Foundation::HWND,
+    /// The window's composition, its swap chain at the bottom: see-through
+    /// where the overlay draws nothing.
+    pub(crate) base: &'a Composition,
+    /// Its swap chain, and the scale of the chain's target.
+    pub(crate) swap: &'a mut Option<gfx::SwapChain>,
+    pub(crate) target_scale: &'a std::cell::Cell<f32>,
+    /// The window's size in pixels, and its pixels per point.
+    pub(crate) size: (u32, u32),
+    pub(crate) scale: f32,
+    /// Where the view's frame starts in the window, in points from its top
+    /// left: the room left for what it draws outside its frame.
+    pub(crate) inset: (f32, f32),
+}
+
+/// What became of a popup's frame ([`popup_frame`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PopupDrawn {
+    /// Drawn and presented.
+    Shown,
+    /// The swap chain has no room yet: it asks for `WM_NSH_PAINT` once it
+    /// has, as the main window's ([`frame`]).
+    Deferred,
+    /// Nothing was presented (no device, a lost one, a failed call): the
+    /// next frame tries again.
+    Failed,
+}
+
+/// Draws an overlay shown beyond its window whole into its popup window,
+/// then presents it.
+/// Its views keep what their window's pass recorded of them (this pass
+/// records nothing): their window leaves them out.
+pub(crate) fn popup_frame(surface: &Rc<Surface>, frame: PopupFrame<'_>) -> PopupDrawn {
+    let PopupFrame {
+        view,
+        hwnd,
+        base,
+        swap,
+        target_scale,
+        size,
+        scale,
+        inset,
+    } = frame;
+    let Ok(gfx) = gfx::get() else {
+        return PopupDrawn::Failed;
+    };
+    if swap.as_ref().is_some_and(|s| s.stale()) {
+        *swap = None;
+    }
+    if swap.is_none() {
+        match gfx::SwapChain::new(&gfx, hwnd, size, Some(base)) {
+            Ok(s) => *swap = Some(s),
+            Err(err) => {
+                log::error!("cannot create an overlay window's swap chain: {err}");
+                return PopupDrawn::Failed;
+            }
+        }
+    }
+    let Some(chain) = swap.as_mut() else {
+        return PopupDrawn::Failed;
+    };
+    if !chain.ready() {
+        return PopupDrawn::Deferred;
+    }
+    if let Err(err) = chain.resize(&gfx, size) {
+        log::error!("cannot resize an overlay window's swap chain: {err}");
+        *swap = None;
+        return PopupDrawn::Failed;
+    }
+    if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
+        chain.drop_target();
+    }
+    let target = match chain.target(&gfx, scale) {
+        Ok(t) => t,
+        Err(err) => {
+            log::error!("cannot get an overlay window's back buffer: {err}");
+            return PopupDrawn::Failed;
+        }
+    };
+    match draw_popup(surface, &gfx, &target, hwnd, view, (scale, size), inset) {
+        Ok(()) => match chain.present(None) {
+            Ok(()) => PopupDrawn::Shown,
+            Err(err) => {
+                log::warn!("present failed: {err}");
+                *swap = None;
+                device_lost(surface);
+                PopupDrawn::Failed
+            }
+        },
+        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+            *swap = None;
+            device_lost(surface);
+            PopupDrawn::Failed
+        }
+        Err(err) => {
+            log::error!("drawing an overlay's window failed: {err}");
+            PopupDrawn::Failed
+        }
+    }
+}
+
+/// Draws `view` and its subtree into `target`, cleared to transparent, with
+/// its frame's top left at `inset` (points).
+fn draw_popup(
+    surface: &Rc<Surface>,
+    gfx: &Gfx,
+    target: &ID2D1Bitmap1,
+    hwnd: windows::Win32::Foundation::HWND,
+    view: &NshView,
+    (scale, size): (f32, (u32, u32)),
+    inset: (f32, f32),
+) -> windows::core::Result<()> {
+    let _frame = crate::decor::begin_frame();
+    let dc = &gfx.dc;
+    // SAFETY: COM calls on the live context and target; `EndDraw` always
+    // follows `BeginDraw`.
+    unsafe {
+        dc.SetTarget(target);
+        dc.SetDpi(96.0 * scale, 96.0 * scale);
+        dc.SetTextRenderingParams(crate::text::rendering_params(hwnd).as_ref());
+        dc.BeginDraw();
+        dc.SetTransform(&Matrix3x2::identity());
+        dc.Clear(Some(&color_f(Color::TRANSPARENT)));
+    }
+    let drawn =
+        DrawCx::new(gfx, scale, crate::system::dark(surface), surface.now()).map(|mut cx| {
+            // Views outside the window are left out, as in a window's pass.
+            cx.window = Some(rect_f(
+                0.0,
+                0.0,
+                size.0 as f32 / scale,
+                size.1 as f32 / scale,
+            ));
+            draw_view(
+                &mut cx,
+                view,
+                Mat4::new(),
+                Mat4::new().translate(inset.0, inset.1),
+            );
+        });
+    // SAFETY: closes the `BeginDraw` above; the target is unset so that the
+    // swap chain can be resized later.
+    let ended = unsafe { dc.EndDraw(None, None) };
+    crate::shader::signal_drawn(gfx);
+    // SAFETY: as above.
+    unsafe { dc.SetTarget(None) };
+    drawn.and(ended)
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the

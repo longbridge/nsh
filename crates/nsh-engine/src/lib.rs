@@ -1628,8 +1628,22 @@ enum Message {
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
     OverlayArea(Option<nsh_core::Bounds<Points>>),
+    /// The same for root view `id` ([`EngineControl::set_root_overlay_area`]).
+    RootOverlayArea(NodeId, Option<nsh_core::Bounds<Points>>),
+    /// Root view `id`'s platform places its overlays itself
+    /// ([`EngineControl::set_root_overlay_room`]).
+    RootOverlayRoom(NodeId, Option<Size<Points>>),
+    /// Where the platform placed an overlay ([`EngineControl::set_overlay_placed`]).
+    OverlayPlaced(
+        NodeId,
+        nsh_core::Point<Points>,
+        nsh_core::overlay::Placement,
+        Size<Points>,
+    ),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
+    /// A press beyond root view `id` ([`EngineControl::press_beyond_root_of`]).
+    PressBeyondRootOf(NodeId, nsh_core::Point<Points>),
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
@@ -1853,12 +1867,58 @@ impl EngineControl {
         let _ = self.tx.send(Message::OverlayArea(area));
     }
 
+    /// Where root view `id`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond it (a desktop's
+    /// popup windows: the work area of the window's display); `None` keeps
+    /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayArea(id, area));
+    }
+
+    /// Root view `id`'s platform shows its anchored overlays beyond it
+    /// and places them itself, laid out in `room` (a Wayland compositor:
+    /// the display's size); `None` keeps them to the root view
+    /// ([`nsh_core::Core::set_root_overlay_room`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_room(&self, id: NodeId, room: Option<Size<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayRoom(id, room));
+    }
+
+    /// Where the platform placed overlay `id` of a root view it places
+    /// overlays for: its origin in the root view's coordinates, the side
+    /// of its anchor it went on and the size it shows it at, less than the
+    /// overlay's where the screen had no room for all of it
+    /// ([`nsh_core::Core::set_overlay_placed`]).
+    #[doc(hidden)]
+    pub fn set_overlay_placed(
+        &self,
+        id: NodeId,
+        origin: nsh_core::Point<Points>,
+        placement: nsh_core::overlay::Placement,
+        size: Size<Points>,
+    ) {
+        let _ = self
+            .tx
+            .send(Message::OverlayPlaced(id, origin, placement, size));
+    }
+
     /// A press at `page` (in the root view's coordinates) beyond the root
     /// view, where the platform shows its anchored overlays too (the web
     /// page around the player): the overlays watching presses hear
     /// `onPressOutside` ([`nsh_core::Core::presses_beyond_root`]).
     pub fn press_beyond_root(&self, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRoot(page));
+    }
+
+    /// A press at `page` (in root view `id`'s coordinates) beyond that root
+    /// view, where the platform shows its anchored overlays too (a desktop
+    /// window's frame, another app): the overlays shown in it that watch
+    /// presses hear `onPressOutside`, the app's other windows' do not
+    /// ([`nsh_core::Core::presses_beyond_root_of`]).
+    #[doc(hidden)]
+    pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
+        let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
     }
 
     /// A press at `page` (root view coordinates) that view `id`'s native
@@ -4568,12 +4628,18 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.limit_paste(id, &mut payload);
             }
             // A secondary click goes down as a press does: the overlays it
-            // is outside of hear `onPressOutside` first, then the view its
-            // `onContextMenu`, so a context menu open on the view closes
-            // before the view asks for one again where the pointer is.
+            // is outside of hear `onPressOutside`. When one of them closes
+            // on it, it is done: a click that closes an open menu opens no
+            // other one, as with the platforms' own menus.
             if let EventPayload::ContextMenu(menu) = &payload {
                 let pressed = state.core.context_menu_presses_outside(id, menu);
+                let dismiss = pressed
+                    .iter()
+                    .any(|&(overlay, _)| state.core.closes_on_press_outside(overlay));
                 press_outside(script, &mut state.core, pressed);
+                if dismiss {
+                    return true;
+                }
             }
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
@@ -4702,8 +4768,17 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
+        Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
+        Message::RootOverlayRoom(id, room) => state.core.set_root_overlay_room(id, room),
+        Message::OverlayPlaced(id, origin, placement, size) => {
+            state.core.set_overlay_placed(id, origin, placement, size)
+        }
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
+            press_outside(script, &mut state.core, pressed);
+        }
+        Message::PressBeyondRootOf(root, page) => {
+            let pressed = state.core.presses_beyond_root_of(root, page);
             press_outside(script, &mut state.core, pressed);
         }
         Message::PressOnNative(id, page) => {

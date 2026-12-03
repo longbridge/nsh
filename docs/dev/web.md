@@ -867,7 +867,9 @@ browsers' touches into what phones report:
   count stays; a plain Space counts once, and the log shows each transition's raw key, DOM code, modifiers and
   `defaultPrevented`.
 - **Focus**: the stops `ViewProps::focus_stop` decides are focusable (`tabindex=0`; `updateFocusable`): pressables
-  (role `button` unless they have one) unless `focusable={false}`, and `focusable={true}` views whether or not they take
+  (views that take presses, `onPress`; role `button` unless they have one, as a view with only `onLongPress` has
+  too) unless `focusable={false}`, but not a view that hears only its press going down or up or a long press, as on
+  the other platforms, and `focusable={true}` views whether or not they take
   presses (Return and Space press only pressables), but no `Input`'s view, pressable or `focusable` (nor is a pressable
   one a `button`): its field is its one stop, as on the desktops; never disabled or hidden ones (a focused one that
   stops being a stop is blurred), nor ones with no area (`seenByKeys`): the core lays out each view of a
@@ -901,7 +903,9 @@ browsers' touches into what phones report:
   it lays the dialog out at the size `nsh_root_size` reports): only the app's popup and backdrop show, which the
   runtime renders in it. `slide` moves the dialog up from below the root's bottom edge (a fade with reduced motion),
   `fade` fades it; `onOpen` follows the transition. A dialog the app removes leaves the same way, then reports
-  `onClose`. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
+  `onClose`. The focus leaves the views under a dialog as it comes in and goes back to what had it as it leaves, a
+  control in the dialog under it when one dialog opened another, unless a dialog still over it keeps that out of
+  reach. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
   it, when it is removed, without `onClose`, and comes back when it is inserted again (`hideHosted` /
   `showHosted`): the browser's graph deletes a removed component's views only once they are collected.
 - **Dialogs over the window** (`createPlayer`'s `dialogs: "viewport"`, `viewportDialogs`): dialogs, sheets and alerts cover
