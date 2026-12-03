@@ -3199,9 +3199,8 @@ class Player {
     runs.forEach(([x, y, text, style, start, , after, height, rtl], i) => {
       const span = spans[i];
       const name = this.styleClass(styles[style]);
-      const className = name ? `nsh-run ${name}` : "nsh-run";
+      const className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       if (span.className !== className) span.className = className;
-      span.classList.toggle("nsh-rtl", !!rtl);
       this.placeRun(span, name, cx + x, cy + y, height);
       if (span.firstChild.data !== text) span.firstChild.data = text;
       span._start = start;
@@ -3255,8 +3254,7 @@ class Player {
     runs.forEach(([x, y, text, style, start, parts, after, height, rtl], i) => {
       const span = document.createElement("span");
       const name = this.styleClass(styles[style]);
-      span.className = name ? `nsh-run ${name}` : "nsh-run";
-      span.classList.toggle("nsh-rtl", !!rtl);
+      span.className = (name ? `nsh-run ${name}` : "nsh-run") + (rtl ? " nsh-rtl" : "");
       this.placeRun(span, name, cx + x, cy + y, height);
       fillRun(span, text, parts, spans);
       // Where its characters are in the text (UTF-16, as JS strings).
