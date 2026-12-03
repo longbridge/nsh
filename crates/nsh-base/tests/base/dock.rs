@@ -1276,6 +1276,84 @@ fn a_toolbar_takes_the_room_its_tabs_leave_in_the_bar() {
     );
 }
 
+/// A narrow area with more tabs than its bar fits, ending with a fixed
+/// toolbar at the bar's end (`ml-auto`), as in #4088.
+#[component]
+fn NarrowToolbar() -> impl IntoElement {
+    let panels = ["a", "b", "c", "d", "e", "f"];
+    let mut tabs = DockLayout::tabs();
+    for p in panels {
+        tabs = tabs.panel(p);
+    }
+    view().w(px(300.0)).h(px(200.0)).child(
+        dock_area()
+            .default_layout(DockAreaLayout::new(tabs))
+            .tab_bar_class("flex-row h-9 items-center")
+            .render_tab(|tab: &DockTab| {
+                view()
+                    .test_id(&format!("tab-{}", tab.panel))
+                    .px(px(16.0))
+                    .child(text(format!("Long Tab Name {}", tab.panel)))
+            })
+            .render_toolbar(|_: &DockTab| {
+                view()
+                    .test_id("toolbar")
+                    .ml(nsh_core::prelude::auto())
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .px(px(8.0))
+                    .child(view().test_id("tools").child(text("Find")))
+                    .child(text("More"))
+            })
+            .size_full(),
+    )
+}
+
+#[test]
+fn a_toolbar_keeps_its_width_when_the_tabs_overflow() {
+    // Six long tabs do not fit a 300pt bar: the tabs scroll and the
+    // toolbar keeps its width at the bar's end, its slot not collapsing
+    // to nothing with the toolbar drawn over the last tabs (#4088).
+    let mut config = EngineConfig {
+        viewport: Size::new(px(1000.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<NarrowToolbar>())
+    };
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("Long Tab Name a").unwrap();
+    let nodes = app.screen().layout_nodes();
+    let toolbar = nodes
+        .iter()
+        .find(|n| n.test_id.as_deref() == Some("toolbar"))
+        .expect("the toolbar");
+    // The view the toolbar is rendered in: the slot the bar gives it.
+    let slot = nodes
+        .iter()
+        .find(|n| n.id == toolbar.parent)
+        .unwrap()
+        .bounds;
+    let strip = nodes
+        .iter()
+        .find(|n| n.scroll.is_some() && n.bounds.origin.y.0 < 36.0)
+        .expect("the tab strip")
+        .bounds;
+    let toolbar = toolbar.bounds;
+    assert!(
+        slot.size.width.0 >= toolbar.size.width.0 - 0.5,
+        "slot {slot:?} holds the toolbar {toolbar:?}"
+    );
+    assert!(
+        (toolbar.origin.x.0 + toolbar.size.width.0 - 300.0).abs() <= 0.5,
+        "toolbar {toolbar:?} ends the bar"
+    );
+    assert!(
+        strip.origin.x.0 + strip.size.width.0 <= toolbar.origin.x.0 + 0.5,
+        "the tabs {strip:?} end before the toolbar {toolbar:?}"
+    );
+}
+
 #[test]
 fn a_tab_bar_ends_with_the_toolbar_of_its_displayed_tab() {
     // Each group's bar ends with its displayed tab's toolbar, in the
