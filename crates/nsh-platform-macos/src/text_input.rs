@@ -3829,8 +3829,9 @@ fn attributed_text(
 
 /// A single-line field's text with its letter spacing and `color`: AppKit
 /// draws an attributed value with the attributes given, so they carry the
-/// font and color too. While the field is edited, its field editor is styled
-/// instead ([`apply_kern`]).
+/// font, color and the field's alignment and writing direction too (without
+/// a paragraph style the idle text is drawn left-aligned, #4165). While the
+/// field is edited, its field editor is styled instead ([`apply_kern`]).
 fn apply_field_text(field: &NSTextField, color: &NSColor, spacing: Points) {
     if field.currentEditor().is_some() {
         return;
@@ -3838,7 +3839,24 @@ fn apply_field_text(field: &NSTextField, color: &NSColor, spacing: Points) {
     let Some(font) = field.font() else {
         return;
     };
-    let text = attributed_text(&field.stringValue(), &font, color, spacing);
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setAlignment(field.alignment());
+    paragraph.setBaseWritingDirection(field.baseWritingDirection());
+    // As the cell's: a paragraph style's default word wrapping would move
+    // an overflowing word onto a hidden second line.
+    paragraph.setLineBreakMode(NSLineBreakMode::ByClipping);
+    let attributes = text_attributes(&font, color, spacing);
+    // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit
+    // attribute key taking an `NSParagraphStyle`.
+    unsafe { attributes.insert(NSParagraphStyleAttributeName, &paragraph) };
+    // SAFETY: a string and a dictionary of valid AppKit text attributes.
+    let text = unsafe {
+        NSAttributedString::initWithString_attributes(
+            NSAttributedString::alloc(),
+            &field.stringValue(),
+            Some(&attributes),
+        )
+    };
     if !field
         .attributedStringValue()
         .isEqualToAttributedString(&text)

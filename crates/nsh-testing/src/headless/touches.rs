@@ -5,7 +5,9 @@
 //! as a touch screen reports them: one event per phase in a tick, starts,
 //! then moves, then ends, then cancels, each listing every finger down
 //! (with those lifting) and marking the ones it is about. Fingers stay down
-//! across steps until they lift or are cancelled.
+//! across steps until they lift or are cancelled, and the app's time
+//! between steps (a `wait`) passes for them: their touches' `timestamp`
+//! counts it.
 //!
 //! Native presses, pans and scroll views do not take these touches:
 //! `press` and `drag` drive those.
@@ -54,6 +56,15 @@ impl Headless {
             }
         }
         self.input_with(nsh_core::platform::InputModality::Pointer);
+        // The fingers still down were down while the app's time passed
+        // since the last step (a `wait`).
+        if !self.touches.is_empty()
+            && let Some(at) = self.touch_at
+        {
+            let since = self.clock.now().saturating_duration_since(at);
+            self.touch_time += since.as_secs_f64() * 1000.0;
+            self.touch_at = Some(self.clock.now());
+        }
         let ticks = pointers.iter().map(|p| p.actions.len()).max().unwrap_or(0);
         for tick in 0..ticks {
             self.touch_tick(pointers, tick)?;
@@ -134,6 +145,7 @@ impl Headless {
             self.display_frame();
         }
         self.touch_time += rest.as_secs_f64() * 1000.0;
+        self.touch_at = Some(self.clock.now());
         Ok(())
     }
 
