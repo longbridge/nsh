@@ -1100,6 +1100,19 @@ impl Headless {
         Ok(answer)
     }
 
+    /// The work the app's core did since it started
+    /// ([`nsh_core::WorkCounts`]), the steps taken so far all of it: counts
+    /// that only the app and the steps decide, which a test holds to a
+    /// number where a timing would vary with the machine.
+    pub fn work_counts(&self) -> Result<nsh_core::WorkCounts, String> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().work_counts(move |counts| {
+            let _ = tx.send(counts);
+        });
+        rx.recv_timeout(WAIT)
+            .map_err(|_| "the app's engine did not answer with its work counts".to_string())
+    }
+
     /// What the app asked of the speaker so far (`Sound`, `AudioPlayer`),
     /// in order. Headless apps play sound: sounds decode as WAV, players
     /// play a minute of their source at once and end when the test says

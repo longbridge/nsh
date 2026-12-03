@@ -521,6 +521,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
   `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+- `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
+  before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
+  layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
+  (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
+  without turning anything on; a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);

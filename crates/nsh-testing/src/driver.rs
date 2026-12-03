@@ -172,6 +172,10 @@ pub(crate) trait Driver: Send {
         let _ = (method, args);
         Err(headless_only(&format!("the fake {name:?}")))
     }
+    /// The work the app's core did since it started (`app.workCounts()`).
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+        Err(headless_only("`workCounts()`"))
+    }
     /// What the app asked of the speaker, in order.
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
         Err(headless_only("`audio()`"))
@@ -396,6 +400,10 @@ impl Driver for Headless {
         args: &[nsh_core::JsonValue],
     ) -> Result<nsh_core::JsonValue, String> {
         Headless::call_fake(self, name, method, args)
+    }
+    fn work_counts(&mut self) -> Result<nsh_core::WorkCounts, String> {
+        self.catch_up();
+        Headless::work_counts(self)
     }
     fn audio_calls(&mut self) -> Result<Vec<crate::headless::AudioCall>, String> {
         self.catch_up();

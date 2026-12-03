@@ -1681,6 +1681,9 @@ enum Message {
     /// engine is idle and when the next timer is due
     /// ([`EngineControl::flush_until_due`]).
     Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// Calls back with the core's work so far
+    /// ([`EngineControl::work_counts`]).
+    WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
@@ -1930,6 +1933,15 @@ impl EngineControl {
     #[doc(hidden)]
     pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
+    }
+
+    /// Calls back on the engine thread with the work its core did so far
+    /// ([`nsh_core::WorkCounts`]), once the messages sent before this one
+    /// are handled: what a test (`nsh/test`'s `App.workCounts()`) holds to
+    /// a number.
+    #[doc(hidden)]
+    pub fn work_counts(&self, done: impl FnOnce(nsh_core::WorkCounts) + Send + 'static) {
+        let _ = self.tx.send(Message::WorkCounts(Box::new(done)));
     }
 
     /// The user gave the surface input with `modality`: a pointer, finger
@@ -4814,6 +4826,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.open_url_on_platform(id, url);
             }
         }
+        Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),
