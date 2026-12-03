@@ -211,7 +211,13 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
                 text,
                 layout,
                 content: *content,
-                size: CGSize::new(size.width.0 as CGFloat, size.height.0 as CGFloat),
+                // Its content layer's size: a nowrap line past the box
+                // widens it, unless the view clips (not known here: such a
+                // text draws on the main thread, `show` refusing the size).
+                size: CGSize::new(
+                    super::overflow_width(text, *content, size.width.0 as CGFloat, false),
+                    size.height.0 as CGFloat,
+                ),
             })
         })
         .collect();

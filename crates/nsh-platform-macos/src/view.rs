@@ -2416,8 +2416,12 @@ impl NshView {
         if !state.draws() {
             return None;
         }
-        if state.text.is_some() {
-            return Some(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        if let Some(drawn) = &state.text {
+            let width = crate::text::drawn_width(drawn, size.width, state.clips());
+            return Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width, size.height),
+            ));
         }
         state.canvas.as_ref()?.content_bounds(size)
     }
