@@ -4149,6 +4149,7 @@ dependencies = [
  "nsh-platform-tui",
  "ratatui-core",
  "ratatui-crossterm",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 
