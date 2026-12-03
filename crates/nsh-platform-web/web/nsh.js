@@ -5609,9 +5609,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }

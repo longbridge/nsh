@@ -2662,6 +2662,22 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
   });
 });
 
+test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
+  const { player } = fakePlayer();
+  const scroll = (behavior) => ({
+    _kind: "scroll",
+    _behavior: { minZoom: 1, maxZoom: 1, centerContent: true, ...behavior },
+    _frame: [0, 0, 600, 300],
+    _content: [200, 200],
+    _zoom: 1,
+  });
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8 })), [200, 50]);
+  assert.deepEqual(player.layerOffset(Object.assign(scroll({ maxZoom: 8 }), { _zoom: 2 })), [100, 0]);
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8, centerContent: false })), [0, 0]);
+  // A layer for a pull to refresh, not a zoom.
+  assert.deepEqual(player.layerOffset(scroll({ refreshIndicator: { height: 40 } })), [0, 0]);
+});
+
 test("a picture of an unchanged size draws into its canvas again without reallocating it", () => {
   const { player } = fakePlayer();
   const sizes = [];
