@@ -124,13 +124,15 @@ enum Source {
 
 /// What the loader tells the mounter, on the main thread.
 pub(crate) enum LoadEvent {
-    /// The image for cache key `key` decoded (or failed).
+    /// The image for cache key `key` (request `id`) decoded (or failed).
     Decoded {
+        id: u64,
         key: String,
         result: Result<DecodedImage, String>,
     },
-    /// Bytes of `uri` arrived so far, of `total` (0: unknown).
+    /// Bytes of `uri` (download `id`) arrived so far, of `total` (0: unknown).
     Progress {
+        id: u64,
         uri: String,
         loaded: u64,
         total: u64,
@@ -138,6 +140,7 @@ pub(crate) enum LoadEvent {
     /// The bytes of `uri` arrived (or failed): the loader's own step,
     /// passed back to [`ImageLoader::bytes_ready`].
     Bytes {
+        id: u64,
         uri: String,
         result: Result<Retained<NSData>, String>,
     },
@@ -151,6 +154,7 @@ pub(crate) enum LoadEvent {
     /// `headers` (a stale copy's validators), passed back to
     /// [`ImageLoader::download`].
     Download {
+        id: u64,
         uri: String,
         headers: Vec<(&'static str, String)>,
     },
@@ -169,6 +173,7 @@ fn on_main(notify: &Notify, event: LoadEvent) {
 
 /// A decode waiting for its bytes, or decoding.
 struct Inflight {
+    id: u64,
     uri: String,
     decoding: Decoding,
     transient: bool,
@@ -177,14 +182,15 @@ struct Inflight {
 
 /// What a download is for.
 enum Want {
-    /// Decode for this cache key.
-    Decode(String),
+    /// Decode for this cache key and request instance.
+    Decode { id: u64, key: String },
     /// Answer an `Image.getSize` / `Image.prefetch` request.
     Info(u32),
 }
 
 /// One download (or file read) per URI, whatever it is for.
 struct Download {
+    id: u64,
     task: Option<Retained<NSURLSessionDataTask>>,
     wants: Vec<Want>,
 }
@@ -204,6 +210,7 @@ pub(crate) struct ImageLoader {
     data: Retained<NSCache<NSString, NSData>>,
     inflight: FxHashMap<String, Inflight>,
     downloads: FxHashMap<String, Download>,
+    next_id: u64,
     asset_base: Option<AssetBase>,
     notify: Notify,
     /// What the app may load, checked at every redirect.
@@ -237,6 +244,7 @@ impl ImageLoader {
             data,
             inflight: FxHashMap::default(),
             downloads: FxHashMap::default(),
+            next_id: 0,
             asset_base,
             notify,
             access,
@@ -300,9 +308,12 @@ impl ImageLoader {
             blur: look.blur as f64 * scale,
             matrix: look.matrix,
         };
+        self.next_id += 1;
+        let id = self.next_id;
         self.inflight.insert(
             key.clone(),
             Inflight {
+                id,
                 uri: uri.to_owned(),
                 decoding,
                 transient,
@@ -310,8 +321,8 @@ impl ImageLoader {
             },
         );
         match data {
-            Some(data) => self.serve(uri, &ns_data(data), Want::Decode(key)),
-            None => self.fetch(uri, Want::Decode(key)),
+            Some(data) => self.serve(uri, &ns_data(data), Want::Decode { id, key }),
+            None => self.fetch(uri, Want::Decode { id, key }),
         }
         Request::Pending
     }
@@ -322,8 +333,11 @@ impl ImageLoader {
         self.fetch(uri, Want::Info(id));
     }
 
-    /// The views waiting for `uri`.
-    pub(crate) fn waiting(&self, uri: &str) -> Vec<NodeId> {
+    /// The views waiting for `uri`'s download `id` (empty if `id` is stale).
+    pub(crate) fn waiting(&self, id: u64, uri: &str) -> Vec<NodeId> {
+        if !self.downloads.get(uri).is_some_and(|d| d.id == id) {
+            return Vec::new();
+        }
         self.inflight
             .values()
             .filter(|i| i.uri == uri)
@@ -343,6 +357,8 @@ impl ImageLoader {
             download.wants.push(want);
             return;
         }
+        self.next_id += 1;
+        let id = self.next_id;
         let notify = self.notify.clone();
         let remote = uri.starts_with("http://") || uri.starts_with("https://");
         let task = match self.resolve(uri) {
@@ -361,10 +377,12 @@ impl ImageLoader {
                     // longer follow is dropped there: it downloads again.
                     let event = match cache.lookup(&uri, &access) {
                         Lookup::Fresh(bytes) => LoadEvent::Bytes {
+                            id,
                             uri,
                             result: Ok(ns_data(&bytes)),
                         },
                         lookup => LoadEvent::Download {
+                            id,
                             headers: lookup.request_headers(),
                             uri,
                         },
@@ -374,6 +392,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
+                id,
                 &url,
                 uri.to_owned(),
                 &[],
@@ -390,7 +409,7 @@ impl ImageLoader {
                     let result = std::fs::read(&path)
                         .map(|bytes| NSData::with_bytes(&bytes))
                         .map_err(|e| format!("{}: {e}", path.display()));
-                    on_main(&notify, LoadEvent::Bytes { uri, result });
+                    on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
                 None
             }
@@ -402,7 +421,7 @@ impl ImageLoader {
                 .exec_async(move || {
                     let result = nsh_core::image::decode_data_uri(&uri)
                         .map(|(_, bytes)| NSData::from_vec(bytes));
-                    on_main(&notify, LoadEvent::Bytes { uri, result });
+                    on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
                 None
             }
@@ -411,6 +430,7 @@ impl ImageLoader {
                 on_main(
                     &notify,
                     LoadEvent::Bytes {
+                        id,
                         uri: uri.to_owned(),
                         result,
                     },
@@ -421,6 +441,7 @@ impl ImageLoader {
         self.downloads.insert(
             uri.to_owned(),
             Download {
+                id,
                 task,
                 wants: vec![want],
             },
@@ -429,17 +450,21 @@ impl ImageLoader {
 
     /// Downloads `uri` through the disk cache, with `headers` (main thread),
     /// unless nobody waits for it any more.
-    pub(crate) fn download(&mut self, uri: &str, headers: &[(&'static str, String)]) {
-        // Gone (nobody waits), or started by an earlier lookup of a request
-        // made again.
-        if self.downloads.get(uri).is_none_or(|d| d.task.is_some()) {
+    pub(crate) fn download(&mut self, id: u64, uri: &str, headers: &[(&'static str, String)]) {
+        // Gone (nobody waits), superseded by a newer request, or already started.
+        if self
+            .downloads
+            .get(uri)
+            .is_none_or(|d| d.id != id || d.task.is_some())
+        {
             return;
         }
         let Some(url) = url(uri) else {
-            self.bytes_ready(uri, Err(format!("bad URL {uri}")));
+            self.bytes_ready(id, uri, Err(format!("bad URL {uri}")));
             return;
         };
         let task = crate::image::download(
+            id,
             &url,
             uri.to_owned(),
             headers,
@@ -447,13 +472,23 @@ impl ImageLoader {
             self.notify.clone(),
             self.access.clone(),
         );
-        if let Some(download) = self.downloads.get_mut(uri) {
+        if let Some(download) = self.downloads.get_mut(uri)
+            && download.id == id
+        {
             download.task = Some(task);
         }
     }
 
     /// The bytes of a download arrived (main thread).
-    pub(crate) fn bytes_ready(&mut self, uri: &str, result: Result<Retained<NSData>, String>) {
+    pub(crate) fn bytes_ready(
+        &mut self,
+        id: u64,
+        uri: &str,
+        result: Result<Retained<NSData>, String>,
+    ) {
+        if self.downloads.get(uri).is_none_or(|d| d.id != id) {
+            return;
+        }
         let Some(download) = self.downloads.remove(uri) else {
             return;
         };
@@ -474,7 +509,8 @@ impl ImageLoader {
             Err(message) => {
                 for want in download.wants {
                     let event = match want {
-                        Want::Decode(key) => LoadEvent::Decoded {
+                        Want::Decode { id, key } => LoadEvent::Decoded {
+                            id,
                             key,
                             result: Err(message.clone()),
                         },
@@ -493,8 +529,8 @@ impl ImageLoader {
     /// Decodes or measures `data` for `want`.
     fn serve(&self, uri: &str, data: &NSData, want: Want) {
         match want {
-            Want::Decode(key) => {
-                let Some(inflight) = self.inflight.get(&key) else {
+            Want::Decode { id, key } => {
+                let Some(inflight) = self.inflight.get(&key).filter(|i| i.id == id) else {
                     return;
                 };
                 let decoding = inflight.decoding;
@@ -512,7 +548,7 @@ impl ImageLoader {
                     let cf = unsafe { &*(Retained::as_ptr(data) as *const CFData) };
                     let result =
                         decode(cf, decoding).ok_or_else(|| format!("cannot decode {what}"));
-                    on_main(&notify, LoadEvent::Decoded { key, result });
+                    on_main(&notify, LoadEvent::Decoded { id, key, result });
                 });
             }
             Want::Info(id) => {
@@ -552,7 +588,7 @@ impl ImageLoader {
         };
         download
             .wants
-            .retain(|w| !matches!(w, Want::Decode(k) if k == key));
+            .retain(|w| !matches!(w, Want::Decode { key: k, .. } if k == key));
         if download.wants.is_empty() {
             if let Some(task) = &download.task {
                 task.cancel();
@@ -561,15 +597,24 @@ impl ImageLoader {
         }
     }
 
-    /// Completes a load (main thread). Returns the views waiting for it.
+    #[cfg(test)]
+    pub(crate) fn inflight_id(&self, key: &str) -> Option<u64> {
+        self.inflight.get(key).map(|i| i.id)
+    }
+
+    /// Completes a load (main thread). Returns the views waiting for this
+    /// request instance, or `None` if the decode was already cancelled or
+    /// superseded by a newer request for the same cache key.
     pub(crate) fn finish(
         &mut self,
+        id: u64,
         key: &str,
         result: &Result<DecodedImage, String>,
-    ) -> Vec<NodeId> {
-        let Some(inflight) = self.inflight.remove(key) else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<NodeId>> {
+        if !self.inflight.get(key).is_some_and(|i| i.id == id) {
+            return None;
+        }
+        let inflight = self.inflight.remove(key)?;
         if let Ok(decoded) = result {
             if !inflight.transient {
                 // SAFETY: NSString key and CachedImage value, as declared.
@@ -588,7 +633,7 @@ impl ImageLoader {
                     .removeObjectForKey(&NSString::from_str(&inflight.uri))
             };
         }
-        inflight.waiters
+        Some(inflight.waiters)
     }
 
     fn resolve(&self, uri: &str) -> Option<Source> {
@@ -688,6 +733,7 @@ const DATA_BYTES: usize = 32 << 20;
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct DownloadIvars {
+    id: u64,
     uri: String,
     notify: Notify,
     access: std::sync::Arc<nsh_engine::Access>,
@@ -792,6 +838,7 @@ define_class!(
             on_main(
                 &ivars.notify,
                 LoadEvent::Bytes {
+                    id: ivars.id,
                     uri: ivars.uri.clone(),
                     result,
                 },
@@ -840,6 +887,7 @@ define_class!(
                 on_main(
                     &ivars.notify,
                     LoadEvent::Progress {
+                        id: ivars.id,
                         uri: ivars.uri.clone(),
                         loaded,
                         total,
@@ -869,6 +917,7 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
 /// `cache` when there is one, reporting progress and then
 /// [`LoadEvent::Bytes`].
 fn download(
+    id: u64,
     url: &NSURL,
     uri: String,
     headers: &[(&'static str, String)],
@@ -878,6 +927,7 @@ fn download(
 ) -> Retained<NSURLSessionDataTask> {
     let cached = cache.is_some();
     let delegate = ImageDownload::alloc().set_ivars(DownloadIvars {
+        id,
         uri,
         notify,
         access,
@@ -1702,7 +1752,11 @@ mod tests {
             Request::Pending
         ));
         assert!(loader.inflight[&rgba_key].transient);
-        assert_eq!(loader.finish(&rgba_key, &Ok(decoded.clone())), vec![1]);
+        let rgba_id = loader.inflight[&rgba_key].id;
+        assert_eq!(
+            loader.finish(rgba_id, &rgba_key, &Ok(decoded.clone())),
+            Some(vec![1])
+        );
         // SAFETY: plain NSCache lookup with an NSString key.
         assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&rgba_key)) }.is_none());
 
@@ -1722,8 +1776,87 @@ mod tests {
             Request::Pending
         ));
         assert!(!loader.inflight[&static_key].transient);
-        assert_eq!(loader.finish(&static_key, &Ok(decoded)), vec![2]);
+        let static_id = loader.inflight[&static_key].id;
+        assert_eq!(
+            loader.finish(static_id, &static_key, &Ok(decoded)),
+            Some(vec![2])
+        );
         // SAFETY: plain NSCache lookup with an NSString key.
         assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&static_key)) }.is_some());
+    }
+
+    #[test]
+    fn stale_download_completion_does_not_clobber_restarted_download() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let uri = "https://127.0.0.1:1/slow.png";
+        let key1 = ImageLoader::key(uri, 64, Look::default());
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id1 = loader.downloads[uri].id;
+
+        // Cancel first download and immediately start a second download for the same URI.
+        loader.cancel(1, &key1);
+        assert!(!loader.downloads.contains_key(uri));
+        let key2 = ImageLoader::key(uri, 128, Look::default());
+        assert!(matches!(
+            loader.request(1, uri, None, 128, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id2 = loader.downloads[uri].id;
+        assert_ne!(id1, id2);
+
+        // Stale progress from download 1 must not reach download 2's waiters.
+        assert!(loader.waiting(id1, uri).is_empty());
+        assert_eq!(loader.waiting(id2, uri), vec![1]);
+
+        // Late cancellation error from download 1 must not remove download 2.
+        loader.bytes_ready(id1, uri, Err("cancelled".into()));
+        assert_eq!(loader.downloads.get(uri).map(|d| d.id), Some(id2));
+        assert!(loader.inflight.contains_key(&key2));
+
+        // Clean up active task.
+        loader.cancel(1, &key2);
+    }
+
+    #[test]
+    fn stale_decode_completion_does_not_clobber_restarted_decode() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+        let uri = "https://127.0.0.1:1/same-key.png";
+        let key = ImageLoader::key(uri, 64, Look::default());
+
+        // B1 registers for key, gets cancelled, and B2 re-registers with the exact same decode key.
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id1 = loader.inflight[&key].id;
+        loader.cancel(1, &key);
+        assert!(!loader.inflight.contains_key(&key));
+
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id2 = loader.inflight[&key].id;
+        assert_ne!(id1, id2);
+
+        // Stale B1 failure delivered after B2 registered must be ignored completely.
+        assert_eq!(loader.finish(id1, &key, &Err("stale decode".into())), None);
+        assert_eq!(loader.inflight.get(&key).map(|i| i.id), Some(id2));
+
+        // Active B2 completion still settles normally.
+        assert_eq!(loader.finish(id2, &key, &Ok(decoded)), Some(vec![1]));
+        assert!(!loader.inflight.contains_key(&key));
     }
 }
