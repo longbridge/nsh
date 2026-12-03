@@ -329,7 +329,20 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     void shaderSize() {
         long handle = mounter.handle();
         View v = shown();
-        if (handle != 0 && Native.shaderSize(handle, id, v.getWidth(), v.getHeight())) mounter.host.requestFrames();
+        int w = v.getWidth(), h = v.getHeight();
+        if (w <= 0 || h <= 0) {
+            boolean hadShown = shaderBitmap != null || fromBitmap != null || replaced || transitionEnd != 0;
+            shaderBitmap = null;
+            fromBitmap = null;
+            replaced = false;
+            transitionEnd = 0;
+            if (handle != 0) Native.shaderSize(handle, id, w, h);
+            watch();
+            if (hadShown) shown().invalidate();
+            return;
+        }
+        if (handle != 0 && Native.shaderSize(handle, id, w, h)) mounter.host.requestFrames();
+        watch();
     }
 
     /** What its pictures show changed (`SHADER_INPUT`). */
@@ -361,6 +374,8 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Whether pictures are taken before every window frame. */
     private boolean needsPictures() {
         if (!shader || !Pictures.supported()) return false;
+        View v = shown();
+        if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
         boolean effect = shaderRole == EFFECT || shaderRole == SCREEN;
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         return effect && reads(CONTENT) || transition && reads(TO) && transitioning() || reads(BACKDROP);
@@ -413,31 +428,31 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             watch();
             return;
         }
-        boolean more = false;
+        boolean[] wants = new boolean[1];
         if (stale) {
             int input = shaderRole == EFFECT || shaderRole == SCREEN ? CONTENT : TO;
-            if (reads(input)) more |= picture(input, false);
+            if (reads(input)) picture(input, false, wants);
             stale = false;
         }
-        if (reads(BACKDROP)) more |= picture(BACKDROP, false);
-        if (more) mounter.host.requestFrames();
+        if (reads(BACKDROP)) picture(BACKDROP, false, wants);
+        if (wants[0]) mounter.host.requestFrames();
     }
 
     /**
      * Takes picture `input` (the backdrop, or what the children draw: `now`,
      * what shows on screen, the frame where it replaces them), covering the
-     * box and its overflow; whether libnsh wants a frame.
+     * box and its overflow; returns whether a picture was taken, and sets
+     * `wants[0]` when non-null if libnsh wants a frame.
      */
-    private boolean picture(int input, boolean now) {
+    private boolean picture(int input, boolean now, boolean[] wants) {
         View v = shown();
         int m = screen() ? 0 : shaderOverflow;
         int w = v.getWidth() + 2 * m, h = v.getHeight() + 2 * m;
         boolean backdrop = input == BACKDROP;
         if (backdrop && backdropPictures == null) backdropPictures = new Pictures();
         if (!backdrop && pictures == null) pictures = new Pictures();
-        boolean[] wants = new boolean[1];
         long handle = mounter.handle();
-        boolean taken = (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
+        return (backdrop ? backdropPictures : pictures).take(w, h, canvas -> {
             canvas.translate(m, m);
             if (backdrop) Pictures.drawBehind(canvas, v);
             else if (now && (replaced || fromBitmap != null)) drawFrame(canvas);
@@ -445,9 +460,9 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
             else drawChildren(canvas);
         }, (pixels, pw, ph, stride) -> {
             if (input == FROM) keepFrom(pixels, pw, ph, stride);
-            wants[0] = Native.shaderInput(handle, id, input, pixels, pw, ph, stride);
+            boolean wantsFrame = Native.shaderInput(handle, id, input, pixels, pw, ph, stride);
+            if (wants != null) wants[0] |= wantsFrame;
         });
-        return taken && wants[0];
     }
 
     /** Copies the `from` rows (`stride` bytes apart) into {@link #fromBitmap}. */
@@ -477,7 +492,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         boolean transition = shaderRole == TRANSITION || shaderRole == SCREEN_TRANSITION;
         if (!shader || !transition || handle == 0 || !Pictures.supported()) return;
         if (shown().getWidth() <= 0 || shown().getHeight() <= 0) return;
-        if (!picture(FROM, true) || !Native.shaderTransition(handle, id, ms)) {
+        if (!picture(FROM, true, null) || !Native.shaderTransition(handle, id, ms)) {
             // No run (no GPU): the children show as they are, not the
             // picture of what showed.
             if (!transitioning()) fromBitmap = null;
