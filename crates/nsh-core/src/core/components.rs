@@ -54,6 +54,10 @@ thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    /// The names of the components made by name that no set registers,
+    /// warned of once each.
+    static UNREGISTERED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Sets what asks the platform for the code of a component made by name
@@ -1535,9 +1539,14 @@ impl<M: TextEngine> Core<M> {
                     // No part to ask for (a TSX app's runtime links only
                     // the components the app imports): it shows nothing
                     // until a part loaded later registers it, if one does.
-                    None => log::warn!(
-                        "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
-                    ),
+                    // Said once per name.
+                    None => {
+                        if UNREGISTERED.with(|u| u.borrow_mut().insert(name.to_owned())) {
+                            log::warn!(
+                                "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+                            );
+                        }
+                    }
                 }
             }
         }
