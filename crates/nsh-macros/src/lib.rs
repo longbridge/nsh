@@ -1652,44 +1652,13 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// `nsh_base::registry()`), so the crate's root has no other item
 /// named `registry`.
 ///
-/// On an inline module instead, each function in it marked `#[part]`
-/// is a part of the set, named after the function (`r#type`: `type`), and
-/// the set is its parts in order (`Registry::part`): a web runtime made for
-/// a TSX app keeps the parts whose exports the app imports, and those that
-/// register for the set as a whole (a setup, files, tokens, scroll bars, a
-/// GPU renderer, a fake, a submodule) whenever it imports the set; it loads
-/// the parts of code imported later on demand. Native runners and a Rust
-/// app's root link every part. A part is `fn name(registry: &mut
-/// Registry)` with an ASCII name, of any visibility; the module's other
-/// items, its other functions included, are its own. It also makes
-/// `registry()`, the whole set. The web runtime links the set part by part
-/// when everything the set registers is in a part.
-///
-/// A part may sit under a feature's `#[cfg]` (`#[cfg(feature = "maps")]`),
-/// which the set follows on every target. A `cfg` that depends on the
-/// target (`target_arch`, `unix`, …) on a part is an error: the set is
-/// described on the machine that builds the app, so the web would not link
-/// the part as described. `#[part]` itself is not written in a `cfg_attr`.
-///
-/// ```ignore
-/// #[native_module("gallery/native")]
-/// mod native {
-///     use super::*;
-///
-///     #[part]
-///     fn charts(registry: &mut Registry) {
-///         registry.register::<Chart>();
-///     }
-///
-///     #[part]
-///     fn maps(registry: &mut Registry) {
-///         registry.register::<Map>().register::<MapPin>();
-///     }
-/// }
-/// ```
-///
-/// A component a part makes by name (`ComponentElement::by_name`) is in
-/// the same part, or in one registering for the set as a whole.
+/// A TSX app's web runtime links only the components the app imports: each
+/// statement of the function that only registers components
+/// (`registry.register::<Button>();`) gives each of them code of its own,
+/// and the rest of the function (tokens, setups, files) is kept whenever
+/// the app imports the set. A component registered another way (in a loop,
+/// a helper function, under a `cfg`) is kept whenever the app imports the
+/// set. Native runners link the whole set. Nothing to write for it.
 ///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,

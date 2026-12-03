@@ -91,7 +91,7 @@ pub struct AssetDescription {
     pub targets: Vec<crate::platform::Os>,
 }
 
-/// A part of a UI set ([`Registry::part`]; `#[native_module]` on a
+/// A part of a UI set (`Registry::part`; `#[native_module]` on a
 /// module): what it registers, which a web runtime made for an app links
 /// on its own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,8 +135,8 @@ pub struct SetDescription {
     /// which the toolchain warns of.
     pub undocumented: Vec<String>,
     /// Its parts, in order, when a web runtime can link it part by part:
-    /// `#[native_module]` on a module made it, and everything it registers
-    /// is in a part ([`Registry::part`]). None: the set is one part.
+    /// `#[native_module]` made it, and everything it registers
+    /// is in a part (`Registry::part`). None: the set is one part.
     pub parts: Vec<PartDescription>,
 }
 
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(description.nsh, VERSION);
     }
 
-    /// A set registered in parts ([`Registry::part`]) is described with
+    /// A set registered in parts (`Registry::part`) is described with
     /// what each part registered: its exports, and whether it registers
     /// for the set as a whole; a set of one part has none, and is written
     /// without the key.
@@ -634,7 +634,7 @@ mod tests {
             r.submodule(charts);
         }
         let mut parted = Registry::ui_set("test/parts");
-        // As `#[native_module]` on a module makes it.
+        // As `#[native_module]` makes it.
         crate::element::__private::native_module_parts(&mut parted);
         parted
             .part("badges", badges)
@@ -686,7 +686,7 @@ mod tests {
     }
 
     /// A set is described in parts only when a web runtime can link it
-    /// part by part: `#[native_module]` on a module made it (each part has
+    /// part by part: `#[native_module]` made it (each part has
     /// a function of its own) and everything it registers is in a part.
     #[test]
     fn a_set_with_more_than_its_parts_is_one_part() {

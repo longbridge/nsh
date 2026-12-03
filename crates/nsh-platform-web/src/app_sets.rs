@@ -1,10 +1,13 @@
 //! The app's own UI sets a runtime made for the app serves, as their gates
 //! add them (`ui_set!`, `ui_set_part!`): a set whole, or a set registered
-//! in parts (`#[native_module]` on a module) part by part, before the page
+//! in parts (`#[native_module]`) part by part, before the page
 //! starts the app or after, when code loaded on demand brings a part.
 //! Nothing here needs the browser: `tests/text` builds it on the host.
 
-use nsh_core::element::{Part, Registry};
+use nsh_core::element::Registry;
+
+/// What registers a part of a set (`#[native_module]`).
+type Part = fn(&mut Registry);
 
 /// The app's sets, in the order their first gate ran.
 pub(crate) struct AppSets {
@@ -106,7 +109,7 @@ impl AppSets {
         };
         match made {
             Some(set) => {
-                set.part(part, register);
+                nsh_core::element::__private::native_module_part(set, part, register);
                 parts.push(gated);
             }
             None => {
@@ -131,11 +134,15 @@ impl AppSets {
                 } => made
                     .get_or_insert_with(|| {
                         let mut set = Registry::ui_set(specifier);
-                        // Only `#[native_module]` on a module has gates
+                        // Only a set `#[native_module]` split has gates
                         // part by part.
                         nsh_core::element::__private::native_module_parts(&mut set);
                         for part in parts.iter() {
-                            set.part(part.name, part.register);
+                            nsh_core::element::__private::native_module_part(
+                                &mut set,
+                                part.name,
+                                part.register,
+                            );
                         }
                         set
                     })

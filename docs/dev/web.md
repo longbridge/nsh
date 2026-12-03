@@ -291,9 +291,10 @@ named …"). The macro checks at compile time that it lists every part, so a new
 there.
 
 An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
-for a set made of a module (`#[native_module]` on `mod`, its `#[part]` functions, `ui_set_part!`), named after the
-specifier and the part. Each part is registered with `Registry::part`, which records what it adds; the app's
-description carries that (`SetDescription::parts`) only for a set the module form made with everything in its parts,
+for a set `#[native_module]` split (a part per component its function registers directly, `__set` for the rest of the
+function, `ui_set_part!`), named after the specifier and the part. Each part is registered with the hidden
+`Registry::part`, which records what it adds; the app's description carries that (`SetDescription::parts`) only for a
+set the macro split,
 so any other set keeps one gate, and the runtime's library is written after the app is described. The gates the app's
 imports reach are kept as `nsh/base`'s are, and parts that register for the set as a whole are kept whenever the set
 is imported. The parts of one set gated before the app starts make up one set in the set's order; a part gated after

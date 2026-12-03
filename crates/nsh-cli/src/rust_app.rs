@@ -73,7 +73,7 @@ use crate::{
 /// The function `#[native_module]` makes at the root of the app's crate
 /// (`nsh-macros` `native_module.rs`): the crate's UI set.
 const ENTRY: &str = "__nsh_native_module";
-/// The hidden module `#[native_module]` on a module makes at the crate's
+/// The hidden module `#[native_module]` makes at the crate's
 /// root, with a function per part (nsh-macros `native_module.rs`).
 const PARTS: &str = "__nsh_native_parts";
 
@@ -4588,7 +4588,7 @@ impl RustApp {
     /// crate's set ([`set_fns`]). `nsh/base` is the runtime's own (its
     /// parts' `nsh_part_*`).
     ///
-    /// A set made of parts (`#[native_module]` on a module, as `described`
+    /// A set made of parts (`#[native_module]`, as `described`
     /// says) has a gate per part instead, [`crate::web::ui_set_part_gate`],
     /// which names only its part's function (`app::__nsh_native_parts::maps`),
     /// so the runtime keeps and splits off each part's code on its own.
@@ -6458,7 +6458,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A set made of parts (`#[native_module]` on a module) has a gate per
+    /// A set made of parts (`#[native_module]`) has a gate per
     /// part in the web runtime, each naming its part's function alone, and
     /// no function for the whole set; a set of one function keeps its one
     /// gate.
@@ -6532,7 +6532,7 @@ mod tests {
     }
 
     /// A set whose parts have no function of their own (`Registry::part`
-    /// in `#[native_module]` on a function), or that registers something
+    /// without `#[native_module]` splitting it), or that registers something
     /// outside its parts, keeps one gate for the whole set: its
     /// description lists no parts.
     #[test]
@@ -6552,12 +6552,14 @@ mod tests {
         }
         // `#[native_module]` on a function that registers a part itself.
         let mut function = Registry::ui_set("app_ui");
-        function.native_values(&["Outside"]).part("button", button);
-        // `#[native_module]` on a module, with a registration outside its
+        function.native_values(&["Outside"]);
+        nsh_core::element::__private::native_module_part(&mut function, "button", button);
+        // `#[native_module]`, with a registration outside its
         // parts.
         let mut module = Registry::ui_set("app_app_storage");
         nsh_core::element::__private::native_module_parts(&mut module);
-        module.part("button", button).native_values(&["Outside"]);
+        nsh_core::element::__private::native_module_part(&mut module, "button", button);
+        module.native_values(&["Outside"]);
         let described = Description::of(&[function, module]);
         let sets = crate::web::app_sets_of(described.sets.iter());
         assert!(sets.iter().all(|s| s.parts.is_empty()), "{sets:?}");
@@ -8300,7 +8302,7 @@ panic = \"abort\"
             let mut set = Registry::ui_set(specifier);
             nsh_core::element::__private::native_module_parts(&mut set);
             for name in parts {
-                set.part(name, part);
+                nsh_core::element::__private::native_module_part(&mut set, name, part);
             }
             set
         };

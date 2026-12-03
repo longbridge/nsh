@@ -129,10 +129,10 @@ pub fn add_ui_set(set: Registry) {
 }
 
 /// Adds part `part` of the app's UI set imported as `specifier` (one
-/// registered in parts, `#[native_module]` on a module), the set's
+/// registered in parts, `#[native_module]`), the set's
 /// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
 /// calls it): `register` registers it into the set of that specifier
-/// ([`Registry::part`]), which the parts added so far make up in the set's
+/// (`Registry::part`), which the parts added so far make up in the set's
 /// order, whichever order their gates run in. A part added again adds
 /// nothing.
 pub fn add_ui_set_part(
@@ -363,7 +363,7 @@ macro_rules! ui_set {
 }
 
 /// Exports `$export`, the gate of part `$part` of the app's UI set
-/// imported as `$specifier` (`#[native_module]` on a module), the set's
+/// imported as `$specifier` (`#[native_module]`), the set's
 /// `$index`th: `$register` is the part's function, named on its own so
 /// that the runtime links, and `nsh package` splits off, only its part's
 /// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of

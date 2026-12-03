@@ -1144,7 +1144,7 @@ pub(crate) fn ui_set_gate(specifier: &str) -> String {
 }
 
 /// The gate of part `part` of the app's UI set imported as `specifier`,
-/// one registered in parts (`#[native_module]` on a module): its set's
+/// one registered in parts (`#[native_module]`): its set's
 /// gate ([`ui_set_gate`]), `__`, the part's name
 /// (`nsh_ui_set_app_charts__maps`). The generated runtime exports it
 /// (`rust_app.rs`, `nsh_platform_web::ui_set_part!`).
@@ -2726,7 +2726,7 @@ mod tests {
         // the set that serves it.
         let mut ui = Registry::ui_set("app/ui");
         nsh_core::element::__private::native_module_parts(&mut ui);
-        ui.part("charts", |r| {
+        nsh_core::element::__private::native_module_part(&mut ui, "charts", |r| {
             let mut charts = Registry::ui_set("app/ui/charts");
             charts.native_values(&["Chart"]);
             r.submodule(charts);

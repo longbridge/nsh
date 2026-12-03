@@ -628,47 +628,24 @@ crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
 
-## 分成多个部分的 UI 集合
+## 只链接应用导入的组件
 
-组件很多的 crate 可以把 `#[native_module]` 写在一个内联模块上，而不是函数上。模块中每个标记了 `#[part]` 的函数都是集合的一个部分，
-以函数名命名；其他函数是普通的辅助函数。部分的签名是 `fn name(registry: &mut Registry)`，名字只能用 ASCII 字符，可见性不限。
-整个集合就是按顺序排列的所有部分，`registry()` 仍然是整个集合：
+在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：
+`#[native_module]` 函数中只注册组件的语句，会让每个组件拥有独立的代码。
 
 ```rust
 #[native_module("acme/ui")]
-mod native {
-    use super::*;
-
-    /// `Button`。
-    #[part]
-    fn button(registry: &mut Registry) {
-        registry.register::<Button>();
-    }
-
-    /// `DatePicker` 及其系列组件。
-    #[part]
-    fn date_picker(registry: &mut Registry) {
-        registry.register::<DatePicker>().register::<DateRangePicker>();
-    }
-
-    /// 集合的主题：只要应用导入了这个集合就会保留。
-    #[part]
-    fn theme(registry: &mut Registry) {
-        registry.tokens_from(read_tokens);
-    }
+fn native(registry: &mut Registry) {
+    registry.tokens_from(read_tokens); // 只要应用导入 `acme/ui` 就保留
+    registry.register::<Button>(); // 应用导入 `Button` 时保留
+    registry.register::<DatePicker>().register::<DateRangePicker>(); // 各自独立
 }
 ```
 
-在 Web 上，TSX 应用的运行时链接代码导入了其导出的部分，所以只用一个组件的应用不会带上整个组件库；只有 `import()`
-加载的代码才用到的部分，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。为整个集合注册内容的部分（setup、文件、
-token、滚动条、GPU 渲染器、fake 或子模块），只要应用导入了这个集合就会链接，只为副作用导入也一样。原生运行器以及 Rust
-应用的根组件（`"root"`）链接全部部分。Rust 代码按名字创建的组件（`ComponentElement::by_name`）要和这段代码放在同一个部分，
-或者放在为整个集合注册的部分里。每个组件文件对应一个部分，拆分方式最容易理解。
-
-集合注册的所有内容都在部分里时，Web 才按部分链接；有内容注册在部分之外，或者由函数直接调用 `Registry::part` 组成的集合，
-仍然整体链接。部分可以放在 feature 的 `#[cfg]` 下（`#[cfg(feature = "maps")]`）。部分放在依赖目标平台的 `cfg`
-（`target_arch`、`unix` 等）下会报错：集合是在构建应用的机器上描述的，Web 无法按描述链接这个部分。`#[part]` 要直接写在函数上，
-不能放在 `cfg_attr` 里。
+函数的其余部分（token、setup、文件、模块）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
+（在循环、辅助函数、代码块里或 `cfg` 下）也同样保留。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载
+（[拆分 bundle](./web.md#拆分-bundle)）。原生运行器以及 Rust 应用的根组件（`"root"`）链接整个集合。Rust 代码按名字创建
+（`ComponentElement::by_name`）而应用从不导入的组件，要和函数其余部分一起注册，例如放进一个代码块。
 
 ## 在 Web 上使用浏览器 API
 

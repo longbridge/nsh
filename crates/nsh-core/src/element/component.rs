@@ -1066,14 +1066,14 @@ pub struct Registry {
     fakes: Arc<Vec<(&'static str, Arc<dyn crate::fake::Fake>)>>,
     /// GPU views' renderers by name ([`Registry::gpu_renderer_source`]).
     gpu_renderers: Arc<Vec<(&'static str, crate::gpu::GpuSource)>>,
-    /// The parts it was registered in ([`Registry::part`]), in order.
+    /// The parts it was registered in (`Registry::part`), in order.
     parts: Arc<Vec<PartRecord>>,
     /// Whether a part is registering: what is registered is the last
     /// part's.
     in_part: bool,
     /// Whether something was registered outside any part.
     outside_parts: bool,
-    /// Whether `#[native_module]` on a module made the set, which gives
+    /// Whether `#[native_module]` made the set, which gives
     /// each part a function of its own (`__private::native_module_parts`).
     module_form: bool,
 }
@@ -1082,10 +1082,10 @@ pub struct Registry {
 type Setup = Arc<dyn Fn() + Send + Sync>;
 
 /// A part of a UI set: what registers it into the set's registry
-/// ([`Registry::part`]).
-pub type Part = fn(&mut Registry);
+/// (`Registry::part`).
+pub(crate) type Part = fn(&mut Registry);
 
-/// What a part of a set registered ([`Registry::part`]).
+/// What a part of a set registered (`Registry::part`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartRecord {
     /// Its name.
@@ -1350,21 +1350,22 @@ impl Registry {
     /// ([`SetDescription::parts`](super::description::SetDescription::parts)):
     /// the exports, and whether the part registers for the set as a whole
     /// (a setup, files, tokens, scroll bars, a GPU renderer, a fake or a
-    /// submodule). `#[native_module]` on a module calls it for each of its
-    /// `#[part]` functions, in order.
+    /// submodule). `#[native_module]` calls it for each component its
+    /// function registers directly, and for the rest of the function
+    /// (`__set`).
     ///
     /// A web runtime made for a TSX app links such a set part by part (the
     /// parts whose exports the app imports, and those of the set as a
-    /// whole whenever it imports the set) when `#[native_module]` on a
-    /// module made it and everything it registers is in a part; any other
-    /// set, it links whole.
+    /// whole whenever it imports the set) when `#[native_module]` split it
+    /// and everything it registers is in a part; any other set, it links
+    /// whole.
     ///
     /// # Panics
     ///
     /// When the set has a part of that name already, or a part registers
     /// another.
     #[track_caller]
-    pub fn part(&mut self, name: &'static str, register: Part) -> &mut Self {
+    pub(crate) fn part(&mut self, name: &'static str, register: Part) -> &mut Self {
         assert!(
             !self.in_part,
             "part `{name}` is registered from another part{}: register parts one after another",
@@ -1385,7 +1386,7 @@ impl Registry {
         self
     }
 
-    /// The part registering now ([`Registry::part`]), if one is; if none
+    /// The part registering now (`Registry::part`), if one is; if none
     /// is, records that something is registered outside the parts. Every
     /// registration calls it.
     fn part_registering(&mut self) -> Option<&mut PartRecord> {
@@ -1397,7 +1398,7 @@ impl Registry {
     }
 
     /// Records that the part registering now, if one is, registers for the
-    /// set as a whole ([`Registry::part`]).
+    /// set as a whole (`Registry::part`).
     fn set_level(&mut self) -> &mut Self {
         if let Some(part) = self.part_registering() {
             part.set_level = true;
@@ -1405,7 +1406,7 @@ impl Registry {
         self
     }
 
-    /// The parts the set was registered in ([`Registry::part`]), in order.
+    /// The parts the set was registered in (`Registry::part`), in order.
     pub(crate) fn part_records(&self) -> &[PartRecord] {
         &self.parts
     }
@@ -1416,7 +1417,7 @@ impl Registry {
         self.module_form && !self.outside_parts
     }
 
-    /// Records that `#[native_module]` on a module makes the set
+    /// Records that `#[native_module]` makes the set
     /// (`__private::native_module_parts`).
     pub(crate) fn set_module_form(&mut self) {
         self.module_form = true;

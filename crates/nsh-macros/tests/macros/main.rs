@@ -33,64 +33,36 @@ fn components(components: &RefCell<Vec<&'static str>>) {
     components.borrow_mut().push("ios");
 }
 
-// `#[native_module]` on a module, as an app's crate has it at its root:
-// each function marked `#[part]` is a part of the set, whatever its
-// visibility (`native_module`'s tests).
+// `#[native_module]` as an app's crate has it at its root: each component
+// it registers directly is a part of its own (`native_module`'s tests).
+/// The components of the set.
+pub mod ui {
+    #![allow(missing_docs, reason = "test components")]
+    use nsh_core::element::{IntoElement, NoEvent, Props, Scope, component, view};
+
+    /// A badge.
+    #[derive(Clone, PartialEq, Props)]
+    pub struct BadgeProps {}
+
+    #[component]
+    pub fn Badge(_props: BadgeProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
+
+    /// A chip.
+    #[derive(Clone, PartialEq, Props)]
+    pub struct ChipProps {}
+
+    #[component]
+    pub fn Chip(_props: ChipProps, _cx: Scope<NoEvent>) -> impl IntoElement {
+        view()
+    }
+}
+
 #[nsh_core::element::native_module("macros-test/ui")]
-mod native {
-    use nsh_core::element::Registry;
-
-    /// The first part.
-    #[part]
-    fn first(registry: &mut Registry) {
-        registry.native_values(&["First"]);
-    }
-
-    /// A part left out of this build: nothing is made for it.
-    #[part]
-    #[cfg(any())]
-    fn never(registry: &mut Registry) {
-        registry.native_values(&["Never"]);
-    }
-
-    /// A part named by a raw identifier: `type`.
-    #[part]
-    pub(crate) fn r#type(registry: &mut Registry) {
-        registry.native_values(&["Type"]);
-        helper();
-    }
-
-    /// A part that registers for the set as a whole.
-    #[part]
-    pub(super) fn setup(registry: &mut Registry) {
-        registry.setup(|| {});
-    }
-
-    /// A part with attributes of its own in `cfg_attr`s: what is made for
-    /// it keeps only the `cfg`s in them.
-    #[part]
-    #[cfg_attr(all(), inline(never))]
-    #[cfg_attr(all(), cfg(test), allow(clippy::needless_pass_by_ref_mut))]
-    fn kept(registry: &mut Registry) {
-        registry.native_values(&["Kept"]);
-    }
-
-    /// Two parts of one name, under `cfg`s that exclude each other.
-    #[part]
-    #[cfg(test)]
-    fn twin(registry: &mut Registry) {
-        registry.native_values(&["Twin"]);
-    }
-
-    /// The other one, left out of this build.
-    #[part]
-    #[cfg(not(test))]
-    fn twin(registry: &mut Registry) {
-        registry.native_values(&["Other twin"]);
-    }
-
-    /// Not a part: not marked, of any shape.
-    pub(crate) fn helper() -> usize {
-        0
-    }
+fn native(registry: &mut nsh_core::element::Registry) {
+    use ui::*;
+    registry.native_values(&["First"]);
+    registry.register::<Badge>().register::<ui::Chip>();
+    registry.setup(|| {});
 }

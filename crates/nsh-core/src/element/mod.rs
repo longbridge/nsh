@@ -156,8 +156,8 @@ pub use self::{
     },
     component::{
         Api, BuiltInScrollbar, Component, ComponentError, ComponentSpec, Event, EventSpec,
-        HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, Part, PropDecode, PropKind,
-        PropSpec, Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
+        HOST_PROPS, Method, MethodSpec, Methods, NoEvent, Param, PropDecode, PropKind, PropSpec,
+        Props, Registry, Root, ScrollbarSource, ScrollbarThemeValue, declarations,
     },
     element_ref::{
         ComponentRef, ElementRef, ElementTarget, EvaluateOptions, Evaluation, FollowTarget,
@@ -340,12 +340,22 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
-    /// Records that `#[native_module]` on a module makes `registry`: each
+    /// Records that `#[native_module]` makes `registry`: each
     /// of its parts has a function of its own (`app::__nsh_native_parts`),
     /// so a web runtime made for an app can link it part by part, when
-    /// everything it registers is in a part ([`super::Registry::part`]).
+    /// everything it registers is in a part (`Registry::part`).
     pub fn native_module_parts(registry: &mut super::Registry) {
         registry.set_module_form();
+    }
+
+    /// Registers part `name` of a set `#[native_module]` split
+    /// (`super::Registry::part`).
+    pub fn native_module_part(
+        registry: &mut super::Registry,
+        name: &'static str,
+        register: fn(&mut super::Registry),
+    ) {
+        registry.part(name, register);
     }
 
     /// Stands in for the entry `#[native_components(…)]` makes for a
