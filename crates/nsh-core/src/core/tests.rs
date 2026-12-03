@@ -18712,6 +18712,48 @@ mod components {
         let batch = c.commit().unwrap();
         assert_eq!(TOLD.with(|t| t.take()), [(false, false), (true, true)]);
         assert_eq!(parent_of(&batch, 12), Some(2));
+        // The earlier unwrapped view stays placed rather than being dropped
+        // when siblings change around it.
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id } if *id == 10)),
+            "kept unwrapped child must not be detached"
+        );
+        let k2 = c.key(2).unwrap() as usize;
+        assert!(
+            c.nodes[k2]
+                .children
+                .iter()
+                .any(|&k| c.nodes[k as usize].id == 10),
+            "kept unwrapped child stays attached to the component's view"
+        );
+
+        // Removing the inserted sibling keeps the original unwrapped child too.
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: 2,
+                child: 12,
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id } if *id == 10)),
+            "kept unwrapped child must not be detached when a sibling leaves"
+        );
+        let k2 = c.key(2).unwrap() as usize;
+        assert!(
+            c.nodes[k2]
+                .children
+                .iter()
+                .any(|&k| c.nodes[k as usize].id == 10),
+            "kept unwrapped child stays attached after a sibling leaves"
+        );
     }
 
     /// Places the app's children as they are, in its view.
