@@ -32,6 +32,8 @@ pub(crate) struct DevSession {
     /// not the app's.
     watch_ignored: Vec<PathBuf>,
     release: bool,
+    /// The platform ID shared with the host for this run.
+    app_id: Option<String>,
     server: DevServer,
     /// Whether other machines may connect.
     devices: Arc<Devices>,
@@ -78,6 +80,7 @@ impl DevSession {
         listen: Listen,
         release: bool,
         limits: Option<nsh_core::js::HostLimits>,
+        app_id: Option<&str>,
     ) -> anyhow::Result<DevSession> {
         let entry = dunce::canonicalize(entry)
             .with_context(|| format!("entry not found: {}", entry.display()))?;
@@ -125,6 +128,7 @@ impl DevSession {
             src_dir,
             watch_ignored,
             release,
+            app_id: app_id.map(str::to_owned),
             server,
             devices,
             hot: Default::default(),
@@ -356,8 +360,13 @@ impl DevSession {
             return;
         }
         self.server.building();
+        let id = || {
+            self.app_id
+                .clone()
+                .or_else(|| crate::package::app_id(&self.entry).ok())
+        };
         if self.release {
-            match build::compile(&self.entry, true) {
+            match build::compile_with_id(&self.entry, true, self.app_id.as_deref()) {
                 Ok(built) => {
                     self.note_web_view(built.native_use.as_ref().is_none_or(|u| u.web_view));
                     self.watch_files.replace(built.watch_files.clone());
@@ -371,7 +380,7 @@ impl DevSession {
                         nsh_dev::AppInfo {
                             capabilities,
                             url_schemes: built.url_schemes,
-                            id: crate::package::app_id(&self.entry).ok(),
+                            id: id(),
                             window: crate::package::window_json(&self.entry),
                             application: crate::package::application_json(&self.entry),
                         },
@@ -415,7 +424,7 @@ impl DevSession {
                     nsh_dev::AppInfo {
                         capabilities,
                         url_schemes: built.url_schemes,
-                        id: crate::package::app_id(&self.entry).ok(),
+                        id: id(),
                         window: crate::package::window_json(&self.entry),
                         application: crate::package::application_json(&self.entry),
                     },
@@ -860,7 +869,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entry = dir.join("App.tsx");
         std::fs::write(&entry, "export default function App() { return null; }\n").unwrap();
-        let session = super::DevSession::start(&entry, on_network(0), false, None).unwrap();
+        let session = super::DevSession::start(&entry, on_network(0), false, None, None).unwrap();
         let expected = format!("ws://127.0.0.1:{}{}", session.port(), super::WS_PATH);
         assert_eq!(session.loopback_url(), expected);
         std::fs::remove_dir_all(&dir).unwrap();
