@@ -39,12 +39,32 @@ pub fn TextChild(props: TextChildProps) -> impl IntoElement {
     text(move || props.children.get())
 }
 
+/// The props of [`Hint`].
+#[derive(Debug, Clone, PartialEq, Props)]
+pub struct HintProps {
+    /// What it says.
+    pub text: Prop<SharedString>,
+}
+
+/// A muted line under a [`Gauge`], which the gauge makes by name: TSX
+/// never imports it. Its root is a view: a component made by name holds a
+/// view until its part loads, and a root takes its kind only once.
+#[component]
+pub fn Hint(props: HintProps) -> impl IntoElement {
+    view().child(
+        text(move || props.text.get())
+            .text_sm()
+            .text_color(move || nsh_base::theme().muted_foreground),
+    )
+}
+
 /// The crate's UI set: what `App.tsx` imports from `rust-exports/native`.
 #[native_module("rust-exports/native")]
 fn native(registry: &mut Registry) {
     registry
         .register::<Gauge>()
         .register::<TextChild>()
+        .register::<Hint>()
         .module::<Ledger>()
         .class::<Account>();
 }

@@ -96,4 +96,11 @@ pub fn Gauge(props: GaugeProps, cx: Scope<GaugeEvent>) -> impl IntoElement {
                 ),
         )
         .child(props.children)
+        // Made by name, as TSX makes a component: `App.tsx` never imports
+        // `Hint`, so a web build leaves its part out of the main module, in
+        // the side module of the set's other parts that loads when the
+        // first gauge mounts.
+        .child(ComponentElement::<crate::Hint>::by_name(crate::HintProps {
+            text: format!("Press to add {:.0}", props.step.get_untracked()).into(),
+        }))
 }

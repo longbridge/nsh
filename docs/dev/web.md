@@ -311,6 +311,16 @@ one set in the set's order; a part gated after joins the running set, last, so t
 (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
 main module.
 
+Rust code may make by name (`ComponentElement::by_name`) a component of an app's set the app does not link. A TSX
+app's runtime therefore has, per set, a gate that registers all of it: the set's one gate, or for a split set
+`nsh_ui_set_<specifier>___all` (`ui_set_all!`, which adds every part; those added already add nothing). Its
+`nsh_app_init` (`ui_sets_on_demand!`, which `nsh.js` calls after the gates) says which of them registers each
+component (`add_on_demand`). `nsh package` publishes those the app does not keep as side modules (`web::on_demand_gates`)
+rather than leaving them out: one per set, not per part, so a large set does not use up `MAX_LAZY`. `request_part`,
+installed in every runtime, asks for `nsh/base`'s part in a Rust app's runtime, else for the set's gate
+(`loadData("ui_set:<gate>")`), and warns once of a name neither registers. A Rust app's runtime registers its sets
+whole. `rust_app::check_specifiers` refuses a part whose gate is named as the gate of all the parts.
+
 ### Historical QuickJS package sizes
 
 The web ran QuickJS in WebAssembly until 2026-10; those measurements do not apply to the current runtimes.
