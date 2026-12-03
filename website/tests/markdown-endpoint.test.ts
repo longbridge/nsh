@@ -29,6 +29,13 @@ test('root content links become absolute Markdown URLs below the base', () => {
   );
 });
 
+test("a root content link's trailing slash is dropped", () => {
+  const body = '[OTA](/docs/ota-updates/) [List](/elements/list/#props)';
+  expect(rewriteMarkdownLinks(body, page('docs/app-updates.md'))).toBe(
+    `[OTA](${site}/docs/ota-updates.md) [List](${site}/elements/list.md#props)`,
+  );
+});
+
 test('other root links become absolute below the base without a Markdown extension', () => {
   const body = `[Playground](/playground) [Gallery](/gallery) [Index](/llms.txt) [Based](${base}/playground)`;
   expect(rewriteMarkdownLinks(body, page('docs/platforms.md'))).toBe(

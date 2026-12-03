@@ -21,7 +21,7 @@ export function rewriteMarkdownLinks(body: string, file: string): string {
     if (link.startsWith('/')) {
       const route = base && (target === base || target.startsWith(`${base}/`)) ? target.slice(base.length) || '/' : target;
       const content = /^\/(?:[^/]+\/)?(?:docs|elements|modules)(?:\/|$)/.test(route);
-      const path = content ? `${route.replace(/\.md$/, '').replace(/\/index$/, '')}.md` : route;
+      const path = content ? `${route.replace(/\.md$/, '').replace(/\/(?:index)?$/, '')}.md` : route;
       return `](${SITE_URL}${base}${path}${hash})`;
     }
     if (!target.endsWith('.md')) return whole;
