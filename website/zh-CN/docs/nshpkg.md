@@ -1,13 +1,13 @@
 ---
 title: nshpkg
-description: "用签名包（.nshpkg）做动态 OTA 更新：怎样开发和集成，应用怎样接收、试运行和回滚，以及同一机制还能下发什么：发布后的新功能、Beta 和客户定制版，以及开源应用的闭源 Pro 版。"
+description: "nshpkg 让整个应用或其中一部分功能以插件方式更新和嵌入：怎样开发和集成，应用怎样接收、试运行和回滚，以及它还能下发什么：发布后的新功能、Beta 和客户定制版，以及开源应用的闭源 Pro 版。"
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-签名包（`.nshpkg`）是应用的 TSX，由 `nsh publish` 构建并签名。已安装的应用下载它，用自己信任的密钥校验，然后用它替换随应用发布的代码运行。它的主要用途是**动态 OTA 更新**：不发新的应用构建、不等商店审核，就能把修复或新页面推到每一份已安装的应用上，iOS 和 Android 也一样。
+nshpkg（`.nshpkg`）让整个应用，或应用的一部分功能，以插件的方式更新和嵌入。它装的是应用的 TSX，由 `nsh publish` 构建。已安装的应用下载它，运行前用自己信任的密钥校验签名，然后用它替换随应用发布的代码运行，或把它作为一个模块嵌入进来。最常见的用途是**动态 OTA 更新**：不发新的应用构建、不等商店审核，就能把修复或新页面推到每一份已安装的应用上，iOS 和 Android 也一样。
 
 本文先讲包里有什么、怎样为它开发、怎样接入应用和发布流程，再讲同一机制还能下发什么。每一步的完整说明见 [OTA 更新](./ota-updates.md)。
 
@@ -40,7 +40,7 @@ group: start
 
 ### 密钥
 
-密钥只需生成一次，所有 `.secret` 都不进仓库（[签名包](./signed-packages.md#密钥两个层级)）：
+密钥只需生成一次，所有 `.secret` 都不进仓库（[签名与校验](./signed-packages.md#密钥两个层级)）：
 
 ```sh
 nsh keygen keys/root      # 应用信任它；keys/root.secret 离线保存
@@ -133,7 +133,7 @@ gh release create v1.2.1 dist/com.example.studio-13.nshpkg dist/latest.json dist
 这是一个真实做法，来自一个桌面工具：免费版在 GitHub 开源，另有付费 Pro 版。
 
 - 开源应用本身完整可用，任何人都能阅读、构建和修改。
-- Pro 代码放在私有仓库，只以签名包的形式下发。
+- Pro 代码放在私有仓库，只以 nshpkg 的形式下发。
 - 用户只装一个应用。Pro 的页面以标签页、菜单项和按钮的形式出现在他们已经在用的界面里。
 
 包替换的是应用的 TSX，所以 Pro 和免费版界面是同一个程序，共用状态、主题和组件。正因如此，Pro 才能在已有界面里加一个标签页，而不是另开一个窗口。
@@ -203,7 +203,7 @@ export function PlannerTool() {
 ## 另请参阅
 
 - [OTA 更新](./ota-updates.md)：密钥、CI 发布、应用内流程、试运行和回滚
-- [签名包](./signed-packages.md)：密钥、证书、校验和吊销
+- [签名与校验](./signed-packages.md)：nshpkg 的密钥、证书、校验和吊销
 - [应用更新](./app-updates.md)：更新整个应用
 - [沙箱与能力](./sandbox-and-capabilities.md)：包能做什么
 - [nshm](./nshm.md)：随应用发布的 Rust

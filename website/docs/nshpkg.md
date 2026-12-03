@@ -1,14 +1,15 @@
 ---
 title: nshpkg
-description: "Signed packages (.nshpkg) for dynamic OTA updates: how to develop and integrate them, how the app picks them up and rolls back, and what else they deliver: features after release, beta and customer editions, and a closed-source Pro edition of an open-source app."
+description: "nshpkg lets a whole app, or part of its features, be updated and embedded as a plugin: how to develop and integrate it, how the app picks it up and rolls back, and what else it delivers: features after release, beta and customer editions, and a closed-source Pro edition of an open-source app."
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-A signed package (`.nshpkg`) is an app's TSX, built and signed by `nsh publish`. The installed app downloads it,
-checks it against the keys it trusts and runs it in place of the code it shipped with. Its main job is **dynamic OTA
+An nshpkg (`.nshpkg`) lets a whole app, or part of its features, be updated and embedded as a plugin. It holds the
+app's TSX, built by `nsh publish`. The installed app downloads it, verifies its signature against the keys it trusts,
+and runs it in place of the code it shipped with or embeds it as a module. Its most common use is **dynamic OTA
 updates**: ship a fix or a new screen to every installed copy, iOS and Android included, without a new app build or a
 store review.
 
@@ -54,7 +55,7 @@ sources become either an app build (`nsh package`) or a package (`nsh publish`).
 
 ### Keys
 
-Make the keys once and keep every `.secret` out of the repository ([Signed packages](./signed-packages.md#keys-two-levels)):
+Make the keys once and keep every `.secret` out of the repository ([Signing and verification](./signed-packages.md#keys-two-levels)):
 
 ```sh
 nsh keygen keys/root      # the app trusts it; keep keys/root.secret offline
@@ -164,7 +165,7 @@ fixes:
 This is a real pattern, from a desktop tool with a free edition on GitHub and a paid Pro edition:
 
 - The open-source app is complete and useful on its own. Anyone can read, build and change it.
-- The Pro code lives in a private repository and ships only as a signed package.
+- The Pro code lives in a private repository and ships only as an nshpkg.
 - Users install one app. Pro pages appear as tabs, menu items and buttons inside the screens they already use.
 
 Because the package replaces the app's TSX, Pro and the free screens are one program with one state, one theme and
@@ -250,7 +251,7 @@ stays in Pro's TSX.
 ## See also
 
 - [OTA updates](./ota-updates.md): keys, releases from CI, the in-app flow, trial runs and rollback
-- [Signed packages](./signed-packages.md): keys, certificates, verification and revocation
+- [Signing and verification](./signed-packages.md): keys, certificates, verification and revocation for nshpkg
 - [App updates](./app-updates.md): updating the whole app
 - [Sandbox and capabilities](./sandbox-and-capabilities.md): what a package may do
 - [nshm](./nshm.md): the Rust that ships with the app
