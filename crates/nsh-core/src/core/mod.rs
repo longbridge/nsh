@@ -2551,8 +2551,10 @@ impl<M: TextEngine> Core<M> {
             if issued {
                 scroll.target = None;
             }
-            if !scroll.dependents.is_empty() {
+            if !scroll.pending.is_empty() {
                 scroll.pending.retain(|&(n, _)| n > applied);
+            }
+            if !scroll.dependents.is_empty() {
                 dependents = true;
             }
         }
@@ -11934,6 +11936,25 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The earliest index in `self.mount` where a newly issued `ScrollBy` for
+    /// `id` may be placed without overtaking an earlier counted scroll
+    /// (`ScrollBy` or `Command::ScrollTo`) already emitted for `id` in this batch.
+    pub(super) fn after_mounted_scroll(&self, id: NodeId) -> usize {
+        self.mount
+            .iter()
+            .rposition(|item| match item {
+                MountItem::Command {
+                    id: target,
+                    command: Command::ScrollTo { .. },
+                } => *target == id,
+                MountItem::ScrollBy { id: target, dx, dy } => {
+                    *target == id && (dx.0 != 0.0 || dy.0 != 0.0)
+                }
+                _ => false,
+            })
+            .map_or(0, |at| at + 1)
+    }
+
     /// Measures rendered cells, keeps the visible content anchored, picks
     /// the items to render and positions the cells of every list.
     fn update_lists(&mut self, relayout: bool) {
@@ -12077,7 +12098,7 @@ impl<M: TextEngine> Core<M> {
                 .list
                 .as_mut()
                 .expect("list")
-                .set_outer(o.start, o.offset, o.viewport, o.max, o.settled),
+                .set_outer(o.start, o.offset, o.viewport, o.min, o.max, o.settled),
             None => false,
         };
         let node = &self.nodes[key as usize];
@@ -12167,6 +12188,16 @@ impl<M: TextEngine> Core<M> {
             }
             _ => (0.0, 0.0),
         };
+        let asked_instant = outer
+            .is_none()
+            .then(|| {
+                self.nodes[key as usize]
+                    .scroll
+                    .as_ref()
+                    .and_then(|s| s.asked)
+                    .and_then(|a| a.instant_target())
+            })
+            .flatten();
         let list = self.nodes[key as usize].list.as_mut().expect("list");
         // Not on the first layout: there is nothing to clamp yet.
         let grew = outer.is_none() && list.viewport > 0.0 && main > list.viewport;
@@ -12179,6 +12210,12 @@ impl<M: TextEngine> Core<M> {
         let spliced = list.take_splice_anchor();
         anchor += spliced;
         let kept = anchor;
+        // Reconcile any queued instant outer scroll against this round's
+        // refreshed bounds before computing the window (e.g. a nested list
+        // truncated in the same commit that asked the outer list to jump).
+        if let Some(target) = asked_instant {
+            list.jump(list.clamped(target));
+        }
         // A row growing under its own layout animation (a reveal) moves
         // the end while its frames slide: a scroll to the new end would
         // land at once, ahead of them, so the list keeps its place.
@@ -12618,12 +12655,15 @@ impl<M: TextEngine> Core<M> {
         // Platforms clamp the offset to the content and the viewport:
         // scroll before the viewport grows or the content shrinks, and
         // after the content grows (a shrinking viewport's frame comes
-        // first anyway).
-        let frame_at = grew
+        // first anyway), without overtaking an earlier counted scroll for
+        // this view already emitted in this batch.
+        let frame_at = (grew && scroll_by.is_some())
             .then(|| {
-                self.mount
+                let after = self.after_mounted_scroll(id);
+                self.mount[after..]
                     .iter()
                     .position(|m| matches!(m, MountItem::Frame { id: f, .. } if *f == id))
+                    .map(|offset| after + offset)
             })
             .flatten();
         match (scroll_by, frame_at) {

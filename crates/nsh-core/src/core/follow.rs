@@ -219,7 +219,7 @@ impl<M: TextEngine> Core<M> {
             {
                 frame = shown(
                     frame,
-                    self.content_offset(scroll, n.list.as_deref()),
+                    self.content_offset(n, scroll),
                     scroll.zoom,
                     n.frame.size,
                 )?;
