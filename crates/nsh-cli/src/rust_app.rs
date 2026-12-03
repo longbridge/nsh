@@ -7100,7 +7100,8 @@ mod tests {
     /// cannot read it alone, and it is never retargeted (longbridge/nsh#4142).
     #[test]
     fn nshs_own_nshm_copy_is_not_read_for_retargeting() {
-        let dir = std::env::temp_dir().join(format!("nsh-rust-own-nshm-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-own-nshm-copy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let krate = dir.join("crates/nsh-extra");
         std::fs::create_dir_all(krate.join("src")).unwrap();
