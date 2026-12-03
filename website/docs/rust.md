@@ -731,8 +731,9 @@ registry) sees it without them, and code that only the web target compiles (a he
 else under a `cfg`) is not part of the check.
 
 A function that returns early, declares an item other than a `use` (a type, a constant), defines a macro, rebinds its
-parameter, calls a macro in a statement of its own before registering a component, or names the registry in code
-under a `cfg` (other than a statement of the registry's own methods) is not split, and the app links the whole set. When an app imports only some
+parameter, calls a macro in a statement of its own before registering a component (other than `log`'s or the standard
+library's named by its crate, `log::info!`), or names the registry in code under a `cfg` (other than a statement of
+the registry's own methods) is not split, and the app links the whole set. When an app imports only some
 components of such a set, `nsh package --target web` names the set and how many of its components every import
 keeps, and says when the set comes from a library the app cannot change.
 

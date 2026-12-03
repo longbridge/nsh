@@ -285,7 +285,7 @@ const CHAIN: &[&str] = &[
 /// its parameter is not a plain name, a statement declares an item other
 /// than a `use` (the parts could not name it), rebinds the parameter, or
 /// is a macro before a component's statement (it could declare what that
-/// names); the body leaves early or defines a macro ([`Check`]); or it
+/// names) other than the standard library's or `log`'s by its crate; the body leaves early or defines a macro ([`Check`]); or it
 /// names the parameter in code a `cfg` keeps or drops per target (under a
 /// `#[cfg]` or `#[cfg_attr]`, by `cfg!`), other than in a chain of the
 /// registry's own methods on it, which registers the same in any order.
@@ -317,7 +317,7 @@ fn split_body(item: &ItemFn) -> Option<Split> {
             }
             syn::Stmt::Item(_) => return None,
             syn::Stmt::Local(local) if binds(&local.pat, &param) => return None,
-            syn::Stmt::Macro(_) => macros = true,
+            syn::Stmt::Macro(m) => macros |= !by_std_crate(&m.mac.path),
             _ => {}
         }
         let tokens = quote!(#stmt);
@@ -404,6 +404,16 @@ fn chain(stmt: &syn::Stmt, param: &syn::Ident) -> Option<Vec<Link>> {
             _ => return None,
         }
     }
+}
+
+/// Whether `path` names a macro of the standard library or `log` through
+/// its crate (`log::info!`, `std::println!`), which expands to an
+/// expression that declares nothing a later statement could name.
+fn by_std_crate(path: &syn::Path) -> bool {
+    path.segments.len() > 1
+        && ["std", "core", "alloc", "log"]
+            .iter()
+            .any(|c| path.segments[0].ident == c)
 }
 
 /// Whether `stmt` is a chain of the registry's own methods ([`CHAIN`]) on
@@ -738,6 +748,12 @@ mod tests {
                     r.register::<A>();
                 }
             ),
+            parse_quote!(
+                fn native(r: &mut Registry) {
+                    info!("registering");
+                    r.register::<A>();
+                }
+            ),
             // A macro a block defines.
             parse_quote!(
                 fn native(r: &mut Registry) {
@@ -794,6 +810,18 @@ mod tests {
         for item in unsplit {
             assert!(split_body(&item).is_none(), "{}", quote::quote!(#item));
         }
+        // The standard library's and `log`'s macros by their crate declare
+        // nothing.
+        assert_eq!(
+            split(parse_quote!(
+                fn native(r: &mut Registry) {
+                    log::info!("registering");
+                    std::println!("registering");
+                    r.register::<A>();
+                }
+            )),
+            Some((vec!["A".into()], true))
+        );
         // What leaves a closure, an `async` block or a loop does not leave
         // the body. Reads of the set, helpers, macros after the components:
         // the describe program finds what they change.
