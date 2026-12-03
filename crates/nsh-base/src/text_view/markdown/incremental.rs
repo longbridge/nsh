@@ -1583,7 +1583,7 @@ mod tests {
             first.find("Last paragraph").unwrap()
         );
         let stable = stream.state.prefix.blocks[0].clone();
-        let Block::Paragraph { content } = &mut document.blocks[0] else {
+        let Block::Paragraph { content, .. } = &mut document.blocks[0] else {
             panic!("expected the settled paragraph");
         };
         content.clear();

@@ -319,6 +319,8 @@ pub(crate) struct AppWindow {
     /// Not shown yet: `Some(true)` once the commit that opened it is
     /// mounted (the next one shows it).
     pending: Option<bool>,
+    /// `focus()` came while it waited for its first frame.
+    focus_on_show: bool,
     header: Header,
     /// The window buttons at the start and the end, while the title bar is
     /// hidden.
@@ -604,6 +606,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
             attributes: WindowAttributes::default(),
             reported: None,
             pending: Some(false),
+            focus_on_show: false,
             header: Header::System,
             controls: None,
             tracker: Tracker::default(),
@@ -930,7 +933,8 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
     let Some((window, activates)) = surface.windows.borrow_mut().get_mut(&id).map(|w| {
         w.pending = None;
         w.active_once = false;
-        let activates = w.attributes.activate != Some(false);
+        let activates =
+            std::mem::take(&mut w.focus_on_show) || w.attributes.activate != Some(false);
         if activates {
             SHOWN.set(SHOWN.get() + 1);
             w.shown = SHOWN.get();
@@ -950,6 +954,7 @@ fn show(surface: &Rc<Surface>, id: NodeId) {
 fn hide(surface: &Surface, id: NodeId) {
     let Some(window) = surface.windows.borrow_mut().get_mut(&id).map(|w| {
         w.pending = None;
+        w.focus_on_show = false;
         w.window.clone()
     }) else {
         return;
@@ -1531,11 +1536,26 @@ fn request(surface: &Rc<Surface>, id: NodeId, request: &WindowRequest) {
         return log::debug!("window: no window for {id}");
     };
     match request {
-        WindowRequest::Show => show(surface, id),
+        WindowRequest::Show => {
+            // A window waiting for its first frame shows with it.
+            if surface
+                .windows
+                .borrow()
+                .get(&id)
+                .is_some_and(|w| w.pending.is_some())
+            {
+                return;
+            }
+            show(surface, id);
+        }
         WindowRequest::Hide => hide(surface, id),
         WindowRequest::Focus | WindowRequest::Restore => {
             if let Some(w) = surface.windows.borrow_mut().get_mut(&id) {
-                w.pending = None;
+                // It shows with its first frame, and takes the keyboard then.
+                if w.pending.is_some() {
+                    w.focus_on_show = true;
+                    return;
+                }
                 SHOWN.set(SHOWN.get() + 1);
                 w.shown = SHOWN.get();
             }
@@ -2897,6 +2917,97 @@ mod tests {
             assert!(removed(&surface, &view));
             assert!(removed(&surface, &second));
             assert!(removed(&surface, &third));
+        });
+    }
+
+    #[test]
+    fn focus_waits_for_first_frame_and_activates_when_shown() {
+        struct BackgroundGuard(bool);
+        impl Drop for BackgroundGuard {
+            fn drop(&mut self) {
+                BACKGROUND.set(self.0);
+                BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+            }
+        }
+
+        crate::gtk_test::run(|| {
+            let _bg = BackgroundGuard(BACKGROUND.replace(true));
+            BACKGROUND_KEY.with_borrow_mut(|k| k.take());
+
+            let surface = crate::gtk_test::surface();
+            let mut panel = OpenWindow::default();
+            panel.options.attributes.activate = Some(false);
+
+            let view = NshView::new(43, nsh_core::ViewKind::View);
+            open(&surface, &view, &panel);
+            let win = surface.windows.borrow()[&43].window.clone();
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // Show and Focus while waiting for the first frame must not show or focus early.
+            request(&surface, 43, &WindowRequest::Show);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+            request(&surface, 43, &WindowRequest::Focus);
+            assert!(opening(&surface));
+            assert!(!win.is_visible());
+            assert!(!is_focused(&win));
+
+            // First frame shows the panel and honors the deferred focus request.
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(!opening(&surface));
+            assert!(win.is_visible());
+            assert!(
+                is_focused(&win),
+                "deferred focus must activate even an activate=false panel on first show"
+            );
+
+            // Control: an activate=false panel without Focus shows without taking focus.
+            let passive = NshView::new(44, nsh_core::ViewKind::View);
+            open(&surface, &passive, &panel);
+            let passive_win = surface.windows.borrow()[&44].window.clone();
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(passive_win.is_visible());
+            assert!(
+                !is_focused(&passive_win),
+                "activate=false panel without Focus must remain unfocused on first show"
+            );
+
+            // Hide cancels a pending first-frame show and its deferred focus.
+            let hidden = NshView::new(45, nsh_core::ViewKind::View);
+            open(&surface, &hidden, &panel);
+            let hidden_win = surface.windows.borrow()[&45].window.clone();
+            request(&surface, 45, &WindowRequest::Focus);
+            assert!(!hidden_win.is_visible());
+            request(&surface, 45, &WindowRequest::Hide);
+            assert!(!hidden_win.is_visible());
+            assert!(!is_focused(&hidden_win));
+            assert!(!opening(&surface));
+
+            // Hide -> Show -> first frame: Hide clears pending and deferred focus,
+            // Show makes the window visible, and first-frame batches keep it visible
+            // without reviving the cancelled deferred focus.
+            let reshow = NshView::new(46, nsh_core::ViewKind::View);
+            open(&surface, &reshow, &panel);
+            let reshow_win = surface.windows.borrow()[&46].window.clone();
+            request(&surface, 46, &WindowRequest::Focus);
+            request(&surface, 46, &WindowRequest::Hide);
+            assert!(!reshow_win.is_visible());
+            request(&surface, 46, &WindowRequest::Show);
+            assert!(reshow_win.is_visible());
+            batch_applied(&surface);
+            batch_applied(&surface);
+            assert!(reshow_win.is_visible());
+            assert!(!is_focused(&reshow_win));
+
+            assert!(removed(&surface, &view));
+            assert!(removed(&surface, &passive));
+            assert!(removed(&surface, &hidden));
+            assert!(removed(&surface, &reshow));
         });
     }
 

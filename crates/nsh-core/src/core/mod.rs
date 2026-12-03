@@ -5224,6 +5224,11 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        // Clipping decides whether a nowrap line takes its ellipsis.
+        let clip_changed = !view_same
+            && !node.inline
+            && node.kind == Kind::Text
+            && node.view_style.overflow_hidden != new_view.overflow_hidden;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -5249,6 +5254,9 @@ impl<M: TextEngine> Core<M> {
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if clip_changed {
+            self.mark(key, dirty::TEXT_BUILD);
+        }
         if align_changed {
             self.mark_text_block(key);
         } else if content_align_changed && let Some(place) = self.placed_in_text(key) {
@@ -9691,10 +9699,20 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         // Its own style's and classes' (`numberOfLines`, `textOverflow`).
         let class = node.class_props.as_deref();
-        let max_lines = class.and_then(|c| c.number_of_lines).unwrap_or(0);
-        let ellipsize = class.and_then(|c| c.ellipsize).unwrap_or_default();
+        let explicit_ellipsize = class.and_then(|c| c.ellipsize);
+        let ellipsize = explicit_ellipsize.unwrap_or_default();
         let inherited = self.inherited_text_style(key);
         let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        // As in CSS, a nowrap line that clips and sets an ellipsis is cut
+        // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
+        let clamps_nowrap = no_wrap == Some(true)
+            && node.view_style.overflow_hidden
+            && explicit_ellipsize.is_some_and(|mode| mode != crate::EllipsizeMode::Clip);
+        let max_lines = match class.and_then(|c| c.number_of_lines) {
+            Some(lines) if lines > 0 => lines,
+            _ if clamps_nowrap => 1,
+            _ => 0,
+        };
         let (align, physical) = node
             .text_style
             .text_align

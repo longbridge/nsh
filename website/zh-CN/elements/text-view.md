@@ -114,7 +114,7 @@ fn release_notes() -> impl IntoElement {
 
 ```rust tabs
 use nsh_base::text_view;
-use nsh_base::text_view::{Block, Document, Inline};
+use nsh_base::text_view::{Block, ColumnAlign, Document, Inline};
 use nsh_core::prelude::*;
 
 fn shipping() -> impl IntoElement {
@@ -123,7 +123,12 @@ fn shipping() -> impl IntoElement {
 
 fn total() -> impl IntoElement {
     text_view().document(Document::new(vec![
-        Block::Heading { level: 2, content: vec![Inline::text("Total")], anchor: None },
+        Block::Heading {
+            level: 2,
+            content: vec![Inline::text("Total")],
+            anchor: None,
+            align: ColumnAlign::None,
+        },
         Block::paragraph(vec![Inline::Strong { content: vec![Inline::text("$42.00")] }]),
     ]))
 }
@@ -623,12 +628,12 @@ fn message() -> impl IntoElement {
 
 ## 文档模型
 
-`document` 属性和渲染函数收到的值都是普通对象，每个节点以 `type` 标明种类。类型从 `nsh/base` 导入：`TextViewDocument`、`TextViewBlock`、`TextViewInline`、`TextViewCodeBlock`、`TextViewTable`、`TextViewListItem`、`TextViewImage`、`TextViewFootnote`、`TextViewAlert` 和 `TextViewCustomNode`。在 Rust 中它们是 `nsh_base::text_view` 的类型（`Document`、`Block`、`Inline`、`CodeBlock`、`Table`、`ListItem`、`Image`、`Footnote`、`Alert`、`CustomNode`）：`Block` 和 `Inline` 是枚举，其变体是下表的类型改为 PascalCase（`Block::Heading { level, content, anchor }`、`Inline::Strong { content }`），字段相同，改为 snake case。
+`document` 属性和渲染函数收到的值都是普通对象，每个节点以 `type` 标明种类。类型从 `nsh/base` 导入：`TextViewDocument`、`TextViewBlock`、`TextViewInline`、`TextViewCodeBlock`、`TextViewTable`、`TextViewListItem`、`TextViewImage`、`TextViewFootnote`、`TextViewAlert` 和 `TextViewCustomNode`。在 Rust 中它们是 `nsh_base::text_view` 的类型（`Document`、`Block`、`Inline`、`CodeBlock`、`Table`、`ListItem`、`Image`、`Footnote`、`Alert`、`CustomNode`）：`Block` 和 `Inline` 是枚举，其变体是下表的类型改为 PascalCase（`Block::Heading { level, content, anchor, align }`、`Inline::Strong { content }`），字段相同，改为 snake case。
 
 | 块 `type` | 字段 |
 |---|---|
-| `paragraph` | `content` |
-| `heading` | `level`（1–6）、`content`、`anchor?` |
+| `paragraph` | `content`、`align?`（`"left"`、`"center"`、`"right"`，HTML 的 `<p align="center">` 或 `<div align="center">` 内的块） |
+| `heading` | `level`（1–6）、`content`、`anchor?`、`align?`（同段落） |
 | `blockquote` | `children`、`alert?`（`"note"`、`"tip"`、`"important"`、`"warning"`、`"caution"`） |
 | `list` | `ordered?`、`start?`、`loose?`、`items`（`{ checked?, children }`） |
 | `codeBlock` | `language?`、`meta?`、`code`、`id?`、`content?`、`wrap?` |
