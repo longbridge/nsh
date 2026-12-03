@@ -29,6 +29,8 @@ const MARKDOWN = `# Markdown title
 
 Read [the guide](https://example.com/guide) now.
 
+Estimates: ~1.1M 字符，~100~200 轮，~~旧价~~。
+
 - First item
 - Second item
 

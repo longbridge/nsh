@@ -124,6 +124,7 @@ The content is one of three props, read in this order:
   URL ends where CJK text or a curly quote starts: `https://example.com。下一句` links `https://example.com`. A URL
   written in angle brackets (`<https://zh.wikipedia.org/wiki/中文>`) or as a link keeps every character.
   A tag that names no HTML element and no `tag` extension (`<US tech>`, `<公司名>`) shows as written.
+  Strikethrough takes two tildes (`~~gone~~`); one is text, as in `~1.1M` or `100~200`.
 - **`html`**: HTML as a reader shows it. Text, structure and inline formatting come through, text colors too (a
   `<span style="color: …">` or a `<font color="…">` is a `textStyle` in its color); scripts, styles, form
   controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body). A table has

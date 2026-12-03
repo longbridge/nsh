@@ -685,6 +685,7 @@ expect Markdown title
 style text:"Markdown title" fontWeight 600
 prop text:"Markdown title" role header
 expect Read the guide now.
+expect Estimates: ~1.1M 字符，~100~200 轮，旧价。
 expect First item
 expect Second item
 expect Name
