@@ -488,6 +488,19 @@ final class TextLayouts {
     }
 
     /**
+     * The lines of a final layout {@code l} that show: at most its text's line limit. With an ellipsis
+     * {@code StaticLayout} stops there itself; cut without one (`text-clip`) it lays out every line.
+     */
+    static int shownLines(Layout l) {
+        int count = l.getLineCount();
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return count;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        if (owner.length == 0 || owner[0].prepared == null || owner[0].prepared.maxLines <= 0) return count;
+        return Math.min(count, owner[0].prepared.maxLines);
+    }
+
+    /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
      * once, while {@code l} lives; {@code l} itself when it is not over one.
@@ -641,12 +654,12 @@ final class TextLayouts {
         // again, with the same breaks (the core caches layouts per width).
         CharSequence measured = s;
         Owner owner = null;
+        // `geometry` and `shownLines` reach this text's `Prepared` through its spans.
+        if (s.length() > 0) {
+            owner = new Owner();
+            s.setSpan(owner, 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         if (android.os.Build.VERSION.SDK_INT >= 28) {
-            // `geometry` reaches this text's `Prepared` through its spans.
-            if (s.length() > 0) {
-                owner = new Owner();
-                s.setSpan(owner, 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
             PrecomputedText.Params params = new PrecomputedText.Params.Builder(paint)
                     .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
                     .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
@@ -724,7 +737,7 @@ final class TextLayouts {
     static float[] lines(Object layout, float density) {
         if (!(layout instanceof Layout)) return new float[0];
         Layout l = (Layout) layout;
-        int count = l.getLineCount();
+        int count = shownLines(l);
         float[] out = new float[count * LINE_FLOATS];
         android.graphics.Rect bounds = new android.graphics.Rect();
         TextPaint paint = new TextPaint(l.getPaint());
@@ -762,7 +775,7 @@ final class TextLayouts {
         Attachment[] spans = spanned.getSpans(0, text.length(), Attachment.class);
         java.util.Arrays.sort(spans, (a, b) -> spanned.getSpanStart(a) - spanned.getSpanStart(b));
         float[] out = new float[spans.length * 2];
-        int lines = l.getLineCount();
+        int lines = shownLines(l);
         for (int i = 0; i < spans.length; i++) {
             Attachment a = spans[i];
             int at = spanned.getSpanStart(a);
@@ -824,7 +837,7 @@ final class TextLayouts {
         if (lines == 0) return 0;
         x *= density;
         y *= density;
-        int line = l.getLineForVertical((int) y);
+        int line = Math.min(l.getLineForVertical((int) y), Math.max(0, shownLines(l) - 1));
         // Android's nearest caret. On a line that is not the text's last it stops
         // before the line's last character (to Android the line's end is the next
         // line's start), which also keeps it before a break character.
