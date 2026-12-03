@@ -58042,6 +58042,523 @@ fn a_row_aligned_by_baseline_lines_its_texts_up_by_their_first_baselines() {
 }
 
 #[test]
+fn a_row_aligned_by_baseline_propagates_a_nested_texts_first_baseline() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let text = |id, raw, size: f32, body: &str| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::SetStyle {
+                id,
+                style: style(&[("fontSize", StyleValue::Number(size))]),
+                patch: Default::default(),
+            },
+            Op::CreateText {
+                id: raw,
+                text: body.into(),
+            },
+            insert(id, raw),
+        ]
+    };
+    // Row (2): direct 30pt text (3), a rolling-style nested wrapper (5 -> 6 -> 7: 30pt),
+    // a padded multi-level wrapper (9 -> 10 -> 11: 10pt), and a plain flex-row wrapper (13 -> 14: 10pt).
+    let mut ops = vec![
+        view(2),
+        class_op(2, "flex-row items-baseline"),
+        view(5),
+        class_op(5, "flex-row items-baseline"),
+        view(6), // default flex-col (align-items: stretch)
+        view(9),
+        style_op(
+            9,
+            &[
+                ("flexDirection", StyleValue::Str("row")),
+                ("paddingTop", StyleValue::Number(4.0)),
+            ],
+        ),
+        view(10),
+        style_op(10, &[("paddingTop", StyleValue::Number(2.0))]),
+        view(13),
+        class_op(13, "flex-row"),
+    ];
+    ops.extend(text(3, 4, 30.0, "Heat"));
+    ops.extend(text(7, 8, 30.0, "50"));
+    ops.extend(text(11, 12, 10.0, "Yes"));
+    ops.extend(text(14, 15, 10.0, "now"));
+    ops.extend([
+        insert(6, 7),
+        insert(5, 6),
+        insert(10, 11),
+        insert(9, 10),
+        insert(13, 14),
+        insert(2, 3),
+        insert(2, 5),
+        insert(2, 9),
+        insert(2, 13),
+        insert(ROOT_ID, 2),
+    ]);
+    for op in ops {
+        c.apply(op).unwrap();
+    }
+    let batch = c.commit().unwrap();
+    let top = |id| frame_of(&batch, id).map(|f| f.origin.y.0);
+    // 30pt text: height 37.5, baseline 28.5.
+    // Same-size wrapped text (5 -> 6 -> 7) has baseline 28.5 too, so neither shifts
+    // (before the fix, 5 fell back to its 37.5 bottom edge, pushing 3 down by 9pt).
+    assert_eq!(top(3), Some(0.0));
+    assert_eq!(top(5), Some(0.0));
+    // Padded wrapper (9 -> 10 -> 11): 4 + 2 + 9.5 = 15.5 baseline -> starts at 28.5 - 15.5 = 13.
+    // (Bottom-edge fallback would put it at 28.5 - (4 + 2 + 12.5) = 10.)
+    assert_eq!(top(9), Some(13.0));
+    // Plain flex-row wrapper without its own items-baseline (13 -> 14): 9.5 baseline -> starts at 19.
+    assert_eq!(top(13), Some(19.0));
+}
+
+#[test]
+fn baseline_caches_invalidate_across_style_changes_moves_and_fixed_wrappers() {
+    let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let view = |id| Op::Create { id, tag: Tag::View };
+    let text = |id, raw, size: f32, body: &str| {
+        [
+            Op::Create { id, tag: Tag::Text },
+            Op::SetStyle {
+                id,
+                style: style(&[("fontSize", StyleValue::Number(size))]),
+                patch: Default::default(),
+            },
+            Op::CreateText {
+                id: raw,
+                text: body.into(),
+            },
+            insert(id, raw),
+        ]
+    };
+    // Row 2 starts as flex-end so every descendant caches with Aligned::Edges:
+    // - 3: 30pt text (baseline 28.5, height 37.5)
+    // - 5 -> 6: wrapped 10pt text (baseline 9.5, height 12.5)
+    // - 8: fixed-height 10pt text (height 20, baseline 9.5)
+    // - 10 -> 11: fixed-size flex box (40x20, flexShrink: 0) wrapping 10pt text (baseline 9.5)
+    // Row 20 is another flex-end row holding a wrapped 10pt text (21 -> 22) that will be moved into Row 2.
+    let mut ops = vec![
+        view(2),
+        style_op(
+            2,
+            &[
+                ("flexDirection", StyleValue::Str("row")),
+                ("alignItems", StyleValue::Str("flex-end")),
+            ],
+        ),
+        view(5),
+        view(10),
+        style_op(
+            10,
+            &[
+                ("width", StyleValue::Number(40.0)),
+                ("height", StyleValue::Number(20.0)),
+                ("flexShrink", StyleValue::Number(0.0)),
+            ],
+        ),
+        view(20),
+        style_op(
+            20,
+            &[
+                ("flexDirection", StyleValue::Str("row")),
+                ("alignItems", StyleValue::Str("flex-end")),
+            ],
+        ),
+        view(21),
+    ];
+    ops.extend(text(3, 4, 30.0, "Big"));
+    ops.extend(text(6, 7, 10.0, "Wrap"));
+    ops.extend([
+        Op::Create {
+            id: 8,
+            tag: Tag::Text,
+        },
+        style_op(
+            8,
+            &[
+                ("fontSize", StyleValue::Number(10.0)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ),
+        Op::CreateText {
+            id: 9,
+            text: "Fix".into(),
+        },
+        insert(8, 9),
+    ]);
+    ops.extend(text(11, 12, 10.0, "Box"));
+    ops.extend(text(22, 23, 10.0, "Moved"));
+    ops.extend([
+        insert(5, 6),
+        insert(10, 11),
+        insert(2, 3),
+        insert(2, 5),
+        insert(2, 8),
+        insert(2, 10),
+        insert(21, 22),
+        insert(20, 21),
+        insert(ROOT_ID, 2),
+        insert(ROOT_ID, 20),
+    ]);
+    for op in ops {
+        c.apply(op).unwrap();
+    }
+    let mut frames: std::collections::HashMap<NodeId, Bounds<Points>> =
+        std::collections::HashMap::new();
+    let record = |frames: &mut std::collections::HashMap<NodeId, Bounds<Points>>,
+                  batch: &MountBatch| {
+        for item in &batch.items {
+            if let MountItem::Frame { id, frame } = *item {
+                frames.insert(id, frame);
+            }
+        }
+    };
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    // Initially flex-end in a 37.5-tall row (17.5 rounds to 18):
+    assert_eq!(frames[&5].origin.y.0, 25.0);
+    assert_eq!(frames[&8].origin.y.0, 18.0);
+    assert_eq!(frames[&10].origin.y.0, 18.0);
+
+    // 1. Switch Row 2 from flex-end to baseline: cached wrapper, fixed-height text,
+    //    and fixed-size box must all drop their Edges caches and align on baseline 28.5 (y = 19).
+    c.apply(style_op(
+        2,
+        &[
+            ("flexDirection", StyleValue::Str("row")),
+            ("alignItems", StyleValue::Str("baseline")),
+        ],
+    ))
+    .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&3].origin.y.0, 0.0);
+    assert_eq!(frames[&5].origin.y.0, 19.0);
+    assert_eq!(frames[&8].origin.y.0, 19.0);
+    assert_eq!(frames[&10].origin.y.0, 19.0);
+
+    // 2. Grow the text inside fixed-size box 10 (fontSize 10 -> 20, baseline 9.5 -> 19):
+    //    box 10 must not act as a relayout boundary hiding its changed baseline from Row 2.
+    c.apply(style_op(11, &[("fontSize", StyleValue::Number(20.0))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&10].origin.y.0, 10.0); // 28.5 - 19 = 9.5, rounded to 10
+
+    // 3. Toggle alignSelf on wrapper 5 (flex-end -> cleared back to baseline):
+    //    Row 2 is now 39 tall (text 8 is 20 tall starting at y = 19), so 12.5-tall
+    //    wrapper 5 sits at 39 - 12.5 = 26.5 (rounded bottom-aligned: 26).
+    c.apply(style_op(5, &[("alignSelf", StyleValue::Str("flex-end"))]))
+        .unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&2].size.height.0, 39.0);
+    assert_eq!(frames[&5].origin.y.0, 26.0);
+    c.apply(style_op(5, &[])).unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&5].origin.y.0, 19.0);
+
+    // 4. Move already-laid-out wrapped text 21 from flex-end Row 20 into baseline Row 2:
+    c.apply(Op::Remove {
+        parent: 20,
+        child: 21,
+    })
+    .unwrap();
+    c.apply(insert(2, 21)).unwrap();
+    let batch = c.commit().unwrap();
+    record(&mut frames, &batch);
+    assert_eq!(frames[&21].origin.y.0, 19.0);
+}
+
+#[test]
+fn incremental_baseline_layout_equals_layout_from_scratch() {
+    use std::collections::HashMap;
+
+    // Stress-test incremental baseline propagation, cache invalidation,
+    // relayout boundaries, style toggles and reparenting against fresh layout.
+    for seed in 0..24u64 {
+        let mut rng = (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        #[derive(Clone)]
+        struct Entry {
+            parent: NodeId,
+            text: Option<(NodeId, String)>,
+            style: Vec<(&'static str, StyleVal)>,
+            children: Vec<NodeId>,
+        }
+        #[derive(Clone, Copy)]
+        enum StyleVal {
+            N(f32),
+            S(&'static str),
+        }
+        fn mk_style(id: NodeId, pairs: &[(&'static str, StyleVal)]) -> Op {
+            let props: Vec<(&str, StyleValue<'_>)> = pairs
+                .iter()
+                .map(|&(k, v)| match v {
+                    StyleVal::N(n) => (k, StyleValue::Number(n)),
+                    StyleVal::S(s) => (k, StyleValue::Str(s)),
+                })
+                .collect();
+            style_op(id, &props)
+        }
+        let mut nodes: HashMap<NodeId, Entry> = HashMap::new();
+        nodes.insert(
+            ROOT_ID,
+            Entry {
+                parent: ROOT_ID,
+                text: None,
+                style: Vec::new(),
+                children: Vec::new(),
+            },
+        );
+        let mut next_id: NodeId = 2;
+        let mut c = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+        let mut frames: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+
+        let pick_style = |next: &mut dyn FnMut() -> u64, is_text: bool| {
+            let mut s = Vec::new();
+            if is_text {
+                let sizes = [10.0, 16.0, 24.0, 32.0];
+                s.push((
+                    "fontSize",
+                    StyleVal::N(sizes[(next() as usize) % sizes.len()]),
+                ));
+                if next().is_multiple_of(3) {
+                    let hs = [16.0, 28.0];
+                    s.push(("height", StyleVal::N(hs[(next() as usize) % hs.len()])));
+                }
+            } else {
+                let dirs = ["row", "column"];
+                s.push((
+                    "flexDirection",
+                    StyleVal::S(dirs[(next() as usize) % dirs.len()]),
+                ));
+                let displays = ["flex", "flex", "flex", "grid", "none"];
+                let d = displays[(next() as usize) % displays.len()];
+                if d != "flex" {
+                    s.push(("display", StyleVal::S(d)));
+                }
+                let aligns = ["baseline", "baseline", "flex-end", "center", "stretch"];
+                s.push((
+                    "alignItems",
+                    StyleVal::S(aligns[(next() as usize) % aligns.len()]),
+                ));
+                if next().is_multiple_of(4) {
+                    s.push((
+                        "paddingTop",
+                        StyleVal::N([0.0, 3.0, 6.0][(next() as usize) % 3]),
+                    ));
+                }
+                if next().is_multiple_of(4) {
+                    s.push(("width", StyleVal::N(40.0)));
+                    s.push(("height", StyleVal::N(24.0)));
+                    s.push(("flexShrink", StyleVal::N(0.0)));
+                }
+            }
+            if next().is_multiple_of(3) {
+                let selfs = ["baseline", "flex-end", "center", "stretch"];
+                s.push((
+                    "alignSelf",
+                    StyleVal::S(selfs[(next() as usize) % selfs.len()]),
+                ));
+            }
+            if next().is_multiple_of(8) {
+                s.push(("position", StyleVal::S("absolute")));
+            }
+            s
+        };
+
+        for step in 0..50usize {
+            let mut live: Vec<NodeId> = nodes.keys().copied().filter(|&id| id != ROOT_ID).collect();
+            live.sort_unstable();
+            let views: Vec<NodeId> = live
+                .iter()
+                .copied()
+                .filter(|id| nodes[id].text.is_none())
+                .collect();
+            let roll = if live.len() < 10 { 0 } else { next() % 100 };
+            let mut ops = Vec::new();
+            match roll {
+                0..=39 if live.len() < 45 => {
+                    let id = next_id;
+                    next_id += 1;
+                    let is_text = next().is_multiple_of(2);
+                    let text: Option<(NodeId, String)> = if is_text {
+                        let raw = next_id;
+                        next_id += 1;
+                        Some((raw, ["a", "50", "Heat win"][(next() as usize) % 3].into()))
+                    } else {
+                        None
+                    };
+                    let style = pick_style(&mut next, is_text);
+                    let parent = if views.is_empty() || next().is_multiple_of(5) {
+                        ROOT_ID
+                    } else {
+                        views[(next() as usize) % views.len()]
+                    };
+                    ops.push(Op::Create {
+                        id,
+                        tag: if is_text { Tag::Text } else { Tag::View },
+                    });
+                    ops.push(mk_style(id, &style));
+                    if let Some((raw, ref body)) = text {
+                        ops.push(Op::CreateText {
+                            id: raw,
+                            text: body.as_str().into(),
+                        });
+                        ops.push(Op::Insert {
+                            parent: id,
+                            child: raw,
+                            before: None,
+                        });
+                    }
+                    nodes.insert(
+                        id,
+                        Entry {
+                            parent,
+                            text,
+                            style,
+                            children: Vec::new(),
+                        },
+                    );
+                    nodes.get_mut(&parent).unwrap().children.push(id);
+                    ops.push(Op::Insert {
+                        parent,
+                        child: id,
+                        before: None,
+                    });
+                }
+                40..=74 => {
+                    let id = live[(next() as usize) % live.len()];
+                    let is_text = nodes[&id].text.is_some();
+                    let style = pick_style(&mut next, is_text);
+                    ops.push(mk_style(id, &style));
+                    nodes.get_mut(&id).unwrap().style = style;
+                }
+                _ => {
+                    let id = live[(next() as usize) % live.len()];
+                    let is_descendant = |mut p: NodeId| {
+                        while p != ROOT_ID {
+                            if p == id {
+                                return true;
+                            }
+                            p = nodes[&p].parent;
+                        }
+                        false
+                    };
+                    let targets: Vec<NodeId> = views
+                        .iter()
+                        .copied()
+                        .filter(|&v| !is_descendant(v))
+                        .chain([ROOT_ID])
+                        .collect();
+                    let new_parent = targets[(next() as usize) % targets.len()];
+                    let old_parent = nodes[&id].parent;
+                    nodes
+                        .get_mut(&old_parent)
+                        .unwrap()
+                        .children
+                        .retain(|&ch| ch != id);
+                    nodes.get_mut(&id).unwrap().parent = new_parent;
+                    nodes.get_mut(&new_parent).unwrap().children.push(id);
+                    ops.push(Op::Remove {
+                        parent: old_parent,
+                        child: id,
+                    });
+                    ops.push(Op::Insert {
+                        parent: new_parent,
+                        child: id,
+                        before: None,
+                    });
+                }
+            }
+            for op in ops {
+                c.apply(op).unwrap();
+            }
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Frame { id, frame } = *item {
+                        frames.insert(id, frame);
+                    }
+                }
+            }
+
+            // Build fresh from scratch and compare every live node's frame.
+            let mut fresh = Core::new(BaselineEngine, size_pt(320.0, 480.0));
+            fn build_rec(nodes: &HashMap<NodeId, Entry>, id: NodeId, out: &mut Vec<Op>) {
+                for &child in &nodes[&id].children {
+                    let e = &nodes[&child];
+                    out.push(Op::Create {
+                        id: child,
+                        tag: if e.text.is_some() {
+                            Tag::Text
+                        } else {
+                            Tag::View
+                        },
+                    });
+                    out.push(mk_style(child, &e.style));
+                    if let Some((raw, ref body)) = e.text {
+                        out.push(Op::CreateText {
+                            id: raw,
+                            text: body.as_str().into(),
+                        });
+                        out.push(Op::Insert {
+                            parent: child,
+                            child: raw,
+                            before: None,
+                        });
+                    }
+                    build_rec(nodes, child, out);
+                    out.push(Op::Insert {
+                        parent: id,
+                        child,
+                        before: None,
+                    });
+                }
+            }
+            let mut fresh_ops = Vec::new();
+            build_rec(&nodes, ROOT_ID, &mut fresh_ops);
+            for op in fresh_ops {
+                fresh.apply(op).unwrap();
+            }
+            let mut expected: HashMap<NodeId, Bounds<Points>> = HashMap::new();
+            if let Some(batch) = fresh.commit() {
+                for item in &batch.items {
+                    if let MountItem::Frame { id, frame } = *item {
+                        expected.insert(id, frame);
+                    }
+                }
+            }
+            for &id in nodes.keys().filter(|&&id| id != ROOT_ID) {
+                assert_eq!(
+                    frames.get(&id).copied().unwrap_or_default(),
+                    expected.get(&id).copied().unwrap_or_default(),
+                    "seed {seed}, step {step}: node {id} diverged from fresh layout",
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn a_lowered_sibling_keeps_a_new_default_view_above_it() {
     let mut c = core();
     let z = |v: f32| style(&[("zIndex", StyleValue::Number(v))]);
