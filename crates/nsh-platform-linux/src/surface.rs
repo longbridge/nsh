@@ -45,6 +45,10 @@ use crate::{animation::UiAnimation, mount::Mounter, text::PangoTextEngine, view:
 /// drew slowly did not slow down, it stopped.
 const DRAIN_PRIORITY: glib::Priority = glib::Priority::HIGH_IDLE;
 
+/// How long the main thread waits for the commit of an input it handed the
+/// engine ([`Surface::settle_input`]): about half a 120 Hz refresh.
+const INPUT_SETTLE: Duration = Duration::from_millis(4);
+
 /// What the engine thread sends the main thread.
 enum Message {
     Batch(MountBatch),
@@ -155,6 +159,10 @@ pub(crate) struct Surface {
     pub(crate) file_drop: crate::file_drop::State,
     engine: RefCell<Option<Engine>>,
     control: RefCell<Option<EngineControl>>,
+    /// Something went to the engine since the last [`Surface::settle_input`].
+    pub(crate) input_sent: Cell<bool>,
+    /// A [`Surface::settle_input`] flush the engine has not answered yet.
+    settling: Arc<AtomicBool>,
     /// URLs the app was opened with before its engine started
     /// ([`Surface::open_url`]).
     pending_links: RefCell<Vec<String>>,
@@ -298,6 +306,8 @@ impl Surface {
             file_drop: Default::default(),
             engine: RefCell::new(None),
             control: RefCell::new(None),
+            input_sent: Cell::new(false),
+            settling: Arc::new(AtomicBool::new(false)),
             pending_links: RefCell::default(),
             rx: RefCell::new(None),
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
@@ -541,7 +551,42 @@ impl Surface {
     /// Calls `f` with the engine's control, if an app runs.
     pub(crate) fn control(&self, f: impl FnOnce(&EngineControl)) {
         if let Some(control) = &*self.control.borrow() {
+            self.input_sent.set(true);
             f(control);
+        }
+    }
+
+    /// Applies what the input just handled sent to the engine produced,
+    /// before the frame clock goes on to paint.
+    ///
+    /// GTK delivers input in the frame clock's flush phase. The engine runs
+    /// the app's handlers on its own thread, so without this their commit
+    /// reaches the main loop after that frame painted and shows a refresh
+    /// later. Waits at most [`INPUT_SETTLE`]; past it the commit is applied
+    /// when it comes, as before.
+    pub(crate) fn settle_input(self: &Rc<Self>) {
+        if !self.input_sent.replace(false) {
+            return;
+        }
+        // A wait that timed out is still unanswered: the engine is busy, and
+        // waiting again would only stall every following event too.
+        if self.settling.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        let settling = self.settling.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                settling.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => {
+                self.settling.store(false, Ordering::Release);
+                return;
+            }
+        }
+        if rx.recv_timeout(INPUT_SETTLE).is_ok() {
+            self.drain();
         }
     }
 

@@ -259,7 +259,10 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     legacy.connect_event(move |_, event| match weak.upgrade() {
         Some(surface) => {
             let window = window.as_ref().and_then(|w| w.upgrade());
-            popup_event(&surface, window.as_ref(), event)
+            surface.input_sent.set(false);
+            let propagation = popup_event(&surface, window.as_ref(), event);
+            surface.settle_input();
+            propagation
         }
         None => glib::Propagation::Proceed,
     });
