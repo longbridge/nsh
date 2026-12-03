@@ -254,6 +254,18 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
+                let transient_flags = i32::from(
+                    source
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) | (i32::from(
+                    options
+                        .placeholder
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) << 1);
                 e.int(IMAGE);
                 e.int(id as i32);
                 match source {
@@ -281,6 +293,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
+                e.int(transient_flags);
             }
             MountItem::ScrollConfig {
                 id,
