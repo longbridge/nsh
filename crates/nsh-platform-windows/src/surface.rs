@@ -668,7 +668,7 @@ impl Surface {
     }
 
     /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
