@@ -2477,4 +2477,89 @@ mod tests {
         // SAFETY: the test app host window.
         let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
+
+    #[test]
+    fn dialog_owner_prefers_focused_visible_app_window_and_embedded_host() {
+        use nsh_core::desktop::WindowState;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        std::thread::spawn(|| {
+            let set_focused = |surface: &Surface, id: NodeId, focused: bool| {
+                let w = get(surface, id).expect("test app window");
+                let mut state = WindowState::default();
+                state.focused = focused;
+                w.state.set(Some(state));
+            };
+
+            // 1. Standalone app: hidden host + multiple app windows.
+            let app = crate::app::AppView::new(None, Default::default()).unwrap();
+            let surface = app.surface();
+            let host = surface.hwnd();
+            // SAFETY: the test's own window.
+            let _ = unsafe { ShowWindow(host, SW_HIDE) };
+
+            let hwnd_a = open_test_window(surface, 70, None);
+            let hwnd_b = open_test_window(surface, 71, None);
+
+            // Hidden host + hidden app windows -> ownerless (`None`).
+            assert_eq!(crate::presenting::window_for(surface), None);
+
+            // Show both app windows: focused visible app window wins.
+            // SAFETY: the test's own windows.
+            unsafe {
+                let _ = ShowWindow(hwnd_a, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(hwnd_b, SW_SHOWNOACTIVATE);
+            }
+            set_focused(surface, 71, true);
+            assert_eq!(crate::presenting::window_for(surface), Some(hwnd_b));
+
+            // Hiding the focused window falls back to the remaining visible app window.
+            // SAFETY: the test's own window.
+            let _ = unsafe { ShowWindow(hwnd_b, SW_HIDE) };
+            assert_eq!(crate::presenting::window_for(surface), Some(hwnd_a));
+
+            close_all(surface);
+            // SAFETY: the test app host window.
+            let _ = unsafe { DestroyWindow(app.hwnd()) };
+
+            // 2. Embedded app: child surface hosted inside a real top-level parent HWND.
+            let outer = crate::app::AppView::new(None, Default::default()).unwrap();
+            let parent = outer.hwnd();
+            let embedded = crate::app::AppView::new(Some(parent), Default::default()).unwrap();
+            let emb_surface = embedded.surface();
+            let child = emb_surface.hwnd();
+            assert_ne!(
+                child, parent,
+                "embedded surface must have its own child HWND"
+            );
+
+            // Show the top-level parent and open an unfocused secondary app window.
+            // SAFETY: the test's own windows.
+            let sec = open_test_window(emb_surface, 72, None);
+            unsafe {
+                let _ = ShowWindow(parent, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(sec, SW_SHOWNOACTIVATE);
+            }
+            // Unfocused secondary window yields to the embedded host's top-level
+            // ancestor (`parent`, NOT the child `surface.hwnd()`).
+            assert_eq!(crate::presenting::window_for(emb_surface), Some(parent));
+            assert_ne!(crate::presenting::window_for(emb_surface), Some(child));
+
+            // Focused visible secondary window wins over the embedded host parent.
+            set_focused(emb_surface, 72, true);
+            assert_eq!(crate::presenting::window_for(emb_surface), Some(sec));
+
+            // Closing the secondary window returns to the top-level parent HWND.
+            close_all(emb_surface);
+            assert_eq!(crate::presenting::window_for(emb_surface), Some(parent));
+
+            // SAFETY: destroy child before top-level parent.
+            unsafe {
+                let _ = DestroyWindow(child);
+                let _ = DestroyWindow(parent);
+            }
+        })
+        .join()
+        .expect("isolated dialog owner test thread panicked");
+    }
 }
