@@ -1489,7 +1489,10 @@ fn pick_in(view: &NshView, p: graphene::Point) -> Option<Hit> {
         let mut child = view.last_child();
         while let Some(widget) = child {
             child = widget.prev_sibling();
-            if !takes_pointer(&widget) {
+            // A popup of an overlay shown beyond the window (`crate::popup`)
+            // is a child of its root view but a surface of its own: its
+            // overlay's view, not the popover, takes the press.
+            if !takes_pointer(&widget) || widget.is::<gtk::Native>() {
                 continue;
             }
             let Some(cp) = view.compute_point(&widget, &p) else {
@@ -1634,9 +1637,11 @@ fn rects_in(
         child = widget.next_sibling();
         match widget.downcast_ref::<NshView>() {
             Some(child) => rects_in(child, root, limit, out),
-            // A hosted native widget.
+            // A hosted native widget; an overlay's popup is a surface of
+            // its own, outside this window's input region.
             None => {
                 if takes_pointer(&widget)
+                    && !widget.is::<gtk::Native>()
                     && let Some(b) = widget.compute_bounds(root)
                     && let Some(r) = within(b, limit)
                 {
