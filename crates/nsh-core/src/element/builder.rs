@@ -2096,9 +2096,10 @@ pub trait Interactive: Element {
     /// ([`Self::selectable`]) changed: the selected text, as a copy gives
     /// it, empty once nothing is selected, where it starts in the view's
     /// whole text, the box around it in the view and in its root view, and
-    /// the list items its ends are in (TSX `onSelectionChange` of a
-    /// `<View selectable>`, `{ text, start, bounds, pageBounds, anchor,
-    /// focus }`). Only the outermost selectable view of an area
+    /// the list items its ends are in, and whether a drag is still active
+    /// (TSX `onSelectionChange` of a `<View selectable>`, `{ text, start,
+    /// bounds, pageBounds, anchor, focus, dragging }`). Only the outermost
+    /// selectable view of an area
     /// reports it; an [`Input`](super::Input)'s own selection is its
     /// `on_selection_change`.
     fn on_text_selection_change<M>(

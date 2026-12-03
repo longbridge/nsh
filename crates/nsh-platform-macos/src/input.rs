@@ -2689,7 +2689,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
 /// The button pressed on selecting `view` (an area's or a text's) went
 /// up. True if it ended a selecting drag.
 fn selection_up(surface: &Surface, view: &NshView) -> bool {
-    if crate::selectable_view::is_area(view) {
+    if crate::selectable_view::is_area(view) || surface.selection.area.is(view) {
         crate::selectable_view::up(surface)
     } else {
         crate::text::selection_up(view)
