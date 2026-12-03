@@ -62239,3 +62239,70 @@ fn a_bubble_widened_by_its_content_is_as_tall_as_its_text_there() {
         );
     }
 }
+
+/// A box shorter than its lines (#4205) keeps the lines that fit, the last
+/// one cut as the text says, on every engine: the mounted text carries the
+/// line limit the box makes.
+#[test]
+fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
+    // `(max_lines, ellipsize)` of a long wrapping text with `classes`.
+    fn laid(classes: &str) -> (u32, crate::EllipsizeMode) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                class_op(3, classes),
+                Op::CreateText {
+                    id: 4,
+                    text: "The quick brown fox jumps over the lazy dog and keeps running far away"
+                        .into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { id: 3, text, .. } => Some((text.max_lines, text.ellipsize)),
+                _ => None,
+            })
+            .unwrap()
+    }
+    use crate::EllipsizeMode::{Clip, Tail};
+    // `h-10` holds one 24pt line of `text-base`.
+    assert_eq!(laid("self-start w-40 h-10 text-base"), (1, Tail));
+    assert_eq!(laid("self-start w-40 h-10 text-base text-clip"), (1, Clip));
+    assert_eq!(laid("self-start w-40 h-14 text-base"), (2, Tail));
+    // A smaller `numberOfLines` stays; a larger one is cut to the box.
+    assert_eq!(
+        laid("self-start w-40 h-14 text-base line-clamp-1"),
+        (1, Tail)
+    );
+    assert_eq!(
+        laid("self-start w-40 h-10 text-base line-clamp-3"),
+        (1, Tail)
+    );
+    // Room for every line, or lines that never wrap: no limit.
+    assert_eq!(laid("self-start w-40 text-base").0, 0);
+    assert_eq!(
+        laid("self-start w-40 h-10 text-base whitespace-nowrap").0,
+        0
+    );
+}

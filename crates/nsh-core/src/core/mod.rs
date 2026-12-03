@@ -1263,15 +1263,16 @@ impl<P> TextContext<P> {
             return None;
         }
         let laid = self.laid_out.as_mut().filter(|l| l.content == content)?;
-        let text = if laid.text.spans == self.text.spans {
-            self.text.clone()
-        } else {
-            // A fitted text draws its scaled spans: the new metadata goes
-            // on them.
-            let mut text = (*laid.text).clone();
-            text.set_metadata(&self.text);
-            Arc::new(text)
-        };
+        let text =
+            if laid.text.spans == self.text.spans && laid.text.max_lines == self.text.max_lines {
+                self.text.clone()
+            } else {
+                // A fitted text draws its scaled spans: the new metadata goes
+                // on them.
+                let mut text = (*laid.text).clone();
+                text.set_metadata(&self.text);
+                Arc::new(text)
+            };
         laid.text = text.clone();
         self.metadata_changed = false;
         Some((text, laid.layout.clone()))
@@ -11084,6 +11085,54 @@ impl<M: TextEngine> Core<M> {
                 });
                 continue;
             }
+            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
+                // A box shorter than its lines (a fixed height, no or a
+                // larger `numberOfLines`): the lines that fit, the last one
+                // cut as the text says (an ellipsis by default, `text-clip`
+                // none), as CoreText does in a frame. Laid out on its own,
+                // as a fitted text.
+                if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                {
+                    continue;
+                }
+                let mut clamped = (*cx.text).clone();
+                clamped.max_lines = lines;
+                let text = Arc::new(clamped);
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                let text_layout =
+                    engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                cx.laid_out = Some(LaidText {
+                    content,
+                    layout: text_layout.clone(),
+                    text: text.clone(),
+                });
+                cx.metadata_changed = false;
+                if report_lines {
+                    self.events.push(crate::element::JsEvent::Event(
+                        id,
+                        EventKind::TextLayout,
+                        text_lines(engine, &text, &text_layout),
+                    ));
+                    keep_geometry(
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        id,
+                        &text_layout,
+                        &text,
+                        &cx.spacers,
+                    );
+                }
+                if !text.attachments.is_empty() {
+                    placements.push((key, text_layout.clone(), content));
+                }
+                self.mount.push(MountItem::Text {
+                    id,
+                    text,
+                    layout: text_layout,
+                    content,
+                });
+                continue;
+            }
             let text_layout = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
@@ -12644,6 +12693,52 @@ fn keep_geometry(
 }
 
 /// The lines of `layout` with their characters.
+/// How many lines of a wrapping text fit a box `height` tall when its
+/// lines are taller: `None` when they all fit, the text does not wrap, or
+/// its `numberOfLines` already keeps fewer. At least one line shows (cut).
+fn lines_in_box<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    cx: &mut TextContext<M::Prepared>,
+    width: Points,
+    height: Points,
+) -> Option<u32> {
+    // Half a point of slack: rounding of the box to device pixels.
+    const SLACK: f32 = 0.5;
+    if cx.text.no_wrap || cx.text.text.is_empty() {
+        return None;
+    }
+    let measured = measure_text(engine, cache, cx, Some(width.0));
+    if measured.height.0 <= height.0 + SLACK {
+        return None;
+    }
+    let prepared = cx
+        .prepared
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let lines = engine.lines(&layout);
+    let (fit, total) = match lines.as_slice() {
+        [] => return None,
+        // An engine reporting the block as one line (the estimating
+        // one): lines as tall as it says, one under the other.
+        [line] if line.height > Points::ZERO => (
+            ((height.0 + SLACK) / line.height.0).floor() as u32,
+            (measured.height.0 / line.height.0).round() as u32,
+        ),
+        [_] => return None,
+        lines => (
+            lines
+                .iter()
+                .take_while(|l| (l.y + l.height).0 <= height.0 + SLACK)
+                .count() as u32,
+            lines.len() as u32,
+        ),
+    };
+    let fit = fit.max(1);
+    let limit = cx.text.max_lines;
+    (fit < total && (limit == 0 || fit < limit)).then_some(fit)
+}
+
 fn text_lines<M: TextEngine>(
     engine: &M,
     text: &AttributedText,
