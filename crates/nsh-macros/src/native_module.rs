@@ -228,20 +228,28 @@ fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
 /// The lint attributes of `attrs` (`allow`, `warn`, `deny`, `forbid`,
 /// `expect`, and `cfg_attr`s of them), for the parts made of the function
 /// they are on: an `expect` is an `allow` there, as a part may not have
-/// what the function has.
+/// what the function has, and a `forbid` is a `deny`, as a part allows
+/// lints of the code the macro adds (the function keeps its `forbid`).
 fn lint_attrs(attrs: &[syn::Attribute]) -> Vec<syn::Attribute> {
     /// `meta` as a part's lint attribute, if it is one.
     fn lint(meta: &syn::Meta) -> Option<syn::Meta> {
         let path = meta.path();
-        if path.is_ident("expect") {
+        let to = if path.is_ident("expect") {
+            Some(quote::format_ident!("allow", span = path.span()))
+        } else if path.is_ident("forbid") {
+            Some(quote::format_ident!("deny", span = path.span()))
+        } else {
+            None
+        };
+        if let Some(to) = to {
             let syn::Meta::List(list) = meta else {
                 return None;
             };
             let mut list = list.clone();
-            list.path = syn::parse_quote_spanned!(path.span()=> allow);
+            list.path = to.into();
             return Some(syn::Meta::List(list));
         }
-        ["allow", "warn", "deny", "forbid"]
+        ["allow", "warn", "deny"]
             .iter()
             .any(|l| path.is_ident(l))
             .then(|| meta.clone())

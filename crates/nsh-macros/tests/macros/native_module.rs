@@ -636,6 +636,20 @@ mod lints {
             registry.register::<Badge>();
         }
     }
+
+    pub(super) mod forbid {
+        use super::*;
+
+        // A `deny` on the parts, which allow lints of the code the macro
+        // adds.
+        #[nsh_core::element::native_module("macros-test/lints-forbid")]
+        #[forbid(non_snake_case)]
+        #[forbid(unused_variables)]
+        fn native(registry: &mut Registry) {
+            registry.native_values(&["Values"]);
+            registry.register::<Badge>();
+        }
+    }
 }
 
 /// A function's lints hold for its parts: they build where the function
@@ -644,7 +658,7 @@ mod lints {
 fn the_parts_keep_the_functions_lints() {
     /// A set's `registry()` and its parts.
     type Ways = (fn() -> Registry, fn() -> Option<Split>);
-    let sets: [Ways; 4] = [
+    let sets: [Ways; 5] = [
         (
             lints::before::registry,
             lints::before::__nsh_native_module_split,
@@ -660,6 +674,10 @@ fn the_parts_keep_the_functions_lints() {
         (
             lints::expect::registry,
             lints::expect::__nsh_native_module_split,
+        ),
+        (
+            lints::forbid::registry,
+            lints::forbid::__nsh_native_module_split,
         ),
     ];
     for (registry, split) in sets {
