@@ -1435,14 +1435,6 @@ impl Overlay {
         self.bind_prop(margin, |m| Prop::Overlay(OverlayProp::Margin(m)))
     }
 
-    /// On a desktop that shows overlays past their window, it may reach
-    /// past this one's edges in a popup window of its own, as a system
-    /// menu does; off (the default), it stays inside its window
-    /// ([`crate::overlay::OverlayConfig::beyond_window`]).
-    pub fn beyond_window(self, beyond: impl IntoReactive<bool>) -> Self {
-        self.bind_prop(beyond, |b| Prop::Overlay(OverlayProp::BeyondWindow(b)))
-    }
-
     /// A press went down outside it, its anchor and the overlays inside it
     /// (where, in the root view). Closing is the listener's: leave it out
     /// of the view.

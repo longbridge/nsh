@@ -1527,8 +1527,6 @@ pub(crate) fn menu(ed: Ed) -> impl IntoElement {
                 .placement(Placement::Bottom)
                 .align(Align::Start)
                 .offset(px(2.0))
-                // Past a small window's edge, as an IDE's completions.
-                .beyond_window(true)
                 .on_press_outside(move |_: &Point<Points>| close.hide_completions())
                 .child(
                     view()

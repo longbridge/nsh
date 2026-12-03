@@ -181,8 +181,6 @@ pub fn Tooltip(props: TooltipProps, cx: Scope<TooltipEvent>) -> impl IntoElement
         .align(props.align)
         .offset(props.offset)
         .margin(props.margin)
-        // Past a small window's edge, as the system's tooltips.
-        .beyond_window(true)
         .pointer_events(PointerEvents::None)
         .element_ref(&presence.popup())
         .app_class(move || presence.class())
@@ -219,7 +217,6 @@ fn terminal_tooltip(
         .align(props.align)
         .offset(props.offset)
         .margin(props.margin)
-        .beyond_window(true)
         .pointer_events(PointerEvents::None)
         .focusable(false)
         .on_hint_show(move |reason: &HintReason| change(true, *reason))

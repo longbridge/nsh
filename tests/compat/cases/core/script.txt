@@ -508,15 +508,6 @@ covers [props] margin
 covers [events] onPosition
 covers [events] onPressOutside
 covers [events] onCancel
-# core-overlay-beyond-window
-tap id:case-core-overlay-beyond-window
-expect BeyondContent
-# No room beyond the window here: below its anchor (40, 100, 60 × 20),
-# from its start, inside the root view.
-frame id:beyond 40 120 50 10
-expect Beyond placed bottom
-# Where it goes with a room beyond the window is the platform's: no step
-# here sees `beyondWindow`, so it is not claimed.
 # core-error-boundary
 tap id:case-core-error-boundary
 expect Around the boundary

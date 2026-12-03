@@ -175,16 +175,6 @@ pub struct OverlayConfig {
     /// overlay is kept while the overlay keeps its size, so scrolling its
     /// content does not move it. `None`: on a side, as `placement` says.
     pub cover: Option<NodeId>,
-    /// It may show beyond its window, in a popup window of its own, where
-    /// the desktop shows a window's overlays so
-    /// ([`crate::Core::set_root_overlay_area`],
-    /// [`crate::Core::set_root_overlay_room`]): as a system menu, list or
-    /// tooltip reaches past a small window's edge. Off (the default), it
-    /// stays inside its window. Components choose: `nsh-base`'s menus,
-    /// dropdowns and tooltips are on, popovers and hover cards off. The
-    /// web's `overlays: "viewport"` ([`crate::Core::set_overlay_area`])
-    /// takes every anchored overlay whatever this says.
-    pub beyond_window: bool,
 }
 
 /// The delay of a hint before it shows (500 ms, as the desktops' tooltips).

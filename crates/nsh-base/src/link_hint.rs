@@ -93,8 +93,6 @@ pub(crate) fn link_hint(
         .placement(placement)
         .offset(offset)
         .margin(px(4.0))
-        // Past a small window's edge, as the system's tooltips.
-        .beyond_window(true)
         .pointer_events(PointerEvents::None)
         .child(
             view()

@@ -38991,20 +38991,9 @@ fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
         })
     };
 
-    // Its own, given by root: an overlay that does not ask to go beyond
-    // its window stays in the root view.
+    // Its own, given by root, is `set_overlay_area`'s; the overlay placed
+    // in it is marked shown beyond the root view.
     c.set_root_overlay_area(ROOT_ID, Some(rect(-100.0, -50.0, 1280.0, 800.0)));
-    assert!(
-        c.commit()
-            .is_none_or(|batch| frame_of(&batch, 10).is_none())
-    );
-
-    // One that asks (`beyondWindow`) is placed in it and marked shown
-    // beyond the root view.
-    apply(
-        &mut c,
-        vec![overlay_prop(10, crate::OverlayProp::BeyondWindow(true))],
-    );
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 460.0, 360.0, 200.0)));
     assert_eq!(beyond(&batch), Some(true));
@@ -39059,7 +39048,6 @@ fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() 
             ),
             overlay_prop(10, crate::OverlayProp::Align(crate::overlay::Align::Start)),
             overlay_prop(10, crate::OverlayProp::Margin(px(8.0))),
-            overlay_prop(10, crate::OverlayProp::BeyondWindow(true)),
             Op::Listen {
                 id: 10,
                 event: EventKind::Position,

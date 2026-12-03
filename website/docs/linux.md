@@ -153,8 +153,8 @@ by `run_app` alone, so an embedded app never launches at login; the runner of th
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
-`AppOptions::overlays` says where the app's [anchored overlays](../elements/overlay.md) that ask for it (`beyondWindow`:
-menus, a `Select`'s list, tooltips) may show: `Overlays::Screen` past the window's edges, each in a popup surface of its own that the
+`AppOptions::overlays` says where the app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s
+list, tooltips) may show: `Overlays::Screen` past the window's edges, each in a popup surface of its own that the
 compositor places against the overlay's anchor, as it places the system's menus; `Overlays::Window` within the view.
 Left `None`, `run_app`'s window uses `Screen` and a view embedded in your window uses `Window`, since you place it; set
 `Some(Overlays::Screen)` to let its menus reach past your window too. Without a compositing manager (an X11 desktop

@@ -2051,30 +2051,22 @@ impl<M: TextEngine> Core<M> {
     /// default) keeps them to the root view. Overlays without an anchor
     /// and those of modals are laid out as before.
     pub fn set_overlay_area(&mut self, area: Option<crate::geometry::Bounds<Points>>) {
-        self.set_overlay_room(
-            ROOT_ID,
-            area.map(|area| overlay::OverlayRoom::Area { area, every: true }),
-        );
+        self.set_root_overlay_area(ROOT_ID, area);
     }
 
     /// Where root view `root`'s anchored overlays may be placed, in its
     /// coordinates, when the platform shows them beyond that root view, as
     /// [`Core::set_overlay_area`] for the surface's root view: a desktop
     /// that shows a window's overlays in popup windows of their own gives
-    /// the work area of the window's display. Only the overlays that ask
-    /// for it go there ([`crate::overlay::OverlayConfig::beyond_window`]);
-    /// the others stay in the root view. `root` is the surface's root view
-    /// or a modal's (a window of the app's own). `None` keeps them all to
+    /// the work area of the window's display. `root` is the surface's root
+    /// view or a modal's (a window of the app's own). `None` keeps them to
     /// the root view.
     pub fn set_root_overlay_area(
         &mut self,
         root: NodeId,
         area: Option<crate::geometry::Bounds<Points>>,
     ) {
-        self.set_overlay_room(
-            root,
-            area.map(|area| overlay::OverlayRoom::Area { area, every: false }),
-        );
+        self.set_overlay_room(root, area.map(overlay::OverlayRoom::Area));
     }
 
     /// Root view `root`'s platform shows its anchored overlays beyond it
@@ -2086,9 +2078,7 @@ impl<M: TextEngine> Core<M> {
     /// if nothing were in the way and gives the platform that anchor and
     /// side ([`crate::ViewProps::overlay_anchor`], with
     /// [`crate::ViewProps::beyond_root`]); the platform tells where it went
-    /// ([`Core::set_overlay_placed`]). Only the overlays that ask for it
-    /// are shown so ([`crate::overlay::OverlayConfig::beyond_window`]); the
-    /// others stay in the root view. `None` keeps them all to the root view.
+    /// ([`Core::set_overlay_placed`]). `None` keeps them to the root view.
     pub fn set_root_overlay_room(&mut self, root: NodeId, room: Option<Size<Points>>) {
         self.set_overlay_room(root, room.map(overlay::OverlayRoom::PlacedByPlatform));
     }
@@ -7354,7 +7344,6 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
                     OverlayProp::Trigger(_) => unreachable!(),
-                    OverlayProp::BeyondWindow(v) => c.beyond_window = v,
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
