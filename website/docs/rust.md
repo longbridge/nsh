@@ -701,23 +701,32 @@ crate they depend on by path, rebuilds the app and restarts it.
 
 On the web, a TSX app links only the components of a Rust set that its code imports, so an app that uses one
 component of a large library does not ship the whole library. Nothing changes in how the set is written: each
-statement of the `#[native_module]` function that only registers components gives each of them code of its own.
+statement of the `#[native_module]` function that registers through the registry's own methods (`register`, `module`,
+`setup`, …) gives each component it registers code of its own.
 
 ```rust
 #[native_module("acme/ui")]
 fn native(registry: &mut Registry) {
     registry.tokens_from(read_tokens); // kept whenever the app imports `acme/ui`
     registry.register::<Button>(); // kept when the app imports `Button`
-    registry.register::<DatePicker>().register::<DateRangePicker>(); // each on its own
+    registry
+        .register::<DatePicker>() // each component on its own
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // kept whenever the app imports `acme/ui`
 }
 ```
 
-The rest of the function (tokens, setups, files, modules) is kept whenever the app imports the set, even for its
-effects only. A component registered another way (in a loop, a helper function, a block or under a `cfg`) is kept the
-same way. Components that only code loaded with `import()` uses are downloaded with that code
-([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the whole set. A
-component that Rust code makes by name (`ComponentElement::by_name`) and the app never imports is registered with the
-rest of the function, for example inside a block.
+The rest of the function (tokens, setups, files, modules, any other code) is kept whenever the app imports the set,
+even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
+`cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
+never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
+with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
+whole set.
+
+A function that returns early, declares an item other than a `use` (a type, a constant), rebinds its parameter,
+calls another method on the registry or calls a macro other than the standard library's and `log`'s runs as written,
+and the app links the whole set. When an app imports only some components of such a set, `nsh package --target web`
+names the set and how many of its components every import keeps.
 
 ## Browser APIs on the web
 

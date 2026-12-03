@@ -631,21 +631,28 @@ crate，都会重新构建并重启应用。
 ## 只链接应用导入的组件
 
 在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：
-`#[native_module]` 函数中只注册组件的语句，会让每个组件拥有独立的代码。
+`#[native_module]` 函数中通过注册表自身方法（`register`、`module`、`setup` 等）注册的语句，会让其中每个组件拥有独立的代码。
 
 ```rust
 #[native_module("acme/ui")]
 fn native(registry: &mut Registry) {
     registry.tokens_from(read_tokens); // 只要应用导入 `acme/ui` 就保留
     registry.register::<Button>(); // 应用导入 `Button` 时保留
-    registry.register::<DatePicker>().register::<DateRangePicker>(); // 各自独立
+    registry
+        .register::<DatePicker>() // 每个组件各自独立
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // 只要应用导入 `acme/ui` 就保留
 }
 ```
 
-函数的其余部分（token、setup、文件、模块）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
-（在循环、辅助函数、代码块里或 `cfg` 下）也同样保留。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载
-（[拆分 bundle](./web.md#拆分-bundle)）。原生运行器以及 Rust 应用的根组件（`"root"`）链接整个集合。Rust 代码按名字创建
-（`ComponentElement::by_name`）而应用从不导入的组件，要和函数其余部分一起注册，例如放进一个代码块。
+函数的其余部分（token、setup、文件、模块以及其他代码）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
+（在循环、辅助函数、代码块里或 `cfg` 下）也同样保留，所以 Rust 代码按名字创建（`ComponentElement::by_name`）而应用从不导入的组件，
+可以放进一个代码块里注册。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。
+原生运行器以及 Rust 应用的根组件（`"root"`）链接整个集合。
+
+如果函数会提前返回、声明了 `use` 以外的条目（类型、常量）、重新绑定了参数、调用了注册表的其他方法，或者调用了标准库和 `log`
+以外的宏，它会按原样执行，应用链接整个集合。应用只导入这类集合的部分组件时，`nsh package --target web` 会指出是哪个集合，
+以及每次导入都会保留它的多少个组件。
 
 ## 在 Web 上使用浏览器 API
 
