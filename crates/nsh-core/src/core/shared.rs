@@ -13,6 +13,13 @@
 //! pairs with nothing, and the new view appears as it would without a key.
 //! With reduced motion the new view is placed at once.
 //!
+//! While it moves, the view draws above the views around it: it and each
+//! view it is in up to the window's root go on top of their siblings (as
+//! a `zIndex` above every other one would put them, through the same
+//! native restacking on each platform), and go back to their places when
+//! the move has settled. Views that clip it (a scroll view it is in, a
+//! parent with `overflow: hidden`) still do.
+//!
 //! Nothing runs while no view carries a key: the keys are kept beside the
 //! nodes, removing a view looks at them only while there is one, and the
 //! commit returns at once on empty lists.
@@ -23,10 +30,15 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    LayoutAnimation, LayoutTransition, MountItem, NodeId,
+    LayoutAnimation, LayoutCurve, LayoutTransition, MountItem, NodeId,
+    element::task::{Action, Task, act_after},
     geometry::{Bounds, Points, point, px},
     text::TextEngine,
 };
+
+/// The `zIndex` a moving shared element and the views it is in take: above
+/// any an app gives, below the built-in scroll bars (`stack_rank`).
+const LIFTED: i32 = i32::MAX - 1;
 
 /// What a view that is a shared element holds.
 #[derive(Debug, Default)]
@@ -50,6 +62,19 @@ pub(super) struct SharedElements {
     leaving: Vec<(Arc<str>, Bounds<Points>)>,
     /// Views keyed in this commit (made with a key, or given one).
     entering: Vec<(Key, NodeId)>,
+    /// The views lifted above their siblings while a shared element moves:
+    /// their own `zIndex` and how many moves lift them.
+    lifted: FxHashMap<Key, (NodeId, i32, u32)>,
+    /// The moves running, by the moving view: the views each lifts, and
+    /// the timer that sets them back when it settles.
+    moving: FxHashMap<NodeId, Move>,
+}
+
+/// A shared element moving: what it lifts until its timer fires.
+#[derive(Debug)]
+struct Move {
+    lifts: Vec<Key>,
+    _settled: Task<()>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -106,6 +131,11 @@ impl<M: TextEngine> Core<M> {
     /// View `key` is released: forgotten.
     pub(super) fn shared_released(&mut self, key: Key) {
         self.shared.views.remove(&key);
+        // A move it was making ends with it: its timer goes with its node.
+        if !self.shared.moving.is_empty() {
+            let id = self.nodes[key as usize].id;
+            self.settle_shared(id);
+        }
     }
 
     /// Pairs the views keyed in this commit with those released, starting
@@ -174,6 +204,73 @@ impl<M: TextEngine> Core<M> {
                 MountItem::Frame { id, frame: target },
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
             ]);
+            self.lift_shared(key, id, &transition);
+        }
+    }
+
+    /// Shared element `key` (`id`) starts moving with `transition`: it and
+    /// the views it is in go above their siblings until it settles.
+    fn lift_shared(&mut self, key: Key, id: NodeId, transition: &LayoutTransition) {
+        // A move it was still making gives way to this one.
+        self.settle_shared(id);
+        let mut lifts = Vec::new();
+        let mut k = key;
+        while k != NO_KEY && k != self.root {
+            let node = &mut self.nodes[k as usize];
+            let (node_id, parent) = (node.id, node.parent);
+            let lifted = self
+                .shared
+                .lifted
+                .entry(k)
+                .or_insert((node_id, node.z_index, 0));
+            lifted.2 += 1;
+            lifts.push(k);
+            if node.z_index != LIFTED {
+                node.z_index = LIFTED;
+                self.restack(k);
+            }
+            k = parent;
+        }
+        let ms = settle_ms(transition);
+        let executor = self.components.executor.clone();
+        let settled = act_after(
+            &executor,
+            id,
+            std::time::Duration::from_secs_f32(ms / 1000.0),
+            Action::SharedSettled(id),
+        );
+        self.shared.moving.insert(
+            id,
+            Move {
+                lifts,
+                _settled: settled,
+            },
+        );
+    }
+
+    /// Shared element `id` has settled (or moves again): the views it
+    /// lifted go back among their siblings.
+    pub(super) fn settle_shared(&mut self, id: NodeId) {
+        let Some(m) = self.shared.moving.remove(&id) else {
+            return;
+        };
+        for k in m.lifts {
+            let Some(lifted) = self.shared.lifted.get_mut(&k) else {
+                continue;
+            };
+            lifted.2 -= 1;
+            if lifted.2 != 0 {
+                continue;
+            }
+            let (node_id, z, _) = *lifted;
+            self.shared.lifted.remove(&k);
+            let node = &mut self.nodes[k as usize];
+            // Released, or given another `zIndex` meanwhile: not ours.
+            if node.id != node_id || node.z_index != LIFTED {
+                continue;
+            }
+            node.z_index = z;
+            self.restack(k);
         }
     }
 
@@ -225,6 +322,22 @@ impl<M: TextEngine> Core<M> {
         }
         Some(frame)
     }
+}
+
+/// How long a move with `transition` lasts, in milliseconds, delay
+/// included. A spring that never settles, or a curve timed by the
+/// platform, lifts for its duration or a second.
+fn settle_ms(transition: &LayoutTransition) -> f32 {
+    let run = match transition.curve {
+        LayoutCurve::Spring(spring) => spring.settle_ms(),
+        _ => transition.duration_ms,
+    };
+    let run = if run > 0.0 && run.is_finite() {
+        run
+    } else {
+        1000.0
+    };
+    transition.delay_ms.max(0.0) + run.min(10_000.0)
 }
 
 /// A frame layout gave (not NaN, as before the first layout).

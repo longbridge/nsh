@@ -946,6 +946,8 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
+While it moves, the view draws above the views around it, then goes back to its place in the stacking order when the move settles. A scroll view it is in, or a parent with `overflow: hidden`, still clips it.
+
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
 ## What runs where

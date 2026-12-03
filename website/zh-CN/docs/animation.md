@@ -946,6 +946,8 @@ view()
     .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
 ```
 
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
 ## 各部分运行在哪里
