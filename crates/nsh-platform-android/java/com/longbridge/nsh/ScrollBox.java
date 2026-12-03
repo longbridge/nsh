@@ -775,19 +775,25 @@ final class ScrollBox extends FrameLayout implements Node {
     }
 
     /**
-     * Whether this view's pull to refresh or a pan of a view around it takes a drag by ({@code dx}, {@code dy}) px
-     * that this view has no content to move for.
+     * Whether the pull to refresh of this view or of a scroll view around it, or a pan of a view around it, takes a
+     * drag by ({@code dx}, {@code dy}) px that this view has no content to move for. A scroll view around pulls only
+     * at its top, where it cannot scroll that way, so without its pull a sideways row of cards in a refreshing list
+     * would keep the downward drag.
      *
      * @param dx the drag along x, px
      * @param dy the drag along y, px
-     * @return whether the pull or a pan around takes the drag
+     * @return whether a pull or a pan around takes the drag
      */
     private boolean aroundPans(float dx, float dy) {
-        if (dy > 0 && Math.abs(dy) > Math.abs(dx) && canPull()) {
+        boolean down = dy > 0 && Math.abs(dy) > Math.abs(dx);
+        if (down && canPull()) {
             return true;
         }
         for (ViewParent p = getParent(); p instanceof View; p = p.getParent()) {
             if (p instanceof Box && ((Box) p).takesPan(dx, dy)) {
+                return true;
+            }
+            if (down && p instanceof ScrollBox && ((ScrollBox) p).takesPull()) {
                 return true;
             }
         }
@@ -1608,6 +1614,11 @@ final class ScrollBox extends FrameLayout implements Node {
         return !horizontal && !zooms && (events & (1L << Native.REFRESH)) != 0 && scroller.getScrollY() == 0;
     }
 
+    /** Whether this view starts its pull on the next downward move once a view inside lets it intercept the touch. */
+    private boolean takesPull() {
+        return !refreshing && canPull();
+    }
+
     @Override
     public boolean dispatchTouchEvent(MotionEvent e) {
         int action = e.getActionMasked();
@@ -1754,7 +1765,7 @@ final class ScrollBox extends FrameLayout implements Node {
 
     @Override
     public boolean onInterceptTouchEvent(MotionEvent e) {
-        if (refreshing || !canPull()) return false;
+        if (!takesPull()) return false;
         if (e.getActionMasked() == MotionEvent.ACTION_MOVE) {
             float dy = e.getY() - startY;
             float slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
