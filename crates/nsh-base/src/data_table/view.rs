@@ -1563,7 +1563,9 @@ fn cell(
         let render_dt = dt.clone();
         // One key per cell view, not per row: a view showing another row
         // as the table scrolls keeps JS's holder, the app's function
-        // renders the new row into it.
+        // renders the new row into it. A row whose fields change renders
+        // again though its cell's text stays: the app's function reads its
+        // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
             let render = props.render_cell.get()?;
@@ -1584,7 +1586,7 @@ fn cell(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value))
+            Some((render, key.clone(), value, render_dt.row_hash(row)))
         })
         .into_element()
     } else {
