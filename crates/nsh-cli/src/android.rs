@@ -21,6 +21,46 @@ mod libraries;
 mod library_manifest;
 mod library_resources;
 
+/// The Android package name derived from the app's top-level `id`.
+pub(crate) fn derive_application_id(id: &str) -> anyhow::Result<String> {
+    if valid_application_id(id) {
+        return Ok(id.to_owned());
+    }
+    let mut derived = String::with_capacity(id.len());
+    for (index, segment) in id.split('.').enumerate() {
+        if index > 0 {
+            derived.push('.');
+        }
+        // aapt2 requires an ASCII letter at the start of each segment.
+        if segment.starts_with(|c: char| c.is_ascii_digit()) {
+            derived.push('a');
+        }
+        derived.extend(segment.chars().map(|c| if c == '-' { '_' } else { c }));
+    }
+    check_application_id(&derived, format_args!("derived from nsh.json id {id:?}"))?;
+    Ok(derived)
+}
+
+/// Validates an application ID, with its source in the diagnostic.
+pub(crate) fn check_application_id(id: &str, source: impl std::fmt::Display) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        valid_application_id(id),
+        "{source}: {id:?} is not a valid Android application ID. Use at least two dot-separated segments, each starting with an ASCII letter and containing only ASCII letters, digits or underscores."
+    );
+    Ok(())
+}
+
+fn valid_application_id(id: &str) -> bool {
+    id.contains('.')
+        && id.split('.').all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        })
+}
+
 pub(crate) use libraries::{Library, file_sha256};
 
 /// Minimum Android version (API 26, Android 8.0), as the runtime is built.
@@ -117,6 +157,9 @@ impl Sdk {
             other => other,
         };
         let clang = bin.join(format!("{clang_target}{MIN_SDK}-clang{script}"));
+        // cc-rs otherwise looks for `<triple>-clang++`, which the NDK does not
+        // ship, so the C++ build scripts of dependencies (oboe-sys) fail.
+        let clangxx = bin.join(format!("{clang_target}{MIN_SDK}-clang++{script}"));
         let env_triple = triple.replace('-', "_");
         // New NDKs keep the C standard headers their clang carries (stdbool.h
         // &c.) out of the sysroot: whatever libclang bindgen of the C
@@ -148,6 +191,7 @@ impl Sdk {
         }
         let mut cmd = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
         cmd.env(format!("CC_{env_triple}"), &clang)
+            .env(format!("CXX_{env_triple}"), &clangxx)
             .env(format!("AR_{env_triple}"), bin.join("llvm-ar"))
             .env(
                 format!("CARGO_TARGET_{}_LINKER", env_triple.to_uppercase()),
@@ -1411,7 +1455,11 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Level 9 shrinks the compressed native library by about 4% over the
+    // default level 6. Decompression speed does not depend on the level.
+    let deflate = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let lib = if compressed_libraries {
         deflate
@@ -2140,6 +2188,24 @@ mod tests {
             .unwrap(),
             false,
         )
+    }
+
+    #[test]
+    fn the_android_id_reaches_the_manifest_and_application_id_placeholders() {
+        let id = super::derive_application_id("com.my-app.1x").unwrap();
+        let mut apk = apk(false, false);
+        apk.package = &id;
+        let application = [r#"<provider android:name="com.acme.Provider" android:authorities="${applicationId}.custom"/>"#.to_owned()];
+        apk.application = &application;
+        let manifest = manifest_of(&apk);
+        for part in [
+            r#"package="com.my_app.a1x""#,
+            r#"android:authorities="com.my_app.a1x.files""#,
+            r#"android:authorities="com.my_app.a1x.custom""#,
+            "com.my_app.a1x.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        ] {
+            assert!(manifest.contains(part), "{part}: {manifest}");
+        }
     }
 
     fn apk(rust: bool, notifications: bool) -> super::Apk<'static> {

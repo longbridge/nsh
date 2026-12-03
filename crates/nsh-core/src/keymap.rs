@@ -895,6 +895,9 @@ impl KeyMatch {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Keymap {
     bindings: Vec<KeyBinding>,
+    /// The bindings of typed characters ([`Self::find_typed`]); their
+    /// keystroke is not matched.
+    typed: Vec<KeyBinding>,
     pointer_focus: bool,
 }
 
@@ -903,7 +906,60 @@ impl Keymap {
     pub fn new(bindings: Vec<KeyBinding>) -> Keymap {
         Keymap {
             bindings,
+            typed: Vec::new(),
             pointer_focus: false,
+        }
+    }
+
+    /// The table with `typed` as its bindings of typed characters, oldest
+    /// first ([`Self::find_typed`]; each one's keystroke is not matched).
+    #[doc(hidden)]
+    pub fn with_typed(mut self, typed: Vec<KeyBinding>) -> Keymap {
+        self.typed = typed;
+        self
+    }
+
+    /// Whether a binding takes typed characters ([`Self::find_typed`]):
+    /// the platform need not work out a key's text otherwise.
+    #[doc(hidden)]
+    pub fn takes_typed(&self) -> bool {
+        !self.typed.is_empty()
+    }
+
+    /// What a key no binding took ([`Self::find_with`] gave
+    /// [`KeyMatch::None`]) does as typed text: `text` is the characters the
+    /// key types on the layout in use, in their case (the DOM's `key` of a
+    /// printable key, AppKit's `characters`, `WM_CHAR`, the GDK keyval's
+    /// character), with `modifiers` held. The newest binding of typed
+    /// characters of `window` (or of no window) takes it while no text
+    /// input edits, when it is text: printable characters, not Space
+    /// alone (it presses the focused control, and its bindings are keys'),
+    /// typed without Command, and without Control or Alt unless AltGr typed
+    /// it ([`Modifiers::alt_graph`]) or `apple` (Option types characters
+    /// on Apple platforms). Keys an input method composes are never text
+    /// here: the platform does not ask while one composes.
+    #[doc(hidden)]
+    pub fn find_typed(
+        &self,
+        window: crate::NodeId,
+        text: &str,
+        modifiers: Modifiers,
+        focus: KeyFocus,
+        repeat: bool,
+        apple: bool,
+    ) -> KeyMatch {
+        if self.typed.is_empty() || focus.editing || !is_typed_text(text, modifiers, apple) {
+            return KeyMatch::None;
+        }
+        let found = self
+            .typed
+            .iter()
+            .rev()
+            .find(|b| b.window.is_none_or(|w| w == window));
+        match found {
+            None => KeyMatch::None,
+            Some(b) if repeat && !b.repeat => KeyMatch::Held,
+            Some(b) => KeyMatch::Fire(b.id),
         }
     }
 
@@ -1073,9 +1129,91 @@ impl Keymap {
     }
 }
 
+/// Whether `text`, typed with `modifiers`, is text a binding of typed
+/// characters takes ([`Keymap::find_typed`]).
+fn is_typed_text(text: &str, modifiers: Modifiers, apple: bool) -> bool {
+    if text.is_empty() || text == " " || text.chars().any(char::is_control) {
+        return false;
+    }
+    if modifiers.cmd {
+        return false;
+    }
+    if modifiers.alt_graph {
+        return true;
+    }
+    !modifiers.ctrl && (!modifiers.alt || apple)
+}
+
+/// The root's [`crate::EventKind::KeyCommand`] payload for typed text
+/// binding `id` took ([`Keymap::find_typed`]): its id and the text.
+#[doc(hidden)]
+pub fn typed_payload(id: u32, text: &str) -> crate::EventPayload {
+    crate::EventPayload::Map(vec![
+        ("id", crate::PayloadValue::Number(id as f64)),
+        ("text", crate::PayloadValue::Str(text.to_owned())),
+    ])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn typed_table() -> Keymap {
+        let any = Keystroke::parse_with("a", false).unwrap();
+        Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(1, any, When::NotEditing, false),
+            KeyBinding::new(2, any, When::NotEditing, true).in_window(7),
+        ])
+    }
+
+    #[test]
+    fn typed_text_goes_to_the_newest_binding_of_its_window() {
+        let table = typed_table();
+        let none = Modifiers::default();
+        let focus = KeyFocus::default();
+        assert_eq!(table.find_typed(7, "A", none, focus, false, false), KeyMatch::Fire(2));
+        assert_eq!(table.find_typed(9, "é", none, focus, false, false), KeyMatch::Fire(1));
+        assert_eq!(table.find_typed(9, "ж", none, focus, true, false), KeyMatch::Held);
+        assert_eq!(table.find_typed(7, "ж", none, focus, true, false), KeyMatch::Fire(2));
+        let editing = KeyFocus {
+            editing: true,
+            ..KeyFocus::default()
+        };
+        assert_eq!(table.find_typed(7, "a", none, editing, false, false), KeyMatch::None);
+        assert_eq!(
+            Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
+            KeyMatch::None
+        );
+    }
+
+    #[test]
+    fn only_text_without_shortcut_modifiers_is_typed() {
+        let m = |ctrl, alt, cmd, alt_graph| Modifiers {
+            ctrl,
+            alt,
+            cmd,
+            alt_graph,
+            shift: false,
+        };
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert!(is_typed_text("A", shift, false));
+        assert!(is_typed_text("é", none, false));
+        assert!(is_typed_text("日", none, false));
+        assert!(!is_typed_text("", none, false));
+        assert!(!is_typed_text(" ", none, false));
+        assert!(!is_typed_text("\u{1}", none, false));
+        assert!(!is_typed_text("\r", none, false));
+        assert!(!is_typed_text("a", m(false, false, true, false), true));
+        assert!(!is_typed_text("a", m(true, false, false, false), false));
+        assert!(!is_typed_text("a", m(false, true, false, false), false));
+        // Option types characters on Apple platforms; AltGr everywhere.
+        assert!(is_typed_text("ø", m(false, true, false, false), true));
+        assert!(is_typed_text("€", m(true, true, false, true), false));
+    }
 
     #[test]
     fn a_windows_binding_takes_only_its_windows_keys() {

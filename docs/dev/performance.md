@@ -4,6 +4,59 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
+against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
+every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of
+every block moves, a table's cells and their paragraphs included, so a scroll that mounted a few tables recomputed it
+for each of their cells. It now follows `doc_frames_rev`, which only top-level blocks' frames move.
+`examples/bench/RichEditorWideTables.tsx` (130 sections, about 1,200 blocks) on the web, headless Chrome, 40 wheel
+steps of 1,500 pt 16 ms apart, the web profile without stripping, three runs each:
+
+| Tables | Before: long tasks (total) | Before: frame gap p95 | After: long tasks (total) | After: frame gap p95 |
+|---|---:|---:|---:|---:|
+| `fullWidth` | 19–28 (1,159–1,664 ms) | 68–71 ms | 9–12 (526–711 ms) | 59–62 ms |
+| not `fullWidth` | 5–7 (321–441 ms) | 55–57 ms | 4–5 (241–314 ms) | 50–51 ms |
+
+Screenshots after the scroll settles, at five offsets with and without `fullWidth`, are identical before and after.
+On macOS (`nsh test --target macos --fps`, debug, scrolling the bench by 3,000 pt for 6 s, before and after
+alternated three times each), the js time of a commit that mounts new blocks went from 25–43 ms to 9–13 ms; the
+core's time per commit (21–54 ms) and the main thread's frames did not change. `examples/bench/jank/jank.py`, which
+has no RichEditor, measured the same before and after (startup 668–681 ms, scroll frame p95 4.1–4.6 ms).
+The first commit (`echo 'await app.wait(100)' | nsh test examples/bench/RichEditorWideTables.tsx --trace`, debug,
+three runs each): 201–225 ms (list js 52–57 ms) before, 158–189 ms (list js 19–21 ms) after, both 15,369 mount items
+and 975 nodes. `a_long_document_is_as_high_before_it_scrolls_as_after` keeps the window following the top-level
+frames as they are first measured, and `a_long_document_of_tables_mounts_the_blocks_scrolled_to` keeps it following
+the scroll.
+
+Overlay and hint synchronization skipped while unchanged (`core/overlay.rs`, `core/mod.rs`, 2026-12-02,
+macOS arm64, Apple M5, release, against `9d56d2a7`): every commit worked every overlay's host and in-view state out
+again (precomputing each overlay's depth once before the stable depth ordering), then rebuilt, sorted, deduplicated
+and rewatched the overlay and hint listener lists. The tree, kind, configuration, hint and visibility changes those
+states are built from now only set two O(1) flags; inserting, moving or releasing a large subtree never scans that
+subtree once per node. A commit that raised a flag runs one pass over the overlays: depths are precomputed once,
+the stable ordering puts outer overlays before inner ones, and the listener lists are rebuilt only when their inputs
+changed. Commits that raised neither flag skip both passes in O(1), and a count of shown overlays skips the placement
+pass when none are shown. `bench_hint_overlays_per_commit` (`core/tests.rs`, release, the best of five rounds of 200
+commits that change nothing, tooltips twelve views deep):
+
+| Tooltips | Desktop before | Desktop after | Phone before | Phone after |
+|---:|---:|---:|---:|---:|
+| 250 | 13.191 µs | 0.239 µs | 11.726 µs | 0.241 µs |
+| 1,000 | 64.911 µs | 1.721 µs | 53.469 µs | 1.731 µs |
+| 2,000 | 141.652 µs | 4.032 µs | 129.513 µs | 3.896 µs |
+| 4,000 | 308.486 µs | 8.330 µs | 283.148 µs | 8.577 µs |
+
+`bench_overlay_tree_mount_and_move` (`core/tests.rs`, release, the best of five; one unrelated tooltip, rows six
+views deep, the move one commit reinserting every row under another parent):
+
+| Rows | Mount before | Mount after | Move before | Move after |
+|---:|---:|---:|---:|---:|
+| 2,000 | 8.382 ms | 8.432 ms | 1.221 ms | 1.290 ms |
+| 4,000 | 15.653 ms | 15.924 ms | 3.468 ms | 3.400 ms |
+
+`a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
+`hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
+
 Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
 release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
 with `|`, no other block after it, no `$` or private preprocessing characters, no plugins) is parsed in newline-
@@ -1823,7 +1876,8 @@ either way; paint and frame times are what it resolves.
 ## Cross-platform baseline sampler (`bench.py`)
 
 `examples/gallery/tools/bench.py` measures fresh processes from outside, in one versioned format (`nsh-bench/1`,
-`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`) and `memory.py` (smaps by file):
+`<out>.json` plus `<out>.csv`), next to `perf.py` (per-page frame rate through `nsh test`), `android_perf.py` (per-page
+`gfxinfo` frames, `am start -W` and `meminfo` of the packaged gallery on an Android device) and `memory.py` (smaps by file):
 
 - `startup --runs 10`: one new process per run; `window_ms` is when the compositor maps a window of the process tree
   (Hyprland), never a test handshake. First presented frame and interactive are `null`: nothing outside the app

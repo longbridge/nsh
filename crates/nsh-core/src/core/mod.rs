@@ -523,6 +523,8 @@ struct ShaderNode {
     progress: crate::shader::ShaderProgress,
     /// `maxSampleOffset` (effects and transitions).
     overflow: Points,
+    /// `renderScale` (`<Shader>`; `None`: 1).
+    render_scale: Option<f32>,
     /// `value` (transitions), and the one the transition last showed
     /// (`None` before the first: it starts no transition).
     value: Option<crate::shader::TransitionKey>,
@@ -1498,6 +1500,10 @@ pub struct Core<M: TextEngine> {
     /// The warning about animated insets of views that are not sticky, or
     /// on the axis their scroll view does not scroll, was logged.
     inset_warned: bool,
+    /// The places a string was put in a view, outside a `Text`, already
+    /// warned about (debug builds: [`Core::warn_text_outside_text`]).
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    text_outside_warned: rustc_hash::FxHashSet<Box<str>>,
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
@@ -1577,8 +1583,10 @@ pub struct Core<M: TextEngine> {
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
     /// it comes back from, unless a `focus()` moves it out of that popup
-    /// ([`crate::element::ElementRef::focus_back`]).
-    focus_back: Option<(NodeId, Option<NodeId>)>,
+    /// ([`crate::element::ElementRef::focus_back`]); with the direction
+    /// it moves on past it in the Tab order
+    /// ([`crate::element::ElementRef::focus_past`]).
+    focus_back: Option<(NodeId, Option<NodeId>, Option<bool>)>,
     /// The focus the popups that give it back to these nodes opened
     /// with, when a pointer opened them
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
@@ -1920,6 +1928,7 @@ impl<M: TextEngine> Core<M> {
             follow_changed: false,
             sticky_warned: false,
             inset_warned: false,
+            text_outside_warned: Default::default(),
             shaders: Default::default(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
@@ -2307,8 +2316,8 @@ impl<M: TextEngine> Core<M> {
             .set_storage(crate::storage::Store::new(backend));
     }
 
-    /// The app's own data directory, what [`crate::element::data_dir`]
-    /// gives; `None`: it has none.
+    /// The app's data directory used by core services such as updates and
+    /// WebView downloads. Use `None` when the core has no data directory.
     pub fn set_data_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.components.runtime.set_data_dir(dir);
     }
@@ -3055,7 +3064,12 @@ impl<M: TextEngine> Core<M> {
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
                     let relink = node.inline && (pressable(before) || pressable(node.events));
+                    let overlay_listeners = node.is_overlay()
+                        && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
+                    if overlay_listeners {
+                        self.dirty_overlay_listeners();
+                    }
                     if key_events {
                         self.key_ancestry_dirty = true;
                     }
@@ -3994,7 +4008,7 @@ impl<M: TextEngine> Core<M> {
         // whichever came first: the app's choice outranks a popup's
         // closing. A move inside the popup (its items' keys typed ahead of
         // the choice) or to a view that is gone does not.
-        if let Some((id, from)) = self.focus_back.take() {
+        if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
                 .iter()
@@ -4018,7 +4032,15 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            if !moved {
+            // A Tab that closed the popup moves on from its trigger,
+            // however the popup opened: the key says where the focus goes.
+            let past = past.filter(|_| !moved).and_then(|forward| {
+                let key = self.key(id).ok()?;
+                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
+            });
+            if let Some(to) = past {
+                self.commands.push((to, Command::Focus));
+            } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
                     // to the trigger the keyboard opened it from.
@@ -4321,6 +4343,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.nodes.insert(Node::new(id, kind)) as Key;
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this id for the first time.
+        self.dirty_overlay_listeners();
         Ok(key)
     }
 
@@ -4336,6 +4360,8 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(alias));
         }
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this alias for the first time.
+        self.dirty_overlay_listeners();
         Ok(())
     }
 
@@ -4348,6 +4374,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.dirty_overlay_listeners();
         }
     }
 
@@ -4720,6 +4747,7 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5079,6 +5107,9 @@ impl<M: TextEngine> Core<M> {
             has_logical,
             rtl,
         } = record;
+        let hid_before = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.sticky.as_deref() != sticky.as_ref() {
@@ -5251,6 +5282,12 @@ impl<M: TextEngine> Core<M> {
             if padded && node.inline {
                 self.mark_text_block(key);
             }
+        }
+        let hid_after = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
+        if hid_before != hid_after {
+            self.dirty_overlays();
         }
         let mut flags = 0;
         if view_changed {
@@ -6188,6 +6225,7 @@ impl<M: TextEngine> Core<M> {
             Prop::ShaderPaused(paused) => state.paused = paused,
             Prop::ShaderProgress(progress) => state.progress = progress,
             Prop::MaxSampleOffset(overflow) => state.overflow = overflow.max(Points::ZERO),
+            Prop::ShaderRenderScale(scale) => state.render_scale = Some(scale),
             Prop::TransitionValue(value) => state.value = value,
             Prop::TransitionDuration(duration) => state.duration = duration,
             Prop::TransitionFallback(fallback) => state.fallback = fallback,
@@ -6216,6 +6254,12 @@ impl<M: TextEngine> Core<M> {
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
+            // Effects and transitions picture their children at full
+            // resolution: only a fill renders at a lower one.
+            let layer = match state.render_scale {
+                Some(scale) if state.role == R::Fill => layer.with_render_scale(scale),
+                _ => layer,
+            };
             for warning in warnings {
                 log::warn!(target: "js", "the shader of node {id}: {warning}");
             }
@@ -6344,6 +6388,7 @@ impl<M: TextEngine> Core<M> {
         | Prop::ShaderPaused(_)
         | Prop::ShaderProgress(_)
         | Prop::MaxSampleOffset(_)
+        | Prop::ShaderRenderScale(_)
         | Prop::TransitionValue(_)
         | Prop::TransitionDuration(_)
         | Prop::TransitionFallback(_) = prop
@@ -7149,6 +7194,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::HidesBottomBarWhenPushed(v) => {
                             c.hides_bottom_bar_when_pushed = v
                         }
+                        ScreenProp::ContentBackground(v) => c.content_background = v,
                         ScreenProp::HeaderBackTitle(v) => c.back_title = v,
                         ScreenProp::HeaderBackVisible(v) => c.back_visible = v,
                         ScreenProp::HeaderRightSystemItem(v) => c.right_system_item = v,
@@ -7217,6 +7263,15 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::MODAL;
                 }
             }
+            Prop::Overlay(crate::OverlayProp::Trigger(trigger)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.trigger != trigger
+                {
+                    state.trigger = trigger;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7239,6 +7294,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
+                    OverlayProp::Trigger(_) => unreachable!(),
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
@@ -7580,6 +7636,39 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Warns, once per place (the component whose view it is in, else the
+    /// view), that string `child` put in view `parent` is not shown: text
+    /// shows in a `Text`. An empty string (a placeholder JS keeps) is
+    /// fine.
+    #[cfg(debug_assertions)]
+    fn warn_text_outside_text(&mut self, parent: Key, child: Key) {
+        let text = self.nodes[child as usize].text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let parent_id = self.nodes[parent as usize].id;
+        let component = self.component_name_of(parent_id);
+        let site: Box<str> = match component {
+            Some(name) => name.into(),
+            None => format!("view {parent_id}").into(),
+        };
+        if self.text_outside_warned.contains(&site) {
+            return;
+        }
+        let text: String = text.chars().take(40).collect();
+        match component {
+            Some(name) => log::warn!(
+                target: "js",
+                "\"{text}\" in <{name}> is not shown: <{name}> puts its children in a view, and text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+            None => log::warn!(
+                target: "js",
+                "\"{text}\" in view {parent_id} is not shown: text shows only in a <Text> (`<Text>{text}</Text>`)"
+            ),
+        }
+        self.text_outside_warned.insert(site);
+    }
+
     /// Gives run `id` its node, in its block if it is in one (for any use
     /// other than holding text as a block's only child). Remove it from
     /// `runs` during allocation so the quota counts it only once, and
@@ -7698,6 +7787,15 @@ impl<M: TextEngine> Core<M> {
         // Inside a block or a span (not inside an attachment: its children
         // are its own layout's).
         let inline = p.kind == Kind::Text && !self.nodes[child as usize].fixed_view;
+        // A string in a view shows nothing: said in debug builds, where
+        // it is cheap to look, never in a release.
+        #[cfg(debug_assertions)]
+        if matches!(p.kind, Kind::View | Kind::Scroll | Kind::Cell)
+            && self.nodes[child as usize].kind == Kind::RawText
+        {
+            self.warn_text_outside_text(parent, child);
+        }
+        let p = &self.nodes[parent as usize];
         let pos = match before {
             Some(b) => {
                 let (pos, looked) = position_from_ends(&p.children, &b).expect("anchor is a child");
@@ -7718,6 +7816,7 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         self.nodes[parent as usize].children.insert(pos, child);
+        self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.rank_noted(child);
@@ -7880,6 +7979,7 @@ impl<M: TextEngine> Core<M> {
             self.queue_positions(parent);
         }
         self.nodes[key as usize].parent = NO_KEY;
+        self.dirty_overlays();
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -8035,6 +8135,10 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
+        if self.nodes[key as usize].is_overlay() {
+            self.dirty_overlays();
+        }
+        self.dirty_overlay_listeners();
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -8076,7 +8180,7 @@ impl<M: TextEngine> Core<M> {
             self.roots.retain(|&k| k != key);
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper);
+            self.overlay_released(key, state.wrapper, state.host.is_some());
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -8399,6 +8503,64 @@ impl<M: TextEngine> Core<M> {
         Ok(found)
     }
 
+    /// The stop after `key` in the Tab order (`forward`) or before it, as
+    /// the keyboard focus would move from it: of the dialog `key` is in, or
+    /// else its window's root view, depth first in the app's tree (an
+    /// overlay where the app put it), wrapping around at the ends. The
+    /// stops are those of [`Self::first_control`]; not under `skip` (the
+    /// popup closing), another modal, an overlay not shown or a hidden
+    /// subtree. `None` when no other view is a stop.
+    fn tab_neighbor(&self, key: Key, forward: bool, skip: Option<Key>) -> Option<NodeId> {
+        let mut scope = key;
+        while self.nodes[scope as usize].parent != NO_KEY
+            && self.nodes[scope as usize].kind != Kind::Modal
+        {
+            scope = self.nodes[scope as usize].parent;
+        }
+        let mut stops = Vec::new();
+        let mut at = None;
+        let mut stack = vec![scope];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let hidden = (k != scope && node.kind == Kind::Modal)
+                || Some(k) == skip
+                || (node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host.is_none()))
+                || node.layout.is_some_and(|l| self.layout.displays_none(l));
+            if hidden {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            let stop = !disabled
+                && match node.input {
+                    Some(_) => focusable != Some(false),
+                    None => {
+                        focusable == Some(true)
+                            || (focusable.is_none()
+                                && node.mounted_events().contains(EventKind::Press))
+                    }
+                };
+            if k == key {
+                at = Some(stops.len());
+                stops.push(node.id);
+            } else if stop {
+                stops.push(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let at = at?;
+        let n = stops.len();
+        if n < 2 {
+            return None;
+        }
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        Some(stops[next])
+    }
+
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
         while key != NO_KEY {
             if key == ancestor {
@@ -8576,38 +8738,40 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.inline = inline;
-        if node.kind != Kind::Text {
-            // Other elements inside text are not supported; they are ignored.
-            return;
-        }
-        if inline {
-            // Block -> span: spans have no layout node or native view; the
-            // span keeps the style for when it is a block again.
-            if let Some(l) = node.layout.take() {
-                if node.base_layout.is_none() {
-                    node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+        if node.kind == Kind::Text {
+            if inline {
+                // Block -> span: spans have no layout node or native view; the
+                // span keeps the style for when it is a block again.
+                if let Some(l) = node.layout.take() {
+                    if node.base_layout.is_none() {
+                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    }
+                    self.layout.remove(l);
                 }
-                self.layout.remove(l);
-            }
-            if node.created {
-                node.created = false;
-                self.mount.push(MountItem::Delete { id: node.id });
-            }
-        } else {
-            // A fixed text keeps its style: the layout node takes it with
-            // the position it is fixed at ([`Self::sync_layout_style`]).
-            let style = if node.fixed_view {
-                node.base_layout.as_deref().cloned()
+                if node.created {
+                    node.created = false;
+                    self.mount.push(MountItem::Delete { id: node.id });
+                }
             } else {
-                node.base_layout.take().map(|b| *b)
+                // A fixed text keeps its style: the layout node takes it with
+                // the position it is fixed at ([`Self::sync_layout_style`]).
+                let style = if node.fixed_view {
+                    node.base_layout.as_deref().cloned()
+                } else {
+                    node.base_layout.take().map(|b| *b)
+                }
+                .unwrap_or_default();
+                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let layout = self.layout.new_leaf_with_context(style, cx);
+                self.layout.set_tag(layout, key);
+                node.layout = Some(layout);
+                self.mark(key, dirty::TEXT_BUILD);
             }
-            .unwrap_or_default();
-            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
-            let layout = self.layout.new_leaf_with_context(style, cx);
-            self.layout.set_tag(layout, key);
-            node.layout = Some(layout);
-            self.mark(key, dirty::TEXT_BUILD);
         }
+        // Other elements inside text are not supported; they are ignored. A
+        // watched span changing its inline context can change the block that
+        // listens for its hint.
+        self.dirty_overlay_listeners();
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -8732,6 +8896,7 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
+        self.dirty_overlays();
         if !kind.is_container() {
             return;
         }
@@ -10149,6 +10314,7 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            self.dirty_overlays();
             self.needs_layout = true;
         }
     }

@@ -11,7 +11,9 @@
 mod byte_size;
 pub use byte_size::ByteSize;
 pub mod access;
+pub mod actions;
 pub mod animation;
+mod app_dirs;
 pub mod audio;
 pub mod canvas;
 pub mod clipboard;
@@ -115,6 +117,7 @@ pub use serde_json::Value as JsonValue;
 pub use text::ApproxPrepared;
 
 pub use crate::{
+    app_dirs::{cache_dir, data_dir},
     color::{Hsla, Rgba},
     core::{
         ApplyError, Core, ListBind, ListScrollPosition, MAX_TREE_DEPTH, Measurement,

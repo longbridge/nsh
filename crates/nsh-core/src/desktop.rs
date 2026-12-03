@@ -825,6 +825,13 @@ impl MenuLabels {
             language => language,
         };
         let text = |key: &str| texts.lookup(language, key).map(|text| text.into_owned());
+        let platform = |key: &str| {
+            if mac {
+                text(key)
+            } else {
+                text(&format!("Windows {key}")).or_else(|| text(key))
+            }
+        };
         Self {
             roles: MenuRole::ALL
                 .iter()
@@ -836,17 +843,12 @@ impl MenuLabels {
                         (MenuRole::ToggleFullScreen, true) => "Enter Full Screen",
                         _ => role.label(),
                     };
-                    let label = if mac {
-                        text(key)
-                    } else {
-                        text(&format!("Windows {key}")).or_else(|| text(key))
-                    };
-                    label.map(|label| (*role, label))
+                    platform(key).map(|label| (*role, label))
                 })
                 .collect(),
-            edit_menu: text("Edit"),
-            window_menu: text("Window"),
-            delete: text("Delete"),
+            edit_menu: platform("Edit"),
+            window_menu: platform("Window"),
+            delete: platform("Delete"),
         }
     }
 
@@ -1698,8 +1700,16 @@ mod tests {
             ("zh-CN", "复制", "退出"),
             ("zh-Hant-TW", "複製", "結束"),
             ("zh-TW", "複製", "結束"),
+            ("zh-HK", "複製", "結束"),
             ("zh-MO", "複製", "結束"),
-            ("fr-FR", "Copy", "Quit"),
+            ("ko-KR", "복사", "종료"),
+            ("es-ES", "Copiar", "Salir"),
+            ("fr-FR", "Copier", "Quitter"),
+            ("de-DE", "Kopieren", "Beenden"),
+            ("pt-BR", "Copiar", "Sair"),
+            ("ru-RU", "Копировать", "Выход"),
+            ("it-IT", "Copia", "Esci"),
+            ("nl-NL", "Copy", "Quit"),
         ] {
             let locale = crate::platform::Locale::parse(locale).unwrap();
             let labels = MenuLabels::for_locale(locale, false);
@@ -1717,6 +1727,53 @@ mod tests {
             MenuLabels::for_locale(japanese, false).label(MenuRole::Paste),
             "貼り付け"
         );
+        // Platform-specific menu titles and action labels (macOS vs Windows).
+        let spanish = crate::platform::Locale::parse("es").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(spanish, true).edit_menu.as_deref(),
+            Some("Edición")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(spanish, false).edit_menu.as_deref(),
+            Some("Editar")
+        );
+        let portuguese = crate::platform::Locale::parse("pt").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).label(MenuRole::Cut),
+            "Cortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).label(MenuRole::Cut),
+            "Recortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).delete.as_deref(),
+            Some("Apagar")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).delete.as_deref(),
+            Some("Excluir")
+        );
+        let russian = crate::platform::Locale::parse("ru").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(russian, true).label(MenuRole::Minimize),
+            "Убрать в Dock"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(russian, false).label(MenuRole::Minimize),
+            "Свернуть"
+        );
+        for tag in ["ko", "es", "fr", "de", "pt", "ru", "it"] {
+            let locale = crate::platform::Locale::parse(tag).unwrap();
+            let mac = MenuLabels::for_locale(locale, true);
+            assert!(
+                mac.label(MenuRole::Quit).contains("%{app}"),
+                "{tag} mac Quit"
+            );
+            assert!(mac.edit_menu.is_some(), "{tag} edit_menu");
+            assert!(mac.window_menu.is_some(), "{tag} window_menu");
+            assert!(mac.delete.is_some(), "{tag} delete");
+        }
     }
 
     use super::*;

@@ -718,7 +718,7 @@ struct PackageArgs {
     /// Display name.
     #[arg(long)]
     name: Option<String>,
-    /// Bundle identifier, e.g. `com.example.app`.
+    /// Bundle identifier or Android application ID, e.g. `com.example.app`.
     #[arg(long)]
     id: Option<String>,
     /// Version, e.g. `1.2.0`.
@@ -1285,7 +1285,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             no_limits_for_rust(&entry, limits)?;
             let listen = dev_listen(port, target, server_only, host);
             if server_only {
-                let session = dev::DevSession::start(&entry, listen, release, limits)?;
+                let session = dev::DevSession::start(&entry, listen, release, limits, None)?;
                 session.print_urls();
                 session.watch(|| Ok(false))
             } else {
@@ -1332,7 +1332,6 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
             } = *args;
             let mut config = package::read_config(&entry)?;
             config.name = name.or(config.name);
-            config.id = id.or(config.id);
             config.version = version.or(config.version);
             config.build = build.or(config.build);
             config.icon = icon.map(package::AppIcon::All).or(config.icon);
@@ -1341,6 +1340,7 @@ fn dispatch(command: Command) -> anyhow::Result<()> {
                 target,
                 out: &out,
                 config,
+                id: id.as_deref(),
                 sign: sign.as_deref(),
                 profiles: &profile,
                 installer_sign: installer_sign.as_deref(),

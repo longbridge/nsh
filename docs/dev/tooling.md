@@ -345,7 +345,9 @@ views that report it:
   (`clicks` 2 is a double press), as the platforms count them; `TestStep::PressAt` carries a point to a real host,
   `Headless::press_with` places it headless;
 - `long_press`: the match or its nearest ancestor hearing long presses or presses gets `PressIn`, then after its
-  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does;
+  `delayLongPress` (500 ms) `LongPress` and `PressOut`, at the match's center as `press` does. The finger either
+  step sends to the views listening to touches (`Headless::send_touch`) counts its `timestamp` from when it went down,
+  on the app's clock: a press lifts at once, a long press its delay later;
 - `clear`: the input takes the focus, gets a `KeyPress` of `Backspace` and an edit to nothing;
 - `type_text`: the input (the match or the first input in it) takes the focus (`Blur` to the one that had it,
   `Focus`), then each character is a `KeyPress` and a `ChangeText` with the edit count, within `maxLength`; a line
@@ -419,8 +421,9 @@ views that report it:
   views `Blur` / `Focus` and the view its `FOCUSED` state, and Return or Space presses the view it is on when it takes
   presses (a press of the pointer takes it off; on such a view they reach only the focus' own bindings in the keymap
   above, `Keymap::find_at`, and the application menu not at all), and on the web and Linux Shift+F10 raises `ContextMenu` with no pointer on
-  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, else
-  Escape goes back when there is something to go back from;
+  the nearest view around it that listens (`pointerType: null`, at its bottom-start corner); else the focused input takes a character, Backspace or the return key, and
+  on the desktops, the web and in a terminal Escape, which it reports (`KeyPress`) and which leaves it (`Blur`), as their
+  fields do, so a dialog around it closes on the next Escape; else Escape goes back when there is something to go back from;
 - `wait`, `wait_for` / `wait_for_gone` / `wait_until` (until a selector matches, matches no more, a condition on the
   screen holds), `next_change` (one batch or animation frame: what `nsh/test`'s `waitUntil` waits for between calls
   of its JS condition), `next_frame` (on a manual clock: one frame of the clock, `wait_frame`, then a moment for a
@@ -1075,6 +1078,17 @@ program that describes them, builds the hosts and runners with them, and does ev
   without building the TSX first: the new session builds it against the sets described anew
   (`dev::rust_changed_until`). After a restart a failing build reports the error and waits for the next change
   (`RustApp::wait_after`).
+  While a host that asks before reloading is connected (`HostInfo::reload_prompt`, `DevServer::prompting_clients`),
+  a Rust change does not end the session: `DevSession::rust_changed` builds what the next one runs
+  (`RustApp::prebuild`: the describer and each host this command built, recorded by `RustApp::runtime`) while the
+  hosts keep running, then `DevServer::restart_ready` sends `ServerMessage::RestartReady`; the host shows its update
+  prompt and its reload sends `ClientMessage::Reload` (`ClientEvent::Reload`), which ends the session with
+  `rust_app::Restart`. A failing prebuild goes to the hosts as a build error and the session goes on.
+- **Update prompt.** A host with `HostInfo::reload_prompt` runs the first build as it comes; `DevClient` keeps later
+  patches and the latest bundle (`client::Held`), suppresses `Building` while one waits, and sends
+  `DevEvent::UpdateReady`. `DevClient::reload` applies them in order (the host skips the bundle the patches reached),
+  or after `RestartReady` sends `Reload`. A test session (`Hello.test`) never holds; an attached session's `Step`
+  applies what waits first.
 - **Rust apps.** With `"root": "<path in the crate>"` in `nsh.json` (in the first crate `"rust"` lists), the app's
   directory resolves to its `nsh.json` (`entry::resolve`; a named `App.tsx` stays the TSX entry), and the app runs with
   no JS: `rust_app::RootConfig` (with `"theme"`, `"appearance"`, `"statusBar"` and `"id"`) adds the members `rust-linux`,

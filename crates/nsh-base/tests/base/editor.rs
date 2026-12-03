@@ -492,6 +492,20 @@ fn typing_inserts_at_the_caret_and_reports_the_text() {
 }
 
 #[test]
+fn typing_an_auto_closed_bracket_reports_the_caret_move() {
+    let mut app = start(props(""));
+    app.type_text("id:editor", "[").unwrap();
+    see(&mut app, &value("[]"));
+    see(&mut app, "Sel 0:1");
+
+    // Typing the existing closer moves the caret without editing the text.
+    app.type_text("id:editor", "]").unwrap();
+    see(&mut app, "Sel 0:2");
+    see(&mut app, &value("[]"));
+    see(&mut app, "Changes 1");
+}
+
+#[test]
 fn typing_the_same_text_after_moving_the_caret_inserts_it() {
     let mut app = start(props(""));
     app.type_text("id:editor", "a").unwrap();
