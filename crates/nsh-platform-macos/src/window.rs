@@ -839,6 +839,7 @@ fn with_held<R>(surface: &Surface, id: NodeId, f: impl FnOnce(&Held) -> R) -> Op
 
 /// The root node of the window `window` is, if it is the surface's.
 fn id_of(surface: &Surface, window: &NSWindow) -> Option<NodeId> {
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(ROOT_ID);
     }
@@ -1586,7 +1587,7 @@ fn open_window(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
     // holds the keyboard, so becoming key (a press, `focus()`) never lets
     // AppKit pick the first key view (a field, its text selected).
     window.setInitialFirstResponder(Some(view.ns()));
-    window.makeFirstResponder(Some(view.ns()));
+    crate::popup::make_first_responder(&window, Some(view.ns()));
     let parent = open.parent;
     let parent_window = parent.and_then(|p| window_of(surface, p));
     // Where it opens.
@@ -2087,6 +2088,8 @@ fn background_key() -> Option<Retained<NSWindow>> {
 fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
     NSApplication::sharedApplication(mtm)
         .keyWindow()
+        // An overlay's panel holds the keyboard for its window.
+        .map(crate::popup::key_window)
         .or_else(|| background_key().filter(|_| in_background(mtm)))
 }
 
@@ -2094,6 +2097,7 @@ fn app_key_window(mtm: MainThreadMarker) -> Option<Retained<NSWindow>> {
 /// key window, or the one that would be in a background app.
 pub(crate) fn is_key(window: &NSWindow) -> bool {
     window.isKeyWindow()
+        || crate::popup::panel_is_key(window)
         || (background_key().is_some_and(|k| &*k == window)
             && in_background(MainThreadMarker::from(window)))
 }
@@ -2473,6 +2477,8 @@ pub(crate) fn roots(surface: &Surface) -> Vec<NshView> {
 
 /// The root `window` shows, if it is one of the surface's windows.
 pub(crate) fn root_in(surface: &Surface, window: &NSWindow) -> Option<NshView> {
+    // An overlay's panel is in its window's ([`crate::popup`]).
+    let window = &*crate::popup::key_window(objc2::Message::retain(window));
     if surface.root.ns().window().as_deref() == Some(window) {
         return Some(surface.root.clone());
     }

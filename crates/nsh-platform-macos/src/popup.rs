@@ -14,9 +14,13 @@
 //! own `boxShadow` on a clear, shadowless panel, which a child window moves
 //! with its parent.
 //!
-//! The panel never becomes key: the window keeps the keyboard, and a view
-//! of the overlay that takes the focus is its first responder
-//! ([`key_window`]). The host hands the pointer's events to the window's
+//! AppKit takes no first responder from another window, so a view of the
+//! overlay that takes the keyboard focus is its panel's first responder,
+//! and the panel the key window while the keyboard is in the window's
+//! group, as a popover's window is; the window stays the main window and
+//! looks active. [`make_first_responder`] moves the focus within a window
+//! and its panels, [`focus_window`] tells which of them holds it. The host
+//! hands the pointer's events to the window's
 //! root view, which picks among its overlays first ([`overlays_of`]) at the
 //! same point ([`event_point`]). The panel lets the pointer through
 //! where it shows only the overlay's shadow (`ignoresMouseEvents`, as the
@@ -24,12 +28,17 @@
 //! its panels (its title bar, another window, another app) is a press
 //! beyond the root view, which closes the menus that watch presses.
 
-use std::{cell::RefCell, ptr::NonNull, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::NonNull,
+    rc::Rc,
+};
 
 use block2::RcBlock;
 use nsh_core::{Bounds, NodeId, Points, geometry::point};
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send,
     rc::Retained,
     runtime::{AnyObject, Sel},
     sel,
@@ -53,6 +62,8 @@ thread_local! {
     /// The event monitors following the pointer (click-through of the
     /// shadows) and the presses (beyond the root views) while popups show.
     static MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
+    /// See [`refocusing`].
+    static REFOCUSING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// A surface's overlays shown beyond their windows.
@@ -74,6 +85,9 @@ struct Popup {
     owner: Retained<NSWindow>,
     panel: Retained<NSPanel>,
     host: Retained<PopupHost>,
+    /// Whether its panel holds its window's keyboard focus
+    /// ([`make_first_responder`]).
+    focused: Cell<bool>,
 }
 
 /// After each batch (and as a window moves or resizes): each root view is
@@ -169,9 +183,9 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
     // SAFETY: NSWindow's designated initializer.
-    let panel: Retained<NSPanel> = unsafe {
+    let panel: Retained<PopupPanel> = unsafe {
         msg_send![
-            NSPanel::alloc(mtm),
+            PopupPanel::alloc(mtm),
             initWithContentRect: rect,
             styleMask: style,
             backing: NSBackingStoreType::Buffered,
@@ -202,10 +216,20 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         root: root.clone(),
         root_id: root.id(),
         owner: Retained::from(owner),
-        panel,
+        panel: Retained::into_super(panel),
         host,
+        focused: Cell::new(false),
+    });
+    // A view of the overlay that has the focus already (focused as it
+    // opened) keeps it in the panel: AppKit hands it over as the panel
+    // shows, which reports no focus again.
+    let focused = focus_window(owner).firstResponder().and_then(|r| {
+        r.downcast::<NSView>()
+            .ok()
+            .filter(|v| v.isDescendantOf(view.ns()))
     });
     OPEN.with_borrow_mut(|o| o.push(popup.clone()));
+    REFOCUSING.set(focused.is_some());
     place(&popup);
     // A child window stays above its parent and moves with it.
     // SAFETY: both windows are AppKit's, alive while this runs.
@@ -213,10 +237,25 @@ fn open(surface: &Surface, root: &NshView, owner: &NSWindow, view: &NshView) {
         owner.addChildWindow_ordered(&popup.panel, NSWindowOrderingMode::Above);
     }
     popup.panel.orderFront(None);
+    if let Some(responder) = focused {
+        make_first_responder(owner, Some(&responder));
+    }
+    REFOCUSING.set(false);
     crate::sight::moved();
 }
 
+/// Whether the focus is moving with an overlay's view into its panel: the
+/// view had it already, and reports no focus again.
+pub(crate) fn refocusing() -> bool {
+    REFOCUSING.get()
+}
+
 fn close(popup: &Rc<Popup>) {
+    // The keyboard focus in it goes back to its window's root view, and
+    // the keyboard to the window.
+    if popup.focused.get() {
+        make_first_responder(&popup.owner, Some(popup.root.ns()));
+    }
     OPEN.with_borrow_mut(|o| o.retain(|p| !Rc::ptr_eq(p, popup)));
     // Back in its root view while it stays (the mark gone, overlays kept
     // in the window), or out of every view (hidden).
@@ -234,10 +273,8 @@ fn close(popup: &Rc<Popup>) {
 /// Moves `popup`'s panel over its overlay's frame and what it draws around
 /// it, the overlay's view into it.
 fn place(popup: &Popup) {
-    let (frame, (mx, my)) = {
-        let s = popup.view.state();
-        (s.frame, margin(&s))
-    };
+    let frame = popup.view.state().frame;
+    let (mx, my) = margin(&popup.view);
     let area = NSRect::new(
         NSPoint::new(frame.origin.x.0 as f64 - mx, frame.origin.y.0 as f64 - my),
         NSSize::new(
@@ -273,28 +310,74 @@ fn is_panel(panel: &NSPanel, window: &NSWindow) -> bool {
     std::ptr::eq(panel, window)
 }
 
-/// The room around overlay `s`'s frame its panel has on each axis: its
-/// shadows' and outline's reach, and room for motion.
-fn margin(s: &crate::view::ViewState) -> (f64, f64) {
-    let mut x: f32 = 0.0;
-    let mut y: f32 = 0.0;
-    let outline = s.style.outline;
-    if outline.is_visible() {
-        let o = (outline.offset + outline.width).0.max(0.0);
-        x = x.max(o);
-        y = y.max(o);
-    }
-    if let Some(e) = &s.style.effects {
-        for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
-            let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
-            x = x.max(b.offset_x.0.abs() + reach);
-            y = y.max(b.offset_y.0.abs() + reach);
-        }
-    }
+/// The room around overlay `view`'s frame its panel has on each axis: what
+/// it and its views draw past that frame (their shadows and outlines: a
+/// menu's card, inside the overlay, draws the shadow), and room for motion.
+fn margin(view: &NshView) -> (f64, f64) {
+    let (w, h) = {
+        let s = view.state();
+        (s.frame.size.width.0, s.frame.size.height.0)
+    };
+    let [left, top, right, bottom] = drawn(view);
+    let x = (-left).max(right - w).max(0.0);
+    let y = (-top).max(bottom - h).max(0.0);
     (
         (x as f64 + MOTION_ROOM).ceil(),
         (y as f64 + MOTION_ROOM).ceil(),
     )
+}
+
+/// What `view` and its shown views draw, `[left, top, right, bottom]` in
+/// its own coordinates: their frames, out by their shadows and outlines.
+fn drawn(view: &NshView) -> [f32; 4] {
+    let (mut area, clips) = {
+        let s = view.state();
+        let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
+        let mut area = [0.0, 0.0, w, h];
+        let outline = s.style.outline;
+        if outline.is_visible() {
+            let o = (outline.offset + outline.width).0.max(0.0);
+            area = [
+                area[0].min(-o),
+                area[1].min(-o),
+                area[2].max(w + o),
+                area[3].max(h + o),
+            ];
+        }
+        if let Some(e) = &s.style.effects {
+            for b in e.box_shadows.iter().filter(|b| !b.inset && b.is_visible()) {
+                let reach = b.spread.0 + 1.5 * b.blur.0.max(0.0);
+                area = [
+                    area[0].min(b.offset_x.0 - reach),
+                    area[1].min(b.offset_y.0 - reach),
+                    area[2].max(w + b.offset_x.0 + reach),
+                    area[3].max(h + b.offset_y.0 + reach),
+                ];
+            }
+        }
+        (area, s.clips())
+    };
+    if clips {
+        return area;
+    }
+    for child in view.child_views() {
+        let origin = {
+            let s = child.state();
+            if s.style.hidden {
+                continue;
+            }
+            s.frame.origin
+        };
+        let [l, t, r, b] = drawn(&child);
+        let (x, y) = (origin.x.0, origin.y.0);
+        area = [
+            area[0].min(x + l),
+            area[1].min(y + t),
+            area[2].max(x + r),
+            area[3].max(y + b),
+        ];
+    }
+    area
 }
 
 /// Whether `view` was moved into a panel: its logical parent (the root
@@ -319,8 +402,8 @@ pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
     })
 }
 
-/// The window that has the keyboard for `window`: the window a panel
-/// belongs to, else `window` itself.
+/// The window an overlay's panel `window` belongs to, else `window`
+/// itself: the window whose group of panels holds its keyboard focus.
 pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
     OPEN.with_borrow(|o| {
         o.iter()
@@ -328,6 +411,87 @@ pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
             .map(|p| p.owner.clone())
     })
     .unwrap_or(window)
+}
+
+/// The window whose first responder is `window`'s keyboard focus: the
+/// panel of one of its overlays holding it, else `window` itself (a panel
+/// is its own).
+pub(crate) fn focus_window(window: &NSWindow) -> Retained<NSWindow> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| p.focused.get() && &*p.owner == window)
+            .map(|p| Retained::into_super(p.panel.clone()))
+    })
+    .unwrap_or_else(|| window.retain())
+}
+
+/// Whether the panel of one of `window`'s overlays is the key window: the
+/// window has the keyboard.
+pub(crate) fn panel_is_key(window: &NSWindow) -> bool {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .any(|p| &*p.owner == window && p.panel.isKeyWindow())
+    })
+}
+
+/// The panel `panel` became the key window or stopped being it: its
+/// window's state (`focused`) follows.
+fn key_changed(panel: &NSWindow) {
+    let found = OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| is_panel(&p.panel, panel))
+            .map(|p| (p.surface, p.root_id))
+    });
+    if let Some((key, root)) = found
+        && let Some(surface) = Surface::with_key(key)
+    {
+        let target = if root == nsh_core::ROOT_ID {
+            crate::window_state::Target::Main
+        } else {
+            crate::window_state::Target::Own(root)
+        };
+        crate::window_state::report(&surface, target);
+    }
+}
+
+/// `makeFirstResponder:` for `window` and the panels of its overlays: the
+/// focus moves to the window `responder` is in (`window`'s own group;
+/// without a view, the one holding it now), which becomes the key window
+/// when the group has the keyboard. The window the focus leaves gives its
+/// first responder up, so the view that had it hears its blur first.
+pub(crate) fn make_first_responder(window: &NSWindow, responder: Option<&NSResponder>) -> bool {
+    if OPEN.with_borrow(Vec::is_empty) {
+        return window.makeFirstResponder(responder);
+    }
+    let owner = key_window(window.retain());
+    let target = responder
+        .and_then(|r| r.downcast_ref::<NSView>())
+        .and_then(NSView::window);
+    let into = match target {
+        Some(w) if *key_window(w.clone()) == *owner => w,
+        Some(_) => return window.makeFirstResponder(responder),
+        None => focus_window(&owner),
+    };
+    let group: Vec<Retained<NSWindow>> = OPEN.with_borrow(|o| {
+        o.iter()
+            .filter(|p| p.owner == owner)
+            .map(|p| Retained::into_super(p.panel.clone()))
+            .collect()
+    });
+    let has_key = owner.isKeyWindow() || group.iter().any(|w| w.isKeyWindow());
+    let from = focus_window(&owner);
+    if from != into {
+        from.makeFirstResponder(None);
+    }
+    OPEN.with_borrow(|o| {
+        for p in o.iter().filter(|p| p.owner == owner) {
+            p.focused.set(is_panel(&p.panel, &into));
+        }
+    });
+    if has_key && !into.isKeyWindow() {
+        into.makeKeyWindow();
+    }
+    into.makeFirstResponder(responder)
 }
 
 /// The root view whose overlay `window` (a panel) shows.
@@ -428,18 +592,44 @@ fn follow() {
     let at = NSEvent::mouseLocation();
     let open: Vec<Rc<Popup>> = OPEN.with_borrow(|o| o.clone());
     for popup in open {
-        let p = popup
-            .host
-            .convertPoint_fromView(popup.panel.convertPointFromScreen(at), None);
-        let frame = popup.view.state().frame;
-        let takes = (p.x as f32) >= frame.origin.x.0
-            && (p.y as f32) >= frame.origin.y.0
-            && (p.x as f32) < frame.origin.x.0 + frame.size.width.0
-            && (p.y as f32) < frame.origin.y.0 + frame.size.height.0;
+        let takes = takes_pointer(&popup, at);
         if popup.panel.ignoresMouseEvents() == takes {
             popup.panel.setIgnoresMouseEvents(!takes);
         }
     }
+}
+
+/// Whether `popup`'s panel takes the pointer at `at` (screen points): over
+/// its overlay's frame, not only its shadow.
+fn takes_pointer(popup: &Popup, at: NSPoint) -> bool {
+    let p = popup
+        .host
+        .convertPoint_fromView(popup.panel.convertPointFromScreen(at), None);
+    let frame = popup.view.state().frame;
+    (p.x as f32) >= frame.origin.x.0
+        && (p.y as f32) >= frame.origin.y.0
+        && (p.x as f32) < frame.origin.x.0 + frame.size.width.0
+        && (p.y as f32) < frame.origin.y.0 + frame.size.height.0
+}
+
+/// The window a pointer at `at` (a point of `window`'s, from the bottom
+/// left) lands in, and the point there: the panel of one of `window`'s
+/// overlays where it takes the pointer (the newest on top), else
+/// `window`. The test agent posts its pointer as the system would deliver
+/// it.
+pub(crate) fn window_at(window: &NSWindow, at: NSPoint) -> (Retained<NSWindow>, NSPoint) {
+    let screen = window.convertPointToScreen(at);
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .rev()
+            .find(|p| &*p.owner == window && takes_pointer(p, screen))
+            .map(|p| {
+                let panel: Retained<NSWindow> = Retained::into_super(p.panel.clone());
+                let local = panel.convertPointFromScreen(screen);
+                (panel, local)
+            })
+    })
+    .unwrap_or_else(|| (window.retain(), at))
 }
 
 /// A press in this app, in `window`: beyond the root views of the panels'
@@ -488,6 +678,44 @@ fn press_beyond(surface: u64, root: NodeId) {
         surface.control(|c| c.press_beyond_root_of(root, far));
     }
 }
+
+define_class!(
+    /// An overlay's panel: it takes the keyboard while a view of the
+    /// overlay has the focus ([`make_first_responder`]), never the main
+    /// window's place.
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshPopupPanel"]
+    struct PopupPanel;
+
+    unsafe impl NSObjectProtocol for PopupPanel {}
+
+    impl PopupPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+
+        #[unsafe(method(becomeKeyWindow))]
+        fn become_key_window(&self) {
+            // SAFETY: NSWindow's own transition.
+            let () = unsafe { msg_send![super(self), becomeKeyWindow] };
+            key_changed(self);
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            // SAFETY: NSWindow's own transition.
+            let () = unsafe { msg_send![super(self), resignKeyWindow] };
+            key_changed(self);
+        }
+    }
+);
 
 /// [`PopupHost`]'s ivars: its surface's key and the root view whose
 /// overlay it holds.

@@ -858,7 +858,7 @@ define_class!(
                 let view = NshView(self.retain());
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID {
+                if view.id() != ROOT_ID && !crate::popup::refocusing() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1875,7 +1875,10 @@ fn holds_focus(container: &NSView, view: &NSView) -> bool {
     if superview(view).as_deref() != Some(container) {
         return false;
     }
-    let Some(responder) = view.window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = view
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     responder
@@ -2063,6 +2066,29 @@ pub(crate) fn scripted<R>(event: &NSEvent, f: impl FnOnce() -> R) -> R {
 }
 
 /// `view`'s superview.
+/// Whether `view` is `ancestor` or in its subtree, as `isDescendantOf:`,
+/// with the views of an overlay shown in a panel of its own
+/// ([`crate::popup`]) counted in its root's: AppKit sees them in the panel,
+/// while the keyboard focus, the keys and the modals treat them as part of
+/// the window they belong to. A native view inside one of ours (an input's
+/// editor) is in what that view is in.
+pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
+    if view.isDescendantOf(ancestor) {
+        return true;
+    }
+    if !crate::popup::any_open() {
+        return false;
+    }
+    let mut at = Some(view.retain());
+    while let Some(v) = at {
+        if let Some(ours) = NshView::from_ns(&v) {
+            return ours.is_within(ancestor);
+        }
+        at = superview(&v);
+    }
+    false
+}
+
 pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
     // SAFETY: a plain getter, on the main thread (views are main-thread
     // only); AppKit keeps the superview alive while `view` is in it.

@@ -122,7 +122,10 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     if found == nsh_core::keymap::KeyMatch::None && table.takes_typed() {
         // What the key types on the layout in use, in its case (Option's
         // characters too); a dead key types none yet.
-        let text = event.characters().map(|t| t.to_string()).unwrap_or_default();
+        let text = event
+            .characters()
+            .map(|t| t.to_string())
+            .unwrap_or_default();
         let modifiers = crate::input::modifiers(event.modifierFlags());
         let typed = table.find_typed(window_root, &text, modifiers, focus, repeat, true);
         if let Some(id) = typed.fired() {
@@ -143,25 +146,27 @@ pub(crate) fn pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
 /// commit it, arrows move through its candidates. A binding taking one
 /// first would leave the composition stuck.
 fn composing(window: &NSWindow) -> bool {
-    window.firstResponder().is_some_and(|responder| {
-        // Hosted inputs can implement the text input protocol without
-        // inheriting from NSTextView (a terminal, for example).
-        if !responder.conformsToProtocol(
-            <dyn NSTextInputClient>::protocol().expect("AppKit's text input protocol"),
-        ) {
-            return false;
-        }
-        // SAFETY: The responder conforms to NSTextInputClient, whose required
-        // hasMarkedText method is called on the main thread.
-        unsafe { msg_send![&*responder, hasMarkedText] }
-    })
+    crate::popup::focus_window(window)
+        .firstResponder()
+        .is_some_and(|responder| {
+            // Hosted inputs can implement the text input protocol without
+            // inheriting from NSTextView (a terminal, for example).
+            if !responder.conformsToProtocol(
+                <dyn NSTextInputClient>::protocol().expect("AppKit's text input protocol"),
+            ) {
+                return false;
+            }
+            // SAFETY: The responder conforms to NSTextInputClient, whose required
+            // hasMarkedText method is called on the main thread.
+            unsafe { msg_send![&*responder, hasMarkedText] }
+        })
 }
 
 /// Where the keyboard focus is: `Some(true)` in a text input or hosted
 /// view of the surface (an AppKit view of its own), `Some(false)` on one
 /// of nsh's views or nowhere, `None` in another surface's views.
 fn editing(surface: &Surface, window: &NSWindow) -> Option<bool> {
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(window).firstResponder() else {
         return Some(false);
     };
     // The window itself: nothing has the focus.
@@ -170,7 +175,7 @@ fn editing(surface: &Surface, window: &NSWindow) -> Option<bool> {
     };
     let root = crate::input::event_root(surface);
     let root = root.ns();
-    if !view.isDescendantOf(root) {
+    if !crate::view::is_descendant(view, root) {
         return None;
     }
     Some(!crate::view::is_ours(view))

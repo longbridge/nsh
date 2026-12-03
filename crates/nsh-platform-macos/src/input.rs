@@ -407,15 +407,15 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     {
         input.link_hovered.borrow_mut().take();
     }
-    let Some(window) = view.ns().window() else {
+    let Some(window) = view.key_window() else {
         return;
     };
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
         return;
     };
     if !responder
         .downcast_ref::<NSView>()
-        .is_some_and(|r| r.isDescendantOf(view.ns()))
+        .is_some_and(|r| crate::view::is_descendant(r, view.ns()))
     {
         return;
     }
@@ -429,7 +429,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         Some(focused) => set_state(surface, &focused, FOCUSED, false),
         None => crate::text_input::taken_out(&window),
     }
-    window.makeFirstResponder(None);
+    crate::popup::make_first_responder(&window, None);
     // Then the root, as when the view hides or is blurred (the page's body
     // in a browser): left on the window, the focus reaches no responder of
     // the root's keys and actions (Copy of a page selection, Escape,
@@ -437,7 +437,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
     // Not when the root leaves with the view (its window closes).
     let root = root_in(surface, &window);
     if !root.ns().isDescendantOf(view.ns()) {
-        window.makeFirstResponder(Some(root.ns()));
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 
@@ -518,14 +518,16 @@ fn release_invalid_control_focus(surface: &Surface, view: &NshView) {
     let Some(window) = view.ns().window() else {
         return;
     };
-    let focused = window.firstResponder().is_some_and(|responder| {
-        responder
-            .downcast_ref::<objc2_app_kit::NSView>()
-            .and_then(NshView::from_ns)
-            .is_some_and(|focused| focused == *view)
-    });
+    let focused = crate::popup::focus_window(&window)
+        .firstResponder()
+        .is_some_and(|responder| {
+            responder
+                .downcast_ref::<objc2_app_kit::NSView>()
+                .and_then(NshView::from_ns)
+                .is_some_and(|focused| focused == *view)
+        });
     if focused && view.id() != ROOT_ID {
-        window.makeFirstResponder(Some(root_in(surface, &window).ns()));
+        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }
 }
 
@@ -540,13 +542,13 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
         let Some(window) = root.ns().window() else {
             continue;
         };
-        let Some(mut at) = window
+        let Some(mut at) = crate::popup::focus_window(&window)
             .firstResponder()
             .and_then(|responder| responder.downcast::<objc2_app_kit::NSView>().ok())
         else {
             continue;
         };
-        if !at.isDescendantOf(root.ns()) {
+        if !crate::view::is_descendant(&at, root.ns()) {
             continue;
         }
         // The stop itself, or the view of ours holding the field (a field
@@ -564,7 +566,7 @@ pub(crate) fn release_hidden_focus(surface: &Surface) {
             && view != root
             && !view.seen_by_keys()
         {
-            window.makeFirstResponder(Some(root.ns()));
+            crate::popup::make_first_responder(&window, Some(root.ns()));
         }
     }
 }
@@ -1362,7 +1364,10 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &NSEvent, down: bool) -> bool {
         return false;
     };
     let root = &event_root(surface);
-    let focus = root.ns().window().and_then(|w| w.firstResponder());
+    let focus = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder());
     let from_focus = match &focus {
         Some(r) => match r.downcast_ref::<ViewObj>() {
             Some(obj) => {
@@ -1438,9 +1443,9 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
     // A field that edits keeps the focus while a click is handled (the
     // view refuses it then): the window takes it first, as `blur()` does.
     if crate::text_input::editing_in(&root_in(surface, &window)) {
-        window.makeFirstResponder(None);
+        crate::popup::make_first_responder(&window, None);
     }
-    window.makeFirstResponder(Some(view.ns()));
+    crate::popup::make_first_responder(&window, Some(view.ns()));
 }
 
 /// `blur()` on a view that is not an input and has the keyboard focus:
@@ -1449,14 +1454,14 @@ pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
     if let Some(window) = view.key_window()
         && has_key_focus(view)
     {
-        window.makeFirstResponder(Some(root_in(surface, &window).ns()));
+        crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
     }
 }
 
 /// Whether `view` itself is its window's first responder.
 fn has_key_focus(view: &NshView) -> bool {
     view.key_window()
-        .and_then(|window| window.firstResponder())
+        .and_then(|window| crate::popup::focus_window(&window).firstResponder())
         .is_some_and(|responder| {
             responder
                 .downcast_ref::<objc2_app_kit::NSView>()
@@ -1478,9 +1483,10 @@ pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> O
     {
         return None;
     }
-    let responder = event_root(surface).ns().window()?.firstResponder()?;
+    let responder =
+        crate::popup::focus_window(&*event_root(surface).ns().window()?).firstResponder()?;
     let native = responder.downcast_ref::<objc2_app_kit::NSView>()?;
-    if !native.isDescendantOf(&crate::navigation::focus_scope(surface)) {
+    if !crate::view::is_descendant(native, &crate::navigation::focus_scope(surface)) {
         return None;
     }
     NshView::from_ns(native).filter(is_key_control)
@@ -1492,14 +1498,18 @@ pub(crate) fn control_activation_target(surface: &Surface, event: &NSEvent) -> O
 /// no keys ([`nsh_core::keymap::KeyFocus::covered`]).
 pub(crate) fn focus_covered(surface: &Surface) -> bool {
     let root = event_root(surface);
-    let Some(responder) = root.ns().window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = root
+        .ns()
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     let Some(native) = responder.downcast_ref::<objc2_app_kit::NSView>() else {
         return false;
     };
-    native.isDescendantOf(root.ns())
-        && !native.isDescendantOf(&crate::navigation::focus_scope(surface))
+    crate::view::is_descendant(native, root.ns())
+        && !crate::view::is_descendant(native, &crate::navigation::focus_scope(surface))
 }
 
 /// Presses `view` with no pointer to report, as Return and Space press a
@@ -1539,10 +1549,7 @@ pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bo
             return false;
         }
     }
-    view.can_target()
-        && view
-            .ns()
-            .isDescendantOf(&crate::navigation::focus_scope(surface))
+    view.can_target() && view.is_within(&crate::navigation::focus_scope(surface))
 }
 
 /// `AXPress` from an accessibility client (VoiceOver's VO-Space, UI
@@ -1576,11 +1583,7 @@ pub(crate) fn accessibility_span_events(
     view: &NshView,
     node: nsh_core::NodeId,
 ) -> Option<nsh_core::EventMask> {
-    if !view.can_target()
-        || !view
-            .ns()
-            .isDescendantOf(&crate::navigation::focus_scope(surface))
-    {
+    if !view.can_target() || !view.is_within(&crate::navigation::focus_scope(surface)) {
         return None;
     }
     let state = view.try_state()?;
@@ -1615,9 +1618,7 @@ pub(crate) fn accessibility_span_press(
 /// offer the action.
 pub(crate) fn takes_accessibility_show_menu(surface: &Surface, view: &NshView) -> bool {
     view.state().events.contains(EventKind::ContextMenu)
-        && view
-            .ns()
-            .isDescendantOf(&crate::navigation::focus_scope(surface))
+        && view.is_within(&crate::navigation::focus_scope(surface))
 }
 
 /// `AXShowMenu` on `view`: it hears `onContextMenu` with no pointer, at its
@@ -1670,7 +1671,7 @@ fn tab(surface: &Surface, event: &NSEvent) -> bool {
     let responder = event_root(surface)
         .ns()
         .window()
-        .and_then(|window| window.firstResponder());
+        .and_then(|window| crate::popup::focus_window(&window).firstResponder());
     let root = event_root(surface);
     let from = responder
         .as_ref()
@@ -2128,12 +2129,12 @@ fn down(
         if leaves_field {
             // The window first: a focusable view under an editing field
             // would refuse it (`NshView::acceptsFirstResponder`).
-            window.makeFirstResponder(None);
+            crate::popup::make_first_responder(&window, None);
         }
         if let Some(target) = target {
-            window.makeFirstResponder(Some(target.ns()));
+            crate::popup::make_first_responder(&window, Some(target.ns()));
         } else if leaves_field {
-            window.makeFirstResponder(Some(root_in(surface, &window).ns()));
+            crate::popup::make_first_responder(&window, Some(root_in(surface, &window).ns()));
         }
     }
     let input = &surface.input;
