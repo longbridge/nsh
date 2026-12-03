@@ -4,6 +4,28 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Text a scroll view makes measured as it was estimated (`core/cull.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-04,
+macOS arm64, release, against `7d33c400b`): a text culled far from the viewport is estimated, and when a scroll made
+it, it was measured for real and its node marked dirty, unconditionally; nearly every scrolled frame made a row, so
+nearly every frame laid the whole column out again, all its rows through Taffy's flexbox. Two changes let the real
+measurement leave the layout standing: an estimated line is as high as the engine sets a line of the text's style
+(measured once a style, on one character), so a text whose lines are as many as estimated is estimated at its real
+height; and a made text goes through `measures_as_before` like a changed one, which now also takes an answer whose
+scrollable overflow alone changed, inside the leaf's box, for the same (`answers_alike`: a box adds its overflow to
+its parent's only where it leaves the box). Content culling is on for iOS and Linux; headless tests and the test
+drivers turn it off. `cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`,
+320 × 480, three alternating runs of the two test binaries), µs a scrolled frame (20 points, 200 frames), with the
+mount items of the first commit:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 | Mount items |
+|---|---:|---:|---:|---:|
+| In a scroll view | 214.2–221.9 → 19.6–20.5 | 3,392.7–5,109.3 → 174.8–183.1 | 37,252.9–40,606.0 → 1,072.5–1,240.1 | 520–548 → 427 |
+| With a hint each | 267.3–272.2 → 60.2–63.7 | 9,276.8–9,709.7 → 984.7–1,644.5 | 73,180.2–74,796.2 → 19,820.0–21,530.4 | 520–548 → 427 |
+
+The first mount is unchanged (50,000 rows: 505.1–517.6 → 501.1–509.2 ms). What a scrolled frame still costs grows with
+the rows: `sync_culled_in` looks at every row of the column, and with a hint each, every overlay's host is worked out
+again whenever a view is made (`dirty_overlays`).
+
 Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
 x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
 size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view

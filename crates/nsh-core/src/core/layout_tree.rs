@@ -27,7 +27,12 @@
 //!   layout asked of it since its cache was last cleared
 //!   ([`LayoutTree::measures_as_before`]): every layout above was computed
 //!   from those answers alone, so all of them stand. A price that keeps its
-//!   width, a wrapped paragraph that keeps its lines, cost their text.
+//!   width, a wrapped paragraph that keeps its lines, cost their text. An
+//!   answer whose scrollable overflow alone changed, inside the leaf's box,
+//!   is the same to every layout above ([`answers_alike`]): a label
+//!   stretched across a column whose text grows or shrinks within it, and a
+//!   text a scroll view makes as it comes near, measured for real where it
+//!   was estimated, cost no layout either.
 //! - **holders laid out through.** A holder of the app's JSX in a Rust
 //!   component's tree (a slot's, a render's: [`LayoutTree::set_holder`])
 //!   that nothing styles and holds one node is not a box of its own: that
@@ -671,7 +676,8 @@ impl<C> LayoutTree<C> {
         };
         let style = if plain { &self.plain } else { &n.style };
         measured.iter().all(|(input, output)| {
-            measure(*input, node, n.context.as_deref_mut(), style, aligned) == *output
+            let now = measure(*input, node, n.context.as_deref_mut(), style, aligned);
+            answers_alike(output, &now, input, style)
         })
     }
 
@@ -936,6 +942,42 @@ fn reads_parent(style: &Style) -> Size<bool> {
             || reads(style.min_size.height.into_raw())
             || reads(style.max_size.height.into_raw()),
     }
+}
+
+/// Whether a leaf that answered `was` to `input` and now answers `now`
+/// leaves every layout computed from that answer standing: the same
+/// answer, or one whose scrollable overflow alone changed, inside its
+/// border box both times (a text's lines narrower or wider within the
+/// width it is given). A box adds its overflow to its parent's only where
+/// the overflow leaves the box (`compute_scrollable_overflow_contribution`
+/// in Taffy), and a leaf's own overflow is read only by a scroll view's
+/// extent, which no leaf has.
+fn answers_alike(
+    was: &LayoutOutput,
+    now: &LayoutOutput,
+    input: &LayoutInput,
+    style: &Style,
+) -> bool {
+    if was == now {
+        return true;
+    }
+    let mut same = now.clone();
+    same.scrollable_overflow_rect = was.scrollable_overflow_rect;
+    if same != *was {
+        return false;
+    }
+    use taffy::ResolveOrZero as _;
+    let border = style
+        .border
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let size = now.size;
+    let inside = |o: taffy::ScrollableOverflow| {
+        o.left() + border.left >= 0.0
+            && o.top() + border.top >= 0.0
+            && o.right() + border.left <= size.width
+            && o.bottom() + border.top <= size.height
+    };
+    inside(was.scrollable_overflow_rect) && inside(now.scrollable_overflow_rect)
 }
 
 /// Whether `style` is a view's that nothing styles: React Native's

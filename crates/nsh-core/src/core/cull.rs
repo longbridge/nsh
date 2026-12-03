@@ -17,6 +17,15 @@
 //! view and what it holds made with their parent, as does `position:
 //! sticky`: its scroll view moves it to its viewport's edge however far its
 //! frame is.
+//!
+//! A text far from the viewport is not typeset: it is estimated, its lines
+//! as many as its characters' estimated advances fill, each as high as the
+//! engine sets a line of its style (measured once a style on one
+//! character). Made as it comes near, it is measured for real, and only
+//! when that differs from the estimate for what the layout asked of it is
+//! anything laid out again ([`Core::measure_for_real`]): a column of a long
+//! document is not laid out again, all its rows, for each row a scroll
+//! makes.
 
 use taffy::Position;
 
@@ -534,10 +543,20 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         cx.deferred = false;
-        if std::mem::take(&mut cx.estimated) {
-            cx.cache = None;
-            cx.baseline = None;
-            cx.min_content = None;
+        if !std::mem::take(&mut cx.estimated) {
+            return;
+        }
+        cx.cache = None;
+        cx.baseline = None;
+        cx.min_content = None;
+        // Measured as estimated for every input the layout asked of it, it
+        // leaves every layout standing: a column of many rows is not laid
+        // out again for each row a scroll makes. Attachments are placed by
+        // a final layout, laid out again with the rest.
+        let attachments =
+            !cx.alignments.is_empty() || !self.nodes[key as usize].attached.is_empty();
+        let measure = super::leaf_measure(&self.text_engine, &mut self.measure_cache);
+        if attachments || !self.layout.measures_as_before(layout, measure) {
             self.layout.mark_dirty(layout);
             self.needs_layout = true;
             self.resize_settling = true;

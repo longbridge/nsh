@@ -12924,8 +12924,12 @@ fn fitted<M: TextEngine>(
 /// measured (`cull.rs`): its characters at an average advance of its
 /// largest font, broken into lines at `max_width`, each line as high as
 /// its line height.
-fn estimate_text(text: &AttributedText, max_width: Option<f32>) -> Size<Points> {
-    let (_, line) = text_metrics(text);
+fn estimate_text(
+    text: &AttributedText,
+    max_width: Option<f32>,
+    line: Option<Points>,
+) -> Size<Points> {
+    let (_, approx) = text_metrics(text);
     let mut width = 0.0f32;
     let mut lines = 0u32;
     for paragraph in text.text.split('\n') {
@@ -12942,7 +12946,53 @@ fn estimate_text(text: &AttributedText, max_width: Option<f32>) -> Size<Points> 
     if text.max_lines > 0 {
         lines = lines.min(text.max_lines);
     }
-    Size::new(Points(width.ceil()), Points((lines as f32 * line).ceil()))
+    let height = match line {
+        // As the engine rounds a measurement (`measure_text`): a line of
+        // the height it set measures that height.
+        Some(line) => line * lines as f32,
+        None => Points((lines as f32 * approx).ceil()),
+    };
+    Size::new(Points(width.ceil()), height)
+}
+
+/// The height the engine sets a line of `text` at, when all of it is in
+/// one style: measured once a style on one character and kept
+/// ([`MeasureCache::line`]). A text estimated far from the screen
+/// (`cull.rs`) then has its real height when its lines are as many as
+/// estimated, and making it as it comes near lays nothing out again
+/// (`Core::measure_for_real`): a column of many rows is not laid out again
+/// for each row a scroll makes.
+fn line_height<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    text: &AttributedText,
+) -> Option<Points> {
+    let [span] = text.spans.as_slice() else {
+        return None;
+    };
+    if !text.attachments.is_empty() {
+        return None;
+    }
+    if let Some(line) = cache.line(&span.style, &text.paragraph_strut) {
+        return Some(line);
+    }
+    let one = AttributedText {
+        text: "x".to_owned(),
+        spans: vec![crate::text::TextSpan {
+            start: 0,
+            end: 1,
+            style: span.style,
+        }],
+        paragraph_strut: text.paragraph_strut,
+        ..Default::default()
+    };
+    let height = engine.measure(&engine.prepare(&one), None).height;
+    let size = Size::new(Points::ZERO, height);
+    let line = cache
+        .on_cells(size)
+        .map_or_else(|| ceil_to_pixel(height, cache.pixel_ratio()), |s| s.height);
+    cache.learn_line(span.style, text.paragraph_strut, line);
+    Some(line)
 }
 
 /// The estimated advance of `run`, in `text`'s largest font: wide
@@ -13326,10 +13376,14 @@ fn measure_text<M: TextEngine>(
     // Far from the screen with no view: estimated, unless the size is
     // known (`cull.rs`).
     if cx.deferred {
-        let size = cache.get(cx.layout_hash, typed).unwrap_or_else(|| {
-            cx.estimated = true;
-            estimate_text(&cx.text, max_width)
-        });
+        let size = match cache.get(cx.layout_hash, typed) {
+            Some(size) => size,
+            None => {
+                cx.estimated = true;
+                let line = line_height(engine, cache, &cx.text);
+                estimate_text(&cx.text, max_width, line)
+            }
+        };
         cx.cache = Some((max_width, size));
         return size;
     }
