@@ -1081,10 +1081,6 @@ pub struct Registry {
 /// A function each engine serving a set runs once ([`Registry::setup`]).
 type Setup = Arc<dyn Fn() + Send + Sync>;
 
-/// A part of a UI set: what registers it into the set's registry
-/// ([`Registry::part`]).
-pub type Part = fn(&mut Registry);
-
 /// What a part of a set registered ([`Registry::part`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PartRecord {
@@ -1174,7 +1170,7 @@ impl Registry {
                 id,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.components.push(name);
         }
         self.classes_named(refs)
@@ -1216,7 +1212,7 @@ impl Registry {
                 type_name,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.push(M::NAME);
         }
         let mut refs = Vec::new();
@@ -1279,7 +1275,7 @@ impl Registry {
                 type_name,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.push(def.name);
         }
         // What its members name, in turn (it is registered: a cycle ends).
@@ -1296,7 +1292,7 @@ impl Registry {
         let r = Arc::make_mut(&mut self.reexports);
         r.0.extend_from_slice(values);
         r.1.extend_from_slice(types);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.extend_from_slice(values);
         }
         self
@@ -1350,8 +1346,12 @@ impl Registry {
     /// ([`SetDescription::parts`](super::description::SetDescription::parts)):
     /// the exports, and whether the part registers for the set as a whole
     /// (a setup, files, tokens, scroll bars, a GPU renderer, a fake or a
-    /// submodule). `#[native_module]` on a module calls it for each of its
-    /// `#[part]` functions, in order.
+    /// submodule).
+    ///
+    /// Write parts as `#[part]` functions of `#[native_module]` on a module,
+    /// which calls this for each, in order. Called by hand (from a
+    /// `#[native_module]` function), it only groups what the set
+    /// registers: the web still links the set whole.
     ///
     /// A web runtime made for a TSX app links such a set part by part (the
     /// parts whose exports the app imports, and those of the set as a
@@ -1364,7 +1364,7 @@ impl Registry {
     /// When the set has a part of that name already, or a part registers
     /// another.
     #[track_caller]
-    pub fn part(&mut self, name: &'static str, register: Part) -> &mut Self {
+    pub fn part(&mut self, name: &'static str, register: fn(&mut Registry)) -> &mut Self {
         assert!(
             !self.in_part,
             "part `{name}` is registered from another part{}: register parts one after another",
@@ -1385,10 +1385,11 @@ impl Registry {
         self
     }
 
-    /// The part registering now ([`Registry::part`]), if one is; if none
-    /// is, records that something is registered outside the parts. Every
+    /// Records a registration: that of the part registering now
+    /// ([`Registry::part`]), which it returns for the caller to record what
+    /// it adds, or, when no part is, one outside the parts. Every
     /// registration calls it.
-    fn part_registering(&mut self) -> Option<&mut PartRecord> {
+    fn record_registration(&mut self) -> Option<&mut PartRecord> {
         if !self.in_part {
             self.outside_parts = true;
             return None;
@@ -1399,7 +1400,7 @@ impl Registry {
     /// Records that the part registering now, if one is, registers for the
     /// set as a whole ([`Registry::part`]).
     fn set_level(&mut self) -> &mut Self {
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.set_level = true;
         }
         self
@@ -1470,7 +1471,7 @@ impl Registry {
         );
         let specifier = set.ui_set;
         Arc::make_mut(&mut self.submodules).push(set);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.submodules.extend(specifier);
             part.set_level = true;
         }
@@ -1492,7 +1493,7 @@ impl Registry {
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {
         Arc::make_mut(&mut self.native_values).extend_from_slice(values);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.extend_from_slice(values);
         }
         self
