@@ -113,6 +113,10 @@ final class ImageBox extends View implements Node {
     int placeholderPx;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean imageSettled;
+    /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean placeholderSettled;
     /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
     boolean transientSource, transientPlaceholder;
     final Images.Callback placeholderCallback;
