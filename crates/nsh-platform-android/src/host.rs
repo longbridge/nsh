@@ -1151,16 +1151,20 @@ extern "system" fn Java_com_longbridge_nsh_Native_imageBytes<'local>(
     };
     let uri = String::from(uri);
     let held = host.inline_images.lock().expect("inline images").get(&uri);
+    // A held image's bytes go to Java as they are, not through a copy.
+    let decoded;
     let bytes = match &held {
-        Some(data) => Ok(data.bytes().to_vec()),
-        None => nsh_core::image::decode_data_uri(&uri).map(|(_, bytes)| bytes),
+        Some(data) => data.bytes(),
+        None => match nsh_core::image::decode_data_uri(&uri) {
+            Ok((_, bytes)) => {
+                decoded = bytes;
+                &decoded[..]
+            }
+            Err(_) => return JByteArray::default(),
+        },
     };
-    match bytes {
-        Ok(bytes) => env
-            .byte_array_from_slice(&bytes)
-            .unwrap_or_else(|_| JByteArray::default()),
-        Err(_) => JByteArray::default(),
-    }
+    env.byte_array_from_slice(bytes)
+        .unwrap_or_else(|_| JByteArray::default())
 }
 
 #[unsafe(no_mangle)]
@@ -1425,6 +1429,38 @@ extern "system" fn Java_com_longbridge_nsh_Native_environment(
             control.remount();
         }
     }
+}
+
+/// The software keyboard moved in the surface's window, and `environment`
+/// sent its height: once the engine handled that and posted the batches the
+/// app answered with, `NshView.keyboardSettled()` posts after them, so what
+/// the keyboard still covers is measured on the app's layout.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_settleKeyboard(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    handle: jlong,
+) {
+    // SAFETY: Java passes its live handle.
+    let host = unsafe { host(handle) };
+    let Some(control) = host.control() else {
+        return;
+    };
+    let view = host.view.clone();
+    control.flush(move |_| {
+        with_env(|env| {
+            // SAFETY: matches the signature checked in `java::init`.
+            unsafe {
+                env.call_method_unchecked(
+                    view.as_obj(),
+                    java().view_keyboard_settled,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[],
+                )
+            }
+            .map(|_| ())
+        });
+    });
 }
 
 /// A native event. The payload depends on `kind` (`EventKind` order):

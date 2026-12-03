@@ -655,8 +655,12 @@ impl Plugin for NshPlugin {
             // The release the app is built for (`target`) comes first, before
             // any module of the app runs; `setup`'s fifth argument hands over
             // the app's information. A runtime that predates either ignores it.
+            // `target` is called without the namespace as its receiver and
+            // `setup` is a named import, so the bundler still sees which
+            // exports of `nsh:rt` the app uses and links its modules on demand:
+            // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import * as rt from \"nsh:rt\";\nrt.target?.({:?});\nrt.setup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup(null, null, null, null, {});",
                 TARGET,
                 serde_json::Value::String(self.tailwind.app.clone())
             );
@@ -932,9 +936,21 @@ mod tests {
         for development in [true, false] {
             let code = bundle(&options(development)).unwrap().code;
             // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
-            let target = code.find(".target?.(").expect(&code);
-            assert_eq!(&code[target + 11..][..TARGET.len()], TARGET, "{code}");
-            assert!(target < code.find("setup(").expect(&code), "{code}");
+            let target = code.find(".target)?.(").expect(&code);
+            assert_eq!(&code[target + 12..][..TARGET.len()], TARGET, "{code}");
+            let setup = code.find("(null,").or_else(|| code.find("(null, "));
+            assert!(target < setup.expect(&code), "{code}");
+            // Only the exports called are used: `nsh:rt` taken whole would
+            // need a looser CSP on the web (#4085).
+            let mut uses = crate::natives::NativeUse::default();
+            uses.add(&code, |s| s == "nsh:rt");
+            assert!(
+                matches!(
+                    uses.imports.get("nsh:rt"),
+                    Some(crate::natives::Imported::Names(_))
+                ),
+                "{code}"
+            );
         }
         assert_eq!(
             development,
