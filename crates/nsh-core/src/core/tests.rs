@@ -10729,6 +10729,152 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
     }
 }
 
+/// `overflow-hidden text-ellipsis whitespace-nowrap` is cut as `truncate`;
+/// without clipping or an ellipsis set, the line overflows.
+#[test]
+fn a_clipped_nowrap_text_with_an_ellipsis_is_cut_at_its_box() {
+    // `(max_lines, no_wrap, width)` of a long text in an 80pt view.
+    fn laid(view: &str, text: Op) -> (u32, bool, f32) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                class_op(2, view),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                text,
+                Op::CreateText {
+                    id: 4,
+                    text: "hello world this is a long title".into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        mounted_text(&batch).unwrap()
+    }
+    fn mounted_text(batch: &MountBatch) -> Option<(u32, bool, f32)> {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id: 3,
+                text,
+                content,
+                ..
+            } => Some((text.max_lines, text.no_wrap, content.size.width.0)),
+            _ => None,
+        })
+    }
+    let cut = (1, false, 80.0);
+    let truncate = laid("w-20", class_op(3, "truncate"));
+    assert_eq!(truncate, cut);
+    for classes in [
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+        "overflow-hidden text-ellipsis whitespace-nowrap line-clamp-none",
+    ] {
+        assert_eq!(laid("w-20", class_op(3, classes)), cut, "{classes}");
+    }
+    // `white-space` inherits; `overflow` and `text-overflow` are the text's.
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            class_op(3, "overflow-hidden text-ellipsis")
+        ),
+        cut
+    );
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            style_op(
+                3,
+                &[
+                    ("overflow", StyleValue::Str("hidden")),
+                    ("textOverflow", StyleValue::Str("ellipsis")),
+                ],
+            ),
+        ),
+        cut
+    );
+    for classes in [
+        "overflow-hidden text-clip whitespace-nowrap",
+        "text-ellipsis whitespace-nowrap",
+        "overflow-hidden whitespace-nowrap",
+    ] {
+        let (max_lines, no_wrap, width) = laid("w-20", class_op(3, classes));
+        assert_eq!((max_lines, no_wrap), (0, true), "{classes}");
+        assert!(width > 80.0, "{classes}: one line past the box, {width}");
+    }
+
+    // Toggling the clipping updates the line.
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-20"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            class_op(3, "overflow-hidden text-ellipsis whitespace-nowrap"),
+            Op::CreateText {
+                id: 4,
+                text: "hello world this is a long title".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
+    c.apply(class_op(3, "text-ellipsis whitespace-nowrap"))
+        .unwrap();
+    let (max_lines, no_wrap, _) = mounted_text(&c.commit().unwrap()).unwrap();
+    assert_eq!((max_lines, no_wrap), (0, true));
+    c.apply(class_op(
+        3,
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+    ))
+    .unwrap();
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
+}
+
 #[test]
 fn text_inherits_from_views_and_classes_set_props() {
     let mut c = core();
