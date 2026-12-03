@@ -1142,7 +1142,8 @@ fn app_sets() -> Vec<crate::rust_app::SetParts> {
 /// it imports, the set's gate (its base part) and the gate of each part
 /// that exports a name it imports; every part of a set it takes whole
 /// (`import * as`, read other than by name), and keeping everything keeps
-/// all of them.
+/// all of them. The base part of a set in parts stays even when no code
+/// imports the set.
 fn linked_gates_of(
     uses: Option<&nsh_bundler::NativeUse>,
     app_sets: &[crate::rust_app::SetParts],
@@ -1227,6 +1228,13 @@ fn linked_gates_of(
                 }
             }
         }
+    }
+    // A set in parts that no code imports keeps its base part too: its
+    // gate says which part registers each component, so Rust code that
+    // makes one by name loads that part ([`parts_on_demand`]). A set in one
+    // part no code imports is left out, as before sets had parts.
+    for set in app_sets.iter().filter(|s| !s.parts.is_empty()) {
+        add(ui_set_gate(&set.specifier));
     }
     gates
 }
@@ -2564,8 +2572,12 @@ mod tests {
             gates(Some(&uses(&[("ui", Some(&["ButtonProps"]))]))),
             ["nsh_ui_set_ui"]
         );
-        // Not imported: none.
-        assert!(gates(Some(&uses(&[("nsh", Some(&["View"]))]))).is_empty());
+        // Not imported: the base part alone, which says which part
+        // registers each component Rust code may make by name.
+        assert_eq!(
+            gates(Some(&uses(&[("nsh", Some(&["View"]))]))),
+            ["nsh_ui_set_ui"]
+        );
         let every = [
             "nsh_ui_set_ui",
             "nsh_ui_set_ui__button",

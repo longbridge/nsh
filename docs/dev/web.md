@@ -392,8 +392,8 @@ part and tells the runtime which gate registers each component of the other part
 set into one. The runtime's `lib.rs` is written again before it is built, from the crates' last description
 (`RustApp::web_parts`), so it stays the same from one command to the next. `linked_gates_of` keeps, of a set the
 code imports by name, the set's own gate and the gates of the parts that export those names; every part when it
-takes the set whole or keeps everything (`whole_because`). The parts no code imports are side modules
-(`web::parts_on_demand`): Rust code that makes one of their components by name (`ComponentElement::by_name`) asks
+takes the set whole or keeps everything (`whole_because`), and of a set no code imports, its own gate alone, which
+says where each component is. The parts no code imports are side modules (`web::parts_on_demand`): Rust code that makes one of their components by name (`ComponentElement::by_name`) asks
 for its part (`request_part`, which every runtime installs, then `loadData("ui_set:<set>__<part>")`). Two gates of
 one name, as `app/charts` and `app_charts`, or a set's part and another set, fail the description
 (`rust_app::check_gates`). Native targets register the set whole (`registry()`).
