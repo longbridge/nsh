@@ -433,3 +433,90 @@ fn a_handle_goes_when_its_line_scrolls_out_of_view() {
     assert_eq!(selection(&app), (7, 11));
     assert_eq!(tall(&app), 0, "{:?}", stems(&app));
 }
+
+/// A phone's editor whose root is rounded and bordered, with no padding:
+/// the root does not clip on a touch screen (the knobs hang out of it).
+#[component]
+fn RoundRoot(props: HarnessProps) -> impl IntoElement {
+    use nsh_base::{rich_editor::view::RichEditorStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let mut styles = RichEditorStyles::default();
+    styles.root = Some(PartStyle(
+        StyleRefinement::default()
+            .min_h(px(96.0))
+            .rounded(px(24.0))
+            .border_1()
+            .into(),
+    ));
+    let session = props.session.clone().expect("a session");
+    let sel = {
+        let session = session.clone();
+        move || {
+            let state = session.state();
+            let s = state.selection();
+            format!("{}-{}", s.from(), s.to())
+        }
+    };
+    let shown = signal(sel());
+    view()
+        .p(px(16.0))
+        .child(
+            view().test_id("editor").w(px(360.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .styles(styles)
+                    .w_full()
+                    .on_selection_change(move |_: &_| shown.set(sel())),
+            ),
+        )
+        .child(text(move || format!("Sel {}", shown.get())))
+        .child(text("Ready"))
+}
+
+/// A rounded root with no padding: the text clips to the root's rounded
+/// corners inside its border, as a root that clipped did, and the knobs
+/// of a selection on the first line still show whole (#4258).
+#[test]
+fn a_rounded_root_clips_the_text_to_its_corners() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RoundRoot>(move || {
+            HarnessProps {
+                session: Some(session(paragraphs(&[LINE]))),
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.apple_keyboard = true;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    let nodes = app.screen().layout_nodes();
+    let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|n| (n.id, n)).collect();
+    let line = nodes
+        .iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == LINE))
+        .unwrap();
+    // The views around the text that clip: the innermost of them that is
+    // not a scroll view (the viewport) has the root's corners less its
+    // border.
+    let mut clipping = Vec::new();
+    let mut at = by_id.get(&line.parent);
+    while let Some(p) = at {
+        if p.clips && p.scroll.is_none() {
+            clipping.push(*p);
+        }
+        at = by_id.get(&p.parent);
+    }
+    let viewport = clipping.first().expect("a view clipping the text");
+    assert_eq!(viewport.corners, [px(23.0); 4], "{viewport:?}");
+
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    let knobs = knobs(&app);
+    assert_eq!(knobs.len(), 2, "{knobs:?}");
+    for (knob, shown) in knobs {
+        assert_eq!(shown, Some(knob), "the knob shows whole");
+    }
+}

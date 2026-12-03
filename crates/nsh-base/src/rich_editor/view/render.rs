@@ -116,6 +116,9 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
         .relative()
         .flex_auto()
         .overflow_hidden()
+        // On a touch screen the root does not clip: the viewport clips to
+        // its rounded corners instead.
+        .when(!desktop, |v| v.parent_corners())
         .child(
             scroll()
                 .element_ref(&rv.scroll)
@@ -141,11 +144,13 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
         return root.child(viewport);
     }
     // On a touch screen, the viewport and the handles' layer over it in a
-    // box that does not clip.
+    // box that does not clip (its corners, the root's inside its borders
+    // and padding, pass on to the viewport).
     root.child(
         view()
             .relative()
             .flex_auto()
+            .parent_corners()
             .child(viewport)
             .child(handle_layer(rv)),
     )

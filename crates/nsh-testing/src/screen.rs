@@ -367,6 +367,9 @@ struct View {
     hidden: bool,
     /// It clips what it holds to its bounds (`overflow: hidden`).
     clips: bool,
+    /// The radii of its corners (top left, top right, bottom right,
+    /// bottom left).
+    corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
     clip_path: Option<nsh_core::ClipInset>,
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
@@ -523,6 +526,9 @@ pub struct LayoutNode {
     pub hidden: bool,
     /// It clips what it holds (`overflow: hidden`).
     pub clips: bool,
+    /// The radii of its corners, which a view that clips clips to: top
+    /// left, top right, bottom right, bottom left.
+    pub corners: [Points; 4],
     /// Its scrolling, for a scroll view.
     pub scroll: Option<LayoutScroll>,
     /// Its text, for a text view.
@@ -539,6 +545,7 @@ impl Default for LayoutNode {
             bounds: Bounds::default(),
             hidden: false,
             clips: false,
+            corners: [Points::ZERO; 4],
             scroll: None,
             text: None,
         }
@@ -754,6 +761,9 @@ impl Screen {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
                 view.clips = style.overflow_hidden;
+                let c = style.corner_radius;
+                view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+                    .map(|r| r.unwrap_or(style.border_radius));
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
@@ -1420,6 +1430,7 @@ impl Screen {
                     bounds,
                     hidden,
                     clips: view.clips,
+                    corners: view.corners,
                     scroll: view.scroll.as_ref().map(|s| LayoutScroll {
                         horizontal: s.horizontal,
                         content_size: s.content,
