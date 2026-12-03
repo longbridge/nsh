@@ -1200,7 +1200,11 @@ final class Mounter {
         if (running != null) running.cancel();
         stopEffects(id);
         detach(v);
-        if (v instanceof ImageBox) cancelImage((ImageBox) v);
+        if (v instanceof ImageBox) {
+            cancelImage((ImageBox) v);
+            // Its bitmaps go with it, not when the view is collected.
+            ((ImageBox) v).setImage(null, 0);
+        }
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
