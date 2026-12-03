@@ -3643,7 +3643,11 @@ strip = true
                     .filter(|c| parts_of(c, described).is_empty())
                     .collect();
                 (
-                    self.set_gates(wasm, described),
+                    format!(
+                        "{}{}",
+                        self.set_gates(wasm, described),
+                        self.on_demand(wasm, described)
+                    ),
                     set_fns(wasm, &whole),
                     String::new(),
                 )
@@ -4753,6 +4757,55 @@ impl RustApp {
             .collect()
     }
 
+    /// What a TSX app's web runtime needs for the components of its sets
+    /// that Rust code makes by name (each item under `cfg`): for each set
+    /// in parts, a gate that adds all its parts (`ui_set_all!`); and
+    /// `nsh_app_init` (`ui_sets_on_demand!`), which says which gate
+    /// registers each component of each set, the set's own or that one
+    /// ([`crate::web::AppSet::on_demand_gate`]). `nsh package` publishes
+    /// those the app does not link as side modules. Nothing for sets
+    /// `described` has no components of.
+    fn on_demand(&self, cfg: &str, described: &[crate::web::AppSet]) -> String {
+        let mut code = String::new();
+        let mut table = Vec::new();
+        for krate in &self.crates {
+            let specifier = specifier_of(&krate.dir).unwrap_or_else(|| krate.name());
+            let Some(set) = described.iter().find(|s| s.specifier == specifier) else {
+                continue;
+            };
+            if !set.parts.is_empty() {
+                let parts: Vec<String> = set
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, part)| {
+                        format!(
+                            "({:?}, {index}, {}::{PART}{})",
+                            part.name,
+                            krate.name(),
+                            part.name
+                        )
+                    })
+                    .collect();
+                code.push_str(&format!(
+                    "{cfg}nsh_platform_web::ui_set_all!({}, {specifier:?}, [{}]);\n",
+                    crate::web::ui_set_all_gate(&specifier),
+                    parts.join(", "),
+                ));
+            }
+            let gate = set.on_demand_gate();
+            let gate = gate.strip_prefix(crate::web::UI_SET_GATE).unwrap_or(&gate);
+            table.extend(set.components.iter().map(|c| format!("({c:?}, {gate:?})")));
+        }
+        if !table.is_empty() {
+            code.push_str(&format!(
+                "{cfg}nsh_platform_web::ui_sets_on_demand!(&[{}]);\n",
+                table.join(", ")
+            ));
+        }
+        code
+    }
+
     /// A function per crate (`set_app_charts()`), for the generated code
     /// (each item under `cfg`): the crate's UI set, the [`ENTRY`]
     /// `#[native_module]` makes in it. Each glob-imports its crate in a
@@ -5051,6 +5104,8 @@ fn check_specifiers(
                 format!("the UI set {specifier:?} of the crate {}", krate.package),
             )]
         } else {
+            // And the gate that adds all the parts (`ui_set_all_gate`), for
+            // the components Rust code makes by name.
             split
                 .parts
                 .iter()
@@ -5063,6 +5118,13 @@ fn check_specifiers(
                         ),
                     )
                 })
+                .chain([(
+                    crate::web::ui_set_all_gate(specifier),
+                    format!(
+                        "the gate of all the parts of the UI set {specifier:?} of the crate {}",
+                        krate.package
+                    ),
+                )])
                 .collect()
         };
         for (gate, what) in named {
@@ -6909,6 +6971,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Rust code may make by name a component the app does not link: the
+    /// runtime says which gate registers each, the set's own, or for a set
+    /// in parts one that adds all its parts.
+    #[test]
+    fn the_web_runtime_says_which_gate_registers_each_component() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-web-demand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let app = app(
+            &dir,
+            &[("ui", dir.join("ui")), ("app-storage", dir.join("storage"))],
+            None,
+        );
+        app.write_workspace().unwrap();
+        let part = |name: &str, exports: &[&str]| {
+            let mut part = super::PartDescription::default();
+            part.name = name.to_owned();
+            part.exports = exports.iter().map(|e| (*e).to_owned()).collect();
+            part
+        };
+        let described = [
+            crate::web::AppSet {
+                specifier: "app_ui".to_owned(),
+                parts: vec![part("button", &["Button"]), part("dialog", &["Dialog"])],
+                components: vec!["Button".to_owned(), "Dialog".to_owned()],
+                ..crate::web::AppSet::default()
+            },
+            crate::web::AppSet {
+                specifier: "app_app_storage".to_owned(),
+                components: vec!["Shelf".to_owned()],
+                ..crate::web::AppSet::default()
+            },
+        ];
+        app.write_web_lib(&app.workspace, &described).unwrap();
+        let lib = std::fs::read_to_string(app.workspace.join("web/lib.rs")).unwrap();
+        let wasm = "#[cfg(target_arch = \"wasm32\")]\n";
+        for line in [
+            format!(
+                "{wasm}nsh_platform_web::ui_set_all!(nsh_ui_set_app_ui___all, \"app_ui\", [(\"button\", 0, app_ui::__nsh_native_part_button), (\"dialog\", 1, app_ui::__nsh_native_part_dialog)]);\n"
+            ),
+            format!(
+                "{wasm}nsh_platform_web::ui_sets_on_demand!(&[(\"Button\", \"app_ui___all\"), (\"Dialog\", \"app_ui___all\"), (\"Shelf\", \"app_app_storage\")]);\n"
+            ),
+        ] {
+            assert!(lib.contains(&line), "no {line:?} in\n{lib}");
+        }
+        // A set whole has no gate of all its parts.
+        assert!(!lib.contains("nsh_ui_set_app_app_storage___all"), "{lib}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_tsx_app_has_no_rust_runners() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-tsx-{}", std::process::id()));
@@ -8693,6 +8805,13 @@ panic = \"abort\"
         // `nsh_ui_set_app_ui___x` twice: two parts.
         let error = read(&[("app/ui", &["_x"]), ("app/ui_", &["x"])]).unwrap_err();
         assert!(error.contains("`nsh_ui_set_app_ui___x`"), "{error}");
+        // `nsh_ui_set_app_ui___all` twice: a part named `_all` and the gate
+        // of all the set's parts.
+        let error = read(&[("app/ui", &["_all"]), ("app/other", &[])]).unwrap_err();
+        assert!(
+            error.contains("the part \"_all\" of the UI set \"app/ui\" of the crate ui and the gate of all the parts of the UI set \"app/ui\" of the crate ui have the same name in the web runtime, `nsh_ui_set_app_ui___all`"),
+            "{error}"
+        );
         // Two whole sets written alike.
         let error = read(&[("app/ui", &[]), ("app-ui", &[])]).unwrap_err();
         assert!(error.contains("`nsh_ui_set_app_ui`"), "{error}");

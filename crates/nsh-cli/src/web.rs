@@ -396,6 +396,10 @@ fn shared_split(exports: &[String]) -> (Vec<&str>, Vec<&str>) {
 /// every export but the gates, and the gates of `plan.main`; each gate a
 /// chunk loads later is lazy ([`GatePlan::lazy`]).
 ///
+/// A TSX app's runtime also splits off the gate of each of the app's own
+/// sets that registers all its components, when the plan does not keep it
+/// ([`on_demand_gates`]): Rust code may make one of them by name.
+///
 /// A Rust app's runtime splits off the gates it loads on demand
 /// ([`rust_on_demand`]) whatever the plan, and leaves out those the app
 /// never needs, with the code only they reach ([`prune::unused_gates`]),
@@ -418,6 +422,10 @@ fn app_split<'a>(
         .filter_map(|gate| exports.iter().find(|e| *e == gate).map(String::as_str))
         .collect();
     lazy.extend(exports.iter().map(String::as_str).filter(|n| rust_part(n)));
+    if !built.rust_root {
+        let more = on_demand_gates(exports, &keep, &lazy, &described_app_sets());
+        lazy.extend(more);
+    }
     if built.rust_root {
         let unused = prune::unused_gates(linkable)?;
         if !unused.is_empty() {
@@ -431,6 +439,29 @@ fn app_split<'a>(
         }
     }
     Ok((keep, lazy))
+}
+
+/// The gates of `exports` that register all the components of one of the
+/// app's own sets `app_sets` ([`AppSet::on_demand_gate`]) that neither
+/// `keep` nor `lazy` has: a side module each, which the page loads the
+/// first time Rust code makes by name one of the set's components the app
+/// does not link (`request_part`, `loadData("ui_set:…")`), rather than
+/// left out. One per set: the page has room for only so many side
+/// modules (`prune::split`'s `MAX_LAZY`).
+fn on_demand_gates<'a>(
+    exports: &'a [String],
+    keep: &[&str],
+    lazy: &[&str],
+    app_sets: &[AppSet],
+) -> Vec<&'a str> {
+    let gates: Vec<String> = app_sets.iter().map(AppSet::on_demand_gate).collect();
+    exports
+        .iter()
+        .map(String::as_str)
+        .filter(|name| {
+            gates.iter().any(|g| g == name) && !keep.contains(name) && !lazy.contains(name)
+        })
+        .collect()
 }
 
 /// The URLs of side modules `names` of the page's `sides`, each after the
@@ -1242,7 +1273,7 @@ fn whole_because(uses: &nsh_bundler::NativeUse) -> Option<&'static str> {
 /// The prefix of the gates of an app's own UI sets ([`ui_set_gate`]).
 /// Not `nsh_set_`: the runtime's `nsh_set_base_url` and `nsh_set_dark`
 /// would read as gates.
-const UI_SET_GATE: &str = "nsh_ui_set_";
+pub(crate) const UI_SET_GATE: &str = "nsh_ui_set_";
 
 /// The export of the app's web runtime that registers the UI set imported
 /// as `specifier` (`#[native_module("app/charts")]`): `nsh_ui_set_app_charts`,
@@ -1263,6 +1294,15 @@ pub(crate) fn ui_set_gate(specifier: &str) -> String {
 /// (`rust_app.rs`, `nsh_platform_web::ui_set_part!`).
 pub(crate) fn ui_set_part_gate(specifier: &str, part: &str) -> String {
     format!("{}__{part}", ui_set_gate(specifier))
+}
+
+/// The gate that adds every part of the app's UI set imported as
+/// `specifier`, one registered in parts: its set's gate, `___all`
+/// (`nsh_ui_set_app_charts___all`). The generated runtime of a TSX app
+/// exports it (`rust_app.rs`, `nsh_platform_web::ui_set_all!`) for the
+/// components Rust code makes by name ([`AppSet::on_demand_gate`]).
+pub(crate) fn ui_set_all_gate(specifier: &str) -> String {
+    format!("{}___all", ui_set_gate(specifier))
 }
 
 /// How one of the app's own UI sets is split, as its describe program
@@ -1297,9 +1337,23 @@ pub(crate) struct AppSet {
     pub(crate) split_changes: bool,
     /// [`SetSplit::foreign`].
     pub(crate) foreign: bool,
+    /// The names of the components it exports.
+    pub(crate) components: Vec<String>,
 }
 
 impl AppSet {
+    /// The gate that registers every component of the set, which a page
+    /// loads on demand when Rust code makes one by name that the app does
+    /// not link: the set's one gate, or the gate that adds all its parts
+    /// ([`ui_set_all_gate`]).
+    pub(crate) fn on_demand_gate(&self) -> String {
+        if self.parts.is_empty() {
+            ui_set_gate(&self.specifier)
+        } else {
+            ui_set_all_gate(&self.specifier)
+        }
+    }
+
     /// Whether an import of `module` is one of the set: its specifier, or
     /// that of one of its submodules (served under it).
     fn serves(&self, module: &str) -> bool {
@@ -1413,17 +1467,21 @@ pub(crate) fn app_sets_of<'a>(
         .map(|set| {
             let split = splits.iter().find(|s| s.specifier == set.specifier);
             let parts = split.map(|s| s.parts.clone()).unwrap_or_default();
-            let components = set.exports_of(ExportKind::Component);
+            let components: Vec<String> = set
+                .exports_of(ExportKind::Component)
+                .map(str::to_owned)
+                .collect();
             let linked_with_set = if parts.is_empty() {
-                components.map(str::to_owned).collect()
+                components.clone()
             } else {
                 components
+                    .iter()
                     .filter(|c| {
                         parts
                             .iter()
-                            .any(|p| p.set_level && p.exports.iter().any(|e| e == c))
+                            .any(|p| p.set_level && p.exports.iter().any(|e| e == *c))
                     })
-                    .map(str::to_owned)
+                    .cloned()
                     .collect()
             };
             AppSet {
@@ -1432,6 +1490,7 @@ pub(crate) fn app_sets_of<'a>(
                 linked_with_set,
                 split_changes: split.is_some_and(|s| s.split_changes),
                 foreign: split.is_some_and(|s| s.foreign),
+                components,
             }
         })
         .collect();
@@ -2777,6 +2836,55 @@ mod tests {
         // The runtime's own setters are not gates.
         assert!(!is_gate("nsh_set_base_url"));
         assert!(!is_gate("nsh_set_dark"));
+    }
+
+    /// The gate that registers all of an app's set: its own for a set
+    /// whole, one that adds all its parts for a set in parts.
+    #[test]
+    fn a_set_s_components_load_on_demand_through_one_gate() {
+        let mut part = PartDescription::default();
+        part.name = "Button".to_owned();
+        let ui = AppSet {
+            specifier: "app/ui".to_owned(),
+            parts: vec![part],
+            ..AppSet::default()
+        };
+        let charts = AppSet {
+            specifier: "app/charts".to_owned(),
+            ..AppSet::default()
+        };
+        assert_eq!(ui.on_demand_gate(), "nsh_ui_set_app_ui___all");
+        assert_eq!(charts.on_demand_gate(), "nsh_ui_set_app_charts");
+        let exports: Vec<String> = [
+            "nsh_app_init",
+            "nsh_ui_set_app_ui__Button",
+            "nsh_ui_set_app_ui___all",
+            "nsh_ui_set_app_charts",
+            "nsh_ui_set_app_maps",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let sets = [ui, charts];
+        // Neither kept nor loaded with a chunk: a side module each.
+        assert_eq!(
+            on_demand_gates(&exports, &["nsh_app_init"], &[], &sets),
+            ["nsh_ui_set_app_ui___all", "nsh_ui_set_app_charts"]
+        );
+        // A set the app imports keeps its gate in the main module.
+        assert_eq!(
+            on_demand_gates(&exports, &["nsh_ui_set_app_charts"], &[], &sets),
+            ["nsh_ui_set_app_ui___all"]
+        );
+        // A gate a chunk loads is a side module already.
+        assert!(
+            on_demand_gates(
+                &exports,
+                &[],
+                &["nsh_ui_set_app_ui___all", "nsh_ui_set_app_charts"],
+                &sets
+            )
+            .is_empty()
+        );
     }
 
     #[test]
