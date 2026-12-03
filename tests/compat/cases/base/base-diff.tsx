@@ -137,7 +137,7 @@ export default function BaseDiff() {
           patch={ADDED}
           softWrap
           onLineSelectionChange={({ range: r }) => selection.set(r ? `${r.side} ${r.start}-${r.end}` : "none")}
-          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line}`)}
+          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line} #${l.number}`)}
           renderAddAnnotation={r => <Text>{`Add ${r.side} ${r.start}-${r.end}`}</Text>}
           style={{ flex: 1 }}
         />

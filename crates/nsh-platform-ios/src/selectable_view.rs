@@ -308,6 +308,38 @@ fn scrolled_to(scroll: &UIScrollView, d: CGPoint) -> CGPoint {
     )
 }
 
+/// Whether `location` (in `area`'s coordinates) lands on a pressable target
+/// (a view or ancestor with an enabled `PressRecognizer` handling taps, or a
+/// pressable link span). When none exists, pointer drags select immediately
+/// without waiting for `PRESS_SLOP`.
+fn has_press_target(area: &UIView, location: CGPoint) -> bool {
+    let hit = area.hitTest_withEvent(location, None);
+    if let Some(view) = hit.as_ref()
+        && let Some(text) = view.downcast_ref::<TextView>()
+    {
+        let local = area.convertPoint_toView(location, Some(view));
+        if text
+            .link_at(local)
+            .is_some_and(|link| nsh_core::input::has_tap(link.events))
+        {
+            return true;
+        }
+    }
+    let mut current = hit.or_else(|| Some(area.retain()));
+    while let Some(v) = current {
+        if let Some(recognizers) = v.gestureRecognizers()
+            && recognizers.iter().any(|r| {
+                r.downcast_ref::<crate::press::PressRecognizer>()
+                    .is_some_and(crate::press::PressRecognizer::handles_tap)
+            })
+        {
+            return true;
+        }
+        current = v.superview();
+    }
+    false
+}
+
 /// `color` at `alpha` of its opacity.
 fn faded(color: Color, alpha: f64) -> Color {
     let a = (color.0 & 0xff) as f64 * alpha;
@@ -365,6 +397,13 @@ pub(crate) struct AreaIvars {
     /// Where a selecting pointer drag is (window coordinates), while its
     /// button is down.
     pointer: Cell<Option<CGPoint>>,
+    /// Where the active pointer gesture began (window coordinates), to share
+    /// the `PRESS_SLOP` drag threshold with `PressRecognizer`.
+    pointer_start: Cell<Option<CGPoint>>,
+    /// Whether pointer moves should extend a text selection immediately
+    /// (true when no press target competes at the start point, on multi-click
+    /// or Shift-click, or once window displacement crosses `PRESS_SLOP`).
+    pointer_dragging: Cell<bool>,
     /// The autoscroll's display link while it runs ([`AreaResponder::autoscroll`]),
     /// and when its last frame was.
     autoscroll: RefCell<Option<Retained<CADisplayLink>>>,
@@ -536,18 +575,36 @@ define_class!(
                 // UIKeyModifierFlags (NSInteger).
                 let modifiers: isize = unsafe { msg_send![recognizer, modifierFlags] };
                 let clicks = self.click_count(location);
+                let shift = modifiers & SHIFT != 0;
+                let window_start = recognizer.locationInView(None);
+                let has_press = has_press_target(&area, location);
+                self.ivars().pointer_start.set(Some(window_start));
+                self.ivars()
+                    .pointer_dragging
+                    .set(!has_press || clicks > 1 || shift);
                 let changed = {
                     let texts = self.ivars().texts.borrow();
                     self.ivars()
                         .model
                         .borrow_mut()
-                        .press(&*texts, at, clicks, modifiers & SHIFT != 0)
+                        .press(&*texts, at, clicks, shift)
                 };
                 self.becomeFirstResponder();
                 if changed {
                     self.redraw();
                 }
             } else if state == UIGestureRecognizerState::Changed {
+                if !self.ivars().pointer_dragging.get() {
+                    let window_at = recognizer.locationInView(None);
+                    let past_slop = self.ivars().pointer_start.get().is_some_and(|start| {
+                        (window_at.x - start.x).hypot(window_at.y - start.y)
+                            > CGFloat::from(nsh_core::input::PRESS_SLOP.0)
+                    });
+                    if !past_slop {
+                        return;
+                    }
+                    self.ivars().pointer_dragging.set(true);
+                }
                 let changed = {
                     let texts = self.ivars().texts.borrow();
                     self.ivars().model.borrow_mut().drag(&*texts, at)
@@ -564,6 +621,8 @@ define_class!(
                 }
             } else {
                 self.ivars().pointer.set(None);
+                self.ivars().pointer_start.set(None);
+                self.ivars().pointer_dragging.set(false);
                 self.stop_autoscroll();
             }
         }
@@ -867,6 +926,8 @@ impl AreaResponder {
     /// The area is no longer one: its gestures, handles and highlight go.
     pub(crate) fn detach(&self) {
         self.ivars().pointer.set(None);
+        self.ivars().pointer_start.set(None);
+        self.ivars().pointer_dragging.set(false);
         self.stop_autoscroll();
         self.clear_selection();
         if self.isFirstResponder() {
@@ -1650,5 +1711,155 @@ mod tests {
     fn faded_keeps_the_color() {
         assert_eq!(faded(Color(0x0a84ffff), 0.2), Color(0x0a84ff33));
         assert_eq!(faded(Color(0x0a84ff00), 0.2), Color(0x0a84ff00));
+    }
+
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn has_press_target_matches_only_enabled_tap_recognizers() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{MountBatch, prelude::*};
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared =
+            crate::mount::SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = crate::target::EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        let area = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::ZERO, CGSize::new(200.0, 100.0)),
+        );
+        let row = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(200.0, 40.0)),
+        );
+        let leaf = UIView::initWithFrame(
+            UIView::alloc(mtm),
+            CGRect::new(CGPoint::new(10.0, 5.0), CGSize::new(100.0, 30.0)),
+        );
+        row.addSubview(&leaf);
+        area.addSubview(&row);
+
+        let on_leaf = CGPoint::new(20.0, 20.0);
+        let below_row = CGPoint::new(20.0, 70.0);
+
+        // Plain selectable area with no press recognizer: pointer drag starts immediately.
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Recognizer that only observes style or long presses does not compete with pointer drag.
+        let press = crate::press::PressRecognizer::new(mtm, &target);
+        row.addGestureRecognizer(&press);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        press.set_own(true, true, false);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Enabled tap recognizer competes on the row and its descendants, not outside it.
+        press.set_own(true, true, true);
+        assert!(press.handles_tap());
+        assert!(has_press_target(&area, on_leaf));
+        assert!(!has_press_target(&area, below_row));
+
+        // Disabling the recognizer drops competition immediately.
+        press.setEnabled(false);
+        assert!(!press.handles_tap());
+        assert!(!has_press_target(&area, on_leaf));
+
+        // Inline TextLink spans compete only when they carry a tap listener:
+        // hover/hint-only spans allow immediate selection unless an ancestor handles taps.
+        use nsh_core::{
+            AttributedText, EventKind, EventMask, ResolvedTextStyle, TextEngine, TextLink,
+            TextSpan,
+            geometry::{Bounds, Size, point, px},
+        };
+        let mut press_events = EventMask::default();
+        press_events.set(EventKind::Press, true);
+        let text = AttributedText {
+            text: "hover\nclick".into(),
+            spans: vec![TextSpan {
+                start: 0,
+                end: 11,
+                style: ResolvedTextStyle::default(),
+            }],
+            links: vec![
+                TextLink {
+                    start: 0,
+                    end: 5,
+                    node: 10,
+                    events: EventMask::default(),
+                    focus_stop: false,
+                },
+                TextLink {
+                    start: 6,
+                    end: 11,
+                    node: 11,
+                    events: press_events,
+                    focus_stop: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let ct = crate::text::CoreTextEngine::default();
+        let prepared = ct.prepare(&text);
+        let layout = ct.layout(&prepared, Size::new(px(180.0), px(50.0)));
+        let text_view = TextView::new(mtm);
+        let frame = CGRect::new(CGPoint::new(0.0, 45.0), CGSize::new(180.0, 50.0));
+        text_view.setFrame(frame);
+        text_view.set_layout(
+            Arc::new(text),
+            layout,
+            Bounds::new(point(px(0.0), px(0.0)), Size::new(px(180.0), px(50.0))),
+        );
+        area.addSubview(&text_view);
+
+        // First line ("hover"): hover-only span is not a tap target.
+        let on_hover_span = CGPoint::new(10.0, 52.0);
+        // Second line ("click"): pressable link span is a tap target.
+        let on_tap_span = CGPoint::new(10.0, 72.0);
+        let hover_local = area.convertPoint_toView(on_hover_span, Some(&text_view));
+        let tap_local = area.convertPoint_toView(on_tap_span, Some(&text_view));
+        assert_eq!(text_view.link_at(hover_local).map(|l| l.node), Some(10));
+        assert_eq!(text_view.link_at(tap_local).map(|l| l.node), Some(11));
+        assert!(!has_press_target(&area, on_hover_span));
+        assert!(has_press_target(&area, on_tap_span));
+
+        // Putting the hover-only text view inside a pressable row still protects the row's tap.
+        text_view.removeFromSuperview();
+        text_view.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(180.0, 40.0),
+        ));
+        row.addSubview(&text_view);
+        press.setEnabled(true);
+        assert!(has_press_target(&area, CGPoint::new(10.0, 8.0)));
+
+        // Keep engine alive until after UIKit assertions complete.
+        let _ = Arc::new(engine);
     }
 }
