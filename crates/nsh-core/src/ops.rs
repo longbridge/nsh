@@ -2702,6 +2702,13 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    /// Internal (components): replaces the placement anchor as the view
+    /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
+    /// `Some(None)` excludes no external view, `None` falls back to the
+    /// anchor).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Trigger(None))]
+    Trigger(Option<Option<NodeId>>),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the

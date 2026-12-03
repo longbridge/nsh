@@ -1,6 +1,9 @@
 //! `Popover`: content anchored to a trigger, in an overlay.
 
-use nsh_core::{element::Style, prelude::*};
+use nsh_core::{
+    element::{ElementTarget, Style},
+    prelude::*,
+};
 
 use crate::{
     popup::{OpenChangeReason, OpenState, PopupPresence, StateLooks, lifecycle},
@@ -45,6 +48,14 @@ pub struct PopoverProps {
     /// The inline style of the popup, over its classes.
     #[prop(default)]
     pub popup_style: Prop<Style>,
+    /// An element rendered elsewhere to place the popup against (TS: a
+    /// `ViewRef`; Rust: an [`ElementRef`]). When set, it takes precedence over
+    /// the trigger's bounds; it belongs to the same root view and stays
+    /// mounted while the popup is open (in Rust with `default_open(true)`,
+    /// render the target before the popover). Placement only: existing focus
+    /// restoration and outside-press handling for the trigger still apply.
+    #[prop(default)]
+    pub anchor: Prop<Option<ElementTarget>>,
     /// Classes the popup has in its first frame, which its `transition`
     /// classes animate from (Tailwind's `starting:`, CSS's
     /// `@starting-style`): its entrance. A state's classes apply over
@@ -205,7 +216,7 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
                         .into_element()
                 });
                 let popup = overlay()
-                    .anchor_content(&anchor)
+                    .anchor_or_trigger(props.anchor, &anchor)
                     .placement(props.placement)
                     .align(props.align)
                     .offset(props.offset)

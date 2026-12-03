@@ -125,6 +125,10 @@ pub(super) struct OverlayState {
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
+    /// Internal (`OverlayProp::Trigger`): when `Some(node)`, only `node`
+    /// (or nothing when `Some(None)`) counts as inside alongside the overlay
+    /// for `onPressOutside`, instead of the placement anchor.
+    pub(super) trigger: Option<Option<NodeId>>,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -229,6 +233,7 @@ impl<M: TextEngine> Core<M> {
                 placed: None,
                 native_anchor: None,
                 tab_after: None,
+                trigger: None,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -763,7 +768,7 @@ impl<M: TextEngine> Core<M> {
             // tells where it is.
             watched.push((key, node.id));
             if node.events.contains(EventKind::PressOutside) {
-                for id in [Some(host), anchor_node(state)].into_iter().flatten() {
+                for id in [Some(host), outside_node(state)].into_iter().flatten() {
                     if let Ok(k) = self.key(id) {
                         watched.push((k, self.nodes[k as usize].id));
                     }
@@ -1656,7 +1661,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let id = node.id;
-            let anchor = anchor_node(state);
+            let anchor = outside_node(state);
             let inside = path.iter().any(|&p| {
                 p == id
                     || Some(p) == anchor
@@ -2549,5 +2554,13 @@ fn anchor_node(state: &OverlayState) -> Option<NodeId> {
         | OverlayAnchor::Content(id)
         | OverlayAnchor::Beside { node: id, .. } => Some(id),
         _ => None,
+    }
+}
+
+/// The view excluded from `onPressOutside` alongside the overlay itself.
+fn outside_node(state: &OverlayState) -> Option<NodeId> {
+    match state.trigger {
+        Some(id) => id,
+        None => anchor_node(state),
     }
 }
