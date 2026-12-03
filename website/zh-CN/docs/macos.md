@@ -237,7 +237,7 @@ view.load(Bundle::source(code).into());
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
-`AppOptions::overlays` 决定应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以显示在哪里：`Overlays::Screen` 可以伸出窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样；`Overlays::Window` 留在 view 之内。保持 `None` 时，`run_app` 的窗口使用 `Screen`，嵌入你的窗口中的 view 使用 `Window`，因为它的位置由你决定；设为 `Some(Overlays::Screen)` 可以让它的菜单也伸出你的窗口（面板是你的窗口的子窗口，随它移动）。
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，随它移动。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 

@@ -1,5 +1,5 @@
 //! Anchored overlays shown past the edges of their window
-//! ([`crate::Overlays::Screen`], [`nsh_core::ViewProps::beyond_root`]): each
+//! ([`nsh_core::ViewProps::beyond_root`]): each
 //! in a borderless panel of its own, a child window of the window it
 //! belongs to, as the system's menus show over the screen.
 //!
@@ -24,11 +24,7 @@
 //! its panels (its title bar, another window, another app) is a press
 //! beyond the root view, which closes the menus that watch presses.
 
-use std::{
-    cell::{Cell, RefCell},
-    ptr::NonNull,
-    rc::Rc,
-};
+use std::{cell::RefCell, ptr::NonNull, rc::Rc};
 
 use block2::RcBlock;
 use nsh_core::{Bounds, NodeId, Points, geometry::point};
@@ -45,7 +41,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize};
 
-use crate::{Overlays, surface::Surface, view::NshView};
+use crate::{surface::Surface, view::NshView};
 
 /// Room around the overlay's frame for what its children draw past it
 /// in motion (a row scaled as it shows), beyond its own shadows.
@@ -62,28 +58,9 @@ thread_local! {
 /// A surface's overlays shown beyond their windows.
 #[derive(Default)]
 pub(crate) struct Popups {
-    /// The host's choice ([`crate::AppOptions::overlays`]), `None` for
-    /// the platform's.
-    choice: Cell<Option<Overlays>>,
     /// The area each root view was last given (`None`: its overlays stay
     /// in it), so only changes are sent.
     areas: RefCell<Vec<(NodeId, Option<Bounds<Points>>)>>,
-}
-
-impl Popups {
-    /// The host chose where overlays show ([`crate::AppOptions::overlays`]).
-    pub(crate) fn choose(&self, overlays: Option<Overlays>) {
-        self.choice.set(overlays);
-    }
-
-    /// Whether overlays show beyond `surface`'s windows: the host's choice,
-    /// the standalone app's by default.
-    fn enabled(&self, surface: &Surface) -> bool {
-        match self.choice.get() {
-            Some(choice) => choice == Overlays::Screen,
-            None => surface.standalone.get(),
-        }
-    }
 }
 
 /// An overlay shown in a panel of its own.
@@ -103,10 +80,9 @@ struct Popup {
 /// given the visible area of its window's screen, the overlays marked shown
 /// beyond their root view get a panel and those no longer marked lose it.
 pub(crate) fn sync(surface: &Surface) {
-    let enabled = surface.popups.enabled(surface);
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface));
-    tell_areas(surface, &roots, enabled);
+    tell_areas(surface, &roots);
     let shown: Vec<Rc<Popup>> = OPEN.with_borrow(|o| {
         o.iter()
             .filter(|p| p.surface == surface.key())
@@ -114,8 +90,7 @@ pub(crate) fn sync(surface: &Surface) {
             .collect()
     });
     for popup in shown {
-        let keep = enabled
-            && popup.view.parent_view().as_ref() == Some(&popup.root)
+        let keep = popup.view.parent_view().as_ref() == Some(&popup.root)
             && popup.root.ns().window().as_deref() == Some(&*popup.owner)
             && shows_beyond(&popup.view);
         if keep {
@@ -124,19 +99,17 @@ pub(crate) fn sync(surface: &Surface) {
             close(&popup);
         }
     }
-    if enabled {
-        for root in roots {
-            let Some(owner) = root.ns().window() else {
+    for root in roots {
+        let Some(owner) = root.ns().window() else {
+            continue;
+        };
+        for view in root.child_views() {
+            if !shows_beyond(&view) {
                 continue;
-            };
-            for view in root.child_views() {
-                if !shows_beyond(&view) {
-                    continue;
-                }
-                let known = OPEN.with_borrow(|o| o.iter().any(|p| p.view == view));
-                if !known {
-                    open(surface, &root, &owner, &view);
-                }
+            }
+            let known = OPEN.with_borrow(|o| o.iter().any(|p| p.view == view));
+            if !known {
+                open(surface, &root, &owner, &view);
             }
         }
     }
@@ -159,14 +132,14 @@ fn shows_beyond(view: &NshView) -> bool {
 }
 
 /// Gives each root view the visible area of its window's screen, in its
-/// coordinates, or none while overlays stay in their windows.
-fn tell_areas(surface: &Surface, roots: &[NshView], enabled: bool) {
+/// coordinates (none while it has no screen).
+fn tell_areas(surface: &Surface, roots: &[NshView]) {
     let mut areas = surface.popups.areas.borrow_mut();
     let ids: Vec<NodeId> = roots.iter().map(NshView::id).collect();
     areas.retain(|(id, _)| ids.contains(id));
     for root in roots {
         let id = root.id();
-        let area = enabled.then(|| work_area(root)).flatten();
+        let area = work_area(root);
         let at = areas.iter().position(|(r, _)| *r == id);
         match at {
             Some(i) if areas[i].1 == area => continue,

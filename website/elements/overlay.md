@@ -170,8 +170,8 @@ It also takes the [common props](./index.md#common-props) of a view.
   you gave, and the compositor flips or slides the popup to keep it on screen; `onPosition` reports where it went.
   On an X11 desktop without a compositing manager, which cannot show a popup's see-through shadow, overlays stay
   in their window.
-- An app embedded in another app keeps its overlays in its view unless the host lets them out
-  (`AppOptions::overlays` on [Windows](../docs/windows.md#embedding-in-a-win32-app),
-  [macOS](../docs/macos.md#embedding-in-a-mac-app) and [Linux](../docs/linux.md#embedding-in-a-gtk-app)).
+- An app embedded in another app's window shows its overlays past that window too
+  ([Windows](../docs/windows.md#embedding-in-a-win32-app), [macOS](../docs/macos.md#embedding-in-a-mac-app),
+  [Linux](../docs/linux.md#embedding-in-a-gtk-app)).
 - On the other platforms, overlays stay in their window: a menu that would reach past the window's edge slides back
   inside it.

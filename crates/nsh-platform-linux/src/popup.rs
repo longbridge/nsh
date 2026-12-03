@@ -1,5 +1,5 @@
 //! Anchored overlays shown past the edges of their window
-//! ([`crate::Overlays::Screen`], [`nsh_core::ViewProps::beyond_root`]): each
+//! ([`nsh_core::ViewProps::beyond_root`]): each
 //! in a popover of its own, a popup surface the compositor places against
 //! the overlay's anchor in the window (an `xdg_popup` on Wayland, an
 //! override-redirect window on X11), flipping or sliding it to keep it on
@@ -45,7 +45,7 @@ use nsh_core::{
     overlay::Placement,
 };
 
-use crate::{Overlays, surface::Surface, view::NshView};
+use crate::{surface::Surface, view::NshView};
 
 /// The popover's own theme taken off: no frame, background, shadow, arrow
 /// or padding around what the overlay draws.
@@ -76,9 +76,6 @@ thread_local! {
 /// A surface's overlays shown beyond their windows.
 #[derive(Default)]
 pub(crate) struct Popups {
-    /// The host's choice ([`crate::AppOptions::overlays`]), `None` for
-    /// the platform's.
-    choice: Cell<Option<Overlays>>,
     /// The room each root view was last given (`None`: its overlays stay
     /// in it), so a batch sends only changes.
     rooms: RefCell<Vec<(NodeId, Option<Size<Points>>)>>,
@@ -88,20 +85,10 @@ pub(crate) struct Popups {
 }
 
 impl Popups {
-    /// The host chose where overlays show ([`crate::AppOptions::overlays`]).
-    pub(crate) fn choose(&self, overlays: Option<Overlays>) {
-        self.choice.set(overlays);
-    }
-
-    /// Whether overlays show beyond `surface`'s windows: the host's
-    /// choice (a standalone app's by default), with a compositor to show a
-    /// see-through popup.
-    fn enabled(&self, surface: &Surface) -> bool {
-        let screen = match self.choice.get() {
-            Some(choice) => choice == Overlays::Screen,
-            None => surface.standalone.get(),
-        };
-        screen && gdk::Display::default().is_some_and(|d| d.is_composited())
+    /// Whether overlays show beyond the windows: with a compositor to
+    /// show a see-through popup.
+    fn enabled(&self) -> bool {
+        gdk::Display::default().is_some_and(|d| d.is_composited())
     }
 }
 
@@ -138,7 +125,7 @@ type Told = (Point<Points>, Placement, Size<Points>);
 /// popup, those no longer marked lose theirs, and each root view's room is
 /// given to the core.
 pub(crate) fn sync(surface: &Rc<Surface>) {
-    let enabled = surface.popups.enabled(surface);
+    let enabled = surface.popups.enabled();
     let mut roots = vec![(ROOT_ID, surface.root.clone())];
     roots.extend(crate::window::roots(surface));
     tell_rooms(surface, &roots, enabled);
