@@ -1411,6 +1411,25 @@ Priorities for further implementation, with before/after measurements on the sam
 Track first-frame and settled RSS, PSS, USS, process-tree memory where appropriate, image-cache costs and page
 identity. Keep fresh storage and equal dimensions across comparisons; retain launch ranges and rendering failures.
 
+## Idle collections after text-only commits
+
+The engine's idle cycle collection (`collect_if_idle`) runs only after commits that made or detached nodes
+(`Create`, `CreateText`, `Remove`): those are what leave node cycles holding native views. Commits that only set text,
+styles, props or listeners no longer schedule one; other garbage is left to QuickJS's own collections, which run as
+the heap grows. With a performance monitor, what the app holds is still read every 5 s without a collection.
+
+A macOS release app that updates a clock text once a second, sampled 30 s while idle (`sample`), before: the engine
+thread busy 8.4% of a core, 62% of it `Host::collect_garbage` and 28% `Host::heap_usage` (the monitor's reading after
+each collection), the app's own work about 7%. Debug CLI, headless, an app whose only change is a text set every second
+(`nsh test --trace`, 8 s after the first idle wait): 8 → 1 `gc:` lines (only the one after the first mount).
+`examples/counter`: unchanged, the mount's commit 56 ops / 50 mount items and one collection.
+
+CPU of the same app idle, debug CLI on an M-series Mac (QuickJS is built at `opt-level = 3` in debug too), `nsh test`
+with 25 s of steps minus the same with 1 s (`/usr/bin/time`, user + sys), two runs each: an app holding 200 000
+objects (2000 conversations of 100 messages) and setting a text every second 0.83 / 0.87% → 0.21 / 0.12% of a core;
+the same app without the data within noise (−0.21 / 0.08% → 0.08 / 0.21%). A collection walks every object, so what it
+costs grows with what the app holds.
+
 ## The performance monitor (`nsh_engine::perf`)
 
 `PerfMonitor` collects one surface's timings for an on-screen monitor (`--fps`; the macOS backend's `fps.rs` draws it)

@@ -33,6 +33,7 @@ mod host_channel;
 mod host_modules;
 mod hot;
 mod hover;
+mod idle_gc;
 mod images;
 mod js_touch;
 mod keyboard;
