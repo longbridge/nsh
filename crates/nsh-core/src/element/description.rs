@@ -121,41 +121,8 @@ impl SetDescription {
     /// refuses one.
     pub fn of(registry: &Registry) -> Option<SetDescription> {
         let specifier = registry.specifier()?;
-        let specs = registry.specs();
-        let modules = registry.module_specs();
-        let mut exports: Vec<ExportDescription> = Vec::new();
-        let mut add = |name: &str, kind: ExportKind| {
-            if !exports.iter().any(|e| e.name == name) {
-                exports.push(ExportDescription {
-                    name: name.to_owned(),
-                    kind,
-                });
-            }
-        };
-        for spec in &specs {
-            add(&spec.export, ExportKind::Component);
-        }
-        for m in &modules {
-            if specs.iter().any(|s| s.export == m.name)
-                || (!m.flat && registry.function_members(m.name).is_some())
-            {
-                continue;
-            }
-            if m.flat {
-                for f in &m.functions {
-                    add(f.name, ExportKind::Function);
-                }
-            } else {
-                add(m.name, ExportKind::Module);
-            }
-        }
-        for class in registry.class_specs() {
-            add(class.name, ExportKind::Class);
-        }
+        let exports = exports(registry);
         let (values, types) = registry.reexports();
-        for value in values.iter().chain(registry.native_value_names()) {
-            add(value, ExportKind::Value);
-        }
         let strings = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
         Some(SetDescription {
             specifier: specifier.to_owned(),
@@ -385,6 +352,90 @@ impl Description {
             sets,
         })
     }
+}
+
+/// What `registry` exports, each name once, in the order a module declares
+/// them: its components, modules (or a flat module's functions), classes
+/// and values.
+fn exports(registry: &Registry) -> Vec<ExportDescription> {
+    let specs = registry.specs();
+    let modules = registry.module_specs();
+    let mut exports: Vec<ExportDescription> = Vec::new();
+    let mut add = |name: &str, kind: ExportKind| {
+        if !exports.iter().any(|e| e.name == name) {
+            exports.push(ExportDescription {
+                name: name.to_owned(),
+                kind,
+            });
+        }
+    };
+    for spec in &specs {
+        add(&spec.export, ExportKind::Component);
+    }
+    for m in &modules {
+        if specs.iter().any(|s| s.export == m.name)
+            || (!m.flat && registry.function_members(m.name).is_some())
+        {
+            continue;
+        }
+        if m.flat {
+            for f in &m.functions {
+                add(f.name, ExportKind::Function);
+            }
+        } else {
+            add(m.name, ExportKind::Module);
+        }
+    }
+    for class in registry.class_specs() {
+        add(class.name, ExportKind::Class);
+    }
+    let (values, _) = registry.reexports();
+    for value in values.iter().chain(registry.native_value_names()) {
+        add(value, ExportKind::Value);
+    }
+    exports
+}
+
+/// The parts of app sets on the web (`#[native_module]`'s
+/// `__nsh_native_module_parts`), as JSON, for `nsh`: by set, in the order
+/// of `sets` (whose parts `parts` are), `{"specifier", "parts": [{"name",
+/// "exports", "components"}]}`, each part but the base with the names it
+/// exports and those of them that are components. A set in one part has
+/// none.
+pub(crate) fn parts_json(
+    sets: &[Registry],
+    parts: &[&[super::__private::NativeModulePart]],
+) -> String {
+    let sets: Vec<Value> = sets
+        .iter()
+        .zip(parts)
+        .map(|(set, parts)| {
+            let specifier = set.specifier().unwrap_or_default();
+            let parts: Vec<Value> = parts
+                .iter()
+                .skip(1)
+                .map(|(name, part)| {
+                    let mut one = Registry::ui_set(specifier);
+                    part(&mut one);
+                    let exports = exports(&one);
+                    let names = |kind: Option<ExportKind>| -> Vec<&str> {
+                        exports
+                            .iter()
+                            .filter(|e| kind.is_none_or(|k| e.kind == k))
+                            .map(|e| e.name.as_str())
+                            .collect()
+                    };
+                    json!({
+                        "name": name,
+                        "exports": names(None),
+                        "components": names(Some(ExportKind::Component)),
+                    })
+                })
+                .collect();
+            json!({ "specifier": specifier, "parts": parts })
+        })
+        .collect();
+    Value::Array(sets).to_string()
 }
 
 fn object<'v>(value: &'v Value, at: &str) -> Result<&'v Map<String, Value>, String> {

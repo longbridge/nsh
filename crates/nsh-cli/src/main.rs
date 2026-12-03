@@ -90,9 +90,25 @@ pub(crate) fn ui_sets() -> Arc<[SetDescription]> {
     sets
 }
 
-/// Makes [`ui_sets`] `nsh/base` and `app`, the sets of the app's crates
-/// (described again after a change to its Rust code).
-pub(crate) fn set_app_sets(app: Vec<SetDescription>) {
+/// The app's own UI sets in parts on the web ([`set_app_sets`]), in the
+/// order of [`ui_sets`]; none without Rust crates.
+static APP_PARTS: RwLock<Option<Arc<[rust_app::SetParts]>>> = RwLock::new(None);
+
+/// The app's own UI sets in parts on the web ([`rust_app::SetParts`]).
+pub(crate) fn app_parts() -> Arc<[rust_app::SetParts]> {
+    APP_PARTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| Arc::from([]))
+}
+
+/// Makes [`ui_sets`] `nsh/base` and the sets of the app's crates, and
+/// [`app_parts`] their parts (described again after a change to its Rust
+/// code).
+pub(crate) fn set_app_sets(described: rust_app::Described) {
+    *APP_PARTS.write().unwrap_or_else(|e| e.into_inner()) = Some(described.parts.into());
+    let app = described.sets;
     let sets: Arc<[SetDescription]> = own_sets()
         .iter()
         .flat_map(nsh_core::element::Registry::sets)
@@ -1194,7 +1210,7 @@ fn run(mut command: Command) -> anyhow::Result<()> {
         // anew, `ios.linkerArgs` and the `Info.plist` keys with it.
         module_meta::clear_cache();
         match app.describe() {
-            Ok(sets) => set_app_sets(sets),
+            Ok(described) => set_app_sets(described),
             // Its build failed and waited for the next change already.
             Err(e) if e.downcast_ref::<rust_app::Restart>().is_some() => continue,
             // The code just saved does not describe: wait for the fix.

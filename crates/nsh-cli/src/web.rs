@@ -1076,6 +1076,14 @@ pub(crate) fn ui_set_gate(specifier: &str) -> String {
     format!("{UI_SET_GATE}{name}")
 }
 
+/// The gate of part `part` of the app's UI set `specifier`
+/// (`#[native_module]` splits a set into parts on the web):
+/// `nsh_ui_set_nsh_longbridge__alert_dialog`, after the set's own
+/// ([`ui_set_gate`]), which registers the base part.
+pub(crate) fn ui_set_part_gate(specifier: &str, part: &str) -> String {
+    format!("{}__{part}", ui_set_gate(specifier))
+}
+
 /// The specifiers of the app's own UI sets: those the command serves
 /// beyond nsh's own.
 fn app_set_specifiers() -> Vec<String> {

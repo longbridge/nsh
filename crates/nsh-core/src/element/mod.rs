@@ -339,6 +339,13 @@ pub mod __private {
     /// what it registers into the set.
     pub type NativeModulePart = (&'static str, fn(&mut super::Registry));
 
+    /// The parts of the app's sets `sets` on the web, `parts` (each set's
+    /// `__nsh_native_module_parts()`), as JSON: what the describe program
+    /// nsh generates for the app prints after the sets' description.
+    pub fn describe_parts(sets: &[super::Registry], parts: &[&[NativeModulePart]]) -> String {
+        super::description::parts_json(sets, parts)
+    }
+
     /// Stands in for `__nsh_native_module_parts` (as [`no_native_module`]):
     /// the generated workspace calls it next to the entry, which already
     /// fails the build without `#[native_module]`.
