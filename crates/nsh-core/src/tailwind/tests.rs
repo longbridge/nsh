@@ -984,7 +984,9 @@ fn transitions_and_animations() {
     assert!(t.properties.has(crate::effects::TransitionProps::COLORS));
     assert!(!t.properties.has(crate::effects::TransitionProps::TRANSFORM));
     let s = styled("transition");
-    assert_eq!(s.view.transition.unwrap().duration, 150.0);
+    let t = s.view.transition.unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(crate::effects::TransitionProps::FILTER));
     // NSH's spring: it times itself, so the duration is kept but not used.
     let t = styled("transition-transform ease-spring-[620,36]")
         .view
