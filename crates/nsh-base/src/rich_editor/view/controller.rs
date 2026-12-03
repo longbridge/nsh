@@ -4071,12 +4071,32 @@ mod tests {
             })
             .collect();
         children.sort_unstable();
+        let nodes: FxHashMap<u64, Node> = tree
+            .children
+            .values()
+            .flatten()
+            .map(|item| (item.id, item.node.clone()))
+            .collect();
         let mut texts: Vec<_> = geo
             .texts
             .iter()
             .map(|(id, g)| (*id, geo.start(g)))
             .collect();
         texts.sort_unstable();
+        let text_order: Vec<(usize, u64, String)> = geo
+            .text_order
+            .iter()
+            .map(|&(start, id)| {
+                (
+                    start,
+                    id,
+                    nodes
+                        .get(&id)
+                        .unwrap_or_else(|| panic!("text block {id} is rendered"))
+                        .text_content(),
+                )
+            })
+            .collect();
         let mut atoms: Vec<_> = geo
             .atoms
             .keys()
@@ -4099,7 +4119,7 @@ mod tests {
             by_pos,
             children,
             texts,
-            geo.text_order.clone(),
+            text_order,
             atoms,
             tables,
             table_holders,
@@ -4151,6 +4171,120 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    /// A test copy of a freshly synced tree. The renderer's geometry is
+    /// layoutless here, so only what the sync fills needs copying.
+    fn clone_synced(tree: &Tree, geo: &Geometry) -> (Tree, Geometry) {
+        debug_assert!(tree.path.is_empty());
+        debug_assert!(geo.frames.is_empty());
+        debug_assert!(geo.insets.is_empty());
+        debug_assert!(geo.table_scroll.is_empty());
+        debug_assert!(geo.table_scroll_handles.is_empty());
+        let tree = Tree {
+            children: tree.children.clone(),
+            positions: tree.positions.clone(),
+            shifts: tree.shifts.clone(),
+            by_pos: tree.by_pos.clone(),
+            tables: tree.tables.clone(),
+            table_holders: tree.table_holders.clone(),
+            path: tree.path.clone(),
+            next: tree.next,
+            walked: tree.walked,
+            doc_size: tree.doc_size,
+        };
+        let copied = Geometry {
+            texts: geo.texts.clone(),
+            text_order: geo.text_order.clone(),
+            atoms: geo.atoms.clone(),
+            shifts: geo.shifts.clone(),
+            ..Geometry::default()
+        };
+        (tree, copied)
+    }
+
+    /// Documents of one to three blocks over five representatives: plain
+    /// and shared paragraphs, plain and shared single-cell tables, and a
+    /// quote holding a table. Repeating a shared representative reuses its
+    /// node pointer; a plain representative is made again every time.
+    fn small_documents() -> Vec<Node> {
+        use crate::rich_editor::tables::test_util::{doc, grid, p, schema};
+        let shared_paragraph = p("shared paragraph");
+        let shared_table = grid(&[&["shared table"]]);
+        let s = schema();
+        let quote = || {
+            s.node(
+                "blockquote",
+                None,
+                Fragment::from(vec![
+                    p("before the quoted table"),
+                    grid(&[&["quoted table"]]),
+                    p("after the quoted table"),
+                ]),
+                vec![],
+            )
+            .unwrap()
+        };
+        let block = |kind: usize| match kind {
+            0 => p("paragraph"),
+            1 => shared_paragraph.clone(),
+            2 => grid(&[&["table"]]),
+            3 => shared_table.clone(),
+            4 => quote(),
+            _ => unreachable!("five small-document representatives"),
+        };
+        let mut docs = Vec::new();
+        for len in 1usize..=3 {
+            for mut shape in 0..5usize.pow(len as u32) {
+                let mut blocks = Vec::with_capacity(len);
+                for _ in 0..len {
+                    blocks.push(block(shape % 5));
+                    shape /= 5;
+                }
+                docs.push(doc(blocks));
+            }
+        }
+        docs
+    }
+
+    #[test]
+    fn small_document_sync_matches_the_full_walk() {
+        let docs = small_documents();
+        assert_eq!(docs.len(), 155);
+        let views = [
+            ("editable quotes", NodeViews::default()),
+            (
+                "atomic quotes",
+                NodeViews::new().with("blockquote", std::sync::Arc::new(AtomicView)),
+            ),
+        ];
+        let started = std::time::Instant::now();
+        let mut combinations = 0usize;
+        for (mode, views) in views {
+            for (initial_index, initial) in docs.iter().enumerate() {
+                let (mut base_tree, mut base_geo) = (Tree::default(), Geometry::default());
+                sync_blocks(&mut base_tree, &mut base_geo, &views, initial);
+                for (edited_index, edited) in docs.iter().enumerate() {
+                    let (mut incremental, mut incremental_geo) =
+                        clone_synced(&base_tree, &base_geo);
+                    let label = format!("{mode}: document {initial_index} -> {edited_index}");
+                    sync_and_check_full_walk(
+                        &mut incremental,
+                        &mut incremental_geo,
+                        &views,
+                        edited,
+                        usize::MAX,
+                        &label,
+                    );
+                    combinations += 1;
+                }
+            }
+        }
+        assert_eq!(combinations, 48_050);
+        eprintln!(
+            "small-document differential: {combinations} combinations in {:?}",
+            started.elapsed()
+        );
     }
 
     fn long_table_document(sections: usize) -> Node {
