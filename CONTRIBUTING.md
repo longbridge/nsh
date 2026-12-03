@@ -244,6 +244,12 @@ the SDKs — lists it in the description under a `## Public API` section, groupe
 signature as a reviewer would read it in the docs. Say what each item is for in one line; a name alone is not enough.
 The reviewer should be able to judge the API from the description without reading the diff.
 
+**Every new or changed public API must justify itself.** NSH cannot meet every need directly; a framework that does
+becomes bloated and hard to maintain. Maintainers rarely add API themselves, and they review API changes strictly.
+Under `## Public API`, say why each item is needed: the real use case, and why existing API, an app-side
+implementation, a Rust extension or an nshm cannot solve it. If it can be solved another way, it is not added. Do not
+change public API as a side effect of a fix or a feature; propose it on its own and expect it to be questioned.
+
 Changes to existing public items go under `## Breaking Changes` with a `diff` block showing the old and the new
 usage, even when the old form still works. Additive changes are not breaking, but they are still listed.
 
