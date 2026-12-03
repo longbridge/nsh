@@ -148,6 +148,8 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 
 `Icon` describes a tab's icon: a platform symbol (`symbol`) or an SVG document (`svg`). The bar fits an SVG into its icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance, as it does symbols. `Icon` takes no size or color: the bar decides both. It is only a tab's icon and renders nothing elsewhere.
 
+Pass both `svg` and `symbol` to show the named icon while the SVG loads or if it cannot be drawn. Rust uses `TabIcon::svg_with_fallback(markup, symbol)`.
+
 ```tsx
 import { Icon, TabBar } from "nsh/mobile";
 

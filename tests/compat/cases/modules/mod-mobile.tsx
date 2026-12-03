@@ -1,7 +1,7 @@
 // A case of the API's test suite (docs/dev/compatibility.md): `nsh/mobile`
 // on the headless runtime, which is iOS: `isAvailable` is true, and
 // `TabBar`, the system's tab bar on iOS and Android: its tabs (`items`, each `{ title, icon, badge }`, `icon` a
-// symbol's name or an `<Icon symbol=… />` / `<Icon svg=… />`), the selected one
+// symbol's name or an `<Icon symbol=… />` / `<Icon symbol="chart.bar" svg=… />`), the selected one
 // (`selectedIndex`), which the app sets, and `onChange`, which the
 // platform reports with the index of the tab the user chose. The bar takes
 // the frame the app's style gives it, as a native view does; its script
@@ -13,7 +13,7 @@ import { Icon, TabBar, isAvailable, type TabBarItem } from "nsh/mobile";
 
 const records = { title: "Records", icon: "list.bullet" };
 const chart = {
-  icon: <Icon svg="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M4 12h4v8H4zM10 8h4v12h-4zM16 4h4v16h-4z'/></svg>" />,
+  icon: <Icon symbol="chart.bar" svg="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='M4 12h4v8H4zM10 8h4v12h-4zM16 4h4v16h-4z'/></svg>" />,
 };
 const brain = { title: "Brain", icon: <Icon symbol="brain" /> };
 

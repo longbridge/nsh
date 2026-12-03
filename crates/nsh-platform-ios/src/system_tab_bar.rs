@@ -369,8 +369,9 @@ impl SystemTabBar {
                         drawn.insert(key, image.clone());
                         image.or_else(|| symbol_image(&icon))
                     } else {
-                        pending.push((index, key.0, icon));
-                        None
+                        let fallback = symbol_image(&icon);
+                        pending.push((index, key.0));
+                        fallback
                     }
                 };
                 let item = UITabBarItem::initWithTitle_image_tag(
@@ -406,9 +407,9 @@ impl SystemTabBar {
         .exec_async(move || {
             let images: Vec<_> = pending
                 .into_iter()
-                .map(|(index, svg, icon)| {
+                .map(|(index, svg)| {
                     let image = svg_image(&svg, scale);
-                    (index, svg, image, icon)
+                    (index, svg, image)
                 })
                 .collect();
             DispatchQueue::main().exec_async(move || {
@@ -422,12 +423,11 @@ impl SystemTabBar {
                 }
                 let items = ivars.items.borrow();
                 let mut cache = ivars.svg_icons.borrow_mut();
-                for (index, svg, image, icon) in images {
-                    let shown = image.clone().or_else(|| symbol_image(&icon));
-                    cache.insert((svg, scale.to_bits()), image);
-                    if let Some(shown) = shown {
-                        items[index].setImage(Some(&shown));
+                for (index, svg, image) in images {
+                    if let Some(image) = image.as_deref() {
+                        items[index].setImage(Some(image));
                     }
+                    cache.insert((svg, scale.to_bits()), image);
                 }
             });
         });

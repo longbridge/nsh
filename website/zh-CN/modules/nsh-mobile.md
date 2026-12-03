@@ -135,6 +135,8 @@ fn sections() -> impl IntoElement {
 
 `Icon` 描述标签的图标：平台符号（`symbol`）或 SVG 文档（`svg`）。标签栏按屏幕像素密度把 SVG 绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并像对待符号一样，根据选中状态和当前外观按图标的透明度着色。`Icon` 不接受尺寸或颜色，两者都由标签栏决定。它只用作标签的图标，在其他位置不渲染任何内容。
 
+同时传入 `svg` 和 `symbol` 时，标签栏在 SVG 加载期间或绘制失败时显示该平台图标。Rust 使用 `TabIcon::svg_with_fallback(markup, symbol)`。
+
 ```tsx
 import { Icon, TabBar } from "nsh/mobile";
 

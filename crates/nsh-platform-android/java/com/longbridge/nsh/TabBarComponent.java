@@ -211,6 +211,8 @@ final class TabBarComponent implements NshComponent {
                     drawn.put(svg, icon);
                     item.setIcon(icon);
                 } else {
+                    // Keep the named fallback visible while the SVG is being drawn.
+                    item.setIcon(null);
                     vectorItems.add(item);
                     documents.add(svg);
                 }
@@ -229,7 +231,7 @@ final class TabBarComponent implements NshComponent {
                 iconLoad = null;
                 for (int i = 0; i < icons.length; i++) {
                     svgIcons.put(documents.get(i), icons[i]);
-                    vectorItems.get(i).setIcon(icons[i]);
+                    if (icons[i] != null) vectorItems.get(i).setIcon(icons[i]);
                 }
             });
         }

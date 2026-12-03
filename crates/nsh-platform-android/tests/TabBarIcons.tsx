@@ -1,4 +1,4 @@
-import { colorScheme, mount, signal, Text, View } from "nsh";
+import { colorScheme, mount, platform, signal, Text, View } from "nsh";
 import { Icon, TabBar, type TabBarItem } from "nsh/mobile";
 
 const library = (
@@ -10,6 +10,7 @@ const library = (
 );
 const charts = (
   <Icon
+    symbol={platform.os === "ios" ? "chart.bar" : "android:ic_menu_help"}
     svg={`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 16">
       <path d="M2 10h4v6H2zM10 5h4v11h-4zM18 0h4v16h-4z" fill="#187a60"/>
     </svg>`}
@@ -22,7 +23,7 @@ function App() {
   const items = (): TabBarItem[] => [
     { title: "Library", icon: library, badge: badge() ? String(badge()) : undefined },
     { title: "Charts", icon: charts },
-    { title: "Search", icon: "android:ic_menu_search" },
+    { title: "Search", icon: <Icon svg="<svg" symbol={platform.os === "ios" ? "magnifyingglass" : "android:ic_menu_search"} /> },
   ];
   return (
     <View class="bg-background" style={{ flex: 1, paddingTop: 64 }}>

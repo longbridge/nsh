@@ -10,7 +10,7 @@ test("SVG tabs are selectable in light and dark mode", async () => {
   await app.setColorScheme("light");
   await app.waitFor("Appearance: light, selected: 0, badge: 0");
   await pressTab(1);
-  await app.waitFor("Appearance: light, selected: 1, badge: 0")
+  await app.waitFor("Appearance: light, selected: 1, badge: 0");
   await app.press("id:badge");
   await app.waitFor("Appearance: light, selected: 1, badge: 1");
 

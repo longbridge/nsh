@@ -44,6 +44,13 @@ pub enum TabIcon {
     /// An SVG document, fitted into the icon slot at the display scale
     /// (24 pt on iOS, 24 dp on Android) and tinted through its alpha.
     Svg(SharedString),
+    /// An SVG with a platform symbol while it loads or if it cannot be drawn.
+    SvgWithFallback {
+        /// The SVG document.
+        markup: SharedString,
+        /// The platform symbol or drawable name.
+        symbol: SharedString,
+    },
 }
 
 impl TabIcon {
@@ -56,6 +63,16 @@ impl TabIcon {
     /// `TabIcon::svg(include_str!("library.svg"))`.
     pub fn svg(markup: impl Into<SharedString>) -> Self {
         Self::Svg(markup.into())
+    }
+    /// An SVG with a named fallback shown before or instead of a decoded image.
+    pub fn svg_with_fallback(
+        markup: impl Into<SharedString>,
+        symbol: impl Into<SharedString>,
+    ) -> Self {
+        Self::SvgWithFallback {
+            markup: markup.into(),
+            symbol: symbol.into(),
+        }
     }
 }
 
@@ -82,11 +99,15 @@ impl JsValue for TabIcon {
             return Ok(Self::Symbol(name.into()));
         }
         if value.kind() == JsKind::Object {
-            if let Some(markup) = value.field("svg")?.get().as_string() {
-                return Ok(Self::Svg(markup.into()));
+            let symbol = Option::<SharedString>::from_js(value.field("symbol")?.get())?;
+            if let Some(markup) = Option::<SharedString>::from_js(value.field("svg")?.get())? {
+                return Ok(match symbol {
+                    Some(symbol) => Self::svg_with_fallback(markup, symbol),
+                    None => Self::svg(markup),
+                });
             }
-            if let Some(name) = value.field("symbol")?.get().as_string() {
-                return Ok(Self::Symbol(name.into()));
+            if let Some(name) = symbol {
+                return Ok(Self::Symbol(name));
             }
         }
         Err(value.expected("a symbol name or an <Icon symbol={…} /> / <Icon svg={…} />"))
@@ -94,11 +115,16 @@ impl JsValue for TabIcon {
 
     fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
         let owned = JsOwned::new(host, host.new_object()?);
-        let (key, text) = match self {
-            Self::Symbol(name) => ("symbol", name),
-            Self::Svg(markup) => ("svg", markup),
-        };
-        host.set_field(owned.get().raw(), key, host.new_string(text)?)?;
+        let raw = owned.get().raw();
+        let set = |key, text: &SharedString| host.set_field(raw, key, host.new_string(text)?);
+        match self {
+            Self::Symbol(name) => set("symbol", name)?,
+            Self::Svg(markup) => set("svg", markup)?,
+            Self::SvgWithFallback { markup, symbol } => {
+                set("svg", markup)?;
+                set("symbol", symbol)?;
+            }
+        }
         Ok(owned)
     }
 }
@@ -217,7 +243,7 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
 }
 
 /// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`
-/// (`icon` a symbol's name, `svg` an SVG document; at most one of them).
+/// (`icon` a symbol's name, `svg` an SVG document with an optional named fallback).
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
     items
         .iter()
@@ -230,6 +256,10 @@ fn tabs_json(items: &[TabBarItem]) -> JsonValue {
                 }
                 Some(TabIcon::Svg(markup)) => {
                     tab.insert("svg".into(), markup.as_ref().into());
+                }
+                Some(TabIcon::SvgWithFallback { markup, symbol }) => {
+                    tab.insert("svg".into(), markup.as_ref().into());
+                    tab.insert("icon".into(), symbol.as_ref().into());
                 }
                 None => {}
             }
@@ -355,6 +385,7 @@ mod tests {
             TabBarItem::new("Records").icon("list.bullet"),
             TabBarItem::new("Stats").icon(TabIcon::svg(svg)),
             TabBarItem::new("Brain").icon(TabIcon::symbol("brain")),
+            TabBarItem::new("Search").icon(TabIcon::svg_with_fallback(svg, "magnifyingglass")),
         ];
         assert_eq!(
             tabs_json(&tabs),
@@ -362,6 +393,7 @@ mod tests {
                 { "title": "Records", "icon": "list.bullet" },
                 { "title": "Stats", "svg": svg },
                 { "title": "Brain", "icon": "brain" },
+                { "title": "Search", "icon": "magnifyingglass", "svg": svg },
             ])
         );
     }

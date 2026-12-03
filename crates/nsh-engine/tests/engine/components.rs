@@ -7357,7 +7357,7 @@ function App() {
     <TabBar
       items={[
         { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: <Icon svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
+        { title: "Stats", icon: <Icon symbol="chart.bar" svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
         { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
         { title: "Brain", badge: "" },
       ]}
@@ -7407,7 +7407,7 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             value("items"),
             Some(serde_json::json!([
                 { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
+                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
                 { "title": "Search", "icon": "magnifyingglass" },
                 { "title": "Brain", "badge": "" },
             ])),

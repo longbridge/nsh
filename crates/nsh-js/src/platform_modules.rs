@@ -589,13 +589,15 @@ pub(crate) const MOBILE_EXPORTS: &[Item] = &[
         "Icon",
         Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
         Ts::function(
-            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. It describes the icon and\nrenders nothing by itself.",
-            &["(props: { symbol: string } | { svg: string }): TabIcon"],
+            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. With both props, the symbol\nis a loading and error fallback. Icon describes the icon without rendering a view.",
+            &[
+                "(props: { symbol: string; svg?: string } | { svg: string; symbol?: string }): TabIcon",
+            ],
         ),
     ),
 ];
 
-/// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg }` or `{ symbol }`
+/// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg?, symbol? }`
 /// read from the props once (a JSX call passes getters).
 unsafe extern "C" fn icon(
     cx: *mut JsContext,
@@ -608,6 +610,9 @@ unsafe extern "C" fn icon(
     // either moved into the object or freed.
     unsafe {
         let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsException(out) {
+            return out;
+        }
         if qjs::JS_IsObject(props) {
             for key in [c"svg", c"symbol"] {
                 let value = qjs::JS_GetPropertyStr(cx, props, key.as_ptr());
@@ -616,10 +621,13 @@ unsafe extern "C" fn icon(
                     return value;
                 }
                 if qjs::JS_IsString(value) {
-                    qjs::JS_SetPropertyStr(cx, out, key.as_ptr(), value);
-                    break;
+                    if qjs::JS_SetPropertyStr(cx, out, key.as_ptr(), value) < 0 {
+                        qjs::JS_FreeValue(cx, out);
+                        return qjs::JS_EXCEPTION;
+                    }
+                } else {
+                    qjs::JS_FreeValue(cx, value);
                 }
-                qjs::JS_FreeValue(cx, value);
             }
         }
         out
