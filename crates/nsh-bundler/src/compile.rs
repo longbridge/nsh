@@ -68,6 +68,19 @@ impl NativeModules {
         out
     }
 
+    /// Whether `code` spells in quotes a native module whose exports are
+    /// known, as an import or a re-export of one does.
+    #[cfg(feature = "bundle")]
+    fn named_in(&self, code: &str) -> bool {
+        self.exports.keys().any(|module| {
+            code.match_indices(module.as_str()).any(|(at, _)| {
+                let quote = |c: Option<u8>| matches!(c, Some(b'"' | b'\'' | b'`'));
+                quote(at.checked_sub(1).map(|i| code.as_bytes()[i]))
+                    && quote(code.as_bytes().get(at + module.len()).copied())
+            })
+        })
+    }
+
     /// Whether `spec` is a native module.
     #[cfg(feature = "bundle")]
     pub(crate) fn contains(&self, spec: &str) -> bool {
@@ -187,12 +200,42 @@ pub(crate) fn position(source: &str, offset: u32) -> (usize, usize) {
     (line, column)
 }
 
-/// The first named import of a native module that it does not export:
-/// `import { createNativeValue } from "nsh"` bundles fine and only
+/// Checks the named imports and re-exports of native modules in a module
+/// the bundler compiles without [`compile_native`] (TypeScript or JS without
+/// JSX), as [`compile_native`] does: errors are rendered with a code frame.
+/// One that names no native module is not parsed; one that does not parse
+/// is left to the bundler to report.
+#[cfg(feature = "bundle")]
+pub(crate) fn check_module(
+    source_type: SourceType,
+    source: &str,
+    modules: &NativeModules,
+) -> Result<(), String> {
+    if !modules.named_in(source) {
+        return Ok(());
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Ok(());
+    }
+    let scoping = SemanticBuilder::new()
+        .build(&parsed.program)
+        .semantic
+        .into_scoping();
+    match check_named_imports(&parsed.program, &scoping, modules) {
+        Some(err) => Err(err.render_with_source_code(source.to_owned())),
+        None => Ok(()),
+    }
+}
+
+/// The first named import or re-export of a native module that it does not
+/// export: `import { createNativeValue } from "nsh"` bundles fine and only
 /// fails when the app runs, so it is reported with its place in the source.
-/// Only names the code uses as values count (`scoping` is that of the
-/// program once TypeScript and the JSX are compiled): the declarations also
-/// name types, which need no `type`.
+/// Only imported names the code uses as values count (`scoping` is the
+/// program's, TypeScript compiled or not): the declarations also name types,
+/// which need no `type`. A re-export is always a use: TypeScript keeps one
+/// not marked `type`, which fails when the app runs if it names a type.
 fn check_named_imports(
     program: &oxc::ast::ast::Program<'_>,
     scoping: &oxc::semantic::Scoping,
@@ -201,41 +244,67 @@ fn check_named_imports(
     use oxc::{
         ast::ast::{ImportDeclarationSpecifier, Statement},
         diagnostics::OxcDiagnostic,
+        span::GetSpan,
     };
     if modules.exports.is_empty() {
         return None;
     }
+    let missing = |module: &str, exports: &[String], name: &str, span, reexport: bool| {
+        let error =
+            OxcDiagnostic::error(format!("`{module}` has no export `{name}`")).with_label(span);
+        if let Some(near) = closest_name(name, exports) {
+            error.with_help(format!("did you mean `{near}`?"))
+        } else if reexport {
+            error.with_help(format!("if `{name}` is a type, write `export type`"))
+        } else {
+            error
+        }
+    };
     for statement in &program.body {
-        let Statement::ImportDeclaration(import) = statement else {
-            continue;
-        };
-        let module = import.source.value.as_str();
-        let (true, Some(exports), Some(specifiers)) = (
-            !import.import_kind.is_type(),
-            modules.exports.get(module),
-            &import.specifiers,
-        ) else {
-            continue;
-        };
-        for specifier in specifiers {
-            let ImportDeclarationSpecifier::ImportSpecifier(s) = specifier else {
-                continue;
-            };
-            let name = s.imported.name();
-            let used = s
-                .local
-                .symbol_id
-                .get()
-                .is_none_or(|id| !scoping.get_resolved_reference_ids(id).is_empty());
-            if s.import_kind.is_type() || !used || exports.iter().any(|e| e == name.as_str()) {
-                continue;
+        match statement {
+            Statement::ImportDeclaration(import) => {
+                let module = import.source.value.as_str();
+                let (true, Some(exports), Some(specifiers)) = (
+                    !import.import_kind.is_type(),
+                    modules.exports.get(module),
+                    &import.specifiers,
+                ) else {
+                    continue;
+                };
+                for specifier in specifiers {
+                    let ImportDeclarationSpecifier::ImportSpecifier(s) = specifier else {
+                        continue;
+                    };
+                    let name = s.imported.name();
+                    let used =
+                        s.local.symbol_id.get().is_none_or(|id| {
+                            scoping.get_resolved_references(id).any(|r| !r.is_type())
+                        });
+                    if s.import_kind.is_type()
+                        || !used
+                        || exports.iter().any(|e| e == name.as_str())
+                    {
+                        continue;
+                    }
+                    return Some(missing(module, exports, &name, s.imported.span(), false));
+                }
             }
-            let mut error = OxcDiagnostic::error(format!("`{module}` has no export `{name}`"))
-                .with_label(oxc::span::GetSpan::span(&s.imported));
-            if let Some(near) = closest_name(name.as_str(), exports) {
-                error = error.with_help(format!("did you mean `{near}`?"));
+            Statement::ExportFromDeclaration(export) => {
+                let module = export.source.value.as_str();
+                let (true, Some(exports)) =
+                    (!export.export_kind.is_type(), modules.exports.get(module))
+                else {
+                    continue;
+                };
+                for s in &export.specifiers {
+                    let name = s.local.name();
+                    if s.export_kind.is_type() || exports.iter().any(|e| e == name.as_str()) {
+                        continue;
+                    }
+                    return Some(missing(module, exports, &name, s.local.span(), true));
+                }
             }
-            return Some(error);
+            _ => {}
         }
     }
     None
