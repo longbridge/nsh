@@ -4911,7 +4911,7 @@ fn check_specifiers(crates: &[AppCrate], sets: &[SetDescription]) -> anyhow::Res
         for (gate, what) in named {
             if let Some((_, other)) = gates.iter().find(|(g, _)| *g == gate) {
                 bail!(
-                    "{other} and {what} have the same name in the web runtime, `{gate}`: rename the part or give the set another specifier"
+                    "{other} and {what} have the same name in the web runtime, `{gate}`: give the set another specifier, or register the component by another name (a part is named after the type as its `register` call writes it, so a `use … as` alias renames it)"
                 );
             }
             gates.push((gate, what));
@@ -6489,10 +6489,11 @@ mod tests {
                     // Named by a keyword: `r#type` in Rust.
                     part("type", &["Type"]),
                 ],
+                ..crate::web::AppSet::default()
             },
             crate::web::AppSet {
                 specifier: "app_app_storage".to_owned(),
-                parts: Vec::new(),
+                ..crate::web::AppSet::default()
             },
         ];
         app.write_web_lib(&app.workspace, &described).unwrap();

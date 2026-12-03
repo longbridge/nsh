@@ -40,7 +40,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use nsh_core::element::description::{PartDescription, SetDescription};
+use nsh_core::element::description::{ExportKind, PartDescription, SetDescription};
 use sha2::{Digest as _, Sha256};
 
 use crate::{
@@ -175,7 +175,7 @@ pub(crate) fn package(
         if let Some(whole) = &plan.whole {
             ui::warn(whole);
         }
-        for warning in plan.unmatched_warnings() {
+        for warning in plan.warnings() {
             ui::warn(warning);
         }
         // `EmojiPicker`'s emoji, fetched by the first picker, wherever it is.
@@ -908,12 +908,31 @@ struct GatePlan {
     /// re-exports (`export { Buton } from`), which the bundle imports by
     /// name.
     unmatched: BTreeMap<String, BTreeSet<String>>,
+    /// By set, the components every import of it links though the app
+    /// imports only some of them ([`kept_with_set`]).
+    kept_with_set: BTreeMap<String, KeptWithSet>,
+}
+
+/// Components of one of an app's UI sets that every import of the set
+/// links ([`AppSet::linked_with_set`]), when the app imports only some of
+/// them.
+#[derive(Debug, PartialEq, Eq)]
+struct KeptWithSet {
+    /// Whether the set is one gate: `#[native_module]` left its function
+    /// whole. Otherwise the components are those it registers in `__set`.
+    whole: bool,
+    /// How many components every import links.
+    components: usize,
+    /// How many of them the app does not import.
+    unused: usize,
 }
 
 impl GatePlan {
     /// What to tell of the sets the app links whole for a name no part
-    /// exports ([`GatePlan::unmatched`]).
-    fn unmatched_warnings(&self) -> impl Iterator<Item = String> + '_ {
+    /// exports ([`GatePlan::unmatched`]), and of those that link
+    /// components the app does not import whenever it imports them
+    /// ([`GatePlan::kept_with_set`]), one line per set.
+    fn warnings(&self) -> impl Iterator<Item = String> + '_ {
         self.unmatched.iter().map(|(specifier, names)| {
             let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
             format!(
@@ -921,7 +940,66 @@ impl GatePlan {
                 names.join(", ")
             )
         })
+        .chain(self.kept_with_set.iter().map(|(specifier, kept)| {
+            let KeptWithSet { whole, components, unused } = kept;
+            if *whole {
+                format!(
+                    "the UI set {specifier:?} links all {components} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s"
+                )
+            } else {
+                format!(
+                    "the UI set {specifier:?} links {components} of its components whenever the app imports it, {unused} of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)"
+                )
+            }
+        }))
     }
+}
+
+/// The components of `app_sets` that every import of their set links
+/// ([`AppSet::linked_with_set`]) though code that uses `uses` imports only
+/// some of them, by set: of the sets it imports by name, not whole, and
+/// when it computes no specifier (which links everything).
+fn kept_with_set(
+    uses: &[&nsh_bundler::NativeUse],
+    app_sets: &[AppSet],
+) -> BTreeMap<String, KeptWithSet> {
+    let mut out = BTreeMap::new();
+    if uses.iter().any(|u| u.computed_import) {
+        return out;
+    }
+    for set in app_sets.iter().filter(|s| !s.linked_with_set.is_empty()) {
+        let mut imported = false;
+        let mut whole = false;
+        let mut names = BTreeSet::new();
+        for (module, how) in uses.iter().flat_map(|u| &u.imports) {
+            if !set.serves(module) {
+                continue;
+            }
+            imported = true;
+            if *module == set.specifier {
+                match how {
+                    nsh_bundler::Imported::All => whole = true,
+                    nsh_bundler::Imported::Names(n) => names.extend(n.iter().map(String::as_str)),
+                }
+            }
+        }
+        let unused = set
+            .linked_with_set
+            .iter()
+            .filter(|c| !names.contains(c.as_str()))
+            .count();
+        if imported && !whole && unused > 0 {
+            out.insert(
+                set.specifier.clone(),
+                KeptWithSet {
+                    whole: set.parts.is_empty(),
+                    components: set.linked_with_set.len(),
+                    unused,
+                },
+            );
+        }
+    }
+    out
 }
 
 /// The names `uses` imports from one of `app_sets` made of parts that no
@@ -998,11 +1076,13 @@ impl GatePlan {
             if let Some(uses) = &built.native_use {
                 unmatched_imports(uses, app_sets, &mut unmatched);
             }
+            let uses: Vec<&nsh_bundler::NativeUse> = built.native_use.iter().collect();
             return Self {
                 main: linked_gates_of(built.native_use.as_ref(), app_sets),
                 chunks: BTreeMap::new(),
                 whole,
                 unmatched,
+                kept_with_set: kept_with_set(&uses, app_sets),
             };
         };
         let mut whole = whole_because(entry).map(|why| Whole {
@@ -1024,6 +1104,10 @@ impl GatePlan {
         let main = linked_gates_of(Some(&first), app_sets);
         let mut unmatched = BTreeMap::new();
         unmatched_imports(entry, app_sets, &mut unmatched);
+        let every: Vec<&nsh_bundler::NativeUse> = std::iter::once(entry)
+            .chain(chunks.iter().map(|(_, uses)| *uses))
+            .collect();
+        let kept_with_set = kept_with_set(&every, app_sets);
         let mut plan = BTreeMap::new();
         for (id, uses) in chunks {
             unmatched_imports(uses, app_sets, &mut unmatched);
@@ -1043,6 +1127,7 @@ impl GatePlan {
             chunks: plan,
             whole,
             unmatched,
+            kept_with_set,
         }
     }
 
@@ -1157,6 +1242,10 @@ pub(crate) struct AppSet {
     pub(crate) specifier: String,
     /// Its parts, in order; none: one gate for the whole set.
     pub(crate) parts: Vec<PartDescription>,
+    /// The components every import of the set links, whatever it
+    /// imports: all of them for a set of one gate, those `__set` registers
+    /// for one in parts ([`GatePlan::kept_with_set`]).
+    pub(crate) linked_with_set: Vec<String>,
 }
 
 impl AppSet {
@@ -1244,9 +1333,25 @@ pub(crate) fn described_app_sets() -> Vec<AppSet> {
 /// [`described_app_sets`] of the sets `described`.
 pub(crate) fn app_sets_of<'a>(described: impl Iterator<Item = &'a SetDescription>) -> Vec<AppSet> {
     let sets: Vec<AppSet> = described
-        .map(|set| AppSet {
-            specifier: set.specifier.clone(),
-            parts: set.parts.clone(),
+        .map(|set| {
+            let components = set.exports_of(ExportKind::Component);
+            let linked_with_set = if set.parts.is_empty() {
+                components.map(str::to_owned).collect()
+            } else {
+                components
+                    .filter(|c| {
+                        set.parts
+                            .iter()
+                            .any(|p| p.set_level && p.exports.iter().any(|e| e == c))
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            };
+            AppSet {
+                specifier: set.specifier.clone(),
+                parts: set.parts.clone(),
+                linked_with_set,
+            }
         })
         .collect();
     sets.iter()
@@ -2597,7 +2702,7 @@ mod tests {
     fn a_linked_runtime_keeps_the_app_sets_the_app_imports() {
         let set = |specifier: &str| AppSet {
             specifier: specifier.to_owned(),
-            parts: Vec::new(),
+            ..AppSet::default()
         };
         let sets = [set("app/charts"), set("app/storage")];
         let gates = linked_gates_of(
@@ -2650,6 +2755,7 @@ mod tests {
                 set_level_part("languages", &[]),
                 set_level_part("charts", &["app/ui/charts"]),
             ],
+            linked_with_set: Vec::new(),
         }
     }
 
@@ -2747,6 +2853,90 @@ mod tests {
         assert_eq!(folded, ["app/ui", "app/storage"]);
     }
 
+    /// `__set` is for its set as a whole whenever it does anything, even
+    /// only a side effect: an import of one component keeps it.
+    #[test]
+    fn the_rest_of_a_split_set_is_kept_with_any_import() {
+        use nsh_core::element::{__private, Registry, description::Description};
+        static RAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut ui = Registry::ui_set("app/ui");
+        __private::native_module_parts(&mut ui);
+        __private::native_module_rest(&mut ui, |_| {
+            RAN.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        __private::native_module_part(&mut ui, "Accordion", |r| {
+            r.register::<nsh_base::Accordion>();
+        });
+        __private::native_module_part(&mut ui, "AccordionItem", |r| {
+            r.register::<nsh_base::AccordionItem>();
+        });
+        let described = Description::of(&[ui]);
+        let sets = app_sets_of(described.sets.iter());
+        let gates = linked_gates_of(Some(&uses(&[("app/ui", Some(&["Accordion"]))])), &sets);
+        assert_eq!(ui_gates(&gates), ["__set", "Accordion"]);
+        let effects = linked_gates_of(Some(&uses(&[("app/ui", Some(&[]))])), &sets);
+        assert_eq!(ui_gates(&effects), ["__set"]);
+        // It registers no component: nothing to warn of.
+        assert!(sets[0].linked_with_set.is_empty());
+    }
+
+    /// An app that imports only some of the components a set links
+    /// whenever it is imported (a set kept whole, or the components its
+    /// `__set` registers) is told so, one line per set; an app that imports
+    /// them all, or takes the set whole, is not.
+    #[test]
+    fn a_set_that_links_components_with_any_import_is_warned_of() {
+        use nsh_base::{Accordion, AccordionItem, AccordionPanel};
+        use nsh_core::element::{__private, Registry, description::Description};
+        let mut whole = Registry::ui_set("app/whole");
+        whole
+            .register::<Accordion>()
+            .register::<AccordionItem>()
+            .register::<AccordionPanel>();
+        let mut split = Registry::ui_set("app/split");
+        __private::native_module_parts(&mut split);
+        __private::native_module_rest(&mut split, |r| {
+            r.register::<AccordionItem>();
+        });
+        __private::native_module_part(&mut split, "Accordion", |r| {
+            r.register::<Accordion>();
+        });
+        let described = Description::of(&[whole, split]);
+        let sets = app_sets_of(described.sets.iter());
+        let mut built = crate::build::rust_root();
+        built.rust_root = false;
+        let plan = |built: &Built| {
+            GatePlan::with_sets(built, &sets)
+                .warnings()
+                .collect::<Vec<_>>()
+        };
+        built.native_use = Some(uses(&[
+            ("app/whole", Some(&["Accordion"])),
+            ("app/split", Some(&["Accordion"])),
+        ]));
+        assert_eq!(
+            plan(&built),
+            [
+                "the UI set \"app/split\" links 1 of its components whenever the app imports it, 1 of them not imported: its `#[native_module]` function registers them other than in statements of their own (in a block, a loop, a helper function or under a `cfg`). To link only the components the app imports, register each in a statement of its own (`registry.register::<Button>();`)",
+                "the UI set \"app/whole\" links all 3 of its components whenever the app imports it, 2 of them not imported: its `#[native_module]` function is kept whole. To link only the components the app imports, register them in statements of their own through the registry's methods (`registry.register::<Button>();`), in a function with no early `return`, no items but `use`s and no macros but the standard library's and `log`'s",
+            ]
+        );
+        for imports in [
+            uses(&[
+                (
+                    "app/whole",
+                    Some(&["Accordion", "AccordionItem", "AccordionPanel"]),
+                ),
+                ("app/split", Some(&["AccordionItem"])),
+            ]),
+            uses(&[("app/whole", None), ("app/split", None)]),
+            uses(&[("nsh", Some(&["View"]))]),
+        ] {
+            built.native_use = Some(imports);
+            assert!(plan(&built).is_empty());
+        }
+    }
+
     /// The parts the entry imports are in the main module; those only a
     /// chunk loaded with `import()` imports load with it, as side modules.
     #[test]
@@ -2814,7 +3004,7 @@ mod tests {
         let plan = GatePlan::with_sets(&built, &sets);
         assert_eq!(ui_gates(&plan.main).len(), 6);
         assert_eq!(
-            plan.unmatched_warnings().collect::<Vec<_>>(),
+            plan.warnings().collect::<Vec<_>>(),
             [
                 "no part of the UI set \"app/ui\" exports `Buton`, `LegacyDialog`, which the app reads off a namespace import or re-exports, so the app keeps every part of the set"
             ]
