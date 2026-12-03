@@ -122,6 +122,10 @@ The app holds as many rows as it likes: `rowCount` is the table's length and `da
 empty until it arrives. The demo in the gallery (`DataTableDemo.tsx`) serves a million stocks of sixty columns in pages
 of 120 rows, formatting only the rows a new page brings.
 
+A range copy reads the supplied rows directly in display column order and writes empty fields for unloaded values.
+A rectangle uses the same 100,000-row limit as a column copy. It copies every selected column in each of the
+first 100,000 rows of the range.
+
 ## Live data
 
 Rises and falls take their colors natively: a column's `positiveClass` / `negativeClass` apply to the cells whose

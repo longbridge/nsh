@@ -141,7 +141,8 @@ Measure the supported CLI package with `node crates/nsh-platform-web/web/browser
 JavaScript and bytecode file, including all optional chunks. `--requests=FILE` accepts a JSON array of URLs
 observed during a cold navigation and separates initial code from optional code. Fonts, media and HTTP headers
 are excluded and must be accounted for separately when discussing total page transfer. The website CI guards
-Gallery's total compressed code at 4,000,000 Brotli bytes; this is a regression ceiling, not the original
+Gallery's total compressed code at 5,000,000 Brotli bytes (4,842,043 on 2026-12-03, of which a cold load of its
+first screen requests 1,571,121); this is a regression ceiling, not the original
 1,000,000-byte product goal.
 
 `browser-check.py` also gives a view a `tooltip` by a function, as a development bundle gives an app's component, and
@@ -862,7 +863,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and

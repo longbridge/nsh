@@ -12,7 +12,7 @@ Build web apps with Native Shell using the same components, styles and applicati
 
 `nsh package --target web` publishes the app as a static site for any web server or CDN ([Publish an app](#publish-an-app)), and `nsh run --target web` runs it in the browser while you edit it ([Develop in the browser](#develop-in-the-browser)). Every live demo on this site uses this web backend.
 
-Published TSX apps use the browser JavaScript engine. Packaging links each app its own runtime, holding only the `nsh/base` components and standard modules the app imports: an app built from the core components downloads about 1.1 MB. Syntax highlighting data loads when code is first highlighted.
+Published TSX apps use the browser JavaScript engine. Packaging links each app its own runtime, holding only the `nsh/base` components and standard modules the app imports: an app built from the core components downloads about 1.2 MB of code with Brotli. Syntax highlighting data loads when code is first highlighted.
 
 ## What runs where
 
@@ -148,7 +148,7 @@ page and files named after their content.
 |---|---|
 | `index.html` | The app's page: its name as the title, the icons, the colors of its `appearance`, a loading indicator, and a message when the app cannot load or start |
 | `manifest.webmanifest` | The name, id, icons and colors browsers install the app with |
-| `nsh.<digest>.js` | The DOM runtime, minified (79 KB, 22.5 KB with brotli) |
+| `nsh.<digest>.js` | The DOM runtime, minified (226 KB, 62 KB with brotli) |
 | `nsh.<digest>.wasm` | The Rust engine, layout and components, plus a Rust app’s own crate. TSX runs in browser JavaScript; packaging links it with only the components and standard modules the app's first screen imports. |
 | `nsh-<name>.<digest>.wasm` | Components, standard modules and shaders the app uses beyond its first screen: downloaded in the background after it shows |
 | `<file>.br`, `<file>.gz` | Each file compressed ahead of time, for hosts that send precompressed files |
@@ -208,8 +208,8 @@ gets the whole runtime, its crates included, in its `nsh.<digest>.wasm`. Measure
 
 | App | Uses | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
-| `examples/counter` | The core components | 3.96 MB | 1.32 MB | 0.97 MB |
-| `examples/gallery` | Every component, `zlib` and shaders | 4.13 MB | 1.36 MB | 1.01 MB |
+| `examples/counter` | The core components | 4.45 MB | 1.53 MB | 1.13 MB |
+| `examples/gallery` | Every component, `zlib` and shaders | 6.03 MB | 1.93 MB | 1.41 MB |
 
 #### One runtime for several apps
 
@@ -330,7 +330,7 @@ The output directory holds:
 
 | File | What it is |
 |---|---|
-| `gallery/nsh.<digest>.wasm` | The gallery's runtime, linked for it by `nsh package` (it uses every component and `zlib`: about 11.8 MB, 3.6 MB gzipped) |
+| `gallery/nsh.<digest>.wasm` | The gallery's runtime, linked for it by `nsh package` with what its first screen uses (about 6.0 MB, 1.9 MB gzipped); the components of its other screens, `zlib` and shaders are side modules beside it |
 | `gallery/nsh-syntaxes.<digest>.bin` | The syntaxes the runtime highlights code with, fetched the first time a demo shows code in a language |
 | `nsh-playground.wasm` | The same plus NSH's TSX compiler, for the [playground](#the-playground) (about 8 MB, 2.4 MB gzipped) |
 | `gallery/nsh.<digest>.js` | The DOM runtime (minified): loads the wasm, applies batches, turns input into events |

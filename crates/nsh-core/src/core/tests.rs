@@ -7525,6 +7525,88 @@ fn a_layout_animation_on_the_root_still_animates_every_frame() {
 }
 
 #[test]
+fn a_scoped_layout_animation_closes_before_the_batch_ends() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring {
+            damping_ratio: 0.85,
+        },
+        280.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(24.0))]),
+            Op::Command {
+                id: 2,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let batch1 = c.commit().unwrap();
+    // Simulate a second commit in the same engine mount turn (e.g. recycled
+    // list cells placed after a Tabs indicator's follow_transition commit).
+    apply(
+        &mut c,
+        vec![style_op(4, &[("height", StyleValue::Number(36.0))])],
+    );
+    let batch2 = c.commit().unwrap();
+    let mut current = None;
+    let mut frames = Vec::new();
+    for item in batch1.items.iter().chain(&batch2.items) {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::Frame { id, .. } => frames.push((*id, current)),
+            _ => {}
+        }
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|&(id, anim)| id == 2 && anim == Some(spring)),
+        "scoped node animates in commit 1: {frames:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == 4)
+            .map(|&(_, anim)| anim),
+        Some(None),
+        "commit 2 frames must not inherit commit 1's scoped layout animation: {frames:?}"
+    );
+}
+
+#[test]
 fn view_props_and_gestures_reach_the_platform() {
     let mut c = core();
     apply(
@@ -18502,7 +18584,7 @@ mod components {
 
     thread_local! {
         /// What [`Labels`] was told of each child it placed, in order.
-        static TOLD: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TOLD: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Wraps each text child in a text of its own (its label) and places
@@ -18515,7 +18597,7 @@ mod components {
     #[component]
     fn Labels(props: LabelsProps) -> impl IntoElement {
         view().children_each(props.children, |child, _| {
-            TOLD.with(|t| t.borrow_mut().push(child.is_text()));
+            TOLD.with(|t| t.borrow_mut().push((child.is_text(), child.__is_string())));
             if child.is_text() {
                 crate::element::text("").child(child).into_element()
             } else {
@@ -18588,8 +18670,12 @@ mod components {
             ],
         );
         let batch = c.commit().unwrap();
-        // The string and the `Text` are text; the view is not.
-        assert_eq!(TOLD.with(|t| t.take()), [true, true, false]);
+        // The string and the `Text` are text (only the string a string);
+        // the view is not.
+        assert_eq!(
+            TOLD.with(|t| t.take()),
+            [(true, true), (true, false), (false, false)]
+        );
         // The view is placed as it is, in the component's view.
         let parent_of = |batch: &MountBatch, id: NodeId| {
             batch.items.iter().find_map(|i| match i {
@@ -18624,8 +18710,105 @@ mod components {
             ],
         );
         let batch = c.commit().unwrap();
-        assert_eq!(TOLD.with(|t| t.take()), [false, true]);
+        assert_eq!(TOLD.with(|t| t.take()), [(false, false), (true, true)]);
         assert_eq!(parent_of(&batch, 12), Some(2));
+    }
+
+    /// Places the app's children as they are, in its view.
+    #[derive(Clone, PartialEq, Props)]
+    struct PlainProps {
+        children: Children,
+    }
+
+    #[component]
+    fn Plain(props: PlainProps) -> impl IntoElement {
+        view().child(props.children)
+    }
+
+    #[test]
+    fn a_string_in_a_view_is_warned_about_once_per_place() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<Plain>();
+        c.set_components(registry);
+        // `<Plain>Apply</Plain>`, an empty string beside it, and a string
+        // in a plain view.
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Component(std::any::type_name::<Plain>().into()),
+                },
+                Op::CreateText {
+                    id: 4,
+                    text: String::new(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        // An empty string is a placeholder: nothing to say.
+        assert!(c.text_outside_warned.is_empty());
+        apply(
+            &mut c,
+            vec![
+                Op::CreateText {
+                    id: 6,
+                    text: "Apply".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 6,
+                    before: None,
+                },
+                Op::CreateText {
+                    id: 8,
+                    text: "Cancel".into(),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 8,
+                    before: None,
+                },
+                Op::Create {
+                    id: 10,
+                    tag: Tag::View,
+                },
+                Op::CreateText {
+                    id: 12,
+                    text: "Loose".into(),
+                },
+                Op::Insert {
+                    parent: 10,
+                    child: 12,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+            ],
+        );
+        c.commit().unwrap();
+        // Once for the component (named), once for the view.
+        let mut warned: Vec<_> = c.text_outside_warned.iter().map(|s| &**s).collect();
+        warned.sort();
+        assert_eq!(warned, ["Plain", "view 10"]);
     }
 
     /// Ticks every 20ms from `start` until 3, then reports it; shows
@@ -19277,6 +19460,154 @@ mod components {
         let mut shown = texts(&c.commit().unwrap());
         shown.sort();
         assert_eq!(shown, ["accent 0 clicks 1", "accent 1 clicks 1"]);
+    }
+
+    thread_local! {
+        /// What [`OrphanSwatch`]'s bindings found once its provider was
+        /// gone.
+        static ORPHAN_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// [`AccentSwatch`], noting a run that finds the accent above it gone
+    /// (where [`AccentSwatch`] would panic reading it).
+    #[component]
+    fn OrphanSwatch(_props: FormProps) -> impl IntoElement {
+        let accent = use_context::<Signal<Accent>>();
+        let clicks = global::<Clicks>();
+        view()
+            .on_press(move |_: &()| clicks.update(|c| c.0 += 1))
+            .child(text(move || {
+                let clicks = clicks.with(|c| c.0);
+                let accent = match accent.map(|a| a.try_get().map(|a| a.0)) {
+                    Some(Some(accent)) => accent,
+                    Some(None) => {
+                        ORPHAN_READS.with(|r| r.borrow_mut().push(format!("clicks {clicks}")));
+                        return "gone".to_string();
+                    }
+                    None => 0,
+                };
+                format!("accent {accent} clicks {clicks}")
+            }))
+    }
+
+    /// Places its children (a base component another one's view is made
+    /// of).
+    #[component]
+    fn ChildrenPlacer(props: WithChildren) -> impl IntoElement {
+        view().child(props.children)
+    }
+
+    /// [`Theming`] whose view's root is another component, which places
+    /// the children. As it goes, after its accent (made after), it writes
+    /// a global (as a registration undone in a cleanup does).
+    #[component]
+    fn RootedTheming(props: WithChildren) -> impl IntoElement {
+        let clicks = global::<Clicks>();
+        crate::element::effect(move || {
+            crate::element::cleanup(move || clicks.update(|c| c.0 += 10));
+        });
+        let accent = signal(Accent(0));
+        provide_context(accent);
+        children_placer().child(props.children)
+    }
+
+    /// The JS nodes of a subtree are released one by one in no set order
+    /// (on the web, as the browser's garbage collector finalizes them):
+    /// a provider's may go before those of the components JS placed in
+    /// it. Those go with it then, before what it made: none of their
+    /// bindings runs again and reads its state, which is gone.
+    #[test]
+    fn components_js_placed_in_a_released_one_go_with_it() {
+        released_provider_first::<Theming>();
+    }
+
+    /// [`components_js_placed_in_a_released_one_go_with_it`] where the
+    /// component placing them is the one the provider's view is made of.
+    #[test]
+    fn components_js_placed_in_a_released_ones_root_go_with_it() {
+        released_provider_first::<RootedTheming>();
+    }
+
+    /// Clicks a released provider adds as it goes ([`RootedTheming`]).
+    fn added_as_it_goes<P: 'static>() -> u32 {
+        if std::any::TypeId::of::<P>() == std::any::TypeId::of::<RootedTheming>() {
+            10
+        } else {
+            0
+        }
+    }
+
+    fn released_provider_first<P: Component>() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<P>().register::<OrphanSwatch>();
+        c.set_components(registry);
+        ORPHAN_READS.with(|r| r.borrow_mut().clear());
+        // <Provider><view><Swatch/></view></Provider> and a second Swatch
+        // outside it.
+        let host = |id, name: &str| {
+            vec![
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: Prop::Component(name.into()),
+                },
+            ]
+        };
+        let mut ops = host(2, std::any::type_name::<P>());
+        ops.push(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        });
+        ops.extend(host(6, std::any::type_name::<OrphanSwatch>()));
+        ops.extend(host(8, std::any::type_name::<OrphanSwatch>()));
+        for (parent, child) in [(4, 6), (2, 4), (ROOT_ID, 2), (ROOT_ID, 8)] {
+            ops.push(Op::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let mut shown = texts(&c.commit().unwrap());
+        shown.sort();
+        assert_eq!(shown, ["accent 0 clicks 0", "accent 0 clicks 0"]);
+
+        // JS takes the provider out; its node is released before those
+        // inside it.
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Release { id: 2 },
+            ],
+        );
+        c.commit().unwrap();
+
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
+
+        // A global the swatches read changes: only the one still shown
+        // runs.
+        let added = added_as_it_goes::<P>();
+        assert!(c.component_event(8, EventKind::Press, &EventPayload::None));
+        assert_eq!(
+            texts(&c.commit().unwrap()),
+            [format!("accent 0 clicks {}", added + 1)]
+        );
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
+
+        // The rest of the subtree is released later.
+        apply(&mut c, vec![Op::Release { id: 4 }, Op::Release { id: 6 }]);
+        c.commit().unwrap();
+        assert!(c.component_event(8, EventKind::Press, &EventPayload::None));
+        assert_eq!(
+            texts(&c.commit().unwrap()),
+            [format!("accent 0 clicks {}", added + 2)]
+        );
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
     }
 
     /// A sheet that follows drags natively and springs back when let go.
@@ -39839,6 +40170,33 @@ fn the_keyboard_focus_shows_no_tooltip_on_macos_and_ios() {
             "{os:?}: the keyboard's focus showed it"
         );
     }
+}
+
+/// A terminal on a Mac is keyboard first and draws its own tooltips: Tab
+/// onto a trigger shows its tooltip there, as on the other terminals.
+#[test]
+fn the_keyboard_focus_shows_a_tooltip_in_a_terminal_on_macos() {
+    use StyleValue::Number;
+
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        idiom: crate::platform::Idiom::Terminal,
+        ..crate::element::Environment::default()
+    });
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 8, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    give_tooltip(&mut c, 2, 4, "Saves it");
+    c.commit();
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(8, FOCUSED);
+    c.commit();
+    c.set_states(2, FOCUSED);
+    c.set_states(8, 0);
+    c.commit();
+    assert!(focus_visible(&c, 2));
+    assert!(tooltip_shown(&c, 2), "the keyboard's focus showed none");
 }
 
 /// Gives element `id` a `tooltip` that is hint overlay `overlay` itself (as

@@ -278,6 +278,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(caret(rv.clone()))
     // The touch selection's handles take touches of their own.
     .child(super::touch::handles(rv.clone()))
+    .child(super::touch::caret_handles(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
 }
@@ -499,7 +500,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     let window_rv = rv.clone();
     let window = computed(move || {
         window_rv.doc_rev.get();
-        window_rv.layout_rev.get();
+        window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
         let tree = window_rv.tree.borrow();
         let items = tree
@@ -1124,6 +1125,7 @@ fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
     rv.decorations
         .borrow()
         .iter()
+        .flat_map(|set| set.find(Some(pos), Some(pos)))
         .filter(|d| d.from == pos && d.to == end)
         .filter_map(|d| match &d.kind {
             DecorationKind::Node { attrs } => class_of(attrs),
@@ -2334,8 +2336,11 @@ impl Rv {
         if geo.frames.get(&id) == Some(&(parent, frame)) {
             return;
         }
-        geo.frames.insert(id, (parent, frame));
+        let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
+        if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
+            self.doc_frames_rev.update(|r| *r += 1);
+        }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
     }
