@@ -149,4 +149,62 @@ fn typed_selection_handle_styles_merge_in_order_the_later_winning() {
         .collect();
     assert!(sizes.contains(&(23.0, 17.0)), "the start's knob: {sizes:?}");
     assert!(sizes.contains(&(17.0, 17.0)), "the end's knob: {sizes:?}");
+    // The stems take the knobs' paint, not their size: each is still the
+    // line's height.
+    let plain = {
+        let mut app = phone(paragraphs(&[LINE]));
+        let at = char_point(&app, LINE, 7);
+        app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+        stems(&app)
+    };
+    let stems = stems(&app);
+    assert_eq!(stems.len(), 2, "{stems:?}");
+    assert_eq!(
+        stems.iter().map(|b| b.size).collect::<Vec<_>>(),
+        plain.iter().map(|b| b.size).collect::<Vec<_>>()
+    );
+}
+
+/// The stems of the selection handles on screen (their clipping boxes, 2
+/// points wide), from left to right.
+fn stems(app: &Headless) -> Vec<Bounds<Points>> {
+    let mut stems: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.clips && n.bounds.size.width == px(2.0))
+        .map(|n| n.bounds)
+        .collect();
+    stems.sort_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0));
+    stems
+}
+
+#[test]
+fn a_selection_handle_on_ios_has_a_stem_along_the_end_s_line() {
+    let mut app = phone(paragraphs(&[LINE]));
+    assert!(stems(&app).is_empty());
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    let stems = stems(&app);
+    assert_eq!(stems.len(), 2, "a stem at each end: {stems:?}");
+    let (start, end) = (stems[0], stems[1]);
+    // Both along the one line, the line's height, the start's before the
+    // word and the end's after it.
+    assert_eq!(start.origin.y, end.origin.y);
+    assert_eq!(start.size.height, end.size.height);
+    assert!(start.size.height > px(10.0), "{start:?}");
+    assert!(
+        start.origin.x < at.x && at.x < end.origin.x,
+        "{stems:?} {at:?}"
+    );
+}
+
+#[test]
+fn a_selection_handle_on_android_is_a_knob_alone() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    assert_eq!(stems(&app), []);
 }
