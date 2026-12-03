@@ -495,7 +495,14 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         return;
     };
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    if drawing.ops.is_empty() || w <= 0.0 || h <= 0.0 {
+    if drawing.ops.is_empty() {
+        // Cleared: what it drew last (a surface and its tiles, on the GPU
+        // too) would otherwise stay until the view goes.
+        canvas.raster.borrow_mut().take();
+        canvas.panned.borrow_mut().take();
+        return;
+    }
+    if w <= 0.0 || h <= 0.0 {
         return;
     }
     let scale = scale.max(1.0);
