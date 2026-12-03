@@ -2127,12 +2127,14 @@ class Player {
    * first: a side module, or an export of a module published whole.
    */
   async loadData(name) {
-    // A part of nsh/base a Rust app made a component of by name, or the
-    // shaders of a Rust app (`feature:shader`): its side module, or its
-    // gate in a module published whole; then the engine makes or draws
-    // what waited for it. Nothing comes back on failure: the component or
-    // shader keeps showing nothing, and the next one asks again.
-    const lazy = /^(part|feature):(.+)$/.exec(name);
+    // A part of nsh/base a Rust app made a component of by name, a part of
+    // one of the app's UI sets (`ui_set:<set>__<part>`) its Rust code made
+    // one of by name, or the shaders of a Rust app (`feature:shader`): its
+    // side module, or its gate in a module published whole; then the
+    // engine makes or draws what waited for it. Nothing comes back on
+    // failure: the component or shader keeps showing nothing, and the next
+    // one asks again.
+    const lazy = /^(part|feature|ui_set):(.+)$/.exec(name);
     if (lazy) {
       const gate = `nsh_${lazy[1]}_${lazy[2]}`;
       const after = () => this.call((w) => this.withStrings([gate], (p, l) => w.nsh_after_gate(p, l)));

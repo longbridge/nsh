@@ -118,6 +118,12 @@ pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream
 /// it next to [`ENTRY`]); keep in sync with `rust_app.rs`.
 const PARTS: &str = "__nsh_native_module_parts";
 
+/// The prefix of the function of each part (`__nsh_native_module_part_button`)
+/// and the function of the base part, at the crate's root; keep in sync
+/// with `rust_app.rs`.
+const PART_FN: &str = "__nsh_native_module_part_";
+const BASE_FN: &str = "__nsh_native_module_base";
+
 /// The methods of `Registry` a part of its own registers: each call of one
 /// in the function's chains is a part on the web.
 const PART_METHODS: &[&str] = &["register", "module", "class"];
@@ -133,41 +139,53 @@ const PART_METHODS: &[&str] = &["register", "module", "class"];
 /// [`PUBLIC`]'s set.
 fn parts(item: &ItemFn, ui: &TokenStream2) -> TokenStream2 {
     let entry = syn::Ident::new(PARTS, Span::call_site());
-    let (base, split) = match split(item) {
-        Some(Split { param, base, parts }) => {
-            let base = quote! {
-                #[allow(unused_variables)]
-                fn base(#param: &mut #ui::Registry) { #(#param #base;)* }
-            };
-            let parts: Vec<_> = parts
-                .into_iter()
-                .map(|(name, call)| (name, param.clone(), call))
-                .collect();
-            (base, parts)
-        }
-        None => {
-            let ident = &item.sig.ident;
-            (
-                quote!(fn base(registry: &mut #ui::Registry) { #ident(registry) }),
-                Vec::new(),
-            )
-        }
+    let Some(Split { param, base, parts }) = split(item) else {
+        let ident = &item.sig.ident;
+        return quote! {
+            /// The set in parts, for an app's web runtime (`#[native_module]`):
+            /// one, the set whole.
+            #[doc(hidden)]
+            pub fn #entry() -> &'static [#ui::__private::NativeModulePart] {
+                fn base(registry: &mut #ui::Registry) {
+                    #ident(registry)
+                }
+                const PARTS: &[#ui::__private::NativeModulePart] = &[("", base)];
+                PARTS
+            }
+        };
     };
-    let names = split.iter().map(|(name, ..)| name);
-    let fns: Vec<syn::Ident> = (0..split.len())
-        .map(|i| format_ident!("part_{i}"))
-        .collect();
-    let bodies = split
+    let base_fn = syn::Ident::new(BASE_FN, Span::call_site());
+    let names: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
+    let fns: Vec<syn::Ident> = names
         .iter()
-        .zip(&fns)
-        .map(|((_, param, call), f)| quote!(fn #f(#param: &mut #ui::Registry) { #param #call; }));
+        .map(|name| format_ident!("{PART_FN}{name}"))
+        .collect();
+    let calls = parts.iter().map(|(_, call)| call);
+    // Each part a function of its own, next to the function it comes from
+    // (the crate's root): the gate of the part in an app's web runtime
+    // names it, and what the runtime does not name is not linked.
     quote! {
+        /// What every app that imports the set registers on the web
+        /// (`#[native_module]`).
+        #[doc(hidden)]
+        #[allow(unused_variables)]
+        pub fn #base_fn(#param: &mut #ui::Registry) {
+            #(#param #base;)*
+        }
+
+        #(
+            /// A part of the set on the web (`#[native_module]`).
+            #[doc(hidden)]
+            pub fn #fns(#param: &mut #ui::Registry) {
+                #param #calls;
+            }
+        )*
+
         /// The set in parts, for an app's web runtime (`#[native_module]`).
         #[doc(hidden)]
         pub fn #entry() -> &'static [#ui::__private::NativeModulePart] {
-            #base
-            #(#bodies)*
-            const PARTS: &[#ui::__private::NativeModulePart] = &[("", base), #((#names, #fns)),*];
+            const PARTS: &[#ui::__private::NativeModulePart] =
+                &[("", #base_fn), #((#names, #fns)),*];
             PARTS
         }
     }

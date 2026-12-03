@@ -102,6 +102,13 @@ thread_local! {
     /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`]),
     /// served after `nsh/base`'s parts.
     static APP_SETS: RefCell<Vec<nsh_core::element::Registry>> = const { RefCell::new(Vec::new()) };
+    /// The parts of the app's own UI sets their gates added
+    /// ([`add_ui_set_part`], [`ui_set_part!`]): specifier, part.
+    static APP_PARTS: RefCell<Vec<(&'static str, fn(&mut Registry))>> = const { RefCell::new(Vec::new()) };
+    /// The components of the parts of the app's UI sets, with the gate of
+    /// each part without its prefix ([`add_part_components`]): what
+    /// [`request_part`] loads when Rust code makes one by name.
+    static PART_COMPONENTS: RefCell<Vec<(&'static str, &'static str)>> = const { RefCell::new(Vec::new()) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -131,6 +138,56 @@ pub fn add_ui_set(set: Registry) {
     });
 }
 
+/// Adds part `part` of the app's UI set `specifier` to the apps started
+/// from now on ([`ui_set_part!`]'s gate calls it): the parts of one set
+/// make one set ([`ui_sets`]). A part added again adds nothing.
+pub fn add_ui_set_part(specifier: &'static str, part: fn(&mut Registry)) {
+    APP_PARTS.with(|p| {
+        let mut parts = p.borrow_mut();
+        if !parts
+            .iter()
+            .any(|(s, q)| *s == specifier && std::ptr::fn_addr_eq(*q, part))
+        {
+            parts.push((specifier, part));
+        }
+    });
+}
+
+/// Says which gate (without its prefix `nsh_ui_set_`) registers each of
+/// `components` (by the names they export), the components of the parts
+/// of an app's UI set, for those Rust code makes by name
+/// ([`ui_set_part!`]'s gate of the set's base part calls it).
+pub fn add_part_components(components: &'static [(&'static str, &'static str)]) {
+    PART_COMPONENTS.with(|c| {
+        let mut known = c.borrow_mut();
+        for entry in components {
+            if !known.contains(entry) {
+                known.push(*entry);
+            }
+        }
+    });
+}
+
+/// The app's UI sets their parts make ([`add_ui_set_part`]): one per
+/// specifier, its parts in the order their gates ran.
+fn part_sets() -> Vec<Registry> {
+    APP_PARTS.with(|p| {
+        let parts = p.borrow();
+        let mut sets: Vec<Registry> = Vec::new();
+        for (specifier, part) in parts.iter() {
+            let at = match sets.iter().position(|s| s.specifier() == Some(*specifier)) {
+                Some(at) => at,
+                None => {
+                    sets.push(Registry::ui_set(specifier));
+                    sets.len() - 1
+                }
+            };
+            part(&mut sets[at]);
+        }
+        sets
+    })
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
 /// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
 /// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
@@ -146,6 +203,7 @@ fn ui_sets() -> Vec<Registry> {
             #[cfg(not(feature = "rust-parts"))]
             let mut sets = vec![base_set()];
             APP_SETS.with(|a| sets.extend(a.borrow().iter().cloned()));
+            sets.extend(part_sets());
             sets
         })
 }
@@ -168,14 +226,31 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     sets
 }
 
-/// Asks the page for the part of `nsh/base` that registers component
-/// `name`, made by name and not registered yet: it loads the part's side
-/// module and runs its gate, then [`nsh_after_gate`].
-#[cfg(feature = "rust-parts")]
+/// Asks the page for the part that registers component `name`, made by
+/// name and not registered yet: of `nsh/base` in a Rust app's runtime
+/// (feature `rust-parts`), else of the app's UI sets
+/// ([`add_part_components`]). The page loads the part's side module and
+/// runs its gate, then [`nsh_after_gate`].
 fn request_part(name: &str) {
-    match nsh_base::part_of_component(name) {
-        Some(part) => ffi::load_data(&format!("part:{part}")),
-        None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
+    #[cfg(feature = "rust-parts")]
+    if let Some(part) = nsh_base::part_of_component(name) {
+        ffi::load_data(&format!("part:{part}"));
+        return;
+    }
+    let gates: Vec<&str> = PART_COMPONENTS.with(|c| {
+        c.borrow()
+            .iter()
+            .filter(|(component, _)| *component == name)
+            .map(|(_, gate)| *gate)
+            .collect()
+    });
+    if gates.is_empty() {
+        log::warn!(
+            "`{name}` is made by name, and no part of nsh/base or of the app's UI sets registers it"
+        );
+    }
+    for gate in gates {
+        ffi::load_data(&format!("ui_set:{gate}"));
     }
 }
 
@@ -343,6 +418,33 @@ macro_rules! ui_set {
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
             $crate::add_ui_set($set);
+        }
+    };
+}
+
+/// Exports `$export`, the gate of one part of the app's UI set
+/// `$specifier` (`$part`, the part's function, which `#[native_module]`
+/// makes at the crate's root): as [`ui_set!`], one gate per part, so a
+/// runtime linked for the app keeps only those it imports, and splits off
+/// the others as side modules that load when Rust code first makes one of
+/// their components by name. The gate of the set's base part, named as
+/// [`ui_set!`]'s, also says which gate registers each component of the
+/// other parts (`$components`: name, gate without `nsh_ui_set_`).
+#[macro_export]
+macro_rules! ui_set_part {
+    ($export:ident, $specifier:literal, $part:path) => {
+        /// Adds this part of a UI set of the app to the apps started from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $crate::add_ui_set_part($specifier, $part);
+        }
+    };
+    ($export:ident, $specifier:literal, $part:path, $components:expr) => {
+        /// Adds this part of a UI set of the app to the apps started from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $crate::add_ui_set_part($specifier, $part);
+            $crate::add_part_components($components);
         }
     };
 }
@@ -724,8 +826,8 @@ fn init() {
         }));
         // What this module leaves out (the syntaxes) comes from the page.
         nsh_core::runtime_data::set_loader(ffi::load_data);
-        // The parts of `nsh/base` a Rust app makes components of by name.
-        #[cfg(feature = "rust-parts")]
+        // The parts of `nsh/base` a Rust app makes components of by name,
+        // and those of the app's UI sets.
         nsh_core::set_part_requester(request_part);
     });
 }
@@ -2365,8 +2467,8 @@ mod typed_key_tests {
     #[test]
     fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
         let any = Keystroke::parse_with("a", false).unwrap();
-        let table = Keymap::new(vec![])
-            .with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        let table =
+            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
         // Shift's capital and another layout's letters, in their case.
         assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
         assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);
