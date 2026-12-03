@@ -4,6 +4,31 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
+x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
+size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view
+changes its column's height in nearly every scrolled frame that makes a text, which it measures for real then (an
+estimate stood for it while it was culled): with 1,600 rows such a frame laid out about 1,450 rows again, all but a
+handful differing from their cached layouts in their parent's height alone. The key now leaves out the sides of the
+parent's size a node's style reads nothing against (`reads_parent`); the node is still laid out with all of it.
+`cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`, 320 × 480, three
+alternating runs of the two test binaries pinned to one core), µs a scrolled frame (20 points, 200 frames):
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a scroll view | 624.5–639.4 → 391.6–394.5 | 8,907.5–10,068.3 → 6,446.4–6,782.2 | 59,232.8–61,548.8 → 40,818.1–43,620.1 |
+| In a scroll view, a hint overlay in each row | 658.7–698.3 → 425.1–440.9 | 13,161.8–13,962.8 → 9,055.9–9,436.8 | 81,557.5–84,151.3 → 56,561.5–57,759.8 |
+
+First mounts and their mount items are unchanged (50,000 rows in a scroll view: 584.8–626.7 ms before, 571.5–602.5
+ms after, 520 items), as are `bench_large_document` (1.9 MB, culling on: 1,496.4–1,515.4 → 1,498.1–1,504.7 ms;
+off: 1,312.9–1,357.3 → 1,310.9–1,328.2 ms; the same items), `bench_row_relayout` (1.41–1.72 → 1.45–1.62 µs a
+commit) and the counter (`nsh test examples/counter/App.tsx --trace`, debug, three alternating runs: 56 ops, 50
+mount items and 15 nodes, the commit 567–711 µs before and 582–685 µs after). What a scrolled frame still costs in proportion to the rows is the column's own pass over them and the
+frames of the culled ones (`cull_frames_in`). `rows_keep_their_layouts_as_their_column_grows` keeps the layouts
+computed as a row grows from growing with the rows (105 for 100 rows and 405 for 400 before), and
+`layouts_follow_the_parent_sizes_their_percentages_read` keeps percentage heights, minimums, maximums and padding
+following the parent's size.
+
 A long RichEditor document's window (`rich_editor/view/render.rs`, `doc_blocks`, 2026-12-02, Apple Silicon,
 against `96838c858`): past 300 top-level blocks the view mounts the blocks near the viewport, a window computed from
 every top-level block's last frame. It was computed again on every `layout_rev`, which every frame and text line of

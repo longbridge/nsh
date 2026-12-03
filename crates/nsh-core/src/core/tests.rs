@@ -46070,6 +46070,105 @@ fn a_relayout_boundary_that_overflows_more_lays_its_parent_out_again() {
     assert_eq!(content, Some(500.0));
 }
 
+/// A view in `parent` styled `props`.
+fn styled_view(id: NodeId, parent: NodeId, props: &[(&str, StyleValue<'_>)]) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(id, props),
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// Layouts are cached without the sides of their parent's size they do not
+/// read (`layout_tree::reads_parent`), and follow those they do: a box at
+/// most, and one at least, half the height of its block parent as only that
+/// height changes (a block gives its children no height of their own), and
+/// a box padded by a tenth of its parent's width, at a width of its own, as
+/// only that width does.
+#[test]
+fn layouts_follow_the_parent_sizes_their_percentages_read() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let block = |height: f32| style_op(2, &[("display", Str("block")), ("height", Number(height))]);
+    let column = |width: f32| {
+        style_op(
+            6,
+            &[("width", Number(width)), ("alignItems", Str("flex-start"))],
+        )
+    };
+    let mut ops = styled_view(2, ROOT_ID, &[]);
+    ops.push(block(100.0));
+    ops.extend(styled_view(3, 2, &[("maxHeight", Str("50%"))]));
+    ops.extend(styled_view(4, 3, &[("height", Number(150.0))]));
+    ops.extend(styled_view(5, 2, &[("minHeight", Str("50%"))]));
+    ops.extend(styled_view(6, ROOT_ID, &[]));
+    ops.push(column(300.0));
+    ops.extend(styled_view(
+        7,
+        6,
+        &[
+            ("width", Number(100.0)),
+            ("height", Number(20.0)),
+            ("paddingLeft", Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(8, 7, &[("height", Number(10.0))]));
+    apply(&mut c, ops);
+    c.commit();
+    let frame = |c: &Core<FakeEngine>, id: NodeId| c.nodes[c.key(id).unwrap() as usize].frame;
+    assert_eq!(frame(&c, 3).size.height, px(50.0));
+    assert_eq!(frame(&c, 5).size.height, px(50.0));
+    assert_eq!(frame(&c, 8).origin.x, px(30.0));
+    apply(&mut c, vec![block(200.0), column(400.0)]);
+    c.commit();
+    assert_eq!(frame(&c, 3).size.height, px(100.0));
+    assert_eq!(frame(&c, 5).size.height, px(100.0));
+    assert_eq!(frame(&c, 8).origin.x, px(40.0));
+}
+
+/// A column whose height changes as a row in it grows (a text a scroll view
+/// makes, measured for real) lays that row out again, not the others: their
+/// layouts are cached without their parent's height, which they do not
+/// read. Four times the rows, the same work.
+#[test]
+fn rows_keep_their_layouts_as_their_column_grows() {
+    let work = |rows: u32| {
+        let mut c = core();
+        let mut ops = styled_view(2, ROOT_ID, &[]);
+        for i in 0..rows {
+            let (row, inner) = (10 + 2 * i, 11 + 2 * i);
+            ops.extend(styled_view(row, 2, &[]));
+            ops.extend(styled_view(
+                inner,
+                row,
+                &[("height", StyleValue::Number(20.0))],
+            ));
+        }
+        apply(&mut c, ops);
+        c.commit();
+        c.layout.computed = 0;
+        apply(
+            &mut c,
+            vec![style_op(11, &[("height", StyleValue::Number(30.0))])],
+        );
+        c.commit();
+        assert_eq!(
+            c.nodes[c.key(12).unwrap() as usize].frame.origin.y,
+            px(30.0)
+        );
+        c.layout.computed
+    };
+    let (few, many) = (work(100), work(400));
+    assert!(
+        many <= few + 4,
+        "{few} layouts computed for 100 rows, {many} for 400"
+    );
+}
+
 #[test]
 fn a_text_that_measures_as_before_lays_nothing_out_again() {
     let mut c = core();
