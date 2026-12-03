@@ -139,12 +139,14 @@ final class Images {
     private final HashMap<String, Download> downloads = new HashMap<>();
 
     private static final class Inflight {
+        final String key;
         final String uri;
         final int maxPx, blurPx;
         boolean cacheable;
         final List<Callback> waiters = new ArrayList<>();
 
-        Inflight(String uri, int maxPx, int blurPx, boolean cacheable) {
+        Inflight(String key, String uri, int maxPx, int blurPx, boolean cacheable) {
+            this.key = key;
             this.uri = uri;
             this.maxPx = maxPx;
             this.blurPx = blurPx;
@@ -153,7 +155,7 @@ final class Images {
     }
 
     private static final class Download {
-        final List<String> keys = new ArrayList<>();
+        final List<Inflight> requests = new ArrayList<>();
         final List<InfoCallback> infos = new ArrayList<>();
         Future<?> task;
     }
@@ -187,10 +189,10 @@ final class Images {
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(uri, maxPx, blurPx, cacheable);
+        Inflight request = new Inflight(key, uri, maxPx, blurPx, cacheable);
         request.waiters.add(callback);
         inflight.put(key, request);
-        fetch(uri, key, null);
+        fetch(uri, request, null);
         return null;
     }
 
@@ -199,11 +201,11 @@ final class Images {
         fetch(uri, null, callback);
     }
 
-    /** Gets the bytes of `uri` to decode `key` or answer `info`. */
-    private void fetch(String uri, String key, InfoCallback info) {
+    /** Gets the bytes of `uri` to decode `request` or answer `info`. */
+    private void fetch(String uri, Inflight request, InfoCallback info) {
         byte[] data = DATA.get(uri);
         if (data != null) {
-            serve(uri, data, key, info);
+            serve(uri, data, request, info);
             return;
         }
         Download download = downloads.get(uri);
@@ -224,7 +226,7 @@ final class Images {
                 main.post(() -> bytesReady(uri, started, result, message));
             });
         }
-        if (key != null) download.keys.add(key);
+        if (request != null) download.requests.add(request);
         if (info != null) download.infos.add(info);
     }
 
@@ -232,9 +234,9 @@ final class Images {
         if (downloads.get(uri) != download) return;
         downloads.remove(uri);
         if (bytes != null && !download.infos.isEmpty()) DATA.put(uri, bytes);
-        for (String key : download.keys) {
-            if (bytes != null) serve(uri, bytes, key, null);
-            else finish(key, null, error, false);
+        for (Inflight request : download.requests) {
+            if (bytes != null) serve(uri, bytes, request, null);
+            else finish(request, null, error);
         }
         for (InfoCallback info : download.infos) {
             if (bytes != null) serve(uri, bytes, null, info);
@@ -242,8 +244,8 @@ final class Images {
         }
     }
 
-    /** Decodes `bytes` for `key` (off the UI thread), or reads their size for `info`. */
-    private void serve(String uri, byte[] bytes, String key, InfoCallback info) {
+    /** Decodes `bytes` for `request` (off the UI thread), or reads their size for `info`. */
+    private void serve(String uri, byte[] bytes, Inflight request, InfoCallback info) {
         if (info != null) {
             if (maybeSvg(bytes)) {
                 // An SVG's size takes parsing it: measured on the image threads.
@@ -267,10 +269,8 @@ final class Images {
             infoOfBitmap(uri, bytes, info);
             return;
         }
-        Inflight request = inflight.get(key);
-        if (request == null) return;
+        if (request == null || inflight.get(request.key) != request) return;
         int maxPx = request.maxPx, blurPx = request.blurPx;
-        boolean cacheable = request.cacheable;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
@@ -284,7 +284,7 @@ final class Images {
             }
             Image result = image;
             String message = error;
-            main.post(() -> finish(key, result, message, cacheable));
+            main.post(() -> finish(request, result, message));
         });
     }
 
@@ -299,9 +299,8 @@ final class Images {
 
     /** Download progress for the views waiting for `download`'s decodes. */
     private void progress(Download download, long loaded, long total) {
-        for (String key : download.keys) {
-            Inflight request = inflight.get(key);
-            if (request == null) continue;
+        for (Inflight request : download.requests) {
+            if (inflight.get(request.key) != request) continue;
             for (Callback c : request.waiters) c.progress(loaded, total);
         }
     }
@@ -508,18 +507,19 @@ final class Images {
         inflight.remove(key);
         Download download = downloads.get(uri);
         if (download == null) return;
-        download.keys.remove(key);
-        if (download.keys.isEmpty() && download.infos.isEmpty()) {
+        download.requests.remove(request);
+        if (download.requests.isEmpty() && download.infos.isEmpty()) {
             download.task.cancel(true);
             downloads.remove(uri);
         }
     }
 
-    private void finish(String key, Image image, String error, boolean cacheable) {
-        Inflight request = inflight.remove(key);
-        boolean keep = request != null ? request.cacheable : cacheable;
-        if (keep && image != null && image.content instanceof Bitmap) CACHE.put(key, image);
-        if (request == null) return;
+    private void finish(Inflight request, Image image, String error) {
+        if (inflight.get(request.key) != request) return;
+        inflight.remove(request.key);
+        if (request.cacheable && image != null && image.content instanceof Bitmap) {
+            CACHE.put(request.key, image);
+        }
         // Shown now: the encoded bytes are not needed any more.
         if (image != null) DATA.remove(request.uri);
         for (int i = 0; i < request.waiters.size(); i++) {

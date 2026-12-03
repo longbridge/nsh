@@ -2645,6 +2645,8 @@ final class Mounter {
         cancelImage(image);
         image.setImage(null, 0);
         image.imageShown = false;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
@@ -2654,29 +2656,34 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image) {
-        if (image.requestedPx > 0 || image.placeholderPx > 0) return;
         Box.Frame f = Box.frame(image);
         int maxPx = Math.max(f.right - f.left, f.bottom - f.top);
         if (maxPx <= 0) return;
-        if (image.uri != null && !image.imageShown) {
+        if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
             Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
                 image.imageShown = true;
+                image.imageSettled = true;
+                image.placeholderSettled = true;
                 loaded(image, cached);
             } else if (wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
         // The placeholder, until the image shows.
-        if (image.placeholderUri != null && !image.imageShown) {
+        if (image.placeholderUri != null
+                && !image.imageShown
+                && !image.placeholderSettled
+                && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
             Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
+                image.placeholderSettled = true;
             }
         }
     }
@@ -2688,16 +2695,20 @@ final class Mounter {
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
         image.requestedPx = 0;
+        image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
             image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
+            image.placeholderSettled = true;
             loaded(image, result);
         } else {
             // The placeholder (if any) stays.
@@ -2708,6 +2719,7 @@ final class Mounter {
 
     private void placeholderDone(ImageBox image, Images.Image result) {
         image.placeholderPx = 0;
+        image.placeholderSettled = true;
         if (views.get(image.id) != image || image.imageShown || result == null) return;
         image.setImage(result, 0);
     }
