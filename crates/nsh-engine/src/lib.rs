@@ -4568,12 +4568,15 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.limit_paste(id, &mut payload);
             }
             // A secondary click goes down as a press does: the overlays it
-            // is outside of hear `onPressOutside` first, then the view its
-            // `onContextMenu`, so a context menu open on the view closes
-            // before the view asks for one again where the pointer is.
+            // is outside of hear `onPressOutside`. Then it is done: a click
+            // that closes an open menu opens no other one, as with the
+            // platforms' own menus.
             if let EventPayload::ContextMenu(menu) = &payload {
                 let pressed = state.core.context_menu_presses_outside(id, menu);
-                press_outside(script, &mut state.core, pressed);
+                if !pressed.is_empty() {
+                    press_outside(script, &mut state.core, pressed);
+                    return true;
+                }
             }
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners

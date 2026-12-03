@@ -39570,6 +39570,56 @@ fn overlays_hear_presses_outside_and_cancel_from_the_top() {
 }
 
 #[test]
+fn the_root_view_of_an_overlay_watching_presses_tells_its_platform_view() {
+    use StyleValue::Number;
+    let root_events = |batch: &crate::mount::MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Events {
+                id: ROOT_ID,
+                events,
+            } => Some(*events),
+            _ => None,
+        })
+    };
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // A secondary click outside the overlay only closes it
+    // (`ContextMenuTarget::Dismiss`): the platform knows from the root.
+    assert!(root_events(&batch).is_some_and(|e| e.contains(EventKind::PressOutside)));
+    // Its anchor is not the root: a click on it is the platform's as before.
+    assert!(!batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: 2, events } if events.contains(EventKind::PressOutside)
+    )));
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(root_events(&batch).is_some_and(|e| !e.contains(EventKind::PressOutside)));
+}
+
+#[test]
 fn a_secondary_click_is_a_press_outside_the_overlays_it_misses() {
     use StyleValue::Number;
     let mut c = core();

@@ -946,6 +946,9 @@ impl Node {
         if self.overlay_watched != 0 {
             events.set(EventKind::Touch, true);
         }
+        if self.overlay_watched & overlay::watch::HOST != 0 {
+            events.set(EventKind::PressOutside, true);
+        }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
                 events.set(e, false);
