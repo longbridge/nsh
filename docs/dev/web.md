@@ -861,7 +861,9 @@ browsers' touches into what phones report:
   count stays; a plain Space counts once, and the log shows each transition's raw key, DOM code, modifiers and
   `defaultPrevented`.
 - **Focus**: the stops `ViewProps::focus_stop` decides are focusable (`tabindex=0`; `updateFocusable`): pressables
-  (role `button` unless they have one) unless `focusable={false}`, and `focusable={true}` views whether or not they take
+  (views that take presses, `onPress`; role `button` unless they have one, as a view with only `onLongPress` has
+  too) unless `focusable={false}`, but not a view that hears only its press going down or up or a long press, as on
+  the other platforms, and `focusable={true}` views whether or not they take
   presses (Return and Space press only pressables), but no `Input`'s view, pressable or `focusable` (nor is a pressable
   one a `button`): its field is its one stop, as on the desktops; never disabled or hidden ones (a focused one that
   stops being a stop is blurred), nor ones with no area (`seenByKeys`): the core lays out each view of a
