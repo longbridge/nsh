@@ -152,3 +152,60 @@ impl AppSets {
             .collect()
     }
 }
+
+/// The gates that register the components of the app's own sets that a
+/// runtime linked for the app may have left out of its main module (`nsh
+/// package` publishes each as a side module): the gate of a set registered
+/// whole, and for a set in parts the gate that adds all its parts
+/// (`ui_set_all!`). One per set, not per part: a page has room for only so
+/// many side modules. The page loads one when Rust code first makes one of
+/// its components by name (`request_part`).
+pub(crate) struct OnDemand {
+    /// Each component (its export name) and its gate, without
+    /// `nsh_ui_set_`.
+    gates: Vec<(&'static str, &'static str)>,
+    /// The components made by name that no gate registers, warned of once
+    /// each.
+    warned: Vec<String>,
+}
+
+/// What [`OnDemand::request`] asks for a component made by name.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Request {
+    /// The gate (without `nsh_ui_set_`) that registers it.
+    Load(&'static str),
+    /// No gate registers it: warn, the first time.
+    Unknown,
+    /// No gate registers it, as said before.
+    Warned,
+}
+
+impl OnDemand {
+    /// None yet.
+    pub(crate) const fn new() -> OnDemand {
+        OnDemand {
+            gates: Vec::new(),
+            warned: Vec::new(),
+        }
+    }
+
+    /// Adds `gates`: each component and the gate that registers it.
+    pub(crate) fn add(&mut self, gates: &'static [(&'static str, &'static str)]) {
+        self.gates.extend_from_slice(gates);
+    }
+
+    /// The gate to load for component `name`, made by name and not
+    /// registered yet. A gate asked for again is loaded once (the page
+    /// keeps each side module it loaded), and asked for again after it
+    /// failed to load.
+    pub(crate) fn request(&mut self, name: &str) -> Request {
+        if let Some((_, gate)) = self.gates.iter().find(|(c, _)| *c == name) {
+            return Request::Load(gate);
+        }
+        if self.warned.iter().any(|w| w == name) {
+            return Request::Warned;
+        }
+        self.warned.push(name.to_owned());
+        Request::Unknown
+    }
+}

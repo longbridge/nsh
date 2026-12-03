@@ -128,3 +128,18 @@ fn a_part_added_later_runs_only_its_own_setup() {
     assert_eq!(SETUP.load(Ordering::SeqCst), 1);
     assert_eq!(LATE_SETUP.load(Ordering::SeqCst), 1);
 }
+
+/// A component made by name loads the gate that registers it, each time it
+/// is asked for; one no gate registers is warned of once.
+#[test]
+fn a_component_made_by_name_loads_its_set_s_gate() {
+    use crate::app_sets::{OnDemand, Request};
+
+    let mut on_demand = OnDemand::new();
+    on_demand.add(&[("Button", "app_ui___all"), ("Chart", "app_charts")]);
+    assert_eq!(on_demand.request("Button"), Request::Load("app_ui___all"));
+    assert_eq!(on_demand.request("Chart"), Request::Load("app_charts"));
+    assert_eq!(on_demand.request("Button"), Request::Load("app_ui___all"));
+    assert_eq!(on_demand.request("Dialog"), Request::Unknown);
+    assert_eq!(on_demand.request("Dialog"), Request::Warned);
+}

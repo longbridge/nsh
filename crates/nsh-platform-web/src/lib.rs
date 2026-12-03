@@ -104,6 +104,9 @@ thread_local! {
     /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
     /// parts.
     static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
+    /// The gates of the app's own sets that register what Rust code makes
+    /// by name ([`add_on_demand`]), for [`request_part`].
+    static ON_DEMAND: RefCell<app_sets::OnDemand> = const { RefCell::new(app_sets::OnDemand::new()) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -150,6 +153,20 @@ pub fn add_ui_set_part(
     });
 }
 
+/// Adds `gates`, each component of the app's own UI sets and the gate
+/// (without `nsh_ui_set_`) that registers it: the set's ([`ui_set!`]), or
+/// for a set in parts the one that adds all its parts ([`ui_set_all!`]).
+/// A runtime linked for the app (`nsh package`) publishes those it does
+/// not need at start as side modules; Rust code that makes one of their
+/// components by name loads it ([`request_part`]).
+/// [`ui_sets_on_demand!`]'s `nsh_app_init` calls it.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+pub fn add_on_demand(gates: &'static [(&'static str, &'static str)]) {
+    ON_DEMAND.with(|o| o.borrow_mut().add(gates));
+}
+
 /// The UI sets engines serve: [`set_ui_sets`]'s, else `nsh/base`'s parts
 /// and the app's sets their gates added ([`add_ui_set`]). A Rust app's
 /// runtime (feature `rust-parts`) has no `nsh/base` default: `rust_app!`
@@ -187,14 +204,24 @@ fn with_gated_parts(sets: Vec<Registry>) -> Vec<Registry> {
     sets
 }
 
-/// Asks the page for the part of `nsh/base` that registers component
-/// `name`, made by name and not registered yet: it loads the part's side
-/// module and runs its gate, then [`nsh_after_gate`].
-#[cfg(feature = "rust-parts")]
+/// Asks the page for the code that registers component `name`, made by
+/// name and not registered yet: in a Rust app's runtime (feature
+/// `rust-parts`) the part of `nsh/base` that does, else the gate of the
+/// app's own set that does ([`add_on_demand`]). The page loads its side
+/// module and runs the gate, then [`nsh_after_gate`]. A component neither
+/// registers is warned of once.
 fn request_part(name: &str) {
-    match nsh_base::part_of_component(name) {
-        Some(part) => ffi::load_data(&format!("part:{part}")),
-        None => log::warn!("`{name}` is made by name, and no part of nsh/base registers it"),
+    #[cfg(feature = "rust-parts")]
+    if let Some(part) = nsh_base::part_of_component(name) {
+        ffi::load_data(&format!("part:{part}"));
+        return;
+    }
+    match ON_DEMAND.with(|o| o.borrow_mut().request(name)) {
+        app_sets::Request::Load(gate) => ffi::load_data(&format!("ui_set:{gate}")),
+        app_sets::Request::Unknown => log::warn!(
+            "`{name}` is made by name, and no part of nsh/base or of the app's own UI sets registers it: it shows nothing"
+        ),
+        app_sets::Request::Warned => {}
     }
 }
 
@@ -386,6 +413,48 @@ macro_rules! ui_set_part {
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
             $crate::add_ui_set_part($specifier, $part, $index, $register);
+        }
+    };
+}
+
+/// Exports `$export`, a gate of the app's UI set imported as `$specifier`
+/// (`#[native_module]`) that adds all its parts, each as [`ui_set_part!`]'s
+/// gate does (a part added before adds nothing). `nsh` names it
+/// `nsh_ui_set_<specifier>___all`, and publishes it as a side module the
+/// page loads when Rust code first makes by name a component of a part
+/// the app does not link ([`add_on_demand`]): one per set, as a page has
+/// room for only so many side modules.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ui_set_all {
+    ($export:ident, $specifier:literal, [$(($part:literal, $index:literal, $register:path)),* $(,)?]) => {
+        /// Adds every part of one of the app's UI sets to the apps started
+        /// from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $($crate::add_ui_set_part($specifier, $part, $index, $register);)*
+        }
+    };
+}
+
+/// Exports `nsh_app_init`, which `nsh.js` calls after the module's gates:
+/// it adds `$gates` ([`add_on_demand`]), the gate of the app's own UI sets
+/// that registers each of their components, for the components Rust code
+/// makes by name. A runtime `nsh` builds for a TSX app has it; a Rust
+/// app's has [`rust_app!`]'s.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ui_sets_on_demand {
+    ($gates:expr) => {
+        /// Says which gate registers each component of the app's UI sets
+        /// (`nsh.js` calls it after the gates).
+        #[unsafe(no_mangle)]
+        pub extern "C" fn nsh_app_init() {
+            $crate::add_on_demand($gates);
         }
     };
 }
@@ -767,8 +836,8 @@ fn init() {
         }));
         // What this module leaves out (the syntaxes) comes from the page.
         nsh_core::runtime_data::set_loader(ffi::load_data);
-        // The parts of `nsh/base` a Rust app makes components of by name.
-        #[cfg(feature = "rust-parts")]
+        // What Rust code makes by name: the parts of `nsh/base` in a Rust
+        // app's runtime, and the app's own sets.
         nsh_core::set_part_requester(request_part);
     });
 }
