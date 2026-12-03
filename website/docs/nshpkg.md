@@ -1,25 +1,30 @@
 ---
 title: nshpkg
-description: "An nshpkg is your app's TSX built into one file that an installed app can load: to replace the TSX it shipped with, or to add features beside it. What it carries and where it fits, with a closed-source Pro edition as an example."
+description: "An nshpkg is an NSH module built into one file that an installed app can load: to replace the module it shipped with, or to add features beside it. What it can and cannot carry, and where it fits, with a closed-source Pro edition as an example."
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-An nshpkg (`.nshpkg`) is your app's TSX, built by `nsh publish` into a single file. An installed app can load it in
-two ways:
+An nshpkg (`.nshpkg`) is an NSH module, built by `nsh publish` into a single file: the module's compiled code (JS
+bundle and QuickJS bytecode, built from TSX or TS) and the assets it imports. An installed NSH app can load it in two
+ways:
 
-- **Instead of the TSX it shipped with.** The app now runs the package's screens and logic. This is how an app gets a
-  new version of its TSX without a new app build.
+- **Instead of the module it shipped with.** The app now runs the package's screens and logic. This is how an app gets
+  a new version of its UI and logic without a new app build.
 - **Next to it.** The package adds pages, tools or menu items to the app it runs in.
+
+The app that loads it can be a TSX app, a Rust app, or a native iOS, Android or desktop app that embeds NSH. A package
+never contains native code: Rust, whether the app's own or an [nshm](./nshm.md), is compiled into the app and ships
+with an app build. A package uses the Rust the installed app already has.
 
 The package is signed, and the app checks the signature against keys it trusts before running it. Signing protects
 the package; it is not what the package is for.
 
 ## What a package carries
 
-A package holds what `nsh publish` builds from the app's TSX: its code, the images and fonts it imports, and the
+A package holds what `nsh publish` builds from the module: its code, the images and fonts it imports, and the
 capabilities it declares. Everything else belongs to the installed app.
 
 | Change | Package | New app build |
@@ -30,12 +35,11 @@ capabilities it declares. Everything else belongs to the installed app.
 | Name, icon, URL schemes, permissions, platform keys in `nsh.json` | | Yes |
 | More [capabilities](./sandbox-and-capabilities.md) than the installed app declares | | Yes |
 
-Most day-to-day work is TSX, so most releases can be packages. Plan Rust and runtime changes into app builds, and keep
-the TSX that uses them in packages.
+Plan Rust and runtime changes into app builds, then ship the TSX that uses them in packages.
 
 ## What you can do with it
 
-- **Update the app's TSX.** Ship a fix or a new screen to installed copies, iOS and Android included, without a new
+- **Update the app's UI and logic.** Ship a fix or a new screen to installed copies, iOS and Android included, without a new
   app build. [OTA updates](./ota-updates.md) is the guide for building this on nshpkg.
 - **Add features after release.** A screen or tool ships when it is ready, not with the next app build.
 - **Beta and early access.** Users who opt in load a different package.
@@ -64,7 +68,7 @@ This is a real pattern, from a desktop tool with a free edition on GitHub and a 
 - The Pro code lives in a private repository and ships only as an nshpkg.
 - Users install one app. Pro pages appear as tabs, menu items and buttons inside the screens they already use.
 
-Because the package replaces the app's TSX, Pro and the free screens are one program with one state, one theme and
+Because the package replaces the app's module, Pro and the free screens are one program with one state, one theme and
 one set of components. That is what lets Pro add a tab to an existing screen instead of opening a window of its own.
 
 ```text
