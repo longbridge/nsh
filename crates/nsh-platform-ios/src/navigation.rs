@@ -3351,3 +3351,73 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
     }
     None
 }
+
+/// One shared element flying with a page transition: the view it starts
+/// as, where it starts and ends (in the window, the page it lands on at
+/// rest), and the two ends it stands in for.
+pub(crate) struct Flight {
+    pub(crate) snapshot: Retained<UIView>,
+    pub(crate) start: CGRect,
+    pub(crate) end: CGRect,
+    pub(crate) ends: [Retained<UIView>; 2],
+}
+
+/// Flies `flights` with the transition `nav` is starting (a push or pop,
+/// an interactive swipe back included): each snapshot goes above the
+/// pages at its start, moves to its end on the transition's own clock and
+/// progress (`animateAlongsideTransition`, which UIKit drives with the
+/// swipe and runs back when the swipe is cancelled), and is taken away
+/// when the transition ends, the views it stood in for shown again.
+pub(crate) fn fly_shared_elements(nav: &UINavigationController, flights: Vec<Flight>) {
+    let Some(coordinator) = nav.transitionCoordinator() else {
+        return;
+    };
+    let Some(host) = nav.view() else {
+        return;
+    };
+    let mut kept = Vec::with_capacity(flights.len());
+    for f in flights {
+        let start = host.convertRect_fromView(f.start, None);
+        f.snapshot.setFrame(start);
+        host.addSubview(&f.snapshot);
+        let hidden = f.ends.each_ref().map(|v| v.isHidden());
+        for v in &f.ends {
+            v.setHidden(true);
+        }
+        kept.push((
+            f.snapshot,
+            host.convertRect_fromView(f.end, None),
+            f.ends,
+            hidden,
+        ));
+    }
+    let kept = Rc::new(kept);
+    let moving = kept.clone();
+    let along = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            for (snapshot, end, ..) in moving.iter() {
+                snapshot.setFrame(*end);
+            }
+        },
+    );
+    let landed = kept.clone();
+    let done = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
+            for (snapshot, _, ends, hidden) in landed.iter() {
+                snapshot.removeFromSuperview();
+                for (v, h) in ends.iter().zip(hidden) {
+                    v.setHidden(*h);
+                }
+            }
+        },
+    );
+    if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
+        // Refused (the transition is already ending): nothing flies.
+        for (snapshot, _, ends, hidden) in kept.iter() {
+            snapshot.removeFromSuperview();
+            for (v, h) in ends.iter().zip(hidden) {
+                v.setHidden(*h);
+            }
+        }
+    }
+}

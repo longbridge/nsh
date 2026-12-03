@@ -4940,6 +4940,87 @@ impl Mounter {
         let c = &screen.config;
         nav.setNavigationBarHidden_animated(!c.header_visible, animated);
         crate::navigation::style_bar(&nav.navigationBar(), c);
+        if animated {
+            self.fly_shared_elements(nav, controller);
+        }
+    }
+
+    /// A push or pop of `nav` towards `to` starts: the shared elements of
+    /// the upper page (the one pushed, or the one popped) fly between it
+    /// and the page below with the transition
+    /// ([`nsh_core::ScreenConfig::shared_elements`]).
+    fn fly_shared_elements(
+        &self,
+        nav: &objc2_ui_kit::UINavigationController,
+        to: &objc2_ui_kit::UIViewController,
+    ) {
+        use objc2_foundation::NSObjectProtocol;
+        use objc2_ui_kit::{
+            UITransitionContextFromViewControllerKey, UIViewControllerTransitionCoordinatorContext,
+        };
+        let Some(coordinator) = nav.transitionCoordinator() else {
+            return;
+        };
+        // SAFETY: a key UIKit defines.
+        let Some(from) =
+            coordinator.viewControllerForKey(unsafe { UITransitionContextFromViewControllerKey })
+        else {
+            return;
+        };
+        // A push keeps the page it leaves on the stack; a pop does not.
+        let push = nav
+            .viewControllers()
+            .iter()
+            .any(|c| std::ptr::eq::<objc2_ui_kit::UIViewController>(&*c, &*from));
+        let upper = if push { to } else { &*from };
+        let Some(upper) = upper.downcast_ref::<crate::navigation::ScreenController>() else {
+            return;
+        };
+        let Some(Slot {
+            native: Native::Screen(screen),
+            ..
+        }) = self.slot(upper.screen_id())
+        else {
+            return;
+        };
+        let config = &screen.config;
+        if config.shared_elements.is_empty() {
+            return;
+        }
+        // UIKit's zoom (iOS 18+) moves the page from its source itself.
+        if config.zoom_source.is_some()
+            && upper.respondsToSelector(objc2::sel!(setPreferredTransition:))
+        {
+            return;
+        }
+        // The page leaving shows at rest; the one coming lands where it is.
+        let (Some(rest), Some(landing)) = (from.view(), to.view()) else {
+            return;
+        };
+        let origin = rest.convertRect_toView(rest.bounds(), None).origin;
+        let flights = config
+            .shared_elements
+            .iter()
+            .filter_map(|pair| {
+                let below = self.ui_view(pair.from)?;
+                let above = self.ui_view(pair.to)?;
+                let (start, end) = if push { (below, above) } else { (above, below) };
+                start.window()?;
+                let snapshot = start.snapshotViewAfterScreenUpdates(false)?;
+                let mut to_rect = end.convertRect_toView(end.bounds(), Some(&landing));
+                to_rect.origin.x += origin.x;
+                to_rect.origin.y += origin.y;
+                Some(crate::navigation::Flight {
+                    snapshot,
+                    start: start.convertRect_toView(start.bounds(), None),
+                    end: to_rect,
+                    ends: [start, end],
+                })
+            })
+            .collect::<Vec<_>>();
+        if !flights.is_empty() {
+            crate::navigation::fly_shared_elements(nav, flights);
+        }
     }
 
     /// A stack finished a transition: screens the user popped (back button,
