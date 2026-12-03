@@ -33,3 +33,10 @@ test("a Rust component reads string children and their updates", async () => {
   await app.waitFor("**Second**");
   expect(app.shows("**First**")).toBe(false);
 });
+
+test("a component Rust makes only by name shows", async () => {
+  // `Gauge` makes `Hint` by name and `App.tsx` never imports it: on the
+  // web its part is a side module that loads when the gauge mounts.
+  const app = await open("./App.tsx");
+  await app.waitFor("Press to add 25");
+});

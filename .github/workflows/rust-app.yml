@@ -299,3 +299,7 @@ jobs:
           ls "$site"/app.*.js
           node crates/nsh-platform-web/web/browser/package-size.mjs "$site" --require-browser
           grep -q rust-exports/native "$site"/nsh.*.wasm
+          # `Gauge` makes `Hint` by name and the app never imports it: its
+          # part is a side module the page loads on demand, not in the main
+          # module.
+          ls "$site"/nsh-app-rust-exports-native--hint.*.wasm
