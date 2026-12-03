@@ -132,6 +132,10 @@ function setAriaAttribute(el, name, value) {
  * links and `web={{ element }}` values). */
 const NATIVE_STOPS = "a[href], button, input, select, textarea, summary, [contenteditable]";
 
+/** Elements that can be Tab stops (`trapTab`, `overlayTab`): those with a
+ * `tabindex` of 0 or more among them are. */
+const TAB_STOPS = "[tabindex], input, textarea, select, button, [contenteditable]";
+
 /**
  * The HTML element a view or text is drawn as, from what its props say it
  * is: a heading (`role="header"`, `h1` to `h6` by `accessibilityLevel`,
@@ -3546,6 +3550,10 @@ class Player {
     if (props.href != null) el.setAttribute("href", this.siteBase ? this.linkHref(props.href) : props.href);
     else el.removeAttribute("href");
     el._props = props;
+    // A shown overlay's place in the Tab order (`overlayTab`).
+    el._tabAfter = props.tabAfter ?? null;
+    if (el._tabAfter == null) this.tabAfters?.delete(el);
+    else (this.tabAfters ??= new Set()).add(el);
     // A list in its parent's viewport: its cells are read in screen order.
     if (el._screenOrder !== props.screenOrder) {
       el._screenOrder = props.screenOrder;
@@ -9979,7 +9987,7 @@ class Player {
       if (e.key === "Enter") this.keyPressEnd(true);
       return;
     }
-    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && this.trapTab(e.shiftKey, focus)) {
+    if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey && (this.overlayTab(e.shiftKey, focus) || this.trapTab(e.shiftKey, focus))) {
       e.preventDefault();
       return;
     }
@@ -10023,14 +10031,111 @@ class Player {
     if (this.dialogs?.length) return false;
     const modal = this.topModal();
     if (!modal) return false;
-    const stops = [...modal.querySelectorAll("[tabindex], input, textarea, select, button, [contenteditable]")]
+    const stops = [...modal.querySelectorAll(TAB_STOPS)]
       .filter((el) => el.tabIndex >= 0 && !el.disabled && !el.closest("[inert]") && el.getClientRects().length > 0);
     if (!stops.length) return false;
-    const at = stops.indexOf(focus?.closest?.("[tabindex], input, textarea, select, button, [contenteditable]") ?? focus);
+    const at = stops.indexOf(focus?.closest?.(TAB_STOPS) ?? focus);
     const inside = at >= 0 && modal.contains(focus);
     if (inside && (back ? at > 0 : at < stops.length - 1)) return false;
     stops[back ? stops.length - 1 : 0].focus();
     return true;
+  }
+
+  /** Tab (`back`: with Shift) while overlays shown are placed in the Tab
+   * order (`ViewProps::tab_after`, `tabAfter`): their views are at the end
+   * of the root (or of the newest modal), but their content comes right
+   * after the view the core names, as the other backends order it
+   * (`nsh_core::input::tab_order`): a popover's content follows its
+   * trigger. Where that order and the DOM's agree, the browser moves the
+   * focus itself; elsewhere this does. In a modal the focus wraps around,
+   * as `trapTab` has it; out of the page, the browser takes it from the
+   * last stop, with those overlays passed over. True when it moved the
+   * focus. */
+  overlayTab(back, focus) {
+    if (!this.tabAfters?.size || this.dialogs?.length) return false;
+    for (const el of this.tabAfters) if (!el.isConnected) this.tabAfters.delete(el);
+    const modal = this.topModal();
+    const scope = modal ?? this.root;
+    const overlays = [...this.tabAfters].filter((el) => scope.contains(el));
+    if (!overlays.length) return false;
+    const order = this.tabStops(scope, true);
+    if (!scope.contains(focus)) {
+      // From outside the modal: to the stop at its end the key goes to.
+      if (!modal || !order.length) return false;
+      order[back ? order.length - 1 : 0].focus();
+      return true;
+    }
+    const stop = focus?.closest?.(TAB_STOPS) ?? focus;
+    const at = order.indexOf(stop);
+    if (at < 0) return false;
+    const dom = this.tabStops(scope, false);
+    const near = dom[dom.indexOf(stop) + (back ? -1 : 1)];
+    let next = order[at + (back ? -1 : 1)];
+    if (!next && modal) next = order[back ? order.length - 1 : 0];
+    if (!next) {
+      // Out of the page: past the overlays the DOM puts after this stop
+      // (they came before it), until the browser has moved the focus.
+      if (!near) return false;
+      const passed = overlays.filter((el) => !el.inert && !el.contains(stop));
+      for (const el of passed) el.inert = true;
+      setTimeout(() => {
+        for (const el of passed) el.inert = false;
+        // A modal shown since makes what is under it inert again.
+        if (this.dialogs?.length || this.topModal()) this.scopeFocus();
+      });
+      return false;
+    }
+    if (next === near) return false;
+    next.focus();
+    return true;
+  }
+
+  /** The Tab stops under `scope`, in DOM order (a scroll view's content
+   * in its `reading-order`, as the browser reads it, `orderReading`), with
+   * overlays placed after the view their `tabAfter` names when `placed`,
+   * as `nsh_core::input::tab_order` walks: right after it, before its
+   * children; one whose view is not met stays where it is. */
+  tabStops(scope, placed) {
+    const out = [];
+    const waiting = new Map();
+    const visit = (el) => {
+      if (el.inert) return;
+      if (el.matches(TAB_STOPS) && el.tabIndex >= 0 && !el.disabled && el.getClientRects().length > 0) out.push(el);
+      let children = [...el.children];
+      if (el.style?.readingFlow === "source-order") {
+        children.sort((a, b) => (Number(a.style?.readingOrder) || 0) - (Number(b.style?.readingOrder) || 0));
+      }
+      const rest = [];
+      const overlays = [];
+      for (const child of children) {
+        const after = placed && child._tabAfter != null ? this.view(child._tabAfter) : null;
+        if (!after) {
+          rest.push(child);
+          continue;
+        }
+        overlays.push([after, child]);
+        const list = waiting.get(after);
+        if (list) list.push(child);
+        else waiting.set(after, [child]);
+      }
+      const own = waiting.get(el);
+      if (own) {
+        waiting.delete(el);
+        for (const overlay of own) visit(overlay);
+      }
+      for (const child of rest) visit(child);
+      // Not met under this view: where they are.
+      for (const [after, overlay] of overlays) {
+        const list = waiting.get(after);
+        const i = list ? list.indexOf(overlay) : -1;
+        if (i < 0) continue;
+        list.splice(i, 1);
+        if (!list.length) waiting.delete(after);
+        visit(overlay);
+      }
+    };
+    visit(scope);
+    return out;
   }
 
   keyUp(e) {
