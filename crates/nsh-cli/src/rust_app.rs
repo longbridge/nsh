@@ -1170,6 +1170,34 @@ pub(crate) fn rust_app_platform(platform: &str) -> String {
 /// code blocks highlighted, whatever `nsh-base`'s defaults are.
 const HIGHLIGHT: &str = ", features = [\"highlight\"]";
 
+/// Whether the crate in `dir` depends on `name` (`[dependencies]`, on any
+/// target; not dev or build dependencies), by its key or the table it
+/// opens (`[dependencies.nsh-base]`). A renamed dependency (`package = …`)
+/// is not told.
+fn declares(dir: &Path, name: &str) -> bool {
+    let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    let normal = |table: &str| {
+        table == "dependencies"
+            || table.ends_with(".dependencies")
+            || table.starts_with("dependencies.")
+            || table.contains(".dependencies.")
+    };
+    toml_tables(&manifest).any(|(table, line)| {
+        if !normal(table) {
+            return false;
+        }
+        if table.rsplit('.').next() == Some(name) && !table.ends_with("dependencies") {
+            return true;
+        }
+        line.split('=')
+            .next()
+            .and_then(|key| key.trim().split('.').next())
+            .is_some_and(|key| key.trim().trim_matches('"') == name)
+    })
+}
+
 /// The checkout of nsh the crate directory `path` is in: the nearest
 /// directory above it with `crates/nsh-core` (GPUI's crates are in
 /// `crates/gpui`, a level deeper).
@@ -1429,7 +1457,7 @@ pub(crate) fn of(
     };
     let retargeted = retargeted(&crates, &nsh)?;
     let root = if is_root(&entry) {
-        Some(root_config(dir, &config, &workspace)?)
+        Some(root_config(dir, &config, &workspace, target)?)
     } else {
         None
     };
@@ -1945,6 +1973,7 @@ fn root_config(
     dir: &Path,
     config: &serde_json::Value,
     workspace: &Path,
+    target: Option<nsh_core::platform::Os>,
 ) -> anyhow::Result<RootConfig> {
     let component = config
         .get("root")
@@ -2075,12 +2104,22 @@ fn root_config(
         Some(path)
     };
     let package = PACKAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let app_info = app_info_json(dir, config, package)?;
+    let entry = dir.join("nsh.json");
+    let android_id = if target == Some(nsh_core::platform::Os::Android) {
+        crate::package::configured_id(
+            config.get("id").and_then(serde_json::Value::as_str),
+            target,
+            package.as_ref().and_then(|p| p.id.as_deref()),
+        )?
+    } else {
+        None
+    };
+    let app_info = app_info_json(dir, config, package, android_id.as_deref())?;
     Ok(RootConfig {
         component,
         theme,
         appearance,
-        app_id: crate::package::app_id(&dir.join("nsh.json")).ok(),
+        app_id: android_id.or_else(|| crate::package::app_id(&entry).ok()),
         status_bar,
         url_schemes,
         links,
@@ -2104,12 +2143,13 @@ fn app_info_json(
     dir: &Path,
     config: &serde_json::Value,
     package: Option<PackageIdentity>,
+    android_id: Option<&str>,
 ) -> anyhow::Result<String> {
     let info = match package {
         Some(identity) => {
             let entry = dir.join("nsh.json");
             let mut app = crate::package::read_config(&entry)?;
-            app.id = identity.id.or(app.id);
+            app.id = android_id.map(str::to_owned).or(identity.id).or(app.id);
             app.name = identity.name.or(app.name);
             app.version = identity.version.or(app.version);
             app.build = identity.build.or(app.build);
@@ -2125,7 +2165,7 @@ fn app_info_json(
         None => {
             let text = |key: &str| config.get(key).and_then(|v| v.as_str());
             serde_json::json!({
-                "id": text("id"),
+                "id": android_id.or_else(|| text("id")),
                 "name": text("name"),
                 "version": text("version"),
                 "build": config.get("build").and_then(|v| v.as_u64()),
@@ -2388,7 +2428,15 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         None => VERSION.to_owned(),
     };
     let this = semver::Version::parse(&this).context("nsh's own version")?;
-    for c in crates {
+    // nsh's own nshm resolves at the version of the nsh that builds it
+    // (`nshm::resolve`). Installed from nsh's repository it is only its
+    // crate and the workspace's manifest, which Cargo cannot load alone:
+    // the `nsh-core` its `nsh-core.workspace` points at is not there
+    // (longbridge/nsh#4142). Such a copy is not read.
+    for c in crates
+        .iter()
+        .filter(|c| !c.is_nsh() && !is_own_nshm_copy(c))
+    {
         let package = package_metadata(&c.dir)?;
         let other = package["dependencies"]
             .as_array()
@@ -2413,6 +2461,17 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `c` is one of nsh's own nshm ([`OWN_NSHM`]) installed from
+/// nsh's repository: its crate beside no `nsh-core` of the same workspace.
+fn is_own_nshm_copy(c: &AppCrate) -> bool {
+    OWN_NSHM.contains(&c.package.as_str())
+        && !c
+            .dir
+            .with_file_name("nsh-core")
+            .join("Cargo.toml")
+            .is_file()
 }
 
 /// The value of a dependency of a retargeted manifest: `{ … }`, with what
@@ -2866,13 +2925,15 @@ codegen-units = 1
 strip = true
 panic = \"abort\"
 
-# The release runners `nsh package` builds, as nsh builds its own (nsh's
-# `Cargo.toml`): fat LTO over one codegen unit, for size. A profile of
-# their own, so `nsh run --release` keeps building its host without LTO.
+# The release runners `nsh package` builds: fat LTO over one codegen unit
+# (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
+# profile of their own, so `nsh run --release` keeps building its host
+# without LTO and with its symbols.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
+strip = true
 {web_dev}"),
             false,
         )?;
@@ -3246,10 +3307,10 @@ codegen-units = 1
                 self.bin("rust-android"),
                 self.android_lib(true),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
                 self.nsh.dep(
                     "nsh-platform-android",
-                    &rust_app_platform("nsh-platform-android")
+                    &self.rust_platform_keys("nsh-platform-android")
                 ),
             ),
         )?;
@@ -3387,8 +3448,8 @@ codegen-units = 1
                 self.bin(dir),
                 self.nsh.dep(lib, ", default-features = false"),
                 self.nsh.dep("nsh-core", ""),
-                self.nsh.dep("nsh-base", HIGHLIGHT),
-                self.nsh.dep(platform, &rust_app_platform(platform)),
+                self.nsh.dep("nsh-base", &self.rust_base_keys()),
+                self.nsh.dep(platform, &self.rust_platform_keys(platform)),
             ),
         )?;
         let lib = lib.replace('-', "_");
@@ -3432,6 +3493,41 @@ codegen-units = 1
             write_link_args(&ws.join(dir), &[])?;
         }
         Ok(())
+    }
+
+    /// Whether one of the app's own crates (`nsh.json` `"rust"` or
+    /// `"dependencies"`) depends on `name` ([`declares`]).
+    fn declares(&self, name: &str) -> bool {
+        self.crates
+            .iter()
+            .any(|c| c.link == Link::Listed && declares(&c.dir, name))
+    }
+
+    /// The keys of a Rust app's runner's dependency on the platform crate
+    /// `platform` (#3961): none of its features when the app's crates
+    /// depend on it themselves, so the features they turn on (their
+    /// defaults, or `default-features = false` and a few) are the
+    /// runner's; Cargo adds features, so naming any here would keep them
+    /// in every package. An app whose crates do not name it gets all but
+    /// `js` ([`rust_app_platform`]).
+    fn rust_platform_keys(&self, platform: &str) -> String {
+        if self.declares(platform) {
+            ", default-features = false".to_owned()
+        } else {
+            rust_app_platform(platform)
+        }
+    }
+
+    /// The keys of a Rust app's runner's dependency on `nsh-base`: none of
+    /// its features when the app's crates depend on it (theirs are the
+    /// runner's, as [`Self::rust_platform_keys`]), else its defaults and
+    /// highlighting.
+    fn rust_base_keys(&self) -> String {
+        if self.declares("nsh-base") {
+            ", default-features = false".to_owned()
+        } else {
+            HIGHLIGHT.to_owned()
+        }
     }
 
     /// The Rust app's web runtime's library name ([`Self::web_lib`]).
@@ -4899,19 +4995,32 @@ fn set_deployment_target(
 /// The record (`<workspace>/.built/<package>…`) keeps a fingerprint of
 /// this CLI, the workspace's manifests and lock file, the package's
 /// generated files, the command line and the environment Cargo reads, and
-/// the binary's size and time. An app's own crates and nshm from a
+/// the binary's size, time and content hash. Paths in the record and in
+/// what the fingerprint hashes are taken relative to the workspace and to
+/// NSH's home, and the binary is checked by content when its time differs,
+/// so a `~/.nsh` restored from a CI cache, or under another home, still
+/// holds. An app's own crates and nshm from a
 /// directory can change at any time: their builds are always Cargo's. So
 /// is a build with the app's crates retargeted into `app-crates/`: those
 /// manifests name the app's own sources, which nothing here hashes.
 struct BuiltOnce {
     record: PathBuf,
     fingerprint: String,
+    /// Roots that paths are recorded against, longest first: the
+    /// workspace, then NSH's home.
+    roots: Vec<(PathBuf, &'static str)>,
 }
 
 impl BuiltOnce {
     /// The build of `package` in `workspace` that `cmd` runs, when it
     /// links nothing that can change.
     fn of(workspace: &Path, package: &str, cmd: &Command) -> Option<Self> {
+        let home = nsh_bundler::nshm::home().and_then(|d| dunce::canonicalize(d).ok());
+        Self::of_in(workspace, package, cmd, home.as_deref())
+    }
+
+    /// [`Self::of`] with NSH's home `home`.
+    fn of_in(workspace: &Path, package: &str, cmd: &Command, home: Option<&Path>) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -4919,11 +5028,15 @@ impl BuiltOnce {
         if workspace.join("app-crates").exists() {
             return None;
         }
+        let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
+        roots.extend(home.map(|h| (h.to_path_buf(), "$NSH_HOME")));
+        roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        let portable = |text: &std::ffi::OsStr| relative_to(&roots, text);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
-        // This nsh: another build of it may generate other code.
+        // This nsh, by content: another build of it may generate other code.
         let exe = env::current_exe().ok()?;
-        hash.update(binary_stamp(&exe)?.as_bytes());
+        hash.update(content_hash(&exe)?.as_bytes());
         for name in ["Cargo.toml", "Cargo.lock"] {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
@@ -4955,7 +5068,7 @@ impl BuiltOnce {
         hash.update(cmd.get_program().as_encoded_bytes());
         for arg in cmd.get_args() {
             hash.update(b"\0");
-            hash.update(arg.as_encoded_bytes());
+            hash.update(portable(arg).as_bytes());
         }
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
@@ -4963,7 +5076,7 @@ impl BuiltOnce {
             hash.update(b"\0");
             hash.update(key.as_encoded_bytes());
             hash.update(b"=");
-            hash.update(value.map(|v| v.as_encoded_bytes()).unwrap_or_default());
+            hash.update(value.map(portable).unwrap_or_default().as_bytes());
         }
         for (key, value) in env::vars_os() {
             let key_text = key.to_string_lossy();
@@ -4975,7 +5088,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(value.as_encoded_bytes());
+                hash.update(portable(&value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -4991,6 +5104,7 @@ impl BuiltOnce {
         Some(BuiltOnce {
             record: workspace.join(".built").join(format!("{name}.json")),
             fingerprint,
+            roots,
         })
     }
 
@@ -5001,19 +5115,30 @@ impl BuiltOnce {
         if record["fingerprint"].as_str()? != self.fingerprint {
             return None;
         }
-        let path = PathBuf::from(record["binary"].as_str()?);
-        (binary_stamp(&path)? == record["stamp"].as_str()?).then_some(path)
+        let path = absolute_in(&self.roots, record["binary"].as_str()?);
+        if binary_stamp(&path)? == record["stamp"].as_str()? {
+            return Some(path);
+        }
+        // Another time (an archive restored, a copy): the same bytes still
+        // hold, and the record takes the new time for next time.
+        let hash = record["hash"].as_str()?;
+        (content_hash(&path)? == hash).then(|| {
+            self.record(&path);
+            path
+        })
     }
 
     /// Records that this build made `binary`.
     fn record(&self, binary: &Path) {
-        let Some(stamp) = binary_stamp(binary) else {
+        let (Some(stamp), Some(hash)) = (binary_stamp(binary), content_hash(binary)) else {
             return;
         };
+        let binary = dunce::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
         let record = serde_json::json!({
             "fingerprint": self.fingerprint,
-            "binary": binary.to_string_lossy(),
+            "binary": relative_to(&self.roots, binary.as_os_str()),
             "stamp": stamp,
+            "hash": hash,
         });
         // A record not written only means Cargo runs next time.
         if let Some(dir) = self.record.parent()
@@ -5035,6 +5160,45 @@ fn binary_stamp(path: &Path) -> Option<String> {
         .ok()?
         .as_nanos();
     Some(format!("{}:{time}", meta.len()))
+}
+
+/// The SHA-256 of a file's content.
+fn content_hash(path: &Path) -> Option<String> {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `text` with each of `roots` (longest first) written as its name: the
+/// same on every machine, whatever the home.
+fn relative_to(roots: &[(PathBuf, &str)], text: &std::ffi::OsStr) -> String {
+    let mut text = text.to_string_lossy().into_owned();
+    for (root, name) in roots {
+        let root = root.to_string_lossy();
+        if !root.is_empty() {
+            text = text.replace(&*root, name);
+        }
+    }
+    text
+}
+
+/// A path recorded by [`relative_to`], on this machine.
+fn absolute_in(roots: &[(PathBuf, &str)], text: &str) -> PathBuf {
+    for (root, name) in roots {
+        if let Some(rest) = text.strip_prefix(name) {
+            return PathBuf::from(format!("{}{rest}", root.to_string_lossy()));
+        }
+    }
+    PathBuf::from(text)
 }
 
 /// Whether `path`, as the manifest in `dir` names it, is in `workspace` or
@@ -5158,7 +5322,8 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{AppCrate, Link, Nsh, RootConfig, RustApp};
+    use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp};
+    use std::{fs, process::Command};
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
@@ -5457,6 +5622,97 @@ mod tests {
         .unwrap();
         assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A record holds when NSH's home moves (a CI cache restored under
+    /// another home) and when the binary's time changes but not its bytes;
+    /// other bytes are built again.
+    #[test]
+    fn a_built_record_survives_a_moved_home_and_a_new_time() {
+        use std::time::{Duration, SystemTime};
+        let base = std::env::temp_dir().join(format!("nsh-built-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let setup = |home: &Path| {
+            let workspace = home.join("builds/abc");
+            let member = workspace.join("rust-host");
+            (workspace, member)
+        };
+        let first = base.join("one/.nsh");
+        let (workspace, member) = setup(&first);
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"rust-host\"]\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("Cargo.lock"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"rust-host\"\n",
+        )
+        .unwrap();
+        let binary = first.join("target/debug/rust-host");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"host binary").unwrap();
+        let command = |home: &Path, workspace: &Path| {
+            let mut cmd = Command::new("cargo");
+            cmd.arg("build")
+                .arg("--manifest-path")
+                .arg(workspace.join("Cargo.toml"))
+                .args(["-p", "rust-host"])
+                .env("CARGO_TARGET_DIR", home.join("target"));
+            cmd
+        };
+        let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+        let once = BuiltOnce::of_in(
+            &workspace,
+            "rust-host",
+            &command(&first, &workspace),
+            Some(&canon(&first)),
+        )
+        .unwrap();
+        once.record(&binary);
+        let text = fs::read_to_string(&once.record).unwrap();
+        assert!(!text.contains(&*base.to_string_lossy()), "{text}");
+        assert_eq!(once.built(), Some(canon(&binary)));
+
+        // The whole home elsewhere, the binary with another time.
+        let second = base.join("two/.nsh");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::rename(&first, &second).unwrap();
+        let (workspace, _) = setup(&second);
+        let binary = second.join("target/debug/rust-host");
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let once = BuiltOnce::of_in(
+            &workspace,
+            "rust-host",
+            &command(&second, &workspace),
+            Some(&canon(&second)),
+        )
+        .unwrap();
+        assert_eq!(once.built(), Some(canon(&binary)));
+        // The record took the new time.
+        assert!(
+            fs::read_to_string(&once.record)
+                .unwrap()
+                .contains(&binary_stamp(&binary).unwrap())
+        );
+
+        // Other bytes: built again.
+        fs::write(&binary, b"other binary").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        assert_eq!(once.built(), None);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// The generated package that links the app's iOS binary takes the
@@ -6030,6 +6286,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "shell::Gallery", "appearance": "dark" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.component, "shell::Gallery");
@@ -6040,6 +6297,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "appearance": "system" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.appearance, None);
@@ -6049,7 +6307,7 @@ mod tests {
             r#"{ "root": 1 }"#,
         ] {
             assert!(
-                super::root_config(&dir, &config(bad), &ws).is_err(),
+                super::root_config(&dir, &config(bad), &ws, None).is_err(),
                 "{bad}"
             );
         }
@@ -6058,6 +6316,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "appearance": "dim" }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(root.appearance, None);
@@ -6065,6 +6324,7 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "statusBar": { "foreground": "light" } }"#),
             &ws,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -6078,7 +6338,7 @@ mod tests {
         ] {
             let json = format!(r#"{{ "root": "App", "statusBar": {bad} }}"#);
             assert!(
-                super::root_config(&dir, &config(&json), &ws).is_ok(),
+                super::root_config(&dir, &config(&json), &ws, None).is_ok(),
                 "{bad}"
             );
         }
@@ -6134,7 +6394,7 @@ mod tests {
         let read = |json: &str, package| {
             std::fs::write(dir.join("nsh.json"), json).unwrap();
             let config = serde_json::from_str(json).unwrap();
-            let info = super::app_info_json(&dir, &config, package).unwrap();
+            let info = super::app_info_json(&dir, &config, package, None).unwrap();
             serde_json::from_str::<serde_json::Value>(&info).unwrap()
         };
         let json = r#"{ "root": "App", "id": "com.example.orders", "name": "Orders", "version": "2.1.0" }"#;
@@ -6170,12 +6430,32 @@ mod tests {
     }
 
     #[test]
+    fn an_android_rust_root_uses_the_platform_identity() {
+        use nsh_core::platform::Os;
+        let dir = std::env::temp_dir().join(format!("nsh-rust-android-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = r#"{ "root": "App", "id": "com.acme.notes-app.2x" }"#;
+        std::fs::write(dir.join("nsh.json"), config).unwrap();
+        let config = serde_json::from_str(config).unwrap();
+        for (target, id) in [
+            (Os::Android, "com.acme.notes_app.a2x"),
+            (Os::Ios, "com.acme.notes-app.2x"),
+        ] {
+            let root = super::root_config(&dir, &config, &dir, Some(target)).unwrap();
+            assert_eq!(root.app_id.as_deref(), Some(id));
+            let info: serde_json::Value = serde_json::from_str(&root.app_info).unwrap();
+            assert_eq!(info["id"], id);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_rust_app_declares_its_capabilities() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-caps-{}", std::process::id()));
         let ws = dir.join(".nsh/rust");
         std::fs::create_dir_all(&ws).unwrap();
         let config = |json: &str| serde_json::from_str::<serde_json::Value>(json).unwrap();
-        let root = super::root_config(&dir, &config(r#"{ "root": "App" }"#), &ws).unwrap();
+        let root = super::root_config(&dir, &config(r#"{ "root": "App" }"#), &ws, None).unwrap();
         assert_eq!(root.capabilities, None);
         // What this NSH does not know is not granted; the rest is kept.
         let root = super::root_config(
@@ -6184,6 +6464,7 @@ mod tests {
                 r#"{ "root": "App", "capabilities": { "openUrl": { "schemes": ["https"] }, "bluetooth": true } }"#,
             ),
             &ws,
+            None,
         )
         .unwrap();
         let json = root.capabilities.clone().unwrap();
@@ -6203,11 +6484,43 @@ mod tests {
             &dir,
             &config(r#"{ "root": "App", "capabilities": 1 }"#),
             &ws,
+            None,
         )
         .unwrap();
         let read = nsh_core::access::Capabilities::from_json(&config(&root.capabilities.unwrap()))
             .unwrap();
         assert_eq!(read, nsh_core::access::Capabilities::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rust_app_s_runners_take_the_features_its_crates_turn_on() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-features-{}", std::process::id()));
+        let native = dir.join("native");
+        std::fs::create_dir_all(&native).unwrap();
+        std::fs::write(
+            native.join("Cargo.toml"),
+            "[package]\nname = \"app-native\"\n\n[dependencies]\n\
+             nsh-base = { version = \"0.8\", default-features = false }\n\n\
+             [target.'cfg(target_os = \"android\")'.dependencies]\n\
+             nsh-platform-android = { version = \"0.8\", default-features = false, features = [\"svg\"] }\n\n\
+             [dev-dependencies]\nnsh-platform-linux = \"0.8\"\n",
+        )
+        .unwrap();
+        assert!(super::declares(&native, "nsh-base"));
+        assert!(super::declares(&native, "nsh-platform-android"));
+        // Dev dependencies are not in a package.
+        assert!(!super::declares(&native, "nsh-platform-linux"));
+        let app = app(&dir, &[("app-native", native.clone())], None);
+        // Cargo adds features: the runner names none of its own (#3961).
+        let android = app.rust_platform_keys("nsh-platform-android");
+        assert_eq!(android, ", default-features = false");
+        assert_eq!(app.rust_base_keys(), ", default-features = false");
+        // A platform crate the app does not name keeps all but `js`.
+        assert_eq!(
+            app.rust_platform_keys("nsh-platform-linux"),
+            super::rust_app_platform("nsh-platform-linux")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6944,6 +7257,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// nsh's own nshm installed from nsh's repository (`nsh-extra` from a
+    /// nightly) is only its crate and the workspace's manifest: Cargo
+    /// cannot read it alone, and it is never retargeted (longbridge/nsh#4142).
+    #[test]
+    fn nshs_own_nshm_copy_is_not_read_for_retargeting() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-own-nshm-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let krate = dir.join("crates/nsh-extra");
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.8.0\"\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8.0\", path = \"crates/nsh-core\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"nsh-extra\"\nversion.workspace = true\nedition = \"2021\"\n\n[dependencies]\nnsh-core.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(krate.join("src/lib.rs"), "").unwrap();
+        let extra = AppCrate::new("nsh-extra".into(), krate.clone());
+        assert!(super::package_metadata(&krate).is_err());
+        assert!(!super::retargeted(&[extra], &Nsh::Registry).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_unresolved_git_pin_is_not_retargeted_by_itself() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-optional-{}", std::process::id()));
@@ -7310,13 +7650,13 @@ panic = \"abort\"
     }
 
     #[test]
-    fn release_runners_build_with_fat_lto_in_a_profile_of_their_own() {
+    fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
         let app = app(&dir, &[("app-native", dir.join("native"))], None);
         app.write_workspace().unwrap();
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         let runner = format!(
-            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\n",
+            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n",
             super::RUNNER_PROFILE
         );
         assert!(manifest.contains(&runner), "{manifest}");

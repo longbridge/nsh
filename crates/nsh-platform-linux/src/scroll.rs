@@ -137,6 +137,17 @@ impl ScrollHost for Host<'_> {
         });
     }
 
+    fn wake_after(&self, ms: u64) -> bool {
+        let weak = Rc::downgrade(self.surface);
+        let view = self.view.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
+            if let (Some(surface), Some(view)) = (weak.upgrade(), view.upgrade()) {
+                shared::hold_ended(&Host::new(&surface, &view));
+            }
+        });
+        true
+    }
+
     fn settled(&self) {
         let id = self.view.id();
         if self.surface.anim.borrow_mut().scroll_ended(id) {

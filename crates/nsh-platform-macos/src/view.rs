@@ -42,7 +42,7 @@ use std::{
 
 use nsh_core::{
     Bounds, EventMask, Matrix, NodeId, PointerEvents, Points, ROOT_ID, ViewKind, ViewProps,
-    ViewStyle, animation::AnimValues,
+    ViewStyle, animation::AnimValues, desktop::MenuRole,
 };
 use objc2::{
     AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
@@ -51,9 +51,9 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSAccessibility, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent, NSEventType,
-    NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy,
-    NSWindowOrderingMode,
+    NSAccessibility, NSApplication, NSDragOperation, NSDraggingDestination, NSDraggingInfo,
+    NSEvent, NSEventType, NSResponder, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsRedrawPolicy, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGContext;
@@ -535,7 +535,12 @@ define_class!(
             };
             // Core Animation's own backing store takes the layer's whole
             // picture (redraws of a part wait until it holds it).
-            view.ivars().rastered.set(false);
+            // A text shown from an atlas showed only its place in it.
+            if view.ivars().rastered.replace(false)
+                && layer.contentsRect() != crate::text::UNIT_RECT
+            {
+                layer.setContentsRect(crate::text::UNIT_RECT);
+            }
             let c = Some(cx);
             CGContext::save_g_state(c);
             // The layer's space, in points, is the context's base space:
@@ -958,10 +963,16 @@ define_class!(
             if self.ignores_mouse_events() {
                 return;
             }
-            match self.input_surface() {
-                Some(surface) => crate::input::cursor_update(&surface, Some(event)),
+            let main = self.surface();
+            let own = main.is_none();
+            if let Some(surface) = main.or_else(|| self.ivars().window.borrow().upgrade()) {
+                let root = NshView(self.retain());
+                if !crate::window::blocked(&surface, own.then_some(&root)) {
+                    crate::input::cursor_update(&surface, &root, Some(event));
+                }
+            } else {
                 // SAFETY: NSView's own handling (passes it up).
-                None => unsafe { msg_send![super(self), cursorUpdate: event] },
+                let (): () = unsafe { msg_send![super(self), cursorUpdate: event] };
             }
         }
 
@@ -993,21 +1004,68 @@ define_class!(
             self.pointer(event);
         }
 
-        /// The Edit menu's Copy (Cmd+C): the selected text.
+        /// The Edit menu's Copy (Cmd+C): what the focused view binds to
+        /// the key (a table's cells), else the selected text.
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.input_surface()
+                && !self.menu_binding(&surface, MenuRole::Copy, true)
+            {
                 crate::text::copy(&surface);
             }
         }
 
-        /// The Edit menu's Select All (Cmd+A): a selectable text's or a
-        /// selectable view's.
+        /// The Edit menu's Select All (Cmd+A): what the focused view binds
+        /// to the key, else a selectable text's or a selectable view's.
         #[unsafe(method(selectAll:))]
         fn select_all(&self, _sender: Option<&AnyObject>) {
-            if let Some(surface) = self.input_surface() {
+            if let Some(surface) = self.input_surface()
+                && !self.menu_binding(&surface, MenuRole::SelectAll, true)
+            {
                 crate::text::select_all(&surface);
             }
+        }
+
+        /// The Edit menu's Cut (Cmd+X): what the focused view binds to the
+        /// key (an editor's selection); nothing else cuts here.
+        #[unsafe(method(cut:))]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            if let Some(surface) = self.input_surface() {
+                self.menu_binding(&surface, MenuRole::Cut, true);
+            }
+        }
+
+        /// The Edit menu's Paste (Cmd+V): what the focused view binds to the
+        /// key; nothing else pastes here.
+        #[unsafe(method(paste:))]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            if let Some(surface) = self.input_surface() {
+                self.menu_binding(&surface, MenuRole::Paste, true);
+            }
+        }
+
+        /// Copy is enabled when it copies something: a binding of its key
+        /// where the focus is, or selected text; Cut and Paste when their
+        /// key has a binding there.
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &objc2_app_kit::NSMenuItem) -> objc2::runtime::Bool {
+            let action = item.action();
+            let role = if action == Some(sel!(copy:)) {
+                MenuRole::Copy
+            } else if action == Some(sel!(cut:)) {
+                MenuRole::Cut
+            } else if action == Some(sel!(paste:)) {
+                MenuRole::Paste
+            } else {
+                return objc2::runtime::Bool::YES;
+            };
+            let Some(surface) = self.surface().or_else(|| self.ivars().window.borrow().upgrade())
+            else {
+                return objc2::runtime::Bool::NO;
+            };
+            let acts = (role == MenuRole::Copy && crate::text::can_copy(&surface))
+                || self.menu_binding(&surface, role, false);
+            objc2::runtime::Bool::new(acts)
         }
 
         /// AppKit Services can take the selected text as plain text.
@@ -1607,6 +1665,25 @@ impl ViewObj {
         }
         crate::input::enter(&surface, Some(root));
         Some(surface)
+    }
+
+    /// An Edit menu command chosen in the menu rather than by its key
+    /// (Copy's Cmd+C): whether a binding of its key takes it where the
+    /// focus is, reported when `fire`. A pressed key already ran the
+    /// bindings in the keyboard monitor before the menu's key equivalent
+    /// reached here, so a key-down in flight takes nothing.
+    fn menu_binding(&self, surface: &std::rc::Rc<Surface>, role: MenuRole, fire: bool) -> bool {
+        let pressed = NSApplication::sharedApplication(self.mtm())
+            .currentEvent()
+            .is_some_and(|e| e.r#type() == NSEventType::KeyDown);
+        if fire && pressed {
+            return false;
+        }
+        let (Some(window), Some(stroke)) = (self.window(), crate::keymap::menu_keystroke(role))
+        else {
+            return false;
+        };
+        crate::keymap::command(surface, &window, stroke, fire)
     }
 
     /// What the root's `hitTest:` returns inside it: a hosted AppKit view
@@ -2405,8 +2482,12 @@ impl NshView {
         if !state.draws() {
             return None;
         }
-        if state.text.is_some() {
-            return Some(CGRect::new(CGPoint::new(0.0, 0.0), size));
+        if let Some(drawn) = &state.text {
+            let width = crate::text::drawn_width(drawn, size.width, state.clips());
+            return Some(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width, size.height),
+            ));
         }
         state.canvas.as_ref()?.content_bounds(size)
     }

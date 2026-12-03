@@ -125,8 +125,6 @@ pub(crate) struct ShaderState {
     owner: Option<NodeId>,
     /// It mounts a screen effect or transition: its layer is the root's.
     screen: bool,
-    /// When the transition that runs ends.
-    until: Option<Instant>,
     /// What a transition started from, shown until its first frame (with
     /// the serial of the frame shown when it started).
     start: Option<(u64, Pixels)>,
@@ -420,7 +418,7 @@ impl ShaderState {
         match self.role() {
             Some(ShaderRole::Effect | ShaderRole::Screen) => true,
             Some(ShaderRole::Transition | ShaderRole::ScreenTransition) => {
-                self.until.is_some_and(|u| Instant::now() < u)
+                self.view.is_transitioning(Instant::now())
             }
             _ => false,
         }
@@ -459,6 +457,10 @@ thread_local! {
     /// Shader views whose animated uniforms changed while they were not
     /// rendering ([`set_args`]).
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
+}
+
+pub(crate) fn clear_thread_cache() {
+    let _ = SIGNALS.try_with(|s| s.borrow_mut().clear());
 }
 
 fn is_screen(role: Option<ShaderRole>) -> bool {
@@ -535,7 +537,6 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         if layer.is_none() {
             *shader.drawn.get_mut() = None;
             *shader.opened.get_mut() = None;
-            shader.until = None;
             shader.start = None;
         }
         shader.owner = (screen && layer.is_some()).then(|| view.id());
@@ -590,9 +591,32 @@ pub(crate) fn start_pending() {
     }
 }
 
-/// Its size changed: a frame of the new size is rendered.
+/// Its size changed: a frame of the new size is rendered, or retired
+/// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
-    if view.state().shader.is_some() {
+    let redraw = {
+        let mut state = view.state_mut();
+        let size = state.frame.size;
+        let Some(shader) = state.shader.as_mut() else {
+            return;
+        };
+        let scale = shader.surface.upgrade().map_or(1.0, |s| s.scale());
+        match shader.view.update_size(size, scale) {
+            nsh_engine::shader::SizeChange::Collapsed => {
+                *shader.drawn.get_mut() = None;
+                *shader.opened.get_mut() = None;
+                shader.start = None;
+                shader.pictured = None;
+                true
+            }
+            nsh_engine::shader::SizeChange::Resized | nsh_engine::shader::SizeChange::Unchanged => {
+                false
+            }
+        }
+    };
+    if redraw {
+        view.redraw();
+    } else {
         tick(view);
     }
 }
@@ -630,9 +654,11 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
         return;
     };
     let scale = surface.scale();
-    let (running, o, frame) = {
-        let s = view.state();
-        let Some(shader) = s.shader.as_ref() else {
+    let mut collapsed_redraw = false;
+    let Some((running, o, frame)) = ({
+        let mut s = view.state_mut();
+        let frame_size = s.frame.size;
+        let Some(shader) = s.shader.as_mut() else {
             return;
         };
         // Without a GPU device no run starts: the children change at once.
@@ -644,7 +670,29 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
         {
             return;
         }
-        (shader.replaces(), shader.view.overflow().0, s.frame.size)
+        if matches!(
+            shader.view.update_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
+        ) {
+            *shader.drawn.get_mut() = None;
+            *shader.opened.get_mut() = None;
+            shader.start = None;
+            shader.pictured = None;
+            collapsed_redraw = true;
+        }
+        if frame_size.width.0 <= 0.0 || frame_size.height.0 <= 0.0 || shader.view.is_collapsed() {
+            None
+        } else {
+            Some((shader.replaces(), shader.view.overflow().0, frame_size))
+        }
+    }) else {
+        if collapsed_redraw {
+            view.redraw();
+        }
+        return;
     };
     // A running transition goes on from what it shows (its last frame,
     // copied on the GPU where it is on a shared texture); otherwise it
@@ -667,6 +715,12 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
                 .view
                 .set_input_from_frame(&renderer, ShaderInput::From);
         }
+        let now = Instant::now();
+        shader.view.start_transition(duration, now);
+        if !shader.view.has_transition() {
+            shader.start = None;
+            return;
+        }
         if let Some(from) = from {
             shader.view.set_input(
                 &renderer,
@@ -675,9 +729,6 @@ pub(crate) fn start_transition(surface: &Rc<Surface>, view: &NshView, duration: 
             );
             shader.set_start(from);
         }
-        let now = Instant::now();
-        shader.view.start_transition(duration, now);
-        shader.until = Some(now + duration);
         shader.hidden = false;
         // Register a fresh frame client carrying `Next::At(deadline)` so the
         // finite deadline is kept even if the shader was already ticking as
@@ -737,7 +788,8 @@ fn tick(view: &NshView) {
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        let has_deadline = shader.until.is_some();
+        let deadline = shader.view.transition_end();
+        let has_deadline = deadline.is_some();
         if shader.ticking
             || (shader.hidden && !has_deadline)
             || shader.renderer.is_none()
@@ -753,7 +805,7 @@ fn tick(view: &NshView) {
         }
         shader.ticking = true;
         let tick_gen = shader.tick_gen;
-        let initial_deadline = shader.until.map(|u| surface.clock_at(u));
+        let initial_deadline = deadline.map(|u| surface.clock_at(u));
         (surface, initial_deadline, tick_gen)
     };
     let id = view.id();
@@ -793,7 +845,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
                 return Next::Done;
             };
             let now = Instant::now();
-            match shader.until {
+            match shader.view.transition_end() {
                 Some(until) if now < until => {
                     // Preserve the finite deadline with the scheduler without
                     // burning GPU frames while hidden.
@@ -801,8 +853,8 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
                 }
                 Some(_) => {
                     // Finite transition expired while hidden: release the
-                    // deadline and retained start picture on schedule.
-                    shader.until = None;
+                    // transition and retained start picture on schedule.
+                    shader.view.finish_transition();
                     shader.start = None;
                     if shader.view.wants_frame() && !shader.hidden {
                         shader.hidden = true;
@@ -836,18 +888,26 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
         let Some(renderer) = shader.renderer.clone() else {
             return Next::Done;
         };
-        shader.view.set_size(
-            size(Points(frame_size.width.0), Points(frame_size.height.0)),
-            scale,
+        let had_transition = shader.view.has_transition();
+        let collapsed = matches!(
+            shader.view.update_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        // A transition that ended: the children show as they are again.
-        let ended = shader.until.is_some_and(|u| now >= u);
-        if ended {
-            shader.until = None;
+        let new = shader.view.render(&renderer, now);
+        let ended = had_transition && !shader.view.has_transition();
+        if collapsed {
+            *shader.drawn.get_mut() = None;
+            *shader.opened.get_mut() = None;
+            shader.start = None;
+            shader.pictured = None;
+        } else if ended {
             shader.start = None;
         }
-        shader.view.render(&renderer, now) || ended
+        collapsed || new || ended
     };
     // Its own frame: no change of the children it pictures.
     if draw {
@@ -857,7 +917,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
     let Some(shader) = state.shader.as_ref() else {
         return Next::Done;
     };
-    if let Some(until) = shader.until {
+    if let Some(until) = shader.view.transition_end() {
         Next::At(surface.clock_at(until))
     } else if shader.view.wants_frame() {
         Next::Frame
@@ -1005,6 +1065,9 @@ pub(crate) fn effect(state: &ViewState) -> bool {
 pub(crate) fn draw_effect(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) -> bool {
     let (input, reads, o, frame) = {
         let s = view.state();
+        if s.frame.size.width.0 <= 0.0 || s.frame.size.height.0 <= 0.0 {
+            return false;
+        }
         let Some(shader) = s.shader.as_ref() else {
             return false;
         };
@@ -1541,6 +1604,43 @@ mod tests {
     }
 
     #[test]
+    fn collapsing_resize_synchronously_retires_transition_and_start_picture() {
+        let surface = surface();
+        let view = mount(&surface, 20, ShaderRole::Transition);
+        view.state_mut().frame = nsh_core::Bounds::new(
+            nsh_core::geometry::point(Points(0.0), Points(0.0)),
+            size(Points(80.0), Points(40.0)),
+        );
+        resized(&view);
+        {
+            let mut s = view.state_mut();
+            let shader = s.shader.as_mut().expect("shader state");
+            shader
+                .view
+                .start_transition(Duration::from_secs(5), Instant::now());
+            shader.set_start(Pixels {
+                width: 1,
+                height: 1,
+                data: vec![1, 2, 3, 255],
+            });
+            assert!(shader.view.has_transition());
+            assert!(shader.start.is_some());
+        }
+
+        view.state_mut().frame = nsh_core::Bounds::new(
+            nsh_core::geometry::point(Points(0.0), Points(0.0)),
+            size(Points(0.0), Points(40.0)),
+        );
+        resized(&view);
+        let s = view.state();
+        let shader = s.shader.as_ref().expect("shader state");
+        assert!(!shader.view.has_transition());
+        assert!(!shader.replaces());
+        assert!(shader.start.is_none());
+        assert!(shader.pictured.is_none());
+    }
+
+    #[test]
     fn deleting_a_replaced_screen_effect_keeps_the_new_one() {
         let surface = surface();
         let first = mount(&surface, 2, ShaderRole::Screen);
@@ -1581,7 +1681,7 @@ mod tests {
         );
         assert!(!effect(&transition.state()));
         let s = transition.state();
-        assert!(s.shader.as_ref().is_some_and(|s| s.until.is_none()));
+        assert!(s.shader.as_ref().is_some_and(|s| !s.view.has_transition()));
         drop(s);
         mount(&surface, 6, ShaderRole::Screen);
         assert!(!effect(&surface.root.state()));
@@ -1816,11 +1916,12 @@ mod tests {
         .unwrap();
         // Window stays hidden -> `!in_sight_on(&surface, &view)`.
         let view = mount(&surface, 4, ShaderRole::Transition);
-        let until = Instant::now() + Duration::from_millis(250);
         {
             let mut s = view.state_mut();
             let shader = s.shader.as_mut().expect("shader state");
-            shader.until = Some(until);
+            shader
+                .view
+                .start_transition(Duration::from_millis(250), Instant::now());
             shader.set_start(Pixels {
                 width: 1,
                 height: 1,
@@ -1856,19 +1957,21 @@ mod tests {
         }
 
         // Advance past deadline while still hidden: `frame` must clear BOTH
-        // `until` and the retained `start` picture and return `Next::Done`.
+        // the transition and the retained `start` picture and return `Next::Done`.
         {
             let mut s = view.state_mut();
             let shader = s.shader.as_mut().unwrap();
-            shader.until = Some(Instant::now() - Duration::from_millis(1));
+            shader
+                .view
+                .start_transition(Duration::ZERO, Instant::now() - Duration::from_millis(1));
         }
         assert_eq!(frame(&surface, &view), crate::surface::Next::Done);
         {
             let s = view.state();
             let shader = s.shader.as_ref().unwrap();
             assert!(
-                shader.until.is_none(),
-                "expired finite shader must clear `until` while hidden"
+                !shader.view.has_transition(),
+                "expired finite shader must clear its transition while hidden"
             );
             assert!(
                 shader.start.is_none(),
@@ -1996,5 +2099,43 @@ mod tests {
         drop(_unlock);
         // SAFETY: destroying the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn layout_animation_expanding_collapsed_shader_re_renders() {
+        let surface = surface();
+        let view = mount(&surface, 22, ShaderRole::Fill);
+        let collapsed = crate::geom::rect(0.0, 0.0, 0.0, 40.0);
+        let expanded = crate::geom::rect(0.0, 0.0, 80.0, 40.0);
+        view.state_mut().frame = expanded;
+        resized(&view);
+        view.state_mut().frame = collapsed;
+        resized(&view);
+        if cfg!(feature = "shader") {
+            let s = view.state();
+            let shader = s.shader.as_ref().expect("shader state");
+            assert!(shader.view.is_collapsed());
+            assert!(!shader.view.wants_frame());
+        }
+
+        let anim = nsh_core::LayoutAnimation {
+            update: Some(nsh_core::LayoutTransition::new(
+                nsh_core::LayoutCurve::Linear,
+                200.0,
+            )),
+            ..Default::default()
+        };
+        view.state_mut().frame = expanded;
+        crate::transition::frame_changed(&surface, &view, collapsed, Some(&anim));
+        crate::transition::step_for_test(&surface, &view, 0.0);
+        crate::transition::step_for_test(&surface, &view, 100.0);
+
+        let s = view.state();
+        assert!(s.frame.size.width.0 > 0.0);
+        if cfg!(feature = "shader") {
+            let shader = s.shader.as_ref().expect("shader state");
+            assert!(!shader.view.is_collapsed());
+            assert!(shader.view.wants_frame());
+        }
     }
 }

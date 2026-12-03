@@ -2,7 +2,8 @@ name: macOS
 
 # The smoke set (`examples/gallery/tests/smoke.test.tsx`: typing, the focus a
 # press gives, the keymap's shortcuts) in AppKit windows with the platform's
-# own input (`nsh test --target macos`, docs/dev/macos.md). The other jobs
+# own input, and the default keymap (`keymap-defaults.test.tsx`)
+# (`nsh test --target macos`, docs/dev/macos.md). The other jobs
 # build and unit-test the macOS backend but drive no window, so regressions
 # only that platform has (#3244, #3245) reached a release. macOS runners are
 # scarce: pull requests run it only when they touch nsh-core, the macOS
@@ -25,6 +26,9 @@ on:
       - "crates/nsh-testing/**"
       - "examples/gallery/tests/smoke.test.tsx"
       - "examples/gallery/tests/fixtures/smoke-*.tsx"
+      - "crates/nsh-js/src/keymap.rs"
+      - "examples/gallery/tests/keymap-defaults.test.tsx"
+      - "examples/gallery/tests/fixtures/keymap-defaults.tsx"
       - ".github/workflows/macos.yml"
   schedule:
     - cron: "30 */3 * * *"
@@ -85,3 +89,8 @@ jobs:
         run: cargo build -p nsh-cli --locked
       - name: Run the smoke set in AppKit windows
         run: ./target/debug/nsh test examples/gallery/tests/smoke.test.tsx --target macos
+      # The default keymap with AppKit's key input: the platform's defaults,
+      # an app's rebinding and unbinding (Windows and Linux run it in their
+      # examples jobs).
+      - name: Run the default keymap in AppKit windows
+        run: ./target/debug/nsh test examples/gallery/tests/keymap-defaults.test.tsx --target macos

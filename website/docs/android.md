@@ -197,6 +197,33 @@ The view's size is the app's window: NSH lays the app out at the view's size and
 again replaces the running app. The complete sample is
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`.
 
+### Safe area in a host app
+
+`NshView` takes its safe area from the window insets it receives: the system bars and the display cutout, less
+whatever part of them the view does not sit under. The app reads the result with `safeAreaInsets()`, plus what the
+host adds with `setAdditionalSafeAreaInsets`.
+
+- **The window must draw under the system bars.** Apps that target Android 15 (API 35) are edge-to-edge by default.
+  Before that, the host turns it on itself, for example with `EdgeToEdge.enable(activity)` from androidx, or
+  `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`. Otherwise the bars sit outside the window and the safe
+  area is 0.
+- **Let the insets reach the view.** A listener on a parent that consumes the insets (returns
+  `WindowInsetsCompat.CONSUMED`, or pads the parent and passes on smaller insets) leaves `NshView` a safe area of 0.
+  Return the insets unchanged.
+- **Align the host's own views with the same insets.** A host view next to the app (a `WebView` showing the same
+  page) reads them with `ViewCompat.setOnApplyWindowInsetsListener`, returning the insets unchanged. Insets are in
+  pixels; divide by `getResources().getDisplayMetrics().density` for dp, which is also the CSS pixel of a `WebView` at
+  its default zoom:
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // Hand bars.top / density and bars.bottom / density to the page as CSS variables.
+    return insets;
+});
+```
+
 ## `NshView`
 
 | Method | Description |

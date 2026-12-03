@@ -1206,6 +1206,16 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+/// Titles a US key does not type: accented and Cyrillic.
+fn worldly() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("apple", "Apple"),
+        SelectItem::new("eclair", "Éclair"),
+        SelectItem::new("borscht", "Борщ"),
+        SelectItem::new("ice", "Ice"),
+    ]
+}
+
 fn places() -> Vec<SelectItem> {
     vec![
         SelectItem::new("nl", "Netherlands"),
@@ -1213,6 +1223,35 @@ fn places() -> Vec<SelectItem> {
         SelectItem::new("nz", "New Zealand"),
         SelectItem::new("no", "Norway"),
     ]
+}
+
+#[test]
+fn typeahead_takes_the_characters_a_key_types() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Shift's capital is typed text, as the lower case letter is.
+    app.key("shift+i");
+    app.see_row(">Ice");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    // A French layout's key types `é`, a Russian one's `б`: no keystroke
+    // names them.
+    app.press_char("é").unwrap();
+    app.see_row(">Éclair");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.press_char("Б").unwrap();
+    app.see_row(">Борщ");
+}
+
+#[test]
+fn a_shortcut_with_command_or_control_is_not_typed() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("ctrl+i");
+    app.key("cmd+i");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Apple"));
 }
 
 #[test]
@@ -1953,4 +1992,45 @@ fn its_help_line_is_read_on_the_trigger_and_an_app_triggers_own_stays() {
         screen.accessibility_description("role:combobox[Food]"),
         Ok(None)
     );
+}
+
+#[test]
+fn the_highlight_the_pointer_gave_leaves_with_it() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Onto a disabled row: the pointer's highlight goes.
+    app.hover("role:option[Banana]").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    // Back onto a row, then off it to another: it follows, never two.
+    app.hover("role:option[Celery]").unwrap();
+    app.see_row(">Celery");
+    app.hover("role:option[Rice]").unwrap();
+    app.see_row(">Rice");
+    // Off the rows: none is highlighted, and Return chooses nothing.
+    app.hover("role:listbox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    app.key("enter");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.log().contains("change:rice"), "the log: {}", app.log());
+}
+
+#[test]
+fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Down moves the highlight past disabled Banana: it is the key's now.
+    app.key("down");
+    app.see_row(">Blueberry");
+    // The pointer leaves Apple's row and the list: Blueberry stays.
+    app.hover("id:elsewhere").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
+    app.key("enter");
+    app.see("Value: blueberry");
 }

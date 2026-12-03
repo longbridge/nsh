@@ -1771,6 +1771,51 @@ test("a captured release cancels the press an uncaptured Space armed", () => {
   }
 });
 
+test("a key no binding took types its text for the bindings of typed characters", () => {
+  const { player, calls } = keyPlayer();
+  try {
+    keyFocus(player, ["keyDown"]);
+    const asked = [];
+    const fired = [];
+    player.wasm.nsh_key_takes_typed = () => 1;
+    player.wasm.nsh_key_typed = (text, len, mods, focus, repeat, apple) => {
+      asked.push({ text: text.slice(0, len), mods, focus });
+      return text === "ö" ? -1 : 4;
+    };
+    player.wasm.nsh_key_typed_command = (id, text, len) => fired.push([id, text.slice(0, len)]);
+    const press = (fields) => {
+      let prevented = false;
+      player.keyDown(keyEvent({ preventDefault() { prevented = true; }, stopPropagation() {}, ...fields }));
+      return prevented;
+    };
+    // Shift's capital and another layout's letter, in their case.
+    assert.equal(press({ key: "A", code: "KeyA", shiftKey: true }), true);
+    assert.equal(press({ key: "ж", code: "KeyF" }), true);
+    assert.deepEqual(fired, [[4, "A"], [4, "ж"]]);
+    assert.equal(asked[0].mods, 4);
+    // AltGr is reported as such.
+    press({ key: "@", code: "KeyQ", ctrlKey: true, altKey: true, getModifierState: (m) => m === "AltGraph" });
+    assert.equal(asked[asked.length - 1].mods, 1 | 2 | 16);
+    // Named keys, composing keys and IME's 229 never ask.
+    const before = asked.length;
+    press({ key: "Enter", code: "Enter" });
+    press({ key: "a", code: "KeyA", isComposing: true });
+    press({ key: "Process", code: "KeyA", keyCode: 229 });
+    press({ key: "Dead", code: "Quote" });
+    assert.equal(asked.length, before);
+    // Text no binding takes goes on as a raw key.
+    const raw = calls.length;
+    assert.equal(press({ key: "ö", code: "Semicolon" }), false);
+    assert.equal(calls.length, raw + 1);
+    // Without bindings of typed characters, nothing is asked.
+    player.wasm.nsh_key_takes_typed = () => 0;
+    press({ key: "b", code: "KeyB" });
+    assert.equal(asked.length, before + 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("native editors keep their keys, and shortcuts come before raw events", () => {
   const { player, calls, asked } = keyPlayer({ capture: () => true });
   const view = keyFocus(player, ["onKeyDown"]);
@@ -4192,6 +4237,8 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   player.selectableText = () => true;
   player.areaOf = () => el;
   const root = { querySelectorAll: () => runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = root;
   const reaching = (first, last, end = null) => ({
     intersectsNode: (run) => runs.indexOf(run) >= first && runs.indexOf(run) <= last,
     startContainer: null,
@@ -4217,8 +4264,9 @@ test("a selection's start counts the copy before it, with the break before its t
   });
   globalThis.getComputedStyle = () => ({ visibility: "visible" });
   const { player } = fakePlayer();
-  // Two paragraphs, one under the other, then a row of two cells on one
-  // line: the area copies as "First para.\nSecond para.\nName\tValue".
+  // Two paragraphs, one 10pt under the other (a blank line apart, as a
+  // gap of `BLOCK_BREAK` or more), then a row of two cells on one line:
+  // the area copies as "First para.\n\nSecond para.\nName\tValue".
   const box = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 20 }) });
   const texts = [["First para.", box(0)], ["Second para.", box(30)], ["Name", box(60)], ["Value", box(60)]];
   const runs = texts.map(([text, parentNode], i) => {
@@ -4227,6 +4275,8 @@ test("a selection's start counts the copy before it, with the break before its t
     return run;
   });
   const area = { contains: (node) => node === area || runs.includes(node), querySelectorAll: () => runs, childNodes: runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = area;
   // A DOM range over the runs (each its own text node): a boundary in the
   // area itself is before every run, or after them at its end.
   const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : runs.indexOf(node) * 1000 + offset);
@@ -4260,14 +4310,43 @@ test("a selection's start counts the copy before it, with the break before its t
     selected.setEnd(runs[3], 5);
     return player.selectionStart(area);
   };
-  assert.equal(player.selectedText(area, (startAt(0, 0), selected)), "First para.\nSecond para.\nName\tValue");
+  assert.equal(player.selectedText(area, (startAt(0, 0), selected)), "First para.\n\nSecond para.\nName\tValue");
   // The first paragraph's start, and a place inside it.
   assert.equal(startAt(0, 0), 0);
   assert.equal(startAt(0, 6), 6);
-  // The second paragraph's start: after the first and the break.
-  assert.equal(startAt(1, 0), 12);
+  // The second paragraph's start: after the first and the blank line.
+  assert.equal(startAt(1, 0), 13);
   // The row's second cell: after the first cell and the tab.
-  assert.equal(startAt(3, 0), 30);
+  assert.equal(startAt(3, 0), 31);
+});
+
+test("a copy puts a blank line between blocks a gap apart, as SelectionModel::text does", (t) => {
+  const saved = ["getComputedStyle", "getSelection"].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]);
+  t.after(() => {
+    for (const [k, d] of saved) d ? Object.defineProperty(globalThis, k, d) : delete globalThis[k];
+  });
+  globalThis.getComputedStyle = () => ({ visibility: "visible" });
+  globalThis.getSelection = () => null;
+  const { player } = fakePlayer();
+  // Each text 20 high, with its top: two paragraphs 10 apart, a line 4
+  // under the second, then a row of two cells 10 under it, and a last
+  // paragraph 10 under the row.
+  const box = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 20 }) });
+  const texts = [["First para.", box(0)], ["Second para.", box(30)], ["Its next line.", box(54)], ["Name", box(84)], ["Value", box(84)], ["Last para.", box(114)]];
+  const runs = texts.map(([text, parentNode]) => ({ _run: 0, textContent: text, parentNode, contains: () => false }));
+  const everything = { intersectsNode: () => true, startContainer: null, endContainer: null };
+  const copy = (scale) => {
+    const area = { querySelectorAll: () => runs, getBoundingClientRect: () => ({ height: 200 * scale }), offsetHeight: 200 };
+    player.selectableText = () => true;
+    player.areaOf = () => area;
+    player.root = area;
+    return player.selectedText(area, everything);
+  };
+  // A gap of 8 points or more between two single-text rows is a blank
+  // line; a smaller one, and one above or below a row of cells, a newline.
+  assert.equal(copy(1), "First para.\n\nSecond para.\nIts next line.\nName\tValue\nLast para.");
+  // In a player scaled to twice its size, 10 pixels are 5 of its points.
+  assert.equal(copy(2), "First para.\nSecond para.\nIts next line.\nName\tValue\nLast para.");
 });
 
 test("a selectable view's selection carries the box around it", (t) => {

@@ -119,8 +119,11 @@ fn bar_part(
         let value = value.get()?;
         let part = render.render(value.panel.to_string(), value);
         Some(match grow {
-            // No narrower than what it draws: the tabs scroll first.
-            true => part.flex_1(),
+            // From what it draws, it grows into the room the tabs leave
+            // and never shrinks below it: the tabs scroll first. Not
+            // `flex-1`, whose zero basis lets it collapse to nothing
+            // and its content draw over the tabs.
+            true => part.flex_grow(1.0).flex_shrink_0(),
             false => part,
         })
     })
@@ -741,7 +744,9 @@ impl AreaCx {
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
         {
-            return self.resolve_bar(drag, zone, at);
+            return self
+                .resolve_bar(drag, zone, at)
+                .filter(|t| !self.is_own_slot(drag, t));
         }
         if !self.droppable() {
             return None;
@@ -766,6 +771,19 @@ impl AreaCx {
                 line: None,
             })
         })
+    }
+
+    /// Whether `target` is the slot `drag`'s panel already holds: a drop
+    /// there moves nothing, so it shows no insertion line (as the source
+    /// group's own content shows no indicator) and drops nothing.
+    fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
+        target.side.is_none()
+            && self.area.with(|area| {
+                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                    && area.group(target.group).is_some_and(|g| {
+                        g.panels.iter().position(|p| *p == drag.panel) == target.index
+                    })
+            })
     }
 
     /// Over a tab bar: the slot the pointer is at. The compact strip lists

@@ -108,6 +108,7 @@ fn files() -> impl IntoElement {
 | `id` | `string` | 在 `expanded`、`selected` 和事件中标识它：在树中唯一（重复的 id 会记录到日志，只有它的第一个项目会展开或被选中）。 |
 | `label` | `string` | 没有 `renderItem` 时行显示的内容，屏幕阅读器读出的内容，以及按首字母跳转匹配的内容。 |
 | `children` | `TreeItem[]` | 它下面的项目，按顺序。有子项目时它是文件夹：可以展开和收起。 |
+| `expandable` | `boolean` | 将空节点视为目录，可在展开时按需加载子项。 |
 | `disabled` | `boolean` | 用户不能选中、展开或收起它：点按和按键都会跳过它，应用 `disabled:` 样式。它的子项目仍按 `expanded` 显示。 |
 
 `renderItem` 为每个可见行收到一个 `TreeEntry`：项目的 `id`、`label` 和 `disabled`，它的 `depth`（顶层为 0，顶层项目之下为 1，……）以及它是否是 `folder`。它描述项目本身，行的状态则通过行的 class 表达：每个项目的绘制只创建一次，在行被选中、展开或收起时保留其视图，所以箭头能以过渡动画旋转。
@@ -139,7 +140,7 @@ fn files() -> impl IntoElement {
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | 用户选中了另一个项目（点按、方向键、Home、End、按首字母跳转）。 |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | 用户展开了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | 用户收起了 `id` 对应的项目，在 `onExpandedChange` 之后。 |
-| `onAction` | `.on_action(..)` | `{ id: string }` | 用户对 `id` 对应的项目执行了操作：在没有子项目的选中项上按 Return，或在任意项目上双击、连续轻点两次，在这次点按自己的事件之后。禁用的项目和禁用的树永远不会报告它。 |
+| `onAction` | `.on_action(..)` | `{ id: string }` | 用户对 `id` 对应的项目执行了操作：在选中的叶节点（非文件夹，不含 `expandable` 空目录）上按 Return，或在任意项目上双击、连续轻点两次，在这次点按自己的事件之后。禁用的项目和禁用的树永远不会报告它。 |
 
 选中项跟随方向键移动，所以文件浏览器在 `onAction` 中打开文件，而不是在 `onSelectedChange` 中：用方向键浏览时逐个预览，按 Return 或双击才打开用户想要的那个文件。
 
@@ -204,7 +205,7 @@ files?.revealItem("src/ui/tree.rs");
 | Right | 展开收起的文件夹；在展开的文件夹上，选中它的第一个可用的子项目。 |
 | Left | 收起展开的文件夹；在其他项目上，选中它的父项目。 |
 | Home、End | 选中第一行或最后一行。 |
-| Return | 展开或收起选中的文件夹；在没有子项目的项目上，对它执行操作（`onAction`）。 |
+| Return | 展开或收起选中的文件夹（包括 `expandable` 空目录）；在叶节点上，对它执行操作（`onAction`）。 |
 | Space | 展开或收起选中的文件夹；正在连续输入字母时，接在已输入内容后面。 |
 | 字母、数字 | 选中下一个标签以所输入内容开头的行。 |
 

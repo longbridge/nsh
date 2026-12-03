@@ -598,7 +598,6 @@ impl Decor {
             layer.setShadowPath(None);
         }
         let covered = covers_shadows && kind != Kind::Text;
-        let text = kind == Kind::Text;
         // The corner mask sits on the view's own layer when there is no
         // container: the visual masks that layer too, and chains its masks
         // under this one.
@@ -631,7 +630,7 @@ impl Decor {
                 style,
                 local,
                 radii,
-                text,
+                kind,
                 covered,
                 shape.opaque,
                 corner,
@@ -645,7 +644,7 @@ impl Decor {
                     style,
                     local,
                     radii,
-                    text,
+                    kind,
                     covered,
                     shape.opaque,
                     corner,

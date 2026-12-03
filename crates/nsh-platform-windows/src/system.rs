@@ -2473,21 +2473,56 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
     }
 }
 
-/// True when the clipboard has an image (a PNG or a bitmap).
+/// Encoded clipboard image formats checked before falling back to `CF_DIB`.
+fn registered_image_formats() -> [u32; 6] {
+    use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
+    // SAFETY: plain registrations of constant format names.
+    unsafe {
+        [
+            png_format(),
+            RegisterClipboardFormatW(w!("image/png")),
+            RegisterClipboardFormatW(w!("JPEG")),
+            RegisterClipboardFormatW(w!("image/jpeg")),
+            RegisterClipboardFormatW(w!("image/gif")),
+            RegisterClipboardFormatW(w!("image/webp")),
+        ]
+    }
+}
+
+/// True when the clipboard has an image (an encoded image format or a bitmap).
 pub(crate) fn clipboard_has_image() -> bool {
     use windows::Win32::System::{DataExchange::IsClipboardFormatAvailable, Ole::CF_DIB};
     // SAFETY: plain queries.
     unsafe {
-        IsClipboardFormatAvailable(png_format()).is_ok()
+        registered_image_formats()
+            .into_iter()
+            .filter(|&format| format != 0)
+            .any(|format| IsClipboardFormatAvailable(format).is_ok())
             || IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
     }
 }
 
-/// The clipboard's image: its PNG, else its bitmap as a BMP file.
+/// Picks the first registered image format whose bytes decode as a recognized
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as BMP.
+fn select_clipboard_image(
+    formats: &[u32],
+    read: impl Fn(u32) -> Option<Vec<u8>>,
+    dib: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    formats
+        .iter()
+        .copied()
+        .filter(|&format| format != 0)
+        .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
+        .or_else(|| dib().and_then(|dib| bmp_file(&dib)))
+}
+
+/// The clipboard's image: an encoded image format, else its bitmap as a BMP file.
 pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
-    clipboard_bytes(png_format())
-        .or_else(|| clipboard_bytes(u32::from(CF_DIB.0)).and_then(|dib| bmp_file(&dib)))
+    select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
+        clipboard_bytes(u32::from(CF_DIB.0))
+    })
 }
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
@@ -2628,6 +2663,55 @@ mod tests {
         assert_eq!(u32::from_le_bytes(file[2..6].try_into().unwrap()), 62);
         assert_eq!(u32::from_le_bytes(file[10..14].try_into().unwrap()), 54);
         assert_eq!(clipboard::image_size(&file), Some((2, 1)));
+    }
+
+    #[test]
+    fn clipboard_image_skips_unrecognized_encoded_formats_and_falls_back_to_dib() {
+        let formats = registered_image_formats();
+        assert_eq!(formats[0], png_format());
+        assert!(formats.iter().all(|&f| f != 0), "formats: {formats:?}");
+
+        // Valid 2x1 32-bit DIB used as the CF_DIB fallback.
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend([0xFF; 8]);
+
+        // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to BMP.
+        let jpeg_fmt = formats[3];
+        let gif_fmt = formats[4];
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
+            || Some(dib.clone()),
+        )
+        .expect("fallback to CF_DIB BMP");
+        assert_eq!(&picked[..2], b"BM");
+        assert_eq!(clipboard::image_size(&picked), Some((2, 1)));
+
+        // Corrupt image/jpeg alongside a valid later encoded format (image/gif)
+        // skips the corrupt format and returns the valid encoded image before DIB.
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| {
+                if fmt == jpeg_fmt {
+                    Some(b"not a jpeg".to_vec())
+                } else if fmt == gif_fmt {
+                    Some(gif.clone())
+                } else {
+                    None
+                }
+            },
+            || Some(dib.clone()),
+        )
+        .expect("select valid encoded image");
+        assert_eq!(picked, gif);
     }
 
     #[test]

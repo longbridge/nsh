@@ -768,6 +768,10 @@ expect Links off: a i
 expect From HTML: Hi there
 expect Text style: textStyle red
 expect Unknown tag: <US tech> up
+# HTML block alignment read into `align`; a document's aligned blocks show.
+expect Aligned: paragraph center, heading right, paragraph center, paragraph none
+expect Centered heading
+expect Right paragraph
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
@@ -1063,6 +1067,7 @@ style parent:parent:text:DetentFooter backgroundColor #234567ff
 listens parent:text:DetentBody onPanEnd
 prop label:Resize role adjustable
 frame label:Resize 175 0 40 6
+frame id:grabber-pill 0 0 24 4
 style label:Resize backgroundColor #123456ff
 event label:Resize onAccessibilityAction actionName=increment
 expect Detent: large
@@ -1075,6 +1080,7 @@ covers [props] detent
 covers [props] grabber
 covers [props] Sheet.grabberClass
 covers [props] Sheet.grabberStyle
+covers [props] Sheet.grabberContent
 covers [props] Sheet.grabberAccessibilityLabel
 covers [props] Sheet.footer
 covers [props] Sheet.footerClass
@@ -1690,6 +1696,18 @@ expect Expanded: src,src/ui
 expect Heard: expand src/ui
 expect Changes: 3
 expect tree.rs
+# An empty `expandable` item behaves as a folder: tapping expands it
+# without firing `onAction`.
+prop label:lazy accessibilityState expanded=false
+tap label:lazy
+expect Selected: lazy
+expect Expanded: src,src/ui,lazy
+expect Heard: expand lazy
+expect Changes: 4
+expect Acted: none
+prop label:lazy accessibilityState selected=true expanded=true
+tap label:lib.rs
+expect Selected: src/lib.rs
 # The ref's `focus`; with the tree's focus, the selected row shows
 # `focus:`, and stops when it leaves.
 tap id:focus
@@ -4901,7 +4919,7 @@ absent alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi 
 # number; the app's add control shows at the selection's end.
 tap text:42
 expect Selection: new 0-0
-expect Pressed: new 0
+expect Pressed: new 0 #42
 expect Add new 0-0
 # The ref clears and sets the selection (to the side's lines) and reads
 # its text.
@@ -5610,12 +5628,20 @@ style text:− opacity 0.5
 absent 2
 # The added line's row in the app's row height.
 frame id:diff-line:new:2 0 0 22 30
+expect PadContent 126
+expect PadHunk 0@54
+# Tapping code with selectLineOnPress selects the line and emits onLineNumberPress.
+tap text:B
+expect CodePressed new 1 #2
+expect CodeSelection new 1-1
 covers [events] DiffView.onStatsChange
 covers [props] DiffView.indicators
 covers [props] DiffView.classes
 covers [props] DiffView.styles
 covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
+covers [props] contentInset
+covers [props] DiffView.selectLineOnPress
 
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.

@@ -331,6 +331,19 @@ the viewport in points (390 × 844 by default), rounded up to whole Cells. `app.
 screen as UTF-8 JSON, one entry per Cell with its symbol, colors and modifiers, so a test can compare renders exactly
 ([Testing](./testing-and-trace.md#on-a-real-platform)).
 
+## Packaging
+
+```sh
+nsh package my-app --target tui
+```
+
+makes a terminal app for this machine's OS and processor: `.nsh/out/<Name>/` with the executable (the app's name in
+lower case, `<name>.exe` on Windows) and the bundle, assets and `app.json` in `nsh/` beside it, and the same as
+`<Name>.tar.gz` to ship. The executable is the terminal host: an app with Rust crates (`nsh.json` `"rust"` or
+`"root"`) gets its own, built optimized with them, as `nsh run --target tui` runs it; a TSX app gets the prebuilt
+one. It runs the bundle next to it (a symlink to it, say in `~/.local/bin`, still finds it) and leaves the command line
+to the app; `nsh.json` `tui.pointsPerCell` and `"dataDir"` apply. Build it on each OS and processor you ship for.
+
 ## Running a bundle
 
 The development host also runs a built bundle on its own, or connects to a development server you start yourself:

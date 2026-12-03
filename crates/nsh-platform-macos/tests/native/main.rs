@@ -51,6 +51,8 @@ mod ime;
 #[cfg(all(target_os = "macos", feature = "js"))]
 mod implicit_quit;
 #[cfg(target_os = "macos")]
+mod input_align;
+#[cfg(target_os = "macos")]
 mod input_baseline;
 #[cfg(target_os = "macos")]
 mod input_clip;
@@ -76,6 +78,8 @@ mod keymap_ime;
 mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
+#[cfg(target_os = "macos")]
+mod menu_copy;
 #[cfg(target_os = "macos")]
 mod menu_labels;
 #[cfg(target_os = "macos")]
@@ -108,6 +112,8 @@ mod refresh_dismiss;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(all(target_os = "macos", feature = "dev"))]
+mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
 mod scroll_indicator_layout;
 #[cfg(target_os = "macos")]
@@ -134,6 +140,8 @@ mod web_file_input;
 mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
+#[cfg(target_os = "macos")]
+mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
@@ -222,6 +230,8 @@ fn main() {
                 window_alert::run();
             } else if std::env::var_os("NSH_FOCUS_SELECTION_CHECK_ONLY").is_some() {
                 focus_selection::run();
+            } else if std::env::var_os("NSH_INPUT_ALIGN_CHECK_ONLY").is_some() {
+                input_align::run();
             } else if std::env::var_os("NSH_INPUT_BASELINE_CHECK_ONLY").is_some() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
@@ -258,6 +268,8 @@ fn main() {
                 zoom::run();
             } else if std::env::var_os("NSH_IME_CHECK_ONLY").is_some() {
                 ime::run();
+            } else if std::env::var_os("NSH_MENU_COPY_CHECK_ONLY").is_some() {
+                menu_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
@@ -272,6 +284,11 @@ fn main() {
                 deleted_tracking::run();
                 #[cfg(not(feature = "dev"))]
                 panic!("deleted_tracking needs --features dev");
+            } else if std::env::var_os("NSH_SCROLL_INDICATOR_HOLD_CHECK_ONLY").is_some() {
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
+                #[cfg(not(feature = "dev"))]
+                panic!("scroll_indicator_hold needs --features dev");
             } else if std::env::var_os("NSH_REFRESH_DISMISS_CHECK_ONLY").is_some() {
                 refresh_dismiss::run();
             } else if std::env::var_os("NSH_DOWNLOAD_REDIRECT_CHECK_ONLY").is_some() {
@@ -298,6 +315,8 @@ fn main() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
+            } else if std::env::var_os("NSH_WINDOW_BLUR_CHECK_ONLY").is_some() {
+                window_blur::run();
             } else if std::env::var_os("NSH_WINDOW_HOVER_CHECK_ONLY").is_some() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
@@ -336,10 +355,12 @@ fn main() {
                 mask_corners::run();
                 menu_labels::run();
                 menu_lifetime::run();
+                menu_copy::run();
                 file_panels::run();
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
+                window_blur::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
@@ -354,6 +375,7 @@ fn main() {
                 fitting_input::run();
                 input_focus::run();
                 input_baseline::run();
+                input_align::run();
                 input_line_height::run();
                 input_restyle::run();
                 input_press::run();
@@ -369,6 +391,8 @@ fn main() {
                 deleted_tracking::run();
                 refresh_dismiss::run();
                 clamped_scroll::run();
+                #[cfg(feature = "dev")]
+                scroll_indicator_hold::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();

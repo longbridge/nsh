@@ -109,21 +109,23 @@ use windows::{
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::ANSI_CHARSET,
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE, CFM_SPACING,
-                CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO,
-                EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SES_USECTF, TM_MULTICODEPAGE,
-                TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
-                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
-                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE,
+                CFM_SPACING, CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS,
+                EM_GETSCROLLPOS, EM_REDO, EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS,
+                EM_SETSCROLLPOS, EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING,
+                ENM_CHANGE, ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION,
+                IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER,
+                PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA,
+                SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO, TM_RICHTEXT,
+                TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -874,6 +876,9 @@ impl InputState {
             } else {
                 0
             };
+            if old != RECT::default() {
+                e.shift_caret(client.left - old.left, client.top - old.top);
+            }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
@@ -1028,7 +1033,18 @@ impl InputState {
         e.update(
             |p| {
                 let cf = &mut p.char_format;
+                // The character set too: without it RichEdit takes the
+                // system message font's, and when a tool has set that to
+                // GB2312 (noMeiryoUI with a Chinese UI font), GDI maps a
+                // Latin-only face (Consolas, Cascadia Mono) to a font with
+                // GB2312 glyphs instead (#3956). And ANSI, not
+                // `DEFAULT_CHARSET`: under a Chinese keyboard layout RichEdit
+                // gives each typed ASCII character its own Latin font
+                // (Calibri) unless the run is ANSI already. Chinese text
+                // still falls back per run, to the face itself when it has
+                // the glyphs.
                 cf.Base.dwMask = CFM_FACE
+                    | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
                     | CFM_BOLD
@@ -1045,6 +1061,7 @@ impl InputState {
                 cf.Base.crTextColor = colorref(color);
                 cf.sSpacing = (style.letter_spacing.0 * s * twips).round() as i16;
                 copy_face_name(&mut cf.Base.szFaceName, &resolved.gdi_name);
+                cf.Base.bCharSet = ANSI_CHARSET;
                 let pf = &mut p.para_format;
                 pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
                 pf.Base.wAlignment = match config.align {
@@ -5258,6 +5275,195 @@ mod tests {
         }
         // SAFETY: destroys the window created above.
         let _ = unsafe { DestroyWindow(hwnd) };
+        blur(&view);
+    }
+
+    /// #3956: a system message font set to GB2312 (noMeiryoUI with a Chinese
+    /// UI font) made Consolas inputs draw in another font. The input sets
+    /// `ANSI_CHARSET` itself, so the system's character set never applies.
+    #[test]
+    fn latin_face_ignores_a_cjk_system_charset() {
+        use windows::Win32::{
+            Graphics::Gdi::GB2312_CHARSET,
+            UI::Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+        };
+        let surface = Surface::new(Default::default());
+        let (_, plain, _) = make_input_with_family(&surface, 3956, "Consolas", "Il1 0O");
+        let (_, input, _) = make_input_with_family(&surface, 3957, "Consolas", "Il1 0O");
+        let (expected, _) = render_input(&plain);
+
+        // What RichEdit took from such a system without a character set.
+        input.with_editor(|e| {
+            e.update(
+                |p| {
+                    p.char_format.Base.dwMask |= CFM_CHARSET;
+                    p.char_format.Base.bCharSet = GB2312_CHARSET;
+                },
+                TXTBIT_CHARFORMATCHANGE,
+            );
+        });
+        assert_ne!(
+            render_input(&input).0,
+            expected,
+            "GB2312 no longer changes how Consolas draws; the test proves nothing"
+        );
+
+        input.apply_formats();
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+        input.send(
+            EM_GETCHARFORMAT,
+            SCF_SELECTION as usize,
+            &mut cf as *mut _ as isize,
+        );
+        assert_eq!(cf.Base.bCharSet, ANSI_CHARSET);
+        assert_eq!(
+            render_input(&input).0,
+            expected,
+            "Consolas drew in another font"
+        );
+
+        // Chinese still falls back to a font that has it.
+        let (_, cjk, _) = make_input_with_family(&surface, 3958, "Consolas", "中文");
+        assert!(render_input(&cjk).1.is_some(), "Chinese drew no ink");
+    }
+
+    /// #3956: under a Chinese keyboard layout (Microsoft Pinyin, typing
+    /// Latin letters), RichEdit gave every typed ASCII character Calibri
+    /// unless the run was ANSI. Typed Latin keeps the input's face; typed
+    /// Chinese still falls back, to the face itself when it has the glyphs.
+    #[test]
+    fn typed_latin_keeps_the_face_under_a_chinese_keyboard() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+                Input::KeyboardAndMouse::{
+                    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, ActivateKeyboardLayout, GetKeyboardLayout,
+                    KLF_ACTIVATE, LoadKeyboardLayoutW,
+                },
+            },
+            core::w,
+        };
+        // SAFETY: switches this test thread's layout, restored below.
+        let before = unsafe { GetKeyboardLayout(0) };
+        let chinese = unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        assert_eq!(chinese.0 as usize & 0xffff, 0x0804);
+        let faces = |input: &InputState| {
+            (0..input.with_editor(|e| e.text_units().len()).unwrap_or(0))
+                .map(|i| {
+                    input.send(EM_SETSEL, i, i as isize + 1);
+                    let mut cf = CHARFORMAT2W::default();
+                    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                    input.send(
+                        EM_GETCHARFORMAT,
+                        SCF_SELECTION as usize,
+                        &mut cf as *mut _ as isize,
+                    );
+                    let face = String::from_utf16_lossy(&cf.Base.szFaceName);
+                    face.trim_end_matches(' ').to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let surface = Surface::new(Default::default());
+        for (id, family) in [(3959, "Consolas"), (3960, "SimSun")] {
+            let (_, input, _) = make_input_with_family(&surface, id, family, "ab");
+            input.send(EM_SETSEL, 2, 2);
+            for c in "iiii".chars() {
+                input.send(WM_CHAR, c as usize, 1);
+            }
+            assert_eq!(faces(&input), vec![family; 6], "typed Latin in {family}");
+            input.send(EM_SETSEL, 6, 6);
+            input.send(WM_CHAR, '中' as usize, 1);
+            let faces = faces(&input);
+            assert_eq!(faces.len(), 7);
+            // Whether RichEdit swaps Consolas for a CJK face depends on the
+            // runner's installed fonts and font linking, so only the SimSun
+            // case is asserted here.
+            if family == "SimSun" {
+                assert_eq!(faces[6], family, "typed Chinese left SimSun");
+            }
+        }
+        // SAFETY: the layout this thread had.
+        let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
+    }
+
+    #[test]
+    fn translating_a_focused_field_shifts_its_cached_caret_with_the_client_rect() {
+        use windows::Win32::Graphics::{
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(25, nsh_core::ViewKind::Input);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        config(&surface, &view, &InputConfig::default());
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+        );
+        value(&view, "Hello world", 1);
+        focus(&view);
+        set_selection(&view, 5, 5);
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U {
+            width: 400,
+            height: 200,
+        };
+        // SAFETY: a COM call making a bitmap of this thread's device.
+        let target = unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.expect("target");
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("initial draw");
+
+        let before = input.caret_rect().expect("caret before move");
+        assert!(
+            before.0 > 0.0 && before.3 > 0.0,
+            "caret at middle character must have non-zero x and height: {before:?}"
+        );
+
+        // Small overlapping translation of the field: RichEdit receives
+        // TXTBIT_CLIENTRECTCHANGE without re-issuing TxSetCaretPos even across
+        // a redraw, so the cached caret must shift with the client rect.
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(22.0), Points(36.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        input.follow(&view);
+        let after_follow = input.caret_rect().expect("caret after follow");
+        assert!(
+            (after_follow.0 - before.0).abs() <= 1.0 && (after_follow.1 - before.1).abs() <= 1.0,
+            "caret drifted after follow: before={before:?} after_follow={after_follow:?}"
+        );
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("post-move draw");
+
+        let after_draw = input.caret_rect().expect("caret after move and draw");
+        assert!(
+            (after_draw.0 - before.0).abs() <= 1.0 && (after_draw.1 - before.1).abs() <= 1.0,
+            "caret drifted relative to moved field after draw: before={before:?} after_draw={after_draw:?}"
+        );
         blur(&view);
     }
 }

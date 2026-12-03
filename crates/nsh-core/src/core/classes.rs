@@ -565,14 +565,18 @@ impl<M: TextEngine> Core<M> {
     /// for the pointer resting on a view, never for Full Keyboard Access
     /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
     /// `ToolTipService` shows a tooltip for the keyboard's focus and the
-    /// WAI-ARIA tooltip pattern for a focus on its trigger. Even there a
-    /// focus before any input (an `autoFocus` at launch) shows none: the
-    /// user moved nothing.
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. A terminal
+    /// does on every OS: it is keyboard first and has no AppKit tooltip,
+    /// its OS only names the machine it runs on. Even there a focus before
+    /// any input (an `autoFocus` at launch) shows none: the user moved
+    /// nothing.
     fn focus_shows_hints(&self) -> bool {
-        !matches!(
-            self.components.environment.os,
-            crate::platform::Os::MacOs | crate::platform::Os::Ios
-        )
+        let environment = &self.components.environment;
+        environment.idiom == crate::platform::Idiom::Terminal
+            || !matches!(
+                environment.os,
+                crate::platform::Os::MacOs | crate::platform::Os::Ios
+            )
     }
 
     fn keyboard_moves_focus(&self) -> bool {
@@ -1365,6 +1369,20 @@ impl<M: TextEngine> Core<M> {
             .collect();
         for host in hosts {
             self.update_user_class(host);
+        }
+        let given: Vec<_> = self
+            .components
+            .instances
+            .iter()
+            .filter_map(|(&host, inst)| {
+                let class = inst.given.as_ref()?.class.as_ref()?;
+                (!class.trim().is_empty()).then_some((host, class.clone()))
+            })
+            .collect();
+        for (host, class) in given {
+            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
+                self.components.mark(host);
+            }
         }
         // The app's classes on the views' elements (`app_class`).
         let nodes: Vec<_> = self

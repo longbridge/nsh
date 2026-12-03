@@ -194,6 +194,7 @@ on iOS), use a [Dialog](./dialog.md) with `presentation="pageSheet"`.
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | the smallest | The detent it rests at first, without `detent`. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | Shows a grabber at the top of the panel. |
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the grabber. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | Visual content rendered inside the grabber, separate from its touch and accessibility frame. |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | What screen readers call the grabber. |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows at the bottom of the panel; with detents, at the bottom of what shows. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the footer. |
