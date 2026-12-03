@@ -63469,9 +63469,19 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         ],
     );
     c.commit().unwrap();
+    // The row moves down 5 in the same commit: the old view goes onto the
+    // new bounds as laid out after it.
     apply(
         &mut c,
         vec![
+            style_op(
+                2,
+                &[
+                    ("flexDirection", StyleValue::Str("row")),
+                    ("height", Number(100.0)),
+                    ("paddingTop", Number(5.0)),
+                ],
+            ),
             Op::Remove {
                 parent: 4,
                 child: 8,
@@ -63521,7 +63531,8 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         super::shared::DEFAULT_SHARED_TRANSITION.duration_ms
     );
     // The old one fades out: its removal runs a delete phase, and it moves
-    // onto the new bounds first: (50, 30), 40×40, in its parent at (0, 0).
+    // onto the new bounds first: (50, 35) in the window, 40×40, in its
+    // parent now at (0, 5).
     let at = batch
         .items
         .iter()

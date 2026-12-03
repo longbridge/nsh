@@ -66,8 +66,8 @@ struct Leaving {
     name: Arc<str>,
     /// Where it showed in the window.
     frame: Bounds<Points>,
-    /// Its frame in its parent.
-    local: Bounds<Points>,
+    /// Its parent (key and id), where it moves to its pair's bounds.
+    parent: (Key, NodeId),
     id: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
@@ -171,12 +171,16 @@ impl<M: TextEngine> Core<M> {
             };
             if let Some(frame) = self.window_frame(k) {
                 let node = &self.nodes[k as usize];
-                let (id, local) = (node.id, node.frame);
+                let id = node.id;
+                let parent = (
+                    node.parent,
+                    self.nodes.get(node.parent as usize).map_or(id, |p| p.id),
+                );
                 let style = self.mounted_view_style(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
-                    local,
+                    parent,
                     id,
                     style,
                 });
@@ -230,7 +234,7 @@ impl<M: TextEngine> Core<M> {
             let bounds = s.bounds;
             let Leaving {
                 frame: from,
-                local: old_local,
+                parent: old_parent,
                 id: old,
                 style: old_style,
                 ..
@@ -273,15 +277,15 @@ impl<M: TextEngine> Core<M> {
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
             ]);
             if bounds {
-                // Where the old view goes in its parent: onto the new one's
-                // bounds, as the new view moves from its own.
-                let old_target = Bounds {
-                    origin: point(
-                        old_local.origin.x + (origin.x + target.origin.x - from.origin.x),
-                        old_local.origin.y + (origin.y + target.origin.y - from.origin.y),
-                    ),
-                    size: target.size,
-                };
+                // Where the old view goes in its parent (as laid out now):
+                // onto the new one's bounds.
+                let old_target = self.in_parent(
+                    old_parent,
+                    Bounds {
+                        origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
+                        size: target.size,
+                    },
+                );
                 self.crossfade(key, id, old, old_target, &old_style, transition);
             }
             self.lift_shared(key, id, &transition);
@@ -365,7 +369,7 @@ impl<M: TextEngine> Core<M> {
         key: Key,
         id: NodeId,
         old: NodeId,
-        old_target: Bounds<Points>,
+        old_target: Option<Bounds<Points>>,
         old_style: &ViewStyle,
         transition: LayoutTransition,
     ) {
@@ -401,7 +405,7 @@ impl<M: TextEngine> Core<M> {
             .unwrap_or_default();
         // It moves onto the new bounds (an update) as it fades (a delete).
         let fade = LayoutAnimation {
-            update: Some(transition),
+            update: old_target.map(|_| transition).or(before.update),
             delete: Some(LayoutTransition {
                 property: LayoutProperty::Opacity,
                 ..transition
@@ -412,13 +416,8 @@ impl<M: TextEngine> Core<M> {
             .insert(at + 1, MountItem::LayoutAnimation(before));
         self.mount.splice(
             at..at,
-            [
-                MountItem::LayoutAnimation(fade),
-                MountItem::Frame {
-                    id: old,
-                    frame: old_target,
-                },
-            ],
+            std::iter::once(MountItem::LayoutAnimation(fade))
+                .chain(old_target.map(|frame| MountItem::Frame { id: old, frame })),
         );
     }
 
@@ -511,6 +510,40 @@ impl<M: TextEngine> Core<M> {
     /// out, a spare list cell, scrolled out of its viewport).
     fn window_frame(&self, key: Key) -> Option<Bounds<Points>> {
         self.window_frame_in(key, true)
+    }
+
+    /// `frame`, in the window, in the coordinates of `parent`'s children
+    /// (its key and id: through its scroll offset and zoom when it
+    /// scrolls): `None` once it is released or not laid out.
+    fn in_parent(
+        &self,
+        (parent, id): (Key, NodeId),
+        frame: Bounds<Points>,
+    ) -> Option<Bounds<Points>> {
+        if parent == NO_KEY || parent == self.root {
+            return Some(frame);
+        }
+        let node = self.nodes.get(parent as usize)?;
+        if node.id != id {
+            return None;
+        }
+        let o = self.window_frame_unclipped(parent)?.origin;
+        let (mut x, mut y) = (frame.origin.x.0 - o.x.0, frame.origin.y.0 - o.y.0);
+        let mut size = frame.size;
+        if let Some(scroll) = node.scroll.as_deref()
+            && !node.list.as_ref().is_some_and(|l| l.parent)
+        {
+            let (dx, dy) = self.content_offset(scroll, node.list.as_deref());
+            let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
+            x = (x + dx) / z;
+            y = (y + dy) / z;
+            size.width = px(size.width.0 / z);
+            size.height = px(size.height.0 / z);
+        }
+        Some(Bounds {
+            origin: point(px(x), px(y)),
+            size,
+        })
     }
 
     /// Where `key`'s frame lies in the window, its viewports not cutting
