@@ -1,30 +1,34 @@
 ---
 title: nshpkg
-description: "An nshpkg is an NSH module built into one file that an installed app can load: to replace the module it shipped with, or to add features beside it. What it can and cannot carry, and where it fits, with a closed-source Pro edition as an example."
+description: "An nshpkg is a JS/TSX module built into one file that an installed app can load: to replace the module it shipped with, or to add features beside it. It never carries Rust. What it can and cannot carry, and where it fits, with a closed-source Pro edition as an example."
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-An nshpkg (`.nshpkg`) is an NSH module, built by `nsh publish` into a single file: the module's compiled code (JS
-bundle and QuickJS bytecode, built from TSX or TS) and the assets it imports. An installed NSH app can load it in two
-ways:
+An nshpkg (`.nshpkg`) is a JS/TSX module, built by `nsh publish` into a single file. It holds only the module's
+JS code (the bundle and QuickJS bytecode, built from TSX or TS), its source map and the assets it imports. An
+installed NSH app can load it in two ways:
 
 - **Instead of the module it shipped with.** The app now runs the package's screens and logic. This is how an app gets
   a new version of its UI and logic without a new app build.
 - **Next to it.** The package adds pages, tools or menu items to the app it runs in.
 
-The app that loads it can be a TSX app, a Rust app, or a native iOS, Android or desktop app that embeds NSH. A package
-never contains native code: Rust, whether the app's own or an [nshm](./nshm.md), is compiled into the app and ships
-with an app build. A package uses the Rust the installed app already has.
+> [!IMPORTANT]
+> nshpkg only distributes JS/TSX modules. Rust, whether the app's own crate in `ext/` or an [nshm](./nshm.md), is
+> compiled into the host app and ships with an app build. It cannot be put in a package or updated through one. A
+> package can only call the Rust the installed app already has.
+
+The host app can be a TSX app, a Rust app that runs a TSX module, or a native iOS, Android or desktop app that embeds
+NSH. In every case, what the package replaces or adds is the JS/TSX part, never the Rust part.
 
 The package is signed, and the app checks the signature against keys it trusts before running it. Signing protects
 the package; it is not what the package is for.
 
 ## What a package carries
 
-A package holds what `nsh publish` builds from the module: its code, the images and fonts it imports, and the
+A package holds what `nsh publish` builds from the JS/TSX module: its JS code, the images and fonts it imports, and the
 capabilities it declares. Everything else belongs to the installed app.
 
 | Change | Package | New app build |
