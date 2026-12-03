@@ -62365,3 +62365,80 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
     assert_eq!(style.outline.offset, px(-2.0));
 }
+
+/// A bubble sized by its content in a 200pt column, holding wrapping text
+/// above a horizontal scroll (or a plain view) of `wide` points: the frames
+/// of the bubble and of the text (#4182).
+fn widened_bubble(scroll: bool, wide: f32) -> (Bounds<Points>, Bounds<Points>) {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("maxWidth", StyleValue::Number(200.0)),
+                ("alignItems", StyleValue::Str("flex-start")),
+            ],
+        ),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("padding", StyleValue::Number(10.0))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::Text,
+        },
+        Op::CreateText {
+            id: 5,
+            text: "x".repeat(50),
+        },
+        Op::Create {
+            id: 6,
+            tag: if scroll { Tag::Scroll } else { Tag::View },
+        },
+        Op::Create {
+            id: 7,
+            tag: Tag::View,
+        },
+        style_op(
+            7,
+            &[
+                ("width", StyleValue::Number(wide)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ),
+    ];
+    if scroll {
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Horizontal(true),
+        });
+    }
+    for (parent, child) in [(4, 5), (6, 7), (3, 4), (3, 6), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    (frame_of(&batch, 3).unwrap(), frame_of(&batch, 4).unwrap())
+}
+
+#[test]
+fn a_bubble_widened_by_its_content_is_as_tall_as_its_text_there() {
+    for scroll in [false, true] {
+        let (bubble, text) = widened_bubble(scroll, 300.0);
+
+        assert_eq!(
+            bubble.size.height.0,
+            text.size.height.0 + 20.0 + 20.0,
+            "scroll={scroll}"
+        );
+    }
+}
