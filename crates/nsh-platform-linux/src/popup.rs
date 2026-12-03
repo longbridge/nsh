@@ -461,11 +461,26 @@ fn placed(popup: &Popup) {
     let origin = point(px(x.round()), px(y.round()));
     // The compositor shrinks a popup the screen has no room for
     // (`resize_x`, `resize_y`): the frame's share of what it gave is the
-    // overlay's room there.
+    // overlay's room there. The popover lays the painter out from the
+    // surface's start whichever side was cut, so the frame keeps what is
+    // past its start: a cut that takes only the margin on one side (a
+    // shadow reaching past the screen's edge) leaves the frame whole, and
+    // counting both margins would shrink the overlay again on every
+    // configure.
     let frame = view.state().frame;
     let shown = size(
-        px((gdk_surface.width() as f32 - mx * 2.0).min(frame.size.width.0)),
-        px((gdk_surface.height() as f32 - my * 2.0).min(frame.size.height.0)),
+        px(room(
+            gdk_surface.width() as f32,
+            painter_at.x(),
+            mx,
+            frame.size.width.0,
+        )),
+        px(room(
+            gdk_surface.height() as f32,
+            painter_at.y(),
+            my,
+            frame.size.height.0,
+        )),
     );
     if popup.told.get() != Some((origin, placement, shown)) {
         popup.told.set(Some((origin, placement, shown)));
@@ -489,6 +504,12 @@ fn placed(popup: &Popup) {
             s.set_input_region(Some(&cairo::Region::create_rectangle(&rect)));
         }
     });
+}
+
+/// The length of an overlay's frame (`frame` long, `margin` past the
+/// painter's start at `painter_at`) a popup surface `surface` long shows.
+fn room(surface: f32, painter_at: f32, margin: f32, frame: f32) -> f32 {
+    (surface - painter_at - margin).min(frame)
 }
 
 /// Input on `popup`'s surface goes to its root view's input, as if it
@@ -709,6 +730,22 @@ mod tests {
 
     fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds<Points> {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    #[test]
+    fn a_cut_in_the_margin_leaves_the_frame_its_room() {
+        // A 44-point menu with 66 points of shadow round it, its surface
+        // 13 short where the shadow reached past the screen's edge: the
+        // frame is whole, so the overlay keeps its room (it shrank by 13
+        // on every configure when both margins were taken off).
+        assert_eq!(room(163.0, 0.0, 66.0, 44.0), 44.0);
+        assert_eq!(room(176.0, 0.0, 66.0, 44.0), 44.0);
+    }
+
+    #[test]
+    fn a_cut_past_the_margin_takes_from_the_frame() {
+        // 300 points of menu where the screen has room for 200 of surface.
+        assert_eq!(room(200.0, 0.0, 66.0, 300.0), 134.0);
     }
 
     #[test]
