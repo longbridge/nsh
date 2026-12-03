@@ -710,10 +710,11 @@ rings of box shadows are missing from it, and so are outer box shadows under an 
 `shadowPath` casters, `visual.rs`). The composited picture also differs from the fallback in two ways a test may
 see: the window's rounded bottom corners are clear, and a sheet dims the window under it, as on screen.
 
-`brightness()` below 1 is a black sublayer veil, which in-process rendering draws, so the screenshot fallback,
-shader input pictures and page-transition pictures show the dimming. Above 1 it is a Core Image layer filter, which
-those pictures ignore, so a view brighter than 1 is shown without the brightening in them; only the window server's
-composited screenshot shows it.
+`brightness()` below 1 on an opaque background is a black sublayer veil, which in-process rendering draws, so the
+screenshot fallback, shader input pictures and page-transition pictures show the dimming. Otherwise it is the Core
+Image color matrix: above 1, and below 1 where the view's background is transparent or partly transparent, where a
+veil would darken empty areas that CSS keeps clear. Those pictures ignore the filter, so a view drawn with it is
+shown without the change in them; only the window server's composited screenshot shows it.
 
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
 the agent does goes through the window server's input or screen capture. Input is posted to the

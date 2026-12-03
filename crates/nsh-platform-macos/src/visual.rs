@@ -1,7 +1,7 @@
 //! Effects beyond classic view styles, as Core Animation layers of a view:
 //! layered and inset box shadows, gradient backgrounds, outlines, a
-//! brightness veil below 1 and color matrix above 1, `mixBlendMode` and a
-//! backdrop (an `NSVisualEffectView`
+//! brightness veil below 1 under an opaque background and the color matrix
+//! otherwise, `mixBlendMode` and a backdrop (an `NSVisualEffectView`
 //! blurring what the window shows behind the view: Core Animation's
 //! `backgroundFilters` do nothing in AppKit windows): its material from
 //! `macos={{ backdrop }}`, or core's popover material; or, for
@@ -488,6 +488,23 @@ fn set_glass_tint(view: &NSView, tint: Option<Color>) {
     let _: () = unsafe { msg_send![view, setTintColor: color.as_deref()] };
 }
 
+/// Whether a view draws an opaque background over its whole box: the
+/// background color at full alpha, or (where the view draws gradient
+/// backgrounds, unlike text) a gradient whose every stop is opaque. A
+/// brightness veil would darken nothing that shows through such a
+/// background; a transparent or partly transparent one keeps the color
+/// matrix, so empty areas stay transparent as CSS keeps them.
+pub(crate) fn opaque_background(background: Color, style: &ViewStyle, text: bool) -> bool {
+    let opaque = |color: Color| color.0 & 0xff == 0xff;
+    opaque(background)
+        || (!text
+            && style.effects.as_ref().is_some_and(|e| {
+                e.background_images
+                    .iter()
+                    .any(|g| g.stops.iter().all(|stop| opaque(stop.color)))
+            }))
+}
+
 /// Whether `style` has effects that draw outside the box (they need an
 /// unclipped layer, so clipping moves to a content view).
 pub(crate) fn draws_outside(style: &ViewStyle) -> bool {
@@ -583,9 +600,11 @@ impl Visual {
     }
 
     /// Shapes the effect layers of `view` (in its own `layer`) after
-    /// `style`; `filled`: an opaque fill layer covers the box; `corner`: the
-    /// decoration's corner mask when it is on `layer` (see [`Self::set_masks`]);
-    /// `heading`: the size a running layout animation takes the box to.
+    /// `style`; `filled`: an opaque fill layer covers the box; `opaque`:
+    /// the view's own background covers the whole box, so a brightness veil
+    /// hides nothing; `corner`: the decoration's corner mask when it is on
+    /// `layer` (see [`Self::set_masks`]); `heading`: the size a running
+    /// layout animation takes the box to.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &mut self,
@@ -596,6 +615,7 @@ impl Visual {
         radii: CornerRadii,
         text: bool,
         filled: bool,
+        opaque: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
@@ -642,16 +662,13 @@ impl Visual {
         });
         // AppKit applies a layer's Core Image filters only when its view
         // asks it to; a view that never had brightness keeps the default.
-        // Below 1 the veil is exact and drawn by in-process pictures too,
-        // which ignore the filter.
+        // Below 1 on an opaque background the veil is exact and drawn by
+        // in-process pictures too, which ignore the filter.
         let had_brightness = self.brightness.is_some();
-        if brightness > 1.0 && !had_brightness {
-            view.ns().setLayerUsesCoreImageFilters(true);
-        }
-        self.set_brightness(layer, brightness);
-        self.set_veil(layer, brightness, local, radii);
-        if brightness <= 1.0 && had_brightness {
-            view.ns().setLayerUsesCoreImageFilters(false);
+        let matrix = self.set_brightness(layer, brightness, opaque);
+        self.set_veil(layer, brightness, opaque, local, radii);
+        if matrix != had_brightness {
+            view.ns().setLayerUsesCoreImageFilters(matrix);
         }
         let blur = effects.map_or(0.0, |e| {
             e.backdrop_filters
@@ -1005,36 +1022,50 @@ impl Visual {
         });
     }
 
-    /// `brightness()` above 1 as CSS multiplies it: a Core Image color matrix
-    /// on the view's layer scales each color channel by `brightness` and
-    /// leaves alpha alone. Black stays black at any factor, unlike a veil,
-    /// which lifts it to grey above 1 and lowers contrast. At or below 1 this
-    /// removes the filter; below 1 [`Self::set_veil`] draws instead.
-    fn set_brightness(&mut self, layer: &CALayer, brightness: f32) {
-        if brightness <= 1.0 {
+    /// `brightness()` as CSS multiplies it: a Core Image color matrix on the
+    /// view's layer scales each color channel by `brightness` and leaves
+    /// alpha alone. Black stays black at any factor, unlike a veil, which
+    /// lifts it to grey above 1 and lowers contrast. Above 1 it always
+    /// draws the matrix, and below 1 when the background is transparent or
+    /// partly transparent, so empty areas stay clear; below 1 on an opaque
+    /// background [`Self::set_veil`] draws instead. Returns whether the
+    /// layer carries the matrix.
+    fn set_brightness(&mut self, layer: &CALayer, brightness: f32, opaque: bool) -> bool {
+        let matrix = brightness > 1.0 || (brightness < 1.0 && !opaque);
+        if !matrix {
             if self.brightness.take().is_some() {
                 // SAFETY: clearing the Core Image filters this set.
                 unsafe { layer.setFilters(None) };
             }
-            return;
+            return false;
         }
         if self.brightness == Some(brightness) {
-            return;
+            return true;
         }
         let Some(filter) = Self::brightness_filter(brightness) else {
             // Core Image is not loaded: draw as at 1 rather than a veil.
             log::error!("brightness({brightness}) needs Core Image, which is unavailable");
-            return;
+            return false;
         };
         // SAFETY: the array holds the Core Image filter the layer draws with.
         unsafe { layer.setFilters(Some(&NSArray::from_retained_slice(&[filter]))) };
         self.brightness = Some(brightness);
+        true
     }
 
-    /// `brightness()` below 1: a black veil over the view (exact for opaque
-    /// content). Brighter values use the color matrix.
-    fn set_veil(&mut self, layer: &CALayer, brightness: f32, local: CGRect, radii: CornerRadii) {
-        if brightness >= 1.0 {
+    /// `brightness()` below 1 on an opaque background: a black veil over the
+    /// view (exact where nothing beneath shows through). A transparent
+    /// background keeps the color matrix instead, so its empty areas stay
+    /// transparent as CSS keeps them.
+    fn set_veil(
+        &mut self,
+        layer: &CALayer,
+        brightness: f32,
+        opaque: bool,
+        local: CGRect,
+        radii: CornerRadii,
+    ) {
+        if !(brightness < 1.0 && opaque) {
             if let Some(v) = self.veil.take() {
                 v.removeFromSuperlayer();
             }
@@ -1659,7 +1690,7 @@ mod tests {
             ]
         };
 
-        visual.set_brightness(&layer, 2.0);
+        visual.set_brightness(&layer, 2.0, true);
         assert_eq!(matrix(&layer), scaled(2.0));
         assert_eq!(visual.brightness, Some(2.0));
         // What the matrix does to two colors CSS's brightness(2) multiplies:
@@ -1670,23 +1701,23 @@ mod tests {
         assert_eq!(output(0.5), 1.0, "50% grey clips to white");
 
         // Above 1 the filter is replaced, then exactly 1 removes it.
-        visual.set_brightness(&layer, 1.5);
+        visual.set_brightness(&layer, 1.5, true);
         assert_eq!(matrix(&layer), scaled(1.5));
-        visual.set_brightness(&layer, 1.0);
+        visual.set_brightness(&layer, 1.0, true);
         assert!(layer.filters().is_none(), "exactly 1 leaves no filter");
         assert_eq!(visual.brightness, None);
     }
 
-    /// `brightness()` below 1 is the black sublayer veil main drew: opacity
-    /// `1 - brightness`, and no Core Image filter.
+    /// `brightness()` below 1 on an opaque background is the black sublayer
+    /// veil main drew: opacity `1 - brightness`, and no Core Image filter.
     #[test]
-    fn brightness_below_one_is_the_veil() {
+    fn brightness_below_one_on_an_opaque_background_is_the_veil() {
         let layer = CALayer::new();
         let mut visual = Visual::default();
         let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
         let radii = CornerRadii::all(px(6.0));
 
-        visual.set_veil(&layer, 0.5, local, radii);
+        visual.set_veil(&layer, 0.5, true, local, radii);
         let veil = visual.veil.as_ref().expect("a veil");
         assert_eq!(veil.opacity(), 0.5);
         assert_eq!(veil.frame(), local);
@@ -1694,13 +1725,14 @@ mod tests {
         assert!(layer.filters().is_none(), "no filter below 1");
         assert_eq!(sublayer_count(&layer), 1);
 
-        visual.set_veil(&layer, 1.0, local, radii);
+        visual.set_veil(&layer, 1.0, true, local, radii);
         assert!(visual.veil.is_none());
         assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
     }
 
     /// Crossing 1 in either direction removes the other mechanism: below 1
-    /// only the veil, above 1 only the filter, at exactly 1 neither.
+    /// on an opaque background only the veil, above 1 only the filter, at
+    /// exactly 1 neither.
     #[test]
     fn brightness_crossings_keep_one_mechanism() {
         let layer = CALayer::new();
@@ -1708,8 +1740,8 @@ mod tests {
         let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
         let radii = CornerRadii::all(px(6.0));
         let draw = |visual: &mut Visual, brightness: f32| {
-            visual.set_brightness(&layer, brightness);
-            visual.set_veil(&layer, brightness, local, radii);
+            visual.set_brightness(&layer, brightness, true);
+            visual.set_veil(&layer, brightness, true, local, radii);
         };
         let veil = |visual: &Visual| visual.veil.as_ref().map(|v| v.opacity());
         let has_filter = || layer.filters().is_some();
@@ -1747,6 +1779,104 @@ mod tests {
         draw(&mut visual, 1.0);
         assert_eq!(veil(&visual), None);
         assert!(!has_filter());
+    }
+
+    /// Below 1 a transparent or partly transparent background keeps the
+    /// color matrix, so empty areas stay clear; only an opaque one draws
+    /// the veil. A background that changes between the two at the same
+    /// brightness switches mechanism.
+    #[test]
+    fn brightness_below_one_veils_only_an_opaque_background() {
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        let local = CGRect::new(CGPoint::ZERO, CGSize::new(80.0, 40.0));
+        let radii = CornerRadii::all(px(6.0));
+        let draw = |visual: &mut Visual, brightness: f32, opaque: bool| {
+            visual.set_brightness(&layer, brightness, opaque);
+            visual.set_veil(&layer, brightness, opaque, local, radii);
+        };
+        let veil = |visual: &Visual| visual.veil.as_ref().map(|v| v.opacity());
+        let has_filter = || layer.filters().is_some();
+
+        draw(&mut visual, 0.5, false);
+        assert_eq!(veil(&visual), None, "a transparent background: no veil");
+        assert!(has_filter(), "a transparent background: the color matrix");
+        assert_eq!(sublayer_count(&layer), 0);
+
+        draw(&mut visual, 0.5, true);
+        assert_eq!(veil(&visual), Some(0.5), "an opaque background: the veil");
+        assert!(!has_filter(), "the matrix left the layer");
+        assert_eq!(sublayer_count(&layer), 1);
+
+        // The same brightness, the background transparent again.
+        draw(&mut visual, 0.5, false);
+        assert_eq!(veil(&visual), None);
+        assert!(has_filter());
+        assert_eq!(sublayer_count(&layer), 0, "the veil left the layer");
+
+        // Exactly 1 draws neither, opaque or not.
+        draw(&mut visual, 1.0, false);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+        draw(&mut visual, 1.0, true);
+        assert_eq!(veil(&visual), None);
+        assert!(!has_filter());
+    }
+
+    /// The veil needs an opaque background: a background color at full
+    /// alpha, or a gradient (which a view, unlike text, draws) whose every
+    /// stop is opaque.
+    #[test]
+    fn only_a_fully_opaque_background_allows_the_veil() {
+        let gradient = |alphas: &[u8]| Gradient {
+            kind: GradientKind::LinearCorner {
+                right: false,
+                bottom: true,
+            },
+            stops: alphas
+                .iter()
+                .map(|&a| nsh_core::ColorStop {
+                    color: Color::rgba(0, 0, 0, a),
+                    position: None,
+                })
+                .collect(),
+            repeating: false,
+        };
+        let with_gradients = |gradients: Vec<Gradient>| ViewStyle {
+            effects: Some(Arc::new(nsh_core::Effects {
+                background_images: gradients,
+                ..nsh_core::Effects::default()
+            })),
+            ..ViewStyle::default()
+        };
+        let none = ViewStyle::default();
+        assert!(!opaque_background(Color::TRANSPARENT, &none, false));
+        assert!(opaque_background(Color::BLACK, &none, false));
+        assert!(!opaque_background(Color::rgba(0, 0, 0, 254), &none, false));
+
+        assert!(opaque_background(
+            Color::TRANSPARENT,
+            &with_gradients(vec![gradient(&[255, 255])]),
+            false
+        ));
+        assert!(!opaque_background(
+            Color::TRANSPARENT,
+            &with_gradients(vec![gradient(&[255, 0])]),
+            false
+        ));
+        assert!(
+            !opaque_background(
+                Color::TRANSPARENT,
+                &with_gradients(vec![gradient(&[255, 255])]),
+                true
+            ),
+            "text draws no gradient background"
+        );
+        assert!(opaque_background(
+            Color::BLACK,
+            &with_gradients(vec![gradient(&[255, 0])]),
+            false
+        ));
     }
 
     /// `macos={{ backdrop }}` wins over glass and the blur; glass wins over
