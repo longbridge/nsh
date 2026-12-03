@@ -379,7 +379,7 @@ final class Mounter {
         this.context = host.getContext();
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
-        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night));
+        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night, images));
         components.put(MenuButtonComponent.NAME, c -> new MenuButtonComponent(context, c, this::night));
         components.put(ContextMenuComponent.NAME, c -> new ContextMenuComponent(context, c, this::night));
         images.redirects = (base, location) -> Native.mediaRedirect(handle(), base, location);
