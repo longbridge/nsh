@@ -1215,7 +1215,7 @@ pub(crate) const DEVICE_EXPORTS: &[Item] = &[
         "locale",
         Export::Value(|cx| accessor(cx, Part::Locale)),
         Ts::value(
-            "The user's locale as a BCP 47 tag (`\"en-US\"`, `\"zh-Hans-CN\"`), which\n`Intl` formats for by default (reactive): the system's, unless the\nembedding app set its own.",
+            "The user's locale as a BCP 47 tag (`\"en-US\"`, `\"zh-Hans-CN\"`), which\n`Intl` formats for by default (reactive): the system's, unless the\nembedding app set its own. `Intl` formats a language other than English\nonly when the app carries its data (`nsh.json` `locales`, or its\ntranslations); otherwise it falls back to `en-US`, and\n`resolvedOptions().locale` tells which one it used.",
             "Accessor<string>",
         ),
     ),

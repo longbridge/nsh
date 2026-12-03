@@ -1455,7 +1455,11 @@ fn add_files(
             zip.raw_copy_file_rename(file, format!("{}{name}", layout.linked))?;
         }
     }
-    let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Level 9 shrinks the compressed native library by about 4% over the
+    // default level 6. Decompression speed does not depend on the level.
+    let deflate = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .compression_level(Some(9));
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let lib = if compressed_libraries {
         deflate

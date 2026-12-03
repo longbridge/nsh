@@ -240,9 +240,11 @@ impl Sink {
 /// up to words) only over text it sees before the input's caret; in an
 /// empty input it deletes once. On macOS, input methods that put a space
 /// between Chinese and Latin text read the character before the caret
-/// from it.
+/// from it. On Android, Gboard's space-bar cursor control moves the caret
+/// only through text the input reports around it; in an empty input it
+/// does nothing.
 fn sink_holds_context() -> bool {
-    matches!(os(), Os::Ios | Os::MacOs)
+    matches!(os(), Os::Ios | Os::MacOs | Os::Android)
 }
 
 /// How much of the text before the caret the sink holds ([`SINK_CONTEXT`]):

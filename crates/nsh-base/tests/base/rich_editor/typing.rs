@@ -924,6 +924,24 @@ fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
     see(&mut app, "Sel 2-2");
 }
 
+/// On Android, Gboard's space-bar cursor control moves the input's caret
+/// only through text the input holds: the sink holds the text before the
+/// caret there too, and the editor's caret follows the sink's.
+#[test]
+fn on_android_the_space_bar_moves_the_caret_through_the_sink() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_caret(&mut app, 4);
+    see(&mut app, "Sel 5-5");
+    sink_text(&mut app, "hellxo");
+    see(&mut app, &doc("hellxo"));
+}
+
 /// A platform that does not say where it deleted: the text is still the
 /// sink's, read at the caret the platform moved (it was read at the end of
 /// the text set, and "hel|lo" became "holo").

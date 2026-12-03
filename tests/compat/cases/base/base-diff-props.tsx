@@ -11,6 +11,8 @@ export default function BaseDiffProps() {
   const stats = signal("none");
   const contentHeight = signal("none");
   const hunkTop = signal("none");
+  const codePressed = signal("none");
+  const codeSelection = signal("none");
   return (
     <View style={{ paddingTop: 20, gap: 4 }}>
       <DiffView
@@ -25,6 +27,7 @@ export default function BaseDiffProps() {
         fontSize={17}
         lineHeight={30}
         contentInset={{ top: 24, bottom: 12 }}
+        selectLineOnPress
         classes={{ indicatorAdded: "text-[#00ff00]" }}
         styles={{ indicatorDeleted: { opacity: 0.5 } }}
         onStatsChange={({ stats: s }) => stats.set(`+${s.added} -${s.deleted} ${s.hunks}`)}
@@ -32,11 +35,17 @@ export default function BaseDiffProps() {
         onHunkBoundsChange={({ hunkBounds }) =>
           hunkTop.set(hunkBounds.map(h => `${h.index}@${h.bounds.origin.y}`).join(" "))
         }
+        onLineNumberPress={({ line: l }) => codePressed.set(`${l.side} ${l.line} #${l.number}`)}
+        onLineSelectionChange={({ range: r }) =>
+          codeSelection.set(r ? `${r.side} ${r.start}-${r.end}` : "none")
+        }
         style={{ width: 390, height: 120 }}
       />
       <Text>{() => `Stats ${stats()}`}</Text>
       <Text>{() => `PadContent ${contentHeight()}`}</Text>
       <Text>{() => `PadHunk ${hunkTop()}`}</Text>
+      <Text>{() => `CodePressed ${codePressed()}`}</Text>
+      <Text>{() => `CodeSelection ${codeSelection()}`}</Text>
     </View>
   );
 }

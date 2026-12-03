@@ -1387,6 +1387,34 @@ impl Overlay {
         self.bind_prop(anchor, |a| Prop::Overlay(OverlayProp::Anchor(a)))
     }
 
+    /// Internal (components): places it against `target` when set and mounted,
+    /// otherwise against what `trigger` draws ([`OverlayAnchor::Content`]),
+    /// and treats only `trigger` (not an external `target`) as inside for
+    /// `onPressOutside`.
+    #[doc(hidden)]
+    pub fn anchor_or_trigger(
+        self,
+        target: impl IntoReactive<Option<super::ElementTarget>>,
+        trigger: &super::ElementRef,
+    ) -> Self {
+        let target = target.into_reactive();
+        let fallback = *trigger;
+        let trigger = *trigger;
+        self.bind_prop(
+            move || match target.get().and_then(|t| t.node()) {
+                Some(id) => OverlayAnchor::Node(id),
+                None => fallback
+                    .node()
+                    .map_or(OverlayAnchor::None, OverlayAnchor::Content),
+            },
+            |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+        .bind_prop(
+            move || Some(trigger.node()),
+            |t| Prop::Overlay(OverlayProp::Trigger(t)),
+        )
+    }
+
     /// The side of the anchor it goes on (default below).
     pub fn placement(self, placement: impl IntoReactive<Placement>) -> Self {
         self.bind_prop(placement, |p| Prop::Overlay(OverlayProp::Placement(p)))

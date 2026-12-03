@@ -628,6 +628,15 @@ fn line_row(
                 props,
                 list,
             );
+            if tint != Tint::Filler && props.select_line_on_press.get() {
+                let dv = wrap.clone();
+                let side = column.side().unwrap_or(if tint == Tint::Deleted {
+                    DiffSide::Old
+                } else {
+                    DiffSide::New
+                });
+                el = el.on_press(move || dv.number_press(row, side));
+            }
             for (index, spans) in lines.into_iter().enumerate() {
                 let spans = spans
                     .into_iter()

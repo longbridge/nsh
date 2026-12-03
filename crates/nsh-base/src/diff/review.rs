@@ -333,9 +333,17 @@ impl Dv {
     }
 
     fn line_number_press(&self, side: DiffSide, line: usize) {
+        let number = {
+            let st = self.st.borrow();
+            match side {
+                DiffSide::Old => st.old.number(line),
+                DiffSide::New => st.new.number(line),
+            }
+        };
         self.emit(DiffViewEvent::LineNumberPress(DiffLine {
             side,
             line: line as u32,
+            number: number as u64,
         }));
     }
 

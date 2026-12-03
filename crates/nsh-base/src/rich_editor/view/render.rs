@@ -278,6 +278,7 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(caret(rv.clone()))
     // The touch selection's handles take touches of their own.
     .child(super::touch::handles(rv.clone()))
+    .child(super::touch::caret_handles(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
 }

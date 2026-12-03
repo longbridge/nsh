@@ -162,8 +162,13 @@ pub struct DiffChange {
 pub struct DiffLine {
     /// The side.
     pub side: DiffSide,
-    /// The line, from 0.
+    /// The line's index in the diff's text for this side, from 0. Use this
+    /// with other 0-based `DiffView` APIs such as [`DiffAnnotation::line`],
+    /// [`DiffLineRange`], and `setSelectedLines`.
     pub line: u32,
+    /// The one-based line number shown in the gutter, including any patch
+    /// offset. Use this for display or matching source/patch line numbers.
+    pub number: u64,
 }
 
 /// Lines `start` to `end` (both included, from 0) of a side: the lines
@@ -319,6 +324,10 @@ pub struct DiffViewProps {
     /// the diff, `left`/`right` for horizontal margins).
     #[prop(default)]
     pub content_inset: Prop<EdgeInsets>,
+    /// A tap on code selects that line just like a tap in the gutter and
+    /// emits `onLineNumberPress`. Text selection still owns long presses.
+    #[prop(default)]
+    pub select_line_on_press: Prop<bool>,
     /// The app's content under lines (review comments), each drawn by
     /// `renderAnnotation`.
     #[prop(default)]

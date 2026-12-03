@@ -118,6 +118,7 @@ the typed style methods.
 | `id` | `string` | What identifies it in `expanded`, `selected` and the events: unique in the tree (an id given twice is logged, and only its first item expands or is selected). |
 | `label` | `string` | What its row shows unless `renderItem` draws it, what screen readers say and what typeahead matches. |
 | `children` | `TreeItem[]` | The items under it, in order. With any, it is a folder: it expands and collapses. |
+| `expandable` | `boolean` | Treat an empty item as a folder, for example when loading children on expansion. |
 | `disabled` | `boolean` | The user cannot select, expand or collapse it: presses and keys pass it by, `disabled:` styles apply. Its children stay as `expanded` says. |
 
 `renderItem` gets a `TreeEntry` for each row in view: the item's `id`, `label` and `disabled`, its `depth` (0 at the
@@ -152,7 +153,7 @@ chevron turns with a transition.
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | The user selected another item (a press, the arrow keys, Home, End, typeahead). |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | The user expanded the item of `id`, after `onExpandedChange`. |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | The user collapsed the item of `id`, after `onExpandedChange`. |
-| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on the selected item when it has no children, or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
+| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
 
 The selection follows the arrow keys, so a file explorer opens a file in `onAction`, not in `onSelectedChange`:
 moving through the files previews them one by one, Return or a double click opens the one the user wants.
@@ -225,7 +226,7 @@ On the desktops and the web, where Tab reaches the views that take presses, a `T
 | Right | Expands a collapsed folder; on an expanded one, selects its first enabled child. |
 | Left | Collapses an expanded folder; on anything else, selects its parent. |
 | Home, End | Selects the first or the last row. |
-| Return | Expands or collapses the selected folder; on an item without children, acts on it (`onAction`). |
+| Return | Expands or collapses the selected folder (including empty `expandable` folders); on a leaf, acts on it (`onAction`). |
 | Space | Expands or collapses the selected folder; while letters are being typed, goes on them instead. |
 | Letters, digits | Selects the next row whose label starts with what was typed. |
 
