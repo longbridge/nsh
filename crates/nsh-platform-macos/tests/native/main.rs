@@ -51,6 +51,8 @@ mod ime;
 #[cfg(all(target_os = "macos", feature = "js"))]
 mod implicit_quit;
 #[cfg(target_os = "macos")]
+mod input_align;
+#[cfg(target_os = "macos")]
 mod input_baseline;
 #[cfg(target_os = "macos")]
 mod input_clip;
@@ -226,6 +228,8 @@ fn main() {
                 window_alert::run();
             } else if std::env::var_os("NSH_FOCUS_SELECTION_CHECK_ONLY").is_some() {
                 focus_selection::run();
+            } else if std::env::var_os("NSH_INPUT_ALIGN_CHECK_ONLY").is_some() {
+                input_align::run();
             } else if std::env::var_os("NSH_INPUT_BASELINE_CHECK_ONLY").is_some() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
@@ -366,6 +370,7 @@ fn main() {
                 fitting_input::run();
                 input_focus::run();
                 input_baseline::run();
+                input_align::run();
                 input_line_height::run();
                 input_restyle::run();
                 input_press::run();
