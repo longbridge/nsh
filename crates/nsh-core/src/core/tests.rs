@@ -24785,6 +24785,78 @@ mod painter {
         assert_eq!(scale(drawing), (4.0, 4.0));
     }
 
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_renders_inline_image_src_bytes() {
+        #[component]
+        fn BlobSvg() -> impl IntoElement {
+            let first = crate::ImageSource::default()
+                .with_bytes("image/svg+xml", ICON.as_bytes().to_vec().into());
+            let second = crate::ImageSource::default().with_bytes(
+                "image/svg+xml",
+                ICON.replace(r#"fill="none""#, r#"fill="red""#)
+                    .into_bytes()
+                    .into(),
+            );
+            let first = crate::element::ImageSrc {
+                uri: first.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: first.data,
+            };
+            let second = crate::element::ImageSrc {
+                uri: second.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: second.data,
+            };
+            let current = signal(first);
+            view()
+                .items_start()
+                .on_press(move || current.set(second.clone()))
+                .child(svg(move || current.get()))
+        }
+
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<BlobSvg>(|| ()));
+        let batch = c.commit().unwrap();
+        let (canvas_id, drawing) = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { id, drawing } if !drawing.ops.is_empty() => {
+                    Some((*id, drawing.clone()))
+                }
+                _ => None,
+            })
+            .expect("svg(ImageSrc) with inline bytes should parse and emit drawing ops");
+        assert_eq!(
+            frame_of(&batch, canvas_id).unwrap().size,
+            size(px(24.0), px(24.0))
+        );
+        assert!(!drawing.ops.is_empty());
+
+        let trigger = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(c.component_event(trigger, EventKind::Press, &EventPayload::None));
+        let next = c.commit().unwrap();
+        let updated = next
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { drawing, .. } if !drawing.ops.is_empty() => Some(drawing),
+                _ => None,
+            })
+            .expect("replacing svg(ImageSrc) inline bytes should emit updated drawing ops");
+        assert_ne!(updated.ops, drawing.ops);
+    }
+
     /// An app that sets its own design tokens while it runs.
     #[component]
     fn Themed() -> impl IntoElement {
