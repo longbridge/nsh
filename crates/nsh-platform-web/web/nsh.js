@@ -10068,6 +10068,39 @@ class Player {
     return el?.closest(".nsh-selectable") ?? this.textAt(el);
   }
 
+  /** The list marker of each selectable text (as
+   * `nsh_core::selection::marker_of`): the last unselectable text of its
+   * area before it, when that is short (up to 4 characters, one line) and
+   * drawn to its left on its first row (a list item's `•`, `2.` or `a)`). */
+  listMarkers() {
+    const out = new Map();
+    let chrome = null;
+    let last = null;
+    for (const run of this.root.querySelectorAll(".nsh-run")) {
+      const el = run.parentNode;
+      if (el === last) continue;
+      last = el;
+      const area = this.areaOf(el);
+      if (!area) continue;
+      if (!this.selectableText(run)) {
+        chrome = { el, area };
+        continue;
+      }
+      if (!chrome) continue;
+      const { el: c, area: chromeArea } = chrome;
+      chrome = null;
+      if (chromeArea !== area) continue;
+      const text = c.textContent.trim();
+      if (!text || [...text].length > 4 || text.includes("\n")) continue;
+      const scale = area.offsetHeight ? area.getBoundingClientRect().height / area.offsetHeight : 1;
+      const at = c.getBoundingClientRect();
+      const frame = el.getBoundingClientRect();
+      const beside = at.right <= frame.left + scale && at.top < frame.top + 24 * scale && frame.top < at.bottom;
+      if (beside) out.set(el, text);
+    }
+    return out;
+  }
+
   /** What copying the selection in text gives: its runs in order, each
    * line's break after its last run (`_after`) and a newline between
    * texts; absolutely placed runs would each be a line of their own. In a
@@ -10151,8 +10184,15 @@ class Player {
       const cells = rows.at(-1).cells;
       cells[cells.length - 1] += s;
     };
+    let markers = null;
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
+      // A text taken from its start gets its list marker before it.
+      if (from === 0 && from < to && run === run.parentNode.querySelector(".nsh-run")) {
+        markers ??= this.listMarkers();
+        const marker = markers.get(run.parentNode);
+        if (marker) write(run, marker + " ");
+      }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));
       if (from < to) {
