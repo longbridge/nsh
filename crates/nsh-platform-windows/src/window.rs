@@ -112,6 +112,9 @@ const DISPATCH_CLASS: PCWSTR = w!("NshDispatcher");
 
 /// What a window's `GWLP_USERDATA` points to.
 struct WindowData {
+    /// True once `WM_NCCREATE` stored this `Rc<WindowData>` in `GWLP_USERDATA`
+    /// so `CreateWindowExW` failure knows whether `WM_NCDESTROY` owns the ref.
+    attached: Cell<bool>,
     surface: Weak<Surface>,
     /// Closing it ends the message loop when it is the last one.
     top_level: bool,
@@ -246,7 +249,8 @@ pub(crate) fn create(
     transparent: bool,
 ) -> windows::core::Result<HWND> {
     register_classes();
-    let data = Box::new(WindowData {
+    let data = Rc::new(WindowData {
+        attached: Cell::new(false),
         surface: Rc::downgrade(surface),
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -275,9 +279,10 @@ pub(crate) fn create(
         None => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
         Some(_) => (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, WINDOW_EX_STYLE(0)),
     };
-    // SAFETY: the class is registered; `data` is handed to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` frees it).
-    let hwnd = unsafe {
+    let raw = Rc::into_raw(data.clone());
+    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
+    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
+    let hwnd = match unsafe {
         CreateWindowExW(
             ex_style,
             CLASS,
@@ -290,8 +295,17 @@ pub(crate) fn create(
             parent,
             None,
             Some(instance()),
-            Some(Box::into_raw(data) as *const _),
-        )?
+            Some(raw as *const _),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            if !data.attached.get() {
+                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
+                unsafe { drop(Rc::from_raw(raw)) };
+            }
+            return Err(err);
+        }
     };
     surface.set_hwnd(hwnd);
     if transparent && parent.is_none() {
@@ -355,7 +369,8 @@ pub(crate) fn create_app_window(
     if composed {
         ex |= WS_EX_NOREDIRECTIONBITMAP.0;
     }
-    let data = Box::new(WindowData {
+    let data = Rc::new(WindowData {
+        attached: Cell::new(false),
         surface: Rc::downgrade(surface),
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -375,9 +390,10 @@ pub(crate) fn create_app_window(
     });
     let title = attributes.title.clone().unwrap_or_default();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the class is registered; `data` is handed to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` frees it).
-    let hwnd = unsafe {
+    let raw = Rc::into_raw(data.clone());
+    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
+    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
+    let hwnd = match unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(ex),
             CLASS,
@@ -390,8 +406,17 @@ pub(crate) fn create_app_window(
             owner,
             None,
             Some(instance()),
-            Some(Box::into_raw(data) as *const _),
-        )?
+            Some(raw as *const _),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            if !data.attached.get() {
+                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
+                unsafe { drop(Rc::from_raw(raw)) };
+            }
+            return Err(err);
+        }
     };
     if ex & WS_EX_LAYERED.0 != 0 {
         crate::shell::opaque_layer(hwnd);
@@ -436,11 +461,14 @@ pub(crate) fn frame_extents(hwnd: HWND) -> (i32, i32, i32, i32) {
             || GetClientRect(hwnd, &mut client).is_err()
             || !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).as_bool()
         {
-            return data.and_then(|d| d.extents.get()).unwrap_or((0, 0, 0, 0));
+            return data
+                .as_deref()
+                .and_then(|d| d.extents.get())
+                .unwrap_or((0, 0, 0, 0));
         }
     }
     let collapsed = client.right <= client.left || client.bottom <= client.top;
-    if collapsed && let Some(extents) = data.and_then(|d| d.extents.get()) {
+    if collapsed && let Some(extents) = data.as_deref().and_then(|d| d.extents.get()) {
         return extents;
     }
     let extents = (
@@ -458,9 +486,32 @@ pub(crate) fn frame_extents(hwnd: HWND) -> (i32, i32, i32, i32) {
     extents
 }
 
+/// Ref-counted borrow of a window's [`Shell`](crate::shell::Shell), keeping
+/// [`WindowData`] alive even if `WM_NCDESTROY` runs while the caller holds it.
+pub(crate) struct ShellRef(Rc<WindowData>);
+
+impl std::ops::Deref for ShellRef {
+    type Target = crate::shell::Shell;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.shell
+    }
+}
+
+/// Ref-counted borrow of a window's mouse-leave [`Tracking`](crate::chrome::Tracking) cell.
+pub(crate) struct TrackingRef(Rc<WindowData>);
+
+impl std::ops::Deref for TrackingRef {
+    type Target = Cell<crate::chrome::Tracking>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.tracking
+    }
+}
+
 /// What `hwnd` holds of the app's window API.
-pub(crate) fn shell(hwnd: HWND) -> Option<&'static crate::shell::Shell> {
-    data(hwnd).map(|d| &d.shell)
+pub(crate) fn shell(hwnd: HWND) -> Option<ShellRef> {
+    data(hwnd).map(ShellRef)
 }
 
 /// The mode hidden window `hwnd` takes when it shows, if another than the
@@ -1104,29 +1155,39 @@ pub(crate) fn modifiers() -> Modifiers {
     }
 }
 
-/// The [`WindowData`] of `hwnd`, when it is one of this process's windows
-/// of [`CLASS`]: callers pass windows they did not make too (the foreground
-/// window, which may be another app's), whose `GWLP_USERDATA` is theirs,
-/// not a `WindowData`.
-fn data(hwnd: HWND) -> Option<&'static WindowData> {
+/// The [`WindowData`] of `hwnd`, when it is one of this thread's windows of
+/// [`CLASS`]: callers pass windows they did not make too (the foreground
+/// window, which may be another app's), whose `GWLP_USERDATA` is theirs, not a
+/// `WindowData`. Returning `None` off the window's creating UI thread is
+/// required because `Rc<WindowData>` is `!Send`/`!Sync`.
+fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
     use windows::Win32::{
-        System::Threading::GetCurrentProcessId,
+        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::WindowsAndMessaging::{GCLP_WNDPROC, GetClassLongPtrW, GetWindowThreadProcessId},
     };
     let mut process = 0;
     // SAFETY: plain queries; an out value for the process id.
     let ours = unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut process)) != 0
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut process));
+        tid != 0
+            && tid == GetCurrentThreadId()
             && process == GetCurrentProcessId()
             && GetClassLongPtrW(hwnd, GCLP_WNDPROC) == window_proc as *const () as usize
     };
     if !ours {
         return None;
     }
-    // SAFETY: a window of `CLASS` in this process: the pointer was stored by
-    // `WM_NCCREATE` and is freed only in `WM_NCDESTROY`, after which the
-    // slot is cleared.
-    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData).as_ref() }
+    // SAFETY: a window of `CLASS` on this thread: the `Rc<WindowData>` raw
+    // pointer was stored by `WM_NCCREATE` and is cleared before `WM_NCDESTROY`
+    // drops the window's own ref, so cloning it here is sound.
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+        if ptr.is_null() {
+            return None;
+        }
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
 }
 
 fn lo(l: isize) -> i32 {
@@ -1230,10 +1291,14 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if msg == WM_NCCREATE {
         // SAFETY: `lparam` is the CREATESTRUCTW of this window; its
-        // `lpCreateParams` is the `WindowData` box `create` leaked.
+        // `lpCreateParams` is the `Rc<WindowData>` pointer `create` handed off.
         unsafe {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            let ptr = cs.lpCreateParams as *const WindowData;
+            if let Some(d) = ptr.as_ref() {
+                d.attached.set(true);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         }
     }
     let Some(data) = data(hwnd) else {
@@ -1241,10 +1306,15 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     if msg == WM_NCDESTROY {
-        // SAFETY: frees the box stored at `WM_NCCREATE`, once.
+        // SAFETY: clears `GWLP_USERDATA` before releasing the window's own `Rc`
+        // ref stored at `WM_NCCREATE`. Any live `Rc<WindowData>` (`ShellRef`,
+        // `TrackingRef`, or an outer `window_proc` frame) keeps the allocation
+        // alive until it drops.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(data as *const WindowData as *mut WindowData));
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const WindowData;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
@@ -1258,7 +1328,7 @@ unsafe extern "system" fn window_proc(
         lost_key(hwnd, surface.hwnd());
     }
     if let Some(surface) = surface
-        && let Some(result) = handle(&surface, data, hwnd, msg, wparam, lparam)
+        && let Some(result) = handle(&surface, &data, hwnd, msg, wparam, lparam)
     {
         return result;
     }
@@ -2269,8 +2339,8 @@ fn region_pointer(at: Option<(f32, f32)>, held: u8) -> (PointerKind, f32, f32, u
 }
 
 /// Window `hwnd`'s mouse leave tracking.
-pub(crate) fn tracking(hwnd: HWND) -> Option<&'static Cell<crate::chrome::Tracking>> {
-    data(hwnd).map(|d| &d.tracking)
+pub(crate) fn tracking(hwnd: HWND) -> Option<TrackingRef> {
+    data(hwnd).map(TrackingRef)
 }
 
 /// The buttons held now, numbered as [`held_buttons`] numbers a client
@@ -3274,5 +3344,20 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
         }
         assert!(surface_of(HWND::default()).is_none());
+    }
+
+    #[test]
+    fn shell_and_tracking_refs_survive_window_destroy() {
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH shell ref", (160, 120), None, false).unwrap();
+        let shell_ref = shell(hwnd).expect("shell ref before destroy");
+        let tracking_ref = tracking(hwnd).expect("tracking ref before destroy");
+        // SAFETY: destroys the test's own window synchronously (`WM_NCDESTROY`).
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        assert!(shell(hwnd).is_none());
+        assert!(tracking(hwnd).is_none());
+        // Both ref-counted guards keep `WindowData` alive safely after destroy.
+        let _ = shell_ref.attrs();
+        let _ = tracking_ref.get();
     }
 }

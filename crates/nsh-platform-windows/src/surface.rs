@@ -191,6 +191,9 @@ pub(crate) struct Surface {
     /// A wake-up came while the queue was drained or a batch applied
     /// ([`Surface::drain`]): the queue is drained again once it is done.
     drain_deferred: Cell<bool>,
+    /// A [`Surface::stop`] arrived while `mounter` or `nav` was borrowed and
+    /// was deferred to [`Self::ui_thread`].
+    stop_deferred: Cell<bool>,
     /// The window drawn into (shared with the engine's sink).
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
     /// Pixels per point.
@@ -339,6 +342,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             draining: Cell::new(false),
             drain_deferred: Cell::new(false),
+            stop_deferred: Cell::new(false),
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             scale: Cell::new(1.0),
             pixels: Cell::new((0, 0)),
@@ -573,8 +577,25 @@ impl Surface {
         }
     }
 
-    /// Stops the app and removes its views.
+    /// Stops the app and removes its views. If `mounter` or `nav` is currently
+    /// borrowed on this thread (e.g. a synchronous close during `mounter.apply`),
+    /// defers teardown to [`Self::ui_thread`] instead of panicking on a double
+    /// borrow.
     pub(crate) fn stop(&self) {
+        if self.mounter.try_borrow_mut().is_err() || self.nav.try_borrow_mut().is_err() {
+            if !self.stop_deferred.replace(true) {
+                let key = self.key;
+                self.ui_thread.invoke(move || {
+                    if let Some(surface) = Surface::by_key(key)
+                        && surface.stop_deferred.replace(false)
+                    {
+                        surface.stop();
+                    }
+                });
+            }
+            return;
+        }
+        self.stop_deferred.set(false);
         crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
@@ -3046,5 +3067,53 @@ mod tests {
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn stop_while_mounter_or_nav_borrowed_defers_via_ui_thread() {
+        let surface = Surface::new(Environment::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 501,
+                kind: nsh_core::ViewKind::View,
+            },
+        );
+        assert!(surface.views.get(501).is_some());
+
+        // 1. Holding `mounter` during `stop()` defers via `ui_thread` instead
+        // of panicking on a conflicting `RefCell` borrow.
+        {
+            let _m = surface.mounter.borrow_mut();
+            surface.stop();
+            assert!(surface.stop_deferred.get());
+            assert!(surface.views.get(501).is_some());
+        }
+        pump();
+        assert!(!surface.stop_deferred.get());
+        assert!(
+            surface.views.get(501).is_none(),
+            "deferred stop must clear mounted views once mounter borrow drops"
+        );
+
+        // 2. Holding `nav` during `stop()` also defers cleanly via `ui_thread`.
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 502,
+                kind: nsh_core::ViewKind::View,
+            },
+        );
+        {
+            let _n = surface.nav.borrow_mut();
+            surface.stop();
+            assert!(surface.stop_deferred.get());
+        }
+        pump();
+        assert!(!surface.stop_deferred.get());
+        assert!(
+            surface.views.get(502).is_none(),
+            "deferred stop must clear mounted views once nav borrow drops"
+        );
     }
 }
