@@ -2314,7 +2314,7 @@ pub(crate) mod tests {
             .class::<Watcher>()
             .class::<Shouter>()
             .module::<Tools>()
-            .register::<Meter>();
+            .view::<Meter>();
         r
     }
 

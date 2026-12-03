@@ -110,7 +110,7 @@ use nsh_core::{element::desktop::window as app_window, prelude::*};
 /// crate 的 UI 集合：TSX 入口可以从 `my-app/native` 导入的内容。
 #[native_module("my-app/native")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>();
+    registry.view::<App>();
 }
 
 /// 应用的根组件。

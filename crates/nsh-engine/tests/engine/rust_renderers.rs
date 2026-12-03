@@ -88,8 +88,8 @@ impl Component for Picker {
 
 fn registry() -> Registry {
     let mut r = Registry::ui_set("test/renders");
-    r.register::<Shelf>();
-    r.register::<Picker>();
+    r.view::<Shelf>();
+    r.view::<Picker>();
     r
 }
 

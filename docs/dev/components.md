@@ -153,7 +153,7 @@ child components go with it. What leaves goes as one `Delete` per view the core 
 another component's children; only JS's children placed in a component are removed and kept. The design and its
 reasons: `reactive-components.md`.
 
-- **Names come from the type**: `Registry::register::<Chip>()` registers it under `std::any::type_name`
+- **Names come from the type**: `Registry::view::<Chip>()` registers it under `std::any::type_name`
   (`my_app::chip::Chip` in the crate `nsh init my-app --template rust` makes: the key the JS face sets as the host's
   `component` prop and the core finds it by, only compared within one binary) and exports it as the type's own name
   (`Chip`; a generic type's without its arguments). A second registration of a type, two types of the same name (two

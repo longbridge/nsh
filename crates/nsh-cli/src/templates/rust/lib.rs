@@ -9,7 +9,7 @@ use nsh_base::theme;
 /// `__SPECIFIER__` (`README.md`, "Adding a TSX entry").
 #[native_module("__SPECIFIER__")]
 fn native(registry: &mut Registry) {
-    registry.register::<App>();
+    registry.view::<App>();
 }
 
 /// The application's root component: the first window's content on the
