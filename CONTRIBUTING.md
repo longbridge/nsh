@@ -250,6 +250,10 @@ Under `## Public API`, say why each item is needed: the real use case, and why e
 implementation, a Rust extension or an nshm cannot solve it. If it can be solved another way, it is not added. Do not
 change public API as a side effect of a fix or a feature; propose it on its own and expect it to be questioned.
 
+Complex components — Editor, RichEditor, TextView, Diff, DataTable — have more common needs, so new API for them is
+accepted more readily. It still has to follow an industry standard with a clear reference: name the precedent it
+follows, ideally in GPUI Kit, ProseMirror, Monaco or the LSP specification, and match that design's naming and shape.
+
 Changes to existing public items go under `## Breaking Changes` with a `diff` block showing the old and the new
 usage, even when the old form still works. Additive changes are not breaking, but they are still listed.
 
