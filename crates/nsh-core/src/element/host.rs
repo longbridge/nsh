@@ -1222,6 +1222,15 @@ impl NavPage {
         })
     }
 
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
+    }
+
     /// Whether the back button shows (default true).
     pub fn header_back_visible(self, visible: impl IntoReactive<bool>) -> Self {
         self.bind_prop(visible, |v| Prop::Screen(ScreenProp::HeaderBackVisible(v)))

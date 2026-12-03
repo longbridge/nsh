@@ -962,6 +962,14 @@ When the two ends differ in content, a card opening into its detail, key them wi
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
+Pairs form within one update, so a view on a page pushed onto a `NavStack` does not pair with the one on the page below, which stays. On iOS 18 and later, give the pushed `NavPage` `ios={{ zoomTransition: key }}` (`.ios_zoom_transition(..)`) to zoom it in from that view with UIKit's own transition, and back into it with the swipe back.
+
+```tsx
+<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+  <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
+</NavPage>
+```
+
 ## What runs where
 
 | | Runs on | Your code per frame |

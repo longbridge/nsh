@@ -155,6 +155,9 @@ struct RootState {
     laid_out: Option<(Size<Points>, f32)>,
     /// Screen options (screens).
     screen: ScreenConfig,
+    /// `ios={{ zoomTransition }}` (screens): the shared element key the
+    /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
+    zoom_transition: Option<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -7283,6 +7286,7 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
+                        ScreenProp::ZoomTransition(v) => root.zoom_transition = v,
                         // Taken by `set_prop`.
                         ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
                     }
@@ -10899,6 +10903,10 @@ impl<M: TextEngine> Core<M> {
         let root = node.root.as_ref().filter(|_| node.kind == Kind::Screen)?;
         let mut config = root.screen.clone();
         config.header_height = Points(root.laid_out.map_or(0.0, |(_, h)| h));
+        config.zoom_source = root
+            .zoom_transition
+            .as_deref()
+            .and_then(|name| self.shared_source(name, key));
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {

@@ -2424,6 +2424,15 @@ pub enum ScreenProp {
     /// `animation`: how the page enters and leaves.
     #[prop(js = "animation", on = SCREEN)]
     Animation(ScreenAnimation),
+    /// `ios={{ zoomTransition }}` (iOS 18+; elsewhere and on older iOS
+    /// the page moves with its `animation`): the page zooms in from, and
+    /// back into, the shared element of this key (`sharedElement` /
+    /// `sharedBounds`) showing on the pages below it, as UIKit's
+    /// `preferredTransition = .zoom` does, the swipe back and the pinch
+    /// following the finger. No view showing with the key: the page moves
+    /// as without it.
+    #[prop(ios = "zoomTransition", on = SCREEN)]
+    ZoomTransition(Option<Arc<str>>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view
     /// controller's `preferredStatusBarStyle` decides it on iOS. The most

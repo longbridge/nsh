@@ -962,6 +962,14 @@ view()
 view().shared_bounds(Some(format!("card-{id}").into()))
 ```
 
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
+
+```tsx
+<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+  <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
+</NavPage>
+```
+
 ## 各部分运行在哪里
 
 | | 运行于 | 每帧运行你的代码 |

@@ -371,6 +371,31 @@ impl<M: TextEngine> Core<M> {
         self.mount.insert(at, MountItem::LayoutAnimation(fade));
     }
 
+    /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):
+    /// the shared element `name` showing in the window outside `screen`
+    /// (on the pages below it), or none.
+    pub(super) fn shared_source(&self, name: &str, screen: Key) -> Option<NodeId> {
+        let inside = |mut k: Key| {
+            while k != NO_KEY {
+                if k == screen {
+                    return true;
+                }
+                k = self.nodes[k as usize].parent;
+            }
+            false
+        };
+        self.shared
+            .views
+            .iter()
+            .filter(|(_, s)| s.key.as_deref() == Some(name))
+            .map(|(&k, _)| k)
+            .filter(|&k| !inside(k) && self.window_frame(k).is_some())
+            // Several showing (a list keyed by mistake): the same one each
+            // time.
+            .min()
+            .map(|k| self.nodes[k as usize].id)
+    }
+
     /// Where `key` shows in the window: `None` when it does not (not laid
     /// out, a spare list cell, scrolled out of its viewport).
     fn window_frame(&self, key: Key) -> Option<Bounds<Points>> {
