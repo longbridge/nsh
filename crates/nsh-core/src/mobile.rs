@@ -23,10 +23,111 @@
 
 use crate::{
     JsonValue,
-    element::{NativeEvent, native},
+    element::{JsHost, JsIn, JsKind, JsOwned, JsValue, NativeEvent, PropError, TsTypes, native},
     platform::TAB_BAR_COMPONENT,
     prelude::*,
 };
+
+/// The icon of a [`TabBarItem`]: a platform symbol by name, or an SVG
+/// document the bar draws as a template image (tinted for the tab's
+/// selection and appearance). TS writes a symbol as a plain string and
+/// either kind as `<Icon symbol="house" />` / `<Icon svg={markup} />`
+/// (`nsh/mobile`'s `Icon`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TabIcon {
+    /// The platform's name for it: an SF Symbol on iOS (`"house"`), a
+    /// drawable of the app on Android (`res/drawable/home.xml` is
+    /// `"home"`, `"android:ic_menu_search"` the system's); TS's
+    /// `platform.select` picks one per platform.
+    Symbol(SharedString),
+    /// An SVG document, fitted into the icon slot at the display scale
+    /// (24 pt on iOS, 24 dp on Android) and tinted through its alpha.
+    Svg(SharedString),
+    /// An SVG with a platform symbol while it loads or if it cannot be drawn.
+    SvgWithFallback {
+        /// The SVG document.
+        markup: SharedString,
+        /// The platform symbol or drawable name.
+        symbol: SharedString,
+    },
+}
+
+impl TabIcon {
+    /// A platform symbol by name ([`TabIcon::Symbol`]).
+    pub fn symbol(name: impl Into<SharedString>) -> Self {
+        Self::Symbol(name.into())
+    }
+
+    /// An SVG document ([`TabIcon::Svg`]), e.g.
+    /// `TabIcon::svg(include_str!("library.svg"))`.
+    pub fn svg(markup: impl Into<SharedString>) -> Self {
+        Self::Svg(markup.into())
+    }
+    /// An SVG with a named fallback shown before or instead of a decoded image.
+    pub fn svg_with_fallback(
+        markup: impl Into<SharedString>,
+        symbol: impl Into<SharedString>,
+    ) -> Self {
+        Self::SvgWithFallback {
+            markup: markup.into(),
+            symbol: symbol.into(),
+        }
+    }
+}
+
+/// A name is a platform symbol, so `.icon("house")` stays a symbol.
+impl<T: Into<SharedString>> From<T> for TabIcon {
+    fn from(name: T) -> Self {
+        Self::Symbol(name.into())
+    }
+}
+
+impl JsValue for TabIcon {
+    fn ts_type(types: &mut TsTypes) -> String {
+        types.declare("TabIcon", |_| {
+            "/** A tab's icon as `<Icon symbol=\"house\" />` or `<Icon svg={markup} />` makes it\n \
+             * (a JSX element, so any element type-checks; the bar takes only these). */\n\
+             export type TabIcon = JSX.Element;"
+                .into()
+        });
+        "string | TabIcon".into()
+    }
+
+    fn from_js(value: JsIn<'_>) -> Result<Self, PropError> {
+        if let Some(name) = value.as_string() {
+            return Ok(Self::Symbol(name.into()));
+        }
+        if value.kind() == JsKind::Object {
+            let symbol = Option::<SharedString>::from_js(value.field("symbol")?.get())?;
+            if let Some(markup) = Option::<SharedString>::from_js(value.field("svg")?.get())? {
+                return Ok(match symbol {
+                    Some(symbol) => Self::svg_with_fallback(markup, symbol),
+                    None => Self::svg(markup),
+                });
+            }
+            if let Some(name) = symbol {
+                return Ok(Self::Symbol(name));
+            }
+        }
+        Err(value.expected("a symbol name or an <Icon symbol={…} /> / <Icon svg={…} />"))
+    }
+
+    fn to_js<'a>(&self, host: &'a dyn JsHost) -> Result<JsOwned<'a>, PropError> {
+        let owned = JsOwned::new(host, host.new_object()?);
+        let raw = owned.get().raw();
+        let set = |key, text: &SharedString| host.set_field(raw, key, host.new_string(text)?);
+        match self {
+            Self::Symbol(name) => set("symbol", name)?,
+            Self::Svg(markup) => set("svg", markup)?,
+            Self::SvgWithFallback { markup, symbol } => {
+                set("svg", markup)?;
+                set("symbol", symbol)?;
+            }
+        }
+        Ok(owned)
+    }
+}
 
 /// One tab of a [`TabBar`].
 #[derive(Debug, Clone, Default, PartialEq, JsObject)]
@@ -34,12 +135,10 @@ use crate::{
 pub struct TabBarItem {
     /// Its title.
     pub title: SharedString,
-    /// Its icon, by the platform's name for it: an SF Symbol on iOS
-    /// (`"house"`), a drawable of the app on Android (`res/drawable/home.xml`
-    /// is `"home"`, `"android:ic_menu_search"` the system's); TS's
-    /// `platform.select` picks one per platform.
+    /// Its icon ([`TabIcon`]): a platform symbol by name, or an SVG
+    /// document.
     #[prop(skip_none)]
-    pub icon: Option<SharedString>,
+    pub icon: Option<TabIcon>,
     /// Its badge: a text (`"3"`, `"New"`), or `""` for a badge with no
     /// text (Material 3's small dot on Android, UIKit's empty badge on iOS).
     /// `None` (the default) shows none. The badge is the system's
@@ -58,9 +157,10 @@ impl TabBarItem {
         }
     }
 
-    /// Its icon, by the platform's name for it ([`TabBarItem::icon`]).
-    pub fn icon(mut self, name: impl Into<SharedString>) -> Self {
-        self.icon = Some(name.into());
+    /// Its icon ([`TabBarItem::icon`]): a name is a platform symbol
+    /// (`.icon("house")`), [`TabIcon::svg`] an SVG document.
+    pub fn icon(mut self, icon: impl Into<TabIcon>) -> Self {
+        self.icon = Some(icon.into());
         self
     }
 
@@ -142,15 +242,26 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
         .into_element()
 }
 
-/// The tabs as the platforms read them: `[{ title, icon?, badge? }]`.
+/// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`
+/// (`icon` a symbol's name, `svg` an SVG document with an optional named fallback).
 fn tabs_json(items: &[TabBarItem]) -> JsonValue {
     items
         .iter()
         .map(|item| {
             let mut tab = serde_json::Map::new();
             tab.insert("title".into(), item.title.as_ref().into());
-            if let Some(icon) = &item.icon {
-                tab.insert("icon".into(), icon.as_ref().into());
+            match &item.icon {
+                Some(TabIcon::Symbol(name)) => {
+                    tab.insert("icon".into(), name.as_ref().into());
+                }
+                Some(TabIcon::Svg(markup)) => {
+                    tab.insert("svg".into(), markup.as_ref().into());
+                }
+                Some(TabIcon::SvgWithFallback { markup, symbol }) => {
+                    tab.insert("svg".into(), markup.as_ref().into());
+                    tab.insert("icon".into(), symbol.as_ref().into());
+                }
+                None => {}
             }
             if let Some(badge) = &item.badge {
                 tab.insert("badge".into(), badge.as_ref().into());
@@ -234,7 +345,7 @@ pub fn app_settings_available() -> crate::element::Answer<bool> {
 mod tests {
     use serde_json::json;
 
-    use super::{AppSettingsError, TabBarItem, tabs_json};
+    use super::{AppSettingsError, TabBarItem, TabIcon, tabs_json};
 
     #[test]
     fn app_settings_errors_carry_their_codes() {
@@ -264,6 +375,26 @@ mod tests {
         assert_eq!(
             tabs_json(&tabs),
             json!([{ "title": "Records", "icon": "list.bullet" }, { "title": "Stats" }])
+        );
+    }
+
+    #[test]
+    fn tab_icons_reach_the_platform_as_symbols_or_svgs() {
+        let svg = "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>";
+        let tabs = [
+            TabBarItem::new("Records").icon("list.bullet"),
+            TabBarItem::new("Stats").icon(TabIcon::svg(svg)),
+            TabBarItem::new("Brain").icon(TabIcon::symbol("brain")),
+            TabBarItem::new("Search").icon(TabIcon::svg_with_fallback(svg, "magnifyingglass")),
+        ];
+        assert_eq!(
+            tabs_json(&tabs),
+            json!([
+                { "title": "Records", "icon": "list.bullet" },
+                { "title": "Stats", "svg": svg },
+                { "title": "Brain", "icon": "brain" },
+                { "title": "Search", "icon": "magnifyingglass", "svg": svg },
+            ])
         );
     }
 

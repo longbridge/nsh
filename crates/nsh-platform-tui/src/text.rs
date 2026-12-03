@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use nsh_core::{
-    AttachmentAlignments, AttributedText, EllipsizeMode, FontExtent, Point, Points, Size,
-    TextAlign, TextEngine, TextLayout, TextLine, TextOptions,
+    Affinity, AttachmentAlignments, AttributedText, Bounds, EllipsizeMode, FontExtent, Point,
+    Points, Size, TextAlign, TextEngine, TextLayout, TextLine, TextOptions, TextPosition,
 };
 use ratatui_core::style::{Modifier, Style};
 use unicode_segmentation::UnicodeSegmentation;
@@ -158,8 +158,24 @@ pub(crate) struct CellLayout {
     /// The displayed rows: what is drawn, and searched on screen.
     pub(crate) rows: Vec<Row>,
     metrics: Vec<TextLine>,
+    row_glyphs: Vec<Range<usize>>,
     attachments: Vec<Option<Point<Points>>>,
     pub(crate) glyphs: Vec<(nsh_core::Bounds<Points>, std::ops::Range<u32>)>,
+}
+
+impl CellLayout {
+    fn line_glyphs(&self, line_index: usize) -> &[(Bounds<Points>, Range<u32>)] {
+        &self.glyphs[self.row_glyphs[line_index].clone()]
+    }
+
+    fn caret_x(&self, line_index: usize, line: &TextLine, offset: u32) -> Points {
+        self.line_glyphs(line_index)
+            .iter()
+            .find(|(_, range)| {
+                offset < range.end || (range.start == range.end && offset == range.start)
+            })
+            .map_or(line.x + line.width, |(bounds, _)| bounds.left())
+    }
 }
 
 pub(crate) struct Row {
@@ -531,6 +547,7 @@ impl TextEngine for CellTextEngine {
         let text = &text.text;
         let mut displayed = Vec::new();
         let mut metrics = Vec::new();
+        let mut row_glyphs = Vec::new();
         let mut selection_glyphs = Vec::new();
         let mut offset = 0;
         let mut top = 0;
@@ -574,6 +591,7 @@ impl TextEngine for CellTextEngine {
                 cap_height: self.cells.height(),
                 x_height: self.cells.height(),
             });
+            let glyph_start = selection_glyphs.len();
             let mut column = indent;
             for glyph in &row.glyphs {
                 if let Some(attachment) = glyph.attachment {
@@ -594,6 +612,7 @@ impl TextEngine for CellTextEngine {
                 ));
                 column += glyph.width;
             }
+            row_glyphs.push(glyph_start..selection_glyphs.len());
             while displayed.len() < glyph_row {
                 displayed.push(Row {
                     indent: 0,
@@ -615,6 +634,7 @@ impl TextEngine for CellTextEngine {
         TextLayout(Arc::new(CellLayout {
             rows: displayed,
             metrics,
+            row_glyphs,
             attachments,
             glyphs: selection_glyphs,
         }))
@@ -630,6 +650,78 @@ impl TextEngine for CellTextEngine {
         layout
             .downcast::<CellLayout>()
             .map_or_else(Vec::new, |l| l.attachments.clone())
+    }
+
+    fn hit_test(&self, layout: &TextLayout, point: Point<Points>) -> TextPosition {
+        let Some(layout) = layout.downcast::<CellLayout>() else {
+            return TextPosition::default();
+        };
+        let Some((index, line)) = layout
+            .metrics
+            .iter()
+            .enumerate()
+            .find(|(_, line)| point.y < line.y + line.height)
+            .or_else(|| layout.metrics.iter().enumerate().next_back())
+        else {
+            return TextPosition::default();
+        };
+        let offset = layout
+            .line_glyphs(index)
+            .iter()
+            .find(|(bounds, _)| point.x <= bounds.center().x)
+            .map_or(line.end, |(_, range)| range.start);
+        let affinity = if offset == line.end
+            && line.start < offset
+            && layout
+                .metrics
+                .get(index + 1)
+                .is_some_and(|next| next.start == offset)
+        {
+            Affinity::Upstream
+        } else {
+            Affinity::Downstream
+        };
+        TextPosition::new(offset, affinity)
+    }
+
+    fn caret_rect(&self, layout: &TextLayout, position: TextPosition) -> Option<Bounds<Points>> {
+        let layout = layout.downcast::<CellLayout>()?;
+        let line_index = position.line(&layout.metrics)?;
+        let line = layout.metrics.get(line_index)?;
+        Some(Bounds::new(
+            Point::new(layout.caret_x(line_index, line, position.offset), line.y),
+            Size::new(Points::ZERO, line.height),
+        ))
+    }
+
+    fn range_rects(&self, layout: &TextLayout, range: Range<u32>, out: &mut Vec<Bounds<Points>>) {
+        let Some(layout) = layout.downcast::<CellLayout>() else {
+            return;
+        };
+        for (line_index, line) in layout.metrics.iter().enumerate() {
+            let start = range.start.max(line.start);
+            let end = range.end.min(line.end);
+            if start >= end {
+                continue;
+            }
+            let mut left: Option<Points> = None;
+            let mut right = Points::ZERO;
+            for (bounds, glyph_range) in layout.line_glyphs(line_index) {
+                if glyph_range.start < glyph_range.end
+                    && glyph_range.start < end
+                    && start < glyph_range.end
+                {
+                    left = Some(left.map_or(bounds.left(), |l| l.min(bounds.left())));
+                    right = right.max(bounds.right());
+                }
+            }
+            if let Some(x) = left {
+                out.push(Bounds::new(
+                    Point::new(x, line.y),
+                    Size::new(right - x, line.height),
+                ));
+            }
+        }
     }
 
     fn register_font(&self, _: &[u8]) -> Result<(), String> {
@@ -687,6 +779,130 @@ fn ellipsize(row: &mut Vec<Glyph>, columns: usize, mode: EllipsizeMode) {
         });
     }
     row.extend_from_slice(&original[right..]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caret_and_selection_use_the_cells_of_a_wide_glyph() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("a啊b", Default::default());
+        let layout = engine.layout(
+            &engine.prepare(&text),
+            Size::new(Points(80.0), Points(16.0)),
+        );
+        let caret = engine.hit_test(&layout, Point::new(Points(18.0), Points(8.0)));
+        assert_eq!(caret, TextPosition::new(2, Affinity::Downstream));
+        assert_eq!(
+            engine.caret_rect(&layout, caret).unwrap().left(),
+            Points(24.0)
+        );
+        let mut ranges = Vec::new();
+        engine.range_rects(&layout, 1..2, &mut ranges);
+        assert_eq!(
+            ranges,
+            [Bounds::new(
+                Point::new(Points(8.0), Points::ZERO),
+                Size::new(Points(16.0), Points(16.0)),
+            )]
+        );
+    }
+
+    #[test]
+    fn partial_combining_cluster_selection_highlights_its_cell() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText::default();
+        text.push("e\u{0301}x", Default::default());
+        let layout = engine.layout(
+            &engine.prepare(&text),
+            Size::new(Points(80.0), Points(16.0)),
+        );
+        let mut ranges = Vec::new();
+        engine.range_rects(&layout, 0..1, &mut ranges);
+        assert_eq!(
+            ranges,
+            [Bounds::new(
+                Point::new(Points::ZERO, Points::ZERO),
+                Size::new(Points(8.0), Points(16.0)),
+            )]
+        );
+    }
+
+    #[test]
+    fn middle_ellipsis_edges_round_trip_hit_test_and_selection() {
+        let engine = CellTextEngine::default();
+        let mut text = AttributedText {
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Middle,
+            ..Default::default()
+        };
+        text.push("abcdef", Default::default());
+        let layout = engine.layout(
+            &engine.prepare(&text),
+            Size::new(Points(32.0), Points(16.0)),
+        );
+        // Rendered as "ab…f" across 4 cells of 8pt each: b|… is x=16 (offset 2),
+        // …|f is x=24 (offset 5).
+        let before_ellipsis = engine.hit_test(&layout, Point::new(Points(16.0), Points(8.0)));
+        assert_eq!(before_ellipsis.offset, 2);
+        assert_eq!(
+            engine.caret_rect(&layout, before_ellipsis).unwrap().left(),
+            Points(16.0)
+        );
+        let after_ellipsis = engine.hit_test(&layout, Point::new(Points(24.0), Points(8.0)));
+        assert_eq!(after_ellipsis.offset, 5);
+        assert_eq!(
+            engine.caret_rect(&layout, after_ellipsis).unwrap().left(),
+            Points(24.0)
+        );
+        // Selecting only "b" (1..2) must cover only b's cell, not the ellipsis.
+        let mut ranges = Vec::new();
+        engine.range_rects(&layout, 1..2, &mut ranges);
+        assert_eq!(
+            ranges,
+            [Bounds::new(
+                Point::new(Points(8.0), Points::ZERO),
+                Size::new(Points(8.0), Points(16.0)),
+            )]
+        );
+        // Tail ("abc…"): c|… is x=24 (offset 3), must round-trip to x=24.
+        let mut tail_text = AttributedText {
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Tail,
+            ..Default::default()
+        };
+        tail_text.push("abcdef", Default::default());
+        let tail = engine.layout(
+            &engine.prepare(&tail_text),
+            Size::new(Points(32.0), Points(16.0)),
+        );
+        let tail_hit = engine.hit_test(&tail, Point::new(Points(24.0), Points(8.0)));
+        assert_eq!(tail_hit.offset, 3);
+        assert_eq!(
+            engine.caret_rect(&tail, tail_hit).unwrap().left(),
+            Points(24.0)
+        );
+        // Head ("…def"): |… is x=0 (offset 0), must round-trip to x=0.
+        let mut head_text = AttributedText {
+            max_lines: 1,
+            ellipsize: EllipsizeMode::Head,
+            ..Default::default()
+        };
+        head_text.push("abcdef", Default::default());
+        let head = engine.layout(
+            &engine.prepare(&head_text),
+            Size::new(Points(32.0), Points(16.0)),
+        );
+        let head_hit = engine.hit_test(&head, Point::new(Points(0.0), Points(8.0)));
+        assert_eq!(head_hit.offset, 0);
+        assert_eq!(
+            engine.caret_rect(&head, head_hit).unwrap().left(),
+            Points(0.0)
+        );
+    }
 }
 
 #[cfg(test)]

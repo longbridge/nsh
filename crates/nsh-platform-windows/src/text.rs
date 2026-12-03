@@ -2949,8 +2949,8 @@ thread_local! {
 /// Drops the cached DirectWrite rendering params so the next frame picks up
 /// updated ClearType, font-smoothing, or monitor settings.
 pub(crate) fn invalidate_rendering_params() {
-    RENDERING_PARAMS.with_borrow_mut(FxHashMap::clear);
-    RENDERING_PARAMS_GENERATION.with(|g| g.set(g.get() + 1));
+    let _ = RENDERING_PARAMS.try_with(|m| m.borrow_mut().clear());
+    let _ = RENDERING_PARAMS_GENERATION.try_with(|g| g.set(g.get() + 1));
 }
 
 /// Generation bumped whenever [`invalidate_rendering_params`] runs.
@@ -3075,6 +3075,11 @@ struct Resources {
 
 thread_local! {
     static RESOURCES: RefCell<Option<Rc<Resources>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn clear_thread_cache() {
+    let _ = RESOURCES.try_with(|r| r.borrow_mut().take());
+    invalidate_rendering_params();
 }
 
 fn resources(gfx: &Gfx) -> Option<Rc<Resources>> {
@@ -3754,6 +3759,28 @@ pub(crate) fn clear_selected() {
     let selected = SELECTED.with_borrow(|s| s.clone());
     if let Some((key, view)) = selected {
         select(key, &view, None);
+    }
+}
+
+/// Drops any TLS selection owned by `surface_key` when that surface stops or
+/// drops so a removed text view (and its cached D2D shadow effect) cannot
+/// outlive its surface.
+pub(crate) fn clear_selected_for(surface_key: u64) {
+    let removed = SELECTED
+        .try_with(|s| {
+            let mut slot = s.borrow_mut();
+            if slot.as_ref().is_some_and(|(k, _)| *k == surface_key) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some((_, view)) = removed
+        && let Some(sel) = view_selection(&view)
+    {
+        sel.range.take();
     }
 }
 
@@ -5837,5 +5864,64 @@ mod tests {
         assert_eq!(resident_rel, 0);
         assert_eq!(lines_bytes_rel, 0);
         assert_eq!(resident_keep, NODES);
+    }
+
+    #[test]
+    fn dropping_surface_clears_only_its_tls_text_selection() {
+        std::thread::spawn(|| {
+            let engine = engine();
+            let s1 = crate::surface::Surface::new(Default::default());
+            let s2 = crate::surface::Surface::new(Default::default());
+
+            let make_text = |id| {
+                let view = NshView::new(id, nsh_core::ViewKind::Text);
+                let mut t = text(&[("Hello selectable world", plain(15.0))]);
+                t.selectable = Some(true);
+                let t = Arc::new(t);
+                let (size, layout) = layout_of(&engine, &t, None);
+                set(
+                    &view,
+                    &t,
+                    &layout,
+                    Bounds::new(nsh_core::Point::default(), size),
+                );
+                view
+            };
+
+            let v1 = make_text(101);
+            let v2 = make_text(102);
+
+            select(s1.key(), &v1, Some((0, 5)));
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s2 must not clear s1's selection.
+            let s2_key = s2.key();
+            drop(s2);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s1.key() && *v == v1))
+            );
+
+            // Dropping s1 releases its strong NshView from TLS SELECTED.
+            drop(s1);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+            assert_eq!(view_selection(&v1).unwrap().range.get(), None);
+
+            // Clearing another key when v2 is selected leaves v2 intact.
+            let s3 = crate::surface::Surface::new(Default::default());
+            select(s3.key(), &v2, Some((0, 5)));
+            clear_selected_for(s2_key);
+            assert!(
+                SELECTED
+                    .with_borrow(|s| s.as_ref().is_some_and(|(k, v)| *k == s3.key() && *v == v2))
+            );
+            drop(s3);
+            assert!(SELECTED.with_borrow(|s| s.is_none()));
+        })
+        .join()
+        .expect("isolated text selection teardown thread panicked");
     }
 }
