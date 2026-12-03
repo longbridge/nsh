@@ -28,7 +28,7 @@ const PUBLIC: &str = "registry";
 const SPLIT: &str = "__nsh_native_module_split";
 
 /// The prefix of the hidden function of each part of a set
-/// ([`expand_fn`]), by the part's name, which nsh's generated web runtime
+/// ([`parts`]), by the part's name, which nsh's generated web runtime
 /// gates one by one (`app::__nsh_native_part_Button`), so a gate links
 /// only its part's code; keep in sync with `rust_app.rs`.
 const PART: &str = "__nsh_native_part_";
@@ -302,7 +302,7 @@ const CHAIN: &[&str] = &[
     "rich_extension",
 ];
 
-/// Splits `item`'s body ([`expand_fn`]), or none when it registers no
+/// Splits `item`'s body ([`parts`]), or none when it registers no
 /// component directly, or when the split could change what it does in a
 /// way the parts would not compile with, or nsh's describe program, which
 /// compares the set the parts make (`__set` first, then the components)
@@ -310,10 +310,11 @@ const CHAIN: &[&str] = &[
 /// its parameter is not a plain name, a statement declares an item other
 /// than a `use` (the parts could not name it), rebinds the parameter, or
 /// is a macro before a component's statement (it could declare what that
-/// names) other than the standard library's or `log`'s by its crate; the body leaves early or defines a macro ([`Check`]); or it
-/// names the parameter in code a `cfg` keeps or drops per target (under a
-/// `#[cfg]` or `#[cfg_attr]`, by `cfg!`), other than in a chain of the
-/// registry's own methods on it, which registers the same in any order.
+/// names) other than the standard library's or `log`'s by its crate; the
+/// body leaves early or defines a macro ([`Check`]); or it names the
+/// parameter in code a `cfg` keeps or drops per target (under a `#[cfg]`
+/// or `#[cfg_attr]`, by `cfg!`), other than in a chain of the registry's
+/// own methods on it, which registers the same in any order.
 fn split_body(item: &ItemFn) -> Option<Split> {
     let Some(FnArg::Typed(arg)) = item.sig.inputs.first() else {
         return None;
@@ -505,8 +506,7 @@ fn per_target(tokens: TokenStream2) -> bool {
 
 /// Finds what in a body makes splitting it unsafe ([`split_body`]): a
 /// `return` that leaves the body (one in a closure or an `async` block
-/// leaves that; one a `cfg` keeps on one target only would leave `__set`
-/// alone there), and a `macro_rules!`, which may stand for anything a
+/// leaves that), and a `macro_rules!`, which may stand for anything a
 /// later call expands to, under any name. An item in a block is that
 /// block's: what it does is its own.
 #[derive(Default)]
