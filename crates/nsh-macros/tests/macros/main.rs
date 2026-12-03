@@ -38,7 +38,7 @@ fn components(components: &RefCell<Vec<&'static str>>) {
 // `#[native_module]` as an app's crate has it at its root: each component
 // it registers directly is a part of its own (`native_module`'s tests,
 // which have the sets of other bodies in modules of their own). The crate
-// denies dead code: nothing calls the function itself once it is split.
+// denies dead code: none of what the macro makes is left unused.
 /// The components of the sets.
 pub mod ui {
     #![allow(missing_docs, reason = "test components")]
@@ -88,6 +88,10 @@ pub mod ui {
     pub fn Pin(_props: PinProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         view()
     }
+
+    /// A badge by its old name.
+    #[deprecated(note = "use `Badge`")]
+    pub type OldBadge = Badge;
 }
 
 #[nsh_core::element::native_module("macros-test/ui")]

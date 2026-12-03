@@ -30,3 +30,5 @@ wuff.workspace = true
 # By path only, so `cargo publish` drops it: nsh-core depends on this crate,
 # which could not be packaged until nsh-core is on crates.io.
 nsh-core = { path = "../nsh-core" }
+# `log::warn!` in a set's function (`tests/macros/native_module.rs`).
+log.workspace = true

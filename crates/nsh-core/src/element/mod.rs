@@ -357,6 +357,13 @@ pub mod __private {
         registry.mark_last_part_set_level();
     }
 
+    /// Stands in for the entry `#[native_module]` makes for the set its
+    /// function makes in parts (`app::__nsh_native_module_split`) when the
+    /// app's crate has none: the set is not split.
+    pub fn native_module_unsplit() -> Option<super::Registry> {
+        None
+    }
+
     /// Registers part `name` of a set `#[native_module]` split
     /// (`super::Registry::part`).
     pub fn native_module_part(

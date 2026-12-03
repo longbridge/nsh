@@ -1347,13 +1347,13 @@ impl Registry {
     }
 
     /// Registers part `name` of the set: runs `register` on it and records
-    /// what that adds, which the set's description lists
-    /// ([`SetDescription::parts`](super::description::SetDescription::parts)):
-    /// the exports, and whether the part registers for the set as a whole
-    /// (a setup, files, tokens, scroll bars, a GPU renderer, a fake or a
-    /// submodule). `#[native_module]` calls it for each component its
-    /// function registers directly, and for the rest of the function
-    /// (`__set`).
+    /// what that adds, which the description of its parts lists
+    /// ([`super::description::parts_of`]): the exports, and whether the
+    /// part registers for the set as a whole (a setup, files, tokens,
+    /// scroll bars, a GPU renderer, a fake or a submodule). The set
+    /// `#[native_module]` makes of the parts it splits its function into
+    /// calls it for each component the function registers directly, and
+    /// for the rest of the function (`__set`).
     ///
     /// A web runtime made for a TSX app links such a set part by part (the
     /// parts whose exports the app imports, and those of the set as a

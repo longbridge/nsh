@@ -68,6 +68,7 @@ use crate::{
     apple::{AppleMinimums, ApplePlatform},
     runtime::Platform,
     ui,
+    web::SetSplit,
 };
 
 /// The function `#[native_module]` makes at the root of the app's crate
@@ -76,6 +77,10 @@ const ENTRY: &str = "__nsh_native_module";
 /// The hidden module `#[native_module]` makes at the crate's
 /// root, with a function per part (nsh-macros `native_module.rs`).
 const PARTS: &str = "__nsh_native_parts";
+/// The hidden function `#[native_module]` makes at the crate's root: the
+/// set made of its parts, which the describe program compares with the
+/// set (nsh-macros `native_module.rs`).
+const SPLIT: &str = "__nsh_native_module_split";
 
 /// The prefix of the function `#[native_components(<platform>)]` makes at
 /// the root of the app's crate (`nsh-macros` `native_components.rs`): the
@@ -2816,7 +2821,9 @@ impl RustApp {
         Ok(())
     }
 
-    pub(crate) fn describe(&self) -> anyhow::Result<Vec<SetDescription>> {
+    /// Describes the app's sets: what each registers, and how a web
+    /// runtime made for a TSX app links it ([`SetSplit`]).
+    pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
         let program = self.build(
             &self.workspace,
@@ -2854,7 +2861,16 @@ impl RustApp {
                 text
             }
         };
-        read_description(&text, &self.crates, &what)
+        let (sets, mut splits) = read_description(&text, &self.crates, &what)?;
+        for (split, krate) in splits.iter_mut().zip(&self.crates) {
+            split.foreign = self.shared
+                || !krate.is_listed()
+                || self
+                    .modules
+                    .iter()
+                    .any(|(_, _, copy)| krate.dir.starts_with(copy));
+        }
+        Ok((sets, splits))
     }
 
     /// The app's headless runner (`nsh test`), built for this machine.
@@ -3216,14 +3232,32 @@ codegen-units = 1
             .iter()
             .map(|c| format!("{}()", set_fn(c)))
             .collect();
+        let splits: Vec<String> = self.crates.iter().map(split_fn).collect();
+        let mut split_fns = String::new();
+        for krate in &self.crates {
+            split_fns.push_str(&format!(
+                "\n/// The UI set of the crate {} made of its parts, if `#[native_module]` split it.\n\
+                 fn {}() -> Option<nsh_core::element::Registry> {{\n    \
+                 #[allow(unused_imports)]\n    use {}::*;\n    {SPLIT}()\n}}\n",
+                krate.package,
+                split_fn(krate),
+                krate.name(),
+            ));
+        }
+        split_fns.push_str(&format!(
+            "\n// Without the entry: not split.\n\
+             #[allow(unused_imports)]\nuse nsh_core::element::__private::native_module_unsplit as {SPLIT};\n"
+        ));
         write(
             &ws.join("describe/main.rs"),
             &format!(
                 "//! Describes the app's UI sets for `nsh`: one JSON document on standard\n\
-                 //! output (nsh-core `ui::description`).\n\n\
+                 //! output (nsh-core `ui::description`). A set `#[native_module]` split\n\
+                 //! is made both ways, and its parts kept only when it registers the same.\n\n\
                  fn main() {{\n    let sets = vec![{}];\n    \
-                 println!(\"{{}}\", nsh_core::element::description::Description::of(&sets).to_json());\n}}\n{}{HACK_USE}",
+                 println!(\"{{}}\", nsh_core::element::description::describe_split(&sets, &[{}]));\n}}\n{}{split_fns}{HACK_USE}",
                 calls.join(", "),
+                splits.join(", "),
                 self.app_sets("")
             ),
         )
@@ -4805,6 +4839,12 @@ fn set_fn(krate: &AppCrate) -> String {
     format!("set_{}", krate.name())
 }
 
+/// The function of the describe program that makes the UI set of `krate`
+/// from its parts ([`SPLIT`]).
+fn split_fn(krate: &AppCrate) -> String {
+    format!("split_{}", krate.name())
+}
+
 /// `app_root()`, a Rust app's root (`nsh.json` `"root"`, `"theme"`,
 /// `"appearance"`, `"statusBar"`, `"id"`, `"schemes"`, `"window"`,
 /// `"capabilities"`) in the crate the generated code links as `krate`, under
@@ -4897,12 +4937,13 @@ fn stamp(program: &Path) -> anyhow::Result<String> {
 
 /// The sets of `crates` (`what` the steps call them) in `text`, the output
 /// of their describe program: a description of this nsh's format and
-/// version, one set per crate, each imported by a specifier of its own.
+/// version, one set per crate, each imported by a specifier of its own;
+/// and how each is split ([`SetSplit`], of the crates' own sets).
 fn read_description(
     text: &str,
     crates: &[AppCrate],
     what: &str,
-) -> anyhow::Result<Vec<SetDescription>> {
+) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
     let description = Description::from_json(text)
         .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
     if description.nsh != VERSION {
@@ -4918,14 +4959,33 @@ fn read_description(
             crates.len()
         );
     }
-    check_specifiers(crates, &description.sets)?;
-    Ok(description.sets)
+    let parts = nsh_core::element::description::parts_from_json(text)
+        .map_err(|e| anyhow::anyhow!("the description of {what}: {e}"))?;
+    let splits: Vec<SetSplit> = description
+        .sets
+        .iter()
+        .map(|set| {
+            let parts = parts.iter().find(|p| p.specifier == set.specifier);
+            SetSplit {
+                specifier: set.specifier.clone(),
+                parts: parts.map(|p| p.parts.clone()).unwrap_or_default(),
+                split_changes: parts.is_some_and(|p| p.split_changes),
+                foreign: false,
+            }
+        })
+        .collect();
+    check_specifiers(crates, &description.sets, &splits)?;
+    Ok((description.sets, splits))
 }
 
 /// Checks the specifiers of `sets` (those of `crates`, in their order):
 /// each is imported by its specifier, so none may be one of nsh's modules
 /// or another crate's.
-fn check_specifiers(crates: &[AppCrate], sets: &[SetDescription]) -> anyhow::Result<()> {
+fn check_specifiers(
+    crates: &[AppCrate],
+    sets: &[SetDescription],
+    splits: &[SetSplit],
+) -> anyhow::Result<()> {
     let nsh: Vec<&str> = nsh_core::js::NATIVE_MODULES
         .iter()
         .copied()
@@ -4962,15 +5022,16 @@ fn check_specifiers(crates: &[AppCrate], sets: &[SetDescription]) -> anyhow::Res
     // (`crate::web::ui_set_gate`), which writes some characters alike: two
     // of them must still differ.
     let mut gates: Vec<(String, String)> = Vec::new();
-    for (krate, set) in crates.iter().zip(sets) {
+    for ((krate, set), split) in crates.iter().zip(sets).zip(splits) {
         let specifier = &set.specifier;
-        let named: Vec<(String, String)> = if set.parts.is_empty() {
+        let named: Vec<(String, String)> = if split.parts.is_empty() {
             vec![(
                 crate::web::ui_set_gate(specifier),
                 format!("the UI set {specifier:?} of the crate {}", krate.package),
             )]
         } else {
-            set.parts
+            split
+                .parts
                 .iter()
                 .map(|part| {
                     (
@@ -6670,7 +6731,7 @@ mod tests {
     /// description lists no parts.
     #[test]
     fn a_set_with_more_than_its_parts_has_one_web_gate() {
-        use nsh_core::element::{Registry, description::Description};
+        use nsh_core::element::Registry;
         let dir =
             std::env::temp_dir().join(format!("nsh-rust-web-whole-parts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6693,8 +6754,7 @@ mod tests {
         nsh_core::element::__private::native_module_parts(&mut module);
         nsh_core::element::__private::native_module_part(&mut module, "button", button);
         module.native_values(&["Outside"]);
-        let described = Description::of(&[function, module]);
-        let sets = crate::web::app_sets_of(described.sets.iter());
+        let sets = crate::web::app_sets_of_registries(&[function, module]);
         assert!(sets.iter().all(|s| s.parts.is_empty()), "{sets:?}");
         app.write_web_lib(&app.workspace, &sets).unwrap();
         let lib = std::fs::read_to_string(app.workspace.join("web/lib.rs")).unwrap();
@@ -8075,9 +8135,20 @@ panic = \"abort\"
             describe.contains("let sets = vec![set_app_charts(), set_app_app_storage()];"),
             "{describe}"
         );
-        // Each set describes its parts itself (`Registry::part`).
+        // Each set made whole and of its parts, which are kept when they
+        // register the same.
         assert!(
-            describe.contains("Description::of(&sets).to_json()"),
+            describe.contains("describe_split(&sets, &[split_app_charts, split_app_app_storage])"),
+            "{describe}"
+        );
+        assert!(
+            describe.contains(
+                "fn split_app_charts() -> Option<nsh_core::element::Registry> {\n    #[allow(unused_imports)]\n    use app_charts::*;\n    __nsh_native_module_split()\n}"
+            ),
+            "{describe}"
+        );
+        assert!(
+            describe.contains("use nsh_core::element::__private::native_module_unsplit as __nsh_native_module_split;"),
             "{describe}"
         );
         let manifest = read("describe/Cargo.toml");
@@ -8379,8 +8450,9 @@ panic = \"abort\"
                 .map_err(|e| e.to_string())
         };
         let two = text(vec![set("app/charts"), set("app/storage")]);
-        let sets = read(&two, &["charts", "storage"]).unwrap();
+        let (sets, splits) = read(&two, &["charts", "storage"]).unwrap();
         assert_eq!(sets[1].specifier, "app/storage");
+        assert!(splits.iter().all(|s| s.parts.is_empty()));
         // One set per crate.
         assert_eq!(
             read(&two, &["charts"]).unwrap_err(),
@@ -8439,8 +8511,21 @@ panic = \"abort\"
             }
             set
         };
+        // As the describe program writes it: each set's parts under a key
+        // of their own.
         let read = |sets: &[Registry]| {
-            super::read_description(&Description::of(sets).to_json(), &crates, "the Rust crates")
+            let mut value: serde_json::Value =
+                serde_json::from_str(&Description::of(sets).to_json()).unwrap();
+            for (i, set) in sets.iter().enumerate() {
+                let parts: Vec<serde_json::Value> = nsh_core::element::description::parts_of(set)
+                    .iter()
+                    .map(|p| serde_json::json!({ "name": p.name, "exports": p.exports }))
+                    .collect();
+                if !parts.is_empty() {
+                    value["sets"][i]["parts"] = parts.into();
+                }
+            }
+            super::read_description(&value.to_string(), &crates, "the Rust crates")
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         };

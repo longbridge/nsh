@@ -53,8 +53,8 @@ fn the_parts_of_a_set_register_in_the_set_s_order() {
     );
     // Its parts, as described.
     let set = &sets.sets()[0];
-    let description = nsh_core::element::description::SetDescription::of(set).unwrap();
-    let parts: Vec<&str> = description.parts.iter().map(|p| p.name.as_str()).collect();
+    let described = nsh_core::element::description::parts_of(set);
+    let parts: Vec<&str> = described.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(parts, ["theme", "button", "dialog"]);
 }
 

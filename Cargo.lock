@@ -3888,6 +3888,7 @@ name = "nsh-macros"
 version = "0.8.0"
 dependencies = [
  "imagesize",
+ "log",
  "nsh-core",
  "proc-macro2",
  "quote",

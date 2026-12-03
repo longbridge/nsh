@@ -1661,10 +1661,13 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// set. A component registered another way (in a loop, a helper function,
 /// a block, under a `cfg`) is kept with the rest. A function the split
 /// could change the meaning of (it returns early, declares an item other
-/// than a `use`, rebinds its parameter, calls another method on it or a
-/// macro other than the standard library's and `log`'s) runs as written,
-/// and the set is linked whole. Native runners link the whole set. Nothing
-/// to write for it.
+/// than a `use`, rebinds its parameter, uses it other than through the
+/// registry's own methods or by passing it to a function, names it in a
+/// macro, defines a macro or calls one other than the standard library's
+/// and `log`'s) is not split, and the set is linked whole. `nsh` checks
+/// that the parts register what the function does, and links the set whole
+/// when they do not. `registry()` and native runners run the function as
+/// written. Nothing to write for it.
 ///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,
