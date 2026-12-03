@@ -238,7 +238,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
