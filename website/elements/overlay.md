@@ -163,6 +163,6 @@ It also takes the [common props](./index.md#common-props) of a view.
   window of its own over the window, so it reaches past the window's edges to the edges of the screen, as the
   system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus, and presses,
   the wheel and the pointer's position are the window's at the same place. A press on the window's title bar or in
-  another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is behind it.
+  another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is behind it. An app\n  embedded in another Win32 app keeps its overlays in its view unless the host lets them out\n  ([`AppOptions::overlays`](../docs/windows.md#embedding-in-a-win32-app)).
 - On the other platforms, overlays stay in their window: a menu that would reach past the window's edge slides back
   inside it.

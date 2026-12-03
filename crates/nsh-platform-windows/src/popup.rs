@@ -35,8 +35,13 @@
 //!   both (the window's frame, another app) reaches the core as
 //!   `EngineControl::press_beyond_root_of`, for that window's overlays only.
 //!
-//! An embedded surface tells no area: its root view's overlays stay in its
-//! view, which its host places.
+//! The view's options say whether its windows do this
+//! ([`crate::AppOptions::overlays`]): a top-level view's do by default, an
+//! embedded view's when its host asks. An embedded view's popups belong to
+//! the host's top-level window (a popup's owner is always a top-level
+//! window) and follow it as the host's root window reports its moves
+//! (`WM_NSH_ROOT`). Off, no area is told and the overlays stay in their
+//! windows.
 
 use std::{
     cell::{Cell, RefCell},
@@ -89,6 +94,23 @@ pub(crate) struct Popups {
     /// A window of the surface is dragged or sized by hand: its room is told
     /// once that ends ([`size_move`]).
     size_moving: Cell<bool>,
+    /// The view's windows show their overlays past their edges
+    /// ([`crate::AppOptions::overlays`]); off until the view says.
+    enabled: Cell<bool>,
+}
+
+impl Popups {
+    /// Whether the view's windows show their overlays past their edges
+    /// ([`crate::AppOptions::overlays`]), set as the view is made.
+    pub(crate) fn enable(&self, on: bool) {
+        self.enabled.set(on);
+    }
+
+    /// Whether the view's windows show their overlays past their edges.
+    #[cfg(test)]
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled.get()
+    }
 }
 
 /// A shown window whose root view's overlays may show beyond it.
@@ -153,15 +175,20 @@ fn showing(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
-/// Whether the surface's own window may show its overlays beyond it: a
-/// shown top-level window (under the desktop window model it never shows).
+/// Whether the surface's own window may show its overlays beyond it while
+/// the view lets its windows: a shown window, top-level (under the desktop
+/// window model it never shows) or embedded in a host's.
 fn main_hosts(surface: &Surface) -> bool {
     let main = surface.hwnd();
-    crate::window_state::top_level(main) && showing(main)
+    surface.popups.enabled.get() && !main.is_invalid() && showing(main)
 }
 
-/// The shown windows whose overlays may show beyond them.
+/// The shown windows whose overlays may show beyond them: none while the
+/// view keeps them in their windows.
 fn hosts(surface: &Surface) -> Vec<Host> {
+    if !surface.popups.enabled.get() {
+        return Vec::new();
+    }
     let mut hosts: Vec<Host> = crate::app_window::hosts(surface)
         .into_iter()
         .filter(|(_, hwnd, _)| showing(*hwnd))
@@ -185,6 +212,9 @@ fn shows_beyond(view: &NshView) -> bool {
 /// Whether a shown window's root view shows an overlay beyond it, found
 /// without allocating: what most batches end with is none.
 fn any_beyond(surface: &Surface) -> bool {
+    if !surface.popups.enabled.get() {
+        return false;
+    }
     (main_hosts(surface) && shows_beyond(&surface.root))
         || crate::app_window::hosts_any(surface, |hwnd, view| showing(hwnd) && shows_beyond(view))
 }

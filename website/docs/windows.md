@@ -170,6 +170,13 @@ value of the current user's `Run` key named by `app_id`, starting this executabl
 [images they download](./images-and-assets.md#kept-on-disk), and how much each keeps (`CacheOptions`: the system's
 cache directory and 256 MiB of images by default).
 
+`AppOptions::overlays` says where the app's [anchored overlays](../elements/overlay.md) (menus, popovers, a `Select`'s
+list, tooltips) may show: `Overlays::Screen` past the window's edges, each in a popup window of its own over it, as the
+system's menus show; `Overlays::Window` within the window, as on the other platforms. Left `None`, a top-level view and
+`run_app`'s window use `Screen` and a view embedded in your window uses `Window`, since you place it; set
+`Some(Overlays::Screen)` to let its menus reach past your window too (their popups belong to your top-level window and
+follow it). This is the Win32 counterpart of the web player's `overlays: "viewport"`.
+
 `AppView::set_locale(Some(locale))` and `AppView::set_font_scale(Some(scale))` give the app your app's language and
 text size in place of the system's (`None` follows the system's again): `locale()`, `Intl`, `fontScale()` and text
 follow at once ([Device and environment](./device-and-environment.md#in-an-embedding-app)).

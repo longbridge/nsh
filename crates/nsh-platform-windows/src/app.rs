@@ -226,6 +226,28 @@ pub struct AppOptions {
     /// it (the development host's `--background`); the test agent's input
     /// goes to the window directly. False by default.
     pub background: bool,
+    /// Where the anchored overlays of the view's windows (menus, popovers,
+    /// a select's list, tooltips) may show, as the web's `createPlayer`
+    /// `overlays` option says for its container. `None`: the platform's
+    /// choice, [`Overlays::Screen`] for a top-level view (and
+    /// [`run_app`]'s), [`Overlays::Window`] for a view embedded in a host's
+    /// window, which the host places. The windows the app opens
+    /// (`Window.open`) follow it. Read when the view is made.
+    pub overlays: Option<Overlays>,
+}
+
+/// Where a view's anchored overlays may show ([`AppOptions::overlays`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Overlays {
+    /// Within the window they belong to: a menu that would reach past its
+    /// edges flips, slides and scrolls inside it.
+    Window,
+    /// Past the window's edges, to the work area of the display it is on:
+    /// each shows in a popup window of its own over the window, as the
+    /// system's menus do. The window keeps the keyboard; in an embedded
+    /// view the popups belong to the host's top-level window and follow it.
+    Screen,
 }
 
 impl Default for AppOptions {
@@ -253,6 +275,7 @@ impl Default for AppOptions {
             login_item: false,
             host: nsh_engine::HostChannel::default(),
             background: false,
+            overlays: None,
         }
     }
 }
@@ -310,6 +333,13 @@ impl AppView {
     ) -> windows::core::Result<Rc<AppView>> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        // Overlays past the window's edges: a top-level view's by default,
+        // an embedded one's when its host asks.
+        let overlays = options.overlays.unwrap_or(match parent {
+            None => Overlays::Screen,
+            Some(_) => Overlays::Window,
+        });
+        surface.popups.enable(overlays == Overlays::Screen);
         if options.notifications {
             crate::notifications::start_app(
                 &options.app_id,
@@ -972,6 +1002,37 @@ mod tests {
             // SAFETY: the test's own windows.
             let _ = unsafe { DestroyWindow(view.hwnd()) };
         }
+    }
+
+    #[test]
+    fn overlays_show_past_a_top_level_views_windows_and_in_an_embedded_ones() {
+        let host = AppView::new(None, AppOptions::default()).unwrap();
+        let parent = Some(host.hwnd());
+        let cases = [
+            (None, None, true),
+            (parent, None, false),
+            (None, Some(Overlays::Window), false),
+            (parent, Some(Overlays::Screen), true),
+        ];
+        for (parent, overlays, past) in cases {
+            let view = AppView::new(
+                parent,
+                AppOptions {
+                    overlays,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                view.surface().popups.enabled(),
+                past,
+                "parent {parent:?}, overlays {overlays:?}"
+            );
+            // SAFETY: the test's own window.
+            let _ = unsafe { DestroyWindow(view.hwnd()) };
+        }
+        // SAFETY: the test's own window.
+        let _ = unsafe { DestroyWindow(host.hwnd()) };
     }
 
     /// A development host's window is made before its app's options come

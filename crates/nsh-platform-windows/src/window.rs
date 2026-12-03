@@ -102,6 +102,10 @@ pub(crate) const WM_NSH_PAINT: u32 = WM_APP + 11;
 pub(crate) const WM_NSH_KEYDOWN: u32 = WM_APP + 12;
 /// A captured `WM_SYSKEYDOWN`, as [`WM_NSH_KEYDOWN`].
 pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
+/// A press on the frame of an embedded surface's root window (its title
+/// bar, its borders), which [`root_proc`] passes on: beyond the surface's
+/// view, where its overlays' popups show ([`crate::popup`]).
+const WM_NSH_ROOT_PRESS: u32 = WM_APP + 14;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -1182,6 +1186,9 @@ unsafe extern "system" fn root_proc(
             WM_WINDOWPOSCHANGED => {
                 SendMessageW(child, WM_NSH_ROOT, None, None);
             }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                SendMessageW(child, WM_NSH_ROOT_PRESS, None, None);
+            }
             // The session may end, unless the root refused it: the
             // embedded app leaves too ([`crate::session`]).
             WM_QUERYENDSESSION if result.0 != 0 => {
@@ -1386,9 +1393,13 @@ fn handle(
         crate::chrome::window_destroyed(surface, hwnd);
     }
     // A window whose overlays may show in popup windows of their own
-    // ([`crate::popup`]): they follow it.
-    if data.top_level || data.window.is_some() {
+    // ([`crate::popup`]): they follow it. An embedded surface's window hears
+    // its host's root window through `root_proc`.
+    if data.top_level || data.window.is_some() || hwnd == surface.hwnd() {
         match msg {
+            // The host's root window moved, or a press on its frame.
+            WM_NSH_ROOT => crate::popup::window_moved(surface),
+            WM_NSH_ROOT_PRESS => crate::popup::press_beyond(surface, hwnd),
             // It moved, was shown or hidden: they follow it, and their room
             // its display. (A new scale is taken once the message is
             // handled: `window_proc`.)
