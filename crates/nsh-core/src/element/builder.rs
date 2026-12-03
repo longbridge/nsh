@@ -1872,6 +1872,7 @@ impl IntoTooltip for AnyElement {
             crate::OverlayProp::Placement(crate::overlay::Placement::Top),
             crate::OverlayProp::Offset(gap),
             crate::OverlayProp::Margin(gap),
+            crate::OverlayProp::BeyondWindow(true),
         ] {
             super::host::set(&mut hint, Prop::Overlay(prop));
         }

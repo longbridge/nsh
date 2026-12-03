@@ -23,8 +23,8 @@ use std::{
 };
 
 use nsh_base::{
-    MenuEvent, OpenChangeReason, PopoverEvent, TooltipElement, TooltipEvent, button, menu,
-    menu_item, popover, submenu, tooltip,
+    MenuEvent, OpenChangeReason, PopoverEvent, SelectEntry, SelectItem, TooltipElement,
+    TooltipEvent, button, menu, menu_item, popover, select, submenu, tooltip,
 };
 use nsh_core::{
     MountItem, NodeId, Size,
@@ -45,6 +45,9 @@ struct Seen {
     test_ids: HashMap<String, NodeId>,
     styles: HashMap<NodeId, Vec<f32>>,
     inert: HashMap<NodeId, bool>,
+    /// Whether each view was last marked shown beyond its window
+    /// (`ViewProps::beyond_root`).
+    beyond: HashMap<NodeId, bool>,
 }
 
 impl Seen {
@@ -52,6 +55,18 @@ impl Seen {
     /// the app's content).
     fn popup(&self, id: &str) -> NodeId {
         self.parents[&self.test_ids[id]]
+    }
+
+    /// The view with test id `id` is in an overlay shown beyond its window.
+    fn beyond(&self, id: &str) -> bool {
+        let mut at = Some(self.test_ids[id]);
+        while let Some(view) = at {
+            if self.beyond.get(&view) == Some(&true) {
+                return true;
+            }
+            at = self.parents.get(&view).copied();
+        }
+        false
     }
 }
 
@@ -111,6 +126,7 @@ fn start_on(root: Root, reduce_motion: bool, os: Os, idiom: Idiom) -> App {
                     }
                     seen.inert
                         .insert(*id, props.pointer_events == PointerEvents::None);
+                    seen.beyond.insert(*id, props.beyond_root);
                 }
                 MountItem::Insert {
                     parent,
@@ -1494,4 +1510,112 @@ fn popover_default_open_with_static_none_anchor_places_against_trigger() {
         panel.bounds.origin.x.0,
         panel.bounds.origin.y.0
     );
+}
+
+/// A menu with a submenu, a popover, a select and a tooltip side by side.
+#[component]
+fn BeyondScreen() -> impl IntoElement {
+    view()
+        .pt(px(100.0))
+        .pl(px(20.0))
+        .flex_row()
+        .child(
+            menu()
+                .trigger(
+                    view()
+                        .test_id("file")
+                        .w(px(60.0))
+                        .h(px(30.0))
+                        .child(text("File")),
+                )
+                .child(menu_item().child(view().test_id("new").h(px(30.0)).child(text("New"))))
+                .child(
+                    submenu()
+                        .trigger(view().test_id("share").h(px(30.0)).child(text("Share")))
+                        .child(
+                            menu_item()
+                                .child(view().test_id("mail").h(px(30.0)).child(text("Mail"))),
+                        ),
+                ),
+        )
+        .child(
+            popover()
+                .trigger(
+                    view()
+                        .test_id("details")
+                        .w(px(60.0))
+                        .h(px(30.0))
+                        .child(text("Details")),
+                )
+                .child(view().test_id("body").h(px(40.0)).child(text("Body"))),
+        )
+        .child(
+            select()
+                .items(vec![SelectItem::new("kiwi", "Kiwi")])
+                .trigger(
+                    view()
+                        .test_id("pick")
+                        .w(px(60.0))
+                        .h(px(30.0))
+                        .child(text("Pick")),
+                )
+                .render_item(|e: &SelectEntry| {
+                    view()
+                        .test_id("row")
+                        .child(text(e.title.clone()))
+                        .into_element()
+                }),
+        )
+        .child(
+            view()
+                .w(px(60.0))
+                .h(px(30.0))
+                .tooltip(
+                    tooltip()
+                        .open(Some(true))
+                        .child(view().test_id("tip").child(text("Tip"))),
+                )
+                .child(text("Hint")),
+        )
+}
+
+/// On a desktop that shows overlays past their windows, the system's kinds
+/// of popups go there (a menu and its submenu, a select's list, a tooltip);
+/// a popover stays in its window.
+#[test]
+fn menus_lists_and_tooltips_reach_past_the_window_and_a_popover_stays_in_it() {
+    let mut app = start(nsh_testing::windowed_root::<BeyondScreen>(), false);
+    app.app.wait_for("Tip").unwrap();
+    // The app's window's root view (the one the tooltip shows in) is given
+    // the area of its display.
+    let window = {
+        let seen = app.seen.lock().unwrap();
+        seen.parents[&seen.popup("tip")]
+    };
+    app.app.engine().control().set_root_overlay_area(
+        window,
+        Some(nsh_core::geometry::bounds(
+            nsh_core::geometry::point(px(-200.0), px(-100.0)),
+            Size::new(px(1920.0), px(1080.0)),
+        )),
+    );
+    app.app.run_for(Duration::from_millis(20)).unwrap();
+    assert!(app.seen.lock().unwrap().beyond("tip"), "the tooltip");
+    app.app.press("id:file").unwrap();
+    app.app.wait_for("New").unwrap();
+    app.app.press("id:share").unwrap();
+    app.app.wait_for("Mail").unwrap();
+    {
+        let seen = app.seen.lock().unwrap();
+        assert!(seen.beyond("new"), "the menu");
+        assert!(seen.beyond("mail"), "the submenu");
+    }
+    app.app.press("Mail").unwrap();
+    app.app.press("id:pick").unwrap();
+    app.app.wait_for("Kiwi").unwrap();
+    assert!(app.seen.lock().unwrap().beyond("row"), "the select's list");
+    app.app.press("Kiwi").unwrap();
+    app.app.press("id:details").unwrap();
+    app.app.wait_for("Body").unwrap();
+    assert!(!app.seen.lock().unwrap().beyond("body"), "the popover");
 }

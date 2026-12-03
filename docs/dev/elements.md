@@ -794,7 +794,13 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
   `Core::set_root_overlay_area` for any; `None` takes it back, and a window root forgets its area as it goes). The
-  core places them in it and marks each so placed `ViewProps::beyond_root` (with `overlay_anchor`; never in a
+  web's area (`set_overlay_area`, the player's released `overlays: "viewport"`) takes every anchored overlay; a
+  desktop's only those that ask (`OverlayConfig::beyond_window`, `OverlayProp::BeyondWindow`, the `<Overlay>`'s
+  `beyondWindow`, off by default): `nsh/base` sets it on the kinds of popups the systems show past a window (menus
+  and submenus, the context menu, `Select`'s, `Combobox`'s and `DatePicker`'s dropdowns, tooltips, link hints, the
+  editor's completions) and leaves popovers, hover cards and the rich editor's bubble menu in their window, and
+  components expose no prop for it (`Core::overlay_room_of`). The core places them in it and marks each so placed
+  `ViewProps::beyond_root` (with `overlay_anchor`; never in a
   terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
   is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
   window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,

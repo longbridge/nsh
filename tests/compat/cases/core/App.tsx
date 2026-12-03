@@ -17,6 +17,7 @@ import CoreListPosition from "./core-list-position";
 import CoreMotion from "./core-motion";
 import CoreOffscreenCanvas from "./core-offscreen-canvas";
 import CoreOverlay from "./core-overlay";
+import CoreOverlayBeyondWindow from "./core-overlay-beyond-window";
 import CorePrimitives from "./core-primitives";
 import CoreReactive from "./core-reactive";
 import CoreClearSelection from "./core-clear-selection";
@@ -50,6 +51,7 @@ const cases: Record<string, () => JSX.Element> = {
   "core-motion": CoreMotion,
   "core-offscreen-canvas": CoreOffscreenCanvas,
   "core-overlay": CoreOverlay,
+  "core-overlay-beyond-window": CoreOverlayBeyondWindow,
   "core-primitives": CorePrimitives,
   "core-reactive": CoreReactive,
   "core-clear-selection": CoreClearSelection,

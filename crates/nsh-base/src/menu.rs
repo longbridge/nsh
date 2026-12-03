@@ -2091,6 +2091,8 @@ fn surface(
                 .align(parts.align)
                 .offset(parts.offset)
                 .margin(parts.margin)
+                // Past a small window's edge, as the system's menus.
+                .beyond_window(true)
                 .role(AccessibilityRole::Menu)
                 .element_ref(&presence.popup())
                 .app_class(move || presence.class())
@@ -3807,6 +3809,7 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
                 overlay()
                     .anchor_beside(&anchor, &edges)
                     .offset(props.offset)
+                    .beyond_window(true)
                     .placement(Placement::Right)
                     .align(Align::Start)
                     .role(AccessibilityRole::Menu)

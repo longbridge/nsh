@@ -976,6 +976,9 @@ pub(crate) fn dropdown(
             .align(frame.align)
             .offset(frame.offset)
             .margin(frame.margin)
+            // Past a small window's edge, as the system's drop-down lists
+            // and date pickers.
+            .beyond_window(true)
             // A list as wide as the trigger, unless the app's popup style
             // sets a width (`gpui-component`'s `menu_width`); a calendar
             // at least that wide.

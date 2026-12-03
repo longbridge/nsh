@@ -88,8 +88,10 @@ const PLACED_BY_PLATFORM_REACH: f32 = 1.0e6;
 /// ([`Core::set_root_overlay_area`], [`Core::set_root_overlay_room`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum OverlayRoom {
-    /// Placed and flipped within this area, in the root view's coordinates.
-    Area(Bounds<Points>),
+    /// Placed and flipped within this area, in the root view's coordinates:
+    /// every anchored overlay (`every`, the web's `overlays: "viewport"`)
+    /// or those that ask for it ([`crate::overlay::OverlayConfig::beyond_window`]).
+    Area { area: Bounds<Points>, every: bool },
     /// Laid out in this size and placed by the platform, which says where
     /// it went ([`Core::set_overlay_placed`]).
     PlacedByPlatform(Size<Points>),
@@ -1411,6 +1413,11 @@ impl<M: TextEngine> Core<M> {
                 id: overlay,
                 prop: Prop::Overlay(OverlayProp::Margin(gap)),
             },
+            // Past a small window's edge, as the system's tooltips.
+            Op::SetProp {
+                id: overlay,
+                prop: Prop::Overlay(OverlayProp::BeyondWindow(true)),
+            },
         ];
         for op in ops {
             if let Err(e) = self.apply_op(op) {
@@ -1768,8 +1775,8 @@ impl<M: TextEngine> Core<M> {
         // desktop's popup windows): the platform's area, its safe area
         // already left out. One the platform places itself is placed as if
         // nothing were in the way.
-        match self.overlay_room(host) {
-            Some(OverlayRoom::Area(area)) => return Some(inset(area, [m, m, m, m])),
+        match self.overlay_room_of(key, host) {
+            Some(OverlayRoom::Area { area, .. }) => return Some(inset(area, [m, m, m, m])),
             Some(OverlayRoom::PlacedByPlatform(_)) => {
                 let far = PLACED_BY_PLATFORM_REACH;
                 return Some(rect(-far, -far, far * 2.0, far * 2.0));
@@ -1823,7 +1830,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         if !matches!(
-            self.overlay_room(host),
+            self.overlay_room_of(key, host),
             Some(OverlayRoom::PlacedByPlatform(_))
         ) {
             return;
@@ -1893,6 +1900,16 @@ impl<M: TextEngine> Core<M> {
             .map(|&(_, room)| room)
     }
 
+    /// The room root view `host`'s platform shows overlay `key` in beyond
+    /// it, if it shows that one so: every anchored overlay of a root view
+    /// whose room says so (the web's), else those that ask
+    /// ([`crate::overlay::OverlayConfig::beyond_window`]).
+    pub(super) fn overlay_room_of(&self, key: Key, host: NodeId) -> Option<OverlayRoom> {
+        let room = self.overlay_room(host)?;
+        let every = matches!(room, OverlayRoom::Area { every: true, .. });
+        (every || self.overlay(key)?.config.beyond_window).then_some(room)
+    }
+
     /// The room anchored overlay `key` in root view `host` is laid out in
     /// and told of (`available`): its area's size, or the room the
     /// platform that places it gave, less its margin, and no more than it
@@ -1904,7 +1921,7 @@ impl<M: TextEngine> Core<M> {
         host: NodeId,
         anchor: Option<Bounds<Points>>,
     ) -> Option<Size<Points>> {
-        match self.overlay_room(host) {
+        match self.overlay_room_of(key, host) {
             Some(OverlayRoom::PlacedByPlatform(room)) => {
                 let m = self.overlay_margin(key)?;
                 let room = inset(rect(0.0, 0.0, room.width.0, room.height.0), [m, m, m, m]).size;
@@ -2191,7 +2208,7 @@ impl<M: TextEngine> Core<M> {
         // Placed by the platform: where it said it went while its anchor
         // and size are those it was placed for, told the room it was laid
         // out in.
-        let placed = match self.overlay_room(host) {
+        let placed = match self.overlay_room_of(key, host) {
             Some(OverlayRoom::PlacedByPlatform(_)) => {
                 let room = self
                     .overlay_layout_room(key, host, Some(anchor))
@@ -2582,7 +2599,7 @@ impl<M: TextEngine> Core<M> {
             && self
                 .overlay(key)
                 .and_then(|s| s.host)
-                .is_some_and(|host| self.overlay_room(host).is_some());
+                .is_some_and(|host| self.overlay_room_of(key, host).is_some());
         let Some(state) = self.overlay_mut(key) else {
             return;
         };

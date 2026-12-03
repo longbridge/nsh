@@ -2709,6 +2709,12 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
+    /// `beyondWindow`: on a desktop that shows overlays past their window,
+    /// it may reach past this one's edges in a popup window of its own, as
+    /// a system menu does (default `false`: it stays inside its window)
+    /// ([`crate::overlay::OverlayConfig::beyond_window`]).
+    #[prop(js = "beyondWindow", on = OVERLAY)]
+    BeyondWindow(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the

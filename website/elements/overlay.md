@@ -100,9 +100,9 @@ With `anchor`, NSH places it next to the anchor:
 - `offset` is the gap between the anchor and the overlay; `margin` the distance it keeps from the edges of the
   safe area, which it stays inside of: it slides along its side to fit. It is laid out within that room too, so
   content wider than it, such as a paragraph, wraps to fit, and its percentage sizes and insets (`w-full`,
-  `max-w-[50%]`) are against that room. On the desktops the room is the screen the window is on, less the taskbar,
-  the menu bar or the Dock: an anchored overlay reaches past the window's edges, as the system's own menus do (see
-  the platform notes).
+  `max-w-[50%]`) are against that room. With `beyondWindow` on the desktops, the room is the screen the window is
+  on, less the taskbar, the menu bar or the Dock: the overlay reaches past the window's edges, as the system's own
+  menus do (see the platform notes).
 
 An anchored overlay follows its anchor: when the anchor scrolls, moves or changes size, the overlay moves with it in
 the same frame NSH lays it out. `onPosition` tells where it went, so an arrow can point at the anchor or a long menu can
@@ -141,7 +141,8 @@ both: that is how [Sheet](./sheet.md) and the phone presentation of [Popover](./
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | The side of the anchor it goes on. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | How it lines up with the anchor along that side. |
 | `offset` | `.offset(px(..))` | `number` | `0` | The gap between the anchor and the overlay. |
-| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (on the desktops, of the screen's work area). |
+| `margin` | `.margin(px(..))` | `number` | `0` | The distance it keeps from the edges of the safe area (with `beyondWindow` on the desktops, of the screen's work area). |
+| `beyondWindow` | `.beyond_window(..)` | `boolean` | `false` | On Windows, macOS and Linux, it may reach past its window's edges in a popup window of its own, as the system's menus do. Off, it stays inside its window. |
 | `children` | `.child(..)` | `JSX.Element` | none | What it shows. |
 | `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Its look and, without an anchor, where it is. |
 
@@ -160,9 +161,12 @@ It also takes the [common props](./index.md#common-props) of a view.
 - Every platform shows an overlay as a native view of the window's (or the dialog's) root view, drawn and hit-tested
   as the views around it are: UIKit, Android views, AppKit, GTK, Win32, GPUI and the DOM.
 - An overlay inside a [Dialog](./dialog.md) shows in that dialog, above its content.
-- On Windows, macOS and Linux, an anchored overlay of a window (a menu, a popover, a select's list, a tooltip)
-  shows in a popup window of its own over the window, so it reaches past the window's edges to the edges of the
-  screen, as the system's menus do. It keeps everything else of the window's: the window keeps the keyboard focus,
+- On Windows, macOS and Linux, an anchored overlay with `beyondWindow` shows in a popup window of its own over its
+  window, so it reaches past the window's edges to the edges of the screen, as the system's menus do. The
+  components of `nsh/base` that the system shows this way do so: [Menu](./menu.md) and its submenus, the context
+  menu, the lists of [Select](./select.md) and [Combobox](./combobox.md), the calendar of
+  [DatePicker](./date-picker.md), [Tooltip](./tooltip.md) and the editor's completions. [Popover](./popover.md) and
+  [HoverCard](./hover-card.md) stay in their window, as content of the window that their anchor belongs to. It keeps everything else of the window's: the window keeps the keyboard focus,
   and presses, the wheel and the pointer's position are the window's at the same place. A press on the window's
   title bar or in another app is outside it (`onPressOutside`). Its shadow and rounded corners show over what is
   behind it, and presses on its shadow reach what is below.
@@ -173,5 +177,6 @@ It also takes the [common props](./index.md#common-props) of a view.
 - An app embedded in another app keeps its overlays in its view unless the host lets them out
   (`AppOptions::overlays` on [Windows](../docs/windows.md#embedding-in-a-win32-app),
   [macOS](../docs/macos.md#embedding-in-a-mac-app) and [Linux](../docs/linux.md#embedding-in-a-gtk-app)).
-- On the other platforms, overlays stay in their window: a menu that would reach past the window's edge slides back
-  inside it.
+- On the other platforms, overlays stay in their window, `beyondWindow` or not: a menu that would reach past the
+  window's edge slides back inside it. On the web, the player's `overlays: "viewport"` lets every anchored overlay
+  over the page.
