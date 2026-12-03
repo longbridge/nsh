@@ -899,6 +899,13 @@ pub(crate) fn hit_slop<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop>
     }))
 }
 
+/// `sharedTransition`: a layout animation's phase, or `null`.
+pub(crate) fn shared_transition<I: HostInput>(input: &I, cx: &mut HostCx) -> Option<Prop> {
+    Some(Prop::SharedTransition(
+        (!input.is_nullish()).then(|| crate::js::animation::transition(input, 300.0, cx)),
+    ))
+}
+
 /// `classList`: the names whose value is truthy.
 pub(crate) fn class_list<I: HostInput>(input: &I, _: &mut HostCx) -> Option<Prop> {
     Some(Prop::ClassList(

@@ -1355,6 +1355,51 @@ function ScopedLayout() {
   );
 }
 
+/** A tile of a grid opening as a large view and going back
+ * (`sharedElement`): the view that comes starts where its pair showed. */
+function SharedElements() {
+  const open = signal<number | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+  const tile = (id: number, large: boolean) => (
+    <View
+      testID={large ? "shared-large" : `shared-tile-${id}`}
+      sharedElement={`tile-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(large ? null : id)}
+      style={{
+        height: large ? 160 : 64,
+        flexGrow: 1,
+        flexBasis: large ? undefined : 0,
+        borderRadius: large ? 16 : 12,
+        borderCurve: "continuous",
+        padding: 10,
+        justifyContent: "flex-end",
+        ...toneFill(tones()[id % tones().length]),
+      }}
+    >
+      <Text style={{ fontSize: large ? 22 : 13, fontWeight: "700", color: onTone() }}>{`Photo ${id}`}</Text>
+    </View>
+  );
+  return (
+    <Card icon="mobile" title="Shared element" subtitle="A tile opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
+      <View style={{ height: 160 }}>
+        {open() === null ? (
+          <View style={{ flex: 1, borderRadius: 16, borderWidth: 1, borderStyle: "dashed", borderColor: colors.border, alignItems: "center", justifyContent: "center" }}>
+            <Text style={{ fontSize: 13, color: colors.muted }}>Tap a photo</Text>
+          </View>
+        ) : (
+          <View style={{ flex: 1, flexDirection: "row" }}>{tile(open()!, true)}</View>
+        )}
+      </View>
+      <View style={{ flexDirection: "row", gap: 8 }}>
+        {[1, 2, 3, 4].map((id) =>
+          open() === id ? <View style={{ height: 64, flexGrow: 1, flexBasis: 0 }} /> : tile(id, false),
+        )}
+      </View>
+    </Card>
+  );
+}
+
 export function Animations() {
-  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout]} />;
+  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements]} />;
 }

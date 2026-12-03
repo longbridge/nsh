@@ -63214,3 +63214,175 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
         0
     );
 }
+
+/// A row of two cells (50 wide each) with an image-like box (20×20) in the
+/// first, keyed `photo`.
+fn shared_scene(c: &mut Core<FakeEngine>) {
+    use StyleValue::{Number, Str};
+    let mut ops = Vec::new();
+    for (id, parent, style) in [
+        (
+            2,
+            1,
+            vec![("flexDirection", Str("row")), ("height", Number(100.0))],
+        ),
+        (
+            4,
+            2,
+            vec![("width", Number(50.0)), ("paddingTop", Number(10.0))],
+        ),
+        (
+            6,
+            2,
+            vec![("width", Number(50.0)), ("paddingTop", Number(30.0))],
+        ),
+        (
+            8,
+            4,
+            vec![("width", Number(20.0)), ("height", Number(20.0))],
+        ),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(style_op(id, &style));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    ops.push(Op::SetProp {
+        id: 8,
+        prop: Prop::SharedElement(Some("photo".into())),
+    });
+    apply(c, ops);
+}
+
+/// Moves the keyed box out of the first cell into the second as a new
+/// view (10), 40×40, `key`ed.
+fn move_shared(c: &mut Core<FakeEngine>, key: Option<&str>) -> MountBatch {
+    use StyleValue::Number;
+    apply(
+        c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(key.map(Into::into)),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap()
+}
+
+#[test]
+fn a_shared_element_starts_where_its_pair_showed_and_moves_to_its_frame() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, Some("photo"));
+    // The old one showed at (0, 10) in the window; the new one's parent is
+    // at (50, 0): it starts at (-50, 10), 20×20, then moves to its frame.
+    let frames: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|m| match m {
+            MountItem::Frame { id: 10, frame } => Some(*frame),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        frames,
+        vec![rect(-50.0, 10.0, 20.0, 20.0), rect(0.0, 30.0, 40.0, 40.0)]
+    );
+    let animated: Vec<_> = animated_frames(&batch)
+        .into_iter()
+        .filter(|(id, _)| *id == 10)
+        .collect();
+    assert_eq!(
+        animated,
+        vec![
+            (10, None),
+            (10, Some(super::shared::DEFAULT_SHARED_TRANSITION))
+        ]
+    );
+}
+
+#[test]
+fn a_shared_element_moves_with_its_transition() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let spring = crate::LayoutTransition::spring(crate::element::Spring::default());
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedTransition(Some(spring)),
+            },
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(animated_frames(&batch).contains(&(10, Some(spring))));
+}
+
+#[test]
+fn views_without_a_shared_key_appear_in_place() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, None);
+    let frames: Vec<_> = animated_frames(&batch)
+        .into_iter()
+        .filter(|(id, _)| *id == 10)
+        .collect();
+    assert_eq!(frames, vec![(10, None)]);
+    assert!(c.shared.views.is_empty(), "the released key is forgotten");
+}
+
+#[test]
+fn another_key_does_not_pair() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, Some("other"));
+    assert_eq!(frame_of(&batch, 10), Some(rect(0.0, 30.0, 40.0, 40.0)));
+    assert!(
+        !batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 10, frame } if frame.origin.x.0 < 0.0))
+    );
+}

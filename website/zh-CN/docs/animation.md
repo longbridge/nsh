@@ -920,6 +920,34 @@ region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).dam
 
 `configureNext` 的 `onEnd` 在配置的 `duration` 之后调用；有逻辑要等弹簧停下时，把 `duration` 设为弹簧的停稳时间。
 
+## 共享元素
+
+在同一次更新里，一个视图离开、另一个视图出现，只要两者的 `sharedElement` 相同，就会被当作同一个元素在移动：新视图从旧视图在屏幕上的位置出发，移动到自己的位置。适合列表缩略图展开成大图、卡片移到另一列这类场景。两端都是活视图而不是截图，移动像布局动画一样在原生端执行。
+
+`sharedTransition` 用布局动画的阶段对象（与 `ref.animateLayout` 相同）设置曲线；不设置时为 300 ms 的 ease-in-out。
+
+```tsx tabs
+import { signal, View } from "nsh";
+
+const open = signal<number | null>(null);
+const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+
+// 网格里
+<View sharedElement={`photo-${id}`} sharedTransition={spring} onPress={() => open.set(id)} />;
+// 大图里，代替网格中的那一格渲染
+<View sharedElement={`photo-${id}`} sharedTransition={spring} style={{ height: 240 }} />;
+```
+
+```rust tabs
+use nsh_core::element::{LayoutTransition, Spring};
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
+```
+
+只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
+
 ## 各部分运行在哪里
 
 | | 运行于 | 每帧运行你的代码 |

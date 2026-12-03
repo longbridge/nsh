@@ -920,6 +920,34 @@ region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).dam
 
 `configureNext`'s `onEnd` runs after the config's `duration`, so give it the spring's settle time when something waits for it.
 
+## Shared elements
+
+A view that leaves and a view that comes in the same update with the same `sharedElement` key are one element moving: the new view starts where the old one was on screen and moves to its own frame. Use it when a list thumbnail opens into a large view, or a card moves to another column. Both ends are live views, not snapshots, and the move runs natively like a layout animation.
+
+`sharedTransition` sets the curve with a layout animation phase (the same object as `ref.animateLayout`). Without it the move eases in and out over 300 ms.
+
+```tsx tabs
+import { signal, View } from "nsh";
+
+const open = signal<number | null>(null);
+const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+
+// In the grid
+<View sharedElement={`photo-${id}`} sharedTransition={spring} onPress={() => open.set(id)} />;
+// In the large view, rendered instead of the grid tile
+<View sharedElement={`photo-${id}`} sharedTransition={spring} style={{ height: 240 }} />;
+```
+
+```rust tabs
+use nsh_core::element::{LayoutTransition, Spring};
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
+```
+
+Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
+
 ## What runs where
 
 | | Runs on | Your code per frame |
