@@ -4082,6 +4082,14 @@ impl NshView {
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
     }
 
+    /// Whether it was ever placed. A view inserted and not placed yet sits
+    /// at its parent's origin with no size, and what it holds shows there:
+    /// its clip and decor come with its first placement.
+    pub(crate) fn placed_once(&self) -> bool {
+        let f = self.ivars().ns_frame.get();
+        f.size.width != 0.0 || f.size.height != 0.0 || f.origin.x != 0.0 || f.origin.y != 0.0
+    }
+
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
     /// [`Ivars::ns_frame`] for child views and from AppKit for top-level views.
     pub(crate) fn sight_frame(&self) -> crate::sight::Span {
