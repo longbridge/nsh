@@ -143,12 +143,14 @@ final class Images {
     private static final class Inflight {
         final String uri;
         final int maxPx, blurPx;
+        boolean cacheable;
         final List<Callback> waiters = new ArrayList<>();
 
-        Inflight(String uri, int maxPx, int blurPx) {
+        Inflight(String uri, int maxPx, int blurPx, boolean cacheable) {
             this.uri = uri;
             this.maxPx = maxPx;
             this.blurPx = blurPx;
+            this.cacheable = cacheable;
         }
     }
 
@@ -193,15 +195,22 @@ final class Images {
      * Animated images are not cached (each view plays its own).
      */
     Image request(String uri, int maxPx, int blurPx, Callback callback) {
+        return request(uri, maxPx, blurPx, true, callback);
+    }
+
+    Image request(String uri, int maxPx, int blurPx, boolean cacheable, Callback callback) {
         String key = key(uri, maxPx, blurPx);
-        Image cached = CACHE.get(key);
-        if (cached != null) return cached;
+        if (cacheable) {
+            Image cached = CACHE.get(key);
+            if (cached != null) return cached;
+        }
         Inflight existing = inflight.get(key);
         if (existing != null) {
+            existing.cacheable &= cacheable;
             existing.waiters.add(callback);
             return null;
         }
-        Inflight request = new Inflight(uri, maxPx, blurPx);
+        Inflight request = new Inflight(uri, maxPx, blurPx, cacheable);
         request.waiters.add(callback);
         inflight.put(key, request);
         fetch(uri, key, null);
@@ -248,7 +257,7 @@ final class Images {
         if (bytes != null && !download.infos.isEmpty()) DATA.put(uri, bytes);
         for (String key : download.keys) {
             if (bytes != null) serve(uri, bytes, key, null);
-            else finish(key, null, error);
+            else finish(key, null, error, false);
         }
         for (InfoCallback info : download.infos) {
             if (bytes != null) serve(uri, bytes, null, info);
@@ -284,6 +293,7 @@ final class Images {
         Inflight request = inflight.get(key);
         if (request == null) return;
         int maxPx = request.maxPx, blurPx = request.blurPx;
+        boolean cacheable = request.cacheable;
         POOL.submit(() -> {
             Image image = null;
             String error = null;
@@ -297,7 +307,7 @@ final class Images {
             }
             Image result = image;
             String message = error;
-            main.post(() -> finish(key, result, message));
+            main.post(() -> finish(key, result, message, cacheable));
         });
     }
 
@@ -533,9 +543,10 @@ final class Images {
         }
     }
 
-    private void finish(String key, Image image, String error) {
+    private void finish(String key, Image image, String error, boolean cacheable) {
         Inflight request = inflight.remove(key);
-        if (image != null && image.content instanceof Bitmap) CACHE.put(key, image);
+        boolean keep = request != null ? request.cacheable : cacheable;
+        if (keep && image != null && image.content instanceof Bitmap) CACHE.put(key, image);
         if (request == null) return;
         // Shown now: the encoded bytes are not needed any more.
         if (image != null) DATA.remove(request.uri);
