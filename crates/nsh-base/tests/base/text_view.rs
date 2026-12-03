@@ -2458,3 +2458,41 @@ fn a_deferred_run_is_as_tall_as_its_rows() {
         "deferred {deferred}pt, shown {shown}pt"
     );
 }
+
+/// Images alone in aligned blocks: a centered `<p>`, a right-aligned one,
+/// and a README's `<div align="center">` around Markdown.
+#[component]
+fn AlignedImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().markdown(concat!(
+        "<p align=\"center\"><img src=\"https://example.com/a.png\" alt=\"Middle\" width=\"40\" height=\"10\"></p>\n\n",
+        "<p align=\"right\"><img src=\"https://example.com/b.png\" alt=\"End\" width=\"40\" height=\"10\"></p>\n\n",
+        "<div align=\"center\">\n\n# Title\n\n<img src=\"https://example.com/c.png\" alt=\"Logo\" width=\"40\" height=\"10\">\n\n</div>\n\n",
+        "<p><img src=\"https://example.com/d.png\" alt=\"Start\" width=\"40\" height=\"10\"></p>\n",
+    )))
+}
+
+#[test]
+fn images_line_up_as_their_block_aligns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        AlignedImages,
+    >()))
+    .unwrap();
+    app.wait_for("label:Start").unwrap();
+    let x = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let nodes = app.screen().layout_nodes();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let start = x("label:Start");
+    let middle = x("label:Middle");
+    let end = x("label:End");
+    let logo = x("label:Logo");
+    assert_eq!(start.origin.x, px(0.0), "{start:?}");
+    let center = |b: Bounds<Points>| b.origin.x + b.size.width / 2.0;
+    assert!((center(middle) - px(150.0)).abs() < px(1.0), "{middle:?}");
+    assert!((center(logo) - px(150.0)).abs() < px(1.0), "{logo:?}");
+    assert!(
+        (end.origin.x + end.size.width - px(300.0)).abs() < px(1.0),
+        "{end:?}"
+    );
+}

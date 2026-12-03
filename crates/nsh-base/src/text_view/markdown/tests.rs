@@ -49,6 +49,7 @@ fn heading(level: u8, text: &str, anchor: &str) -> Block {
         level,
         content: vec![t(text)],
         anchor: Some(anchor.into()),
+        align: ColumnAlign::None,
     }
 }
 
@@ -163,7 +164,7 @@ fn emphasis_beside_cjk_text() {
     assert_eq!(blocks("中_“x”_中"), vec![p(vec![t("中_“x”_中")])]);
     // Code, HTML and links keep their text as written.
     let doc = md("`**涨幅：**5%` <span>中**“引号”**中</span>");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert_eq!(content[0], code("**涨幅：**5%"));
@@ -451,6 +452,7 @@ fn headings_and_anchors() {
                 level: 6,
                 content: vec![t("Getting "), em(vec![t("started")]), t("!")],
                 anchor: Some("getting-started".into()),
+                align: ColumnAlign::None,
             },
         ]
     );
@@ -911,7 +913,7 @@ fn frontmatter() {
 #[test]
 fn html_in_markdown() {
     let doc = md("Press <kbd>Ctrl</kbd> + <b>x</b>, E=mc<sup>2</sup><br>next");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert_eq!(content[0], t("Press "));
@@ -998,7 +1000,7 @@ fn tags_of_no_element_are_text() {
     let doc = Parser::new()
         .extension(MarkdownExtension::tag("ticker", "Ticker"))
         .markdown("Buy <Ticker sym=\"AAPL\">Apple</Ticker> now");
-    let [Block::Paragraph { content }] = doc.blocks.as_slice() else {
+    let [Block::Paragraph { content, .. }] = doc.blocks.as_slice() else {
         panic!("{doc:?}");
     };
     assert!(
@@ -1091,6 +1093,7 @@ fn pattern_extension() {
                 level: 1,
                 content: vec![t("Hi "), mention("ann")],
                 anchor: Some("hi-ann".into()),
+                align: ColumnAlign::None,
             },
             p(vec![
                 strong(vec![mention("bo")]),
@@ -1813,4 +1816,42 @@ fn prose_math_does_not_leak_escapes_into_inline_code_autolinks_or_math() {
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(blocks(&many), vec![p(vec![t(&many)])]);
+}
+
+#[test]
+fn markdown_inside_an_aligned_div_takes_its_alignment() {
+    let source = concat!(
+        "<div align=\"center\">\n",
+        "<img src=\"logo.png\" alt=\"Logo\">\n",
+        "\n",
+        "# Title\n",
+        "\n",
+        "A **fast** shell.\n",
+        "\n",
+        "<div>\n\nNested\n\n</div>\n",
+        "\n",
+        "</div>\n",
+        "\n",
+        "After.\n",
+    );
+    let got: Vec<(String, ColumnAlign)> = blocks(source)
+        .iter()
+        .filter_map(|b| match b {
+            Block::Paragraph { align, .. } | Block::Heading { align, .. } => {
+                Some((b.plain_text(), *align))
+            }
+            _ => None,
+        })
+        .collect();
+    let a = |s: &str, align| (s.to_owned(), align);
+    assert_eq!(
+        got,
+        vec![
+            a("Logo", ColumnAlign::Center),
+            a("Title", ColumnAlign::Center),
+            a("A fast shell.", ColumnAlign::Center),
+            a("Nested", ColumnAlign::Center),
+            a("After.", ColumnAlign::None),
+        ]
+    );
 }
