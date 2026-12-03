@@ -231,6 +231,7 @@ NSH 为用 AI 编写的软件而设计，完整的应用和生成的界面都是
 
 - [安装](./installation.md)与[快速上手](./getting-started.md)：获取 `nsh`，编写第一个应用，并在各个平台上运行。
 - [nshm](./nshm.md)：用 Rust 组件、模块和类扩展 TSX 应用，可以是应用自己的，也可以是已发布的。
+- [nshpkg](./nshpkg.md)：签名包的用途，例如为开源应用提供闭源的 Pro 版。
 - [用 Rust 开发](./rust.md)：从头到尾用 Rust 编写的应用。
 - [平台](./platforms.md)：哪些平台能运行什么，以及如何在每个平台上运行、打包和嵌入。
 - [JSX 与组件](./jsx-and-components.md)和[响应式](./reactivity.md)：其他一切都建立在这两个概念之上，TSX 和 Rust 都是如此。
