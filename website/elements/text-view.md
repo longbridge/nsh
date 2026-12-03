@@ -146,7 +146,7 @@ The content is one of three props, read in this order:
 
 ```rust tabs
 use nsh_base::text_view;
-use nsh_base::text_view::{Block, Document, Inline};
+use nsh_base::text_view::{Block, ColumnAlign, Document, Inline};
 use nsh_core::prelude::*;
 
 fn shipping() -> impl IntoElement {
@@ -155,7 +155,12 @@ fn shipping() -> impl IntoElement {
 
 fn total() -> impl IntoElement {
     text_view().document(Document::new(vec![
-        Block::Heading { level: 2, content: vec![Inline::text("Total")], anchor: None },
+        Block::Heading {
+            level: 2,
+            content: vec![Inline::text("Total")],
+            anchor: None,
+            align: ColumnAlign::None,
+        },
         Block::paragraph(vec![Inline::Strong { content: vec![Inline::text("$42.00")] }]),
     ]))
 }
@@ -719,12 +724,12 @@ come from `nsh/base`: `TextViewDocument`, `TextViewBlock`, `TextViewInline`, `Te
 `TextViewListItem`, `TextViewImage`, `TextViewFootnote`, `TextViewAlert` and `TextViewCustomNode`. In Rust they are
 the types of `nsh_base::text_view` (`Document`, `Block`, `Inline`, `CodeBlock`, `Table`, `ListItem`, `Image`,
 `Footnote`, `Alert`, `CustomNode`): `Block` and `Inline` are enums whose variants are the types below in PascalCase
-(`Block::Heading { level, content, anchor }`, `Inline::Strong { content }`), with the same fields in snake case.
+(`Block::Heading { level, content, anchor, align }`, `Inline::Strong { content }`), with the same fields in snake case.
 
 | Block `type` | Fields |
 |---|---|
-| `paragraph` | `content` |
-| `heading` | `level` (1–6), `content`, `anchor?` |
+| `paragraph` | `content`, `align?` (`"left"`, `"center"`, `"right"`: HTML's `<p align="center">`, or a block in a `<div align="center">`) |
+| `heading` | `level` (1–6), `content`, `anchor?`, `align?` (as a paragraph's) |
 | `blockquote` | `children`, `alert?` (`"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`) |
 | `list` | `ordered?`, `start?`, `loose?`, `items` (`{ checked?, children }`) |
 | `codeBlock` | `language?`, `meta?`, `code`, `id?`, `content?`, `wrap?` |
