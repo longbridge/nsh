@@ -1613,3 +1613,47 @@ fn a_typed_line_style_follows_its_decoration_to_another_row() {
     assert_eq!(color(&app, "id:editor >> text:def"), Color(0xff00_00ff));
     assert_ne!(color(&app, "id:editor >> text:abc"), Color(0xff00_00ff));
 }
+
+/// The stems of the selection handles on screen (their clipping boxes, 2
+/// points wide).
+fn handle_stems(app: &Headless) -> Vec<Bounds<Points>> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.clips && n.bounds.size.width == px(2.0))
+        .map(|n| n.bounds)
+        .collect()
+}
+
+/// The harness on a phone running `os`, with one line of words.
+fn start_phone(os: Os) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Harness>(move || {
+            props("alpha beta gamma")
+        }))
+    };
+    config.environment.os = os;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "alpha beta gamma");
+    app
+}
+
+#[test]
+fn a_touch_selection_s_handles_have_stems_along_the_line_on_ios() {
+    let mut app = start_phone(Os::Ios);
+    assert!(handle_stems(&app).is_empty());
+    app.long_press("text:alpha beta gamma").unwrap();
+    see(&mut app, "Sel 0:6-0:10");
+    let stems = handle_stems(&app);
+    assert_eq!(stems.len(), 2, "a stem at each end: {stems:?}");
+    // One row tall (20 points), both along it.
+    assert!(stems.iter().all(|b| b.size.height == px(20.0)), "{stems:?}");
+    assert_eq!(stems[0].origin.y, stems[1].origin.y);
+    // Android's handles are knobs alone.
+    let mut app = start_phone(Os::Android);
+    app.long_press("text:alpha beta gamma").unwrap();
+    see(&mut app, "Sel 0:6-0:10");
+    assert_eq!(handle_stems(&app), []);
+}
