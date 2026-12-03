@@ -3727,7 +3727,11 @@ pub(crate) unsafe extern "C" fn mount(
             // The root declares the app's windows: they live in its node,
             // which stays unopened. The old model's main window was not
             // one of an app's windows either.
-            crate::window::forget_implicit(cx, implicit);
+            if let Err(e) = crate::window::forget_implicit(cx, implicit) {
+                free_values(cx, before);
+                reactive::dispose_owner(cx, owner);
+                return e;
+            }
         } else {
             // Views and text, or nothing: the main window a released app
             // rendered in, opened around its content.
