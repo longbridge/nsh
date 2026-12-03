@@ -4237,6 +4237,8 @@ test("a copy gives attachments' copy texts where the layout put them among the r
   player.selectableText = () => true;
   player.areaOf = () => el;
   const root = { querySelectorAll: () => runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = root;
   const reaching = (first, last, end = null) => ({
     intersectsNode: (run) => runs.indexOf(run) >= first && runs.indexOf(run) <= last,
     startContainer: null,
@@ -4262,8 +4264,9 @@ test("a selection's start counts the copy before it, with the break before its t
   });
   globalThis.getComputedStyle = () => ({ visibility: "visible" });
   const { player } = fakePlayer();
-  // Two paragraphs, one under the other, then a row of two cells on one
-  // line: the area copies as "First para.\nSecond para.\nName\tValue".
+  // Two paragraphs, one 10pt under the other (a blank line apart, as a
+  // gap of `BLOCK_BREAK` or more), then a row of two cells on one line:
+  // the area copies as "First para.\n\nSecond para.\nName\tValue".
   const box = (top) => ({ getBoundingClientRect: () => ({ top, bottom: top + 20 }) });
   const texts = [["First para.", box(0)], ["Second para.", box(30)], ["Name", box(60)], ["Value", box(60)]];
   const runs = texts.map(([text, parentNode], i) => {
@@ -4272,6 +4275,8 @@ test("a selection's start counts the copy before it, with the break before its t
     return run;
   });
   const area = { contains: (node) => node === area || runs.includes(node), querySelectorAll: () => runs, childNodes: runs };
+  // The page's runs, where `listMarkers` looks for list markers (none).
+  player.root = area;
   // A DOM range over the runs (each its own text node): a boundary in the
   // area itself is before every run, or after them at its end.
   const at = (node, offset) => (node === area ? (offset === 0 ? -1 : Infinity) : runs.indexOf(node) * 1000 + offset);
@@ -4305,14 +4310,14 @@ test("a selection's start counts the copy before it, with the break before its t
     selected.setEnd(runs[3], 5);
     return player.selectionStart(area);
   };
-  assert.equal(player.selectedText(area, (startAt(0, 0), selected)), "First para.\nSecond para.\nName\tValue");
+  assert.equal(player.selectedText(area, (startAt(0, 0), selected)), "First para.\n\nSecond para.\nName\tValue");
   // The first paragraph's start, and a place inside it.
   assert.equal(startAt(0, 0), 0);
   assert.equal(startAt(0, 6), 6);
-  // The second paragraph's start: after the first and the break.
-  assert.equal(startAt(1, 0), 12);
+  // The second paragraph's start: after the first and the blank line.
+  assert.equal(startAt(1, 0), 13);
   // The row's second cell: after the first cell and the tab.
-  assert.equal(startAt(3, 0), 30);
+  assert.equal(startAt(3, 0), 31);
 });
 
 test("a selectable view's selection carries the box around it", (t) => {
