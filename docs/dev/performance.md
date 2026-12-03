@@ -987,8 +987,8 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   recorded the index too (676 views) while the push showed it, though Styles' opaque screen covers it there, and the
   RenderThread walked it again for each (`prepareTree` 112–146 ms in each of the push's first frames). Starting each
   backdrop at the nearest group whose opaque background covers it (`Backdrop.coveredFrom`): `prepareTree` 4–7 ms, the
-  slowest frame of the open 331–357 → 88–110 ms, p90 150 → 53–65 ms. What remains is drawing the five blurs during the
-  push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
+  slowest frame of the open 300–357 → 88–116 ms, p90 150–250 → 53–69 ms. What remains is drawing the five blurs during
+  the push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

@@ -172,7 +172,16 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         ViewGroup group = (ViewGroup) chain.get(depth);
         View next = chain.get(depth + 1);
         android.graphics.drawable.Drawable background = group.getBackground();
-        if (background != null && depth >= from) background.draw(canvas);
+        if (background != null && depth >= from) {
+            // A group drawn first in this frame sizes its background only when it draws
+            // (`View.drawBackground`), after this pre-draw: until then it painted nothing here.
+            android.graphics.Rect bounds = background.getBounds();
+            if (bounds.left != 0 || bounds.top != 0 || bounds.width() != group.getWidth()
+                    || bounds.height() != group.getHeight()) {
+                background.setBounds(0, 0, group.getWidth(), group.getHeight());
+            }
+            background.draw(canvas);
+        }
         for (int i = 0; i < group.getChildCount(); i++) {
             View child = group.getChildAt(i);
             if (child != next && (depth < from || child.getVisibility() != View.VISIBLE)) continue;
@@ -198,8 +207,9 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     /**
      * The deepest group of `chain` whose background hides everything drawn
      * before it where the view is, or 0: its background is opaque over its
-     * whole box, the view's box lies inside it, and no group from the root
-     * down to it is translucent. The backdrop starts there. A screen pushed
+     * whole box, the view's box lies inside it, no group from the root
+     * down to it is translucent, and nothing on the chain scales or turns.
+     * The backdrop starts there. A screen pushed
      * over another hides the one under it, which each backdrop on it would
      * otherwise record and the RenderThread walk again, on every frame the
      * covered screen is shown (the gallery's Styles over its index: five
@@ -208,15 +218,19 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      */
     private int coveredFrom(java.util.List<View> chain) {
         int last = chain.size() - 1;
+        // The node holds the window's pixels in the box at the view's place, unturned and unscaled
+        // (`onPreDraw`); only when nothing on the chain scales or turns is that box the view's own.
+        for (View v : chain) {
+            if (!movesOnly(v.getMatrix())) return 0;
+        }
         android.graphics.RectF box = new android.graphics.RectF(0, 0, view.getWidth(), view.getHeight());
         int covered = 0;
-        // The view's box in each group's space, from its parent up: the bounds of the box as the
-        // groups' transforms map it, as `behind` draws them (offset, then the child's matrix).
+        // The view's box in each group's space, from its parent up.
         for (int k = last - 1; k >= 1; k--) {
             View child = chain.get(k + 1);
             ViewGroup group = (ViewGroup) chain.get(k);
-            if (!child.getMatrix().isIdentity()) child.getMatrix().mapRect(box);
-            box.offset(child.getLeft() - group.getScrollX(), child.getTop() - group.getScrollY());
+            box.offset(child.getLeft() - group.getScrollX() + child.getTranslationX(),
+                    child.getTop() - group.getScrollY() + child.getTranslationY());
             if (box.left >= 0 && box.top >= 0 && box.right <= group.getWidth() && box.bottom <= group.getHeight()
                     && opaque(group)) {
                 covered = k;
@@ -228,6 +242,17 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             if (chain.get(k).getAlpha() < 1) return 0;
         }
         return covered;
+    }
+
+    /** Whether `matrix` only moves (a translation, or nothing). */
+    private static boolean movesOnly(android.graphics.Matrix matrix) {
+        if (matrix.isIdentity()) return true;
+        float[] m = new float[9];
+        matrix.getValues(m);
+        return m[android.graphics.Matrix.MSCALE_X] == 1 && m[android.graphics.Matrix.MSCALE_Y] == 1
+                && m[android.graphics.Matrix.MSKEW_X] == 0 && m[android.graphics.Matrix.MSKEW_Y] == 0
+                && m[android.graphics.Matrix.MPERSP_0] == 0 && m[android.graphics.Matrix.MPERSP_1] == 0
+                && m[android.graphics.Matrix.MPERSP_2] == 1;
     }
 
     /** Whether `view`'s background paints every pixel of its box opaquely (and nothing clips it). */
