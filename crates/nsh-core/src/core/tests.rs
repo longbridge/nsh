@@ -63386,3 +63386,105 @@ fn another_key_does_not_pair() {
             .any(|m| matches!(m, MountItem::Frame { id: 10, frame } if frame.origin.x.0 < 0.0))
     );
 }
+
+#[test]
+fn shared_bounds_crossfade_and_take_their_pairs_corners() {
+    use StyleValue::Number;
+    let mut c = core();
+    shared_scene(&mut c);
+    apply(
+        &mut c,
+        vec![
+            style_op(
+                8,
+                &[
+                    ("width", Number(20.0)),
+                    ("height", Number(20.0)),
+                    ("borderRadius", Number(8.0)),
+                ],
+            ),
+            Op::SetProp {
+                id: 8,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+        ],
+    );
+    c.commit().unwrap();
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 4,
+                child: 8,
+            },
+            Op::Release { id: 8 },
+            Op::Create {
+                id: 10,
+                tag: Tag::View,
+            },
+            style_op(10, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::SetProp {
+                id: 10,
+                prop: Prop::SharedBounds(Some("card".into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // The bounds move as a shared element's do.
+    assert!(
+        animated_frames(&batch).contains(&(10, Some(super::shared::DEFAULT_SHARED_TRANSITION)))
+    );
+    // The new content fades in from the old one's corners to its own.
+    let styles: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|m| match m {
+            MountItem::ViewStyle { id: 10, style } => Some(style.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(styles.len(), 2, "{styles:?}");
+    assert_eq!(styles[0].opacity, 0.0);
+    assert_eq!(styles[0].border_radius, px(8.0));
+    assert!(styles[0].transition.is_none());
+    assert_eq!(styles[1].opacity, 1.0);
+    assert_eq!(styles[1].border_radius, px(0.0));
+    let t = styles[1].transition.expect("a style transition");
+    assert!(t.properties.has(crate::TransitionProps::OPACITY));
+    assert!(t.properties.has(crate::TransitionProps::SHAPE));
+    assert_eq!(t.duration, super::shared::DEFAULT_SHARED_TRANSITION.duration_ms);
+    // The old one fades out: its removal runs a delete phase.
+    let at = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::Remove { id: 8 }))
+        .expect("the old view is removed");
+    assert!(matches!(
+        batch.items[at - 1],
+        MountItem::LayoutAnimation(crate::LayoutAnimation { delete: Some(_), .. })
+    ));
+    assert!(matches!(
+        batch.items[at + 1],
+        MountItem::LayoutAnimation(crate::LayoutAnimation { delete: None, .. })
+    ));
+}
+
+#[test]
+fn a_shared_element_does_not_crossfade() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    let batch = move_shared(&mut c, Some("photo"));
+    assert!(!batch.items.iter().any(|m| matches!(
+        m,
+        MountItem::LayoutAnimation(crate::LayoutAnimation { delete: Some(_), .. })
+    )));
+    assert!(!batch.items.iter().any(
+        |m| matches!(m, MountItem::ViewStyle { id: 10, style } if style.transition.is_some())
+    ));
+}

@@ -42,3 +42,15 @@ test("a shared element tile opens into the large view and goes back", async () =
   await app.waitFor("id:shared-tile-2");
   expect(app.shows("Tap a photo")).toBe(true);
 });
+
+test("a shared bounds card opens into its detail and goes back", async () => {
+  const app = await open("../App.tsx");
+  await app.press("label:Animations");
+  await app.waitFor("Shared bounds");
+  await app.press("id:bounds-card-3");
+  await app.waitFor("id:bounds-detail");
+  expect(app.count("id:bounds-card-1")).toBe(0);
+  await app.press("id:bounds-detail");
+  await app.waitFor("id:bounds-card-3");
+  expect(app.count("id:bounds-detail")).toBe(0);
+});

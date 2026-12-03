@@ -1400,6 +1400,51 @@ function SharedElements() {
   );
 }
 
+/** A card opening as its detail and going back (`sharedBounds`): the
+ * bounds move, the content crossfades and the corners morph. */
+function SharedBounds() {
+  const open = signal<number | null>(null);
+  const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+  const card = (id: number) => (
+    <View
+      testID={`bounds-card-${id}`}
+      sharedBounds={`card-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(id)}
+      style={{ height: 72, flexGrow: 1, flexBasis: 0, borderRadius: 18, borderCurve: "continuous", padding: 10, justifyContent: "flex-end", ...toneFill(tones()[id % tones().length]) }}
+    >
+      <Text style={{ fontSize: 13, fontWeight: "700", color: onTone() }}>{`Album ${id}`}</Text>
+    </View>
+  );
+  const detail = (id: number) => (
+    <View
+      testID="bounds-detail"
+      sharedBounds={`card-${id}`}
+      sharedTransition={spring}
+      onPress={() => open.set(null)}
+      style={{ flex: 1, borderRadius: 6, padding: 16, gap: 6, ...toneFill(tones()[id % tones().length]) }}
+    >
+      <Text style={{ fontSize: 22, fontWeight: "700", color: onTone() }}>{`Album ${id}`}</Text>
+      <Text style={{ fontSize: 13, color: onTone() }}>12 tracks · 48 min</Text>
+      <Text style={{ fontSize: 13, color: onTone() }}>Tap to close</Text>
+    </View>
+  );
+  return (
+    <Card icon="mobile" title="Shared bounds" subtitle="A card opens into its detail and goes back" right={<Badge label="sharedBounds" tone="accent" />}>
+      <View style={{ height: 232, gap: 8 }}>
+        {open() === null ? (
+          <>
+            <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2].map(card)}</View>
+            <View style={{ flexDirection: "row", gap: 8 }}>{[3, 4].map(card)}</View>
+          </>
+        ) : (
+          detail(open()!)
+        )}
+      </View>
+    </Card>
+  );
+}
+
 export function Animations() {
-  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements]} />;
+  return <DemoPage cards={[Hero, MotionPresets, StaggeredEntrance, Keyframes, Aurora, EasingPlot, EasingRace, Composition, Springs, Interpolations, HidingHeader, BoundedDrag, Layout, ScopedLayout, SharedElements, SharedBounds]} />;
 }

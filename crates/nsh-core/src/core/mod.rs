@@ -6422,7 +6422,11 @@ impl<M: TextEngine> Core<M> {
                 return Ok(());
             }
             Prop::SharedElement(shared) => {
-                self.set_shared_element(key, shared);
+                self.set_shared_element(key, shared, false);
+                return Ok(());
+            }
+            Prop::SharedBounds(shared) => {
+                self.set_shared_element(key, shared, true);
                 return Ok(());
             }
             Prop::SharedTransition(transition) => {

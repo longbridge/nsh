@@ -948,6 +948,18 @@ view()
 
 Pairs form only between views that show: a source that a list recycled or a scroll view scrolled out does not pair, and the new view appears in place. With reduced motion the new view is placed at once. Views without a key cost nothing.
 
+When the two ends differ in content, a card opening into its detail, key them with `sharedBounds` instead. The bounds move the same way, with `sharedTransition`, while the content crossfades: the new view fades in and its corners go from the old view's radius to its own, and the old view fades out where it was. The old view fades only when it is the view removed; when its parent goes with it, it leaves with the parent.
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
+// The detail, rendered instead of the card
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ flex: 1, borderRadius: 6 }} />;
+```
+
+```rust tabs
+view().shared_bounds(Some(format!("card-{id}").into()))
+```
+
 ## What runs where
 
 | | Runs on | Your code per frame |

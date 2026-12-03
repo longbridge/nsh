@@ -3643,6 +3643,13 @@ pub enum Prop {
     /// (`View::shared_element`, `core/shared.rs`); `null` is none.
     #[prop(js = "sharedElement")]
     SharedElement(Option<std::sync::Arc<str>>),
+    /// `sharedBounds`: the view is the container of this key, whose
+    /// content differs at its two ends: it pairs and moves as a
+    /// `sharedElement` does, its content crossfading with its pair's and
+    /// its corners going from its pair's to its own
+    /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedBounds")]
+    SharedBounds(Option<std::sync::Arc<str>>),
     /// `sharedTransition`: how a shared element moves from its pair's
     /// frame, as a layout animation's phase (`{ type, duration, stiffness,
     /// damping, mass, bezier }`); `null`: ease in and out over 300ms.

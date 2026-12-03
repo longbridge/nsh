@@ -13,6 +13,13 @@
 //! pairs with nothing, and the new view appears as it would without a key.
 //! With reduced motion the new view is placed at once.
 //!
+//! A view keyed with `sharedBounds` (`View::shared_bounds`) is a container
+//! whose content differs at its two ends (a card opening as its detail):
+//! its bounds move the same way, and the content crossfades: the new view
+//! fades in from the old one's corners to its own while the old one, when
+//! it is the view taken out, fades out (a layout animation's delete phase),
+//! as Compose's `sharedBounds` does.
+//!
 //! Nothing runs while no view carries a key: the keys are kept beside the
 //! nodes, removing a view looks at them only while there is one, and the
 //! commit returns at once on empty lists.
@@ -23,8 +30,10 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    LayoutAnimation, LayoutTransition, MountItem, NodeId,
+    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
+    TransitionProps,
     geometry::{Bounds, Points, point, px},
+    style::ViewStyle,
     text::TextEngine,
 };
 
@@ -35,6 +44,19 @@ pub(super) struct Shared {
     key: Option<Arc<str>>,
     /// How it moves from where its pair showed; `None`: the default.
     transition: Option<LayoutTransition>,
+    /// Keyed with `sharedBounds`: its content crossfades with its pair's.
+    bounds: bool,
+}
+
+/// A keyed view taken out in this commit.
+#[derive(Debug)]
+struct Leaving {
+    name: Arc<str>,
+    /// Where it showed in the window.
+    frame: Bounds<Points>,
+    id: NodeId,
+    /// Its style as mounted (corners for `sharedBounds`).
+    style: Box<ViewStyle>,
 }
 
 /// A shared element's move when it has no `sharedTransition`.
@@ -47,17 +69,21 @@ pub(super) struct SharedElements {
     /// The views that carry a key or a transition.
     pub(super) views: FxHashMap<Key, Shared>,
     /// Keyed views taken out in this commit, with where they showed.
-    leaving: Vec<(Arc<str>, Bounds<Points>)>,
+    leaving: Vec<Leaving>,
     /// Views keyed in this commit (made with a key, or given one).
     entering: Vec<(Key, NodeId)>,
 }
 
 impl<M: TextEngine> Core<M> {
-    /// The view `key` is the shared element `shared`, or none.
-    pub(super) fn set_shared_element(&mut self, key: Key, shared: Option<Arc<str>>) {
+    /// The view `key` is the shared element `shared` (its bounds alone,
+    /// its content crossfading, when `bounds`), or none.
+    pub(super) fn set_shared_element(&mut self, key: Key, shared: Option<Arc<str>>, bounds: bool) {
         let Some(shared) = shared else {
-            if let Some(s) = self.shared.views.get_mut(&key) {
+            if let Some(s) = self.shared.views.get_mut(&key)
+                && s.bounds == bounds
+            {
                 s.key = None;
+                s.bounds = false;
                 if s.transition.is_none() {
                     self.shared.views.remove(&key);
                 }
@@ -65,6 +91,7 @@ impl<M: TextEngine> Core<M> {
             return;
         };
         let s = self.shared.views.entry(key).or_default();
+        s.bounds = bounds;
         if s.key.as_ref() != Some(&shared) {
             s.key = Some(shared);
             let id = self.nodes[key as usize].id;
@@ -98,7 +125,14 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             if let Some(frame) = self.window_frame(k) {
-                self.shared.leaving.push((name, frame));
+                let id = self.nodes[k as usize].id;
+                let style = self.mounted_view_style(k);
+                self.shared.leaving.push(Leaving {
+                    name,
+                    frame,
+                    id,
+                    style,
+                });
             }
         }
     }
@@ -132,11 +166,17 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             let Some(name) = s.key.as_ref() else { continue };
-            let Some(at) = leaving.iter().position(|(l, _)| l == name) else {
+            let Some(at) = leaving.iter().position(|l| &l.name == name) else {
                 continue;
             };
             let transition = s.transition.unwrap_or(DEFAULT_SHARED_TRANSITION);
-            let (_, from) = leaving.swap_remove(at);
+            let bounds = s.bounds;
+            let Leaving {
+                frame: from,
+                id: old,
+                style: old_style,
+                ..
+            } = leaving.swap_remove(at);
             if reduce {
                 continue;
             }
@@ -174,7 +214,64 @@ impl<M: TextEngine> Core<M> {
                 MountItem::Frame { id, frame: target },
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
             ]);
+            if bounds {
+                self.crossfade(key, id, old, &old_style, transition);
+            }
         }
+    }
+
+    /// `sharedBounds`: the new view `id` fades in from the old one's
+    /// corners to its own while the old one `old` fades out, both with
+    /// `transition`. The old one fades only when it is the view taken out
+    /// (it goes with its parent otherwise).
+    fn crossfade(
+        &mut self,
+        key: Key,
+        id: NodeId,
+        old: NodeId,
+        old_style: &ViewStyle,
+        transition: LayoutTransition,
+    ) {
+        let to = self.mounted_view_style(key);
+        let mut start = to.clone();
+        start.opacity = 0.0;
+        start.border_radius = old_style.border_radius;
+        start.corner_radius = old_style.corner_radius;
+        start.transition = None;
+        let mut end = to;
+        end.transition = Some(style_transition(&transition));
+        self.mount
+            .retain(|m| !matches!(m, MountItem::ViewStyle { id: v, .. } if *v == id));
+        self.mount.extend([
+            MountItem::ViewStyle { id, style: start },
+            MountItem::ViewStyle { id, style: end },
+        ]);
+        let Some(at) = self
+            .mount
+            .iter()
+            .position(|m| matches!(m, MountItem::Remove { id: r } if *r == old))
+        else {
+            return;
+        };
+        // The layout animation the batch had there goes on after it.
+        let before = self.mount[..at]
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                MountItem::LayoutAnimation(a) => Some(*a),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let fade = LayoutAnimation {
+            delete: Some(LayoutTransition {
+                property: LayoutProperty::Opacity,
+                ..transition
+            }),
+            ..before
+        };
+        self.mount
+            .insert(at + 1, MountItem::LayoutAnimation(before));
+        self.mount.insert(at, MountItem::LayoutAnimation(fade));
     }
 
     /// Where `key` shows in the window: `None` when it does not (not laid
@@ -224,6 +321,25 @@ impl<M: TextEngine> Core<M> {
             k = n.parent;
         }
         Some(frame)
+    }
+}
+
+/// The style transition (opacity and corners) running as `t` does.
+fn style_transition(t: &LayoutTransition) -> Transition {
+    let (easing, spring) = match t.curve {
+        LayoutCurve::Linear => ([0.0, 0.0, 1.0, 1.0], None),
+        LayoutCurve::EaseIn => ([0.42, 0.0, 1.0, 1.0], None),
+        LayoutCurve::EaseOut => ([0.0, 0.0, 0.58, 1.0], None),
+        LayoutCurve::Bezier(b) => (b, None),
+        LayoutCurve::Spring(s) => (Transition::EASE, Some(s)),
+        _ => ([0.42, 0.0, 0.58, 1.0], None),
+    };
+    Transition {
+        properties: TransitionProps(TransitionProps::OPACITY | TransitionProps::SHAPE),
+        duration: t.run_ms(),
+        delay: t.delay_ms,
+        easing,
+        spring,
     }
 }
 

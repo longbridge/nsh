@@ -948,6 +948,18 @@ view()
 
 只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
 
+两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图在原位淡出。只有旧视图本身被移除时才会淡出；如果它随父视图一起移除，就跟着父视图离开。
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
+// 详情视图，替换卡片渲染
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ flex: 1, borderRadius: 6 }} />;
+```
+
+```rust tabs
+view().shared_bounds(Some(format!("card-{id}").into()))
+```
+
 ## 各部分运行在哪里
 
 | | 运行于 | 每帧运行你的代码 |

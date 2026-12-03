@@ -2885,6 +2885,16 @@ impl View {
         self
     }
 
+    /// It is the shared container `key` (TS: `sharedBounds`): it pairs and
+    /// moves as [`Self::shared_element`] does, for two ends whose content
+    /// differs (a card opening as its detail): the new content fades in
+    /// over the old one, which fades out, and the corners go from the old
+    /// view's to its own, with [`Self::shared_transition`].
+    pub fn shared_bounds(mut self, key: impl IntoReactive<Option<std::sync::Arc<str>>>) -> Self {
+        super::host::bind_prop(&mut self.0, key, Prop::SharedBounds);
+        self
+    }
+
     /// How it moves as a shared element (TS: `sharedTransition`); `None`
     /// (the default) eases in and out over 300ms.
     pub fn shared_transition(
