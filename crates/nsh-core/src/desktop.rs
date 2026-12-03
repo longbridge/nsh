@@ -156,7 +156,10 @@ pub enum TitleBarStyle {
     Default,
     /// No system title bar: the app fills the window up to its top edge
     /// and draws its own title bar, which views with `windowDrag` make
-    /// draggable. The system's window controls stay (macOS's traffic
+    /// draggable. Mark the bar's background with `windowDrag`: that is the
+    /// only way to move the window on every platform and in every window
+    /// (on macOS the strip no view claims also drags the app's main window,
+    /// but not a window declared with `desktop::window()`). The system's window controls stay (macOS's traffic
     /// lights, Windows' caption buttons, GTK's window buttons) in the area
     /// the environment's `title_bar` reports.
     Hidden,

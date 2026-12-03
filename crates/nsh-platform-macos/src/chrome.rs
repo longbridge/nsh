@@ -413,7 +413,8 @@ fn toolbar_height(frame_height: f64, layout: NSRect, natural: f32) -> f32 {
 /// synchronously to keep every live-resize frame aligned without flicker.
 /// Explicit offsets use the saved AppKit spacing through the same path.
 /// A host toolbar owns its container height. Dropping this gives the
-/// container and the buttons back their frames.
+/// container and the buttons back their frames, the container its height
+/// only while no toolbar has been attached since.
 ///
 /// In full screen AppKit moves the bar into a window of its own above the
 /// app's and reveals it, while the pointer is at the top of the screen, by
@@ -850,7 +851,13 @@ impl Drop for TrafficLights {
         if self.full_screen || full_screen(&window) {
             return;
         }
-        set_top(&self.container, &window, self.container_height);
+        // A toolbar attached since owns the container's height: the
+        // system's bar height from before it would cut the container off
+        // under the toolbar's items, which still draw there but take no
+        // clicks (the container does not clip, `hitTest:` stops at it).
+        if window.toolbar().is_none() {
+            set_top(&self.container, &window, self.container_height);
+        }
         for (button, origin) in &self.buttons {
             button.setFrameOrigin(*origin);
         }

@@ -112,6 +112,7 @@ pub(crate) struct Visual {
     gradients: Vec<Retained<CAGradientLayer>>,
     outline: Option<Retained<CAShapeLayer>>,
     veil: Option<Retained<CALayer>>,
+    foreground_blur: Option<(Retained<AnyObject>, Points)>,
     backdrop: Option<Backdrop>,
     /// `maskImage`'s layer, held so it is not rebuilt every frame.
     mask_image: Option<Retained<CAGradientLayer>>,
@@ -562,6 +563,7 @@ impl Visual {
             gradients,
             outline,
             veil,
+            foreground_blur,
             backdrop,
             mask_image,
             clip,
@@ -571,6 +573,7 @@ impl Visual {
             && gradients.is_empty()
             && outline.is_none()
             && veil.is_none()
+            && foreground_blur.is_none()
             && backdrop.is_none()
             && mask_image.is_none()
             && clip.is_none()
@@ -588,12 +591,14 @@ impl Visual {
         style: &ViewStyle,
         local: CGRect,
         radii: CornerRadii,
-        text: bool,
+        kind: crate::decor::Kind,
         filled: bool,
         corner: Option<&CALayer>,
         heading: Option<CGSize>,
     ) {
+        let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
+        self.set_foreground_blur(Some(view), layer, style, kind);
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
             .iter()
@@ -985,6 +990,79 @@ impl Visual {
                 kCALineCapButt
             }
         });
+    }
+
+    /// Filters the already decoded layer tree; no image requests or bitmap baking.
+    fn set_foreground_blur(
+        &mut self,
+        view: Option<&NSView>,
+        layer: &CALayer,
+        style: &ViewStyle,
+        kind: crate::decor::Kind,
+    ) {
+        // Image owns its baked blur-before-color pipeline.
+        let radius = if kind == crate::decor::Kind::Image {
+            Points::ZERO
+        } else {
+            style
+                .effects
+                .as_deref()
+                .map_or(Points::ZERO, |e| nsh_core::blur_radius(&e.filters))
+        };
+        if radius <= Points::ZERO {
+            if self.foreground_blur.take().is_some() {
+                // SAFETY: this Visual is the sole owner of the view layer's
+                // Core Image filter list.
+                unsafe { layer.setFilters(None) };
+                if let Some(view) = view {
+                    view.setLayerUsesCoreImageFilters(false);
+                }
+            }
+            return;
+        }
+        if self
+            .foreground_blur
+            .as_ref()
+            .is_some_and(|(_, old)| *old == radius)
+        {
+            return;
+        }
+        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
+        // documented factory and inputRadius KVC take NSString and NSNumber.
+        // CALayer supplies inputImage from its composited content.
+        unsafe {
+            if self.foreground_blur.is_none() {
+                let Some(class) = AnyClass::get(c"CIFilter") else {
+                    return;
+                };
+                let filter: Option<Retained<AnyObject>> =
+                    msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
+                let Some(filter) = filter else {
+                    return;
+                };
+                let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
+                self.foreground_blur = Some((filter, Points::ZERO));
+            }
+            let Some(filter) = self.foreground_blur.as_mut() else {
+                return;
+            };
+            if filter.1 == Points::ZERO {
+                if let Some(view) = view {
+                    // Layer-backed NSViews require opting into Core Image
+                    // filters before attaching CIFilters to `layer.filters`.
+                    view.setLayerUsesCoreImageFilters(true);
+                }
+                let _: () = msg_send![&*filter.0,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKey: ns_string!("inputRadius")];
+                layer.setFilters(Some(&NSArray::from_slice(&[&*filter.0])));
+            } else {
+                let _: () = msg_send![layer,
+                    setValue: &*NSNumber::new_f64(radius.0 as f64),
+                    forKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")];
+            }
+            filter.1 = radius;
+        }
     }
 
     /// `brightness()` below 1: a black veil over the view (exact for opaque
@@ -1464,6 +1542,41 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    #[test]
+    fn foreground_blur_updates_and_removes_the_layer_filter() {
+        let style = |filter: &str| {
+            let mut style = nsh_core::Style::default();
+            style
+                .set("filter", nsh_core::StyleValue::Str(filter))
+                .unwrap();
+            style.view
+        };
+        let layer = CALayer::new();
+        let mut visual = Visual::default();
+        visual.set_foreground_blur(None, &layer, &style("blur(18px)"), crate::decor::Kind::View);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(1));
+        assert!(!visual.is_empty());
+        for (filter, expected) in [("blur(9px)", 9.0), ("blur(3px) blur(5px)", 8.0)] {
+            visual.set_foreground_blur(None, &layer, &style(filter), crate::decor::Kind::View);
+            // SAFETY: this named CIFilter's documented numeric inputRadius.
+            let radius: Retained<NSNumber> = unsafe {
+                msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
+            };
+            assert_eq!(radius.doubleValue(), expected, "{filter}");
+        }
+        visual.set_foreground_blur(None, &layer, &style("none"), crate::decor::Kind::View);
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+        visual.set_foreground_blur(
+            None,
+            &layer,
+            &style("blur(18px) brightness(2)"),
+            crate::decor::Kind::Image,
+        );
+        assert!(layer.filters().is_none());
+        assert!(visual.is_empty());
+    }
 
     /// A glass keeps the box's size, except while the box's frame animates:
     /// then it takes the largest size of the animation at once and keeps it

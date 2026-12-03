@@ -2436,7 +2436,15 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         None => VERSION.to_owned(),
     };
     let this = semver::Version::parse(&this).context("nsh's own version")?;
-    for c in crates {
+    // nsh's own nshm resolves at the version of the nsh that builds it
+    // (`nshm::resolve`). Installed from nsh's repository it is only its
+    // crate and the workspace's manifest, which Cargo cannot load alone:
+    // the `nsh-core` its `nsh-core.workspace` points at is not there
+    // (longbridge/nsh#4142). Such a copy is not read.
+    for c in crates
+        .iter()
+        .filter(|c| !c.is_nsh() && !is_own_nshm_copy(c))
+    {
         let package = package_metadata(&c.dir)?;
         let other = package["dependencies"]
             .as_array()
@@ -2461,6 +2469,17 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `c` is one of nsh's own nshm ([`OWN_NSHM`]) installed from
+/// nsh's repository: its crate beside no `nsh-core` of the same workspace.
+fn is_own_nshm_copy(c: &AppCrate) -> bool {
+    OWN_NSHM.contains(&c.package.as_str())
+        && !c
+            .dir
+            .with_file_name("nsh-core")
+            .join("Cargo.toml")
+            .is_file()
 }
 
 /// The value of a dependency of a retargeted manifest: `{ … }`, with what
@@ -2925,13 +2944,15 @@ codegen-units = 1
 strip = true
 panic = \"abort\"
 
-# The release runners `nsh package` builds, as nsh builds its own (nsh's
-# `Cargo.toml`): fat LTO over one codegen unit, for size. A profile of
-# their own, so `nsh run --release` keeps building its host without LTO.
+# The release runners `nsh package` builds: fat LTO over one codegen unit
+# (as nsh's `Cargo.toml` builds its own) and no symbol table, for size. A
+# profile of their own, so `nsh run --release` keeps building its host
+# without LTO and with its symbols.
 [profile.{RUNNER_PROFILE}]
 inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
+strip = true
 {web_dev}"),
             false,
         )?;
@@ -5141,19 +5162,32 @@ fn set_deployment_target(
 /// The record (`<workspace>/.built/<package>…`) keeps a fingerprint of
 /// this CLI, the workspace's manifests and lock file, the package's
 /// generated files, the command line and the environment Cargo reads, and
-/// the binary's size and time. An app's own crates and nshm from a
+/// the binary's size, time and content hash. Paths in the record and in
+/// what the fingerprint hashes are taken relative to the workspace and to
+/// NSH's home, and the binary is checked by content when its time differs,
+/// so a `~/.nsh` restored from a CI cache, or under another home, still
+/// holds. An app's own crates and nshm from a
 /// directory can change at any time: their builds are always Cargo's. So
 /// is a build with the app's crates retargeted into `app-crates/`: those
 /// manifests name the app's own sources, which nothing here hashes.
 struct BuiltOnce {
     record: PathBuf,
     fingerprint: String,
+    /// Roots that paths are recorded against, longest first: the
+    /// workspace, then NSH's home.
+    roots: Vec<(PathBuf, &'static str)>,
 }
 
 impl BuiltOnce {
     /// The build of `package` in `workspace` that `cmd` runs, when it
     /// links nothing that can change.
     fn of(workspace: &Path, package: &str, cmd: &Command) -> Option<Self> {
+        let home = nsh_bundler::nshm::home().and_then(|d| dunce::canonicalize(d).ok());
+        Self::of_in(workspace, package, cmd, home.as_deref())
+    }
+
+    /// [`Self::of`] with NSH's home `home`.
+    fn of_in(workspace: &Path, package: &str, cmd: &Command, home: Option<&Path>) -> Option<Self> {
         use sha2::Digest as _;
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
@@ -5161,11 +5195,15 @@ impl BuiltOnce {
         if workspace.join("app-crates").exists() {
             return None;
         }
+        let mut roots = vec![(workspace.clone(), "$WORKSPACE")];
+        roots.extend(home.map(|h| (h.to_path_buf(), "$NSH_HOME")));
+        roots.sort_by_key(|(p, _)| std::cmp::Reverse(p.as_os_str().len()));
+        let portable = |text: &std::ffi::OsStr| relative_to(&roots, text);
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
-        // This nsh: another build of it may generate other code.
+        // This nsh, by content: another build of it may generate other code.
         let exe = env::current_exe().ok()?;
-        hash.update(binary_stamp(&exe)?.as_bytes());
+        hash.update(content_hash(&exe)?.as_bytes());
         for name in ["Cargo.toml", "Cargo.lock"] {
             hash.update(fs::read(workspace.join(name)).ok()?);
         }
@@ -5197,7 +5235,7 @@ impl BuiltOnce {
         hash.update(cmd.get_program().as_encoded_bytes());
         for arg in cmd.get_args() {
             hash.update(b"\0");
-            hash.update(arg.as_encoded_bytes());
+            hash.update(portable(arg).as_bytes());
         }
         let mut envs: Vec<_> = cmd.get_envs().collect();
         envs.sort();
@@ -5205,7 +5243,7 @@ impl BuiltOnce {
             hash.update(b"\0");
             hash.update(key.as_encoded_bytes());
             hash.update(b"=");
-            hash.update(value.map(|v| v.as_encoded_bytes()).unwrap_or_default());
+            hash.update(value.map(portable).unwrap_or_default().as_bytes());
         }
         for (key, value) in env::vars_os() {
             let key_text = key.to_string_lossy();
@@ -5217,7 +5255,7 @@ impl BuiltOnce {
                 hash.update(b"\0");
                 hash.update(key.as_encoded_bytes());
                 hash.update(b"=");
-                hash.update(value.as_encoded_bytes());
+                hash.update(portable(&value).as_bytes());
             }
         }
         let fingerprint = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
@@ -5233,6 +5271,7 @@ impl BuiltOnce {
         Some(BuiltOnce {
             record: workspace.join(".built").join(format!("{name}.json")),
             fingerprint,
+            roots,
         })
     }
 
@@ -5243,19 +5282,30 @@ impl BuiltOnce {
         if record["fingerprint"].as_str()? != self.fingerprint {
             return None;
         }
-        let path = PathBuf::from(record["binary"].as_str()?);
-        (binary_stamp(&path)? == record["stamp"].as_str()?).then_some(path)
+        let path = absolute_in(&self.roots, record["binary"].as_str()?);
+        if binary_stamp(&path)? == record["stamp"].as_str()? {
+            return Some(path);
+        }
+        // Another time (an archive restored, a copy): the same bytes still
+        // hold, and the record takes the new time for next time.
+        let hash = record["hash"].as_str()?;
+        (content_hash(&path)? == hash).then(|| {
+            self.record(&path);
+            path
+        })
     }
 
     /// Records that this build made `binary`.
     fn record(&self, binary: &Path) {
-        let Some(stamp) = binary_stamp(binary) else {
+        let (Some(stamp), Some(hash)) = (binary_stamp(binary), content_hash(binary)) else {
             return;
         };
+        let binary = dunce::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
         let record = serde_json::json!({
             "fingerprint": self.fingerprint,
-            "binary": binary.to_string_lossy(),
+            "binary": relative_to(&self.roots, binary.as_os_str()),
             "stamp": stamp,
+            "hash": hash,
         });
         // A record not written only means Cargo runs next time.
         if let Some(dir) = self.record.parent()
@@ -5277,6 +5327,45 @@ fn binary_stamp(path: &Path) -> Option<String> {
         .ok()?
         .as_nanos();
     Some(format!("{}:{time}", meta.len()))
+}
+
+/// The SHA-256 of a file's content.
+fn content_hash(path: &Path) -> Option<String> {
+    use sha2::Digest as _;
+    let mut hash = sha2::Sha256::new();
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Some(hash.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// `text` with each of `roots` (longest first) written as its name: the
+/// same on every machine, whatever the home.
+fn relative_to(roots: &[(PathBuf, &str)], text: &std::ffi::OsStr) -> String {
+    let mut text = text.to_string_lossy().into_owned();
+    for (root, name) in roots {
+        let root = root.to_string_lossy();
+        if !root.is_empty() {
+            text = text.replace(&*root, name);
+        }
+    }
+    text
+}
+
+/// A path recorded by [`relative_to`], on this machine.
+fn absolute_in(roots: &[(PathBuf, &str)], text: &str) -> PathBuf {
+    for (root, name) in roots {
+        if let Some(rest) = text.strip_prefix(name) {
+            return PathBuf::from(format!("{}{rest}", root.to_string_lossy()));
+        }
+    }
+    PathBuf::from(text)
 }
 
 /// Whether `path`, as the manifest in `dir` names it, is in `workspace` or
@@ -5400,7 +5489,8 @@ fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{AppCrate, Link, Nsh, RootConfig, RustApp};
+    use super::{AppCrate, BuiltOnce, Link, Nsh, RootConfig, RustApp, binary_stamp};
+    use std::{fs, process::Command};
 
     /// A release runner registers `nsh/base`'s core and the parts chosen,
     /// each that needs a feature only with it; all of them is the whole set.
@@ -5699,6 +5789,97 @@ mod tests {
         .unwrap();
         assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A record holds when NSH's home moves (a CI cache restored under
+    /// another home) and when the binary's time changes but not its bytes;
+    /// other bytes are built again.
+    #[test]
+    fn a_built_record_survives_a_moved_home_and_a_new_time() {
+        use std::time::{Duration, SystemTime};
+        let base = std::env::temp_dir().join(format!("nsh-built-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let setup = |home: &Path| {
+            let workspace = home.join("builds/abc");
+            let member = workspace.join("rust-host");
+            (workspace, member)
+        };
+        let first = base.join("one/.nsh");
+        let (workspace, member) = setup(&first);
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            workspace.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"rust-host\"]\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("Cargo.lock"), "").unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"rust-host\"\n",
+        )
+        .unwrap();
+        let binary = first.join("target/debug/rust-host");
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(&binary, b"host binary").unwrap();
+        let command = |home: &Path, workspace: &Path| {
+            let mut cmd = Command::new("cargo");
+            cmd.arg("build")
+                .arg("--manifest-path")
+                .arg(workspace.join("Cargo.toml"))
+                .args(["-p", "rust-host"])
+                .env("CARGO_TARGET_DIR", home.join("target"));
+            cmd
+        };
+        let canon = |p: &Path| dunce::canonicalize(p).unwrap();
+        let once = BuiltOnce::of_in(
+            &workspace,
+            "rust-host",
+            &command(&first, &workspace),
+            Some(&canon(&first)),
+        )
+        .unwrap();
+        once.record(&binary);
+        let text = fs::read_to_string(&once.record).unwrap();
+        assert!(!text.contains(&*base.to_string_lossy()), "{text}");
+        assert_eq!(once.built(), Some(canon(&binary)));
+
+        // The whole home elsewhere, the binary with another time.
+        let second = base.join("two/.nsh");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::rename(&first, &second).unwrap();
+        let (workspace, _) = setup(&second);
+        let binary = second.join("target/debug/rust-host");
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        let once = BuiltOnce::of_in(
+            &workspace,
+            "rust-host",
+            &command(&second, &workspace),
+            Some(&canon(&second)),
+        )
+        .unwrap();
+        assert_eq!(once.built(), Some(canon(&binary)));
+        // The record took the new time.
+        assert!(
+            fs::read_to_string(&once.record)
+                .unwrap()
+                .contains(&binary_stamp(&binary).unwrap())
+        );
+
+        // Other bytes: built again.
+        fs::write(&binary, b"other binary").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        assert_eq!(once.built(), None);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// The generated package that links the app's iOS binary takes the
@@ -7362,6 +7543,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// nsh's own nshm installed from nsh's repository (`nsh-extra` from a
+    /// nightly) is only its crate and the workspace's manifest: Cargo
+    /// cannot read it alone, and it is never retargeted (longbridge/nsh#4142).
+    #[test]
+    fn nshs_own_nshm_copy_is_not_read_for_retargeting() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-own-nshm-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let krate = dir.join("crates/nsh-extra");
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.8.0\"\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8.0\", path = \"crates/nsh-core\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"nsh-extra\"\nversion.workspace = true\nedition = \"2021\"\n\n[dependencies]\nnsh-core.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(krate.join("src/lib.rs"), "").unwrap();
+        let extra = AppCrate::new("nsh-extra".into(), krate.clone());
+        assert!(super::package_metadata(&krate).is_err());
+        assert!(!super::retargeted(&[extra], &Nsh::Registry).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_unresolved_git_pin_is_not_retargeted_by_itself() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-optional-{}", std::process::id()));
@@ -7728,13 +7936,13 @@ panic = \"abort\"
     }
 
     #[test]
-    fn release_runners_build_with_fat_lto_in_a_profile_of_their_own() {
+    fn release_runners_build_with_fat_lto_and_no_symbols_in_a_profile_of_their_own() {
         let dir = std::env::temp_dir().join(format!("nsh-rust-runner-prof-{}", std::process::id()));
         let app = app(&dir, &[("app-native", dir.join("native"))], None);
         app.write_workspace().unwrap();
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         let runner = format!(
-            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\n",
+            "[profile.{}]\ninherits = \"release\"\nlto = \"fat\"\ncodegen-units = 1\nstrip = true\n",
             super::RUNNER_PROFILE
         );
         assert!(manifest.contains(&runner), "{manifest}");

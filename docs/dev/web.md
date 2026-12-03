@@ -1031,8 +1031,9 @@ browsers' touches into what phones report:
   web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. Copying joins
   the area's texts on one row (their boxes overlap vertically: a table's cells) with a tab instead of a newline, joins
   a text whose props have `continuesText` (`ViewProps::continues_text`: a wrapped line's later part) to the one
-  before it with nothing, and gives attachments (U+FFFC) as their copy texts (`copyText`, sent with the text) or
-  leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
+  before it with nothing, puts a blank line between two single-text rows `BLOCK_BREAK` (`nsh-core`'s
+  `selection::BLOCK_BREAK`, 8 points of the area, `areaScale`) or more apart, and gives attachments (U+FFFC) as
+  their copy texts (`copyText`, sent with the text) or leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
   document's `selectionchange`) carries that text, where it starts and `bounds`, the box around the selected
   characters in the area as of the event (`selectionBounds`: the client rects of the selected parts of the runs a
   copy takes, united, in the area's own points), to which the core adds `pageBounds`. It carries no ends yet, so
