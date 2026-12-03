@@ -199,11 +199,39 @@ pub(crate) fn clear(surface: &Surface) {
     surface.keymap.keymap.borrow_mut().take();
 }
 
+/// An Edit menu command chosen in a menu (`role`, Copy): the bindings of
+/// its standard key (Ctrl+C) where the focus is decide first, as when the
+/// key is pressed, so a focused table copies its cells. Whether one took
+/// the command (one passing its key through does not: the focused
+/// widget's own action still runs).
+pub(crate) fn menu_command(surface: &Surface, role: nsh_core::desktop::MenuRole) -> bool {
+    menu_keystroke(role).is_some_and(|stroke| press(surface, stroke))
+}
+
+/// The keystroke of a menu command's standard shortcut off a Mac (Copy's
+/// Ctrl+C); none for a key other than a character's.
+fn menu_keystroke(role: nsh_core::desktop::MenuRole) -> Option<Keystroke> {
+    let shortcut = role.shortcut(false)?;
+    let nsh_core::desktop::Key::Char(c) = shortcut.key else {
+        return None;
+    };
+    Some(Keystroke {
+        modifiers: Modifiers {
+            ctrl: shortcut.ctrl,
+            alt: shortcut.alt,
+            shift: shortcut.shift,
+            cmd: shortcut.meta,
+            alt_graph: false,
+        },
+        key: Key::Char(c),
+    })
+}
+
 /// A key pressed without a GDK event (GTK takes no made-up ones; `nsh test
-/// --target linux`): the newest binding of `stroke` that fires where the
-/// focus is reports it, as its shortcut's action would. Whether it took
-/// the key: false if none fired or the one that did passes it through.
-#[cfg(feature = "dev")]
+/// --target linux`; a menu command, [`menu_command`]): the newest binding
+/// of `stroke` that fires where the focus is reports it, as its shortcut's
+/// action would. Whether it took the key: false if none fired or the one
+/// that did passes it through.
 pub(crate) fn press(surface: &Surface, stroke: Keystroke) -> bool {
     let keymap = surface.keymap.keymap.borrow().clone();
     let Some(keymap) = keymap else {
@@ -576,6 +604,23 @@ fn trigger(
 
 #[cfg(test)]
 mod tests {
+
+    /// An Edit menu command runs the bindings of the key an app writes for
+    /// it (`mod+c` for Copy, #4177).
+    #[test]
+    fn a_menu_command_is_the_key_its_bindings_name() {
+        use nsh_core::{desktop::MenuRole, keymap::Keystroke, platform::Os};
+        for (role, keys) in [
+            (MenuRole::Copy, "mod+c"),
+            (MenuRole::Cut, "mod+x"),
+            (MenuRole::Paste, "mod+v"),
+            (MenuRole::SelectAll, "mod+a"),
+        ] {
+            let bound = Keystroke::parse(keys, Os::Linux).unwrap();
+            assert_eq!(super::menu_keystroke(role), Some(bound), "{role:?}");
+        }
+        assert_eq!(super::menu_keystroke(MenuRole::About), None);
+    }
     use gtk4 as gtk;
     use nsh_core::{
         ROOT_ID,
