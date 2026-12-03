@@ -144,6 +144,9 @@ pub(crate) struct Surface {
     /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
     /// window of its own, not one embedded in another app's.
     pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in popups of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
@@ -289,6 +292,7 @@ impl Surface {
             windows: RefCell::default(),
             main_window: RefCell::default(),
             standalone: Cell::new(false),
+            popups: Default::default(),
             reader_focus: RefCell::default(),
             input: Default::default(),
             file_drop: Default::default(),
@@ -678,6 +682,8 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        // Overlays shown beyond their windows get their popups.
+        crate::popup::sync(self);
         // Windows whose first frame this was show.
         crate::window::batch_applied(self);
         #[cfg(feature = "dev")]

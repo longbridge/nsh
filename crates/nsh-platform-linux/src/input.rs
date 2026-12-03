@@ -258,15 +258,8 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let window = window.map(|w| w.downgrade());
     legacy.connect_event(move |_, event| match weak.upgrade() {
         Some(surface) => {
-            if surface.testing() && real_pointer(event.event_type()) {
-                // Under `nsh test --target linux` the agent's pointer
-                // (`simulate`) is the only one: the user's, moving over the
-                // window or resting on it, never changes what a test hovers
-                // or presses, and hosted widgets do not see it either.
-                return glib::Propagation::Stop;
-            }
-            *surface.input.window_root.borrow_mut() = window.as_ref().and_then(|w| w.upgrade());
-            handle(&surface, event)
+            let window = window.as_ref().and_then(|w| w.upgrade());
+            popup_event(&surface, window.as_ref(), event)
         }
         None => glib::Propagation::Proceed,
     });
@@ -276,15 +269,43 @@ pub(crate) fn install_on(surface: &Rc<Surface>, root: &NshView, window: Option<&
     let motion = gtk::EventControllerMotion::new();
     let weak = Rc::downgrade(surface);
     motion.connect_leave(move |_| {
-        // The real pointer leaving says nothing of the agent's.
-        if let Some(surface) = weak.upgrade().filter(|s| !s.testing()) {
-            // Where the mouse was last: GTK's leave carries no position.
-            let (x, y) = surface.input.last.get().unwrap_or_default();
-            set_hovered(&surface, Vec::new(), x, y);
-            hover_link(&surface, None, x, y);
+        if let Some(surface) = weak.upgrade() {
+            pointer_left(&surface);
         }
     });
     root.add_controller(motion);
+}
+
+/// Handles `event` of the window whose root view is `window` (`None`: the
+/// surface's root): one on that window, or on a popup of one of its
+/// overlays ([`crate::popup`]), which is the window's at the same point.
+pub(crate) fn popup_event(
+    surface: &Rc<Surface>,
+    window: Option<&NshView>,
+    event: &gdk::Event,
+) -> glib::Propagation {
+    if surface.testing() && real_pointer(event.event_type()) {
+        // Under `nsh test --target linux` the agent's pointer
+        // (`simulate`) is the only one: the user's, moving over the
+        // window or resting on it, never changes what a test hovers
+        // or presses, and hosted widgets do not see it either.
+        return glib::Propagation::Stop;
+    }
+    *surface.input.window_root.borrow_mut() = window.cloned();
+    handle(surface, event)
+}
+
+/// The pointer left a window (or a popup of one of its overlays): nothing
+/// is hovered.
+pub(crate) fn pointer_left(surface: &Surface) {
+    // The real pointer leaving says nothing of the agent's.
+    if surface.testing() {
+        return;
+    }
+    // Where the mouse was last: GTK's leave carries no position.
+    let (x, y) = surface.input.last.get().unwrap_or_default();
+    set_hovered(surface, Vec::new(), x, y);
+    hover_link(surface, None, x, y);
 }
 
 /// Whether events of type `ty` come from a real pointing device (mouse,
@@ -1071,13 +1092,14 @@ fn edit_menu_model(selected: bool) -> gio::Menu {
     menu
 }
 
-/// The event's position in the root's coordinates (`None` for events of
-/// other surfaces, such as popovers of hosted widgets).
+/// The event's position in the root's coordinates: on the root's window,
+/// or on a popup of one of its overlays ([`crate::popup`]); `None` for
+/// events of other surfaces, such as popovers of hosted widgets.
 fn root_point(root: &NshView, event: &gdk::Event) -> Option<(f32, f32)> {
     let (x, y) = event.position()?;
     let native = root.native()?;
     if event.surface() != native.surface() {
-        return None;
+        return crate::popup::root_point(root, event);
     }
     let (sx, sy) = native.surface_transform();
     let p = native.compute_point(

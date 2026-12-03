@@ -818,6 +818,8 @@ impl NshView {
                 // drawn after the view the picture is behind is above it,
                 // as a view would be ([`crate::shader::skipped`]).
                 _ if tracing && crate::shader::past() => {}
+                // An overlay shown in a popup of its own draws there.
+                _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
                 _ => self.snapshot_child(&widget, snapshot),
             }
         }

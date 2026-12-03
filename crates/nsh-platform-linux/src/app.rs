@@ -195,6 +195,27 @@ pub struct AppOptions {
     /// rather than through the X server. On an X server with no keyboard
     /// but its own virtual ones (Xvfb) it runs as in the foreground.
     pub background: bool,
+    /// Where the view's anchored overlays (menus, popovers, a select's
+    /// list, tooltips) may show. `None`: the platform's choice,
+    /// [`Overlays::Screen`] for [`run_app`]'s view, [`Overlays::Window`]
+    /// for a view embedded in a host's window. The windows the app opens
+    /// (`Window.open`) follow it.
+    pub overlays: Option<Overlays>,
+}
+
+/// Where a view's anchored overlays may show ([`AppOptions::overlays`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Overlays {
+    /// Within the window they belong to: a menu that would reach past its
+    /// edges flips, slides and scrolls inside it.
+    Window,
+    /// Past the window's edges: each shows in a popup surface of its own
+    /// over the window, placed by the compositor as the system's menus are
+    /// (flipped or slid to stay on screen). The window keeps the keyboard.
+    /// Without a compositing manager (an X server without one cannot show
+    /// a popup's see-through shadow) they stay within the window.
+    Screen,
 }
 
 impl Default for AppOptions {
@@ -219,6 +240,7 @@ impl Default for AppOptions {
             single_instance: false,
             file_types: Vec::new(),
             background: false,
+            overlays: None,
         }
     }
 }
@@ -273,6 +295,7 @@ impl AppView {
     pub fn new(options: AppOptions) -> Rc<AppView> {
         let surface = Surface::new(initial_environment());
         surface.appearance.set(options.appearance);
+        surface.popups.choose(options.overlays);
         let overlay = gtk::Overlay::new();
         overlay.set_child(Some(&crate::surface::widget(&surface)));
         overlay.set_vexpand(true);
