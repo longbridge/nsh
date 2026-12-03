@@ -1690,7 +1690,7 @@ pub fn native_module(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into();
         }
     };
-    let item = parse_macro_input!(item as syn::Item);
+    let item = parse_macro_input!(item as ItemFn);
     native_module::expand(specifier, item)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()

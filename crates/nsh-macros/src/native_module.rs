@@ -33,20 +33,9 @@ const SPLIT: &str = "__nsh_native_module_split";
 /// only its part's code; keep in sync with `rust_app.rs`.
 const PART: &str = "__nsh_native_part_";
 
-pub(crate) fn expand(specifier: LitStr, item: Item) -> syn::Result<TokenStream2> {
+pub(crate) fn expand(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
     check_specifier(&specifier.value()).map_err(|e| syn::Error::new(specifier.span(), e))?;
-    match item {
-        Item::Fn(item) => expand_fn(specifier, item),
-        other => Err(syn::Error::new(
-            other.span(),
-            "`#[native_module]` goes on `fn native(registry: &mut Registry)`",
-        )),
-    }
-}
-
-/// Checks that `sig` is `fn name(registry: &mut Registry)`: not const,
-/// async or generic, one parameter, no result.
-fn check_signature(sig: &syn::Signature) -> syn::Result<()> {
+    let sig = &item.sig;
     if let Some(token) = sig
         .constness
         .map(|t| t.span())
@@ -85,51 +74,90 @@ fn check_signature(sig: &syn::Signature) -> syn::Result<()> {
             "`#[native_module]`'s function returns nothing: it registers into `registry`",
         ));
     }
-    Ok(())
-}
+    let ident = &sig.ident;
+    // Spanned at the attribute: a second `#[native_module]` in the crate
+    // fails as "the name `__nsh_native_module` is defined multiple times"
+    // there.
+    let span = Span::call_site();
+    let entry = syn::Ident::new(ENTRY, span);
+    let ui = quote!(::nsh_core::element);
+    // The generated workspace calls `app_<package>::__nsh_native_module`,
+    // so the entry has to be at the crate's root. A glob in a block shadows
+    // the names of the module around it: in a module of its own,
+    // `crate::*` finds the entry when it is at the root, the fallback says
+    // where it goes when not.
+    let at_root = quote_spanned! {span=>
+        const _: () = {
+            mod __nsh_native_module_at_root {
+                #[allow(unused_imports)]
+                use #ui::__private::native_module_not_at_root as #entry;
 
-/// The set of one function: `registry()` runs it as written. Each
-/// statement of its body that registers on its parameter through a chain
-/// of the registry's own methods (`registry.register::<Button>();`,
-/// `registry.register::<A>().module::<M>();`) gives each component it
-/// registers a hidden function of its own, a part, and the rest of the
-/// body (the chains' other calls among it, in order) one more, `__set`,
-/// which any import of the set keeps: nsh's generated web runtime for a
-/// TSX app gates each part on its own (`app::__nsh_native_part_Button`),
-/// so the app links only the components it imports. A component
-/// registered any other way (in a loop, a block, a helper function, under
-/// an attribute) is in `__set`. A body the split could change the meaning
-/// of ([`split_body`]) is not split. [`SPLIT`] lists the parts for nsh's
-/// describe program, which keeps them only when the set they make
-/// registers what the function does.
-fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
-    check_signature(&item.sig)?;
-    let ident = item.sig.ident.clone();
+                #[allow(dead_code)]
+                fn check() -> #ui::Registry {
+                    #[allow(unused_imports)]
+                    use crate::*;
+                    #entry()
+                }
+            }
+        };
+    };
+    let public = syn::Ident::new(PUBLIC, span);
     let doc = format!(
         " The crate's UI set: what TSX imports as `{}` (`#[native_module]` on `{ident}`), as \
          `nsh` serves it: what tests run next to nsh's own sets (`nsh_base::registry()`).",
         specifier.value()
     );
+    let parts = parts(&specifier, &item);
+    Ok(quote! {
+        #item
+        #parts
+
+        #[doc = #doc]
+        pub fn #public() -> #ui::Registry {
+            let mut registry = #ui::Registry::ui_set(#specifier);
+            #ident(&mut registry);
+            registry
+        }
+
+        /// The app's UI set, which nsh's generated workspace calls
+        /// (`#[native_module]`).
+        #[doc(hidden)]
+        pub fn #entry() -> #ui::Registry {
+            #public()
+        }
+
+        #at_root
+    })
+}
+
+/// The parts of the set of `item`, for a TSX app's web runtime: each
+/// statement of its body that registers on its parameter through a chain
+/// of the registry's own methods (`registry.register::<Button>();`,
+/// `registry.register::<A>().module::<M>();`) gives each component it
+/// registers a hidden function of its own, a part, and the rest of the
+/// body (the chains' other calls among it, in order) one more, `__set`,
+/// which any import of the set keeps: nsh's generated web runtime gates
+/// each part on its own (`app::__nsh_native_part_Button`), so the app
+/// links only the components it imports. A component registered any other
+/// way (in a loop, a block, a helper function, under an attribute) is in
+/// `__set`. A body the split could change the meaning of ([`split_body`])
+/// is not split. [`SPLIT`] lists the parts for nsh's describe program,
+/// which keeps them only when the set they make registers what the
+/// function does; `registry()` runs the function as written.
+fn parts(specifier: &LitStr, item: &ItemFn) -> TokenStream2 {
     let span = Span::call_site();
     let ui = quote!(::nsh_core::element);
     let split_entry = syn::Ident::new(SPLIT, span);
-    let listed = quote!(
-        ::core::option::Option<(&'static str, &'static [(&'static str, fn(&mut #ui::Registry))])>
-    );
-    let entries = entries(&specifier, &doc, quote!(#ident(&mut registry);));
-    let Some(split) = split_body(&item) else {
-        return Ok(quote! {
-            #item
-
+    let listed = quote!(::core::option::Option<#ui::description::Split>);
+    let Some(split) = split_body(item) else {
+        return quote! {
             /// The parts of the crate's UI set, for nsh's describe program:
             /// `#[native_module]` did not split its function.
             #[doc(hidden)]
             pub fn #split_entry() -> #listed {
                 ::core::option::Option::None
             }
-
-            #entries
-        });
+        };
     };
     let Split {
         param,
@@ -184,8 +212,7 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
         parts.push((name, part_fn));
     }
     let (names, part_fns): (Vec<String>, Vec<syn::Ident>) = parts.into_iter().unzip();
-    Ok(quote! {
-        #item
+    quote! {
         #(#fns)*
 
         /// The parts of the crate's UI set, `__set` first: nsh's describe
@@ -195,9 +222,7 @@ fn expand_fn(specifier: LitStr, item: ItemFn) -> syn::Result<TokenStream2> {
             const PARTS: &[(&str, fn(&mut #ui::Registry))] = &[#((#names, #part_fns)),*];
             ::core::option::Option::Some((#specifier, PARTS))
         }
-
-        #entries
-    })
+    }
 }
 
 /// The lint attributes of `attrs` (`allow`, `warn`, `deny`, `forbid`,
@@ -525,56 +550,6 @@ fn type_name(ty: &syn::Type) -> String {
     };
     name.filter(|n| n.is_ascii())
         .unwrap_or_else(|| "component".to_owned())
-}
-
-/// What every set makes: `registry()`, the entry nsh's generated workspace
-/// calls, and the check that they are at the crate's root. `calls`
-/// registers the set into `registry`.
-fn entries(specifier: &LitStr, doc: &str, calls: TokenStream2) -> TokenStream2 {
-    // Spanned at the attribute: a second `#[native_module]` in the crate
-    // fails as "the name `__nsh_native_module` is defined multiple times"
-    // there.
-    let span = Span::call_site();
-    let entry = syn::Ident::new(ENTRY, span);
-    let ui = quote!(::nsh_core::element);
-    // The generated workspace calls `app_<package>::__nsh_native_module`,
-    // so the entry has to be at the crate's root. A glob in a block shadows
-    // the names of the module around it: in a module of its own,
-    // `crate::*` finds the entry when it is at the root, the fallback says
-    // where it goes when not.
-    let at_root = quote_spanned! {span=>
-        const _: () = {
-            mod __nsh_native_module_at_root {
-                #[allow(unused_imports)]
-                use #ui::__private::native_module_not_at_root as #entry;
-
-                #[allow(dead_code)]
-                fn check() -> #ui::Registry {
-                    #[allow(unused_imports)]
-                    use crate::*;
-                    #entry()
-                }
-            }
-        };
-    };
-    let public = syn::Ident::new(PUBLIC, span);
-    quote! {
-        #[doc = #doc]
-        pub fn #public() -> #ui::Registry {
-            let mut registry = #ui::Registry::ui_set(#specifier);
-            #calls
-            registry
-        }
-
-        /// The app's UI set, which nsh's generated workspace calls
-        /// (`#[native_module]`).
-        #[doc(hidden)]
-        pub fn #entry() -> #ui::Registry {
-            #public()
-        }
-
-        #at_root
-    }
 }
 
 /// Whether `specifier` is one an import can name the set by: a bare
