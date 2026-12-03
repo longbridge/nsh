@@ -1361,6 +1361,20 @@ impl Registry {
         out
     }
 
+    /// What the set and its submodules register that their description
+    /// leaves out (the names of their fakes and GPU renderers, how many
+    /// setups they have, whether they have tokens and scroll bars): with
+    /// it, two ways of making a set compare in full (`describe_split`).
+    pub(crate) fn undescribed(&self) -> String {
+        let sets = self.sets().into_iter().map(|set| {
+            let fakes: Vec<_> = set.fakes.iter().map(|(name, _)| *name).collect();
+            let renderers: Vec<_> = set.gpu_renderers.iter().map(|(name, _)| *name).collect();
+            let sources = (set.tokens.is_some(), set.scrollbars.is_some());
+            (fakes, renderers, set.setups.len(), sources)
+        });
+        format!("{:?}", Vec::from_iter(sets))
+    }
+
     /// Exports `values` `nsh-js` makes for the set (`NavStack`, `NavPage`),
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {

@@ -79,6 +79,8 @@ mod layout_animation_bench;
 #[cfg(target_os = "macos")]
 mod mask_corners;
 #[cfg(target_os = "macos")]
+mod menu_copy;
+#[cfg(target_os = "macos")]
 mod menu_labels;
 #[cfg(target_os = "macos")]
 mod menu_lifetime;
@@ -266,6 +268,8 @@ fn main() {
                 zoom::run();
             } else if std::env::var_os("NSH_IME_CHECK_ONLY").is_some() {
                 ime::run();
+            } else if std::env::var_os("NSH_MENU_COPY_CHECK_ONLY").is_some() {
+                menu_copy::run();
             } else if std::env::var_os("NSH_IME_KEYMAP_CHECK_ONLY").is_some() {
                 keymap_ime::run();
             } else if std::env::var_os("NSH_KEYBOARD_CHECK_ONLY").is_some() {
@@ -351,6 +355,7 @@ fn main() {
                 mask_corners::run();
                 menu_labels::run();
                 menu_lifetime::run();
+                menu_copy::run();
                 file_panels::run();
                 web_file_input::run();
                 tray_owner::run();

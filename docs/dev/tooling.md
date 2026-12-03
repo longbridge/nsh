@@ -980,7 +980,10 @@ The attribute (`nsh-macros` `native_module.rs`) checks the specifier at compile 
 `nsh` or `nsh/...`) and makes a hidden entry of a fixed name, `__nsh_native_module() -> Registry`
 (`Registry::ui_set(specifier)`, then the function), which the generated code below calls, and a public, documented
 `pub fn registry() -> Registry` making the same set, for the crate's tests and other Rust code
-(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). A second one in the crate
+(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). For a function it splits
+into parts, one per component ([web.md](web.md)), it also makes a hidden entry that lists those parts, whose set the
+describe program compares with `registry()`'s, and the web runtime of a TSX app gates the parts themselves
+rather than calling `set_<crate>()`. A second one in the crate
 fails as that name defined twice; one outside the crate's root fails at the attribute (a glob of `crate::*` in a
 block finds the entry or a stand-in whose bound reports where it goes: `#[diagnostic::on_unimplemented]`). The
 generated code links each listed crate under a name of its own (`app_<package>`, `-` as `_`: `app_gallery_native`)

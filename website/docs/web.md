@@ -227,6 +227,12 @@ Serve them from one place (`--asset-url`) and the browser downloads them once fo
 Without the flag each app gets its own runtime, trimmed to what it uses, which is smaller for a site with one app.
 An app with Rust components of its own has its own runtime, and `--shared-runtime` fails for it.
 
+An app's own Rust UI set is linked the same way, component by component
+([Only the components the app imports](./rust.md#only-the-components-the-app-imports)): the components the first screen
+imports are in `nsh.<digest>.wasm`, and those only other screens import come with them. The rest of the set is in
+`nsh.<digest>.wasm` when the first screen imports the set; when only screens loaded later import it, it comes with
+those screens.
+
 ### Deploy it
 
 Upload the directory to any static host: an object store behind a CDN, Cloudflare Pages, Netlify, GitHub Pages,

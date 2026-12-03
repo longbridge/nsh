@@ -1955,6 +1955,28 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
     );
 }
 
+/// The width of the layer a text whose view is `width` wide draws in: a
+/// `whitespace-nowrap` line the core laid out past the view's box
+/// (`content`) shows past it, as `overflow` is visible, unless the view
+/// clips.
+pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
+    overflow_width(&drawn.text, drawn.content, width, clips)
+}
+
+/// [`drawn_width`] of `text` in its box `content`.
+pub(crate) fn overflow_width(
+    text: &AttributedText,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    width: CGFloat,
+    clips: bool,
+) -> CGFloat {
+    if !text.no_wrap || clips {
+        return width;
+    }
+    let reach = (content.origin.x.0 + content.size.width.0) as CGFloat;
+    width.max(reach.ceil())
+}
+
 /// Whether a picture drawn in a layer of `layer`'s size misses some of a
 /// text whose box is `content`. A layer on its way to the box's size (a
 /// `LayoutAnimation`'s frames) counts as smaller even where its picture,
@@ -5573,5 +5595,46 @@ mod truncated_tail {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overflow_regressions {
+    use super::*;
+
+    /// A `whitespace-nowrap` line laid out past its 160pt box (#4205).
+    fn nowrap(no_wrap: bool) -> (AttributedText, nsh_core::Bounds<Points>) {
+        let mut text = AttributedText {
+            no_wrap,
+            ..AttributedText::default()
+        };
+        text.push(
+            "hello world this is a long title",
+            ResolvedTextStyle::default(),
+        );
+        let content = nsh_core::Bounds::new(
+            nsh_core::Point::new(Points(4.0), Points(0.0)),
+            Size::new(Points(230.4), Points(20.0)),
+        );
+        (text, content)
+    }
+
+    #[test]
+    fn nowrap_line_past_the_box_draws_past_it_unless_the_view_clips() {
+        let (text, content) = nowrap(true);
+        // `overflow` visible: its layer reaches the line's end.
+        assert_eq!(overflow_width(&text, content, 160.0, false), 235.0);
+        // `overflow-hidden`: cut at the box.
+        assert_eq!(overflow_width(&text, content, 160.0, true), 160.0);
+        // A box wider than the line keeps its own width.
+        assert_eq!(overflow_width(&text, content, 300.0, false), 300.0);
+    }
+
+    #[test]
+    fn wrapping_text_keeps_its_box() {
+        // Lines that wrap (or ellipsize) stay in the box, whatever their
+        // box says.
+        let (text, content) = nowrap(false);
+        assert_eq!(overflow_width(&text, content, 160.0, false), 160.0);
     }
 }

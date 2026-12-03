@@ -49,6 +49,11 @@ pub(crate) enum PackageTarget {
     /// The web: a static site (`index.html` and files named by their
     /// content) for any web server or CDN.
     Web,
+    /// The terminal, on this machine's OS and processor: a directory with
+    /// the terminal host as the app's executable (with the app's Rust
+    /// crates, as `nsh run --target tui` runs it) and the bundle beside it,
+    /// and the same as a `.tar.gz`.
+    Tui,
     /// Packages made with the GPUI runner, which is gone: GPUI is the
     /// backend for embedding in GPUI apps. Refused with the OS's own target
     /// to use instead ([`PackageTarget::desktop`]).
@@ -91,6 +96,7 @@ impl PackageTarget {
             PackageTarget::Macos => Some(Os::MacOs),
             PackageTarget::Windows => Some(Os::Windows),
             PackageTarget::Web => Some(Os::Web),
+            PackageTarget::Tui => Some(crate::run::Target::native().os()),
             PackageTarget::Gpui => None,
         }
     }
@@ -1020,7 +1026,7 @@ impl AppIcon {
             PackageTarget::Macos => "macos",
             PackageTarget::Windows => "windows",
             PackageTarget::Web => "web",
-            PackageTarget::Gpui => return None,
+            PackageTarget::Tui | PackageTarget::Gpui => return None,
         };
         match self {
             AppIcon::All(icon) => Some(android::Icon::Image(icon)),
@@ -1700,7 +1706,8 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
         built
     };
-    if options.target != PackageTarget::Web {
+    // The terminal host does not update itself.
+    if !matches!(options.target, PackageTarget::Web | PackageTarget::Tui) {
         crate::updater::add_config(config, &id, options.out, &mut built)?;
     }
     // An app builds its own release runner: with only the native features
@@ -1716,6 +1723,9 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
             &config.features,
             Default::default(),
         ));
+    }
+    if options.target == PackageTarget::Tui {
+        return package_tui(&options, config, &name, &id, &built);
     }
     let mut own_runner = false;
     if options.target != PackageTarget::Web
@@ -1795,6 +1805,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         PackageTarget::Web => {
             return crate::web::package(&options, config, &name, &id, &built);
         }
+        PackageTarget::Tui => unreachable!("packaged above"),
         PackageTarget::Gpui => unreachable!("refused above"),
     };
     let runner = runtime::file(platform, true)?;
@@ -1853,6 +1864,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => "iphonesimulator",
     };
     let mut info = info_plist(&name, &id, &executable, config, sdk)?;
@@ -1915,6 +1927,7 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         | PackageTarget::Macos
         | PackageTarget::Windows
         | PackageTarget::Web
+        | PackageTarget::Tui
         | PackageTarget::Gpui => {
             unreachable!("packaged above")
         }
@@ -2337,6 +2350,108 @@ fn package_linux(
         ui::done(format!("launched {name}"));
     }
     Ok(())
+}
+
+/// `<out>/<name>/`, a terminal app: the terminal host as the app's
+/// executable (lower case, as commands are typed) and the bundle and
+/// assets in `nsh/` beside it, where the host looks; `nsh/app.json` gives
+/// it the app's id, `"dataDir"` and `nsh.json` `tui.pointsPerCell`. The
+/// same as `<out>/<name>.tar.gz`. An app with Rust crates gets its own
+/// host, built optimized with them (as `nsh run --target tui` builds it);
+/// a TSX app gets the prebuilt one.
+fn package_tui(
+    options: &PackageOptions<'_>,
+    config: &AppConfig,
+    name: &str,
+    id: &str,
+    built: &crate::build::Built,
+) -> anyhow::Result<()> {
+    if options.sign.is_some() {
+        bail!("--sign does not apply to --target tui");
+    }
+    let host = match crate::rust_app::current() {
+        Some(app) => {
+            crate::rust_app::set_release_hosts();
+            app.test_host(Platform::Tui)?
+        }
+        None => runtime::file(Platform::Tui, false)?,
+    };
+    let executable = format!(
+        "{}{}",
+        executable_name(name).to_ascii_lowercase(),
+        std::env::consts::EXE_SUFFIX
+    );
+    let dir = options.out.join(name);
+    let step = ui::Step::start(format!("packaging {}", ui::path(&dir)));
+    if dir.exists() {
+        fs::remove_dir_all(&dir)?;
+    }
+    let resources = dir.join("nsh");
+    fs::create_dir_all(&resources)?;
+    fs::copy(&host, dir.join(&executable)).with_context(|| format!("copy {}", host.display()))?;
+    // A Rust app has no bundle: the host runs its root.
+    if !built.rust_root {
+        fs::write(resources.join("bundle.nshc"), &built.bytecode)?;
+    }
+    if let Some(json) = built.capabilities_json() {
+        fs::write(resources.join("capabilities.json"), json)?;
+    }
+    for asset in built.assets_for(options.target.asset_target()) {
+        let dest = resources.join("assets").join(&asset.path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&asset.source, &dest).with_context(|| format!("copy {}", asset.path))?;
+    }
+    let version = config.version.as_deref().unwrap_or("1.0.0");
+    fs::write(
+        resources.join("app.json"),
+        tui_app_json(config, name, id, version).to_string(),
+    )?;
+    let archive = options.out.join(format!("{name}.tar.gz"));
+    let _ = fs::remove_file(&archive);
+    let output = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(options.out)
+        .arg(name)
+        .output()
+        .context("run tar")?;
+    if !output.status.success() {
+        bail!(
+            "creating {} failed: {}",
+            archive.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    step.done(format!(
+        "packaged {} and {}",
+        ui::path(&dir),
+        ui::path(&archive)
+    ));
+    if options.run {
+        // In this terminal, until the app exits.
+        let exe = dir.join(&executable);
+        let status = Command::new(&exe)
+            .status()
+            .with_context(|| format!("launch {}", exe.display()))?;
+        if !status.success() {
+            bail!("{name} exited with {status}");
+        }
+    }
+    Ok(())
+}
+
+/// A terminal package's `nsh/app.json`: the app's name, id and version,
+/// `"dataDir"` and `"logDir"`, and `nsh.json` `tui.pointsPerCell`.
+fn tui_app_json(config: &AppConfig, name: &str, id: &str, version: &str) -> serde_json::Value {
+    let mut info = serde_json::json!({ "name": name, "id": id, "version": version });
+    config.add_data_dir_to_app_json(&mut info);
+    if let Some(cells) = &config.tui.points_per_cell {
+        info["tui"] = serde_json::json!({ "pointsPerCell": cells });
+    }
+    info
 }
 
 /// The file types Apple platforms play as a notification's sound.
@@ -5655,6 +5770,27 @@ mod tests {
         assert!(fs::metadata(&icns).unwrap().len() > 0);
         assert!(!dir.join("AppIcon.iconset").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tui_packages_for_this_machine() {
+        use clap::ValueEnum as _;
+
+        use super::PackageTarget;
+        assert_eq!(
+            PackageTarget::from_str("tui", false).unwrap(),
+            PackageTarget::Tui
+        );
+        assert_eq!(
+            PackageTarget::Tui.asset_target(),
+            Some(crate::run::Target::native().os())
+        );
+        let mut config = super::AppConfig::default();
+        config.tui.points_per_cell = Some("10x20".into());
+        let info = super::tui_app_json(&config, "Yoke", "com.example.yoke", "1.2.0");
+        assert_eq!(info["id"], "com.example.yoke");
+        assert_eq!(info["version"], "1.2.0");
+        assert_eq!(info["tui"]["pointsPerCell"], "10x20");
     }
 
     #[test]
