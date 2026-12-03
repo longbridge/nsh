@@ -51,6 +51,7 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod popup;
 mod presenting;
 mod screen_color;
 mod scroll;
@@ -84,8 +85,8 @@ pub use objc2_foundation;
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        ActivationPolicy, AppOptions, AppSource, AppView, WindowDisplay, quit_app, run_app,
-        set_components, set_ui_sets,
+        ActivationPolicy, AppOptions, AppSource, AppView, Overlays, WindowDisplay, quit_app,
+        run_app, set_components, set_ui_sets,
     },
     image::AssetBase,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},

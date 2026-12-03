@@ -358,6 +358,9 @@ pub(crate) struct Surface {
     /// The surface fills the standalone runner's window ([`crate::run_app`]),
     /// not a view of a host app.
     pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in panels of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// An embedded AppView opts out of painting a surface background
     /// ([`crate::AppOptions::transparent`]). Standalone windows instead
     /// track their live transparency in `main_window`.
@@ -473,6 +476,7 @@ impl Surface {
             resized: RefCell::default(),
             background: Cell::new(None),
             standalone: Cell::new(false),
+            popups: Default::default(),
             transparent: Cell::new(false),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
@@ -958,6 +962,7 @@ impl Surface {
         }
         crate::access::batch_applied();
         crate::window::batch_applied(self);
+        crate::popup::sync(self);
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);

@@ -887,7 +887,12 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let parent = self.0.get(node)?.parent_id()?;
+        let view = self.0.get(node)?;
+        // An overlay in a panel of its own is the top of what shows there.
+        if crate::popup::any_open() && crate::popup::adopted(view) {
+            return None;
+        }
+        let parent = view.parent_id()?;
         self.0.contains_key(&parent).then_some(parent)
     }
 

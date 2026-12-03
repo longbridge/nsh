@@ -919,15 +919,13 @@ fn refresh_cursor(surface: &Surface) {
 /// AppKit asks the view under the mouse for its cursor (`cursorUpdate:`,
 /// after views moved or were added, or the pointer left a window edge's
 /// resize cursor): NSH's, which AppKit's default (the arrow, set again on
-/// every update) would replace. Only the root that owns the pointer may use it.
+/// every update) would replace. Only the root that owns the pointer may use it:
+/// over its window or a panel of one of its overlays ([`crate::popup`]).
 pub(crate) fn cursor_update(surface: &Surface, root: &NshView, event: Option<&NSEvent>) {
     let position = event
-        .filter(|e| {
-            e.window(surface.mtm)
-                .is_some_and(|w| root.ns().window().as_deref() == Some(&*w))
-        })
-        .map(|e| {
-            let p = root.ns().convertPoint_fromView(e.locationInWindow(), None);
+        .filter(|e| e.window(surface.mtm).is_some())
+        .and_then(|e| Some((crate::popup::event_point(root, e)?, e)))
+        .map(|(p, e)| {
             let pos = PointerPosition {
                 root: root.id(),
                 x: p.x as f32,
@@ -1050,6 +1048,10 @@ pub(crate) fn window_closed(surface: &Surface, root: &NshView) {
 /// leaving) finds the root by the window, never by [`event_root`], which
 /// is the last event's.
 pub(crate) fn root_in(surface: &Surface, window: &objc2_app_kit::NSWindow) -> NshView {
+    // A panel of one of a root's overlays ([`crate::popup`]).
+    if let Some(root) = crate::popup::root_of_window(window) {
+        return root;
+    }
     crate::window::roots(surface)
         .into_iter()
         .find(|root| root.ns().window().as_deref() == Some(window))
@@ -1074,9 +1076,10 @@ pub(crate) fn event(surface: &Rc<Surface>, event: &NSEvent) {
     let ty = event.r#type();
     pen_sample(event, ty);
     let root = event_root(surface);
-    let p = root
-        .ns()
-        .convertPoint_fromView(event.locationInWindow(), None);
+    let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(event.locationInWindow(), None)
+    });
     let (x, y) = (p.x as f32, p.y as f32);
     let position = PointerPosition {
         root: root.id(),
@@ -1429,7 +1432,7 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
     if !is_key_stop(view) || has_key_focus(view) {
         return;
     }
-    let Some(window) = view.ns().window() else {
+    let Some(window) = view.key_window() else {
         return;
     };
     // A field that edits keeps the focus while a click is handled (the
@@ -1443,7 +1446,7 @@ pub(crate) fn focus_control(surface: &Surface, view: &NshView) {
 /// `blur()` on a view that is not an input and has the keyboard focus:
 /// the surface's root takes it, as when an input is blurred.
 pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
-    if let Some(window) = view.ns().window()
+    if let Some(window) = view.key_window()
         && has_key_focus(view)
     {
         window.makeFirstResponder(Some(root_in(surface, &window).ns()));
@@ -1452,8 +1455,7 @@ pub(crate) fn blur_control(surface: &Surface, view: &NshView) {
 
 /// Whether `view` itself is its window's first responder.
 fn has_key_focus(view: &NshView) -> bool {
-    view.ns()
-        .window()
+    view.key_window()
         .and_then(|window| window.firstResponder())
         .is_some_and(|responder| {
             responder
@@ -1774,8 +1776,17 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
     pick(root, x, y).is_some_and(|hit| hit.native.is_some() || hit.view.id() != root.id())
 }
 
-/// The innermost view at `(x, y)` (root coordinates).
+/// The innermost view at `(x, y)` (root coordinates): in the overlays
+/// shown in panels of their own first ([`crate::popup`]), which are over
+/// the root's views and no longer among its subviews.
 fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
+    if crate::popup::any_open() {
+        for overlay in crate::popup::overlays_of(root).iter().rev() {
+            if let Some(hit) = into_child(overlay, (x, y)).and_then(|cp| pick_in(overlay, cp)) {
+                return Some(hit);
+            }
+        }
+    }
     pick_in(root, (x, y))
 }
 
@@ -3519,7 +3530,8 @@ fn hosted_mouse(surface: &Rc<Surface>, raw: &NSEvent) {
                 return;
             }
             let root = window_root.clone().unwrap_or_else(|| surface.root.clone());
-            let p = root.ns().convertPoint_fromView(e.locationInWindow(), None);
+            let p = crate::popup::event_point(&root, e)
+                .unwrap_or_else(|| root.ns().convertPoint_fromView(e.locationInWindow(), None));
             if native_at(&root, p.x as f32, p.y as f32).is_none() {
                 surface.input.hosted_left_down.set(false);
                 return;
@@ -3851,9 +3863,10 @@ pub(crate) fn forwards_scroll(surface: &Rc<Surface>, event: &NSEvent) -> bool {
         // The root of the window the scroll came to: the app's own, or
         // one of the windows it opened.
         let root = event_root(surface);
-        let p = root
-            .ns()
-            .convertPoint_fromView(event.locationInWindow(), None);
+        let p = crate::popup::event_point(&root, event).unwrap_or_else(|| {
+            root.ns()
+                .convertPoint_fromView(event.locationInWindow(), None)
+        });
         let forward = embedded(root.ns())
             && !pick(&root, p.x as f32, p.y as f32).is_some_and(|hit| {
                 chain(&hit.view)
@@ -3913,9 +3926,11 @@ pub(crate) fn forward_scroll(surface: &Rc<Surface>, ns_event: &NSEvent) {
 /// it), for a gesture that began on a hosted view which then passed it on:
 /// the surface sees a begin before the changes, as for its own gestures.
 pub(crate) fn begin_gesture(surface: &Rc<Surface>, ns_event: &NSEvent) {
-    let p = event_root(surface)
-        .ns()
-        .convertPoint_fromView(ns_event.locationInWindow(), None);
+    let root = event_root(surface);
+    let p = crate::popup::event_point(&root, ns_event).unwrap_or_else(|| {
+        root.ns()
+            .convertPoint_fromView(ns_event.locationInWindow(), None)
+    });
     let time = ns_event.timestamp() * 1000.0;
     gesture_event(
         surface,

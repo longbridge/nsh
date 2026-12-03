@@ -2376,6 +2376,7 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) -> bool {
 /// The surface stops (its main window closed, or its app ended): its
 /// windows go with it.
 pub(crate) fn close_all(surface: &Surface) {
+    crate::popup::clear(surface);
     let windows: Vec<(NodeId, AppWindow)> = surface.windows.borrow_mut().drain().collect();
     for (id, w) in windows {
         dock::set(surface.key(), id, None);

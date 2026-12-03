@@ -250,6 +250,26 @@ pub struct AppOptions {
     /// False by default; [`run_app`] sets it when the bundle declares that
     /// type (`nsh.json` `"handoff": true`).
     pub handoff: bool,
+    /// Where the view's anchored overlays (menus, popovers, a select's
+    /// list, tooltips) may show. `None`: the platform's choice,
+    /// [`Overlays::Screen`] for [`run_app`]'s view, [`Overlays::Window`]
+    /// for a view embedded in a host's window. The windows the app opens
+    /// (`Window.open`) follow it.
+    pub overlays: Option<Overlays>,
+}
+
+/// Where a view's anchored overlays may show ([`AppOptions::overlays`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Overlays {
+    /// Within the window they belong to: a menu that would reach past its
+    /// edges flips, slides and scrolls inside it.
+    Window,
+    /// Past the window's edges, to the visible area of the screen it is
+    /// on: each shows in a panel of its own over the window, as the
+    /// system's menus do. The window keeps the keyboard; in an embedded
+    /// view the panels belong to the host's window and move with it.
+    Screen,
 }
 
 impl Default for AppOptions {
@@ -279,6 +299,7 @@ impl Default for AppOptions {
             host: nsh_engine::HostChannel::default(),
             transparent: false,
             handoff: false,
+            overlays: None,
         }
     }
 }
@@ -368,6 +389,7 @@ impl AppView {
         let surface = Surface::new(mtm, initial_environment());
         surface.appearance.set(options.appearance);
         surface.transparent.set(options.transparent);
+        surface.popups.choose(options.overlays);
         if options.handoff {
             *surface.handoff.borrow_mut() = Some(Default::default());
         }
