@@ -1538,9 +1538,10 @@ pub struct Core<M: TextEngine> {
     safe_area: EdgeInsets,
     /// Where root views' anchored overlays may go, in each root view's
     /// coordinates, for the roots whose platform shows them beyond the root
-    /// view ([`Core::set_overlay_area`], [`Core::set_root_overlay_area`]).
-    /// A few at most: a linear search.
-    overlay_bounds: Vec<(NodeId, crate::geometry::Bounds<Points>)>,
+    /// view ([`Core::set_overlay_area`], [`Core::set_root_overlay_area`]),
+    /// or the room of those whose platform places them itself
+    /// ([`Core::set_root_overlay_room`]). A few at most: a linear search.
+    overlay_bounds: Vec<(NodeId, overlay::OverlayRoom)>,
     /// The distance overlays without a `margin` of their own keep from the
     /// edges of their room ([`Core::set_snap_to_window_margin`]).
     snap_to_window_margin: Points,
@@ -2065,14 +2066,32 @@ impl<M: TextEngine> Core<M> {
         root: NodeId,
         area: Option<crate::geometry::Bounds<Points>>,
     ) {
+        self.set_overlay_room(root, area.map(overlay::OverlayRoom::Area));
+    }
+
+    /// Root view `root`'s platform shows its anchored overlays beyond it
+    /// and places them itself, where only it knows the screen: a Wayland
+    /// compositor keeps a window's position to itself and places a popup
+    /// against a box in the window, flipping or sliding it to keep it on
+    /// screen. The core lays each out in `room` (the size of the display,
+    /// less the overlay's `margin`), places it on its side of its anchor as
+    /// if nothing were in the way and gives the platform that anchor and
+    /// side ([`crate::ViewProps::overlay_anchor`], with
+    /// [`crate::ViewProps::beyond_root`]); the platform tells where it went
+    /// ([`Core::set_overlay_placed`]). `None` keeps them to the root view.
+    pub fn set_root_overlay_room(&mut self, root: NodeId, room: Option<Size<Points>>) {
+        self.set_overlay_room(root, room.map(overlay::OverlayRoom::PlacedByPlatform));
+    }
+
+    fn set_overlay_room(&mut self, root: NodeId, room: Option<overlay::OverlayRoom>) {
         let at = self.overlay_bounds.iter().position(|(r, _)| *r == root);
-        match (at, area) {
-            (Some(i), Some(area)) if self.overlay_bounds[i].1 == area => return,
-            (Some(i), Some(area)) => self.overlay_bounds[i].1 = area,
+        match (at, room) {
+            (Some(i), Some(room)) if self.overlay_bounds[i].1 == room => return,
+            (Some(i), Some(room)) => self.overlay_bounds[i].1 = room,
             (Some(i), None) => {
                 self.overlay_bounds.swap_remove(i);
             }
-            (None, Some(area)) => self.overlay_bounds.push((root, area)),
+            (None, Some(room)) => self.overlay_bounds.push((root, room)),
             (None, None) => return,
         }
         // Their room changed: laid out and placed again. With none shown

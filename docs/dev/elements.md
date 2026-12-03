@@ -797,7 +797,12 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   core places them in it and marks each so placed `ViewProps::beyond_root` (with `overlay_anchor`; never in a
   terminal grid, which projects every overlay itself): the one thing a platform goes by. Such an overlay stays where it
   is in the tree, its frame in the root view's coordinates, so focus, keys, hit testing and accessibility are its
-  window's; only where it is drawn moves (the web's top layer, Windows' popup windows: `windows.md`). A press beyond
+  window's; only where it is drawn moves (the web's top layer, the desktops' popup windows: `windows.md`, `macos.md`,
+  `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
+  (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
+  anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
+  that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement)`); the core takes that origin and
+  side while the anchor and the overlay's size are those it was placed for, and reports them to `onPosition`. A press beyond
   the root view reaches the core as `Core::presses_beyond_root` (every overlay watching presses) or
   `Core::presses_beyond_root_of(root, page)` (those shown in that root view only: a press on one desktop window's
   frame leaves the other windows' menus open).

@@ -1623,6 +1623,15 @@ enum Message {
     OverlayArea(Option<nsh_core::Bounds<Points>>),
     /// The same for root view `id` ([`EngineControl::set_root_overlay_area`]).
     RootOverlayArea(NodeId, Option<nsh_core::Bounds<Points>>),
+    /// Root view `id`'s platform places its overlays itself
+    /// ([`EngineControl::set_root_overlay_room`]).
+    RootOverlayRoom(NodeId, Option<Size<Points>>),
+    /// Where the platform placed an overlay ([`EngineControl::set_overlay_placed`]).
+    OverlayPlaced(
+        NodeId,
+        nsh_core::Point<Points>,
+        nsh_core::overlay::Placement,
+    ),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
     /// A press beyond root view `id` ([`EngineControl::press_beyond_root_of`]).
@@ -1856,6 +1865,26 @@ impl EngineControl {
     /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
     pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
         let _ = self.tx.send(Message::RootOverlayArea(id, area));
+    }
+
+    /// Root view `id`'s platform shows its anchored overlays beyond it
+    /// and places them itself, laid out in `room` (a Wayland compositor:
+    /// the display's size); `None` keeps them to the root view
+    /// ([`nsh_core::Core::set_root_overlay_room`]).
+    pub fn set_root_overlay_room(&self, id: NodeId, room: Option<Size<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayRoom(id, room));
+    }
+
+    /// Where the platform placed overlay `id` of a root view it places
+    /// overlays for: its origin in the root view's coordinates and the side
+    /// of its anchor it went on ([`nsh_core::Core::set_overlay_placed`]).
+    pub fn set_overlay_placed(
+        &self,
+        id: NodeId,
+        origin: nsh_core::Point<Points>,
+        placement: nsh_core::overlay::Placement,
+    ) {
+        let _ = self.tx.send(Message::OverlayPlaced(id, origin, placement));
     }
 
     /// A press at `page` (in the root view's coordinates) beyond the root
@@ -4698,6 +4727,10 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
         Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
+        Message::RootOverlayRoom(id, room) => state.core.set_root_overlay_room(id, room),
+        Message::OverlayPlaced(id, origin, placement) => {
+            state.core.set_overlay_placed(id, origin, placement)
+        }
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
             press_outside(script, &mut state.core, pressed);
