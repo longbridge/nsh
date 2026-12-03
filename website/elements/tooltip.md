@@ -17,7 +17,9 @@ the focus to its trigger (Tab, the arrow keys, a shortcut, or the app's `focus()
 focus leaves or Escape is pressed, so keyboard users read the same hints. A click or a tap that focuses the trigger
 leaves the tooltip to the pointer, as `focus-visible:` styles do: the press hides it, and the pointer resting on the
 trigger again shows it. Phones and tablets otherwise show a tooltip only when the app opens it (`open`). It never
-takes the pointer or presses, so the trigger works exactly as it does without it.
+takes the pointer or presses, so the trigger works exactly as it does without it. Nor does it take keys: Escape
+hides any shown tooltip and still does what it does without one, so a focused field clears or a popover closes with
+the same press. Only an Escape nothing else uses is left to the tooltip alone.
 
 `Tooltip` from [`nsh/base`](../modules/nsh-base.md) is given as the `tooltip` prop every element has
 ([Common props](index.md#tooltips)), as GPUI's `.tooltip(..)`: the element is what the pointer rests on and what it

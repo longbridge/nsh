@@ -101,9 +101,18 @@ pub(super) struct CoreTooltip {
     content: Option<NodeId>,
 }
 
-/// The binding id of Escape while an overlay listens to `onCancel`: above
-/// any JS gives and any view's ([`crate::element::keys::FIRST_ID`] counts up).
+/// The binding id of Escape while an overlay listens to `onCancel` or a
+/// hint is shown: above any JS gives and any view's
+/// ([`crate::element::keys::FIRST_ID`] counts up).
 pub(super) const ESCAPE_BINDING: u32 = u32::MAX;
+
+/// Escape, without modifiers.
+pub(super) fn escape_keystroke() -> Keystroke {
+    Keystroke {
+        modifiers: crate::keymap::Modifiers::default(),
+        key: crate::keymap::Key::Escape,
+    }
+}
 
 /// An overlay's own state.
 #[derive(Debug)]
@@ -181,17 +190,18 @@ pub(super) struct Overlays {
     /// A shown overlay listens to `onCancel`: Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
-    /// A hint is shown: Escape is bound (it hides it).
+    /// A hint is shown: Escape is bound under every other binding of it
+    /// (it hides the hints, [`Core::overlay_key_bindings`]).
     pub(super) hint_escape: bool,
     /// The keyboard focus is inside the top overlay listening to
     /// `onCancel`, on a view whose `captureKeys` (or an enabled
     /// ancestor's within that overlay) takes Escape: the key is the
     /// content's, so the overlay does not bind it (#2424).
     pub(super) escape_to_focus: bool,
-    /// The only overlays taking Escape are hints the pointer shows on
-    /// views without the keyboard focus: Escape's binding comes before the
-    /// app's, which take the key first ([`Core::escape_yields_to_app`]).
-    pub(super) escape_yields: bool,
+    /// While a hint is shown: the view with the keyboard focus, or an
+    /// enabled ancestor in its window, captures Escape (`captureKeys`), so
+    /// the hints' binding lets the key go on to it.
+    pub(super) escape_captured: bool,
     /// The anchors of the hints in the view listening to the pointer
     /// (desktops), checked by id.
     pub(super) hinting: Vec<(Key, NodeId)>,
@@ -1423,69 +1433,75 @@ impl<M: TextEngine> Core<M> {
         let _ = self.release(made.overlay);
     }
 
-    /// Escape's binding, while an overlay listens to `onCancel` or a hint
-    /// is shown.
-    pub(super) fn overlay_key_binding(&self) -> Option<KeyBinding> {
-        if !self.overlay_state.cancel && !self.overlay_state.hint_escape {
-            return None;
+    /// Escape's bindings while an overlay listens to `onCancel` or a hint
+    /// is shown: those coming before the app's bindings, then the one
+    /// coming after them.
+    ///
+    /// A popup listening to `onCancel` closes before the app's bindings
+    /// take Escape, unless its focused content captures the key itself.
+    /// Hints take no key, as the desktops' tooltips: their bindings come
+    /// before every other, so whatever takes Escape without a hint still
+    /// does, and the hints hide as it fires ([`Self::escape_hints`]). One
+    /// passes the key through to a text input or a view capturing it; the
+    /// other takes an Escape nothing else would, so the platform does not
+    /// alert for it.
+    pub(super) fn overlay_key_bindings(&self) -> ([Option<KeyBinding>; 2], Option<KeyBinding>) {
+        let escape = escape_keystroke();
+        let binding = |when| KeyBinding::new(ESCAPE_BINDING, escape, when, false);
+        if self.overlay_state.cancel && !self.overlay_state.escape_to_focus {
+            return ([None, None], Some(binding(When::Always)));
         }
-        // The focused content takes Escape itself: no binding above it.
-        if self.overlay_state.escape_to_focus && !self.overlay_state.hint_escape {
-            return None;
+        if !self.overlay_state.hint_escape {
+            return ([None, None], None);
         }
-        let escape = Keystroke::parse_with("escape", false).ok()?;
-        Some(KeyBinding::new(ESCAPE_BINDING, escape, When::Always, false))
+        let passing = binding(When::Always).passing_through(true);
+        let taking = (!self.overlay_state.escape_captured).then(|| binding(When::NotEditing));
+        ([Some(passing), taking], None)
     }
 
-    /// Whether Escape's binding goes before the app's bindings rather than
-    /// after them: only hints are shown, none of them on the view with the
-    /// keyboard focus. Such a hint is there because the pointer rests on its
-    /// anchor, maybe only because the anchor appeared under it, while the
-    /// keys go to the focus elsewhere, as the desktops' tooltips leave them:
-    /// a focused field's Escape (clearing it, closing its search) still
-    /// works with a tooltip up. Escape hides the hint when no binding of the
-    /// app takes it. An overlay listening to `onCancel`, and a hint on the
-    /// focused view, keep it after the app's: Escape closes them first.
-    pub(super) fn escape_yields_to_app(&self) -> bool {
-        self.overlay_state.hint_escape
-            && !self.overlay_state.cancel
-            && !self.overlays.iter().any(|&k| {
-                self.overlay(k)
-                    .is_some_and(|s| s.host.is_some() && s.config.hint.is_some() && s.focus_on)
-            })
+    /// While a hint is shown, whether the view with the keyboard focus (the
+    /// root's mounted view without one) or an enabled ancestor in its
+    /// window captures Escape (`captureKeys`).
+    pub(super) fn focus_captures_escape(&self) -> bool {
+        if !self.overlay_state.hint_escape {
+            return false;
+        }
+        let id = self.focus.map_or(crate::ROOT_ID, |(_, id)| id);
+        self.key_captured(id, Some(&escape_keystroke()))
     }
 
-    /// Escape: the top shown overlay that is a hint hides (it asks to,
-    /// [`HintReason::Escape`]), else `onCancel` of the top overlay
-    /// listening to it.
+    /// Escape's own binding fired: the shown hints hide, and `onCancel`
+    /// of the top overlay listening to it runs.
     pub(super) fn overlay_escape(&mut self) {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| {
-                s.host.is_some()
-                    && (s.config.hint.is_some()
-                        || self.nodes[k as usize].events.contains(EventKind::Cancel))
-            })
-        });
-        let Some(key) = top else {
-            return;
-        };
-        if self.overlay(key).is_some_and(|s| s.config.hint.is_none()) {
-            // Bound for a hint lower down: the focused content of this
-            // overlay keeps Escape.
-            if !self.overlay_state.escape_to_focus {
-                self.overlay_cancel();
-            }
-            return;
+        self.escape_hints();
+        if self.overlay_state.cancel && !self.overlay_state.escape_to_focus {
+            self.overlay_cancel();
         }
-        let state = self.overlay_mut(key).expect("overlay");
-        state.waiting = None;
-        state.hinted = false;
-        state.focus_shown = false;
-        // Dismissed: the next anchor waits its delay.
-        self.overlay_state.grace_from = None;
-        // Shown by the app (`open`) or the pointer and focus: it asks to
-        // hide either way.
-        self.hint_changed(key, false, HintReason::Escape);
+    }
+
+    /// Escape: every shown hint hides (it asks to, [`HintReason::Escape`]),
+    /// whichever binding takes the key.
+    pub(super) fn escape_hints(&mut self) {
+        let shown: Vec<Key> = self
+            .overlays
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.host.is_some() && s.config.hint.is_some())
+            })
+            .collect();
+        for key in shown.into_iter().rev() {
+            let state = self.overlay_mut(key).expect("overlay");
+            state.waiting = None;
+            state.hinted = false;
+            state.focus_shown = false;
+            // Dismissed: the next anchor waits its delay.
+            self.overlay_state.grace_from = None;
+            // Shown by the app (`open`) or the pointer and focus: it asks
+            // to hide either way.
+            self.hint_changed(key, false, HintReason::Escape);
+        }
     }
 
     /// Whether the keyboard focus is inside the top shown overlay listening
@@ -1515,9 +1531,7 @@ impl<M: TextEngine> Core<M> {
         let Some(top) = top else {
             return false;
         };
-        let Ok(escape) = Keystroke::parse_with("escape", false) else {
-            return false;
-        };
+        let escape = escape_keystroke();
         // A native text input keeps its own keys and captures none.
         if self.nodes[focus as usize].kind == Kind::Input {
             return false;
