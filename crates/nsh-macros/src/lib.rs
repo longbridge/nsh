@@ -1666,9 +1666,10 @@ fn component_fn(item: ItemFn, methods: Option<syn::Path>) -> syn::Result<TokenSt
 /// in a statement before a component's, or names the registry in code
 /// under a `cfg` other than such statements) is not split, and the set is
 /// linked whole. On the machine that builds the app, `nsh` checks that the
-/// parts register what the function does, and links the set whole when
-/// they do not. `registry()` and native runners run the function as
-/// written. Nothing to write for it.
+/// parts register what the function does (setups, fakes, tokens and
+/// renderers too), and links the set whole when they do not. `registry()`
+/// and native runners run the function as written. Nothing to write for
+/// it.
 ///
 /// The specifier is checked at compile time: a bare import specifier
 /// (`my-app/native`, `@acme/ui`), not a path, and not nsh's own (`nsh`,

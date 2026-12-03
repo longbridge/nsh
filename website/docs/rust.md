@@ -724,7 +724,8 @@ with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a 
 whole set.
 
 The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
-from the function as written and from its parts, and links the set whole if they differ. Native runners, tests and
+from the function as written and from its parts, and links the set whole if they register anything differently
+(components, modules, files, setups, fakes, tokens or renderers). Native runners, tests and
 `registry()` run the function as written. In the web runtime the rest of the function runs before the components
 registered in statements of their own, so code that reads the set while registering (a helper function given the
 registry) sees it without them, and code that only the web target compiles (a helper function that does something

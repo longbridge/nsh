@@ -16,9 +16,9 @@
 //!
 //! A set `#[native_module]` splits into parts, one per component its
 //! function registers on its own, has its parts described too, under a key
-//! of their own that only nsh's tools read: the describe program makes the
-//! set both ways and keeps them only when they register the same
-//! ([`describe_split`]).
+//! of their own that only nsh's tools read: the describe program, on the
+//! machine that builds the app, makes the set both ways and keeps them
+//! only when they register the same.
 
 use serde_json::{Map, Value, json};
 
@@ -446,7 +446,8 @@ pub struct SetParts {
 /// sets `sets` make, with the parts of each one `split` (in the same
 /// order) lists. The parts are kept only when the set they make, one after
 /// the other as a web runtime that links them all makes it, describes as
-/// the function's does, submodules and all; otherwise the set is written
+/// the function's does, submodules and all, and has what the description
+/// leaves out (`Registry::undescribed`); otherwise the set is written
 /// with `"split_changes"`, and linked whole. The program makes the set of
 /// parts again in a process of its own (`--split <index>`), so each way of
 /// making a set runs once in its process.
@@ -459,7 +460,8 @@ pub fn describe_split(sets: &[fn() -> Registry], split: &[fn() -> Option<Split>]
         let split = args
             .next()
             .and_then(|i| split.get(i.parse::<usize>().ok()?)?());
-        return Description::of(&Vec::from_iter(split.map(made_of_parts))).to_json();
+        let made = split.map(|split| compared(&made_of_parts(split)));
+        return made.unwrap_or_default().to_string();
     }
     describe_with(sets, split, |i| {
         let out = std::process::Command::new(std::env::current_exe().ok()?)
@@ -468,23 +470,24 @@ pub fn describe_split(sets: &[fn() -> Registry], split: &[fn() -> Option<Split>]
             .output()
             .ok()?;
         out.status.success().then_some(())?;
-        Description::from_json(std::str::from_utf8(&out.stdout).ok()?).ok()
+        serde_json::from_slice(&out.stdout).ok()
     })
 }
 
-/// [`describe_split`], `parted(i)` describing the set the parts of
+/// [`describe_split`], `parted(i)` [`compared`] of the set the parts of
 /// `split[i]` make (none when making it fails).
 fn describe_with(
     sets: &[fn() -> Registry],
     split: &[fn() -> Option<Split>],
-    parted: impl Fn(usize) -> Option<Description>,
+    parted: impl Fn(usize) -> Option<Value>,
 ) -> String {
     let mut written = Vec::new();
     for (i, set) in sets.iter().enumerate() {
-        let described = Description::of(&[set()]).sets;
+        let set = set();
+        let described = Description::of(std::slice::from_ref(&set)).sets;
         let mut values: Vec<Value> = described.iter().map(SetDescription::to_value).collect();
         if let Some(split) = split.get(i).and_then(|split| split()) {
-            if parted(i).is_some_and(|parted| parted.sets == described) {
+            if parted(i).is_some_and(|parted| parted == compared(&set)) {
                 values[0]["parts"] = parts_of(split, &described)
                     .iter()
                     .map(PartDescription::to_value)
@@ -501,6 +504,17 @@ fn describe_with(
         "sets": written,
     })
     .to_string()
+}
+
+/// What the describe program compares of a set made two ways: its
+/// description, submodules and all, and what the description leaves out
+/// ([`Registry::undescribed`]).
+fn compared(set: &Registry) -> Value {
+    let described = Description::of(std::slice::from_ref(set)).sets;
+    json!({
+        "sets": described.iter().map(SetDescription::to_value).collect::<Vec<_>>(),
+        "undescribed": set.undescribed(),
+    })
 }
 
 /// The set the parts of `split` make, one after the other.
@@ -917,15 +931,16 @@ mod tests {
     /// this process (none for `fails`).
     fn describe(sets: &[fn() -> Registry], split: &[fn() -> Option<Split>]) -> String {
         describe_with(sets, split, |i| {
-            Some(Description::of(&[made_of_parts(split[i]()?)]))
-                .filter(|d| d.sets[0].specifier != "test/fails")
+            let (specifier, parts) = split[i]()?;
+            (specifier != "test/fails").then(|| compared(&made_of_parts((specifier, parts))))
         })
     }
 
     /// The describe program keeps the parts of a set only when they
     /// register what its function does: the parts' description is the
-    /// set's, submodules and all. Otherwise, or when making the parts
-    /// fails, the set is described whole, saying so. A component's part
+    /// set's, submodules and all, and so is what it leaves out (a setup).
+    /// Otherwise, or when making the parts fails, the set is described
+    /// whole, saying so. A component's part
     /// exports what it registers, `__set` the rest. The document reads as
     /// before.
     #[test]
@@ -939,8 +954,15 @@ mod tests {
         fn fails() -> Option<Split> {
             Some(("test/fails", &[("Badge", badges)]))
         }
-        let sets: [fn() -> Registry; 4] = [whole, set, whole, whole];
-        let json = describe(&sets, &[split, none, other, fails]);
+        fn set_up(r: &mut Registry) {
+            rest(r);
+            r.setup(|| {});
+        }
+        fn setup() -> Option<Split> {
+            Some(("test/split", &[("__set", set_up), ("Badge", badges)]))
+        }
+        let sets: [fn() -> Registry; 5] = [whole, set, whole, whole, whole];
+        let json = describe(&sets, &[split, none, other, fails, setup]);
         // What any reader of the format reads.
         let made: Vec<Registry> = sets.iter().map(|set| set()).collect();
         assert_eq!(
@@ -963,6 +985,7 @@ mod tests {
                     ],
                     split_changes: false,
                 },
+                changes.clone(),
                 changes.clone(),
                 changes,
             ]
