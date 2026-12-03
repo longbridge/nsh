@@ -1093,14 +1093,14 @@ impl Registry {
     /// (two versions of one crate), or another component of the set has the
     /// same export: a mistake in the code, caught by the app's first run.
     #[track_caller]
-    pub fn register<C: Component>(&mut self) -> &mut Self {
+    pub fn component<C: Component>(&mut self) -> &mut Self {
         let spec = ComponentSpec::of::<C>();
         let mut refs = Vec::new();
         (C::METHODS.refs)(&mut refs);
         self.register_erased(spec, make_instance::<C>, TypeId::of::<C>(), refs)
     }
 
-    /// [`Self::register`] past what depends on the component's type: once,
+    /// [`Self::component`] past what depends on the component's type: once,
     /// not once per component.
     #[track_caller]
     #[inline(never)]
