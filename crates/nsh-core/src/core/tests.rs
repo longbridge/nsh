@@ -63447,6 +63447,42 @@ fn a_moving_shared_element_draws_above_its_neighbours_until_it_settles() {
 }
 
 #[test]
+fn a_shared_element_already_on_top_moves_no_native_view() {
+    let mut c = core();
+    shared_scene(&mut c);
+    c.commit().unwrap();
+    // The cell it moves into is the last of the row, and the row the
+    // only child of the root: lifting them changes no native order, so
+    // no view is taken out and put back (a pass over its subtree).
+    let batch = move_shared(&mut c, Some("photo"));
+    let inserts: Vec<_> = batch
+        .items
+        .iter()
+        .filter_map(|m| match m {
+            MountItem::Insert { parent, child, .. } => Some((*parent, *child)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inserts, vec![(6, 10)]);
+    // Nor once the move settled.
+    c.run_component_tasks();
+    let due = c.next_task_timer().expect("the move's timer waits");
+    std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+    c.run_component_tasks();
+    if let Some(batch) = c.commit() {
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|m| matches!(m, MountItem::Insert { .. })),
+            "{:?}",
+            batch.items
+        );
+    }
+    assert_eq!(c.next_task_timer(), None);
+}
+
+#[test]
 fn shared_bounds_crossfade_and_take_their_pairs_corners() {
     use StyleValue::Number;
     let mut c = core();

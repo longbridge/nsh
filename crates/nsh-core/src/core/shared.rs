@@ -313,8 +313,7 @@ impl<M: TextEngine> Core<M> {
             lifted.2 += 1;
             lifts.push(k);
             if node.z_index != LIFTED {
-                node.z_index = LIFTED;
-                self.restack(k);
+                self.set_shared_z(k, LIFTED);
             }
             k = parent;
         }
@@ -356,8 +355,24 @@ impl<M: TextEngine> Core<M> {
             if node.id != node_id || node.z_index != LIFTED {
                 continue;
             }
-            node.z_index = z;
-            self.restack(k);
+            self.set_shared_z(k, z);
+        }
+    }
+
+    /// Gives `key` the `zIndex` `z` for a shared element's move, moving its
+    /// native view only when that changes where it goes among its
+    /// siblings: a view already on top (as most views a move lifts up to
+    /// the window's root are) stays, as taking it out of its parent and
+    /// putting it back costs the platform a pass over its whole subtree.
+    fn set_shared_z(&mut self, key: Key, z: i32) {
+        let parent = self.nodes[key as usize].parent;
+        let placed = |core: &Self| (parent != NO_KEY).then(|| core.native_before(parent, key));
+        let was = placed(self);
+        self.nodes[key as usize].z_index = z;
+        if placed(self) == was {
+            self.rank_noted(key);
+        } else {
+            self.restack(key);
         }
     }
 
