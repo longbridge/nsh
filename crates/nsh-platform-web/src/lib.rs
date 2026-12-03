@@ -104,7 +104,7 @@ thread_local! {
     static APP_SETS: RefCell<Vec<nsh_core::element::Registry>> = const { RefCell::new(Vec::new()) };
     /// The parts of the app's own UI sets their gates added
     /// ([`add_ui_set_part`], [`ui_set_part!`]): specifier, part.
-    static APP_PARTS: RefCell<Vec<(&'static str, fn(&mut Registry))>> = const { RefCell::new(Vec::new()) };
+    static APP_PARTS: RefCell<Vec<SetPart>> = const { RefCell::new(Vec::new()) };
     /// The components of the parts of the app's UI sets, with the gate of
     /// each part without its prefix ([`add_part_components`]): what
     /// [`request_part`] loads when Rust code makes one by name.
@@ -138,9 +138,14 @@ pub fn add_ui_set(set: Registry) {
     });
 }
 
+/// A part of one of the app's own UI sets: its specifier, and what it
+/// registers ([`add_ui_set_part`]).
+type SetPart = (&'static str, fn(&mut Registry));
+
 /// Adds part `part` of the app's UI set `specifier` to the apps started
 /// from now on ([`ui_set_part!`]'s gate calls it): the parts of one set
 /// make one set ([`ui_sets`]). A part added again adds nothing.
+#[doc(hidden)]
 pub fn add_ui_set_part(specifier: &'static str, part: fn(&mut Registry)) {
     APP_PARTS.with(|p| {
         let mut parts = p.borrow_mut();
@@ -157,6 +162,7 @@ pub fn add_ui_set_part(specifier: &'static str, part: fn(&mut Registry)) {
 /// `components` (by the names they export), the components of the parts
 /// of an app's UI set, for those Rust code makes by name
 /// ([`ui_set_part!`]'s gate of the set's base part calls it).
+#[doc(hidden)]
 pub fn add_part_components(components: &'static [(&'static str, &'static str)]) {
     PART_COMPONENTS.with(|c| {
         let mut known = c.borrow_mut();
@@ -430,6 +436,7 @@ macro_rules! ui_set {
 /// their components by name. The gate of the set's base part, named as
 /// [`ui_set!`]'s, also says which gate registers each component of the
 /// other parts (`$components`: name, gate without `nsh_ui_set_`).
+#[doc(hidden)]
 #[macro_export]
 macro_rules! ui_set_part {
     ($export:ident, $specifier:literal, $part:path) => {
