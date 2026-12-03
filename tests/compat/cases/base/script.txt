@@ -1063,6 +1063,7 @@ style parent:parent:text:DetentFooter backgroundColor #234567ff
 listens parent:text:DetentBody onPanEnd
 prop label:Resize role adjustable
 frame label:Resize 175 0 40 6
+frame id:grabber-pill 0 0 24 4
 style label:Resize backgroundColor #123456ff
 event label:Resize onAccessibilityAction actionName=increment
 expect Detent: large
@@ -1075,6 +1076,7 @@ covers [props] detent
 covers [props] grabber
 covers [props] Sheet.grabberClass
 covers [props] Sheet.grabberStyle
+covers [props] Sheet.grabberContent
 covers [props] Sheet.grabberAccessibilityLabel
 covers [props] Sheet.footer
 covers [props] Sheet.footerClass
