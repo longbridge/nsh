@@ -1631,6 +1631,7 @@ enum Message {
         NodeId,
         nsh_core::Point<Points>,
         nsh_core::overlay::Placement,
+        Size<Points>,
     ),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
@@ -1876,15 +1877,20 @@ impl EngineControl {
     }
 
     /// Where the platform placed overlay `id` of a root view it places
-    /// overlays for: its origin in the root view's coordinates and the side
-    /// of its anchor it went on ([`nsh_core::Core::set_overlay_placed`]).
+    /// overlays for: its origin in the root view's coordinates, the side
+    /// of its anchor it went on and the size it shows it at, less than the
+    /// overlay's where the screen had no room for all of it
+    /// ([`nsh_core::Core::set_overlay_placed`]).
     pub fn set_overlay_placed(
         &self,
         id: NodeId,
         origin: nsh_core::Point<Points>,
         placement: nsh_core::overlay::Placement,
+        size: Size<Points>,
     ) {
-        let _ = self.tx.send(Message::OverlayPlaced(id, origin, placement));
+        let _ = self
+            .tx
+            .send(Message::OverlayPlaced(id, origin, placement, size));
     }
 
     /// A press at `page` (in the root view's coordinates) beyond the root
@@ -4728,8 +4734,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
         Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
         Message::RootOverlayRoom(id, room) => state.core.set_root_overlay_room(id, room),
-        Message::OverlayPlaced(id, origin, placement) => {
-            state.core.set_overlay_placed(id, origin, placement)
+        Message::OverlayPlaced(id, origin, placement, size) => {
+            state.core.set_overlay_placed(id, origin, placement, size)
         }
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);

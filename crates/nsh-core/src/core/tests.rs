@@ -39093,6 +39093,7 @@ fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() 
         10,
         point(px(120.0), px(220.0)),
         crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(200.0)),
     );
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 220.0, 360.0, 200.0)));
@@ -39101,6 +39102,20 @@ fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() 
         crate::overlay::Placement::Top
     );
     assert!(format!("{:?}", told(&mut c).unwrap()).contains("top"));
+
+    // It had only 150 of its height on screen there (a compositor shrinks
+    // such a popup): that is its room beside this trigger, told as
+    // `available`, so a list scrolls within it.
+    c.set_overlay_placed(
+        10,
+        point(px(120.0), px(270.0)),
+        crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(150.0)),
+    );
+    c.commit().unwrap();
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(payload.contains("150"), "{payload}");
+    assert!(payload.contains("1904"), "{payload}");
 
     // The trigger moved: what it said was for the old one, so the overlay
     // goes on its side of the new one until the platform says again.
@@ -39117,6 +39132,12 @@ fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() 
     );
     let batch = c.commit().unwrap();
     assert_eq!(frame_of(&batch, 10), Some(rect(40.0, 460.0, 360.0, 200.0)));
+    // The room it had beside the old one went with it.
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(
+        payload.contains("1064") && !payload.contains("150"),
+        "{payload}"
+    );
 
     // Back to the root view.
     c.set_root_overlay_room(ROOT_ID, None);

@@ -159,6 +159,11 @@ pub(super) struct OverlayState {
     /// overlays itself ([`Core::set_overlay_placed`]): taken while its
     /// anchor and size are those it was placed for.
     pub(super) platform_placed: Option<PlatformPlaced>,
+    /// The room the platform that places it had for it beside the anchor
+    /// it was placed against, when that was less than its size (a list
+    /// taller than the screen beside its trigger): laid out in it, and
+    /// told it, while that anchor holds ([`Core::set_overlay_placed`]).
+    pub(super) platform_room: Option<(Bounds<Points>, Size<Points>)>,
     /// The view it follows in the Tab order while it is shown
     /// ([`crate::ViewProps::tab_after`], [`Core::order_overlays_for_tab`]).
     pub(super) tab_after: Option<NodeId>,
@@ -269,6 +274,7 @@ impl<M: TextEngine> Core<M> {
                 native_anchor: None,
                 beyond_root: false,
                 platform_placed: None,
+                platform_room: None,
                 tab_after: None,
                 trigger: None,
                 margin_set: false,
@@ -680,6 +686,7 @@ impl<M: TextEngine> Core<M> {
             state.host = target_id;
             state.placed = None;
             state.platform_placed = None;
+            state.platform_room = None;
             if let Some(host) = target_id {
                 self.ensure_created(key);
                 self.mount.push(MountItem::Insert {
@@ -1788,12 +1795,22 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// Where the platform placed overlay `id` ([`Core::set_root_overlay_room`]):
-    /// its `origin` in its root view's coordinates and the side of its
-    /// anchor it went on (the other one when it flipped it to stay on
-    /// screen), for the anchor and size it was last given. Its frame moves
-    /// there and `onPosition` reports it at the next commit. Ignored for an
-    /// overlay the platform does not place.
-    pub fn set_overlay_placed(&mut self, id: NodeId, origin: Point<Points>, placement: Placement) {
+    /// its `origin` in its root view's coordinates, the side of its anchor
+    /// it went on (the other one when it flipped it to stay on screen) and
+    /// the `size` it shows it at, for the anchor and size it was last
+    /// given. Its frame moves there and `onPosition` reports it at the next
+    /// commit. A `size` less than the overlay's (a compositor shrinks a
+    /// popup that the screen has no room for) is its room beside that
+    /// anchor: it is laid out in it, and `onPosition` tells it as
+    /// `available`, so a list scrolls within what is on screen. Ignored
+    /// for an overlay the platform does not place.
+    pub fn set_overlay_placed(
+        &mut self,
+        id: NodeId,
+        origin: Point<Points>,
+        placement: Placement,
+        size: Size<Points>,
+    ) {
         let Ok(key) = self.key(id) else {
             return;
         };
@@ -1817,9 +1834,38 @@ impl<M: TextEngine> Core<M> {
             origin,
             placement,
         });
+        // Less room than its size on an axis: that axis's room, for as
+        // long as the anchor holds (it never grows back there: the
+        // platform shows a smaller overlay whole).
+        let short = |shown: Points, laid: Points| shown.0 < laid.0 - 0.5;
+        let room = match state.platform_room {
+            Some((a, room)) if a == anchor.bounds => Some(room),
+            _ => None,
+        };
+        let room = if short(size.width, bounds.size.width) || short(size.height, bounds.size.height)
+        {
+            let base = room.unwrap_or(Size {
+                width: Points(f32::INFINITY),
+                height: Points(f32::INFINITY),
+            });
+            Some(Size {
+                width: match short(size.width, bounds.size.width) {
+                    true => Points(base.width.0.min(size.width.0)),
+                    false => base.width,
+                },
+                height: match short(size.height, bounds.size.height) {
+                    true => Points(base.height.0.min(size.height.0)),
+                    false => base.height,
+                },
+            })
+        } else {
+            room
+        };
+        let platform_room = room.map(|r| (anchor.bounds, r));
         let state = self.overlay_mut(key).expect("overlay");
-        if state.platform_placed != placed {
+        if state.platform_placed != placed || state.platform_room != platform_room {
             state.platform_placed = placed;
+            state.platform_room = platform_room;
             self.needs_layout = true;
         }
     }
@@ -1849,12 +1895,29 @@ impl<M: TextEngine> Core<M> {
 
     /// The room anchored overlay `key` in root view `host` is laid out in
     /// and told of (`available`): its area's size, or the room the
-    /// platform that places it gave, less its margin.
-    fn overlay_layout_room(&self, key: Key, host: NodeId) -> Option<Size<Points>> {
+    /// platform that places it gave, less its margin, and no more than it
+    /// had beside `anchor` (the one it was last placed against when
+    /// `None`).
+    fn overlay_layout_room(
+        &self,
+        key: Key,
+        host: NodeId,
+        anchor: Option<Bounds<Points>>,
+    ) -> Option<Size<Points>> {
         match self.overlay_room(host) {
             Some(OverlayRoom::PlacedByPlatform(room)) => {
                 let m = self.overlay_margin(key)?;
-                Some(inset(rect(0.0, 0.0, room.width.0, room.height.0), [m, m, m, m]).size)
+                let room = inset(rect(0.0, 0.0, room.width.0, room.height.0), [m, m, m, m]).size;
+                // Less beside the anchor the platform placed it against.
+                let state = self.overlay(key)?;
+                let anchor = anchor.or(state.native_anchor.map(|a| a.bounds));
+                Some(match state.platform_room {
+                    Some((at, less)) if Some(at) == anchor => Size {
+                        width: Points(room.width.0.min(less.width.0)),
+                        height: Points(room.height.0.min(less.height.0)),
+                    },
+                    _ => room,
+                })
             }
             _ => self.overlay_area(key, host).map(|area| area.size),
         }
@@ -1875,7 +1938,7 @@ impl<M: TextEngine> Core<M> {
         let anchored = self.resolved_anchor(key) != OverlayAnchor::None;
         let size = match anchored {
             false => self.overlay_host_size(host).map(|(size, _)| size),
-            true => self.overlay_layout_room(key, host),
+            true => self.overlay_layout_room(key, host, None),
         };
         let Some(size) = size else {
             return;
@@ -2131,7 +2194,7 @@ impl<M: TextEngine> Core<M> {
         let placed = match self.overlay_room(host) {
             Some(OverlayRoom::PlacedByPlatform(_)) => {
                 let room = self
-                    .overlay_layout_room(key, host)
+                    .overlay_layout_room(key, host, Some(anchor))
                     .unwrap_or(placed.available);
                 let reported = self
                     .overlay(key)
@@ -2528,6 +2591,15 @@ impl<M: TextEngine> Core<M> {
         }
         state.native_anchor = anchor;
         state.beyond_root = beyond_root;
+        // The room the platform had beside another anchor is not this
+        // one's: laid out in the whole room again until it says.
+        if state
+            .platform_room
+            .is_some_and(|(at, _)| anchor.is_none_or(|a| a.bounds != at))
+        {
+            state.platform_room = None;
+            self.needs_layout = true;
+        }
         let node = &self.nodes[key as usize];
         if node.created {
             self.mount.push(MountItem::ViewProps {

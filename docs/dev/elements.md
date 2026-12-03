@@ -801,8 +801,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   `linux.md`). A platform that cannot know where its window is (Wayland) gives a room instead
   (`Core::set_root_overlay_room(root, size)`): the core lays the overlays out in it, places each on its side of its
   anchor as if nothing were in the way (no flip, no slide), and the platform has the compositor place the popup against
-  that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement)`); the core takes that origin and
-  side while the anchor and the overlay's size are those it was placed for, and reports them to `onPosition`. A press beyond
+  that anchor and says where it went (`Core::set_overlay_placed(id, origin, placement, size)`); the core takes that origin and
+  side while the anchor and the overlay's size are those it was placed for, and reports them to `onPosition`. A `size`
+  less than the overlay's (the compositor shrank a popup the screen had no room for) is its room beside that anchor: it
+  is laid out in it and told it as `available`, so a list scrolls within what is on screen. A press beyond
   the root view reaches the core as `Core::presses_beyond_root` (every overlay watching presses) or
   `Core::presses_beyond_root_of(root, page)` (those shown in that root view only: a press on one desktop window's
   frame leaves the other windows' menus open).

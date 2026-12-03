@@ -125,9 +125,14 @@ struct Popup {
     asked: Cell<Placement>,
     /// The room around the frame the popup has on each axis.
     margin: Cell<(f32, f32)>,
-    /// Where it was last told it went, as the core was told.
-    told: Cell<Option<(Point<Points>, Placement)>>,
+    /// Where it was last told it went and the size it is shown at, as the
+    /// core was told.
+    told: Cell<Option<Told>>,
 }
+
+/// Where a popup went, the side of its anchor and the size it is shown at
+/// ([`nsh_core::Core::set_overlay_placed`]).
+type Told = (Point<Points>, Placement, Size<Points>);
 
 /// After each batch: the overlays marked shown beyond their root view get a
 /// popup, those no longer marked lose theirs, and each root view's room is
@@ -467,15 +472,22 @@ fn placed(popup: &Popup) {
     let vertical = !popup.asked.get().is_horizontal();
     let placement = side(gdk_popup.rect_anchor(), vertical);
     let origin = point(px(x.round()), px(y.round()));
-    if popup.told.get() != Some((origin, placement)) {
-        popup.told.set(Some((origin, placement)));
+    // The compositor shrinks a popup the screen has no room for
+    // (`resize_x`, `resize_y`): the frame's share of what it gave is the
+    // overlay's room there.
+    let frame = view.state().frame;
+    let shown = size(
+        px((gdk_surface.width() as f32 - mx * 2.0).min(frame.size.width.0)),
+        px((gdk_surface.height() as f32 - my * 2.0).min(frame.size.height.0)),
+    );
+    if popup.told.get() != Some((origin, placement, shown)) {
+        popup.told.set(Some((origin, placement, shown)));
         if let Some(surface) = Surface::by_key(popup.surface) {
             let id = popup.id;
-            surface.control(|c| c.set_overlay_placed(id, origin, placement));
+            surface.control(|c| c.set_overlay_placed(id, origin, placement, shown));
         }
     }
     // The shadow lets the pointer through: only the frame takes it.
-    let frame = view.state().frame;
     let rect = cairo::RectangleInt::new(
         (px_ as f32 + painter_at.x() + mx).round() as i32,
         (py_ as f32 + painter_at.y() + my).round() as i32,
@@ -655,7 +667,11 @@ mod imp {
                 gtk::Orientation::Horizontal => w,
                 _ => h,
             };
-            (v, v, -1, -1)
+            // Any size down to none: a compositor that shrinks the popup
+            // (a list taller than the screen) gets a popover that takes
+            // it, where GTK would take a popover down whose minimum the
+            // surface is under. The core then lays the overlay out in it.
+            (0, v, -1, -1)
         }
 
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
