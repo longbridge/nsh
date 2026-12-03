@@ -135,8 +135,8 @@ pub use crate::{
     keyboard::{KeyCapture, KeyEvent},
     mount::{
         AudioSession, ImageOptions, InputConfig, ModalConfig, MountBatch, MountItem,
-        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, StickyCell,
-        VideoProps, ViewKind, WebProps,
+        NO_NATIVE_HEADER, NativeProps, NavShader, ScreenConfig, ScrollBehavior, SharedElementPair,
+        StickyCell, VideoProps, ViewKind, WebProps,
     },
     ops::{
         AlertDialogRequest, AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot,

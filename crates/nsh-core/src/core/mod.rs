@@ -3789,6 +3789,9 @@ impl<M: TextEngine> Core<M> {
             self.commit_round();
         }
         self.pair_shared_elements();
+        if !self.shared.names_changed.is_empty() || !self.shared.sent.is_empty() {
+            self.shared_pages_changed();
+        }
         if !self.shared.zoom_changed.is_empty() {
             self.send_zoom_sources();
         }
@@ -7814,6 +7817,10 @@ impl<M: TextEngine> Core<M> {
             }
         }
         let child = self.key(child_id)?;
+        // The pages its shared elements join pair again.
+        if !self.shared.views.is_empty() {
+            self.shared_joining(child);
+        }
         let from = self.nodes[child as usize].parent;
         if from != NO_KEY {
             self.input_bar_moves(child);
@@ -8221,7 +8228,10 @@ impl<M: TextEngine> Core<M> {
             // Deleting the view also detaches it natively.
             self.unlink(key, false);
         }
-        if !self.shared.views.is_empty() || !self.shared.zooming.is_empty() {
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.sent.is_empty()
+        {
             self.shared_released(key);
         }
         // Out of the view it was virtualized against, before its key is
@@ -9398,6 +9408,7 @@ impl<M: TextEngine> Core<M> {
             if flags & dirty::SCREEN != 0
                 && let Some(config) = self.screen_config(key)
             {
+                self.shared_pairs_sent(key, &config.shared_elements);
                 self.mount.push(MountItem::ScreenConfig {
                     id,
                     config: Box::new(config),
@@ -10832,6 +10843,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(screen) = screen {
             let id = self.nodes[screen as usize].id;
             if let Some(config) = self.screen_config(screen) {
+                self.shared_pairs_sent(screen, &config.shared_elements);
                 self.mount.push(MountItem::ScreenConfig {
                     id,
                     config: Box::new(config),
@@ -10918,6 +10930,7 @@ impl<M: TextEngine> Core<M> {
             .zoom_transition
             .as_deref()
             .and_then(|name| self.shared_source(name, key));
+        config.shared_elements = self.shared_pairs(key);
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {

@@ -63753,3 +63753,175 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
     let batch = c.commit().unwrap();
     assert_eq!(zoom_of(&batch), None);
 }
+
+/// A pushed page carries its shared elements across the stack: each of
+/// its keyed views with the view of that key showing on the page below,
+/// sent again whenever either end changes, and none on the page below.
+#[test]
+fn a_pushed_page_pairs_its_shared_elements_with_the_page_below() {
+    use StyleValue::Number;
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Stack,
+        },
+        style_op(2, &[("flex", Number(1.0))]),
+    ];
+    // Page 3 holds the thumbnail 4; page 5, pushed on it, the photo 6.
+    for (page, view, size) in [(3, 4, 40.0), (5, 6, 200.0)] {
+        ops.extend([
+            Op::Create {
+                id: page,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: view,
+                tag: Tag::View,
+            },
+            style_op(view, &[("width", Number(size)), ("height", Number(size))]),
+            Op::SetProp {
+                id: view,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+            Op::Insert {
+                parent: page,
+                child: view,
+                before: None,
+            },
+        ]);
+    }
+    ops.extend([
+        Op::Insert {
+            parent: 2,
+            child: 3,
+            before: None,
+        },
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let pairs_of = |batch: &MountBatch, page: NodeId| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::ScreenConfig { id, config } if *id == page => {
+                Some(config.shared_elements.clone())
+            }
+            _ => None,
+        })
+    };
+    let pair = |from, to| crate::SharedElementPair { from, to };
+    assert!(pairs_of(&batch, 3).is_none_or(|p| p.is_empty()));
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 2,
+            child: 5,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![pair(4, 6)]));
+    assert!(pairs_of(&batch, 3).is_none_or(|p| p.is_empty()));
+    // Nothing changed: nothing sent.
+    apply(&mut c, vec![style_op(4, &[("width", Number(41.0))])]);
+    let batch = c.commit();
+    assert!(batch.is_none_or(|b| pairs_of(&b, 5).is_none()));
+    // The thumbnail goes: the page goes out again with no pair.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 3,
+                child: 4,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![]));
+    // Another view takes the key: it is the pair.
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("width", Number(40.0)), ("height", Number(40.0))]),
+            Op::Insert {
+                parent: 3,
+                child: 7,
+                before: None,
+            },
+            Op::SetProp {
+                id: 7,
+                prop: Prop::SharedElement(Some("photo".into())),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![pair(7, 6)]));
+    // Taken out, kept (not released): no pair; back in: the pair again.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 3,
+            child: 7,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![]));
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: 3,
+            child: 7,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![pair(7, 6)]));
+    // The page's own view lets the key go: no pair.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::SharedElement(None),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![]));
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 6,
+            prop: Prop::SharedElement(Some("photo".into())),
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(pairs_of(&batch, 5), Some(vec![pair(7, 6)]));
+    // Popped, its photo released before it in the same commit: nothing
+    // is sent for the released page.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 5,
+                child: 6,
+            },
+            Op::Release { id: 6 },
+            Op::Remove {
+                parent: 2,
+                child: 5,
+            },
+            Op::Release { id: 5 },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert!(pairs_of(&batch, 5).is_none());
+    assert!(pairs_of(&batch, 3).is_none_or(|p| p.is_empty()));
+}

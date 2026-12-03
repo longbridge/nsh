@@ -37,8 +37,8 @@ use rustc_hash::FxHashMap;
 
 use super::{Core, Key, NO_KEY};
 use crate::{
-    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
-    TransitionProps,
+    LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId,
+    SharedElementPair, Transition, TransitionProps,
     element::task::{Action, Task, act_after},
     geometry::{Bounds, Points, point, px},
     style::ViewStyle,
@@ -94,8 +94,15 @@ pub(super) struct SharedElements {
     moving: FxHashMap<NodeId, Move>,
     /// The pages with an `ios={{ zoomTransition }}` key.
     pub(super) zooming: Vec<Key>,
-    /// Of those, the ones whose source may have changed in this commit.
+    /// Of those, the ones whose source may have changed in this commit
+    /// (and pages whose shared elements across the stack changed).
     pub(super) zoom_changed: Vec<Key>,
+    /// Keys keyed, re-keyed or let go in this commit: the pages showing a
+    /// view of one may pair differently with the pages below.
+    pub(super) names_changed: Vec<Arc<str>>,
+    /// The pages last sent with shared elements across their stack, and
+    /// those pairs.
+    pub(super) sent: FxHashMap<Key, Vec<SharedElementPair>>,
 }
 
 /// A shared element moving: what it lifts until its timer fires.
@@ -114,10 +121,11 @@ impl<M: TextEngine> Core<M> {
                 && s.bounds == bounds
             {
                 let old = s.key.take();
-                if let Some(old) = old
-                    && !self.shared.zooming.is_empty()
-                {
-                    self.zoom_sources_changed(&old);
+                if let Some(old) = old {
+                    self.shared_name_changed(&old);
+                    if !self.shared.zooming.is_empty() {
+                        self.zoom_sources_changed(&old);
+                    }
                 }
                 let Some(s) = self.shared.views.get_mut(&key) else {
                     return;
@@ -135,6 +143,10 @@ impl<M: TextEngine> Core<M> {
             let old = s.key.replace(shared.clone());
             let id = self.nodes[key as usize].id;
             self.shared.entering.push((key, id));
+            if let Some(old) = &old {
+                self.shared_name_changed(old);
+            }
+            self.shared_name_changed(&shared);
             if !self.shared.zooming.is_empty() {
                 if let Some(old) = old {
                     self.zoom_sources_changed(&old);
@@ -169,6 +181,8 @@ impl<M: TextEngine> Core<M> {
             let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) else {
                 continue;
             };
+            // The pages it paired with (or the one it joins) pair again.
+            self.shared_name_changed(&name);
             if let Some(frame) = self.window_frame(k) {
                 let node = &self.nodes[k as usize];
                 let id = node.id;
@@ -188,16 +202,30 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// View `key` is put in a parent: the pages its shared elements show
+    /// on pair again at the end of the commit.
+    pub(super) fn shared_joining(&mut self, key: Key) {
+        let mut pending = vec![key];
+        while let Some(k) = pending.pop() {
+            pending.extend_from_slice(&self.nodes[k as usize].children);
+            if let Some(name) = self.shared.views.get(&k).and_then(|s| s.key.clone()) {
+                self.shared_name_changed(&name);
+            }
+        }
+    }
+
     /// View `key` is released: forgotten.
     pub(super) fn shared_released(&mut self, key: Key) {
         // A page released after the shared element it zoomed from (in the
         // same commit) has no options left to send: its key is freed.
         self.shared.zooming.retain(|&k| k != key);
         self.shared.zoom_changed.retain(|&k| k != key);
-        if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key)
-            && !self.shared.zooming.is_empty()
-        {
-            self.zoom_sources_changed(&name);
+        self.shared.sent.remove(&key);
+        if let Some(name) = self.shared.views.remove(&key).and_then(|s| s.key) {
+            self.shared_name_changed(&name);
+            if !self.shared.zooming.is_empty() {
+                self.zoom_sources_changed(&name);
+            }
         }
         // A move it was making ends with it: its timer goes with its node.
         if !self.shared.moving.is_empty() {
@@ -443,6 +471,12 @@ impl<M: TextEngine> Core<M> {
     /// the shared element `name` laid out outside `screen`, on the page
     /// nearest below it when several carry the key, or none.
     pub(super) fn shared_source(&self, name: &str, screen: Key) -> Option<NodeId> {
+        self.shared_source_in(name, screen, false)
+    }
+
+    /// [`Self::shared_source`], only from the pages below `screen` in its
+    /// stack when `below_only`.
+    fn shared_source_in(&self, name: &str, screen: Key, below_only: bool) -> Option<NodeId> {
         let stack = self.nodes[screen as usize].parent;
         let below = |k: Key| -> Option<Option<usize>> {
             // The page it is on, and that page's place in `screen`'s
@@ -475,10 +509,128 @@ impl<M: TextEngine> Core<M> {
                 // Laid out (a view scrolled away still counts: the page
                 // zooms back into it once the system scrolls it in).
                 self.window_frame_unclipped(k)?;
-                Some((below(k)?, std::cmp::Reverse(k), k))
+                let rank = below(k)?;
+                if below_only && rank.is_none() {
+                    return None;
+                }
+                Some((rank, std::cmp::Reverse(k), k))
             })
             .max()
             .map(|(_, _, k)| self.nodes[k as usize].id)
+    }
+
+    /// Shared element `name` was keyed, re-keyed or let go: the pages
+    /// showing it are paired again at the end of the commit.
+    fn shared_name_changed(&mut self, name: &Arc<str>) {
+        if !self.shared.names_changed.contains(name) {
+            self.shared.names_changed.push(name.clone());
+        }
+    }
+
+    /// The page (screen) view `key` is on, the nearest one around it.
+    fn page_of(&self, key: Key) -> Option<Key> {
+        let mut k = self.nodes[key as usize].parent;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            if n.kind == super::Kind::Screen {
+                return Some(k);
+            }
+            k = n.parent;
+        }
+        None
+    }
+
+    /// The shared elements page `screen` brings in over the pages below
+    /// it in its stack: each of its own keyed views laid out, with the
+    /// view of that key showing on the nearest page below.
+    pub(super) fn shared_pairs(&self, screen: Key) -> Vec<SharedElementPair> {
+        // Only a page with one below it in a stack brings any in.
+        let stack = self.nodes[screen as usize].parent;
+        if self.shared.views.is_empty()
+            || stack == NO_KEY
+            || self.nodes[stack as usize].kind != super::Kind::Stack
+            || self.nodes[stack as usize].children.first() == Some(&screen)
+        {
+            return Vec::new();
+        }
+        let mut pairs: Vec<(Key, SharedElementPair)> = self
+            .shared
+            .views
+            .iter()
+            .filter_map(|(&k, s)| {
+                let name = s.key.as_deref()?;
+                if self.page_of(k)? != screen {
+                    return None;
+                }
+                self.window_frame_unclipped(k)?;
+                let from = self.shared_source_in(name, screen, true)?;
+                Some((
+                    k,
+                    SharedElementPair {
+                        from,
+                        to: self.nodes[k as usize].id,
+                    },
+                ))
+            })
+            .collect();
+        // By key: an order that stays the same across commits.
+        pairs.sort_unstable_by_key(|&(k, _)| k);
+        pairs.into_iter().map(|(_, p)| p).collect()
+    }
+
+    /// Screen `key`'s options went out with `pairs`.
+    pub(super) fn shared_pairs_sent(&mut self, key: Key, pairs: &[SharedElementPair]) {
+        if pairs.is_empty() {
+            if !self.shared.sent.is_empty() {
+                self.shared.sent.remove(&key);
+            }
+        } else {
+            self.shared.sent.insert(key, pairs.to_vec());
+        }
+    }
+
+    /// Keys changed in this commit (or keyed views taken out): the pages
+    /// showing one, and those sent with pairs before (checked on every
+    /// commit while there are any: a source may have scrolled away, or a
+    /// page come between), whose pairs differ now send their options
+    /// again (with the zoom sources, after layout).
+    pub(super) fn shared_pages_changed(&mut self) {
+        let names = std::mem::take(&mut self.shared.names_changed);
+        let mut pages: Vec<Key> = self.shared.sent.keys().copied().collect();
+        for (&k, s) in &self.shared.views {
+            if s.key.as_ref().is_some_and(|n| names.contains(n))
+                && let Some(page) = self.page_of(k)
+                && !pages.contains(&page)
+            {
+                pages.push(page);
+            }
+        }
+        for page in pages {
+            let node = &self.nodes[page as usize];
+            if !node.created || node.root.is_none() {
+                continue;
+            }
+            let pairs = self.shared_pairs(page);
+            if self.shared.sent.get(&page).map_or(&[][..], |p| &p[..]) == &pairs[..] {
+                continue;
+            }
+            self.resend_screen_config(page);
+        }
+    }
+
+    /// Screen `k` (live, mounted) sends its options again, in place of
+    /// any it sent earlier in the batch.
+    fn resend_screen_config(&mut self, k: Key) {
+        let id = self.nodes[k as usize].id;
+        if let Some(config) = self.screen_config(k) {
+            self.shared_pairs_sent(k, &config.shared_elements);
+            self.mount
+                .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
+            self.mount.push(MountItem::ScreenConfig {
+                id,
+                config: Box::new(config),
+            });
+        }
     }
 
     /// Shared element `name` was keyed, re-keyed or let go: the pages
@@ -510,22 +662,10 @@ impl<M: TextEngine> Core<M> {
         for k in std::mem::take(&mut self.shared.zoom_changed) {
             // Only live pages are zooming: a key of a released one may be
             // free.
-            if !self.shared.zooming.contains(&k) {
+            if !self.shared.zooming.contains(&k) || !self.nodes[k as usize].created {
                 continue;
             }
-            let node = &self.nodes[k as usize];
-            if !node.created {
-                continue;
-            }
-            let id = node.id;
-            if let Some(config) = self.screen_config(k) {
-                self.mount
-                    .retain(|m| !matches!(m, MountItem::ScreenConfig { id: s, .. } if *s == id));
-                self.mount.push(MountItem::ScreenConfig {
-                    id,
-                    config: Box::new(config),
-                });
-            }
+            self.resend_screen_config(k);
         }
     }
 

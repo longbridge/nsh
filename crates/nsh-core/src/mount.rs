@@ -431,6 +431,16 @@ pub struct StickyCell {
 /// (`title`, `headerLeft`, `headerStyle`, ...) are ignored.
 pub const NO_NATIVE_HEADER: (Points, Points) = (Points::ZERO, Points::ZERO);
 
+/// A shared element moving between two pages of a stack
+/// ([`ScreenConfig::shared_elements`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedElementPair {
+    /// The view of that key showing on a page below.
+    pub from: NodeId,
+    /// The page's own view of that key.
+    pub to: NodeId,
+}
+
 /// Options of a screen: its header and transitions.
 ///
 /// The header options are the native header's (iOS, Android); a platform
@@ -484,6 +494,12 @@ pub struct ScreenConfig {
     /// }}`, iOS 18+): the shared element of that key showing outside the
     /// page, as the core found it when it sent the options.
     pub zoom_source: Option<NodeId>,
+    /// The shared elements the page brings in over the page below it
+    /// (`sharedElement` / `sharedBounds` keys on both): each moves from
+    /// the view below to its own on the push's clock and progress, and
+    /// back on the pop's (an interactive one included). Resolved by the
+    /// core like `zoom_source`, and sent again when either end changes.
+    pub shared_elements: Vec<SharedElementPair>,
     /// Leading header item view.
     pub left: Option<NodeId>,
     /// Trailing header item view.
@@ -539,6 +555,7 @@ impl Default for ScreenConfig {
             prevent_back: false,
             animation: ScreenAnimation::Default,
             zoom_source: None,
+            shared_elements: Vec::new(),
             left: None,
             right: None,
             right_system_item: None,
