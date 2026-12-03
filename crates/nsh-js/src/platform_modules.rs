@@ -573,17 +573,58 @@ pub(crate) const HOST_EXPORTS: &[Item] = &[(
 
 /// The hand-written exports of `nsh/mobile` (with the registry's
 /// `TabBar`).
-pub(crate) const MOBILE_EXPORTS: &[Item] = &[(
-    "isAvailable",
-    Export::Value(|cx| {
-        let env = crate::env::current(cx);
-        boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
-    }),
-    Ts::value(
-        "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
-        "boolean",
+pub(crate) const MOBILE_EXPORTS: &[Item] = &[
+    (
+        "isAvailable",
+        Export::Value(|cx| {
+            let env = crate::env::current(cx);
+            boolean(matches!(env.os, Os::Ios | Os::Android) && env.tab_bar)
+        }),
+        Ts::value(
+            "True on iOS (and Mac Catalyst) and Android, unless a platform built outside NSH\nshows no system tab bar there.",
+            "boolean",
+        ),
     ),
-)];
+    (
+        "Icon",
+        Export::Value(|cx| reactive::new_function(cx, c"Icon", icon, 1)),
+        Ts::function(
+            "A `TabBar` tab's icon (its `icon`): a platform symbol by name (`symbol`: an SF\nSymbol on iOS, a drawable of the app on Android) or an SVG document (`svg`),\nwhich the bar fits into its icon slot and tints. It describes the icon and\nrenders nothing by itself.",
+            &["(props: { symbol: string } | { svg: string }): TabIcon"],
+        ),
+    ),
+];
+
+/// `Icon(props)`: the tab icon `TabIcon` decodes, `{ svg }` or `{ symbol }`
+/// read from the props once (a JSX call passes getters).
+unsafe extern "C" fn icon(
+    cx: *mut JsContext,
+    _this: JsValue,
+    argc: c_int,
+    argv: *mut JsValue,
+) -> JsValue {
+    let props = arg(argc, argv, 0);
+    // SAFETY: a new object and borrowed props; each value read is owned and
+    // either moved into the object or freed.
+    unsafe {
+        let out = qjs::JS_NewObject(cx);
+        if qjs::JS_IsObject(props) {
+            for key in [c"svg", c"symbol"] {
+                let value = qjs::JS_GetPropertyStr(cx, props, key.as_ptr());
+                if qjs::JS_IsException(value) {
+                    qjs::JS_FreeValue(cx, out);
+                    return value;
+                }
+                if qjs::JS_IsString(value) {
+                    qjs::JS_SetPropertyStr(cx, out, key.as_ptr(), value);
+                    break;
+                }
+                qjs::JS_FreeValue(cx, value);
+            }
+        }
+        out
+    }
+}
 
 /// `nsh/ios`.
 pub(crate) const IOS_EXPORTS: &[Item] = &[(

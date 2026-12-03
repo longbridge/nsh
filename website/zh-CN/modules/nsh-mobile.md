@@ -130,19 +130,35 @@ fn sections() -> impl IntoElement {
 | 字段 | Rust | 类型 | 说明 |
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | 标签的标题，屏幕阅读器会读出它。 |
-| `icon` | `.icon(name)` | `string` | 标签的图标，用平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。 |
-| `svg` | `.svg(markup)` | `string` | iOS 和 Android 上的 SVG 文档。标签栏按屏幕像素密度等比绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并根据选中状态和当前外观按图标的透明度着色。未提供 SVG 或无法绘制时，标签栏使用 `icon`。 |
+| `icon` | `.icon(name)`、`.icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签的图标。字符串是平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。`<Icon svg={markup} />` 是一份 SVG 文档，在两个平台上相同（见下文）；`<Icon symbol="house" />` 与 `"house"` 相同。 |
 | `badge` | `.badge(text)` | `string` | 标签的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标；不设置（默认）则不显示。采用系统的角标外观，屏幕阅读器会随标签的标题读出它：它的文字；`""` 则读出系统对没有文字的角标的说法（VoiceOver 的；在 Android 上是系统的“新通知”，使用设备的语言）。 |
 
-同一份 SVG 源码可在 iOS 和 Android 上显示相同的图标。
-在 Rust 中，可以用 `.svg(include_str!("library.svg"))` 将 SVG 源码随应用打包。
+`Icon` 描述标签的图标：平台符号（`symbol`）或 SVG 文档（`svg`）。标签栏按屏幕像素密度把 SVG 绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并像对待符号一样，根据选中状态和当前外观按图标的透明度着色。`Icon` 不接受尺寸或颜色，两者都由标签栏决定。它只用作标签的图标，在其他位置不渲染任何内容。
 
 ```tsx
-<TabBar items={[{
-  title: "图书馆",
-  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>',
-}]} />
+import { Icon, TabBar } from "nsh/mobile";
+
+const library =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>';
+
+<TabBar items={[
+  { title: "图书馆", icon: <Icon svg={library} /> },
+  { title: "搜索", icon: "magnifyingglass" },
+]} />
 ```
+
+在 Rust 中，`TabIcon::svg(include_str!("library.svg"))` 是 SVG 图标，名称（`.icon("house")` 或 `TabIcon::symbol("house")`）是符号：
+
+```rust
+use nsh_core::mobile::{TabBarItem, TabIcon};
+
+let items = vec![
+    TabBarItem::new("图书馆").icon(TabIcon::svg(include_str!("library.svg"))),
+    TabBarItem::new("搜索").icon("magnifyingglass"),
+];
+```
+
+标签变化时，标签栏会保留已经绘制好的 SVG 图标，所以更新角标或标题不会重新绘制它们。
 
 ### 事件
 

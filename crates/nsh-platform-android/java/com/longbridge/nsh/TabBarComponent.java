@@ -24,6 +24,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Future;
@@ -56,6 +57,12 @@ final class TabBarComponent implements NshComponent {
     private final List<Item> items = new ArrayList<>();
     private Future<?> iconLoad;
     private int iconGeneration;
+    /**
+     * The drawn SVG icons of the current tabs by markup (null: it could not be drawn), all at the
+     * icon slot's pixel size: a new list reuses them at once, so a change of a badge or a title
+     * does not blank the icons while they are drawn again.
+     */
+    private Map<String, Bitmap> svgIcons = new HashMap<>();
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
@@ -187,6 +194,7 @@ final class TabBarComponent implements NshComponent {
         cancelIconLoad();
         bar.removeAllViews();
         items.clear();
+        Map<String, Bitmap> drawn = new HashMap<>();
         List<Item> vectorItems = new ArrayList<>();
         List<String> documents = new ArrayList<>();
         if (tabs != null) {
@@ -198,6 +206,10 @@ final class TabBarComponent implements NshComponent {
                 String svg = string(fields.get("svg"));
                 if (svg.isEmpty()) {
                     item.setIcon(null);
+                } else if (svgIcons.containsKey(svg)) {
+                    Bitmap icon = svgIcons.get(svg);
+                    drawn.put(svg, icon);
+                    item.setIcon(icon);
                 } else {
                     vectorItems.add(item);
                     documents.add(svg);
@@ -206,6 +218,8 @@ final class TabBarComponent implements NshComponent {
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
         }
+        // Only the current tabs' icons are kept.
+        svgIcons = drawn;
         paint();
         select();
         if (!documents.isEmpty()) {
@@ -213,7 +227,10 @@ final class TabBarComponent implements NshComponent {
             iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
                 if (generation != iconGeneration) return;
                 iconLoad = null;
-                for (int i = 0; i < icons.length; i++) vectorItems.get(i).setIcon(icons[i]);
+                for (int i = 0; i < icons.length; i++) {
+                    svgIcons.put(documents.get(i), icons[i]);
+                    vectorItems.get(i).setIcon(icons[i]);
+                }
             });
         }
     }

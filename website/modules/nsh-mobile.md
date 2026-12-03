@@ -143,18 +143,35 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | Field | Rust | Type | Description |
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | The tab's title, which screen readers say. |
-| `icon` | `.icon(name)` | `string` | The tab's icon, by the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. |
-| `svg` | `.svg(markup)` | `string` | An SVG document for iOS and Android. The bar fits it into the icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance. The bar uses `icon` if the SVG is absent or cannot be drawn. |
+| `icon` | `.icon(name)`, `.icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon. A string is the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. `<Icon svg={markup} />` is an SVG document, the same on both platforms (see below); `<Icon symbol="house" />` is the same as `"house"`. |
 | `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the system's words for a badge with no text (VoiceOver's; on Android the system's "New notification", in the device's language). |
 
-Pass the same SVG markup to use a vector glyph on both platforms. In Rust, you can bundle the markup with `.svg(include_str!("library.svg"))`.
+`Icon` describes a tab's icon: a platform symbol (`symbol`) or an SVG document (`svg`). The bar fits an SVG into its icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance, as it does symbols. `Icon` takes no size or color: the bar decides both. It is only a tab's icon and renders nothing elsewhere.
 
 ```tsx
-<TabBar items={[{
-  title: "Library",
-  svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>',
-}]} />
+import { Icon, TabBar } from "nsh/mobile";
+
+const library =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>';
+
+<TabBar items={[
+  { title: "Library", icon: <Icon svg={library} /> },
+  { title: "Search", icon: "magnifyingglass" },
+]} />
 ```
+
+In Rust, `TabIcon::svg(include_str!("library.svg"))` is an SVG icon, and a name (`.icon("house")`, or `TabIcon::symbol("house")`) a symbol:
+
+```rust
+use nsh_core::mobile::{TabBarItem, TabIcon};
+
+let items = vec![
+    TabBarItem::new("Library").icon(TabIcon::svg(include_str!("library.svg"))),
+    TabBarItem::new("Search").icon("magnifyingglass"),
+];
+```
+
+The bar keeps the drawn SVG icons while the tabs change, so a new badge or title does not draw them again.
 
 ### Events
 

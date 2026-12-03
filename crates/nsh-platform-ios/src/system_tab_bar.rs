@@ -5,6 +5,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
@@ -34,6 +35,11 @@ struct BarIvars {
     selected: Cell<usize>,
     /// Identifies the list an outstanding icon batch belongs to.
     icon_generation: Cell<u64>,
+    /// The drawn SVG icons of the current tabs, by markup and display scale
+    /// (`None`: it could not be drawn): a new list reuses them at once, so a
+    /// change of a badge or a title does not blank them while they are drawn
+    /// again.
+    svg_icons: RefCell<SvgIcons>,
     /// The size the items were last laid out at: an element is made before
     /// the layout that sizes it, so the first `setItems:` lands at width 0
     /// and draws nothing until the bar is laid out again; and a bar left
@@ -188,6 +194,7 @@ impl NshTabBar {
             items,
             selected: Cell::new(0),
             icon_generation: Cell::new(0),
+            svg_icons: RefCell::default(),
             laid_out: Cell::new((0.0, 0.0)),
             height: Cell::new(0.0),
             visibility: Default::default(),
@@ -208,6 +215,10 @@ impl NshTabBar {
 fn lays_out_items_again(last: (f64, f64), size: (f64, f64)) -> bool {
     size.0 >= 1.0 && size != last
 }
+
+/// Drawn SVG icons by markup and display scale (its bits); `None` for
+/// markup that could not be drawn.
+type SvgIcons = HashMap<(String, u64), Option<Retained<UIImage>>>;
 
 /// One tab as the app gave it (`TabBarItem`: `{ title, icon, svg, badge }`).
 #[derive(Debug, Default, PartialEq)]
@@ -252,11 +263,6 @@ fn svg_image(svg: &str, scale: f64) -> Option<Retained<UIImage>> {
         UIImage::imageWithCGImage_scale_orientation(&image, scale, UIImageOrientation::Up)
             .imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate),
     )
-}
-
-/// An SVG takes precedence over the named symbol when it can be drawn.
-fn tab_image(svg: &str, icon: &str, scale: f64) -> Option<Retained<UIImage>> {
-    svg_image(svg, scale).or_else(|| symbol_image(icon))
 }
 
 fn symbol_image(name: &str) -> Option<Retained<UIImage>> {
@@ -338,8 +344,12 @@ impl SystemTabBar {
     /// Makes the items from the tabs the app gave and shows them, with the
     /// current selection.
     fn rebuild(&self, tabs: Vec<Tab>) {
-        let generation = self.bar.ivars().icon_generation.get().wrapping_add(1);
-        self.bar.ivars().icon_generation.set(generation);
+        let ivars = self.bar.ivars();
+        let generation = ivars.icon_generation.get().wrapping_add(1);
+        ivars.icon_generation.set(generation);
+        let scale = self.display_scale();
+        let mut cached = ivars.svg_icons.take();
+        let mut drawn = HashMap::new();
         let mut pending = Vec::new();
         let items: Vec<_> = tabs
             .into_iter()
@@ -354,8 +364,14 @@ impl SystemTabBar {
                 let image = if svg.is_empty() {
                     symbol_image(&icon)
                 } else {
-                    pending.push((index, svg, icon));
-                    None
+                    let key = (svg, scale.to_bits());
+                    if let Some(image) = drawn.get(&key).or(cached.get(&key)).cloned() {
+                        drawn.insert(key, image.clone());
+                        image.or_else(|| symbol_image(&icon))
+                    } else {
+                        pending.push((index, key.0, icon));
+                        None
+                    }
                 };
                 let item = UITabBarItem::initWithTitle_image_tag(
                     UITabBarItem::alloc(self.mtm),
@@ -372,26 +388,17 @@ impl SystemTabBar {
                 item
             })
             .collect();
+        // Only the current tabs' icons are kept.
+        cached.clear();
+        ivars.svg_icons.replace(drawn);
         *self.items.borrow_mut() = items;
         let items = self.items.borrow();
-        show(&self.bar, &items, self.bar.ivars().selected.get());
+        show(&self.bar, &items, ivars.selected.get());
         drop(items);
         if pending.is_empty() {
             return;
         }
 
-        // SAFETY: reading the bar's traits on the main thread.
-        let scale = unsafe { self.bar.traitCollection().displayScale() };
-        let scale = if scale > 0.0 {
-            scale
-        } else {
-            // The items can arrive before the bar has inherited window traits.
-            #[allow(deprecated)]
-            self.bar.window().map_or_else(
-                || UIScreen::mainScreen(self.mtm).scale(),
-                |window| window.screen().scale(),
-            )
-        };
         let bar = MainThreadBound::new(Weak::new(&*self.bar), self.mtm);
         DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
             DispatchQueueGlobalPriority::Default,
@@ -399,22 +406,46 @@ impl SystemTabBar {
         .exec_async(move || {
             let images: Vec<_> = pending
                 .into_iter()
-                .filter_map(|(index, svg, icon)| {
-                    tab_image(&svg, &icon, scale).map(|image| (index, image))
+                .map(|(index, svg, icon)| {
+                    let image = svg_image(&svg, scale);
+                    (index, svg, image, icon)
                 })
                 .collect();
             DispatchQueue::main().exec_async(move || {
                 let mtm = MainThreadMarker::new().expect("the main queue");
-                if let Some(bar) = bar.into_inner(mtm).load()
-                    && bar.ivars().icon_generation.get() == generation
-                {
-                    let items = bar.ivars().items.borrow();
-                    for (index, image) in images {
-                        items[index].setImage(Some(&image));
+                let Some(bar) = bar.into_inner(mtm).load() else {
+                    return;
+                };
+                let ivars = bar.ivars();
+                if ivars.icon_generation.get() != generation {
+                    return;
+                }
+                let items = ivars.items.borrow();
+                let mut cache = ivars.svg_icons.borrow_mut();
+                for (index, svg, image, icon) in images {
+                    let shown = image.clone().or_else(|| symbol_image(&icon));
+                    cache.insert((svg, scale.to_bits()), image);
+                    if let Some(shown) = shown {
+                        items[index].setImage(Some(&shown));
                     }
                 }
             });
         });
+    }
+
+    /// The bar's display scale, the screen's before the bar has inherited
+    /// its window's traits.
+    fn display_scale(&self) -> f64 {
+        // SAFETY: reading the bar's traits on the main thread.
+        let scale = unsafe { self.bar.traitCollection().displayScale() };
+        if scale > 0.0 {
+            return scale;
+        }
+        #[allow(deprecated)]
+        self.bar.window().map_or_else(
+            || UIScreen::mainScreen(self.mtm).scale(),
+            |window| window.screen().scale(),
+        )
     }
 }
 
@@ -482,7 +513,7 @@ pub(crate) fn factory() -> ComponentFactory {
 mod tests {
     use serde_json::json;
 
-    use super::{Tab, lays_out_items_again, parse_items, parse_tint, symbol_image, tab_image};
+    use super::{Tab, lays_out_items_again, parse_items, parse_tint, svg_image, symbol_image};
 
     /// The items are laid out again for every new size once the bar has a
     /// width: a bar left to its intrinsic height grows from the height it
@@ -525,12 +556,12 @@ mod tests {
 
     #[cfg(feature = "svg")]
     #[test]
-    fn svg_icons_fit_at_display_scale_and_take_precedence_as_templates() {
+    fn svg_icons_fit_at_display_scale_as_templates() {
         use objc2_core_foundation::CGSize;
         use objc2_ui_kit::UIImageRenderingMode;
 
         let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 24'><path d='M0 0h48v24H0z'/></svg>";
-        let image = tab_image(svg, "house", 3.0).unwrap();
+        let image = svg_image(svg, 3.0).unwrap();
         // SAFETY: these properties are read on the thread that made the image.
         unsafe {
             assert_eq!(image.size(), CGSize::new(24.0, 12.0));
@@ -540,16 +571,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_invalid_svg_uses_the_named_symbol() {
-        let absent = symbol_image("house").unwrap();
-        let invalid = tab_image("<svg", "house", 2.0).unwrap();
-        // SAFETY: these properties are read on the thread that fetched the images.
-        unsafe {
-            assert!(absent.isSymbolImage());
-            assert!(invalid.isSymbolImage());
-        }
+    fn symbols_are_named_and_invalid_svgs_draw_nothing() {
+        let symbol = symbol_image("house").unwrap();
+        // SAFETY: the property is read on the thread that fetched the image.
+        unsafe { assert!(symbol.isSymbolImage()) };
         assert!(symbol_image("").is_none());
-        assert!(tab_image("<svg", "", 2.0).is_none());
+        assert!(svg_image("<svg", 2.0).is_none());
     }
 
     /// The core's hex is the tint; anything else is none (the system's).

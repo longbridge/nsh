@@ -95,10 +95,12 @@ capability; `nsh/base`'s `Tabs` switches tabbed content across platforms. Its pr
 catalog of system-styled form controls. Existing system-managed presentations (navigation headers and alerts) keep
 their documented behavior. An embedding app can register a particular native control when its product requires one.
 
-The Rust `TabBarItem` spec declares optional `svg` markup for iOS and Android. Both platforms rasterize a changed
-tab list's SVGs in one background batch at the icon slot's physical pixel size. UIKit uses template images and
-Android tints the raster through its alpha channel. The bar uses the named SF Symbol or Android drawable when an
-SVG is absent or fails to draw.
+A `TabBarItem`'s icon is a `TabIcon`: a platform symbol by name or SVG markup. TS writes a symbol as a string and
+either kind as `<Icon … />`; `nsh-js`'s `Icon` only copies `symbol` / `svg` out of its props into the plain
+object `TabIcon` decodes, so it renders nothing. The platforms get `icon` (a symbol) or `svg`. Both rasterize the SVGs
+a changed tab list has not drawn yet in one background batch at the icon slot's physical pixel size, and reuse the
+ones it has (by markup, and display scale on iOS) at once, so a badge or title change does not blank them. UIKit uses
+template images and Android tints the raster through its alpha channel.
 
 For additions, classify the capability by role, keep shared state and event contracts coherent across targets,
 and verify input, accessibility, measurement and app styling on affected platforms. The public

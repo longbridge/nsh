@@ -7348,7 +7348,7 @@ fn a_base_otp_input_types_into_one_field_over_its_cells() {
 }
 
 const TAB_BAR: &str = r##"import { mount, signal } from "nsh";
-import { TabBar } from "nsh/mobile";
+import { Icon, TabBar } from "nsh/mobile";
 
 const selected = signal(0);
 
@@ -7357,7 +7357,8 @@ function App() {
     <TabBar
       items={[
         { title: "Records", icon: "list.bullet" },
-        { title: "Stats", icon: "chart.bar", svg: "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", badge: "3" },
+        { title: "Stats", icon: <Icon svg="<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>" />, badge: "3" },
+        { title: "Search", icon: <Icon symbol="magnifyingglass" /> },
         { title: "Brain", badge: "" },
       ]}
       selectedIndex={selected()}
@@ -7406,7 +7407,8 @@ fn the_tab_bar_is_the_systems_component_on_ios_and_android() {
             value("items"),
             Some(serde_json::json!([
                 { "title": "Records", "icon": "list.bullet" },
-                { "title": "Stats", "icon": "chart.bar", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
+                { "title": "Stats", "svg": "<svg viewBox='0 0 24 24'><path d='M4 4h16v16H4z'/></svg>", "badge": "3" },
+                { "title": "Search", "icon": "magnifyingglass" },
                 { "title": "Brain", "badge": "" },
             ])),
             "{os:?}"
@@ -7506,8 +7508,8 @@ fn the_tab_bar_renders_nothing_on_the_desktops_and_the_web() {
     let app = TAB_BAR
         .replace("mount, signal", "mount, signal, Text")
         .replace(
-            "import { TabBar }",
-            "import { Window } from \"nsh/desktop\";\nimport { TabBar, isAvailable }",
+            "import { Icon, TabBar }",
+            "import { Window } from \"nsh/desktop\";\nimport { Icon, TabBar, isAvailable }",
         )
         .replace(
             "mount(App);",
