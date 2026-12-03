@@ -291,6 +291,26 @@ one is never registered, so an app importing its exports fails to link in the br
 named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
 there.
 
+An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
+for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
+methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
+after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
+leaves a function whole when splitting it could change what it does in a way the build or the check below would
+not see (code under a `cfg` that names the registry among them); `registry()` always runs the function as written,
+and a hidden entry lists its parts. `Registry` knows nothing of parts. The describe program makes each set both ways,
+the parts in a process of its own, and keeps the parts only when the two register the same (what the description
+leaves out, such as setups and fakes, too): a check made on the machine that builds the app. The parts travel under a key of their own in the app's description, read through hidden
+functions of `description`, so `SetDescription` is unchanged and any other set keeps one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+`nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
+imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
+components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
+split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
+(a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
+spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
+(`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
+main module.
+
 ### Historical QuickJS package sizes
 
 The web ran QuickJS in WebAssembly until 2026-10; those measurements do not apply to the current runtimes.

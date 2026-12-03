@@ -214,6 +214,8 @@ nsh package --target web --shared-runtime --asset-url https://cdn.example.com/ns
 
 不加这个参数时，每个应用都有自己的运行时，只包含用到的部分，站点只有一个应用时更小。应用带有自己的 Rust 组件时使用自己的运行时，`--shared-runtime` 会对它报错。
 
+应用自己的 Rust UI 集合也按同样的方式逐个组件链接（[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）：首屏导入的组件在 `nsh.<digest>.wasm` 里，只有其他页面导入的组件随这些页面一起下载。集合的其余部分，在首屏导入了这个集合时放在 `nsh.<digest>.wasm` 里；只有之后加载的页面导入这个集合时，随这些页面一起下载。
+
 ### 部署
 
 把目录上传到任意静态托管：CDN 后面的对象存储、Cloudflare Pages、Netlify、GitHub Pages、nginx。遵循两条规则，加载就快，更新也可靠：

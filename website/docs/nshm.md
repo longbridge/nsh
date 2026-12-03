@@ -792,7 +792,7 @@ Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module(
 
 ### A Rust nshm
 
-A Rust nshm is an ordinary Cargo library with a `#[native_module("<specifier>")]` entry at its root, the same as an app's own crate: the specifier is what TSX imports, and the function registers what it exports ([Extending a Rust app with TSX](./rust.md#extending-a-rust-app-with-tsx)). A small one:
+A Rust nshm is an ordinary Cargo library with a `#[native_module("<specifier>")]` entry at its root, the same as an app's own crate: the specifier is what TSX imports, and the function registers what it exports ([Extending a Rust app with TSX](./rust.md#extending-a-rust-app-with-tsx)); a TSX app's web runtime links only the components it imports ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)). A small one:
 
 ```toml
 # Cargo.toml
