@@ -193,7 +193,9 @@ so the block keeps its columns past the end of short rows, which select what the
 or a platform's click count of 2) or a long press selects the word under the finger (a long press on blank space places
 the caret), and the range it made becomes the touch selection. While it is the selection (one selection, exactly that
 range) and the editor has the focus, a handle stands at each end: a hit area 32 points wide over the end's line and
-the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob. A handle claims its
+the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob
+(and, but on Android, a 2-point stem along the line, painted by a view with the knob's parts clipped to the stem, so
+the knob's color styles it and its size does not). A handle claims its
 touches on start and keeps them from the scroll views (as a resize handle does), so the text around it still scrolls
 with a finger; dragging moves that end (`drag_selection`: the other end stays, the end stops at the other one, and
 passing it swaps them), scrolling near the viewport's edges as the caret shows. Anything else that changes the
@@ -482,7 +484,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 | `unnecessaryText` / `deprecatedText` | The text of tagged diagnostics: `muted-foreground` / struck through |
 | `whitespace` | `·` per space, `→` per tab, `muted-foreground` at 60 %, while `showWhitespaces` |
 | `ruler` | A 1 point line of `border` at each of `rulers`' columns |
-| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room |
+| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room (at the stem's end where there is one) |
 | `completionMenu` | `popover` with `popover-foreground` text, a 1 point `border`, radius `radius - 2`, `shadow-md`; as wide as the widest label and detail (160 to 480 points), ten rows tall at most |
 | `completionItem` | A row's height, 8 points of padding, the kind, label and detail 6 points apart |
 | `selectedCompletionItem` | `accent` behind, `accent-foreground` text |

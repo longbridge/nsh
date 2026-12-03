@@ -752,7 +752,7 @@ let editor!: EditorRef;
 | `deprecatedText` | `deprecated` 诊断的文本 | 删除线 |
 | `whitespace` | 空格和制表符的标记（`showWhitespaces`） | `·` 和 `→`，`muted-foreground` 的 60 % |
 | `ruler` | `rulers` 的线 | 1 点宽的 `border` 线 |
-| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点 |
+| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点；在 iOS 上圆点连着一条沿该端所在行的 2pt 竖线，颜色与圆点相同 |
 | `selectionHandleStart`、`selectionHandleEnd` | 起点的圆点（在其行上方）和终点的圆点（在其行下方），在 `selectionHandle` 之后 | |
 | `completionMenu` | 补全列表的框 | `popover`、1pt 的 `border`、圆角、阴影 |
 | `completionItem` | 列表的每一项 | 一行的高度，8pt 的内边距 |

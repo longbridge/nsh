@@ -210,7 +210,10 @@ fn width(app: &Headless, title: &str) -> f32 {
         .layout(&format!("id:column-{title}"))
         .unwrap()
         .unwrap_or_else(|| panic!("{title} is laid out"))
-        .bounds.size.width.0
+        .bounds
+        .size
+        .width
+        .0
 }
 
 #[test]
