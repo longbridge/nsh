@@ -17,8 +17,8 @@
 //! whose content differs at its two ends (a card opening as its detail):
 //! its bounds move the same way, and the content crossfades: the new view
 //! fades in from the old one's corners to its own while the old one, when
-//! it is the view taken out, fades out (a layout animation's delete phase),
-//! as Compose's `sharedBounds` does.
+//! it is the view taken out, fades out (a layout animation's delete phase)
+//! moving onto the new bounds, as Compose's `sharedBounds` does.
 //!
 //! While it moves, the view draws above the views around it: it and each
 //! view it is in up to the window's root go on top of their siblings (as
@@ -66,6 +66,8 @@ struct Leaving {
     name: Arc<str>,
     /// Where it showed in the window.
     frame: Bounds<Points>,
+    /// Its frame in its parent.
+    local: Bounds<Points>,
     id: NodeId,
     /// Its style as mounted (corners for `sharedBounds`).
     style: Box<ViewStyle>,
@@ -168,11 +170,13 @@ impl<M: TextEngine> Core<M> {
                 continue;
             };
             if let Some(frame) = self.window_frame(k) {
-                let id = self.nodes[k as usize].id;
+                let node = &self.nodes[k as usize];
+                let (id, local) = (node.id, node.frame);
                 let style = self.mounted_view_style(k);
                 self.shared.leaving.push(Leaving {
                     name,
                     frame,
+                    local,
                     id,
                     style,
                 });
@@ -226,6 +230,7 @@ impl<M: TextEngine> Core<M> {
             let bounds = s.bounds;
             let Leaving {
                 frame: from,
+                local: old_local,
                 id: old,
                 style: old_style,
                 ..
@@ -268,7 +273,16 @@ impl<M: TextEngine> Core<M> {
                 MountItem::LayoutAnimation(LayoutAnimation::default()),
             ]);
             if bounds {
-                self.crossfade(key, id, old, &old_style, transition);
+                // Where the old view goes in its parent: onto the new one's
+                // bounds, as the new view moves from its own.
+                let old_target = Bounds {
+                    origin: point(
+                        old_local.origin.x + (origin.x + target.origin.x - from.origin.x),
+                        old_local.origin.y + (origin.y + target.origin.y - from.origin.y),
+                    ),
+                    size: target.size,
+                };
+                self.crossfade(key, id, old, old_target, &old_style, transition);
             }
             self.lift_shared(key, id, &transition);
         }
@@ -341,14 +355,17 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// `sharedBounds`: the new view `id` fades in from the old one's
-    /// corners to its own while the old one `old` fades out, both with
-    /// `transition`. The old one fades only when it is the view taken out
-    /// (it goes with its parent otherwise).
+    /// corners to its own while the old one `old` fades out moving to
+    /// `old_target` (the new view's bounds in its parent), both with
+    /// `transition`. The old one fades and moves only when it is the view
+    /// taken out (it goes with its parent otherwise); its content keeps
+    /// its layout, as its frame alone moves.
     fn crossfade(
         &mut self,
         key: Key,
         id: NodeId,
         old: NodeId,
+        old_target: Bounds<Points>,
         old_style: &ViewStyle,
         transition: LayoutTransition,
     ) {
@@ -382,7 +399,9 @@ impl<M: TextEngine> Core<M> {
                 _ => None,
             })
             .unwrap_or_default();
+        // It moves onto the new bounds (an update) as it fades (a delete).
         let fade = LayoutAnimation {
+            update: Some(transition),
             delete: Some(LayoutTransition {
                 property: LayoutProperty::Opacity,
                 ..transition
@@ -391,7 +410,16 @@ impl<M: TextEngine> Core<M> {
         };
         self.mount
             .insert(at + 1, MountItem::LayoutAnimation(before));
-        self.mount.insert(at, MountItem::LayoutAnimation(fade));
+        self.mount.splice(
+            at..at,
+            [
+                MountItem::LayoutAnimation(fade),
+                MountItem::Frame {
+                    id: old,
+                    frame: old_target,
+                },
+            ],
+        );
     }
 
     /// The view a page `screen` zooms from (`ios={{ zoomTransition }}`):

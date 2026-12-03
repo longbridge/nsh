@@ -63520,7 +63520,8 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         t.duration,
         super::shared::DEFAULT_SHARED_TRANSITION.duration_ms
     );
-    // The old one fades out: its removal runs a delete phase.
+    // The old one fades out: its removal runs a delete phase, and it moves
+    // onto the new bounds first: (50, 30), 40×40, in its parent at (0, 0).
     let at = batch
         .items
         .iter()
@@ -63528,7 +63529,12 @@ fn shared_bounds_crossfade_and_take_their_pairs_corners() {
         .expect("the old view is removed");
     assert!(matches!(
         batch.items[at - 1],
+        MountItem::Frame { id: 8, frame } if frame == rect(50.0, 30.0, 40.0, 40.0)
+    ));
+    assert!(matches!(
+        batch.items[at - 2],
         MountItem::LayoutAnimation(crate::LayoutAnimation {
+            update: Some(_),
             delete: Some(_),
             ..
         })
