@@ -104,7 +104,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // step would end.
         let mut looping = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(&view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -245,7 +245,7 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// One display frame (`now` in ms) of `view`'s animations: what it has
 /// left, its next end in seconds.
-fn tick(view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
@@ -275,6 +275,9 @@ fn tick(view: &NshView, now: f64) -> Next {
         return Next::Done;
     }
     view.moved();
+    if step.resized {
+        crate::shader::resized(surface, view);
+    }
     if step.restyled {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
