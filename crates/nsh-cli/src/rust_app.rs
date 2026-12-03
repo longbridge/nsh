@@ -2428,7 +2428,15 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         None => VERSION.to_owned(),
     };
     let this = semver::Version::parse(&this).context("nsh's own version")?;
-    for c in crates {
+    // nsh's own nshm resolves at the version of the nsh that builds it
+    // (`nshm::resolve`). Installed from nsh's repository it is only its
+    // crate and the workspace's manifest, which Cargo cannot load alone:
+    // the `nsh-core` its `nsh-core.workspace` points at is not there
+    // (longbridge/nsh#4142). Such a copy is not read.
+    for c in crates
+        .iter()
+        .filter(|c| !c.is_nsh() && !is_own_nshm_copy(c))
+    {
         let package = package_metadata(&c.dir)?;
         let other = package["dependencies"]
             .as_array()
@@ -2453,6 +2461,17 @@ fn retargeted(crates: &[AppCrate], nsh: &Nsh) -> anyhow::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `c` is one of nsh's own nshm ([`OWN_NSHM`]) installed from
+/// nsh's repository: its crate beside no `nsh-core` of the same workspace.
+fn is_own_nshm_copy(c: &AppCrate) -> bool {
+    OWN_NSHM.contains(&c.package.as_str())
+        && !c
+            .dir
+            .with_file_name("nsh-core")
+            .join("Cargo.toml")
+            .is_file()
 }
 
 /// The value of a dependency of a retargeted manifest: `{ … }`, with what
@@ -7073,6 +7092,33 @@ mod tests {
             )),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// nsh's own nshm installed from nsh's repository (`nsh-extra` from a
+    /// nightly) is only its crate and the workspace's manifest: Cargo
+    /// cannot read it alone, and it is never retargeted (longbridge/nsh#4142).
+    #[test]
+    fn nshs_own_nshm_copy_is_not_read_for_retargeting() {
+        let dir =
+            std::env::temp_dir().join(format!("nsh-rust-own-nshm-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let krate = dir.join("crates/nsh-extra");
+        std::fs::create_dir_all(krate.join("src")).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.8.0\"\n\n[workspace.dependencies]\nnsh-core = { version = \"0.8.0\", path = \"crates/nsh-core\" }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            krate.join("Cargo.toml"),
+            "[package]\nname = \"nsh-extra\"\nversion.workspace = true\nedition = \"2021\"\n\n[dependencies]\nnsh-core.workspace = true\n",
+        )
+        .unwrap();
+        std::fs::write(krate.join("src/lib.rs"), "").unwrap();
+        let extra = AppCrate::new("nsh-extra".into(), krate.clone());
+        assert!(super::package_metadata(&krate).is_err());
+        assert!(!super::retargeted(&[extra], &Nsh::Registry).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
