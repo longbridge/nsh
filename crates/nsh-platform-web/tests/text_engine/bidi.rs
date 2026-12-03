@@ -4,8 +4,8 @@
 use std::ops::Range;
 
 use nsh_core::{
-    AttributedText, EllipsizeMode, Points, ResolvedTextStyle, Size, TextEngine, TextLayout,
-    geometry::point,
+    Affinity, AttributedText, EllipsizeMode, Points, ResolvedTextStyle, Size, TextEngine,
+    TextLayout, TextPosition, geometry::point,
 };
 
 use crate::text::{WebLayout, WebTextEngine};
@@ -64,7 +64,12 @@ fn runs(layout: &TextLayout) -> Vec<(f32, Range<u32>)> {
 
 fn assert_hits_own_run(engine: &WebTextEngine, layout: &TextLayout) {
     for (text, x, y, width, range) in drawn_runs(layout) {
-        if text.contains('…') {
+        // The measurement stub gives bidi controls a width; the DOM does not.
+        if text.contains('…')
+            || text.chars().any(|c| {
+                matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+            })
+        {
             continue;
         }
         let at = x + width / 2.0;
@@ -159,6 +164,50 @@ fn run_at(runs: &[(String, f32, f32, f32, Range<u32>)], text: &str) -> (f32, f32
     (*x, *y)
 }
 
+fn assert_rtl_run_edges(parts: &[&str], text: &str, max_width: f32) {
+    let (engine, layout) = layout_at(parts, false, Some(max_width));
+    let (_, x, y, width, range) = drawn_runs(&layout)
+        .into_iter()
+        .find(|run| run.0.contains(text))
+        .unwrap_or_else(|| panic!("no run holds {text:?}"));
+
+    let left = engine.hit_test(&layout, point(Points(x + 0.01), Points(y + 1.0)));
+    assert_eq!(left.offset, range.end, "left edge of {text:?}");
+
+    let start = engine
+        .caret_rect(
+            &layout,
+            TextPosition::new(range.start, Affinity::Downstream),
+        )
+        .unwrap();
+    let end = engine
+        .caret_rect(&layout, TextPosition::new(range.end, Affinity::Upstream))
+        .unwrap();
+    assert!(
+        (start.origin.x.0 - (x + width)).abs() < 0.01,
+        "start caret of {text:?}: {} != {}",
+        start.origin.x.0,
+        x + width
+    );
+    assert!(
+        (end.origin.x.0 - x).abs() < 0.01,
+        "end caret of {text:?}: {} != {x}",
+        end.origin.x.0
+    );
+
+    let mut selected = Vec::new();
+    engine.range_rects(&layout, range, &mut selected);
+    assert_eq!(selected.len(), 1);
+    assert!((selected[0].origin.x.0 - x).abs() < 0.01);
+    assert!((selected[0].size.width.0 - width).abs() < 0.01);
+}
+
+#[test]
+fn odd_level_runs_hit_from_their_right_edge() {
+    assert_rtl_run_edges(&["\u{202E}abc ", "def ", "gh\u{202C}"], "def", 75.0);
+    assert_rtl_run_edges(&["\u{2067}abc ", "2026", " אב\u{2069}"], "אב", 85.0);
+}
+
 #[test]
 fn an_override_spanning_a_wrap_keeps_its_direction_on_the_next_line() {
     let (engine, layout) = layout_at(&["\u{202E}abc ", "def ", "gh\u{202C}"], false, Some(75.0));
@@ -168,6 +217,18 @@ fn an_override_spanning_a_wrap_keeps_its_direction_on_the_next_line() {
     let gh = run_at(&runs, "gh");
     assert!(gh.0 < def.0, "{runs:?}");
     assert_hits_own_run(&engine, &layout);
+}
+
+#[test]
+fn an_override_run_is_shaped_right_to_left_by_the_dom() {
+    let (_, layout) = layout(&["\u{202E}abc def\u{202C}"], false);
+    let layout = layout.downcast::<WebLayout>().unwrap();
+    let run = layout
+        .runs
+        .iter()
+        .find(|run| run.text == "abc def")
+        .expect("the override's Latin run");
+    assert!(run.rtl);
 }
 
 #[test]

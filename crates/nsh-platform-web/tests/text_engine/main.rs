@@ -45,13 +45,21 @@ mod ffi {
         font: &str,
         _: &str,
         _: f32,
-        _: &str,
+        text: &str,
+        rtl: bool,
         ranges: &[[u32; 2]],
         out: &mut [[f32; 2]],
     ) {
         let width = 8.0 + (font.len() % 3) as f32;
+        let full = text.chars().count() as f32 * width;
         for (r, o) in ranges.iter().zip(out) {
-            *o = [r[0] as f32 * width, r[1] as f32 * width];
+            let left = r[0] as f32 * width;
+            let right = r[1] as f32 * width;
+            *o = if rtl {
+                [full - right, full - left]
+            } else {
+                [left, right]
+            };
         }
     }
 }

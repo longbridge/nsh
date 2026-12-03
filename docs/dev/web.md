@@ -655,8 +655,11 @@ chunk's fonts before importing it.
 
 Text (`src/text.rs`) is broken into lines in logical order here, with widths and font metrics from the browser
 (through imports, cached). The paragraph's Unicode bidi (UAX #9) levels are resolved once and each line's pieces
-then take their visual positions, so an override or isolate keeps its direction across a wrap; runs and hit parts
-remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs' visual positions. Runs are drawn at those positions so the baseline lands where layout put it. Widths are measured on a
+then take their visual positions, so an override or isolate keeps its direction across a wrap. An odd-level DOM run
+has `direction: rtl` and `unicode-bidi: bidi-override`, making even strong LTR characters follow its resolved
+direction; its cluster boxes, hit offsets, carets and selection rectangles measure from the run's right edge. Runs
+and hit parts remain in logical order for the DOM, copying and caret offsets, and hit testing reads the runs' visual
+positions. Runs are drawn at those positions so the baseline lands where layout put it. Widths are measured on a
 hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas `measureText` measures
 some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical sizes). Figures (digits and
 the signs numbers are written with) are measured by their characters and pairs, so a live value does not lay the

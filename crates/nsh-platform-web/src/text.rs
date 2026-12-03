@@ -9,8 +9,9 @@
 //! starts a line, opening punctuation never ends one: [`wrap`]); a word
 //! longer than the line breaks between characters. That is a subset of
 //! UAX #14, enough for app text. After line breaking, each line's pieces
-//! take their UAX #9 visual positions; the runs and caret offsets stay in
-//! logical order.
+//! take their UAX #9 visual positions. Odd-level DOM runs shape right to left
+//! with a bidi override, and their hit and caret stops measure from the right;
+//! the runs and caret offsets stay in logical order.
 
 use std::{
     cell::RefCell,
@@ -153,9 +154,15 @@ impl WebTextEngine {
                     };
                     // An attachment: one unit, its box.
                     let Some(t) = &part.text else {
-                        hit::push_stops(&mut stops, part.x, part.width, part.start, None, |_| {
-                            (0.0, 0.0)
-                        });
+                        hit::push_stops(
+                            &mut stops,
+                            part.x,
+                            part.width,
+                            part.start,
+                            false,
+                            None,
+                            |_| (0.0, 0.0),
+                        );
                         continue;
                     };
                     // The piece's characters, its drawn run and what the
@@ -194,6 +201,7 @@ impl WebTextEngine {
                         run.numeric.as_deref().unwrap_or(""),
                         run.style.letter_spacing.0,
                         &drawn.text,
+                        drawn.rtl,
                         &ranges,
                         &mut boxes,
                     );
@@ -203,6 +211,7 @@ impl WebTextEngine {
                         drawn.x,
                         part.width,
                         part.start,
+                        drawn.rtl,
                         Some(text),
                         |_| {
                             boxes
@@ -295,6 +304,8 @@ pub(crate) struct Prepared {
 #[derive(Debug, Clone)]
 pub(crate) struct Run {
     pub(crate) x: f32,
+    /// Its resolved bidi level is odd: the DOM shapes it right to left.
+    pub(crate) rtl: bool,
     /// Top of the glyph box (ascent above the baseline).
     pub(crate) y: f32,
     pub(crate) text: String,
@@ -1613,6 +1624,7 @@ impl TextEngine for WebTextEngine {
                             line_height: ((line.height - natural).abs() > 0.01)
                                 .then_some(line.height),
                             x,
+                            rtl: positioned.level.is_rtl(),
                             y: baseline - s.ascent,
                             text: text.to_string(),
                             style,
