@@ -962,7 +962,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
 }
 
 /// A CGImage of premultiplied sRGB RGBA pixels.
-fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
+pub(crate) fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
         CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
