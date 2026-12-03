@@ -1353,6 +1353,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .str(&object_position(options.position))
                 // `svg()`'s text color, for its `currentColor`.
                 .opt_str(options.current_color.map(css_color).as_deref())
+                .bool(options.retain_previous)
                 .end();
         }
         MountItem::ScrollConfig {
@@ -2304,5 +2305,29 @@ mod tests {
             .find(|it| it[0] == "s")
             .unwrap();
         assert!(s_op[5].is_null());
+    }
+
+    #[test]
+    fn image_encodes_retain_previous_flag() {
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::Image {
+                id: 3,
+                source: Some(nsh_core::ImageSource {
+                    uri: "https://cdn.test/a.png".into(),
+                    ..Default::default()
+                }),
+                resize_mode: ResizeMode::Cover,
+                options: nsh_core::ImageOptions {
+                    retain_previous: true,
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(
+            out.finish(),
+            r#"[["img",3,"https://cdn.test/a.png","cover",null,0,0,"",null,true]]"#
+        );
     }
 }

@@ -784,6 +784,11 @@ pub struct ImageOptions {
     /// `fadeDuration` in milliseconds; the platform's default when `None`
     /// (React Native: 300 on Android, none on iOS).
     pub fade_ms: Option<f32>,
+    /// `retainPrevious`: retain decoded pixels while replacing a non-empty
+    /// source (clearing `src` or a load error clears the retained frame).
+    /// Retains decoded pixels only, not layout size: give the image explicit
+    /// dimensions when replacing an intrinsically sized image with a remote URL.
+    pub retain_previous: bool,
     /// `objectPosition`: where the image sits in its box once the resize
     /// mode has sized it ([`crate::ResizeMode::fit`]).
     pub position: crate::style::ObjectPosition,
