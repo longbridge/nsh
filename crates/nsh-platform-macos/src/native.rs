@@ -1927,7 +1927,6 @@ struct WebIvars {
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
     /// A navigation whose page may not have painted yet is under way.
-    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     loading: Rc<Cell<bool>>,
 }
 
@@ -2416,6 +2415,8 @@ struct WebHost {
     /// after it takes one ([`Self::adopt`]).
     surface: u64,
     /// A navigation whose page may not have painted yet is under way.
+    /// Only `busy` reads it, which only `dev` builds.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
     loading: Rc<Cell<bool>>,
 }
 
