@@ -300,7 +300,8 @@ impl Editor {
         match self {
             Editor::Line { field, .. } => field.currentEditor().is_some(),
             Editor::Area { view, .. } => view.window().is_some_and(|w| {
-                w.firstResponder()
+                crate::popup::focus_window(&w)
+                    .firstResponder()
                     .is_some_and(|r| std::ptr::eq(&*r, &***view as &NSResponder))
             }),
         }
@@ -317,7 +318,7 @@ impl Editor {
         if self.focused() {
             return;
         }
-        window.makeFirstResponder(Some(&responder));
+        crate::popup::make_first_responder(&window, Some(&responder));
         if !keep_selection
             && let Editor::Line { field, .. } = self
             && let Some(editor) = field.currentEditor()
@@ -600,7 +601,7 @@ impl Ctx {
         if matches!(editor, Editor::Line { .. })
             && !editing
                 .window()
-                .and_then(|w| w.firstResponder())
+                .and_then(|w| crate::popup::focus_window(&w).firstResponder())
                 .is_some_and(|r| std::ptr::eq(&*r, &*editing as &NSResponder))
         {
             return;
@@ -793,9 +794,7 @@ impl Ctx {
         };
         if !view.can_target()
             || input.pad.isHidden()
-            || !view
-                .ns()
-                .isDescendantOf(&crate::navigation::focus_scope(&surface))
+            || !view.is_within(&crate::navigation::focus_scope(&surface))
         {
             return false;
         }
@@ -906,7 +905,7 @@ impl Ctx {
         match self.surface.upgrade() {
             Some(surface) => to_root(&window, &surface),
             None => {
-                window.makeFirstResponder(None);
+                crate::popup::make_first_responder(&window, None);
             }
         }
     }
@@ -1089,7 +1088,7 @@ pub(crate) fn tab(surface: &Surface, from: &NSView, backward: bool) -> bool {
             })
             && !from.isDescendantOf(&next)
         {
-            return window.makeFirstResponder(Some(&next));
+            return crate::popup::make_first_responder(&window, Some(&next));
         }
         at = next;
     }
@@ -1845,7 +1844,9 @@ fn with_focused<R>(
     window: &objc2_app_kit::NSWindow,
     f: impl FnOnce(&NSTextView, Ctx) -> R,
 ) -> Result<R, String> {
-    let responder = window.firstResponder().ok_or("no input has the focus")?;
+    let responder = crate::popup::focus_window(window)
+        .firstResponder()
+        .ok_or("no input has the focus")?;
     let object: &AnyObject = &responder;
     let (text_view, cx): (&NSTextView, Option<Ctx>) =
         if let Some(area) = object.downcast_ref::<TextArea>() {
@@ -2399,7 +2400,7 @@ fn undo_replayed() {
         return;
     };
     for window in NSApplication::sharedApplication(mtm).windows() {
-        let Some(responder) = window.firstResponder() else {
+        let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
             continue;
         };
         let cx = if let Some(editor) = responder.downcast_ref::<FieldEditor>() {
@@ -2608,11 +2609,14 @@ impl InputPad {
         // A press the editor can't take where it fell still focuses it: a
         // click in the input must never leave it without the focus.
         let focus = || {
-            if !window.firstResponder().is_some_and(|r| {
-                r.downcast_ref::<NSView>()
-                    .is_some_and(|r| r.isDescendantOf(&editor))
-            }) {
-                window.makeFirstResponder(Some(&editor));
+            if !crate::popup::focus_window(&window)
+                .firstResponder()
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSView>()
+                        .is_some_and(|r| r.isDescendantOf(&editor))
+                })
+            {
+                crate::popup::make_first_responder(&window, Some(&editor));
             }
         };
         let p = self.convertPoint_fromView(event.locationInWindow(), None);
@@ -2633,7 +2637,9 @@ impl InputPad {
         // The window gives the focus to what a press hits before it sends
         // the press, and a field only edits a press once it has the focus
         // (its field editor then takes the press, so hit again).
-        if target.acceptsFirstResponder() && !window.makeFirstResponder(Some(&target)) {
+        if target.acceptsFirstResponder()
+            && !crate::popup::make_first_responder(&window, Some(&target))
+        {
             return;
         }
         let Some(target) = self.hitTest(at).filter(|t| &**t != me) else {
@@ -4649,8 +4655,8 @@ fn commit_marked(view: &NSTextView) {
 /// The window takes it first: the root refuses it while a field edits
 /// during a click (`input::down` decides where a click leaves it).
 fn to_root(window: &objc2_app_kit::NSWindow, surface: &Surface) {
-    window.makeFirstResponder(None);
-    window.makeFirstResponder(Some(crate::input::root_in(surface, window).ns()));
+    crate::popup::make_first_responder(window, None);
+    crate::popup::make_first_responder(window, Some(crate::input::root_in(surface, window).ns()));
 }
 
 /// Whether one of the surface's inputs has the keyboard focus in the window
@@ -4663,12 +4669,15 @@ pub(crate) fn editing(surface: &Surface) -> bool {
 /// Whether an input under `root` has its window's keyboard focus.
 pub(crate) fn editing_in(root: &NshView) -> bool {
     let root = root.ns();
-    let Some(responder) = root.window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = root
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     responder
         .downcast_ref::<NSTextView>()
-        .is_some_and(|text| text.isDescendantOf(root))
+        .is_some_and(|text| crate::view::is_descendant(text, root))
 }
 
 /// Clips a replacement to the characters left by the selected range.

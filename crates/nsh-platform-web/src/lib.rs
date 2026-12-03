@@ -32,6 +32,7 @@
 mod browser;
 
 mod animation;
+mod app_sets;
 mod canvas;
 mod encode;
 mod event;
@@ -99,9 +100,10 @@ thread_local! {
     static KEYMAP: RefCell<Option<std::sync::Arc<Keymap>>> = const { RefCell::new(None) };
     /// The UI sets apps import ([`set_ui_sets`]; by default `nsh/base`).
     static UI_SETS: RefCell<Option<Vec<nsh_core::element::Registry>>> = const { RefCell::new(None) };
-    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`]),
-    /// served after `nsh/base`'s parts.
-    static APP_SETS: RefCell<Vec<nsh_core::element::Registry>> = const { RefCell::new(Vec::new()) };
+    /// The app's own UI sets their gates added ([`add_ui_set`], [`ui_set!`],
+    /// [`add_ui_set_part`], [`ui_set_part!`]), served after `nsh/base`'s
+    /// parts.
+    static APP_SETS: RefCell<app_sets::AppSets> = const { RefCell::new(app_sets::AppSets::new()) };
     /// What makes the Rust app's root ([`set_root`]), for [`nsh_start_rust`].
     static ROOT: RefCell<Option<Box<dyn Fn() -> nsh_core::element::Root>>> = const { RefCell::new(None) };
     /// What the last [`nsh_compile`] made: the module or the error.
@@ -123,11 +125,28 @@ pub fn set_ui_sets(sets: Vec<Registry>) {
 /// after `nsh/base`'s parts ([`ui_set!`]'s gate calls it). A set added
 /// again replaces nothing: the first stays.
 pub fn add_ui_set(set: Registry) {
+    APP_SETS.with(|s| s.borrow_mut().add(set));
+}
+
+/// Adds part `part` of the app's UI set imported as `specifier` (one
+/// registered in parts, `#[native_module]`), the set's
+/// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
+/// calls it): `register` registers it into the set of that specifier.
+/// Before the app starts, parts register in `index`
+/// order, whichever order their gates run in; a part added after joins the
+/// running set last, whatever its `index`. A part added again adds
+/// nothing.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
+pub fn add_ui_set_part(
+    specifier: &'static str,
+    part: &'static str,
+    index: u32,
+    register: fn(&mut Registry),
+) {
     APP_SETS.with(|s| {
-        let mut sets = s.borrow_mut();
-        if !sets.iter().any(|t| t.specifier() == set.specifier()) {
-            sets.push(set);
-        }
+        s.borrow_mut().add_part(specifier, part, index, register);
     });
 }
 
@@ -145,7 +164,7 @@ fn ui_sets() -> Vec<Registry> {
             let mut sets = Vec::new();
             #[cfg(not(feature = "rust-parts"))]
             let mut sets = vec![base_set()];
-            APP_SETS.with(|a| sets.extend(a.borrow().iter().cloned()));
+            APP_SETS.with(|a| sets.extend(a.borrow_mut().sets()));
             sets
         })
 }
@@ -343,6 +362,30 @@ macro_rules! ui_set {
         #[unsafe(no_mangle)]
         pub extern "C" fn $export() {
             $crate::add_ui_set($set);
+        }
+    };
+}
+
+/// Exports `$export`, the gate of part `$part` of the app's UI set
+/// imported as `$specifier` (`#[native_module]`), the set's
+/// `$index`th: `$register` is the part's function, named on its own so
+/// that the runtime links, and `nsh package` splits off, only its part's
+/// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of
+/// one set make up one set ([`add_ui_set_part`]): before the app starts,
+/// parts register in `$index` order; a part added after joins the running
+/// set last, whatever its `$index`. `nsh` names it
+/// `nsh_ui_set_<specifier>__<part>`.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! ui_set_part {
+    ($export:ident, $specifier:literal, $part:literal, $index:literal, $register:path) => {
+        /// Adds this part of one of the app's UI sets to the apps started
+        /// from now on.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $export() {
+            $crate::add_ui_set_part($specifier, $part, $index, $register);
         }
     };
 }
@@ -2365,8 +2408,8 @@ mod typed_key_tests {
     #[test]
     fn a_printable_key_goes_to_the_bindings_of_typed_characters() {
         let any = Keystroke::parse_with("a", false).unwrap();
-        let table = Keymap::new(vec![])
-            .with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
+        let table =
+            Keymap::new(vec![]).with_typed(vec![KeyBinding::new(9, any, When::NotEditing, false)]);
         // Shift's capital and another layout's letters, in their case.
         assert_eq!(typed_match(&table, "A", 4, 0, false, false), 9.0);
         assert_eq!(typed_match(&table, "é", 0, 0, false, false), 9.0);

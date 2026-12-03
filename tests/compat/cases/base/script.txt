@@ -768,6 +768,10 @@ expect Links off: a i
 expect From HTML: Hi there
 expect Text style: textStyle red
 expect Unknown tag: <US tech> up
+# HTML block alignment read into `align`; a document's aligned blocks show.
+expect Aligned: paragraph center, heading right, paragraph center, paragraph none
+expect Centered heading
+expect Right paragraph
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code

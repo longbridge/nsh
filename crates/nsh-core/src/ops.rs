@@ -2709,6 +2709,12 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
+    /// Internal (components): a press outside leaves it open (`nsh-base`'s
+    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
+    /// outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::StaysOpen(false))]
+    StaysOpen(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the

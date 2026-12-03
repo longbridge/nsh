@@ -340,6 +340,13 @@ pub mod __private {
         unreachable!("never compiles")
     }
 
+    /// Stands in for the entry `#[native_module]` makes that lists the
+    /// parts of the set of an app's crate (`app::__nsh_native_module_split`)
+    /// when the crate has none: the set is not split.
+    pub fn native_module_unsplit() -> Option<super::description::Split> {
+        None
+    }
+
     /// Stands in for the entry `#[native_components(…)]` makes for a
     /// platform (`app::__nsh_native_components_windows`) when the app's
     /// crate has none: a glob import of the crate in a block shadows it.

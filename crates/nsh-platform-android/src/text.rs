@@ -183,6 +183,7 @@ fn prepare_options(
     };
     let density = engine.density.get();
     let shadow = text.shadow;
+    let strut = text.paragraph_strut_or_first();
     // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
     // 2 text bottom, 3 middle) and how far below its top its own
     // baseline is (the first baseline of the text in it; negative: it has none):
@@ -217,6 +218,10 @@ fn prepare_options(
         }
         let attachment_array = env.new_float_array(attachments.len() as i32)?;
         env.set_float_array_region(&attachment_array, 0, &attachments)?;
+        let strut_family = match strut.font_family {
+            Some(f) => env.new_string(&*f.name())?,
+            None => JObject::null().into(),
+        };
         let args = [
             JValue::Object(&string).as_jni(),
             JValue::Object(&int_array).as_jni(),
@@ -234,6 +239,13 @@ fn prepare_options(
             JValue::Float(shadow.map_or(0.0, |s| s.offset_y.0)).as_jni(),
             JValue::Float(shadow.map_or(0.0, |s| s.radius.0)).as_jni(),
             JValue::Object(&attachment_array).as_jni(),
+            // The paragraph's strut: a line of runs no larger than it takes
+            // its line box (`TextLayouts.Strut`).
+            JValue::Object(&strut_family).as_jni(),
+            JValue::Int(strut.font_weight as i32).as_jni(),
+            JValue::Bool(strut.italic.into()).as_jni(),
+            JValue::Float(strut.font_size.0).as_jni(),
+            JValue::Float(strut.line_height.0).as_jni(),
         ];
         // SAFETY: the method id and argument types match the signature
         // checked in `java::init`.

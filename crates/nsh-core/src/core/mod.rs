@@ -946,6 +946,9 @@ impl Node {
         if self.overlay_watched != 0 {
             events.set(EventKind::Touch, true);
         }
+        if self.overlay_watched & overlay::watch::HOST != 0 {
+            events.set(EventKind::PressOutside, true);
+        }
         if self.states & crate::tailwind::state::DISABLED != 0 {
             for e in DISABLED_OFF {
                 events.set(e, false);
@@ -1029,6 +1032,11 @@ impl Node {
             .as_ref()
             .and_then(|root| root.overlay.as_ref())
             .and_then(|overlay| overlay.native_anchor);
+        props.beyond_root = self
+            .root
+            .as_ref()
+            .and_then(|root| root.overlay.as_ref())
+            .is_some_and(|overlay| overlay.beyond_root);
         props.tab_after = self
             .root
             .as_ref()
@@ -1268,15 +1276,16 @@ impl<P> TextContext<P> {
             return None;
         }
         let laid = self.laid_out.as_mut().filter(|l| l.content == content)?;
-        let text = if laid.text.spans == self.text.spans {
-            self.text.clone()
-        } else {
-            // A fitted text draws its scaled spans: the new metadata goes
-            // on them.
-            let mut text = (*laid.text).clone();
-            text.set_metadata(&self.text);
-            Arc::new(text)
-        };
+        let text =
+            if laid.text.spans == self.text.spans && laid.text.max_lines == self.text.max_lines {
+                self.text.clone()
+            } else {
+                // A fitted text draws its scaled spans: the new metadata goes
+                // on them.
+                let mut text = (*laid.text).clone();
+                text.set_metadata(&self.text);
+                Arc::new(text)
+            };
         laid.text = text.clone();
         self.metadata_changed = false;
         Some((text, laid.layout.clone()))
@@ -1531,10 +1540,12 @@ pub struct Core<M: TextEngine> {
     /// The surface's safe-area insets (stacks at the top extend their
     /// headers under the status bar).
     safe_area: EdgeInsets,
-    /// Where the root view's anchored overlays may go, in its coordinates,
-    /// when the platform shows them beyond the root view
-    /// ([`Core::set_overlay_area`]).
-    overlay_bounds: Option<crate::geometry::Bounds<Points>>,
+    /// Where root views' anchored overlays may go, in each root view's
+    /// coordinates, for the roots whose platform shows them beyond the root
+    /// view ([`Core::set_overlay_area`], [`Core::set_root_overlay_area`]),
+    /// or the room of those whose platform places them itself
+    /// ([`Core::set_root_overlay_room`]). A few at most: a linear search.
+    overlay_bounds: Vec<(NodeId, overlay::OverlayRoom)>,
     /// The distance overlays without a `margin` of their own keep from the
     /// edges of their room ([`Core::set_snap_to_window_margin`]).
     snap_to_window_margin: Points,
@@ -1938,7 +1949,7 @@ impl<M: TextEngine> Core<M> {
             accessories: Default::default(),
             header_heights: (Points(44.0), Points(96.0)),
             safe_area: EdgeInsets::default(),
-            overlay_bounds: None,
+            overlay_bounds: Vec::new(),
             snap_to_window_margin: crate::overlay::DEFAULT_SNAP_TO_WINDOW_MARGIN,
             list_binds: Vec::new(),
             kept_lists: Vec::new(),
@@ -2044,13 +2055,54 @@ impl<M: TextEngine> Core<M> {
     /// default) keeps them to the root view. Overlays without an anchor
     /// and those of modals are laid out as before.
     pub fn set_overlay_area(&mut self, area: Option<crate::geometry::Bounds<Points>>) {
-        if self.overlay_bounds == area {
-            return;
+        self.set_root_overlay_area(ROOT_ID, area);
+    }
+
+    /// Where root view `root`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond that root view, as
+    /// [`Core::set_overlay_area`] for the surface's root view: a desktop
+    /// that shows a window's overlays in popup windows of their own gives
+    /// the work area of the window's display. `root` is the surface's root
+    /// view or a modal's (a window of the app's own). `None` keeps them to
+    /// the root view.
+    #[doc(hidden)]
+    pub fn set_root_overlay_area(
+        &mut self,
+        root: NodeId,
+        area: Option<crate::geometry::Bounds<Points>>,
+    ) {
+        self.set_overlay_room(root, area.map(overlay::OverlayRoom::Area));
+    }
+
+    /// Root view `root`'s platform shows its anchored overlays beyond it
+    /// and places them itself, where only it knows the screen: a Wayland
+    /// compositor keeps a window's position to itself and places a popup
+    /// against a box in the window, flipping or sliding it to keep it on
+    /// screen. The core lays each out in `room` (the size of the display,
+    /// less the overlay's `margin`), places it on its side of its anchor as
+    /// if nothing were in the way and gives the platform that anchor and
+    /// side ([`crate::ViewProps::overlay_anchor`], with
+    /// [`crate::ViewProps::beyond_root`]); the platform tells where it went
+    /// ([`Core::set_overlay_placed`]). `None` keeps them to the root view.
+    #[doc(hidden)]
+    pub fn set_root_overlay_room(&mut self, root: NodeId, room: Option<Size<Points>>) {
+        self.set_overlay_room(root, room.map(overlay::OverlayRoom::PlacedByPlatform));
+    }
+
+    fn set_overlay_room(&mut self, root: NodeId, room: Option<overlay::OverlayRoom>) {
+        let at = self.overlay_bounds.iter().position(|(r, _)| *r == root);
+        match (at, room) {
+            (Some(i), Some(room)) if self.overlay_bounds[i].1 == room => return,
+            (Some(i), Some(room)) => self.overlay_bounds[i].1 = room,
+            (Some(i), None) => {
+                self.overlay_bounds.swap_remove(i);
+            }
+            (None, Some(room)) => self.overlay_bounds.push((root, room)),
+            (None, None) => return,
         }
-        self.overlay_bounds = area;
         // Their room changed: laid out and placed again. With none shown
         // the next one is placed in it as it shows.
-        if self.root_overlay_shown() {
+        if self.anchored_overlay_shown_in(root) {
             self.needs_layout = true;
         }
     }
@@ -3476,6 +3528,9 @@ impl<M: TextEngine> Core<M> {
                 closed_implicit |= record.implicit;
             }
             self.window_ids.retain(|_, (node, _)| *node != id);
+            // Its overlays' room goes with it: a node that takes its id
+            // later is no window the platform told of.
+            self.overlay_bounds.retain(|(root, _)| *root != id);
         }
         // The last window went: the quit mode decides whether that ends the
         // app. The app's own close path has run by now (its root is gone),
@@ -7280,6 +7335,15 @@ impl<M: TextEngine> Core<M> {
                 }
                 return Ok(());
             }
+            Prop::Overlay(crate::OverlayProp::StaysOpen(stays)) => {
+                if let Some(state) = self.overlay_mut(key)
+                    && state.stays_open != stays
+                {
+                    state.stays_open = stays;
+                    self.dirty_overlay_listeners();
+                }
+                return Ok(());
+            }
             Prop::Overlay(prop) => {
                 use crate::OverlayProp;
                 // A hint makes an overlay a tooltip's, which counts among no
@@ -7302,7 +7366,7 @@ impl<M: TextEngine> Core<M> {
                     OverlayProp::Hint(v) => c.hint = v,
                     OverlayProp::Open(v) => c.open = v,
                     OverlayProp::Cover(v) => c.cover = v,
-                    OverlayProp::Trigger(_) => unreachable!(),
+                    OverlayProp::Trigger(_) | OverlayProp::StaysOpen(_) => unreachable!(),
                 });
                 if matches!(prop, OverlayProp::Margin(_))
                     && let Some(state) = self.overlay_mut(key)
@@ -11181,6 +11245,54 @@ impl<M: TextEngine> Core<M> {
                 });
                 continue;
             }
+            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
+                // A box shorter than its lines (a fixed height, no or a
+                // larger `numberOfLines`): the lines that fit, the last one
+                // cut as the text says (an ellipsis by default, `text-clip`
+                // none), as CoreText does in a frame. Laid out on its own,
+                // as a fitted text.
+                if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                {
+                    continue;
+                }
+                let mut clamped = (*cx.text).clone();
+                clamped.max_lines = lines;
+                let text = Arc::new(clamped);
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                let text_layout =
+                    engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                cx.laid_out = Some(LaidText {
+                    content,
+                    layout: text_layout.clone(),
+                    text: text.clone(),
+                });
+                cx.metadata_changed = false;
+                if report_lines {
+                    self.events.push(crate::element::JsEvent::Event(
+                        id,
+                        EventKind::TextLayout,
+                        text_lines(engine, &text, &text_layout),
+                    ));
+                    keep_geometry(
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        id,
+                        &text_layout,
+                        &text,
+                        &cx.spacers,
+                    );
+                }
+                if !text.attachments.is_empty() {
+                    placements.push((key, text_layout.clone(), content));
+                }
+                self.mount.push(MountItem::Text {
+                    id,
+                    text,
+                    layout: text_layout,
+                    content,
+                });
+                continue;
+            }
             let text_layout = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
@@ -12741,6 +12853,52 @@ fn keep_geometry(
 }
 
 /// The lines of `layout` with their characters.
+/// How many lines of a wrapping text fit a box `height` tall when its
+/// lines are taller: `None` when they all fit, the text does not wrap, or
+/// its `numberOfLines` already keeps fewer. At least one line shows (cut).
+fn lines_in_box<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    cx: &mut TextContext<M::Prepared>,
+    width: Points,
+    height: Points,
+) -> Option<u32> {
+    // Half a point of slack: rounding of the box to device pixels.
+    const SLACK: f32 = 0.5;
+    if cx.text.no_wrap || cx.text.text.is_empty() {
+        return None;
+    }
+    let measured = measure_text(engine, cache, cx, Some(width.0));
+    if measured.height.0 <= height.0 + SLACK {
+        return None;
+    }
+    let prepared = cx
+        .prepared
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let lines = engine.lines(&layout);
+    let (fit, total) = match lines.as_slice() {
+        [] => return None,
+        // An engine reporting the block as one line (the estimating
+        // one): lines as tall as it says, one under the other.
+        [line] if line.height > Points::ZERO => (
+            ((height.0 + SLACK) / line.height.0).floor() as u32,
+            (measured.height.0 / line.height.0).round() as u32,
+        ),
+        [_] => return None,
+        lines => (
+            lines
+                .iter()
+                .take_while(|l| (l.y + l.height).0 <= height.0 + SLACK)
+                .count() as u32,
+            lines.len() as u32,
+        ),
+    };
+    let fit = fit.max(1);
+    let limit = cx.text.max_lines;
+    (fit < total && (limit == 0 || fit < limit)).then_some(fit)
+}
+
 fn text_lines<M: TextEngine>(
     engine: &M,
     text: &AttributedText,

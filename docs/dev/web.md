@@ -291,6 +291,26 @@ one is never registered, so an app importing its exports fails to link in the br
 named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
 there.
 
+An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
+for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
+methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
+after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
+leaves a function whole when splitting it could change what it does in a way the build or the check below would
+not see (code under a `cfg` that names the registry among them); `registry()` always runs the function as written,
+and a hidden entry lists its parts. `Registry` knows nothing of parts. The describe program makes each set both ways,
+the parts in a process of its own, and keeps the parts only when the two register the same (what the description
+leaves out, such as setups and fakes, too): a check made on the machine that builds the app. The parts travel under a key of their own in the app's description, read through hidden
+functions of `description`, so `SetDescription` is unchanged and any other set keeps one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+`nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
+imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
+components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
+split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
+(a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
+spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
+(`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
+main module.
+
 ### Historical QuickJS package sizes
 
 The web ran QuickJS in WebAssembly until 2026-10; those measurements do not apply to the current runtimes.
@@ -841,7 +861,9 @@ browsers' touches into what phones report:
   count stays; a plain Space counts once, and the log shows each transition's raw key, DOM code, modifiers and
   `defaultPrevented`.
 - **Focus**: the stops `ViewProps::focus_stop` decides are focusable (`tabindex=0`; `updateFocusable`): pressables
-  (role `button` unless they have one) unless `focusable={false}`, and `focusable={true}` views whether or not they take
+  (views that take presses, `onPress`; role `button` unless they have one, as a view with only `onLongPress` has
+  too) unless `focusable={false}`, but not a view that hears only its press going down or up or a long press, as on
+  the other platforms, and `focusable={true}` views whether or not they take
   presses (Return and Space press only pressables), but no `Input`'s view, pressable or `focusable` (nor is a pressable
   one a `button`): its field is its one stop, as on the desktops; never disabled or hidden ones (a focused one that
   stops being a stop is blurred), nor ones with no area (`seenByKeys`): the core lays out each view of a
@@ -875,7 +897,9 @@ browsers' touches into what phones report:
   it lays the dialog out at the size `nsh_root_size` reports): only the app's popup and backdrop show, which the
   runtime renders in it. `slide` moves the dialog up from below the root's bottom edge (a fade with reduced motion),
   `fade` fades it; `onOpen` follows the transition. A dialog the app removes leaves the same way, then reports
-  `onClose`. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
+  `onClose`. The focus leaves the views under a dialog as it comes in and goes back to what had it as it leaves, a
+  control in the dialog under it when one dialog opened another, unless a dialog still over it keeps that out of
+  reach. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
   it, when it is removed, without `onClose`, and comes back when it is inserted again (`hideHosted` /
   `showHosted`): the browser's graph deletes a removed component's views only once they are collected.
 - **Dialogs over the window** (`createPlayer`'s `dialogs: "viewport"`, `viewportDialogs`): dialogs, sheets and alerts cover
