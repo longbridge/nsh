@@ -42,7 +42,7 @@ use nsh_core::{
 use rustc_hash::FxHashMap;
 use windows::{
     Win32::{
-        Foundation::{D2DERR_RECREATE_TARGET, RECT},
+        Foundation::{D2DERR_RECREATE_TARGET, E_INVALIDARG, E_OUTOFMEMORY, HWND, RECT},
         Graphics::{
             Direct2D::{
                 Common::{
@@ -60,7 +60,12 @@ use windows::{
                 ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Dxgi::{
+                Common::DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ERROR_DEVICE_HUNG,
+                DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+                DXGI_ERROR_DRIVER_INTERNAL_ERROR, DXGI_ERROR_INVALID_CALL,
+                DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            },
         },
     },
     core::Interface,
@@ -1721,23 +1726,70 @@ impl Readback {
     }
 }
 
-/// Draws the surface's window: the whole tree, then presents it.
-///
-/// Returns true when the frame is deferred: the swap chain has no room for
-/// it yet (`SwapChain::ready`), the surface stays invalid and `WM_NSH_PAINT`
-/// comes when it has.
-pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
+/// Outcome of attempting to draw and present a window frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameResult {
+    /// Frame presented (or nothing needed drawing).
+    Done,
+    /// The swap chain has no frame latency token yet; `WM_NSH_PAINT` arrives
+    /// when a slot frees up.
+    Deferred,
+    /// Recoverable device-loss, transient DXGI/D2D error, or invalid partial
+    /// dirty-rect present; caller should retry with bounded backoff.
+    Retry,
+    /// Non-recoverable failure; stop retrying until new damage arrives.
+    Failed,
+}
+
+/// True when `err` indicates that the Direct3D/Direct2D device was reset or
+/// removed and must be torn down and recreated.
+pub(crate) fn is_device_lost(err: &windows::core::Error) -> bool {
+    matches!(
+        err.code(),
+        D2DERR_RECREATE_TARGET
+            | DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    )
+}
+
+/// True when `err` is a transient swap-chain or resource error worth retrying
+/// with bounded backoff without tearing down the graphics device.
+pub(crate) fn is_transient_recoverable(err: &windows::core::Error) -> bool {
+    matches!(
+        err.code(),
+        E_OUTOFMEMORY | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+    )
+}
+
+/// Draws what changed in `surface`, then presents it.
+pub(crate) fn frame(surface: &Rc<Surface>) -> FrameResult {
     // Shader views that came into sight render for the frames after it.
     crate::shader::reveal();
-    let Ok(gfx) = gfx::get() else { return false };
+    let gfx = match gfx::get() {
+        Ok(gfx) => gfx,
+        Err(err) => {
+            log::error!("cannot get the graphics device: {err}");
+            if is_device_lost(&err) {
+                gfx::lost();
+                return FrameResult::Retry;
+            }
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
+        }
+    };
     let hwnd = surface.hwnd();
     if hwnd.is_invalid() {
-        return false;
+        return FrameResult::Done;
     }
     let scale = surface.scale();
     let size = surface.pixel_size();
     if size.0 == 0 || size.1 == 0 {
-        return false;
+        return FrameResult::Done;
     }
     let mut swap = surface.swap.borrow_mut();
     if swap.as_ref().is_some_and(|s| s.stale()) {
@@ -1749,18 +1801,36 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create the swap chain: {err}");
-                return false;
+                drop(swap);
+                if is_device_lost(&err) {
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
+                return if is_transient_recoverable(&err) {
+                    FrameResult::Retry
+                } else {
+                    FrameResult::Failed
+                };
             }
         }
     }
     let Some(chain) = swap.as_mut() else {
-        return false;
+        return FrameResult::Done;
     };
     let resized = chain.size != (size.0.max(1), size.1.max(1));
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize the swap chain: {err}");
         *swap = None;
-        return false;
+        drop(swap);
+        if is_device_lost(&err) {
+            device_lost(surface, Some(hwnd));
+            return FrameResult::Retry;
+        }
+        return if is_transient_recoverable(&err) {
+            FrameResult::Retry
+        } else {
+            FrameResult::Failed
+        };
     }
     // A window that is resized draws now, once its frame in flight is shown:
     // a resize's frames presented faster than the display shows them would
@@ -1774,7 +1844,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         chain.ready()
     };
     if !ready {
-        return true;
+        return FrameResult::Deferred;
     }
     if (surface.target_scale.get() - scale).abs() > f32::EPSILON {
         chain.drop_target();
@@ -1784,7 +1854,17 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get the back buffer: {err}");
-            return false;
+            if is_device_lost(&err) {
+                *swap = None;
+                drop(swap);
+                device_lost(surface, Some(hwnd));
+                return FrameResult::Retry;
+            }
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
         }
     };
     // Only a window with web views or composed components has a composition:
@@ -1807,7 +1887,7 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
     // All of it outside the window (an animation scrolled away): the window
     // already shows this frame, and drawing it whole would cost every frame.
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
-        return false;
+        return FrameResult::Done;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
     // What the back buffer, two presents old, needs drawn again, with
@@ -1838,15 +1918,35 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
             {
                 log::warn!("present failed: {err}");
                 drop(swap);
-                device_lost(surface);
-                return false;
+                if is_device_lost(&err) {
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
+                surface.invalidate_damage();
+                return if is_transient_recoverable(&err) {
+                    FrameResult::Retry
+                } else {
+                    FrameResult::Failed
+                };
             }
             let shown = std::time::Instant::now();
+            let was_partial = changed.is_some();
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
+                if is_device_lost(&err) {
+                    *swap = None;
+                    drop(swap);
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
                 drop(swap);
-                device_lost(surface);
-                return false;
+                surface.invalidate_damage();
+                if (was_partial && matches!(err.code(), E_INVALIDARG | DXGI_ERROR_INVALID_CALL))
+                    || is_transient_recoverable(&err)
+                {
+                    return FrameResult::Retry;
+                }
+                return FrameResult::Failed;
             }
             if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
@@ -1861,19 +1961,26 @@ pub(crate) fn frame(surface: &Rc<Surface>) -> bool {
             if let Some(base) = surface.base.borrow().as_deref() {
                 base.backdrops_placed(&drawn.backdrops);
             }
+            FrameResult::Done
         }
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
+            *swap = None;
             drop(swap);
-            device_lost(surface);
+            device_lost(surface, Some(hwnd));
+            FrameResult::Retry
         }
         Err(err) => {
             log::error!("drawing failed: {err}");
             // The back buffer holds what is not known: drawn whole next.
             drop(swap);
-            surface.invalidate();
+            surface.invalidate_damage();
+            if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            }
         }
     }
-    false
 }
 
 /// The share of the window's `size` (pixels) a frame drew: 1 for a whole
@@ -2063,16 +2170,23 @@ fn with_backdrops(mut rects: Vec<RECT>, readers: &[RECT]) -> Vec<RECT> {
     }
 }
 
-fn device_lost(surface: &Rc<Surface>) {
+fn device_lost(surface: &Rc<Surface>, origin_hwnd: Option<HWND>) {
     // The pages and dialogs changing through a shader drew with the lost
     // device: they end at once.
     crate::navigation::device_lost(surface);
-    *surface.swap.borrow_mut() = None;
+    if let Ok(mut swap) = surface.swap.try_borrow_mut() {
+        *swap = None;
+    }
     if let Some(c) = surface.composition() {
         c.device_lost();
     }
     gfx::lost();
-    surface.invalidate();
+    if origin_hwnd == Some(surface.hwnd()) {
+        surface.invalidate_damage();
+    } else {
+        surface.invalidate_main();
+    }
+    crate::app_window::device_lost(surface, origin_hwnd);
 }
 
 /// What a pass drew besides pixels.
@@ -2115,10 +2229,7 @@ pub(crate) struct WindowFrame<'a> {
 /// Draws what changed in a window of the app's own, then presents it: its web
 /// views between the layers of its composition, its hosted items' own
 /// windows placed where their views were drawn.
-///
-/// Returns true when the frame is deferred, as the main window's
-/// ([`frame`]).
-pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> bool {
+pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> FrameResult {
     let WindowFrame {
         root,
         hwnd,
@@ -2132,9 +2243,23 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         composed,
         damage,
     } = frame;
-    let Ok(gfx) = gfx::get() else { return false };
+    let gfx = match gfx::get() {
+        Ok(gfx) => gfx,
+        Err(err) => {
+            log::error!("cannot get the graphics device: {err}");
+            if is_device_lost(&err) {
+                gfx::lost();
+                return FrameResult::Retry;
+            }
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
+        }
+    };
     if size.0 == 0 || size.1 == 0 {
-        return false;
+        return FrameResult::Done;
     }
     if swap.as_ref().is_some_and(|s| s.stale()) {
         *swap = None;
@@ -2144,12 +2269,20 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             Ok(s) => *swap = Some(s),
             Err(err) => {
                 log::error!("cannot create a window's swap chain: {err}");
-                return false;
+                if is_device_lost(&err) {
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
+                return if is_transient_recoverable(&err) {
+                    FrameResult::Retry
+                } else {
+                    FrameResult::Failed
+                };
             }
         }
     }
     let Some(chain) = swap.as_mut() else {
-        return false;
+        return FrameResult::Done;
     };
     let resized = chain.size != (size.0.max(1), size.1.max(1));
     // Wait for the previous frame before replacing its buffers. If the
@@ -2160,12 +2293,20 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         chain.ready()
     };
     if !ready {
-        return true;
+        return FrameResult::Deferred;
     }
     if let Err(err) = chain.resize(&gfx, size) {
         log::error!("cannot resize a window's swap chain: {err}");
         *swap = None;
-        return false;
+        if is_device_lost(&err) {
+            device_lost(surface, Some(hwnd));
+            return FrameResult::Retry;
+        }
+        return if is_transient_recoverable(&err) {
+            FrameResult::Retry
+        } else {
+            FrameResult::Failed
+        };
     }
     if (target_scale.replace(scale) - scale).abs() > f32::EPSILON {
         chain.drop_target();
@@ -2174,7 +2315,16 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         Ok(t) => t,
         Err(err) => {
             log::error!("cannot get a window's back buffer: {err}");
-            return false;
+            if is_device_lost(&err) {
+                *swap = None;
+                device_lost(surface, Some(hwnd));
+                return FrameResult::Retry;
+            }
+            return if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            };
         }
     };
     // What changed, in pixels (`None`: everything), as the main window's
@@ -2185,7 +2335,7 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
         .filter(|_| !resized && composition.is_none() && !backdrops)
         .map(|rects| merged(pixel_rects(&rects, scale, size)));
     if changed.as_ref().is_some_and(Vec::is_empty) && chain.shows_a_frame() {
-        return false;
+        return FrameResult::Done;
     }
     let changed = changed.filter(|rects| !rects.is_empty());
     let redraw = chain.to_draw(changed.as_deref()).map(|rects| {
@@ -2213,16 +2363,34 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
                 && let Err(err) = c.present(drawn.layers.len())
             {
                 log::warn!("present failed: {err}");
-                *swap = None;
-                device_lost(surface);
-                return false;
+                if is_device_lost(&err) {
+                    *swap = None;
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
+                damage.whole();
+                return if is_transient_recoverable(&err) {
+                    FrameResult::Retry
+                } else {
+                    FrameResult::Failed
+                };
             }
             let shown = std::time::Instant::now();
+            let was_partial = changed.is_some();
             if let Err(err) = chain.present(changed) {
                 log::warn!("present failed: {err}");
-                *swap = None;
-                device_lost(surface);
-                return false;
+                if is_device_lost(&err) {
+                    *swap = None;
+                    device_lost(surface, Some(hwnd));
+                    return FrameResult::Retry;
+                }
+                damage.whole();
+                if (was_partial && matches!(err.code(), E_INVALIDARG | DXGI_ERROR_INVALID_CALL))
+                    || is_transient_recoverable(&err)
+                {
+                    return FrameResult::Retry;
+                }
+                return FrameResult::Failed;
             }
             if let (Some(fps), Some(painted)) = (&fps, painted) {
                 fps.painted(
@@ -2236,18 +2404,24 @@ pub(crate) fn window_frame(surface: &Rc<Surface>, frame: WindowFrame<'_>) -> boo
             if let Some(base) = base {
                 base.backdrops_placed(&drawn.backdrops);
             }
+            FrameResult::Done
         }
-        Err(err) if err.code() == D2DERR_RECREATE_TARGET => {
+        Err(err) if is_device_lost(&err) => {
             *swap = None;
-            device_lost(surface);
+            device_lost(surface, Some(hwnd));
+            FrameResult::Retry
         }
         Err(err) => {
             log::error!("drawing a window failed: {err}");
             // The back buffer holds what is not known: drawn whole next.
             damage.whole();
+            if is_transient_recoverable(&err) {
+                FrameResult::Retry
+            } else {
+                FrameResult::Failed
+            }
         }
     }
-    false
 }
 
 /// Draws the tree into `target` (its DPI set for `scale`), and into the
@@ -4537,5 +4711,63 @@ mod tests {
         offscreen.state_mut().frame.origin.y = Points(20.0);
         draw_into(&surface, &gfx, &target, 1.0, false, None, None, None).unwrap();
         assert_eq!(draws.get(), 1);
+    }
+
+    #[test]
+    fn swap_error_classification_and_retry_budget() {
+        use windows::Win32::{
+            Foundation::{D2DERR_RECREATE_TARGET, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY},
+            Graphics::Dxgi::{
+                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED,
+                DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+                DXGI_ERROR_MODE_CHANGE_IN_PROGRESS, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+                DXGI_ERROR_WAS_STILL_DRAWING,
+            },
+        };
+
+        for hr in [
+            D2DERR_RECREATE_TARGET,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            let err = windows::core::Error::from_hresult(hr);
+            assert!(is_device_lost(&err), "expected device loss for {hr:?}");
+            assert!(!is_transient_recoverable(&err));
+        }
+
+        for hr in [
+            E_OUTOFMEMORY,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+        ] {
+            let err = windows::core::Error::from_hresult(hr);
+            assert!(!is_device_lost(&err));
+            assert!(
+                is_transient_recoverable(&err),
+                "expected transient for {hr:?}"
+            );
+        }
+
+        for hr in [
+            E_FAIL,
+            E_INVALIDARG,
+            DXGI_ERROR_WAS_STILL_DRAWING,
+            DXGI_ERROR_ACCESS_LOST,
+        ] {
+            let err = windows::core::Error::from_hresult(hr);
+            assert!(!is_device_lost(&err));
+            assert!(
+                !is_transient_recoverable(&err),
+                "unexpected transient for {hr:?}"
+            );
+        }
+
+        let total_ms: u32 = crate::surface::RETRY_DELAYS_MS.iter().sum();
+        assert!(
+            total_ms >= 2_000,
+            "bounded retry budget ({total_ms} ms) must span a ~2 s GPU TDR"
+        );
     }
 }
