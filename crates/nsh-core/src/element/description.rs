@@ -109,11 +109,15 @@ pub struct PartDescription {
     /// The specifiers of the sets it serves under its set's
     /// ([`Registry::submodule`]): what an app imports from them is this
     /// part's.
+    ///
+    /// For nsh's tools; it may change.
+    #[doc(hidden)]
     pub submodules: Vec<String>,
 }
 
 /// A UI set as data: everything the toolchain reads from a [`Registry`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SetDescription {
     /// The specifier apps import it by (`nsh/base`, `gallery/native`).
     pub specifier: String,
@@ -186,17 +190,20 @@ impl SetDescription {
         // Only parts a web runtime can link on their own: a set with
         // anything outside them, or whose parts have no function of their
         // own, is linked whole.
-        let parts = registry
-            .part_records()
-            .iter()
-            .filter(|_| registry.linked_by_part())
-            .map(|part| PartDescription {
-                name: part.name.to_owned(),
-                exports: part_exports(&exports, &specs, &modules, part),
-                set_level: part.set_level,
-                submodules: strings(&part.submodules),
-            })
-            .collect();
+        let parts = if registry.linked_by_part() {
+            registry
+                .part_records()
+                .iter()
+                .map(|part| PartDescription {
+                    name: part.name.to_owned(),
+                    exports: part_exports(&exports, &specs, &modules, part),
+                    set_level: part.set_level,
+                    submodules: strings(&part.submodules),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         Some(SetDescription {
             specifier: specifier.to_owned(),
             exports,
@@ -724,6 +731,17 @@ mod tests {
     fn two_parts_of_a_set_have_two_names() {
         let mut set = Registry::ui_set("test/parts");
         set.part("badges", |_| {}).part("badges", |_| {});
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "part `badges` is registered from another part in `test/parts`: register parts one after another"
+    )]
+    fn a_part_registers_no_other() {
+        let mut set = Registry::ui_set("test/parts");
+        set.part("core", |r| {
+            r.part("badges", |_| {});
+        });
     }
 
     /// A description from before `assets_for` has no `targets`: its files

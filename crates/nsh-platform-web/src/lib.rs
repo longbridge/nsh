@@ -132,14 +132,18 @@ pub fn add_ui_set(set: Registry) {
 /// registered in parts, `#[native_module]`), the set's
 /// `index`th, to the apps started from now on ([`ui_set_part!`]'s gate
 /// calls it): `register` registers it into the set of that specifier
-/// (`Registry::part`), which the parts added so far make up in the set's
-/// order, whichever order their gates run in. A part added again adds
+/// (`Registry::part`). Before the app starts, parts register in `index`
+/// order, whichever order their gates run in; a part added after joins the
+/// running set last, whatever its `index`. A part added again adds
 /// nothing.
+///
+/// Only the code `nsh` generates calls it; it may change.
+#[doc(hidden)]
 pub fn add_ui_set_part(
     specifier: &'static str,
     part: &'static str,
     index: u32,
-    register: nsh_core::element::Part,
+    register: fn(&mut Registry),
 ) {
     APP_SETS.with(|s| {
         s.borrow_mut().add_part(specifier, part, index, register);
@@ -367,8 +371,13 @@ macro_rules! ui_set {
 /// `$index`th: `$register` is the part's function, named on its own so
 /// that the runtime links, and `nsh package` splits off, only its part's
 /// code. `nsh.js` calls it as it calls [`ui_set!`]'s gates; the parts of
-/// one set make up one set ([`add_ui_set_part`]). `nsh` names it
+/// one set make up one set ([`add_ui_set_part`]): before the app starts,
+/// parts register in `$index` order; a part added after joins the running
+/// set last, whatever its `$index`. `nsh` names it
 /// `nsh_ui_set_<specifier>__<part>`.
+///
+/// Only the code `nsh` generates uses it; it may change.
+#[doc(hidden)]
 #[macro_export]
 macro_rules! ui_set_part {
     ($export:ident, $specifier:literal, $part:literal, $index:literal, $register:path) => {

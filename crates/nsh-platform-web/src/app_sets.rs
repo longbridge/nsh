@@ -6,9 +6,6 @@
 
 use nsh_core::element::Registry;
 
-/// What registers a part of a set (`#[native_module]`).
-type Part = fn(&mut Registry);
-
 /// The app's sets, in the order their first gate ran.
 pub(crate) struct AppSets {
     sets: Vec<AppSet>,
@@ -33,7 +30,7 @@ struct GatedPart {
     /// Its place among the set's parts.
     index: u32,
     name: &'static str,
-    register: Part,
+    register: fn(&mut Registry),
 }
 
 impl AppSet {
@@ -52,10 +49,17 @@ impl AppSets {
     }
 
     /// Adds `set` whole. A set added again (its specifier) replaces
-    /// nothing: the first stays.
+    /// nothing: the first stays. No set is added both whole and in parts
+    /// ([`AppSets::add_part`]): `nsh` gives a set one gate or a gate per
+    /// part, never both.
     pub(crate) fn add(&mut self, set: Registry) {
-        if !self.sets.iter().any(|s| s.specifier() == set.specifier()) {
-            self.sets.push(AppSet::Whole(set));
+        match self.sets.iter().find(|s| s.specifier() == set.specifier()) {
+            Some(other) => debug_assert!(
+                matches!(other, AppSet::Whole(_)),
+                "the UI set {:?} is added whole and in parts",
+                set.specifier()
+            ),
+            None => self.sets.push(AppSet::Whole(set)),
         }
     }
 
@@ -78,7 +82,7 @@ impl AppSets {
         specifier: &'static str,
         part: &'static str,
         index: u32,
-        register: Part,
+        register: fn(&mut Registry),
     ) -> bool {
         let at = match self
             .sets
@@ -95,6 +99,10 @@ impl AppSets {
                 self.sets.len() - 1
             }
         };
+        debug_assert!(
+            matches!(self.sets[at], AppSet::Parts { .. }),
+            "the UI set {specifier:?} is added whole and in parts"
+        );
         let AppSet::Parts { parts, made, .. } = &mut self.sets[at] else {
             // A set added whole has every part.
             return false;

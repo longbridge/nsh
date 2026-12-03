@@ -1174,7 +1174,7 @@ impl Registry {
                 id,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.components.push(name);
         }
         self.classes_named(refs)
@@ -1216,7 +1216,7 @@ impl Registry {
                 type_name,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.push(M::NAME);
         }
         let mut refs = Vec::new();
@@ -1279,7 +1279,7 @@ impl Registry {
                 type_name,
             },
         );
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.push(def.name);
         }
         // What its members name, in turn (it is registered: a cycle ends).
@@ -1296,7 +1296,7 @@ impl Registry {
         let r = Arc::make_mut(&mut self.reexports);
         r.0.extend_from_slice(values);
         r.1.extend_from_slice(types);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.extend_from_slice(values);
         }
         self
@@ -1386,10 +1386,11 @@ impl Registry {
         self
     }
 
-    /// The part registering now (`Registry::part`), if one is; if none
-    /// is, records that something is registered outside the parts. Every
+    /// Records a registration: that of the part registering now
+    /// (`Registry::part`), which it returns for the caller to record what
+    /// it adds, or, when no part is, one outside the parts. Every
     /// registration calls it.
-    fn part_registering(&mut self) -> Option<&mut PartRecord> {
+    fn record_registration(&mut self) -> Option<&mut PartRecord> {
         if !self.in_part {
             self.outside_parts = true;
             return None;
@@ -1400,7 +1401,7 @@ impl Registry {
     /// Records that the part registering now, if one is, registers for the
     /// set as a whole (`Registry::part`).
     fn set_level(&mut self) -> &mut Self {
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.set_level = true;
         }
         self
@@ -1471,7 +1472,7 @@ impl Registry {
         );
         let specifier = set.ui_set;
         Arc::make_mut(&mut self.submodules).push(set);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.submodules.extend(specifier);
             part.set_level = true;
         }
@@ -1493,7 +1494,7 @@ impl Registry {
     /// declared by hand rather than generated from a spec.
     pub fn native_values(&mut self, values: &[&'static str]) -> &mut Self {
         Arc::make_mut(&mut self.native_values).extend_from_slice(values);
-        if let Some(part) = self.part_registering() {
+        if let Some(part) = self.record_registration() {
             part.names.extend_from_slice(values);
         }
         self

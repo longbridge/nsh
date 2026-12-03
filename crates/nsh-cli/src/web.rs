@@ -941,12 +941,10 @@ fn unmatched_imports(
         else {
             continue;
         };
-        for name in names {
-            if !set.parts.iter().any(|p| p.exports.contains(name)) {
-                out.entry(set.specifier.clone())
-                    .or_default()
-                    .insert(name.clone());
-            }
+        for name in set.unexported(names) {
+            out.entry(set.specifier.clone())
+                .or_default()
+                .insert(name.to_owned());
         }
     }
 }
@@ -1192,6 +1190,19 @@ impl AppSet {
         self.gates(|_| true)
     }
 
+    /// The names of `names` no part of the set exports: an import of one
+    /// keeps every part ([`Self::gates_of`]), and the app is warned
+    /// ([`GatePlan::unmatched`]).
+    fn unexported<'n>(
+        &self,
+        names: &'n BTreeSet<String>,
+    ) -> impl Iterator<Item = &'n str> + use<'_, 'n> {
+        names
+            .iter()
+            .filter(|name| !self.parts.iter().any(|p| p.exports.contains(*name)))
+            .map(String::as_str)
+    }
+
     /// The gates an import of `imported` from `module` (the set, or one of
     /// its submodules, [`Self::serves`]) keeps, in the parts' order: the
     /// set's one gate; or the parts that register for the set as a whole
@@ -1208,10 +1219,7 @@ impl AppSet {
         if module != self.specifier {
             return self.gates(|p| p.set_level);
         }
-        if names
-            .iter()
-            .any(|name| !self.parts.iter().any(|p| p.exports.contains(name)))
-        {
+        if self.unexported(names).next().is_some() {
             return self.every_gate();
         }
         self.gates(|p| p.set_level || names.iter().any(|name| p.exports.contains(name)))
@@ -1234,9 +1242,7 @@ pub(crate) fn described_app_sets() -> Vec<AppSet> {
 }
 
 /// [`described_app_sets`] of the sets `described`.
-pub(crate) fn app_sets_of<'a>(
-    described: impl Iterator<Item = &'a SetDescription> + Clone,
-) -> Vec<AppSet> {
+pub(crate) fn app_sets_of<'a>(described: impl Iterator<Item = &'a SetDescription>) -> Vec<AppSet> {
     let sets: Vec<AppSet> = described
         .map(|set| AppSet {
             specifier: set.specifier.clone(),
