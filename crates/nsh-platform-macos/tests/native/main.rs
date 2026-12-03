@@ -51,6 +51,8 @@ mod image_natural_size;
 #[cfg(target_os = "macos")]
 mod image_placeholder;
 #[cfg(target_os = "macos")]
+mod image_retain_previous;
+#[cfg(target_os = "macos")]
 mod ime;
 #[cfg(all(target_os = "macos", feature = "js"))]
 mod implicit_quit;
@@ -176,6 +178,8 @@ fn main() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
+            } else if std::env::var_os("NSH_IMAGE_RETAIN_PREVIOUS_CHECK_ONLY").is_some() {
+                image_retain_previous::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
                 text_view_selection::run();
             } else if std::env::var_os("NSH_QUIT_CHECK_CASE").is_some() {
@@ -389,6 +393,7 @@ fn main() {
                 image_filter_transition::run();
                 image_natural_size::run();
                 image_placeholder::run();
+                image_retain_previous::run();
                 fitting_input::run();
                 input_focus::run();
                 input_baseline::run();

@@ -58,7 +58,7 @@ pub(crate) struct DecodedImage {
     pub(crate) image: Retained<UIImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    cost: usize,
+    pub(crate) cost: usize,
     /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
     pub(crate) can_sharpen: bool,
 }
@@ -120,6 +120,70 @@ enum Source {
     File(std::path::PathBuf),
     /// A `data:` URI (base64), decoded off the main thread.
     Data,
+}
+
+/// Tracks what is shown on an iOS image view across source and filter changes.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageDisplayState {
+    /// The current source + look finished loading (drives first-load events and
+    /// zoom-sharpen refinements).
+    pub(crate) shown: bool,
+    /// A decoded source image (current or retained) is currently on the layer
+    /// (prevents placeholder overwrites and drives `retainPrevious` eligibility).
+    pub(crate) displayed: bool,
+    /// Showing the previous decoded pixels while a replacement load runs.
+    pub(crate) retained: bool,
+}
+
+impl ImageDisplayState {
+    /// Applies a source change. Returns `true` if the layer's pixels should be
+    /// cleared immediately.
+    pub(crate) fn begin_source_change(
+        &mut self,
+        retain_previous: bool,
+        had_source: bool,
+        has_source: bool,
+    ) -> bool {
+        let retain = retain_previous && has_source && had_source && self.displayed;
+        self.retained = retain;
+        self.shown = false;
+        if !retain {
+            self.displayed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The current source finished loading and is drawn on the layer.
+    pub(crate) fn mark_loaded(&mut self) {
+        self.shown = true;
+        self.displayed = true;
+        self.retained = false;
+    }
+
+    /// A filter change invalidates the current decoded look while keeping the
+    /// displayed pixels on screen until the re-decoded frame arrives.
+    pub(crate) fn mark_filter_changed(&mut self) {
+        self.shown = false;
+    }
+
+    /// The pending source failed to load. Returns `true` if a retained previous
+    /// frame must be cleared from the layer.
+    pub(crate) fn on_error(&mut self) -> bool {
+        if std::mem::take(&mut self.retained) {
+            self.shown = false;
+            self.displayed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a placeholder may be loaded or drawn right now.
+    pub(crate) fn allows_placeholder(&self) -> bool {
+        !self.displayed
+    }
 }
 
 /// What the loader tells the mounter, on the main thread.
@@ -1858,5 +1922,51 @@ mod tests {
         // Active B2 completion still settles normally.
         assert_eq!(loader.finish(id2, &key, &Ok(decoded)), Some(vec![1]));
         assert!(!loader.inflight.contains_key(&key));
+    }
+
+    #[test]
+    fn retain_previous_display_state_transitions() {
+        let mut state = ImageDisplayState::default();
+        assert!(state.allows_placeholder());
+
+        // Initial load: nothing displayed yet, so source change clears and allows placeholder.
+        assert!(state.begin_source_change(true, false, true));
+        assert!(!state.displayed);
+        assert!(!state.retained);
+        assert!(state.allows_placeholder());
+
+        // Load completes: now displayed and shown; placeholders blocked.
+        state.mark_loaded();
+        assert!(state.shown && state.displayed && !state.retained);
+        assert!(!state.allows_placeholder());
+
+        // Replacing source with retain_previous=true keeps displayed pixels and blocks placeholder.
+        assert!(!state.begin_source_change(true, true, true));
+        assert!(!state.shown && state.displayed && state.retained);
+        assert!(!state.allows_placeholder());
+
+        // Filter change mid-display keeps displayed pixels eligible for retain_previous.
+        state.mark_loaded();
+        state.mark_filter_changed();
+        assert!(!state.shown && state.displayed);
+        assert!(!state.begin_source_change(true, true, true));
+        assert!(state.retained && state.displayed);
+
+        // Replacement error clears the retained image and re-enables placeholder.
+        assert!(state.on_error());
+        assert!(!state.shown && !state.displayed && !state.retained);
+        assert!(state.allows_placeholder());
+        // A second error when nothing is retained is a no-op.
+        assert!(!state.on_error());
+
+        // Clearing src with retain_previous=true clears immediately.
+        state.mark_loaded();
+        assert!(state.begin_source_change(true, true, false));
+        assert!(!state.displayed && !state.retained);
+
+        // Replacing src with retain_previous=false clears immediately.
+        state.mark_loaded();
+        assert!(state.begin_source_change(false, true, true));
+        assert!(!state.displayed && !state.retained);
     }
 }

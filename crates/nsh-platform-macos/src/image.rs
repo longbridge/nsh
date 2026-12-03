@@ -1256,6 +1256,8 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Waiting for a size to decode at.
     pending: bool,
+    /// Showing the previous decoded picture while a replacement load runs.
+    retained: bool,
     /// The surface's key ([`Surface::with_key`]).
     surface: u64,
 }
@@ -1288,14 +1290,21 @@ pub(crate) fn set(
         } else {
             image.generation += 1;
             image.placeholder_epoch += 1;
-            image.image = None;
-            image.lease = DisplayLease::none();
+            let retain = options.retain_previous
+                && source.is_some()
+                && image.source.is_some()
+                && image.image.is_some();
+            image.retained = retain;
+            if !retain {
+                image.image = None;
+                image.lease = DisplayLease::none();
+                s.decor.set_image(None, 0.0);
+            }
             image.load = None;
             image.placeholder_lease = DisplayLease::none();
             image.placeholder_load = None;
             image.source = source.cloned();
             image.pending = image.source.is_some() || image.options.placeholder.is_some();
-            s.decor.set_image(None, 0.0);
             true
         }
     };
@@ -1610,6 +1619,7 @@ fn loaded(
         image.load = None;
         match &result {
             Ok((picture, lease)) => {
+                image.retained = false;
                 image.image = Some(picture.clone());
                 image.lease = lease.clone();
                 // The image shows: the placeholder is no longer needed.
@@ -1622,8 +1632,15 @@ fn loaded(
                 };
                 quiet(|| s.decor.set_image(Some((picture, natural)), fade));
             }
-            // The placeholder (if any) stays.
-            Err(message) => log::warn!("image failed: {message}"),
+            // The placeholder (if any) stays; a retained previous image clears.
+            Err(message) => {
+                if std::mem::take(&mut image.retained) {
+                    image.image = None;
+                    image.lease = DisplayLease::none();
+                    s.decor.set_image(None, 0.0);
+                }
+                log::warn!("image failed: {message}");
+            }
         }
         (events, id)
     };

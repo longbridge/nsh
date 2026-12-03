@@ -111,10 +111,14 @@ final class ImageBox extends View implements Node {
     int fadeMs = -1;
     /** Size the pending placeholder load decodes at, as {@link #requestedPx}. */
     int placeholderPx;
-    /** The image (not its placeholder) is shown. */
+    /** The current source (not a placeholder or retained previous image) is shown. */
     boolean imageShown;
     /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean imageSettled;
+    /** A decoded source image (current or retained previous) is currently on screen. */
+    boolean imageDisplayed;
+    /** Keeping the previous decoded image on screen while the replacement loads. */
+    boolean imageRetained;
     /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
     boolean placeholderSettled;
     /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */

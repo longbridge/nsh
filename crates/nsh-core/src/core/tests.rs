@@ -2712,6 +2712,41 @@ mod rgba_image_sizes {
         assert_eq!(after.size, Some(size_pt(80.0, 20.0)));
         assert_eq!(frame_of(&next, id).unwrap().size, size_pt(80.0, 20.0));
     }
+
+    #[component]
+    fn RetainedImage() -> impl IntoElement {
+        let retain = signal(true);
+        view().items_start().child(
+            image("https://example.com/a.png")
+                .retain_previous(retain)
+                .on_press(move || retain.set(false)),
+        )
+    }
+
+    #[test]
+    fn retain_previous_reaches_mount_items_and_updates_reactively() {
+        let state = |batch: &MountBatch| {
+            batch
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MountItem::Image { id, options, .. } => Some((*id, options.retain_previous)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let mut c = core();
+        c.mount_root(&Root::new::<RetainedImage>(|| ()));
+        let first = c.commit().unwrap();
+        let (id, retained) = state(&first);
+        assert!(retained);
+
+        assert!(c.component_event(id, EventKind::Press, &EventPayload::None));
+        let next = c.commit().unwrap();
+        let (next_id, retained) = state(&next);
+        assert_eq!(next_id, id);
+        assert!(!retained);
+    }
 }
 
 #[test]

@@ -550,8 +550,17 @@ final class Mounter {
                     float x = b.getFloat();
                     int yFlags = b.getInt();
                     float y = b.getFloat();
-                    int transientFlags = b.getInt();
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
+                    int imageFlags = b.getInt();
+                    image(
+                            id,
+                            uri >= 0 ? (String) objects[uri] : null,
+                            mode,
+                            placeholder,
+                            px(blur),
+                            fade < 0 ? -1 : Math.round(fade),
+                            (imageFlags & 1) != 0,
+                            (imageFlags & 2) != 0,
+                            (imageFlags & 4) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -2653,26 +2662,49 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
+    private void image(
+            int id,
+            String uri,
+            int mode,
+            String placeholder,
+            int blurPx,
+            int fadeMs,
+            boolean transientSource,
+            boolean transientPlaceholder,
+            boolean retainPrevious) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
         image.resizeMode = mode;
         image.fadeMs = fadeMs;
-        boolean same = (uri == null ? image.uri == null : uri.equals(image.uri))
-                && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
+        boolean sameSource = (uri == null ? image.uri == null : uri.equals(image.uri))
                 && blurPx == image.blurPx
-                && transientSource == image.transientSource
+                && transientSource == image.transientSource;
+        boolean samePlaceholder = (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
                 && transientPlaceholder == image.transientPlaceholder;
-        if (same) {
+        if (sameSource && samePlaceholder) {
             image.invalidate();
             return;
         }
+        if (sameSource) {
+            cancelPlaceholder(image);
+            image.placeholderUri = placeholder;
+            image.transientPlaceholder = transientPlaceholder;
+            if (!image.imageDisplayed) {
+                image.setImage(null, 0);
+                loadPlaceholder(image);
+            }
+            return;
+        }
         cancelImage(image);
-        image.setImage(null, 0);
+        boolean retain = retainPrevious && uri != null && image.uri != null && image.imageDisplayed;
         image.imageShown = false;
         image.imageSettled = false;
-        image.placeholderSettled = false;
+        image.imageRetained = retain;
+        if (!retain) {
+            image.setImage(null, 0);
+            image.imageDisplayed = false;
+        }
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
@@ -2700,6 +2732,7 @@ final class Mounter {
         return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
                 || (image.placeholderUri != null
                         && !image.imageShown
+                        && !image.imageDisplayed
                         && !image.placeholderSettled
                         && image.placeholderPx == 0);
     }
@@ -2722,36 +2755,57 @@ final class Mounter {
                 image.setImage(cached, 0);
                 image.imageShown = true;
                 image.imageSettled = true;
+                image.imageDisplayed = true;
+                image.imageRetained = false;
                 image.placeholderSettled = true;
                 loaded(image, cached);
             } else if (wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
-        // The placeholder, until the image shows.
-        if (image.placeholderUri != null
-                && !image.imageShown
-                && !image.placeholderSettled
-                && image.placeholderPx == 0) {
-            image.placeholderPx = maxPx;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
-            if (cached != null) {
-                image.placeholderPx = 0;
-                image.setImage(cached, 0);
-                image.placeholderSettled = true;
-            }
+        loadPlaceholder(image, maxPx);
+    }
+
+    private void loadPlaceholder(ImageBox image) {
+        int maxPx = longestSide(image);
+        if (maxPx <= 0) {
+            if (wantsLoad(image)) unsizedImages.add(image);
+            return;
         }
+        loadPlaceholder(image, maxPx);
+    }
+
+    private void loadPlaceholder(ImageBox image, int maxPx) {
+        // The placeholder, until an image shows (or while the previous image is retained).
+        if (image.placeholderUri == null
+                || image.imageShown
+                || image.imageDisplayed
+                || image.placeholderSettled
+                || image.placeholderPx != 0) {
+            return;
+        }
+        image.placeholderPx = maxPx;
+        Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
+        if (cached != null) {
+            image.placeholderPx = 0;
+            image.setImage(cached, 0);
+            image.placeholderSettled = true;
+        }
+    }
+
+    private void cancelPlaceholder(ImageBox image) {
+        if (image.placeholderUri != null && image.placeholderPx != 0) {
+            images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
+        }
+        image.placeholderPx = 0;
+        image.placeholderSettled = false;
     }
 
     private void cancelImage(ImageBox image) {
         if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
-        if (image.placeholderUri != null && image.placeholderPx != 0) {
-            images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
-        }
         image.requestedPx = 0;
-        image.placeholderPx = 0;
         image.imageSettled = false;
-        image.placeholderSettled = false;
+        cancelPlaceholder(image);
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
@@ -2763,10 +2817,18 @@ final class Mounter {
             // React Native fades in images on Android (300 ms by default).
             image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
+            image.imageDisplayed = true;
+            image.imageRetained = false;
             image.placeholderSettled = true;
             loaded(image, result);
         } else {
-            // The placeholder (if any) stays.
+            // The placeholder (if any) stays; a retained previous image clears.
+            if (image.imageRetained) {
+                image.imageRetained = false;
+                image.imageDisplayed = false;
+                image.placeholderSettled = true;
+                image.setImage(null, 0);
+            }
             if (wants(id, Native.ERROR)) event(id, Native.ERROR, error, 0, 0, 0);
             if (wants(id, Native.LOAD_END)) event(id, Native.LOAD_END);
         }
@@ -2775,7 +2837,7 @@ final class Mounter {
     private void placeholderDone(ImageBox image, Images.Image result) {
         image.placeholderPx = 0;
         image.placeholderSettled = true;
-        if (views.get(image.id) != image || image.imageShown || result == null) return;
+        if (views.get(image.id) != image || image.imageShown || image.imageDisplayed || result == null) return;
         image.setImage(result, 0);
     }
 

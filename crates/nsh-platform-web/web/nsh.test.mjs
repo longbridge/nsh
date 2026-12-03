@@ -7436,3 +7436,193 @@ test("a Tab that Android sends as 229 still stays in the overlay", () => {
     delete globalThis.document;
   }
 });
+
+test("retainPrevious keeps the displayed image while a replacement loads and clears on error or clear", () => {
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = [];
+    const el = {
+      localName: tag,
+      parentNode: null,
+      childNodes: [],
+      style: {},
+      dataset: {},
+      naturalWidth: 10,
+      naturalHeight: 10,
+      complete: false,
+      get className() { return [...classes].join(" "); },
+      set className(v) { classes.clear(); for (const c of String(v).split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        contains: (c) => classes.has(c),
+        toggle: (c, force) => (force === undefined ? (classes.has(c) ? classes.delete(c) : classes.add(c)) : force ? classes.add(c) : classes.delete(c)),
+      },
+      get src() { return attrs.get("src") ?? ""; },
+      set src(v) { attrs.set("src", String(v)); },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, String(value)),
+      removeAttribute: (name) => attrs.delete(name),
+      append(...nodes) {
+        for (const n of nodes) { n.parentNode = el; el.childNodes.push(n); }
+      },
+      insertBefore(node, ref) {
+        node.parentNode = el;
+        const i = el.childNodes.indexOf(ref);
+        if (i < 0) el.childNodes.push(node);
+        else el.childNodes.splice(i, 0, node);
+      },
+      replaceWith(next) {
+        const p = el.parentNode;
+        if (!p) return;
+        const i = p.childNodes.indexOf(el);
+        if (i >= 0) p.childNodes[i] = next;
+        next.parentNode = p;
+        el.parentNode = null;
+      },
+      remove() {
+        const p = el.parentNode;
+        if (!p) return;
+        const i = p.childNodes.indexOf(el);
+        if (i >= 0) p.childNodes.splice(i, 1);
+        el.parentNode = null;
+      },
+      get nextSibling() {
+        const p = el.parentNode;
+        if (!p) return null;
+        const i = p.childNodes.indexOf(el);
+        return i >= 0 && i + 1 < p.childNodes.length ? p.childNodes[i + 1] : null;
+      },
+      flushedOpacity: [],
+      get offsetWidth() {
+        el.flushedOpacity.push(el.style.opacity);
+        return 100;
+      },
+      contains: () => false,
+      listeners,
+      addEventListener: (type, fn) => listeners.push([type, fn]),
+    };
+    return el;
+  };
+  const savedDocument = globalThis.document;
+  const savedLocation = globalThis.location;
+  globalThis.document = { createElement: makeEl, activeElement: null };
+  globalThis.location = { href: "https://example.test/app/", origin: "https://example.test" };
+  try {
+    const { player, sent } = fakePlayer();
+    player.views = new Map();
+    player.mouseTracked = new Set();
+    player.wheelTracked = new Set();
+    player.view = (id) => player.views.get(id) ?? null;
+    player.detach = () => {};
+    player.screenGone = () => {};
+
+    player.op_c(["c", 5, "image"]);
+    const el = player.views.get(5);
+    el._events = new Set(["onLoad", "onError", "onLoadEnd"]);
+    const imgA = el._img;
+
+    // Initial load A with a placeholder.
+    player.op_img(["img", 5, "https://example.test/a.png", "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    assert.equal(imgA.src, "https://example.test/a.png");
+    assert.equal(el._ph.classList.contains("nsh-hidden"), false);
+    imgA.naturalWidth = 40;
+    imgA.naturalHeight = 20;
+    fire(imgA, "load");
+    assert.equal(el._imgShown, true);
+    assert.equal(el._shownSrc, "https://example.test/a.png");
+
+    // Replace A -> B with retainPrevious: A stays in DOM and placeholder stays hidden while B stages off-DOM.
+    player.op_img(["img", 5, "https://example.test/b.png", "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    const pendingB = el._pendingImg;
+    assert.ok(pendingB && pendingB !== imgA);
+    assert.equal(el._img, imgA);
+    assert.equal(el._img.src, "https://example.test/a.png");
+    assert.equal(el._shownSrc, "https://example.test/a.png");
+    assert.equal(el._ph.classList.contains("nsh-hidden"), true);
+    assert.equal(pendingB.src, "https://example.test/b.png");
+
+    // Rapid swap B -> C while B is still loading: stale B completion is ignored, A stays until C loads.
+    player.op_img(["img", 5, "https://example.test/c.png", "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    const pendingC = el._pendingImg;
+    assert.ok(pendingC && pendingC !== pendingB);
+    assert.equal(pendingB.getAttribute("src"), null);
+    fire(pendingB, "load");
+    assert.equal(el._img, imgA);
+    assert.equal(el._shownSrc, "https://example.test/a.png");
+
+    // C finishes loading: replaces A in DOM and updates shownSrc.
+    pendingC.naturalWidth = 80;
+    pendingC.naturalHeight = 60;
+    fire(pendingC, "load");
+    assert.equal(el._pendingImg, null);
+    assert.equal(el._img, pendingC);
+    assert.equal(el._shownSrc, "https://example.test/c.png");
+    assert.equal(el.childNodes.includes(pendingC), true);
+    assert.equal(el.childNodes.includes(imgA), false);
+
+    // Replace C -> D with retainPrevious, then D fails: retained C clears and onError fires.
+    player.op_img(["img", 5, "https://example.test/d.png", "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    const pendingD = el._pendingImg;
+    assert.equal(el._img, pendingC);
+    fire(pendingD, "error");
+    assert.equal(el._pendingImg, null);
+    assert.equal(el._imgShown, false);
+    assert.equal(el._shownSrc, "");
+    assert.equal(el._img.getAttribute("src"), null);
+    assert.equal(el._img.classList.contains("nsh-hidden"), true);
+    assert.equal(el._ph.classList.contains("nsh-hidden"), true);
+    assert.ok(sent.some(([name]) => name === "onError"));
+
+    // Load E after error, then clear src with retainPrevious=true: clears E.
+    player.op_img(["img", 5, "https://example.test/e.png", "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    assert.equal(el._pendingImg, null);
+    assert.equal(el._img.classList.contains("nsh-hidden"), false);
+    fire(el._img, "load");
+    assert.equal(el._imgShown, true);
+    player.op_img(["img", 5, null, "cover", "https://example.test/ph.png", 0, 0, "", null, true]);
+    assert.equal(el._imgShown, false);
+    assert.equal(el._shownSrc, "");
+    assert.equal(el._img.getAttribute("src"), null);
+    assert.equal(el._ph.classList.contains("nsh-hidden"), false);
+
+    // Retained uncached replacement with fadeDuration commits opacity: 0 over prev before starting transition.
+    player.op_img(["img", 5, "https://example.test/f1.png", "cover", null, 0, 500, "", null, true]);
+    const prevFade = el._img;
+    fire(prevFade, "load");
+    player.op_img(["img", 5, "https://example.test/f2.png", "cover", null, 0, 500, "", null, true]);
+    const fadeNext = el._pendingImg;
+    assert.equal(fadeNext._instant, false);
+    fire(fadeNext, "load");
+    assert.equal(el._img, fadeNext);
+    assert.equal(el._fadePrev, prevFade);
+    assert.deepEqual(fadeNext.flushedOpacity, ["0"]);
+    assert.equal(fadeNext.style.transition, "opacity 500ms linear");
+    assert.equal(fadeNext.style.opacity, "");
+    assert.deepEqual(el.childNodes, [prevFade, fadeNext]);
+
+    // A third retained swap finishing mid-fade finishes fadeNext's transition so the underlay is opaque.
+    player.op_img(["img", 5, "https://example.test/f3.png", "cover", null, 0, 500, "", null, true]);
+    const fadeThird = el._pendingImg;
+    fire(fadeThird, "load");
+    assert.equal(el._img, fadeThird);
+    assert.equal(el._fadePrev, fadeNext);
+    assert.equal(fadeNext.style.transition, "none");
+    assert.equal(fadeNext.style.opacity, "");
+    assert.equal(el.childNodes.includes(prevFade), false);
+    assert.deepEqual(el.childNodes, [fadeNext, fadeThird]);
+    assert.deepEqual(fadeThird.flushedOpacity, ["0"]);
+    assert.equal(fadeThird.style.transition, "opacity 500ms linear");
+
+    // Clearing or deleting removes the fading underlay and cancels its timer.
+    player.op_d(["d", 5]);
+    assert.equal(el._fadePrev, null);
+    assert.equal(el.childNodes.includes(fadeNext), false);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+    if (savedLocation === undefined) delete globalThis.location;
+    else globalThis.location = savedLocation;
+  }
+});

@@ -274,6 +274,7 @@ image(ICON).size(px(24.0)).tint_color(AdaptiveColor::rgb(0x0969da, 0x58a6ff))
 | `placeholder` | `.placeholder(..)` | An image shown until `src` has loaded, a URL or an asset; best a local asset |
 | `fadeDuration` | `.fade_duration(ms)` | Milliseconds the loaded image fades in over. Default 0 on iOS, 300 on Android |
 | `blurRadius` | `.blur_radius(px(..))` | Blurs the image by this radius in points, applied once when decoding |
+| `retainPrevious` | `.retain_previous(on)` | Keeps the previous decoded image on screen while a replacement `src` loads instead of clearing to empty or the placeholder |
 
 ```tsx tabs
 <Image

@@ -2956,11 +2956,11 @@ class Player {
     el._frame = null;
     el.className = kind === "scroll" ? "nsh-v nsh-scroll" : "nsh-v";
     if (kind === "image") {
-      const img = document.createElement("img");
-      img.draggable = false;
-      img.className = "nsh-fill nsh-fit-cover";
-      img.addEventListener("load", () => this.imageLoaded(el, img));
-      img.addEventListener("error", () => this.imageFailed(el));
+      el._imgGen = 0;
+      el._imgShown = false;
+      el._shownSrc = "";
+      el._pendingImg = null;
+      const img = this.makeImg(el);
       el.append(img);
       el._img = img;
       el.classList.add("nsh-clip");
@@ -3117,6 +3117,9 @@ class Player {
     this.mouseTracked.delete(id);
     this.wheelTracked.delete(id);
     if (el._shader) this.dropShader(el);
+    clearTimeout(el._phTimer);
+    this.clearFadePrev(el);
+    if (el._pendingImg) this.discardPendingImage(el);
     this.dropComponent(el);
     if (el._video) {
       this.leftPlaying?.delete(el);
@@ -4124,7 +4127,82 @@ class Player {
    * Any URL the browser loads works: `asset:/` and http(s); `data:` URIs and
    * `blob:` URLs arrive as bytes (`image_bytes`) and show as browser blob URLs.
    */
-  op_img([, id, uri, mode, placeholder, blur, fade, position, color]) {
+  makeImg(el) {
+    const img = document.createElement("img");
+    img.draggable = false;
+    img.className = el._imgClass || "nsh-fill nsh-fit-cover";
+    img.addEventListener("load", () => {
+      if (el._imgGen !== img._gen || this.views.get(el._id) !== el) return;
+      if (el._pendingImg === img) {
+        el._pendingImg = null;
+        const prev = el._img;
+        const fade = el._fade > 0 && !img._instant && !el._tint;
+        img.className = el._imgClass;
+        img.style.transition = "";
+        if (fade) {
+          // Cancel any in-flight fade on the outgoing image so the underlay is opaque immediately.
+          prev.style.transition = "none";
+          prev.style.opacity = "";
+          this.clearFadePrev(el);
+          img.style.opacity = "0";
+          el.insertBefore(img, prev.nextSibling ?? null);
+          el._fadePrev = prev;
+          // Commit opacity: 0 before imageLoaded() starts the CSS transition to 1.
+          void img.offsetWidth;
+          el._fadeTimer = setTimeout(() => {
+            if (el._fadePrev === prev) {
+              prev.remove();
+              el._fadePrev = null;
+            }
+          }, el._fade);
+        } else {
+          this.clearFadePrev(el);
+          img.style.opacity = "";
+          prev.replaceWith(img);
+        }
+        el._img = img;
+        el._shownSrc = el._src;
+        el._imgShown = true;
+        this.applyTint(el);
+        this.imageLoaded(el, img);
+      } else if (el._img === img) {
+        el._shownSrc = el._src;
+        el._imgShown = true;
+        this.imageLoaded(el, img);
+      }
+    });
+    img.addEventListener("error", () => {
+      if (el._imgGen !== img._gen || this.views.get(el._id) !== el) return;
+      if (el._pendingImg === img) {
+        el._pendingImg = null;
+        el._img.removeAttribute("src");
+      }
+      this.clearFadePrev(el);
+      el._imgShown = false;
+      el._shownSrc = "";
+      this.imageFailed(el);
+      this.applyTint(el);
+    });
+    return img;
+  }
+
+  discardPendingImage(el) {
+    if (!el._pendingImg) return;
+    el._pendingImg._gen = -1;
+    el._pendingImg.removeAttribute("src");
+    el._pendingImg = null;
+  }
+
+  clearFadePrev(el) {
+    clearTimeout(el._fadeTimer);
+    el._fadeTimer = 0;
+    if (el._fadePrev) {
+      el._fadePrev.remove();
+      el._fadePrev = null;
+    }
+  }
+
+  op_img([, id, uri, mode, placeholder, blur, fade, position, color, retainPrevious]) {
     const el = this.view(id);
     if (!el?._img) return;
     const img = el._img;
@@ -4140,6 +4218,7 @@ class Player {
     if (ph && !el._ph) {
       el._ph = document.createElement("img");
       el._ph.draggable = false;
+      if (el._imgShown) el._ph.classList.add("nsh-hidden");
       el.insertBefore(el._ph, img);
     }
     if (el._ph) {
@@ -4164,7 +4243,7 @@ class Player {
         colored.then(() => {
           if (el._srcKey !== key || !el._img) return;
           el._srcKey = null;
-          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color]);
+          this.op_img([, id, uri, mode, placeholder, blur, fade, position, color, retainPrevious]);
         });
         if (el._src) return;
         src = "";
@@ -4178,24 +4257,46 @@ class Player {
       this.applyTint(el);
       return;
     }
+    const gen = (el._imgGen = (el._imgGen || 0) + 1);
+    this.discardPendingImage(el);
+    const retain = !!retainPrevious && !!src && !!el._imgShown;
     el._src = src;
     el._failed = false;
-    if (el._ph) {
-      clearTimeout(el._phTimer);
-      el._ph.classList.remove("nsh-hidden");
-    }
+    clearTimeout(el._phTimer);
     if (!src) {
+      this.clearFadePrev(el);
+      el._imgShown = false;
+      el._shownSrc = "";
+      if (el._ph) el._ph.classList.remove("nsh-hidden");
+      img._gen = gen;
       img.removeAttribute("src");
       this.applyTint(el);
       return;
     }
     // After the batch: its events may come after its props.
-    queueMicrotask(() => el._events.has("onLoadStart") && this.event(id, "onLoadStart"));
+    queueMicrotask(() => el._imgGen === gen && el._events.has("onLoadStart") && this.event(id, "onLoadStart"));
+    if (retain) {
+      if (el._ph) el._ph.classList.add("nsh-hidden");
+      const next = this.makeImg(el);
+      next._gen = gen;
+      el._pendingImg = next;
+      this.setImageSource(next, uri, src);
+      // Only an image that had to load fades in (the native backends').
+      next._instant = !!next.complete;
+      this.applyTint(el);
+      return;
+    }
+    this.clearFadePrev(el);
+    if (el._ph) el._ph.classList.remove("nsh-hidden");
+    el._imgShown = false;
+    el._shownSrc = src;
+    img._gen = gen;
     // Shown when it loaded: faded in over the placeholder, or at once.
     img.style.transition = "";
     img.style.opacity = fade > 0 ? "0" : "";
     this.setImageSource(img, uri, src);
     // Only an image that had to load fades in (the native backends').
+    img._instant = !!img.complete;
     if (img.complete) img.style.opacity = "";
     this.applyTint(el);
   }
@@ -4244,12 +4345,14 @@ class Player {
 
   applyTint(el) {
     if (!el._img) return;
-    if (el._tint && el._src) {
+    const src = el._shownSrc ?? el._src;
+    if (el._tint && src) {
+      this.clearFadePrev(el);
       el._img.classList.add("nsh-hidden");
       const fit = el._fit;
       const size =
         fit === "fill" ? "100% 100%" : fit === "scale-down" ? "contain" : fit === "none" ? "auto" : fit || "cover";
-      const mask = `url(${JSON.stringify(el._src)}) ${el._position || "center"} / ${size} no-repeat`;
+      const mask = `url(${JSON.stringify(src)}) ${el._position || "center"} / ${size} no-repeat`;
       // Over the view's own background.
       swapClass(el, "_tintClass", cssClass(`background-color:${el._tint};-webkit-mask:${mask};mask:${mask};`, 3));
     } else {
@@ -4259,7 +4362,7 @@ class Player {
   }
 
   imageLoaded(el, img) {
-    if (el._fade > 0) {
+    if (el._fade > 0 && !img._instant) {
       img.style.transition = `opacity ${el._fade}ms linear`;
       img.style.opacity = "";
     }
