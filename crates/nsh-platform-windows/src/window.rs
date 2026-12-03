@@ -2491,10 +2491,19 @@ pub(crate) fn popup_message(
             // all: the hover ends.
             let mut p = POINT::default();
             // SAFETY: plain calls with a local out value.
-            let over_main = unsafe {
+            let under = unsafe {
                 let _ = GetCursorPos(&mut p);
-                WindowFromPoint(p) == main
+                WindowFromPoint(p)
             };
+            // Still over this popup: the leave tracking a move it reported
+            // itself (`popup::report_pointer`) armed while the system's last
+            // move went to another window. Reporting again would leave again
+            // at once, a loop of posted messages that keeps frames from
+            // drawing; the next real move arms the tracking anew.
+            if under == hwnd {
+                return Some(LRESULT(0));
+            }
+            let over_main = under == main;
             let over_popup = !over_main && crate::popup::pointer_left_for_popup(surface, main);
             if !over_main && !over_popup && !captured() {
                 crate::input::pointer(

@@ -30,8 +30,8 @@
 //!   `MA_NOACTIVATE`): its window keeps the keyboard. Over the overlay's
 //!   frame its mouse, touch and pen input is its window's at the same point
 //!   of the root view ([`crate::window::popup_message`]); around it (the
-//!   shadow, the room for motion) it is `HTTRANSPARENT`, so the window
-//!   under it gets the press (its title bar, its content). A press beyond
+//!   shadow, the room for motion) the press goes to the window below it, of
+//!   any process, as on a system menu's shadow ([`pass_around`]). A press beyond
 //!   both (the window's frame, another app) reaches the core as
 //!   `EngineControl::press_beyond_root_of`, for that window's overlays only.
 //!
@@ -73,10 +73,73 @@ const SHRINK_FACTOR: i64 = 4;
 
 const CLASS: PCWSTR = w!("NshPopup");
 
+/// How often the cursor is looked at while a popup shows (a frame at
+/// 60 Hz), as [`crate::box_none`] does.
+const FOLLOW_MS: u32 = 16;
+
 thread_local! {
     /// The popups open on this thread: none, and a view's change asks
     /// nothing more ([`NshView::in_popup`]).
     static OPEN: Cell<usize> = const { Cell::new(0) };
+    /// The popups that show, with their surfaces: what the cursor's timer
+    /// looks at ([`pass_around`]).
+    static SHOWN: RefCell<Vec<(isize, Weak<Surface>)>> = const { RefCell::new(Vec::new()) };
+    /// The cursor's timer, while a popup shows.
+    static TIMER: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Starts the cursor's timer while a popup shows, stops it otherwise.
+fn follow_cursor() {
+    let any = SHOWN.with_borrow(|s| !s.is_empty());
+    let timer = TIMER.get();
+    if any && timer == 0 {
+        // SAFETY: a thread timer (no window) with a callback of the right
+        // signature; this thread's message loop dispatches it.
+        let id = unsafe { SetTimer(None, 0, FOLLOW_MS, Some(tick)) };
+        TIMER.set(id);
+    } else if !any && timer != 0 {
+        // SAFETY: a thread timer this thread made.
+        let _ = unsafe { KillTimer(None, timer) };
+        TIMER.set(0);
+    }
+}
+
+unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+    pass_around();
+}
+
+/// Each popup that shows takes the pointer over its overlay's frame and
+/// passes it elsewhere (`WS_EX_TRANSPARENT` on its layered window): a press
+/// on its shadow or the room around reaches the window below it, of any
+/// process, as on a system menu's shadow. `WM_NCHITTEST`'s `HTTRANSPARENT`
+/// does this for the windows of this thread alone. A press held stays with
+/// the window it went to.
+fn pass_around() {
+    if crate::box_none::button_held() {
+        return;
+    }
+    let mut cursor = POINT::default();
+    // SAFETY: an out value.
+    if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+        return;
+    }
+    let shown = SHOWN.with_borrow(|s| s.clone());
+    for (key, surface) in shown {
+        let Some(surface) = surface.upgrade() else {
+            continue;
+        };
+        let hwnd = HWND(key as _);
+        let takes = takes_point(&surface, hwnd, cursor);
+        // SAFETY: a plain read of a window of this thread's style.
+        let passing =
+            unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0;
+        crate::box_none::set_passing(hwnd, !takes);
+        // It passed the pointer until now: the move that brought it over
+        // the overlay went to the window below, so it reports it itself.
+        if passing && takes {
+            report_pointer(hwnd, cursor);
+        }
+    }
 }
 
 /// Whether the thread shows any popup.
@@ -435,6 +498,10 @@ pub(crate) fn paint(surface: &Rc<Surface>) {
         if !popup.shown.replace(true) {
             // SAFETY: a plain call on a window of this thread.
             let _ = unsafe { ShowWindow(popup.hwnd, SW_SHOWNOACTIVATE) };
+            let weak = Rc::downgrade(surface);
+            SHOWN.with_borrow_mut(|s| s.push((popup.hwnd.0 as isize, weak)));
+            follow_cursor();
+            pass_around();
         }
     }
 }
@@ -525,18 +592,24 @@ pub(crate) fn pointer_left_for_popup(surface: &Surface, hwnd: HWND) -> bool {
     if !ours {
         return false;
     }
-    // SAFETY: plain calls on a window of this thread; the move is posted,
-    // so it comes after what is queued.
+    report_pointer(under, p);
+    true
+}
+
+/// Popup `hwnd` reports the pointer at `screen` (a posted move, so it comes
+/// after what is queued): where a move it did not get left it.
+fn report_pointer(hwnd: HWND, screen: POINT) {
+    let mut p = screen;
+    // SAFETY: plain calls on a window of this thread.
     unsafe {
-        let _ = ScreenToClient(under, &mut p);
+        let _ = ScreenToClient(hwnd, &mut p);
         let _ = PostMessageW(
-            Some(under),
+            Some(hwnd),
             WM_MOUSEMOVE,
             WPARAM(0),
             LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize),
         );
     }
-    true
 }
 
 /// Closes the popups of window `hwnd`'s overlays, and lets go of its room
@@ -702,7 +775,9 @@ fn open(
     // (its creation messages need none), so a failed creation leaks none.
     let hwnd = unsafe {
         CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            // Layered: around its overlay it passes the pointer to any
+            // window below ([`pass_around`]).
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED,
             CLASS,
             w!(""),
             WS_POPUP,
@@ -723,6 +798,8 @@ fn open(
             return None;
         }
     };
+    // A layered window shows nothing until it is given an opacity.
+    crate::shell::opaque_layer(hwnd);
     let data = Box::new(PopupData {
         surface: Rc::downgrade(surface),
         root: host.root,
@@ -758,6 +835,9 @@ fn open(
 
 fn close(popup: &Popup) {
     OPEN.with(|o| o.set(o.get().saturating_sub(1)));
+    let key = popup.hwnd.0 as isize;
+    SHOWN.with_borrow_mut(|s| s.retain(|(h, _)| *h != key));
+    follow_cursor();
     // Its window draws it again while it is still in its tree, no longer
     // beyond it.
     popup.view.changed();
