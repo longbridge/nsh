@@ -7,11 +7,11 @@
 //! trigger's again as a menu or popover closes, so Return during its exit
 //! chooses nothing in it and opens it again, its keys working as before. A tooltip's `delay` of `Infinity` never ends and
 //! one of `NaN` is none; the focus the keyboard moves to its trigger shows
-//! a tooltip, except on macOS and iOS, until it leaves or Escape is pressed, while a
+//! a tooltip, except on macOS and iOS, until it leaves (Escape is not the tooltip's), while a
 //! press or a tap that gives the trigger the focus leaves it to the
 //! pointer. Moving on from a trigger whose tooltip the pointer showed, the
-//! next one's shows at once within the 300 ms grace period, until a press or
-//! Escape ends it. Escape or a choice closes a menu
+//! next one's shows at once within the 300 ms grace period, until a press
+//! ends it. Escape or a choice closes a menu
 //! whose `open` the app controls every time, also when the app opened it itself. A popover or menu the app kept
 //! open after a press outside, then closed itself, gives the trigger the keyboard back. On a manual clock: time moves
 //! only as the test says.
@@ -943,7 +943,8 @@ fn FocusScreen(props: FocusProps) -> impl IntoElement {
 }
 
 /// A tooltip shows for the focus the keyboard moves to its trigger at once
-/// (Tab), hides when the focus leaves and on Escape, in `idiom`.
+/// (Tab) and hides when the focus leaves, in `idiom`; Escape is not the
+/// tooltip's.
 fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
     let root = nsh_testing::windowed_root_with::<FocusScreen>(|| FocusProps { fields: false });
     let mut app = start_on(root, false, os, idiom).app;
@@ -960,14 +961,9 @@ fn the_focus_shows_a_tooltip_in(os: Os, idiom: Idiom) {
     assert!(app.shows("Tip"), "shown again");
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Tip"), "Escape hides it");
-    app.wait_for("Changes: true:Focus false:Focus true:Focus false:Cancel")
-        .unwrap();
-    // The focus stayed: it shows again only once the focus comes back.
-    app.press_key("tab").unwrap();
-    app.press_key("shift+tab").unwrap();
-    app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(app.shows("Tip"));
+    assert!(app.shows("Tip"), "Escape is not the tooltip's");
+    assert!(app.shows("Changes: true:Focus false:Focus true:Focus"));
+    assert!(!app.shows("Cancel"), "nothing asked");
 }
 
 #[test]
@@ -1043,9 +1039,8 @@ fn the_keyboard_focus_shows_a_tooltip_on_a_phone() {
     assert!(app.shows("Tip"), "shown again");
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Tip"), "Escape hides it");
-    app.wait_for("Changes: true:Focus false:Focus true:Focus false:Cancel")
-        .unwrap();
+    assert!(app.shows("Tip"), "Escape is not the tooltip's");
+    assert!(!app.shows("Cancel"), "nothing asked");
 }
 
 #[test]
@@ -1170,7 +1165,7 @@ fn a_tooltip_whose_delay_never_ends_shows_within_no_grace_period() {
 }
 
 #[test]
-fn a_press_or_escape_ends_the_tooltips_grace_period() {
+fn a_press_ends_the_tooltips_grace_period_and_escape_leaves_the_tooltip() {
     let mut app = toolbar_app(500.0);
     rest_on(&mut app, "move");
     // A press on the tool hides its tooltip and ends the grace period: the
@@ -1183,19 +1178,17 @@ fn a_press_or_escape_ends_the_tooltips_grace_period() {
     assert!(!app.shows("Pen tip"), "a press ends the grace period");
     app.run_for(Duration::from_millis(500)).unwrap();
     assert!(app.shows("Pen tip"));
-    // Escape the same: shown at once on the next tool, hidden by Escape,
-    // and the one after waits its delay.
+    // A tooltip takes no key: Escape leaves the one shown at once on the
+    // next tool, and the one after shows at once too.
     app.hover("id:type").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
     assert!(app.shows("Type tip"));
     app.press_key("escape").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Type tip"), "Escape hides it");
+    assert!(app.shows("Type tip"), "Escape is not the tooltip's");
     app.hover("id:move").unwrap();
     app.run_for(Duration::from_millis(20)).unwrap();
-    assert!(!app.shows("Move tip"), "Escape ends the grace period");
-    app.run_for(Duration::from_millis(500)).unwrap();
-    assert!(app.shows("Move tip"));
+    assert!(app.shows("Move tip"), "Escape ends no grace period");
 }
 
 #[test]
