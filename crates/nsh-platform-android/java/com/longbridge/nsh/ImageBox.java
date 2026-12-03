@@ -113,6 +113,8 @@ final class ImageBox extends View implements Node {
     int placeholderPx;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
+    boolean transientSource, transientPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;

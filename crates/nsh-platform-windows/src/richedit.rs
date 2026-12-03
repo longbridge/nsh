@@ -733,6 +733,24 @@ impl Editor {
         self.host().caret.get()
     }
 
+    /// Shifts the cached caret with a moved client rectangle.
+    ///
+    /// RichEdit does not re-issue `TxSetCaretPos` when `TXTBIT_CLIENTRECTCHANGE`
+    /// translates its client rectangle (nor on draw when the old caret still
+    /// lies inside the moved rectangle). Translating the cached caret keeps it
+    /// in the new client frame until RichEdit places it anew.
+    pub(crate) fn shift_caret(&self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let mut c = self.host().caret.get();
+        if c.height > 0 {
+            c.x += dx;
+            c.y += dy;
+            self.host().caret.set(c);
+        }
+    }
+
     /// The text (plain, lines broken by `\r`, as the services keep it), or
     /// `None` if `TxGetText` fails.
     pub(crate) fn try_text_units(&self) -> Option<Vec<u16>> {

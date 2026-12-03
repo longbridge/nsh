@@ -231,6 +231,7 @@ For whole apps, NSH sits among cross-platform frameworks such as React Native, F
 
 - [Installation](./installation.md) and [Getting started](./getting-started.md): get `nsh`, write a first app and run it on each platform.
 - [nshm](./nshm.md): extend a TSX app with Rust components, modules and classes, its own or published ones.
+- [nshpkg](./nshpkg.md): a JS/TSX module built into one file that an installed app can load to replace its module or add features (Rust ships only with app builds); see OTA updates for updating apps with it.
 - [Building with Rust](./rust.md): apps written in Rust from start to end.
 - [Platforms](./platforms.md): what runs where, and how to run, package and embed on each platform.
 - [JSX and components](./jsx-and-components.md) and [Reactivity](./reactivity.md): the two ideas everything else builds on, in TSX and Rust.

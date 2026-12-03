@@ -509,6 +509,25 @@ pub(crate) fn clear() {
     }
 }
 
+/// Drops any TLS area selection owned by `surface_key` when that surface
+/// stops or drops so its view cannot outlive the surface.
+pub(crate) fn clear_for(surface_key: u64) {
+    let removed = CURRENT
+        .try_with(|c| {
+            let mut slot = c.borrow_mut();
+            if slot.as_ref().is_some_and(|cur| cur.surface == surface_key) {
+                slot.take()
+            } else {
+                None
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(mut current) = removed {
+        current.unhighlight();
+    }
+}
+
 /// A mount item changed texts, the tree or where views are: the selection
 /// is clamped to them, and its box measured again, at the end of the
 /// batch.
@@ -947,4 +966,43 @@ fn in_control(view: &NshView) -> bool {
         current = v.parent_view();
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_surface_clears_only_its_tls_area_selection() {
+        std::thread::spawn(|| {
+            let s1 = Surface::new(Default::default());
+            let s2 = Surface::new(Default::default());
+            let area1 = NshView::new(201, nsh_core::ViewKind::View);
+            let area2 = NshView::new(202, nsh_core::ViewKind::View);
+
+            CURRENT.set(Some(Current::new(s1.key(), area1.clone())));
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.surface == s1.key() && cur.area == area1)
+            }));
+
+            // Dropping a sibling surface leaves s1's selection alone.
+            drop(s2);
+            assert!(CURRENT.with_borrow(|c| {
+                c.as_ref()
+                    .is_some_and(|cur| cur.surface == s1.key() && cur.area == area1)
+            }));
+
+            // Dropping s1 releases its strong NshView from TLS CURRENT.
+            drop(s1);
+            assert!(CURRENT.with_borrow(|c| c.is_none()));
+
+            let s3 = Surface::new(Default::default());
+            CURRENT.set(Some(Current::new(s3.key(), area2.clone())));
+            drop(s3);
+            assert!(CURRENT.with_borrow(|c| c.is_none()));
+        })
+        .join()
+        .expect("isolated selectable_view teardown thread panicked");
+    }
 }

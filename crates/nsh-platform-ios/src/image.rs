@@ -25,7 +25,8 @@ use objc2::{
     AnyThread, DefinedClass, Message, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, kCFBooleanTrue,
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat,
+    kCFBooleanTrue,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -35,7 +36,8 @@ use objc2_foundation::{
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
-    CGImageSource, kCGImageSourceCreateThumbnailFromImageAlways,
+    CGImageSource, kCGImagePropertyColorModel, kCGImagePropertyColorModelGray,
+    kCGImagePropertyDepth, kCGImagePropertyHasAlpha, kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCacheImmediately,
     kCGImageSourceThumbnailMaxPixelSize,
 };
@@ -44,6 +46,8 @@ use rustc_hash::FxHashMap;
 
 /// Decoded images kept in memory (bytes), before `NSCache` evicts.
 const CACHE_BYTES: usize = 96 << 20;
+const DECODED_BYTES: usize = 64 << 20;
+const MAX_THUMBNAIL_SIDE: u32 = 8192;
 
 /// A decoded image handed from a background queue to the main thread,
 /// with the pixel size of its source (before downsampling: `onLoad`
@@ -54,6 +58,9 @@ pub(crate) struct DecodedImage {
     pub(crate) image: Retained<UIImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    cost: usize,
+    /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
+    pub(crate) can_sharpen: bool,
 }
 
 define_class!(
@@ -164,6 +171,7 @@ fn on_main(notify: &Notify, event: LoadEvent) {
 struct Inflight {
     uri: String,
     decoding: Decoding,
+    transient: bool,
     waiters: Vec<NodeId>,
 }
 
@@ -272,11 +280,15 @@ impl ImageLoader {
         look: Look,
     ) -> Request {
         let key = Self::key(uri, max_pixels, look);
+        let transient = data.is_some_and(|d| d.rgba().is_some());
         // SAFETY: NSString key and CachedImage value, as declared.
-        if let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) } {
+        if !transient
+            && let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) }
+        {
             return Request::Ready(cached.ivars().clone());
         }
         if let Some(inflight) = self.inflight.get_mut(&key) {
+            inflight.transient &= transient;
             if !inflight.waiters.contains(&view) {
                 inflight.waiters.push(view);
             }
@@ -293,6 +305,7 @@ impl ImageLoader {
             Inflight {
                 uri: uri.to_owned(),
                 decoding,
+                transient,
                 waiters: vec![view],
             },
         );
@@ -558,28 +571,16 @@ impl ImageLoader {
             return Vec::new();
         };
         if let Ok(decoded) = result {
-            let image = &decoded.image;
-            // SAFETY: plain getters on a valid image.
-            let (size, scale) = unsafe { (image.size(), image.scale()) };
-            // Animated images repeat frames for long delays: count distinct
-            // ones.
-            // SAFETY: a plain getter.
-            let frames = unsafe { image.images() }.map_or(1, |frames| {
-                let mut seen: Vec<*const UIImage> =
-                    frames.iter().map(|f| Retained::as_ptr(&f)).collect();
-                seen.sort_unstable();
-                seen.dedup();
-                seen.len()
-            });
-            let cost = (size.width * scale * size.height * scale * 4.0) as usize * frames;
-            // SAFETY: NSString key and CachedImage value, as declared.
-            unsafe {
-                self.cache.setObject_forKey_cost(
-                    &CachedImage::new(decoded.clone()),
-                    &NSString::from_str(key),
-                    cost,
-                )
-            };
+            if !inflight.transient {
+                // SAFETY: NSString key and CachedImage value, as declared.
+                unsafe {
+                    self.cache.setObject_forKey_cost(
+                        &CachedImage::new(decoded.clone()),
+                        &NSString::from_str(key),
+                        decoded.cost,
+                    )
+                };
+            }
             // Shown now: the encoded bytes are not needed any more.
             // SAFETY: an NSString key, as declared.
             unsafe {
@@ -954,7 +955,10 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
     // decoded for the view when that is smaller.
     let scale = (raster.width as f64 / raster.size.width.0 as f64).max(d.scale);
     let (width, height) = svg_size(raster.size);
+    let (max_w, max_h) = svg_max_raster(raster.size);
     Some(DecodedImage {
+        cost: frame_cost(&image),
+        can_sharpen: d.max_pixels > 0 && (raster.width < max_w || raster.height < max_h),
         image: UIImage::imageWithCGImage_scale_orientation(
             &image,
             scale as CGFloat,
@@ -966,7 +970,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
 }
 
 /// A CGImage of premultiplied sRGB RGBA pixels.
-fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
+pub(crate) fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
         CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -1001,6 +1005,121 @@ fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     }
 }
 
+/// Maximum raster dimensions `nsh_core::svg::rasterize_covering` can produce
+/// for an SVG of `size` points within `MAX_THUMBNAIL_SIDE` and `DECODED_BYTES / 4`.
+fn svg_max_raster(size: nsh_core::Size<nsh_core::Points>) -> (u32, u32) {
+    let (w, h) = (f64::from(size.width.0), f64::from(size.height.0));
+    if w <= 0.0 || h <= 0.0 {
+        return (1, 1);
+    }
+    let max_side = f64::from(MAX_THUMBNAIL_SIDE);
+    let max_pixels = (DECODED_BYTES / 4) as u64;
+    let scale = max_side / w.max(h);
+    let side = |v: f64| v.clamp(1.0, max_side) as u32;
+    let (mw, mh) = (side((w * scale).round()), side((h * scale).round()));
+    if u64::from(mw) * u64::from(mh) <= max_pixels {
+        return (mw, mh);
+    }
+    let s = scale
+        * ((max_pixels as f64) / (w * h * scale * scale))
+            .sqrt()
+            .min(1.0);
+    (side((w * s).floor()), side((h * s).floor()))
+}
+
+/// Requests the unzoomed view's pixel size at the effective screen scale.
+pub(crate) fn display_pixels(side: f64, display_scale: f64, zoom: f64) -> u32 {
+    ((side * display_scale * zoom.max(1.0)).ceil() as u32).min(MAX_THUMBNAIL_SIDE)
+}
+
+/// Bounds the long edge by decoded byte budget, accounting for CoreGraphics
+/// row-stride alignment (up to 64 bytes). Only view-sized requests have an
+/// additional side limit: Canvas uses natural pixels as crop coordinates.
+fn thumbnail_limit(requested: u32, (width, height): (u32, u32), bytes_per_pixel: usize) -> u32 {
+    let (w0, h0) = (u64::from(width), u64::from(height));
+    let (long, short) = (w0.max(h0), w0.min(h0));
+    let limit = if requested == 0 {
+        u32::MAX
+    } else {
+        requested.min(MAX_THUMBNAIL_SIDE)
+    };
+    if short == 0 {
+        return limit.min(2048);
+    }
+    let bpp = bytes_per_pixel.max(1) as u64;
+    let budget = DECODED_BYTES as u64;
+    let fits = |side: u64| {
+        let (w, h) = if w0 >= h0 {
+            (side, (side * short).div_ceil(long))
+        } else {
+            ((side * short).div_ceil(long), side)
+        };
+        let stride = w.saturating_mul(bpp).next_multiple_of(64);
+        stride.saturating_mul(h) <= budget
+    };
+    let mut high = long.min(u64::from(limit)).min(budget / bpp);
+    if fits(high) {
+        return high as u32;
+    }
+
+    // The shorter edge rounds to whole pixels, even for an extremely thin image.
+    let mut low = 1;
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        if fits(mid) {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low as u32
+}
+
+fn frame_cost(image: &CGImage) -> usize {
+    CGImage::bytes_per_row(Some(image)).saturating_mul(CGImage::height(Some(image)))
+}
+
+/// Estimated decoded bytes per pixel before ImageIO allocates the raster.
+/// Known 8-bit natural rasters use their actual channel count (so 8-bit
+/// grayscale preserves natural Canvas crop coordinates); filtered, wide-color,
+/// or unknown-depth inputs keep conservative headroom.
+unsafe fn estimated_bpp(
+    source: &CGImageSource,
+    index: usize,
+    max_pixels: u32,
+    filtered: bool,
+) -> usize {
+    if max_pixels != 0 {
+        return 8;
+    }
+    // SAFETY: valid ImageIO source and index; dictionary keys are CoreFoundation constants.
+    let Some(properties) = (unsafe { source.properties_at_index(index, None) }) else {
+        return 8;
+    };
+    let dict = unsafe { properties.cast_unchecked::<CFString, CFType>() };
+    let depth = dict
+        .get(unsafe { kCGImagePropertyDepth })
+        .and_then(|v| v.downcast_ref::<CFNumber>()?.as_i64());
+    if !depth.is_some_and(|d| (1..=8).contains(&d)) {
+        return 8;
+    }
+    if !filtered {
+        let is_gray = dict
+            .get(unsafe { kCGImagePropertyColorModel })
+            .is_some_and(|v| {
+                v.downcast_ref::<CFString>()
+                    .is_some_and(|m| m == unsafe { kCGImagePropertyColorModelGray })
+            });
+        if is_gray {
+            let has_alpha = dict
+                .get(unsafe { kCGImagePropertyHasAlpha })
+                .is_some_and(|v| v.downcast_ref::<CFBoolean>().is_some_and(|b| b.as_bool()));
+            return if has_alpha { 2 } else { 1 };
+        }
+    }
+    4
+}
+
 /// Decodes (and downsamples, blurs) with ImageIO. Animated GIF / PNG /
 /// WebP / HEIF images become an animated `UIImage` whose frames repeat for
 /// their delays; a multi-size icon or multi-page file shows one image, the
@@ -1017,53 +1136,94 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
         blur,
         matrix,
     } = d;
+    let filtered = blur > 0.0 || matrix.is_some();
     // SAFETY: valid data and option dictionaries of the documented types.
     unsafe {
         let source = CGImageSource::with_data(data, None)?;
+        let (width, height) = source_size(&source);
+        let shown = image_source::shown(&source, max_pixels, MAX_FRAMES);
         let yes: &CFType = kCFBooleanTrue?;
-        let max = CFNumber::new_cgfloat(max_pixels as CGFloat);
-        let mut keys: Vec<&CFString> = vec![
+        let keys = [
             kCGImageSourceCreateThumbnailFromImageAlways,
             kCGImageSourceCreateThumbnailWithTransform,
             kCGImageSourceShouldCacheImmediately,
+            kCGImageSourceThumbnailMaxPixelSize,
         ];
-        let mut values: Vec<&CFType> = vec![yes, yes, yes];
-        if max_pixels > 0 {
-            keys.push(kCGImageSourceThumbnailMaxPixelSize);
-            values.push(&max);
-        }
-        let options = CFDictionary::from_slices(&keys, &values);
-        let options: &CFDictionary = options.as_opaque();
-        let frame = |i: usize| -> Option<Retained<UIImage>> {
-            let image = source.thumbnail_at_index(i, Some(options))?;
-            let image = match blur > 0.0 || matrix.is_some() {
+        let frame = |i: usize| -> Option<(Retained<UIImage>, usize, u32)> {
+            let bpp = estimated_bpp(&source, i, max_pixels, filtered);
+            let max = CFNumber::new_cgfloat(thumbnail_limit(
+                max_pixels,
+                image_source::image_size(&source, i),
+                bpp,
+            ) as CGFloat);
+            let values: [&CFType; 4] = [yes, yes, yes, &max];
+            let options = CFDictionary::from_slices(&keys, &values);
+            let image = source.thumbnail_at_index(i, Some(options.as_opaque()))?;
+            let image = match filtered {
                 true => crate::blur::filtered(&image, blur, matrix).unwrap_or(image),
                 false => image,
             };
-            Some(UIImage::imageWithCGImage_scale_orientation(
-                &image,
-                scale as CGFloat,
-                UIImageOrientation::Up,
+            let cost = frame_cost(&image);
+            if cost > DECODED_BYTES {
+                return None;
+            }
+            let decoded_long =
+                CGImage::width(Some(&image)).max(CGImage::height(Some(&image))) as u32;
+            Some((
+                UIImage::imageWithCGImage_scale_orientation(
+                    &image,
+                    scale as CGFloat,
+                    UIImageOrientation::Up,
+                ),
+                cost,
+                decoded_long,
             ))
         };
-        let (width, height) = source_size(&source);
-        let decoded = |image| DecodedImage {
+        let (first, first_cost, first_long) = frame(shown.start)?;
+        let first_bpp = estimated_bpp(&source, shown.start, max_pixels, filtered);
+        let max_useful = thumbnail_limit(MAX_THUMBNAIL_SIDE, (width, height), first_bpp);
+        let can_sharpen = max_pixels > 0 && first_long < max_useful;
+        let decoded = |image, cost| DecodedImage {
             image,
             width,
             height,
+            cost,
+            can_sharpen,
         };
-        // An animation's frames, or the one image of a still file (an
-        // icon's that fits the size shown, any other's primary image).
-        let shown = image_source::shown(&source, max_pixels, MAX_FRAMES);
-        if shown.len() <= 1 {
-            return frame(shown.start).map(decoded);
+        if shown.len() == 1 {
+            return Some(decoded(first, first_cost));
         }
+        // Preflight the frames we would play before asking ImageIO to
+        // composite later frames. Even a thumbnail may need the original canvas.
+        let mut budget = DECODED_BYTES;
+        let fits = shown.clone().all(|i| {
+            let (w, h) = image_source::image_size(&source, i);
+            let bytes = (w.max(width) as usize)
+                .saturating_mul(h.max(height) as usize)
+                .saturating_mul(4);
+            if bytes == 0 || bytes > budget {
+                return false;
+            }
+            budget -= bytes;
+            true
+        });
+        if !fits {
+            return Some(decoded(first, first_cost));
+        }
+        let mut cost = first_cost;
         let mut frames = Vec::with_capacity(shown.len());
-        for i in shown {
-            let Some(image) = frame(i) else { break };
+        frames.push((first, image_source::frame_delay(&source, shown.start)));
+        for i in shown.skip(1) {
+            let Some((image, bytes, _)) =
+                frame(i).filter(|(_, bytes, _)| *bytes <= DECODED_BYTES - cost)
+            else {
+                let (first, _) = frames.swap_remove(0);
+                return Some(decoded(first, first_cost));
+            };
+            cost += bytes;
             frames.push((image, image_source::frame_delay(&source, i)));
         }
-        animated(frames).map(decoded)
+        animated(frames).map(|image| decoded(image, cost))
     }
 }
 
@@ -1075,12 +1235,12 @@ fn animated(frames: Vec<(Retained<UIImage>, u32)>) -> Option<Retained<UIImage>> 
         if b == 0 { a } else { gcd(b, a % b) }
     }
     let unit = frames.iter().fold(0, |g, &(_, d)| gcd(g, d)).max(1);
-    let total: u32 = frames.iter().map(|&(_, d)| d).sum();
+    let total: u64 = frames.iter().map(|&(_, d)| u64::from(d)).sum();
     // Very uneven delays: a coarser unit keeps the frame list short.
-    let unit = unit.max(total / 2000);
+    let unit = u64::from(unit).max(total / 2000);
     let mut sequence = Vec::new();
     for (image, delay) in &frames {
-        for _ in 0..(delay / unit).max(1) {
+        for _ in 0..(u64::from(*delay) / unit).max(1) {
             sequence.push(image.clone());
         }
     }
@@ -1093,6 +1253,7 @@ mod tests {
     use super::*;
 
     const ICON: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="#000"/></svg>"##;
+    #[cfg(feature = "svg")]
     const LOGO: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="24"><rect width="24" height="24" fill="#f00"/><rect x="24" width="24" height="24" fill="#00f"/></svg>"##;
 
     fn decoding(max_pixels: u32, scale: f64) -> Decoding {
@@ -1141,6 +1302,7 @@ mod tests {
         pixels[i..i + 4].try_into().unwrap()
     }
 
+    #[cfg(feature = "svg")]
     #[test]
     fn svg_decodes_at_the_requested_size() {
         let icon = decode(&CFData::from_bytes(ICON), decoding(54, 3.0)).unwrap();
@@ -1176,6 +1338,235 @@ mod tests {
         let size = unsafe { natural.image.size() };
         assert_eq!((size.width, size.height), (48.0, 24.0));
         assert!(decode(&CFData::from_bytes(b"<svg><rect"), decoding(24, 1.0)).is_none());
+    }
+
+    fn solid_frame(width: usize, height: usize, red: f64) -> CFRetained<CGImage> {
+        use nsh_platform_apple::canvas_image::bitmap_context;
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{CGBitmapContextCreateImage, CGContext};
+
+        let context = bitmap_context(width, height).unwrap();
+        CGContext::set_rgb_fill_color(Some(&context), red, 0.0, 1.0 - red, 1.0);
+        CGContext::fill_rect(
+            Some(&context),
+            CGRect::new(CGPoint::ZERO, CGSize::new(width as f64, height as f64)),
+        );
+        CGBitmapContextCreateImage(Some(&context)).unwrap()
+    }
+
+    fn gif(side: usize, frames: usize) -> Vec<u8> {
+        use objc2_core_foundation::{CFMutableData, CFString};
+        use objc2_image_io::CGImageDestination;
+
+        let out = CFMutableData::new(None, 0).unwrap();
+        let red = solid_frame(side, side, 1.0);
+        let blue = solid_frame(side, side, 0.0);
+        // SAFETY: valid mutable GIF data, exactly the declared number of frames.
+        unsafe {
+            let writer = CGImageDestination::with_data(
+                &out,
+                &CFString::from_str("com.compuserve.gif"),
+                frames,
+                None,
+            )
+            .unwrap();
+            for i in 0..frames {
+                writer.add_image(if i % 2 == 0 { &red } else { &blue }, None);
+            }
+            assert!(writer.finalize());
+        }
+        out.to_vec()
+    }
+
+    #[test]
+    fn decoded_animation_budget_keeps_small_animations_and_shows_only_the_first_large_frame() {
+        let small = decode(&CFData::from_bytes(&gif(16, 2)), decoding(0, 1.0)).unwrap();
+        // SAFETY: plain getters on immutable images.
+        assert_eq!(unsafe { small.image.images() }.unwrap().count(), 2);
+        let large = decode(&CFData::from_bytes(&gif(1024, 17)), decoding(0, 1.0)).unwrap();
+        // 17 × 4 MiB of decoded frames exceeds 64 MiB despite the small GIF file.
+        // SAFETY: a plain getter on an immutable image.
+        assert!(unsafe { large.image.images() }.is_none());
+        assert_eq!(pixel(&cg(&large), 0, 0), [255, 0, 0, 255]);
+        assert_eq!(large.cost, 4 << 20);
+    }
+
+    #[test]
+    fn zoom_decodes_tall_rasters_at_the_larger_scale_with_a_pixel_ceiling() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        let png = encode(&solid_frame(512, 4200, 1.0), ImageFormat::Png).unwrap();
+        let data = CFData::from_bytes(&png);
+        let decode_at_zoom = |zoom| {
+            let limit = display_pixels(660.0, 3.0, zoom);
+            decode(&data, decoding(limit, 3.0)).unwrap()
+        };
+        let fit = decode_at_zoom(1.0);
+        assert_eq!(CGImage::height(Some(&cg(&fit))), 1980);
+        let zoomed = decode_at_zoom(4.0);
+        assert_eq!(CGImage::height(Some(&cg(&zoomed))), 4200);
+        assert_eq!(CGImage::width(Some(&cg(&zoomed))), 512);
+        assert_eq!((zoomed.width, zoomed.height), (512, 4200));
+        assert_eq!(display_pixels(4000.0, 3.0, 4.0), MAX_THUMBNAIL_SIDE);
+        let square = thumbnail_limit(MAX_THUMBNAIL_SIDE, (6000, 6000), 8) as usize;
+        assert!(square * square * 8 <= DECODED_BYTES);
+    }
+
+    #[test]
+    fn natural_rasters_keep_canvas_crop_coordinates_until_they_exceed_the_budget() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+
+        let wide_png = encode(&solid_frame(9000, 16, 1.0), ImageFormat::Png).unwrap();
+        let wide = decode(&CFData::from_bytes(&wide_png), decoding(0, 2.0)).unwrap();
+        let image = cg(&wide);
+        assert_eq!(
+            (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
+            (9000, 16)
+        );
+        let crop = CGImage::with_image_in_rect(
+            Some(&image),
+            CGRect::new(CGPoint::new(8700.0, 0.0), CGSize::new(32.0, 16.0)),
+        )
+        .unwrap();
+        assert_eq!(CGImage::width(Some(&crop)), 32);
+        assert_eq!(pixel(&crop, 0, 0), [255, 0, 0, 255]);
+
+        assert_eq!(thumbnail_limit(0, (3500, 3500), 4), 3500);
+        let large_png = encode(&solid_frame(4200, 4200, 1.0), ImageFormat::Png).unwrap();
+        let large = decode(&CFData::from_bytes(&large_png), decoding(0, 2.0)).unwrap();
+        assert_eq!(CGImage::width(Some(&cg(&large))), 4096);
+        assert!(large.cost <= DECODED_BYTES);
+    }
+
+    #[test]
+    fn natural_4_3_png_scales_within_stride_aligned_budget() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        let png = encode(&solid_frame(6000, 4500, 1.0), ImageFormat::Png).unwrap();
+        let decoded = decode(&CFData::from_bytes(&png), decoding(0, 2.0))
+            .expect("4:3 PNG must scale inside stride-aligned 64 MiB budget rather than failing");
+        assert_eq!((decoded.width, decoded.height), (6000, 4500));
+        assert!(decoded.cost <= DECODED_BYTES);
+        assert!(!decoded.can_sharpen);
+    }
+
+    #[test]
+    fn grayscale_natural_png_preserves_dimensions_and_reports_actual_cost() {
+        use objc2_core_foundation::{CFMutableData, CFString, CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+            kCGColorSpaceGenericGrayGamma2_2,
+        };
+        use objc2_image_io::CGImageDestination;
+
+        let (w, h) = (3500usize, 5000usize);
+        let mut pixels = vec![180u8; w * h];
+        // SAFETY: `pixels` holds `w * h` bytes and outlives the bitmap context.
+        let gray_cg = unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceGenericGrayGamma2_2)).unwrap();
+            let ctx = CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+            .unwrap();
+            CGBitmapContextCreateImage(Some(&ctx)).unwrap()
+        };
+        let out = CFMutableData::new(None, 0).unwrap();
+        // SAFETY: valid mutable PNG destination with 1 image.
+        unsafe {
+            let writer =
+                CGImageDestination::with_data(&out, &CFString::from_str("public.png"), 1, None)
+                    .unwrap();
+            writer.add_image(&gray_cg, None);
+            assert!(writer.finalize());
+        }
+        let decoded = decode(&CFData::from_bytes(&out.to_vec()), decoding(0, 2.0)).unwrap();
+        let image = cg(&decoded);
+        assert_eq!(
+            (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
+            (3500, 5000)
+        );
+        let crop = CGImage::with_image_in_rect(
+            Some(&image),
+            CGRect::new(CGPoint::new(0.0, 4950.0), CGSize::new(32.0, 32.0)),
+        )
+        .unwrap();
+        assert_eq!(
+            (CGImage::width(Some(&crop)), CGImage::height(Some(&crop))),
+            (32, 32)
+        );
+        assert_eq!(decoded.cost, CGImage::bytes_per_row(Some(&image)) * 5000);
+        assert!(decoded.cost < 20 << 20, "actual 8bpp cost, not 4x RGBA");
+    }
+
+    #[test]
+    fn long_small_animation_plays_first_max_frames_within_budget() {
+        let data = gif(64, MAX_FRAMES + 1);
+        let decoded = decode(&CFData::from_bytes(&data), decoding(0, 1.0)).unwrap();
+        // SAFETY: plain getter on an immutable image.
+        let frames = unsafe { decoded.image.images() }.expect(
+            "small 601-frame GIF must play its first MAX_FRAMES rather than turning static",
+        );
+        assert!(frames.count() >= MAX_FRAMES);
+        assert!(decoded.cost <= DECODED_BYTES);
+    }
+
+    #[test]
+    fn can_sharpen_stops_refining_at_natural_or_budget_ceiling() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        // 128 px animated GIF already at natural size when requested at 300 px:
+        // zooming must not re-decode and restart playback.
+        let anim = decode(&CFData::from_bytes(&gif(128, 2)), decoding(300, 2.0)).unwrap();
+        assert!(!anim.can_sharpen);
+
+        // Tall PNG refines from 1x up to natural height, then stops.
+        let tall = encode(&solid_frame(512, 4200, 1.0), ImageFormat::Png).unwrap();
+        let tall_data = CFData::from_bytes(&tall);
+        let fit = decode(&tall_data, decoding(1980, 3.0)).unwrap();
+        assert!(fit.can_sharpen);
+        let zoomed = decode(&tall_data, decoding(7920, 3.0)).unwrap();
+        assert!(!zoomed.can_sharpen);
+
+        // Large square PNG hitting the 64 MiB budget ceiling also stops refining.
+        let huge = encode(&solid_frame(6000, 6000, 1.0), ImageFormat::Png).unwrap();
+        let capped = decode(&CFData::from_bytes(&huge), decoding(7920, 3.0)).unwrap();
+        assert!(!capped.can_sharpen);
+
+        // Multi-size ICO at 32 px still refines up to its 48 px entry, then stops.
+        let icon = CFData::from_bytes(&ico(&[16, 32, 48]));
+        let mid = decode(&icon, decoding(32, 2.0)).unwrap();
+        assert!(mid.can_sharpen);
+        let top = decode(&icon, decoding(48, 2.0)).unwrap();
+        assert!(!top.can_sharpen);
+
+        // Square SVG stops refining once it reaches the 4096×4096 pixel budget.
+        #[cfg(feature = "svg")]
+        {
+            let svg_small = decode(&CFData::from_bytes(ICON), decoding(54, 3.0)).unwrap();
+            assert!(svg_small.can_sharpen);
+            let svg_max = decode(&CFData::from_bytes(ICON), decoding(4096, 3.0)).unwrap();
+            assert_eq!(CGImage::width(Some(&cg(&svg_max))), 4096);
+            assert!(!svg_max.can_sharpen);
+        }
+    }
+
+    #[cfg(not(feature = "svg"))]
+    #[test]
+    fn svg_fails_cleanly_without_the_renderer() {
+        let data = CFData::from_bytes(ICON);
+        assert!(info_size(&data).is_none());
+        assert!(decode(&data, decoding(48, 2.0)).is_none());
     }
 
     /// An ICO of PNGs `sides` pixels square, in that order, as favicons
@@ -1221,6 +1612,7 @@ mod tests {
         assert_eq!(info_size(&icon), Some((48, 48)));
     }
 
+    #[cfg(feature = "svg")]
     #[test]
     fn svg_info_reports_points() {
         assert_eq!(info_size(&CFData::from_bytes(ICON)), Some((24, 24)));
@@ -1233,6 +1625,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "svg")]
     #[test]
     fn svg_tints_through_alpha() {
         // `tintColor` shows a color through the image's alpha.
@@ -1263,5 +1656,74 @@ mod tests {
         let image = cg(&inverted);
         assert_eq!(pixel(&image, 24, 24), [255, 255, 255, 255]);
         assert_eq!(pixel(&image, 1, 1)[3], 0);
+    }
+
+    fn mount_image_source(src: nsh_core::element::ImageSrc) -> nsh_core::ImageSource {
+        use std::cell::RefCell;
+
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Points, Size, element::Root, prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<nsh_core::element::ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.with_borrow_mut(|s| *s = Some(src));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        core.commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("image mount item")
+    }
+
+    #[test]
+    fn rgba_sources_skip_nscache_while_static_sources_cache() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+
+        let rgba = mount_image_source(nsh_core::element::ImageSrc::rgba(2, 2, vec![255u8; 16]));
+        let rgba_key = ImageLoader::key(&rgba.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(1, &rgba.uri, rgba.data.as_ref(), 0, 1.0, Look::default()),
+            Request::Pending
+        ));
+        assert!(loader.inflight[&rgba_key].transient);
+        assert_eq!(loader.finish(&rgba_key, &Ok(decoded.clone())), vec![1]);
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&rgba_key)) }.is_none());
+
+        let static_src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
+            std::str::from_utf8(ICON).unwrap(),
+        ));
+        let static_key = ImageLoader::key(&static_src.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(
+                2,
+                &static_src.uri,
+                static_src.data.as_ref(),
+                0,
+                1.0,
+                Look::default()
+            ),
+            Request::Pending
+        ));
+        assert!(!loader.inflight[&static_key].transient);
+        assert_eq!(loader.finish(&static_key, &Ok(decoded)), vec![2]);
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&static_key)) }.is_some());
     }
 }
