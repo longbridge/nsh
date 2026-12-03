@@ -8066,7 +8066,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_escape();
+                    self.overlay_cancel();
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8550,10 +8550,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust
-                || self.components.js_keys
-                || self.overlay_state.cancel
-                || self.overlay_state.hint_escape,
+            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
         });
     }
 

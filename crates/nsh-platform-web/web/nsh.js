@@ -10379,10 +10379,10 @@ class Player {
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
       // A text taken from its start gets its list marker before it.
-      if (from === 0 && from < to && run === run.parentNode.querySelector(".nsh-run")) {
+      if (from === 0 && from < to) {
         markers ??= this.listMarkers();
         const marker = markers.get(run.parentNode);
-        if (marker) write(run, marker + " ");
+        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
       }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));

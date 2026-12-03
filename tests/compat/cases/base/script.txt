@@ -5624,6 +5624,8 @@ style text:− opacity 0.5
 absent 2
 # The added line's row in the app's row height.
 frame id:diff-line:new:2 0 0 22 30
+expect PadContent 126
+expect PadHunk 0@54
 # Tapping code with selectLineOnPress selects the line and emits onLineNumberPress.
 tap text:B
 expect CodePressed new 1 #2
@@ -5634,6 +5636,7 @@ covers [props] DiffView.classes
 covers [props] DiffView.styles
 covers [props] DiffView.lineNumbers
 covers [props] DiffView.lineHeight
+covers [props] contentInset
 covers [props] DiffView.selectLineOnPress
 
 # base-rich-editor-content-size

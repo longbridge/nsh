@@ -10729,6 +10729,152 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
     }
 }
 
+/// `overflow-hidden text-ellipsis whitespace-nowrap` is cut as `truncate`;
+/// without clipping or an ellipsis set, the line overflows.
+#[test]
+fn a_clipped_nowrap_text_with_an_ellipsis_is_cut_at_its_box() {
+    // `(max_lines, no_wrap, width)` of a long text in an 80pt view.
+    fn laid(view: &str, text: Op) -> (u32, bool, f32) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                class_op(2, view),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                text,
+                Op::CreateText {
+                    id: 4,
+                    text: "hello world this is a long title".into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        mounted_text(&batch).unwrap()
+    }
+    fn mounted_text(batch: &MountBatch) -> Option<(u32, bool, f32)> {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id: 3,
+                text,
+                content,
+                ..
+            } => Some((text.max_lines, text.no_wrap, content.size.width.0)),
+            _ => None,
+        })
+    }
+    let cut = (1, false, 80.0);
+    let truncate = laid("w-20", class_op(3, "truncate"));
+    assert_eq!(truncate, cut);
+    for classes in [
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+        "overflow-hidden text-ellipsis whitespace-nowrap line-clamp-none",
+    ] {
+        assert_eq!(laid("w-20", class_op(3, classes)), cut, "{classes}");
+    }
+    // `white-space` inherits; `overflow` and `text-overflow` are the text's.
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            class_op(3, "overflow-hidden text-ellipsis")
+        ),
+        cut
+    );
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            style_op(
+                3,
+                &[
+                    ("overflow", StyleValue::Str("hidden")),
+                    ("textOverflow", StyleValue::Str("ellipsis")),
+                ],
+            ),
+        ),
+        cut
+    );
+    for classes in [
+        "overflow-hidden text-clip whitespace-nowrap",
+        "text-ellipsis whitespace-nowrap",
+        "overflow-hidden whitespace-nowrap",
+    ] {
+        let (max_lines, no_wrap, width) = laid("w-20", class_op(3, classes));
+        assert_eq!((max_lines, no_wrap), (0, true), "{classes}");
+        assert!(width > 80.0, "{classes}: one line past the box, {width}");
+    }
+
+    // Toggling the clipping updates the line.
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-20"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            class_op(3, "overflow-hidden text-ellipsis whitespace-nowrap"),
+            Op::CreateText {
+                id: 4,
+                text: "hello world this is a long title".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
+    c.apply(class_op(3, "text-ellipsis whitespace-nowrap"))
+        .unwrap();
+    let (max_lines, no_wrap, _) = mounted_text(&c.commit().unwrap()).unwrap();
+    assert_eq!((max_lines, no_wrap), (0, true));
+    c.apply(class_op(
+        3,
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+    ))
+    .unwrap();
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
+}
+
 #[test]
 fn text_inherits_from_views_and_classes_set_props() {
     let mut c = core();
@@ -24895,6 +25041,78 @@ mod painter {
         };
         assert_eq!(id, quarter);
         assert_eq!(scale(drawing), (4.0, 4.0));
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_renders_inline_image_src_bytes() {
+        #[component]
+        fn BlobSvg() -> impl IntoElement {
+            let first = crate::ImageSource::default()
+                .with_bytes("image/svg+xml", ICON.as_bytes().to_vec().into());
+            let second = crate::ImageSource::default().with_bytes(
+                "image/svg+xml",
+                ICON.replace(r#"fill="none""#, r#"fill="red""#)
+                    .into_bytes()
+                    .into(),
+            );
+            let first = crate::element::ImageSrc {
+                uri: first.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: first.data,
+            };
+            let second = crate::element::ImageSrc {
+                uri: second.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: second.data,
+            };
+            let current = signal(first);
+            view()
+                .items_start()
+                .on_press(move || current.set(second.clone()))
+                .child(svg(move || current.get()))
+        }
+
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<BlobSvg>(|| ()));
+        let batch = c.commit().unwrap();
+        let (canvas_id, drawing) = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { id, drawing } if !drawing.ops.is_empty() => {
+                    Some((*id, drawing.clone()))
+                }
+                _ => None,
+            })
+            .expect("svg(ImageSrc) with inline bytes should parse and emit drawing ops");
+        assert_eq!(
+            frame_of(&batch, canvas_id).unwrap().size,
+            size(px(24.0), px(24.0))
+        );
+        assert!(!drawing.ops.is_empty());
+
+        let trigger = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(c.component_event(trigger, EventKind::Press, &EventPayload::None));
+        let next = c.commit().unwrap();
+        let updated = next
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { drawing, .. } if !drawing.ops.is_empty() => Some(drawing),
+                _ => None,
+            })
+            .expect("replacing svg(ImageSrc) inline bytes should emit updated drawing ops");
+        assert_ne!(updated.ops, drawing.ops);
     }
 
     /// An app that sets its own design tokens while it runs.
@@ -40879,7 +41097,7 @@ fn a_tooltip_shows_at_once_after_the_pointer_left_one_it_showed() {
 }
 
 #[test]
-fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() {
+fn a_press_ends_the_tooltips_grace_period_and_the_focus_starts_none() {
     use crate::{platform::InputModality, tailwind::state::FOCUSED};
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();
@@ -40899,14 +41117,6 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
         c.run_component_tasks();
         c.commit();
     };
-    let escape = |c: &mut Core<FakeEngine>| {
-        c.component_event(
-            ROOT_ID,
-            EventKind::KeyCommand,
-            &EventPayload::Value(PayloadValue::Number(overlay::ESCAPE_BINDING as f64)),
-        );
-        c.commit();
-    };
     // Shown on the first tool, then at once on the second.
     c.component_event(2, EventKind::MouseEnter, &mouse);
     wait(&mut c, 500);
@@ -40923,20 +41133,6 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
     c.component_event(2, EventKind::MouseEnter, &mouse);
     c.commit();
     assert!(!tooltip_shown(&c, 2), "a press ends the grace period");
-    wait(&mut c, 500);
-    assert!(tooltip_shown(&c, 2));
-    // Escape the same: shown at once on the second, Escape hides it, and
-    // the first waits again.
-    c.component_event(2, EventKind::MouseLeave, &mouse);
-    c.component_event(8, EventKind::MouseEnter, &mouse);
-    c.commit();
-    assert!(tooltip_shown(&c, 8));
-    escape(&mut c);
-    assert!(!tooltip_shown(&c, 8), "Escape hides it");
-    c.component_event(8, EventKind::MouseLeave, &mouse);
-    c.component_event(2, EventKind::MouseEnter, &mouse);
-    c.commit();
-    assert!(!tooltip_shown(&c, 2), "Escape ends the grace period");
     wait(&mut c, 500);
     assert!(tooltip_shown(&c, 2));
     c.component_event(2, EventKind::MouseLeave, &mouse);
@@ -40964,6 +41160,200 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
     assert!(!tooltip_shown(&c, 8), "nor does the focus leaving");
     wait(&mut c, 500);
     assert!(tooltip_shown(&c, 8));
+}
+
+/// A field (8) and a button (2) with a tooltip on Windows, whose tooltips
+/// follow the keyboard's focus too, for the tests of Escape with a tooltip
+/// up.
+fn escape_tooltip_core() -> Core<FakeEngine> {
+    let mut c = toolbar_core(&[2, 8]);
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    give_tooltip(&mut c, 2, 4, "Close search");
+    c
+}
+
+/// Commits `c`, keeping the last keymap it mounts in `mounted`.
+fn commit_keymap(c: &mut Core<FakeEngine>, mounted: &mut Option<Arc<crate::keymap::Keymap>>) {
+    let Some(batch) = c.commit() else { return };
+    for item in &batch.items {
+        if let MountItem::Keymap(keymap) = item {
+            *mounted = Some(keymap.clone());
+        }
+    }
+}
+
+/// What Escape does with the `mounted` keymap, the focus `editing` text or
+/// on a `control`.
+fn escape_match(
+    mounted: &Option<Arc<crate::keymap::Keymap>>,
+    editing: bool,
+    control: bool,
+) -> crate::keymap::KeyMatch {
+    let escape = crate::keymap::Keystroke::parse_with("escape", false).unwrap();
+    mounted.as_ref().map_or(crate::keymap::KeyMatch::None, |k| {
+        k.find_at(ROOT_ID, escape, editing, control, false)
+    })
+}
+
+/// The app's (JS's) keymap: Escape as binding 1 when `bound`.
+fn app_escape(bound: bool) -> Op {
+    use crate::keymap::{KeyBinding, Keymap, Keystroke, When};
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::Keymap(Arc::new(Keymap::new(if bound {
+            vec![KeyBinding::new(1, escape, When::Always, false)]
+        } else {
+            Vec::new()
+        }))),
+    }
+}
+
+/// The pointer comes to rest on `id` for the tooltip's delay.
+fn rest_pointer(
+    c: &mut Core<FakeEngine>,
+    clock: &crate::time::Clock,
+    id: NodeId,
+    mounted: &mut Option<Arc<crate::keymap::Keymap>>,
+) {
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    c.component_event(id, EventKind::MouseEnter, &mouse);
+    commit_keymap(c, mounted);
+    clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+    c.run_component_tasks();
+    commit_keymap(c, mounted);
+}
+
+/// The platform reports binding `id` fired; whether the core took it (JS's
+/// go on to JS).
+fn fire_binding(c: &mut Core<FakeEngine>, id: u32) -> bool {
+    c.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(PayloadValue::Number(f64::from(id))),
+    )
+}
+
+#[test]
+fn a_tooltip_binds_no_key_and_leaves_escape_as_it_is_without_one() {
+    use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // A search field (8) and the button that closes it (2): the button
+    // took the place of the one that opened the search, under the pointer.
+    let mut c = escape_tooltip_core();
+    let mut mounted = None;
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(8, FOCUSED);
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
+    // The pointer's tooltip binds nothing: an Escape nothing takes goes on
+    // to the platform as without it.
+    rest_pointer(&mut c, &clock, 2, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    assert_eq!(escape_match(&mounted, false, false), KeyMatch::None);
+    assert_eq!(escape_match(&mounted, true, false), KeyMatch::None);
+    // The field's Escape is the field's on the first press, and the
+    // tooltip stays: it follows the pointer only.
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(escape_match(&mounted, true, false), KeyMatch::Fire(1));
+    assert!(!fire_binding(&mut c, 1), "JS's binding goes on to JS");
+    commit_keymap(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2), "Escape is not the tooltip's");
+}
+
+#[test]
+fn a_tooltip_on_a_view_a_click_focused_binds_no_key() {
+    use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = escape_tooltip_core();
+    let mut mounted = None;
+    // A click focused the button; its tooltip is the resting pointer's.
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(2, FOCUSED);
+    commit_keymap(&mut c, &mut mounted);
+    rest_pointer(&mut c, &clock, 2, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::None);
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::Fire(1));
+    assert!(!fire_binding(&mut c, 1));
+    commit_keymap(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+}
+
+#[test]
+fn a_tooltip_the_keyboard_focus_shows_binds_no_key() {
+    use crate::{keymap::KeyMatch, platform::InputModality, tailwind::state::FOCUSED};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = escape_tooltip_core();
+    let mut mounted = None;
+    commit_keymap(&mut c, &mut mounted);
+    // Tab brings the focus to the button: its tooltip shows at once, until
+    // the focus leaves.
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(2, FOCUSED);
+    commit_keymap(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::None);
+    apply(&mut c, vec![app_escape(true)]);
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(escape_match(&mounted, false, true), KeyMatch::Fire(1));
+    assert!(!fire_binding(&mut c, 1));
+    commit_keymap(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2), "Escape is not the tooltip's");
+    c.set_states(2, 0);
+    c.set_states(8, FOCUSED);
+    commit_keymap(&mut c, &mut mounted);
+    assert!(!tooltip_shown(&c, 2), "the focus leaving hides it");
+}
+
+#[test]
+fn escape_closes_a_popup_on_the_first_press_with_a_tooltip_up() {
+    use crate::keymap::KeyMatch;
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = escape_tooltip_core();
+    let mut mounted = None;
+    // A popup listening to `onCancel` at the field.
+    add(&mut c, 20, Tag::Overlay, 8, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(8)),
+            ),
+            Op::Listen {
+                id: 20,
+                event: EventKind::Cancel,
+                enabled: true,
+            },
+        ],
+    );
+    commit_keymap(&mut c, &mut mounted);
+    assert_eq!(
+        escape_match(&mounted, false, false),
+        KeyMatch::Fire(overlay::ESCAPE_BINDING)
+    );
+    rest_pointer(&mut c, &clock, 2, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    js_events(&mut c);
+    assert!(fire_binding(&mut c, overlay::ESCAPE_BINDING));
+    commit_keymap(&mut c, &mut mounted);
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(20, EventKind::Cancel, EventPayload::None)),
+        "the first Escape is the popup's: {events:?}"
+    );
 }
 
 #[test]
@@ -46516,6 +46906,105 @@ fn a_relayout_boundary_that_overflows_more_lays_its_parent_out_again() {
         _ => None,
     });
     assert_eq!(content, Some(500.0));
+}
+
+/// A view in `parent` styled `props`.
+fn styled_view(id: NodeId, parent: NodeId, props: &[(&str, StyleValue<'_>)]) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(id, props),
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// Layouts are cached without the sides of their parent's size they do not
+/// read (`layout_tree::reads_parent`), and follow those they do: a box at
+/// most, and one at least, half the height of its block parent as only that
+/// height changes (a block gives its children no height of their own), and
+/// a box padded by a tenth of its parent's width, at a width of its own, as
+/// only that width does.
+#[test]
+fn layouts_follow_the_parent_sizes_their_percentages_read() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let block = |height: f32| style_op(2, &[("display", Str("block")), ("height", Number(height))]);
+    let column = |width: f32| {
+        style_op(
+            6,
+            &[("width", Number(width)), ("alignItems", Str("flex-start"))],
+        )
+    };
+    let mut ops = styled_view(2, ROOT_ID, &[]);
+    ops.push(block(100.0));
+    ops.extend(styled_view(3, 2, &[("maxHeight", Str("50%"))]));
+    ops.extend(styled_view(4, 3, &[("height", Number(150.0))]));
+    ops.extend(styled_view(5, 2, &[("minHeight", Str("50%"))]));
+    ops.extend(styled_view(6, ROOT_ID, &[]));
+    ops.push(column(300.0));
+    ops.extend(styled_view(
+        7,
+        6,
+        &[
+            ("width", Number(100.0)),
+            ("height", Number(20.0)),
+            ("paddingLeft", Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(8, 7, &[("height", Number(10.0))]));
+    apply(&mut c, ops);
+    c.commit();
+    let frame = |c: &Core<FakeEngine>, id: NodeId| c.nodes[c.key(id).unwrap() as usize].frame;
+    assert_eq!(frame(&c, 3).size.height, px(50.0));
+    assert_eq!(frame(&c, 5).size.height, px(50.0));
+    assert_eq!(frame(&c, 8).origin.x, px(30.0));
+    apply(&mut c, vec![block(200.0), column(400.0)]);
+    c.commit();
+    assert_eq!(frame(&c, 3).size.height, px(100.0));
+    assert_eq!(frame(&c, 5).size.height, px(100.0));
+    assert_eq!(frame(&c, 8).origin.x, px(40.0));
+}
+
+/// A column whose height changes as a row in it grows (a text a scroll view
+/// makes, measured for real) lays that row out again, not the others: their
+/// layouts are cached without their parent's height, which they do not
+/// read. Four times the rows, the same work.
+#[test]
+fn rows_keep_their_layouts_as_their_column_grows() {
+    let work = |rows: u32| {
+        let mut c = core();
+        let mut ops = styled_view(2, ROOT_ID, &[]);
+        for i in 0..rows {
+            let (row, inner) = (10 + 2 * i, 11 + 2 * i);
+            ops.extend(styled_view(row, 2, &[]));
+            ops.extend(styled_view(
+                inner,
+                row,
+                &[("height", StyleValue::Number(20.0))],
+            ));
+        }
+        apply(&mut c, ops);
+        c.commit();
+        c.layout.computed = 0;
+        apply(
+            &mut c,
+            vec![style_op(11, &[("height", StyleValue::Number(30.0))])],
+        );
+        c.commit();
+        assert_eq!(
+            c.nodes[c.key(12).unwrap() as usize].frame.origin.y,
+            px(30.0)
+        );
+        c.layout.computed
+    };
+    let (few, many) = (work(100), work(400));
+    assert!(
+        many <= few + 4,
+        "{few} layouts computed for 100 rows, {many} for 400"
+    );
 }
 
 #[test]
@@ -62364,4 +62853,81 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     );
     let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
     assert_eq!(style.outline.offset, px(-2.0));
+}
+
+/// A bubble sized by its content in a 200pt column, holding wrapping text
+/// above a horizontal scroll (or a plain view) of `wide` points: the frames
+/// of the bubble and of the text (#4182).
+fn widened_bubble(scroll: bool, wide: f32) -> (Bounds<Points>, Bounds<Points>) {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("maxWidth", StyleValue::Number(200.0)),
+                ("alignItems", StyleValue::Str("flex-start")),
+            ],
+        ),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("padding", StyleValue::Number(10.0))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::Text,
+        },
+        Op::CreateText {
+            id: 5,
+            text: "x".repeat(50),
+        },
+        Op::Create {
+            id: 6,
+            tag: if scroll { Tag::Scroll } else { Tag::View },
+        },
+        Op::Create {
+            id: 7,
+            tag: Tag::View,
+        },
+        style_op(
+            7,
+            &[
+                ("width", StyleValue::Number(wide)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ),
+    ];
+    if scroll {
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Horizontal(true),
+        });
+    }
+    for (parent, child) in [(4, 5), (6, 7), (3, 4), (3, 6), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    (frame_of(&batch, 3).unwrap(), frame_of(&batch, 4).unwrap())
+}
+
+#[test]
+fn a_bubble_widened_by_its_content_is_as_tall_as_its_text_there() {
+    for scroll in [false, true] {
+        let (bubble, text) = widened_bubble(scroll, 300.0);
+
+        assert_eq!(
+            bubble.size.height.0,
+            text.size.height.0 + 20.0 + 20.0,
+            "scroll={scroll}"
+        );
+    }
 }

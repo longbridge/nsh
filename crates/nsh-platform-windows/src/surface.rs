@@ -668,7 +668,7 @@ impl Surface {
     }
 
     /// Shows fatal app errors with `f` (development hosts).
-    #[cfg(feature = "dev")]
+    #[cfg(any(feature = "dev", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -737,6 +737,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
+        crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
