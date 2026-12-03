@@ -39620,6 +39620,48 @@ fn the_root_view_of_an_overlay_watching_presses_tells_its_platform_view() {
 }
 
 #[test]
+fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            overlay_prop(4, crate::OverlayProp::StaysOpen(true)),
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // A popover `closeOnPressOutside={false}`: still told of presses, but a
+    // secondary click outside it goes on to its menu.
+    assert!(!c.closes_on_press_outside(4));
+    assert!(!batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::StaysOpen(false))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(c.closes_on_press_outside(4));
+    assert!(batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
+}
+
+#[test]
 fn a_secondary_click_is_a_press_outside_the_overlays_it_misses() {
     use StyleValue::Number;
     let mut c = core();

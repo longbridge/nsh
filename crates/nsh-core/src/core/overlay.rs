@@ -133,6 +133,9 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
+    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
+    /// open, so a secondary click outside it is not only its.
+    pub(super) stays_open: bool,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -238,6 +241,7 @@ impl<M: TextEngine> Core<M> {
                 native_anchor: None,
                 tab_after: None,
                 trigger: None,
+                stays_open: false,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -771,7 +775,9 @@ impl<M: TextEngine> Core<M> {
             // tells where it is.
             watched.push((key, node.id));
             if node.events.contains(EventKind::PressOutside) {
-                if let Ok(k) = self.key(host) {
+                if !state.stays_open
+                    && let Ok(k) = self.key(host)
+                {
                     hosts.push((k, host));
                 }
                 for id in [Some(host), outside_node(state)].into_iter().flatten() {
@@ -1575,6 +1581,20 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         self.presses_on(id, event.page_position)
+    }
+
+    /// A press outside shown overlay `id` closes it: it hears
+    /// `onPressOutside` and is no `Popover` a press outside leaves open
+    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
+    /// such overlays still opens its menu.
+    #[doc(hidden)]
+    pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .events
+                .contains(EventKind::PressOutside)
+                && self.overlay(key).is_some_and(|s| !s.stays_open)
+        })
     }
 
     /// A press at `page` that went to view `id`'s hosted native content
