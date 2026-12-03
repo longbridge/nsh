@@ -292,7 +292,28 @@ pub(crate) fn popup_event(
         return glib::Propagation::Stop;
     }
     *surface.input.window_root.borrow_mut() = window.cloned();
-    handle(surface, event)
+    let propagation = handle(surface, event);
+    use gdk::EventType as T;
+    let ty = event.event_type();
+    if !matches!(
+        ty,
+        T::ButtonPress | T::ButtonRelease | T::TouchBegin | T::TouchEnd
+    ) {
+        return propagation;
+    }
+    // The overlay's hosted widgets (a text field) are in the window, not
+    // under the popup, so GTK cannot give them a press on the popup: a
+    // release on one focuses it, as a click into it does. GTK's own
+    // handling of the press on the popover would take the focus into the
+    // popover, deactivating the window, which closes the overlay
+    // (`popup::watch_focus`): nsh has handled it, so it stops here.
+    if matches!(ty, T::ButtonRelease | T::TouchEnd)
+        && let Some((x, y)) = root_point(&event_root(surface), event)
+        && let Some(native) = pick(&event_root(surface), x, y).and_then(|hit| hit.native)
+    {
+        focus_native(&native);
+    }
+    glib::Propagation::Stop
 }
 
 /// The pointer left a window (or a popup of one of its overlays): nothing
@@ -1309,7 +1330,6 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// field keeps its selection and caret, as a click into it does: its
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
 /// the keys typed next would replace.
-#[cfg(feature = "dev")]
 fn focus_native(widget: &gtk::Widget) {
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
@@ -1336,7 +1356,6 @@ fn focus_native(widget: &gtk::Widget) {
 /// (`get_effective_can_focus`), which NSH turns off on the views a modal
 /// keeps the keyboard from (`ScreenNav::scope_focus`), and a press focuses
 /// the field it lands in regardless.
-#[cfg(feature = "dev")]
 fn focus_text(widget: &gtk::Widget) -> bool {
     if let Some(line) = widget.downcast_ref::<gtk::Text>() {
         return line.grab_focus_without_selecting();
@@ -1355,7 +1374,6 @@ fn focus_text(widget: &gtk::Widget) -> bool {
 
 /// The text field in `widget`: a line's `GtkText`, an area's
 /// `GtkTextView`, or the first of either inside it.
-#[cfg(feature = "dev")]
 fn text_inside(widget: &gtk::Widget) -> Option<gtk::Widget> {
     if widget.is::<gtk::Text>() || widget.is::<gtk::TextView>() {
         return Some(widget.clone());
