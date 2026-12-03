@@ -1864,6 +1864,7 @@ impl EngineControl {
     /// coordinates, when the platform shows them beyond it (a desktop's
     /// popup windows: the work area of the window's display); `None` keeps
     /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
+    #[doc(hidden)]
     pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
         let _ = self.tx.send(Message::RootOverlayArea(id, area));
     }
@@ -1872,6 +1873,7 @@ impl EngineControl {
     /// and places them itself, laid out in `room` (a Wayland compositor:
     /// the display's size); `None` keeps them to the root view
     /// ([`nsh_core::Core::set_root_overlay_room`]).
+    #[doc(hidden)]
     pub fn set_root_overlay_room(&self, id: NodeId, room: Option<Size<Points>>) {
         let _ = self.tx.send(Message::RootOverlayRoom(id, room));
     }
@@ -1881,6 +1883,7 @@ impl EngineControl {
     /// of its anchor it went on and the size it shows it at, less than the
     /// overlay's where the screen had no room for all of it
     /// ([`nsh_core::Core::set_overlay_placed`]).
+    #[doc(hidden)]
     pub fn set_overlay_placed(
         &self,
         id: NodeId,
@@ -1906,6 +1909,7 @@ impl EngineControl {
     /// window's frame, another app): the overlays shown in it that watch
     /// presses hear `onPressOutside`, the app's other windows' do not
     /// ([`nsh_core::Core::presses_beyond_root_of`]).
+    #[doc(hidden)]
     pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
     }

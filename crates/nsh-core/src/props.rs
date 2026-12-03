@@ -468,6 +468,7 @@ pub struct ViewProps {
     /// popup window of its own over its frame, which it keeps in the root
     /// view's coordinates. Set by the core; the view stays in its root view's
     /// tree for focus, keys, hit testing and accessibility.
+    #[doc(hidden)]
     pub beyond_root: bool,
     /// A shown overlay's place in the Tab order: right after this view
     /// and before its children, where the app put the overlay (a popover's

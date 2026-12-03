@@ -1664,6 +1664,7 @@ impl<M: TextEngine> Core<M> {
     /// that root view: a press on a desktop window's frame, around which
     /// the platform shows that window's anchored overlays, is outside them
     /// and inside the app's other windows, whose overlays stay.
+    #[doc(hidden)]
     pub fn presses_beyond_root_of(
         &mut self,
         root: NodeId,
@@ -1804,6 +1805,7 @@ impl<M: TextEngine> Core<M> {
     /// anchor: it is laid out in it, and `onPosition` tells it as
     /// `available`, so a list scrolls within what is on screen. Ignored
     /// for an overlay the platform does not place.
+    #[doc(hidden)]
     pub fn set_overlay_placed(
         &mut self,
         id: NodeId,

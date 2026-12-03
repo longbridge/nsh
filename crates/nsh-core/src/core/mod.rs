@@ -2061,6 +2061,7 @@ impl<M: TextEngine> Core<M> {
     /// the work area of the window's display. `root` is the surface's root
     /// view or a modal's (a window of the app's own). `None` keeps them to
     /// the root view.
+    #[doc(hidden)]
     pub fn set_root_overlay_area(
         &mut self,
         root: NodeId,
@@ -2079,6 +2080,7 @@ impl<M: TextEngine> Core<M> {
     /// side ([`crate::ViewProps::overlay_anchor`], with
     /// [`crate::ViewProps::beyond_root`]); the platform tells where it went
     /// ([`Core::set_overlay_placed`]). `None` keeps them to the root view.
+    #[doc(hidden)]
     pub fn set_root_overlay_room(&mut self, root: NodeId, room: Option<Size<Points>>) {
         self.set_overlay_room(root, room.map(overlay::OverlayRoom::PlacedByPlatform));
     }
