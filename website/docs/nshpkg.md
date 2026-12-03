@@ -1,17 +1,18 @@
 ---
 title: nshpkg
-description: "nshpkg lets a whole app, or part of its features, be updated and embedded as a plugin: how to develop and integrate it, how the app picks it up and rolls back, and what else it delivers: features after release, beta and customer editions, and a closed-source Pro edition of an open-source app."
+description: "An nshpkg is your app's TSX, built into a package that installed apps download and run: ship TSX updates without a new app build, or load extra features into an app later. How to build, integrate, test and roll back, with examples such as a closed-source Pro edition."
 order: 5.75
 group: start
 ---
 
 # nshpkg
 
-An nshpkg (`.nshpkg`) lets a whole app, or part of its features, be updated and embedded as a plugin. It holds the
-app's TSX, built by `nsh publish`. The installed app downloads it, verifies its signature against the keys it trusts,
-and runs it in place of the code it shipped with or embeds it as a module. Its most common use is **dynamic OTA
-updates**: ship a fix or a new screen to every installed copy, iOS and Android included, without a new app build or a
-store review.
+An nshpkg (`.nshpkg`) is your app's TSX, built by `nsh publish` into a single file. An installed app downloads it
+and runs it: either instead of the TSX it shipped with, to update the app, or next to it, to add features the app
+did not ship with. Before running it, the app checks the package's signature against the keys it trusts.
+
+The most common use is **OTA updates**: ship a fix or a new screen to every installed copy, iOS and Android included,
+without a new app build or a store review.
 
 This page covers what goes into a package, how to develop for it, how to wire it into an app and a release, and then
 the other things the same mechanism delivers. [OTA updates](./ota-updates.md) is the full reference for each step.
