@@ -723,10 +723,18 @@ never imports can be registered inside a block. Components that only code loaded
 with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
 whole set.
 
-A function that returns early, declares an item other than a `use` (a type, a constant), rebinds its parameter,
-calls another method on the registry or calls a macro other than the standard library's and `log`'s runs as written,
-and the app links the whole set. When an app imports only some components of such a set, `nsh package --target web`
-names the set and how many of its components every import keeps.
+The split is checked to register the same set: when `nsh` describes the app, it makes the set both ways, from the
+function as written and from its parts, and links the set whole if they differ. Native runners, tests and
+`registry()` run the function as written. In the web runtime the rest of the function runs before the components
+registered in statements of their own, so code that reads the set while registering (a helper function given the
+registry) sees it without them.
+
+A function that returns early, declares an item other than a `use` (a type, a constant), rebinds its parameter, uses
+it other than through the registry's own methods or by passing it to a function (an alias, a closure,
+`Registry::specs(registry)`), names it in a macro (`format!("{registry:?}")`), defines a macro or calls a macro other
+than the standard library's and `log`'s is not split, and the app links the whole set. When an app imports only some
+components of such a set, `nsh package --target web` names the set and how many of its components every import
+keeps, and says when the set comes from a library the app cannot change.
 
 ## Browser APIs on the web
 

@@ -295,15 +295,21 @@ An app's own UI set reaches its runtime the same way: one gate for a set made of
 for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
 methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
 after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
-leaves a function whole when splitting it could change what it does. Each part is registered with `Registry::part`
-(`pub(crate)`, reached through `__private`), which records what it adds; the app's description carries that
-(`SetDescription::parts`, hidden) only for a set the macro split, so any other set keeps one gate, and the runtime's
-library is written after the app is described. The gates the app's imports reach are kept as `nsh/base`'s are, and
-`__set` is kept whenever the set is imported. `nsh package --target web` warns when an app imports only some of the
-components a set links whenever it is imported (a set left whole, or components in `__set`). The parts of one set gated
-before the app starts make up one set in the set's order; a part gated after joins the running set, last, so the core
-runs only its setups (`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`)
-are linked into the main module.
+leaves a function whole when splitting it could change what it does; `registry()` always runs the function as
+written, and a hidden entry makes the set from its parts. Each part is registered with `Registry::part`
+(`pub(crate)`, reached through `__private`), which records what it adds. The describe program makes each set both
+ways and keeps the parts only when the two describe the same; they travel under a key of their own in the app's
+description, read through hidden functions of `description`, so `SetDescription` is unchanged and any other set keeps
+one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+`nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
+imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
+components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
+split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
+(a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
+spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
+(`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
+main module.
 
 ### Historical QuickJS package sizes
 
