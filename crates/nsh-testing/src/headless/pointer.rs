@@ -14,7 +14,7 @@ use nsh_core::{
     geometry::point,
     input::{
         self, Candidate, Gate, Grab, GrabOptions, PAN_SLOP, PRESS_RETENTION, PRESS_SLOP,
-        SCROLL_PRESS_DELAY, VelocityTracker,
+        SCROLL_PRESS_DELAY, VELOCITY_WINDOW, VelocityTracker,
     },
 };
 
@@ -28,6 +28,10 @@ const DRAG_STEP: Points = Points(10.0);
 /// How long the finger rests where it lands before it moves, as a hand
 /// does (the agents' `LANDING`): the views under it hear it land first.
 const LANDING: Duration = crate::drag::LANDING;
+/// How long a finger `dragAndHold` left down has been still, at least,
+/// when it lifts: past the velocity window it has no speed left, so it
+/// lifts at rest, as a finger held still does (the iOS agent's `REST`).
+const REST: Duration = Duration::from_millis(VELOCITY_WINDOW as u64);
 
 /// What the drag does.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,7 +56,8 @@ pub(super) struct Finger {
     pointer: nsh_core::PointerType,
     start: Point<Points>,
     at: Point<Points>,
-    /// Milliseconds since the drag began.
+    /// Milliseconds since the drag began: a display frame per step of the
+    /// drag, then the app's time while `dragAndHold` leaves it down.
     time: f64,
     velocity: VelocityTracker,
     target: NodeId,
@@ -66,6 +71,9 @@ pub(super) struct Finger {
     mode: Mode,
     moved: bool,
     long_at: Option<nsh_core::time::Instant>,
+    /// When the drag left it down (`dragAndHold`), on the app's clock: it
+    /// is still from then until it lifts.
+    held_at: Option<nsh_core::time::Instant>,
 }
 
 impl Headless {
@@ -107,15 +115,44 @@ impl Headless {
         self.drag_from(selector, by, true, options)
     }
 
-    /// The step `drop()`: the finger [`Self::drag_and_hold`] left down lifts.
+    /// The step `drop()`: the finger [`Self::drag_and_hold`] left down
+    /// lifts where it is, at rest as a finger held still: the app's time
+    /// since the drag left it down (a `wait`) passed for it, and it rests
+    /// out what that lacks of [`REST`] first, so its touch comes that much
+    /// after its last move and the gesture ends with no speed.
     pub fn drop_held(&mut self) -> Result<(), String> {
         self.step(String::from("drop()"));
-        let finger = self
-            .finger
-            .take()
-            .ok_or("`drop()` comes after `dragAndHold`: no finger is down")?;
-        self.finger_lifted(finger);
+        if self.finger.is_none() {
+            return Err("`drop()` comes after `dragAndHold`: no finger is down".into());
+        }
+        self.held_finger_lifted();
         self.done()
+    }
+
+    /// Lifts the finger [`Self::drag_and_hold`] left down, at rest
+    /// ([`Self::drop_held`]).
+    fn held_finger_lifted(&mut self) {
+        // It rests out what it lacks still down, so a long press due
+        // meanwhile comes first.
+        let still = self
+            .finger
+            .as_ref()
+            .and_then(|finger| finger.held_at)
+            .map(|at| self.clock.now().saturating_duration_since(at));
+        if let Some(lacking) = still
+            .and_then(|still| REST.checked_sub(still))
+            .filter(|lacking| !lacking.is_zero())
+        {
+            self.elapse(lacking);
+        }
+        let Some(mut finger) = self.finger.take() else {
+            return;
+        };
+        if let Some(at) = finger.held_at.take() {
+            let still = self.clock.now().saturating_duration_since(at);
+            finger.time += still.as_secs_f64() * 1000.0;
+        }
+        self.finger_lifted(finger);
     }
 
     fn drag_from(
@@ -136,9 +173,9 @@ impl Headless {
                 "a drag comes after the `touch` fingers lift: lift or cancel them first".into(),
             );
         }
-        // A new drag lifts the finger an earlier one left down.
-        if let Some(finger) = self.finger.take() {
-            self.finger_lifted(finger);
+        // A new drag lifts the finger an earlier one left down, as `drop()`.
+        if self.finger.is_some() {
+            self.held_finger_lifted();
         }
         let parsed = Selector::parse(selector)?;
         self.input_with(nsh_core::platform::InputModality::Pointer);
@@ -204,6 +241,7 @@ impl Headless {
             mode: selecting.map_or(Mode::Idle, Mode::Select),
             moved: false,
             long_at,
+            held_at: None,
         };
         finger.velocity.add(0.0, start);
         if finger.reporting {
@@ -259,6 +297,7 @@ impl Headless {
             self.responder_granted(&mut finger);
         }
         if held {
+            finger.held_at = Some(self.clock.now());
             self.finger = Some(finger);
         } else {
             self.finger_lifted(finger);
@@ -356,6 +395,9 @@ impl Headless {
 
     /// The finger lifted: ends what it did.
     fn finger_lifted(&mut self, mut finger: Finger) {
+        // Where it lifts is a sample of its own, as a platform's up event
+        // is: a finger that rested there lifts with no speed.
+        finger.velocity.add(finger.time, finger.at);
         if finger.reporting {
             self.finger_touch(TouchPhase::End, &finger, None);
         }

@@ -3340,7 +3340,14 @@ class Player {
       if (e.pointerType !== "mouse") return;
       const link = e.type === "pointerleave" ? null : (e.target?._link ?? null);
       const old = el._linkHover;
-      if ((old?.node ?? null) === (link?.node ?? null)) return;
+      if ((old?.node ?? null) === (link?.node ?? null)) {
+        // Moving on the same link: a hint waiting on it follows the
+        // pointer, to show below where it rests.
+        if (e.type === "pointermove" && link?.events.has("onMouseEnter")) {
+          this.event(link.node, "onMouseMove", this.mouseEvent(el, e, true));
+        }
+        return;
+      }
       el._linkHover = link;
       if (old?.events.has("onMouseLeave")) this.event(old.node, "onMouseLeave", this.mouseEvent(el, e, true));
       if (link?.events.has("onMouseEnter")) this.event(link.node, "onMouseEnter", this.mouseEvent(el, e, true));
@@ -10293,10 +10300,10 @@ class Player {
     for (const [run, text, from, to] of reached) {
       const span = covered.get(run.parentNode);
       // A text taken from its start gets its list marker before it.
-      if (from === 0 && from < to && run === run.parentNode.querySelector(".nsh-run")) {
+      if (from === 0 && from < to) {
         markers ??= this.listMarkers();
         const marker = markers.get(run.parentNode);
-        if (marker) write(run, marker + " ");
+        if (marker && run === run.parentNode.querySelector(".nsh-run")) write(run, marker + " ");
       }
       const copies = (before) => span ? copiesAround(run.parentNode._copyTexts, run._run, before, span[0], span[1]) : "";
       write(run, copies(true));

@@ -379,6 +379,10 @@ pub struct Headless {
     touches: Vec<touches::HeldTouch>,
     /// Milliseconds since the first of [`Headless::touches`] went down.
     touch_time: f64,
+    /// When [`Headless::touch_time`] last moved, on the app's clock: the
+    /// app's time a later `touch` step finds passed since (a `wait`)
+    /// passed for the fingers down too.
+    touch_at: Option<nsh_core::time::Instant>,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -636,6 +640,7 @@ impl Headless {
             finger: None,
             touches: Vec::new(),
             touch_time: 0.0,
+            touch_at: None,
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -4209,6 +4214,117 @@ mod tests {
             .drag("Nothing", point(px(1.0), px(1.0)), DragOptions::default())
             .unwrap_err();
         assert!(error.starts_with("no view matches `Nothing`"), "{error}");
+    }
+
+    /// A pan that hears its touches, saying how long after its last move
+    /// the finger lifted (by the touches' `timestamp`) and how fast the pan
+    /// ended, and a key that long-presses after 50 ms.
+    #[component]
+    fn Resting() -> impl IntoElement {
+        let moved = signal(0.0_f64);
+        let lifted = signal(String::from("none"));
+        let speed = signal(String::from("none"));
+        let longs = signal(0);
+        let presses = signal(0);
+        view()
+            .flex_1()
+            .child(text(move || format!("Lifted {}", lifted.get())))
+            .child(text(move || format!("Speed {}", speed.get())))
+            .child(text(move || {
+                format!("Long presses {} presses {}", longs.get(), presses.get())
+            }))
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(80.0))
+                    .on_touch(move |e: &nsh_core::TouchEvent| match e.phase {
+                        nsh_core::TouchPhase::End => {
+                            lifted.set(format!("{:.0} ms after", e.timestamp - moved.get()))
+                        }
+                        _ => moved.set(e.timestamp),
+                    })
+                    .on_pan_end(move |e: &PanEvent| {
+                        speed.set(format!("{}", e.velocity_x.round() as i32))
+                    }),
+            )
+            .child(
+                view()
+                    .h(px(40.0))
+                    .long_press_delay(50.0)
+                    .on_long_press(move || longs.update(|l| *l += 1))
+                    .on_press(move || presses.update(|p| *p += 1))
+                    .child(text("Key")),
+            )
+    }
+
+    /// `Resting` on a manual clock.
+    fn resting_app() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<Resting>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    #[test]
+    fn a_held_finger_lifts_at_rest_after_the_time_it_was_held() {
+        let mut app = resting_app();
+        let shows = |app: &Headless, text: &str| {
+            assert!(app.shows(text), "{text}: {:?}", app.screen().texts());
+        };
+        let right = point(px(100.0), px(0.0));
+        // A drag lifts at once, still moving.
+        app.drag("id:pad", right, DragOptions::default()).unwrap();
+        shows(&app, "Lifted 0 ms after");
+        shows(&app, "Speed 600");
+        // Held while the test waits, the finger lifts that much later, at
+        // rest.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 500 ms after");
+        shows(&app, "Speed 0");
+        // Dropped at once, it rests out the velocity window first.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drop_held().unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // A new drag lifts it the same way.
+        app.drag_and_hold("id:pad", right, DragOptions::default())
+            .unwrap();
+        app.drag("Key", point(px(0.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        shows(&app, "Lifted 100 ms after");
+        shows(&app, "Speed 0");
+        // It rests still down: a long press due meanwhile comes first.
+        let pressing = DragOptions::default().hold(Duration::ZERO);
+        app.drag_and_hold("Key", point(px(0.0), px(0.0)), pressing)
+            .unwrap();
+        shows(&app, "Long presses 0 presses 1");
+        app.drop_held().unwrap();
+        shows(&app, "Long presses 1 presses 1");
+    }
+
+    #[test]
+    fn the_time_between_touch_steps_passes_for_the_fingers_down() {
+        use crate::touch::{TouchAction, TouchPointer};
+        let mut app = resting_app();
+        let down = TouchAction::Down {
+            target: "id:pad".into(),
+            position: None,
+        };
+        app.touch(&[TouchPointer::new(1, vec![down])]).unwrap();
+        app.wait(Duration::from_millis(500)).unwrap();
+        app.touch(&[TouchPointer::new(1, vec![TouchAction::Up])])
+            .unwrap();
+        // The step that put it down lasted a frame, then the wait.
+        assert!(
+            app.shows("Lifted 517 ms after"),
+            "{:?}",
+            app.screen().texts()
+        );
     }
 
     /// A pad that says how long the finger on it was down, from its

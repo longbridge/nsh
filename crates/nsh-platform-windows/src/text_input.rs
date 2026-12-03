@@ -876,6 +876,9 @@ impl InputState {
             } else {
                 0
             };
+            if old != RECT::default() {
+                e.shift_caret(client.left - old.left, client.top - old.top);
+            }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
         } else if transform_changed {
             // The client rectangle stayed put (e.g. a zoom around the field's
@@ -5383,5 +5386,84 @@ mod tests {
         }
         // SAFETY: the layout this thread had.
         let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
+    }
+
+    #[test]
+    fn translating_a_focused_field_shifts_its_cached_caret_with_the_client_rect() {
+        use windows::Win32::Graphics::{
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(25, nsh_core::ViewKind::Input);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        config(&surface, &view, &InputConfig::default());
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+        );
+        value(&view, "Hello world", 1);
+        focus(&view);
+        set_selection(&view, 5, 5);
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U {
+            width: 400,
+            height: 200,
+        };
+        // SAFETY: a COM call making a bitmap of this thread's device.
+        let target = unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.expect("target");
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("initial draw");
+
+        let before = input.caret_rect().expect("caret before move");
+        assert!(
+            before.0 > 0.0 && before.3 > 0.0,
+            "caret at middle character must have non-zero x and height: {before:?}"
+        );
+
+        // Small overlapping translation of the field: RichEdit receives
+        // TXTBIT_CLIENTRECTCHANGE without re-issuing TxSetCaretPos even across
+        // a redraw, so the cached caret must shift with the client rect.
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(22.0), Points(36.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        input.follow(&view);
+        let after_follow = input.caret_rect().expect("caret after follow");
+        assert!(
+            (after_follow.0 - before.0).abs() <= 1.0 && (after_follow.1 - before.1).abs() <= 1.0,
+            "caret drifted after follow: before={before:?} after_follow={after_follow:?}"
+        );
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("post-move draw");
+
+        let after_draw = input.caret_rect().expect("caret after move and draw");
+        assert!(
+            (after_draw.0 - before.0).abs() <= 1.0 && (after_draw.1 - before.1).abs() <= 1.0,
+            "caret drifted relative to moved field after draw: before={before:?} after_draw={after_draw:?}"
+        );
+        blur(&view);
     }
 }

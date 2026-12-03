@@ -323,6 +323,7 @@ frame id:tab-bar 0 784 390 60
 style id:tab-bar accentColor #34c759ff
 covers [nsh/mobile] isAvailable
 covers [nsh/mobile] TabBar
+covers [nsh/mobile] Icon
 covers [styles] accentColor
 # mod-haptics
 tap id:case-mod-haptics
