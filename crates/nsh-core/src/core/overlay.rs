@@ -188,6 +188,10 @@ pub(super) struct Overlays {
     /// ancestor's within that overlay) takes Escape: the key is the
     /// content's, so the overlay does not bind it (#2424).
     pub(super) escape_to_focus: bool,
+    /// The only overlays taking Escape are hints the pointer shows on
+    /// views without the keyboard focus: Escape's binding comes before the
+    /// app's, which take the key first ([`Core::escape_yields_to_app`]).
+    pub(super) escape_yields: bool,
     /// The anchors of the hints in the view listening to the pointer
     /// (desktops), checked by id.
     pub(super) hinting: Vec<(Key, NodeId)>,
@@ -1431,6 +1435,24 @@ impl<M: TextEngine> Core<M> {
         }
         let escape = Keystroke::parse_with("escape", false).ok()?;
         Some(KeyBinding::new(ESCAPE_BINDING, escape, When::Always, false))
+    }
+
+    /// Whether Escape's binding goes before the app's bindings rather than
+    /// after them: only hints are shown, none of them on the view with the
+    /// keyboard focus. Such a hint is there because the pointer rests on its
+    /// anchor, maybe only because the anchor appeared under it, while the
+    /// keys go to the focus elsewhere, as the desktops' tooltips leave them:
+    /// a focused field's Escape (clearing it, closing its search) still
+    /// works with a tooltip up. Escape hides the hint when no binding of the
+    /// app takes it. An overlay listening to `onCancel`, and a hint on the
+    /// focused view, keep it after the app's: Escape closes them first.
+    pub(super) fn escape_yields_to_app(&self) -> bool {
+        self.overlay_state.hint_escape
+            && !self.overlay_state.cancel
+            && !self.overlays.iter().any(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.host.is_some() && s.config.hint.is_some() && s.focus_on)
+            })
     }
 
     /// Escape: the top shown overlay that is a hint hides (it asks to,

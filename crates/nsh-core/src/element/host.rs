@@ -1457,7 +1457,9 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it. It is placed
+    /// every idiom, until the focus leaves; Escape hides it (one the pointer
+    /// shows away from the focus only when no binding of the app takes
+    /// Escape). It is placed
     /// against the anchor and should not take the pointer
     /// ([`Interactive::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.

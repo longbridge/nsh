@@ -8524,6 +8524,11 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.escape_to_focus = escape_to_focus;
             self.components.executor.keys.borrow_mut().changed = true;
         }
+        let escape_yields = self.escape_yields_to_app();
+        if escape_yields != self.overlay_state.escape_yields {
+            self.overlay_state.escape_yields = escape_yields;
+            self.components.executor.keys.borrow_mut().changed = true;
+        }
         let rust = {
             // The windows' refs read the graph.
             let _entered = self.components.runtime.enter();
@@ -8577,16 +8582,22 @@ impl<M: TextEngine> Core<M> {
         // JS's first, then the views', where the newest that may fire wins:
         // a focused component's keys win over the app's. Bindings
         // `OverFocused::Always` come after both, so they win over the components';
-        // the overlay's Escape (a popup closing) stays last.
+        // the overlay's Escape (a popup closing) stays last, unless it only
+        // hides hints the pointer shows away from the focus: then it comes
+        // first and takes only an Escape no binding of the app's does.
+        let (first, last) = if self.overlay_state.escape_yields {
+            (overlay, None)
+        } else {
+            (None, overlay)
+        };
         let js = self.components.js_keymap.bindings();
-        let bindings = js
-            .iter()
-            .filter(|b| !b.comes_after_views())
-            .chain(views.iter().filter(|b| !b.comes_after_views()))
-            .chain(js.iter().filter(|b| b.comes_after_views()))
-            .chain(views.iter().filter(|b| b.comes_after_views()))
-            .copied()
-            .chain(overlay)
+        let bindings = first
+            .into_iter()
+            .chain(js.iter().copied().filter(|b| !b.comes_after_views()))
+            .chain(views.iter().copied().filter(|b| !b.comes_after_views()))
+            .chain(js.iter().copied().filter(|b| b.comes_after_views()))
+            .chain(views.iter().copied().filter(|b| b.comes_after_views()))
+            .chain(last)
             .collect();
         Arc::new(crate::keymap::Keymap::new(bindings).with_typed(typed))
     }

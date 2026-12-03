@@ -40855,6 +40855,85 @@ fn a_press_or_escape_ends_the_tooltips_grace_period_and_the_focus_starts_none() 
 }
 
 #[test]
+fn a_tooltip_the_pointer_shows_away_from_the_focus_leaves_escape_to_the_app() {
+    use crate::{
+        keymap::{KeyBinding, KeyMatch, Keymap, Keystroke, When},
+        platform::InputModality,
+        tailwind::state::FOCUSED,
+    };
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    // A search field (8) and the button that closes it (2): the button
+    // took the place of the one that opened the search, under the pointer.
+    let mut c = toolbar_core(&[2, 8]);
+    // Windows: its tooltips follow the keyboard's focus too.
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::Windows,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    give_tooltip(&mut c, 2, 4, "Close search");
+    let mut mounted: Option<Arc<Keymap>> = None;
+    let commit = |c: &mut Core<FakeEngine>, mounted: &mut Option<Arc<Keymap>>| {
+        let Some(batch) = c.commit() else { return };
+        for item in &batch.items {
+            if let MountItem::Keymap(keymap) = item {
+                *mounted = Some(keymap.clone());
+            }
+        }
+    };
+    let escape = Keystroke::parse_with("escape", false).unwrap();
+    // What Escape does in the focused field.
+    let found = |mounted: &Option<Arc<Keymap>>| {
+        mounted.as_ref().map_or(KeyMatch::None, |k| {
+            k.find_at(ROOT_ID, escape, true, false, false)
+        })
+    };
+    // The app's Escape while the field has the focus: it clears the field.
+    let field_escape = |bound: bool| Op::SetProp {
+        id: ROOT_ID,
+        prop: Prop::Keymap(Arc::new(Keymap::new(if bound {
+            vec![KeyBinding::new(1, escape, When::Always, false)]
+        } else {
+            Vec::new()
+        }))),
+    };
+    apply(&mut c, vec![field_escape(true)]);
+    c.set_input_modality(InputModality::Pointer);
+    c.set_states(8, FOCUSED);
+    commit(&mut c, &mut mounted);
+    assert_eq!(found(&mounted), KeyMatch::Fire(1));
+    // The pointer rests on the button: its tooltip shows.
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    c.component_event(2, EventKind::MouseEnter, &mouse);
+    commit(&mut c, &mut mounted);
+    clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+    c.run_component_tasks();
+    commit(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    assert_eq!(
+        found(&mounted),
+        KeyMatch::Fire(1),
+        "the field's Escape is not taken by the tooltip"
+    );
+    // With no Escape of the app's, Escape still hides the tooltip.
+    apply(&mut c, vec![field_escape(false)]);
+    commit(&mut c, &mut mounted);
+    assert_eq!(found(&mounted), KeyMatch::Fire(overlay::ESCAPE_BINDING));
+    apply(&mut c, vec![field_escape(true)]);
+    commit(&mut c, &mut mounted);
+    assert_eq!(found(&mounted), KeyMatch::Fire(1));
+    // The keyboard brings the focus to the button: its tooltip is the
+    // focus's, and Escape hides it first.
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(2, FOCUSED);
+    c.set_states(8, 0);
+    commit(&mut c, &mut mounted);
+    assert!(tooltip_shown(&c, 2));
+    assert_eq!(found(&mounted), KeyMatch::Fire(overlay::ESCAPE_BINDING));
+}
+
+#[test]
 fn a_tooltip_whose_delay_never_ends_takes_no_part_in_the_grace_period() {
     let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
     let _clock = clock.enter();

@@ -119,7 +119,9 @@ fn delay(ms: f64) -> Option<Duration> {
 /// leaves or presses it, and, except on macOS and iOS outside a terminal
 /// (whose tooltips follow only the pointer), at once when the keyboard moves the focus to
 /// it (Tab, an arrow, a shortcut, the app's `focus()` after a key), until
-/// the focus leaves; Escape hides it. A press that focuses the element (a click, a
+/// the focus leaves; Escape hides it (one the pointer shows on an element
+/// without the keyboard focus leaves Escape to the app's own bindings
+/// first, so a focused field's Escape still works). A press that focuses the element (a click, a
 /// tap) leaves it to the pointer. Touch screens show it otherwise only when
 /// the app opens it (`open`). It never
 /// takes the pointer or presses, so the element works as it does without

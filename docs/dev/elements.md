@@ -820,7 +820,10 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   does for `focus-visible:`. While a hint is shown the core binds Escape (`Overlays::hint_escape`, the same
   `ESCAPE_BINDING`): Escape hides the top shown hint, or goes to `onCancel` when the top overlay is no hint
   (`overlay_escape`); a hint Escape or a press hid shows for the focus again only once the keyboard brings the focus
-  back. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
+  back. The binding comes after the app's bindings, except while the only overlays taking Escape are hints the pointer
+  shows away from the keyboard focus (`escape_yields_to_app`): then it comes before them, so the focused view's Escape
+  (a search field clearing) still works with a tooltip up under the resting pointer, and Escape hides the hint only
+  when no binding of the app takes it. The overlay hears what the pointer and the focus ask for (`Show`, `Dismiss`: `on_hint_show` /
   `on_hint_hide`, with a `HintReason`: `Pointer`, `Focus`, `Escape`, `View`), and `OverlayConfig::open`
   (`hint_open`) decides instead when its owner does (`nsh/base`'s `Tooltip`, whose own state is controlled or not).
   Touch screens never watch the pointer: a hint shows there for the keyboard's focus (a hardware keyboard) or when
