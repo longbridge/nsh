@@ -238,7 +238,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
@@ -3530,8 +3535,12 @@ class Player {
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
     else this.wheelTracked.delete(id);
-    const pressable = PRESS_EVENTS.some((e) => el._events.has(e));
-    el._pressable = pressable;
+    // Taking presses (`onPress`) makes a Tab stop that Return and Space
+    // press (`ViewProps::focus_stop`); a view that hears only its press
+    // going down or up, or a long press, is none, as on the other
+    // platforms. A long press still makes a button (`updateAria`).
+    el._pressable = el._events.has("onPress");
+    el._button = el._pressable || el._events.has("onLongPress");
     this.updateFocusable(el);
     this.updateTouchAction(el);
     if (el._kind === "scroll" && el._events.has("onRefresh")) this.installPull(el);
@@ -3701,7 +3710,7 @@ class Player {
     const set = (name, value) => setAriaAttribute(el, name, value);
     // An input that takes presses is still a text box, read on its field:
     // its view is no button around it.
-    const button = el._pressable && el._kind !== "input";
+    const button = el._button && el._kind !== "input";
     const role = ARIA_ROLES[p.role] ?? (p.role && p.role !== "none" ? p.role : button ? "button" : null);
     // A combo box or text box that is an input is its field, which keeps
     // the focus (`fieldAria`); the view around it is no second element.
@@ -3861,7 +3870,8 @@ class Player {
   updateTouchAction(el) {
     const pan = el._gestures?.pan || el._events.has("onPanStart") || el._events.has("onPanEnd");
     const pinch = el._gestures?.pinch || el._gestures?.rotation;
-    el.classList.toggle("nsh-press", !!(el._pressable || pan || pinch || el._events.has("onTouch")));
+    const presses = PRESS_EVENTS.some((e) => el._events.has(e));
+    el.classList.toggle("nsh-press", !!(presses || pan || pinch || el._events.has("onTouch")));
     const gate = el._props?.panActivation;
     const way = gate ? this.panWay(gate) : undefined;
     const horizontal = gate && (way ? way === "left" || way === "right" : gate[0] != null && gate[1] == null);
@@ -5609,9 +5619,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }
@@ -7530,8 +7541,12 @@ class Player {
     }
     this.scopeFocus();
     this.syncHistorySoon();
+    // Back to what had the focus when it came in, unless a modal or dialog
+    // left over it keeps that out of reach: closing a modal opened from
+    // another, the focus returns into the one under it.
     const restore = el._restoreFocus;
-    if (restore?.isConnected && !this.topModal()) restore.focus({ preventScroll: true });
+    const top = this.dialogs?.[this.dialogs.length - 1] ?? this.topModal();
+    if (restore?.isConnected && (!top || top.contains(restore))) restore.focus({ preventScroll: true });
     if (shader) return;
     setTimeout(() => {
       if (el._leaving) {

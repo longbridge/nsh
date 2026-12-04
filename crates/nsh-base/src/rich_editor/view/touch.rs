@@ -292,6 +292,32 @@ pub(crate) fn handle_box(edge: Edge, caret: Bounds<Points>) -> Bounds<Points> {
     )
 }
 
+/// `handle` (a handle's hit area in the content box, as [`handle_box`]
+/// makes it for `edge`) in the viewport, `scroll_y` scrolled down a
+/// `viewport` tall: `None` once the middle of the end's line is out of
+/// it, so a handle goes with its line as the text scrolls away instead of
+/// being drawn over what is around the editor.
+pub(crate) fn handle_in_viewport(
+    edge: Edge,
+    handle: Bounds<Points>,
+    scroll_y: Points,
+    viewport: Size<Points>,
+) -> Option<Bounds<Points>> {
+    let line = handle.size.height - px(KNOB_ROOM);
+    let line_top = match edge {
+        Edge::Start => handle.origin.y + px(KNOB_ROOM),
+        Edge::End => handle.origin.y,
+    } - scroll_y;
+    let middle = line_top + line / 2.0;
+    if middle < px(0.0) || middle > viewport.height {
+        return None;
+    }
+    Some(Bounds::new(
+        Point::new(handle.origin.x, handle.origin.y - scroll_y),
+        handle.size,
+    ))
+}
+
 /// `selection`'s box grown by the room the handles' knobs hang in, above
 /// it and below it: what the edit menu keeps clear of.
 pub(crate) fn menu_bounds_around_handles(selection: Bounds<Points>) -> Bounds<Points> {
@@ -942,7 +968,8 @@ pub(crate) fn caret_handles(rv: Rv) -> impl IntoElement {
 }
 
 /// The insertion handle under the caret (Android): a hit area below the
-/// caret's line holding the knob (the `selectionHandle` part).
+/// caret's line holding the knob (the `selectionHandle` part), placed in
+/// the viewport (the editor's handle layer).
 fn caret_handle(rv: Rv) -> impl IntoElement {
     let at = {
         let rv = rv.clone();
@@ -951,7 +978,9 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             rv.doc_rev.get();
             rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
             rv.caret_handle_at()
+                .and_then(|b| handle_in_viewport(Edge::End, b, scroll_y, viewport))
         })
     };
     let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
@@ -979,6 +1008,11 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
         .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
         .w(px(HANDLE_WIDTH))
         .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if at.get_untracked().is_some() {
                 request.claim();
@@ -1028,7 +1062,8 @@ fn stem(paint: View, height: impl Fn() -> Length + Clone + 'static) -> View {
 }
 
 /// `edge`'s handle: a hit area around the end, holding the knob (the
-/// `selectionHandle` part) and, on iOS, the stem along the end's line.
+/// `selectionHandle` part) and, on iOS, the stem along the end's line,
+/// placed in the viewport (the editor's handle layer).
 fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
     let at = {
         let rv = rv.clone();
@@ -1037,7 +1072,9 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
             rv.layout_rev.get();
             rv.doc_rev.get();
             rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
             rv.handle_at(edge)
+                .and_then(|b| handle_in_viewport(edge, b, scroll_y, viewport))
         })
     };
     let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
@@ -1079,6 +1116,11 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
         .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
         .w(px(HANDLE_WIDTH))
         .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if at.get_untracked().is_some() {
                 request.claim();

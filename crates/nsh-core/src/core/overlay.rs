@@ -77,6 +77,10 @@ pub(super) mod watch {
     pub(in crate::core) const PRESS: u8 = 1;
     /// The pointer coming and going and touches, for a hint.
     pub(in crate::core) const HINT: u8 = 2;
+    /// A root view an overlay watching presses is shown in: its platform
+    /// view is told `onPressOutside`, so a secondary click outside the
+    /// overlay only closes it ([`crate::input::ContextMenuTarget::Dismiss`]).
+    pub(in crate::core) const HOST: u8 = 4;
 }
 
 /// How far from its anchor an overlay whose platform places it may go, for
@@ -171,6 +175,9 @@ pub(super) struct OverlayState {
     /// (or nothing when `Some(None)`) counts as inside alongside the overlay
     /// for `onPressOutside`, instead of the placement anchor.
     pub(super) trigger: Option<Option<NodeId>>,
+    /// Internal (`OverlayProp::StaysOpen`): a press outside leaves it
+    /// open, so a secondary click outside it is not only its.
+    pub(super) stays_open: bool,
     /// Its `margin` was set: it keeps that from the edges, else the app's
     /// overlay margin ([`Core::set_snap_to_window_margin`]).
     pub(super) margin_set: bool,
@@ -220,6 +227,8 @@ pub(super) struct Overlays {
     /// them (their anchors and root views), checked by id (keys are
     /// reused).
     pub(super) watched: Vec<(Key, NodeId)>,
+    /// The root views overlays watching presses are shown in.
+    pub(super) hosts: Vec<(Key, NodeId)>,
     /// A shown overlay listens to `onCancel`: Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
@@ -277,6 +286,7 @@ impl<M: TextEngine> Core<M> {
                 platform_room: None,
                 tab_after: None,
                 trigger: None,
+                stays_open: false,
                 margin_set: false,
                 hinted: false,
                 waiting: None,
@@ -790,6 +800,7 @@ impl<M: TextEngine> Core<M> {
     /// anchors of the hints in the view follow.
     fn sync_overlay_listeners(&mut self) {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
+        let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
         let watching = self.overlays.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
@@ -811,6 +822,11 @@ impl<M: TextEngine> Core<M> {
             // tells where it is.
             watched.push((key, node.id));
             if node.events.contains(EventKind::PressOutside) {
+                if !state.stays_open
+                    && let Ok(k) = self.key(host)
+                {
+                    hosts.push((k, host));
+                }
                 for id in [Some(host), outside_node(state)].into_iter().flatten() {
                     if let Ok(k) = self.key(id) {
                         watched.push((k, self.nodes[k as usize].id));
@@ -823,6 +839,11 @@ impl<M: TextEngine> Core<M> {
         let old = std::mem::take(&mut self.overlay_state.watched);
         self.rewatch(&old, &watched, watch::PRESS);
         self.overlay_state.watched = watched;
+        hosts.sort_unstable();
+        hosts.dedup();
+        let old = std::mem::take(&mut self.overlay_state.hosts);
+        self.rewatch(&old, &hosts, watch::HOST);
+        self.overlay_state.hosts = hosts;
         // Hints only follow a pointer (the desktops).
         let mut hinting: Vec<(Key, NodeId)> = Vec::new();
         if self
@@ -1595,10 +1616,9 @@ impl<M: TextEngine> Core<M> {
     /// long press, whose touch went down already.
     ///
     /// Returns those `onPressOutside` events (each overlay and its payload)
-    /// for the caller to hand out before `onContextMenu` itself, as a
-    /// press outside comes before what the press does: a context menu open
-    /// on the view closes before the view asks for one again, which then
-    /// opens where the pointer is.
+    /// for the caller to hand out in place of `onContextMenu`: a click
+    /// that closes an open menu opens no other one, as with the platforms'
+    /// own menus.
     pub fn context_menu_presses_outside(
         &mut self,
         id: NodeId,
@@ -1608,6 +1628,20 @@ impl<M: TextEngine> Core<M> {
             return Vec::new();
         }
         self.presses_on(id, event.page_position)
+    }
+
+    /// A press outside shown overlay `id` closes it: it hears
+    /// `onPressOutside` and is no `Popover` a press outside leaves open
+    /// (`OverlayProp::StaysOpen`). A secondary click that only reached
+    /// such overlays still opens its menu.
+    #[doc(hidden)]
+    pub fn closes_on_press_outside(&self, id: NodeId) -> bool {
+        self.key(id).is_ok_and(|key| {
+            self.nodes[key as usize]
+                .events
+                .contains(EventKind::PressOutside)
+                && self.overlay(key).is_some_and(|s| !s.stays_open)
+        })
     }
 
     /// A press at `page` that went to view `id`'s hosted native content
