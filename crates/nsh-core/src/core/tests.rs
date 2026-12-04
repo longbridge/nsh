@@ -214,6 +214,12 @@ fn a_listeners_task_leaves_the_app_idle_and_started_work_does_not() {
     // keeps the app busy until it ends, though no promise waits for it.
     c.apply(task(started_task(std::future::pending()))).unwrap();
     assert!(c.async_calls_pending());
+    // A listener's start run outside the core leaves its mark; the next
+    // task the core starts is not taken for a listener's.
+    let mut c = core();
+    drop(listener_task(std::future::pending())());
+    c.apply(task(started_task(std::future::pending()))).unwrap();
+    assert!(c.async_calls_pending());
 }
 
 #[test]

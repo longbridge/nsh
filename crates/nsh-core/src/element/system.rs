@@ -37,7 +37,9 @@ pub(crate) fn started_task(work: impl Future<Output = ()> + 'static) -> super::T
 thread_local! {
     /// The task start that just ran is a listener's ([`listener_task`]):
     /// set as it returns, read and cleared right after by the core that
-    /// ran it ([`take_listens`]), on the same thread in the same call.
+    /// ran it ([`take_listens`]), on the same thread in the same call. The
+    /// core clears it before each start too, so a mark a start run
+    /// elsewhere left is never another task's.
     static LISTENS: Cell<bool> = const { Cell::new(false) };
 }
 
