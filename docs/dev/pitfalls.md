@@ -165,6 +165,11 @@ Things that were found the hard way. Read the section of the area you change bef
   sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
   input says the range each edit replaces (`onKeyPress`'s `start` and `end`), and the `RichEditor` takes a deletion
   there (`exact_deletion`).
+- **iOS moves the sink's caret before it reports a Delete's text**: for each Delete UIKit reports the range it is about
+  to delete (`onKeyPress`), then its own caret at the range's start, then the text. Followed as a move the user made
+  (the trackpad), it put the editor's caret one character back before the deletion came, and Delete took the character
+  before the last ("hoo" lost its middle "o", and the next Delete, at the line's start then, took nothing). The
+  `RichEditor` leaves a move to the start of the pending deletion alone (`sink_selection`).
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition

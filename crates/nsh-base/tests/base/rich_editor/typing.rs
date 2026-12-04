@@ -1050,3 +1050,55 @@ fn set_doc_json_empties_the_sink() {
     see(&mut app, &doc("second message"));
     assert_eq!(sink(&app).as_deref(), Some("second message"));
 }
+
+/// What an iPhone reports as the keyboard's Delete takes `start..end` (UTF-16)
+/// of the sink's text, each in its own turn: where it is about to delete, its
+/// own caret moved to `start`, then the text.
+fn sink_delete_as_ios(app: &mut Headless, start: u32, end: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![
+                ("key", PayloadValue::Str("Backspace".to_owned())),
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(end))),
+            ]),
+        );
+    }
+    app.wait(Duration::from_millis(10)).unwrap();
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(start))),
+            ]),
+        );
+    }
+    app.wait(Duration::from_millis(10)).unwrap();
+    sink_text(app, text);
+}
+
+/// An iPhone moves its caret back to where its Delete takes the text before
+/// it reports the text: that move is the Delete's, not one to follow. Followed,
+/// the Delete took the character before the last ("hoo" lost its middle "o",
+/// and the next Delete, at the start of the line then, took nothing).
+#[test]
+fn on_ios_delete_takes_the_last_character_though_the_caret_moves_first() {
+    let mut app = start_on(paragraphs(&["hoo"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 3]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("hoo"));
+    sink_delete_as_ios(&mut app, 2, 3, "ho");
+    see(&mut app, &doc("ho"));
+    see(&mut app, "Sel 3-3");
+    sink_delete_as_ios(&mut app, 1, 2, "h");
+    see(&mut app, &doc("h"));
+    see(&mut app, "Sel 2-2");
+    sink_delete_as_ios(&mut app, 0, 1, "");
+    see(&mut app, &doc(""));
+    see(&mut app, "Sel 1-1");
+}

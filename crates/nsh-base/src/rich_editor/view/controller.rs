@@ -1171,6 +1171,17 @@ impl Rv {
             if sink.composing || selection.start != selection.end {
                 return;
             }
+            // iOS moves its caret to the start of what a Delete takes (the range
+            // `sink_key` heard) before it reports the text: the deletion's own
+            // move, made at the editor's caret once the text comes. Followed,
+            // it moved the editor's caret first, and the Delete took the
+            // character before the one it was pressed for.
+            if sink
+                .deletion
+                .is_some_and(|(start, _)| selection.end as usize == start)
+            {
+                return;
+            }
             // Where the editor's caret already stands for (typing at it), or
             // past what the sink holds: nothing to follow.
             let Some(to) = utf16_to_byte(&sink.text, selection.end as usize) else {
