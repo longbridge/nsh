@@ -522,6 +522,163 @@ fn a_user_effect_made_after_a_runaway_still_runs() {
 }
 
 #[test]
+fn orphaned_recovery_passes_through_a_memo_chain() {
+    let a = signal(0);
+    let first = computed(move || get(a));
+    let second = computed(move || get(first));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(second);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "recovery propagates through every orphaned memo in the chain"
+    );
+}
+
+#[test]
+fn a_suspended_outer_update_left_dirty_by_a_nested_runaway_can_be_scheduled_again() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a));
+    let suspended = computed(move || get(x));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(suspended);
+        r.set(r.get() + 1);
+    });
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // Resolving `b` suspends the outer update queue. When `a` republishes,
+        // `b` is queued in the nested round and trips the protection there.
+        graph().runs = MAX_RUNS;
+        untracked(Test, || {
+            get(b);
+        });
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert_ne!(graph().nodes[suspended as usize].state, CLEAN);
+    let before = runs.get();
+    set(x, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "an entry suspended in the outer updates queue is still recoverable"
+    );
+}
+
+#[test]
+fn recovery_can_repeat_after_a_second_runaway() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    set(a, 2);
+    assert_eq!(runs.get(), 2);
+
+    graph().runs = MAX_RUNS;
+    set(a, 3);
+    set(a, 4);
+    assert_eq!(
+        runs.get(),
+        3,
+        "the recovery bit is cleared and can be set again by a later abort"
+    );
+}
+
+#[test]
+fn disposing_an_orphaned_effect_keeps_it_from_running_again() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    dispose(Test, effect);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(runs.get(), before);
+    check_links();
+}
+
+#[test]
+fn a_nested_read_updates_a_memo_already_queued_in_the_outer_round() {
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a) * 2);
+    let seen = Rc::new(Cell::new(0));
+    let s = seen.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        s.set(get(b));
+    });
+
+    set(trigger, 1);
+    assert_eq!(seen.get(), 2);
+}
+
+#[test]
+fn a_render_effect_updated_as_an_owner_reruns_before_user_effects() {
+    let s = signal(0);
+    let t = signal(0);
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let log = order.clone();
+    render_effect(move || {
+        let tv = get(t);
+        // Made before the parent reads `s`, the child is queued ahead of it:
+        // running the child updates the parent first, and the new child
+        // writes what the parent read while the parent's entry still waits.
+        render_effect(move || {
+            if get(s) == 1 {
+                set(t, 1);
+            }
+        });
+        get(s);
+        log.borrow_mut().push(("render", tv));
+    });
+    let log = order.clone();
+    user_effect(move || log.borrow_mut().push(("user", get(s))));
+    order.borrow_mut().clear();
+
+    set(s, 1);
+    assert_eq!(*order.borrow(), [("render", 0), ("render", 1), ("user", 1)]);
+}
+
+#[test]
 fn rounds_do_not_add_up_to_a_runaway() {
     let a = signal(0);
     render_effect(move || {
