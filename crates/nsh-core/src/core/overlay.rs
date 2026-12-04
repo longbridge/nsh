@@ -1277,6 +1277,29 @@ impl<M: TextEngine> Core<M> {
         self.hide_hint(key, false, HintReason::Pointer);
     }
 
+    /// A press went down or a context menu was asked for: every hint the
+    /// pointer shows or waits for hides, as the systems' tooltips do on a
+    /// click. It shows again only once the pointer comes to an anchor anew.
+    /// A hint the keyboard focus shows stays.
+    pub(super) fn overlay_pressed(&mut self) {
+        let hints: Vec<Key> = self
+            .overlays
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.config.hint.is_some() && (s.hinted || s.waiting.is_some()))
+            })
+            .collect();
+        if hints.is_empty() {
+            return;
+        }
+        self.overlay_state.grace_from = None;
+        for key in hints {
+            self.unhint(key);
+        }
+    }
+
     /// Scroll view or list `scroll` moved its content: a hint on a link of
     /// a text in it, placed where the pointer came over the link (a point
     /// of the root view, which does not move with the link), would show
