@@ -1981,6 +1981,39 @@ class Player {
     }
   }
 
+  /** Copies `bytes` into memory of its own that the call it is passed to
+   * takes over (the engine frees it): its pointer. A file's bytes cross
+   * this way, as the one copy in WebAssembly. */
+  give(bytes) {
+    const ptr = this.wasm.nsh_alloc(bytes.length);
+    new Uint8Array(this.wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    return ptr;
+  }
+
+  /** Calls `f(table, count)` with each of `files` (byte arrays) given to
+   * the engine in memory of its own (`give`), never joined into one:
+   * `table` lists their pointers and lengths as little-endian u32 pairs
+   * and is freed afterwards. Each entry of `files` is let go once it is
+   * copied, so the page holds no more than the files still to copy. */
+  withFiles(files, f) {
+    const size = files.length * 8;
+    const table = this.wasm.nsh_alloc(size);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const bytes = files[i];
+        files[i] = null;
+        const ptr = this.give(bytes);
+        // After `give`: growing the memory detaches the views made before.
+        const view = new DataView(this.wasm.memory.buffer, table, size);
+        view.setUint32(i * 8, ptr, true);
+        view.setUint32(i * 8 + 4, bytes.length, true);
+      }
+      return f(table, files.length);
+    } finally {
+      this.wasm.nsh_dealloc(table, size);
+    }
+  }
+
   metrics(font) {
     let m = this.metricsCache.get(font);
     if (!m) {
@@ -6570,10 +6603,10 @@ class Player {
     this.event(el._id, "onSelectionChange", { start: sel[0], end: sel[1] });
   }
 
-  /** A paste into a field: what the clipboard holds (`onPaste`, the files'
-   * bytes handed to WebAssembly as they are), and the field's own paste
-   * of the text unless `pasteBehavior` is `"report"`. The browser gives the
-   * clipboard only to this event, the user's paste. */
+  /** A paste into a field: what the clipboard holds (`onPaste`, each file's
+   * bytes handed to WebAssembly as they are, `withFiles`), and the field's
+   * own paste of the text unless `pasteBehavior` is `"report"`. The browser
+   * gives the clipboard only to this event, the user's paste. */
   pasted(el, e) {
     if (el._config?.pasteInserts === false) e.preventDefault();
     if (!el._events.has("onPaste")) return;
@@ -6588,13 +6621,6 @@ class Player {
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
     Promise.all(read.map((f) => f.arrayBuffer())).then((buffers) => {
-      const size = buffers.reduce((n, b) => n + b.byteLength, 0);
-      const bytes = new Uint8Array(size);
-      let at = 0;
-      for (const b of buffers) {
-        bytes.set(new Uint8Array(b), at);
-        at += b.byteLength;
-      }
       const json = JSON.stringify({
         text,
         html,
@@ -6607,7 +6633,9 @@ class Player {
         }),
         uris,
       });
-      this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_paste(el._id, jp, jl, bp, bl)));
+      const bytes = buffers.map((b) => new Uint8Array(b));
+      buffers.length = 0;
+      this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(bytes, (fp, fl) => this.wasm.nsh_paste(el._id, jp, jl, fp, fl))));
     });
   }
 
@@ -8913,8 +8941,8 @@ class Player {
       if (app !== this.app) return;
       this.call((w) => {
         for (const p of picked) {
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, p.width, p.height, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), p.width, p.height, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -8969,8 +8997,8 @@ class Player {
               w.nsh_picked_too_large(np, nl, tp, tl, p.size, p.lastModified));
             continue;
           }
-          this.withStrings([p.name, p.type, p.bytes], (np, nl, tp, tl, bp, bl) =>
-            w.nsh_picked_file(np, nl, tp, tl, bp, bl, 0, 0, p.lastModified));
+          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
         }
         return w.nsh_picked(request);
       });
@@ -8979,6 +9007,14 @@ class Player {
     input.addEventListener("cancel", () => answer([]));
     this.root.append(input);
     input.click();
+  }
+
+  /** Gives picked file `p`'s bytes to the engine (`give`) and lets them go
+   * here: `[pointer, length]` for `nsh_picked_file`. */
+  giveFile(p) {
+    const bytes = p.bytes;
+    p.bytes = null;
+    return [this.give(bytes), bytes.length];
   }
 
   async preparePicked(file, maxDimension, quality) {
@@ -11195,22 +11231,17 @@ class Player {
           meta.push({ name: f.name, type: f.type, size: b ? b.byteLength : f.size, read: !!b, lastModified: f.lastModified });
           if (b) parts.push(b);
         });
+        buffers.length = 0;
         this.fileDrop(el, 1, { mimeTypes, x, y, files: meta }, parts);
       });
     });
   }
 
-  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine, with the read files' bytes. */
+  /** Sends a file drag (`kind` 0: enter, 1: drop) of `el` to the engine,
+   * with the read files' bytes, each file on its own (`withFiles`). */
   fileDrop(el, kind, info, parts) {
-    const size = parts.reduce((n, b) => n + b.byteLength, 0);
-    const bytes = new Uint8Array(size);
-    let at = 0;
-    for (const b of parts) {
-      bytes.set(b, at);
-      at += b.byteLength;
-    }
     const json = JSON.stringify(info);
-    this.call(() => this.withStrings([json, bytes], (jp, jl, bp, bl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, bp, bl)));
+    this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(parts, (fp, fl) => this.wasm.nsh_file_drop(el._id, kind, jp, jl, fp, fl))));
   }
 
   /** Effective CSS zoom factor on `el` (accumulated through ancestors). */
