@@ -61,13 +61,15 @@ import android.view.ViewTreeObserver;
 final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
     /** Recording a backdrop (nested backdrops do not record meanwhile). */
     private static boolean recording;
-    /** The backdrops in windows, which invalidations mark ({@link #changed}). */
+    /** The backdrops in windows, which invalidations in the same window mark ({@link #changed}). */
     private static final java.util.ArrayList<Backdrop> attached = new java.util.ArrayList<>();
     /** The box invalidating for a change inside its bounds ({@link Box#invalidateInside}), or null. */
     static View inside;
     private static final android.graphics.Rect changedRect = new android.graphics.Rect();
 
     private final View view;
+    /** The root of the window the view is attached to, which only its invalidations reach. */
+    private View window;
     final RenderNode node = new RenderNode("nsh-backdrop");
     private float blurPx;
     /** The node's size, of the view's: its blur's deviation is at most {@link #SIGMA}. */
@@ -140,6 +142,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     @Override
     public void onViewAttachedToWindow(View v) {
         v.getViewTreeObserver().addOnPreDrawListener(this);
+        window = v.getRootView();
         if (!attached.contains(this)) attached.add(this);
         stale = true;
     }
@@ -148,6 +151,7 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     public void onViewDetachedFromWindow(View v) {
         v.getViewTreeObserver().removeOnPreDrawListener(this);
         attached.remove(this);
+        window = null;
         node.discardDisplayList();
         releaseWebViews();
     }
@@ -165,9 +169,10 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
         if (attached.isEmpty()) return;
         boolean bounded = target == inside && target.getGlobalVisibleRect(changedRect);
         if (target == inside && !bounded) return; // Nothing of it is on screen.
+        View window = outer.getRootView();
         for (int i = 0; i < attached.size(); i++) {
             Backdrop backdrop = attached.get(i);
-            if (backdrop.stale || target != backdrop.view && within(target, backdrop.view, outer)) continue;
+            if (backdrop.stale || backdrop.window != window || target != backdrop.view && within(target, backdrop.view, outer)) continue;
             if (!bounded || android.graphics.Rect.intersects(changedRect, backdrop.recorded)) backdrop.stale = true;
         }
     }
