@@ -579,6 +579,7 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
     options.notifications = true;
     prefer_gl_on_nvidia();
     fill_data_dirs();
+    skip_idle_portal();
     // X11's WM_CLASS comes from the program name: the app's id, as the
     // `StartupWMClass` of the `.desktop` file `nsh package` writes (Wayland's
     // app id is the application id).
@@ -918,6 +919,73 @@ fn prefer_gl_on_nvidia() {
     // only one reading the environment (the engine and the dev client start
     // with the window).
     unsafe { std::env::set_var("GSK_RENDERER", "ngl") };
+}
+
+/// Keeps GTK off the desktop portal for the run when none runs at start.
+/// GTK asks the portal synchronously while it starts (its settings, the
+/// version of the interfaces it registers the app id with and watches the
+/// session through), and when the portal is only activatable each ask
+/// waits for the bus to start it: ~70 ms of `gtk_init` where its start
+/// fails, and the portal's start time right after login, against ~4 ms
+/// with one running. Turning off single interfaces is not enough: the app
+/// id registration asks whatever portal GTK uses first.
+///
+/// Without it GTK uses its own file chooser, opens URIs through GIO and
+/// keeps its default font and cursor settings for the run. The color
+/// scheme still follows the portal: `crate::system` reads it, starting the
+/// portal, and follows its changes off the start's critical path; so do
+/// global shortcuts (`crate::global_shortcut`). `gtk_disable_portals` is
+/// GTK 4.18's: before it GTK waits as it did.
+fn skip_idle_portal() {
+    const PORTAL: &str = "org.freedesktop.portal.Desktop";
+    // A sandboxed app always reaches the portal through the sandbox's bus;
+    // `GDK_DEBUG` decides for GTK when it names the portals.
+    if std::path::Path::new("/.flatpak-info").exists()
+        || std::env::var("GDK_DEBUG").is_ok_and(|d| d.contains("portals"))
+    {
+        return;
+    }
+    let Ok(bus) = gtk::gio::bus_get_sync(gtk::gio::BusType::Session, gtk::gio::Cancellable::NONE)
+    else {
+        return;
+    };
+    // `NameHasOwner` answers from the bus itself, without starting anything.
+    let owned = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "NameHasOwner",
+            Some(&(PORTAL,).to_variant()),
+            Some(glib::VariantTy::new("(b)").unwrap()),
+            gtk::gio::DBusCallFlags::NONE,
+            1000,
+            gtk::gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|reply| reply.get::<(bool,)>())
+        .is_none_or(|(owned,)| owned);
+    if owned {
+        return;
+    }
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: a null handle is glibc's `RTLD_DEFAULT` (the process' loaded
+    // libraries, GTK's among them).
+    let disable = unsafe { dlsym(std::ptr::null_mut(), c"gtk_disable_portals".as_ptr()) };
+    if disable.is_null() {
+        return;
+    }
+    // SAFETY: `void gtk_disable_portals (void)`, called before GTK starts.
+    unsafe {
+        let disable: unsafe extern "C" fn() = std::mem::transmute(disable);
+        disable();
+    }
 }
 
 /// Gives the app the `XDG_DATA_DIRS` a desktop session would when whatever
