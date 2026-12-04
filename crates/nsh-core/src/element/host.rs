@@ -1455,6 +1455,14 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` with `closeOnPressOutside={false}`), so a secondary
+    /// click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
     /// [`super::on_back_press`]).

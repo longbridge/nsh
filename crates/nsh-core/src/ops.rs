@@ -2718,6 +2718,12 @@ pub enum OverlayProp {
     #[doc(hidden)]
     #[prop(reset = OverlayProp::Trigger(None))]
     Trigger(Option<Option<NodeId>>),
+    /// Internal (components): a press outside leaves it open (`nsh-base`'s
+    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
+    /// outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::StaysOpen(false))]
+    StaysOpen(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -4080,6 +4086,16 @@ pub enum Prop {
     /// of what is behind a transparent window under the view, on Windows 11.
     #[prop(windows = "backdrop")]
     WindowsBackdrop(Option<crate::WindowsBackdrop>),
+    /// Set by components that clip inside a parent they do not own the
+    /// style of: the view's corners are its parent's, less the parent's
+    /// borders, so its clip follows the parent's rounded corners.
+    #[prop(js = "parentCorners", internal)]
+    ParentCorners(bool),
+    /// Set by components whose root holds one view of their own that fills
+    /// it: the root is a box of its own even when nothing styles its
+    /// layout, rather than laid out through (a holder of the app's JSX is).
+    #[prop(js = "ownBox", internal)]
+    OwnBox(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

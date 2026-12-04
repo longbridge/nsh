@@ -187,6 +187,8 @@ the texts. It does not prove:
   press hits when something covers the view.
 - **Native presentation.** Modals show at once, dialogs are answered by the driver, and the header is not a real system bar.
 - **Performance.** Use `nsh test nsh.json --trace` for what is mounted and the time per commit; on a device for frame rates.
+  To keep a step's work from growing, assert the difference of two `Headless::work_counts()` readings (`app.workCounts()`
+  in TSX): layouts, text measures and mount items are the same on every machine, timings are not.
 
 Layout is computed by the real layout engine, but on the headless text measure, so do not assert exact text widths.
 

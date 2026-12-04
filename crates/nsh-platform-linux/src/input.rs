@@ -293,6 +293,11 @@ pub(crate) fn popup_event(
     }
     *surface.input.window_root.borrow_mut() = window.cloned();
     let propagation = handle(surface, event);
+    if gives_input(event.event_type())
+        && let Some(clock) = event.surface().map(|s| s.frame_clock())
+    {
+        surface.input_given(&clock);
+    }
     use gdk::EventType as T;
     let ty = event.event_type();
     if !matches!(
@@ -314,6 +319,24 @@ pub(crate) fn popup_event(
         focus_native(&native);
     }
     glib::Propagation::Stop
+}
+
+/// Whether an event of `ty` is the user's input, whose answer the frame
+/// after it waits for ([`Surface::input_given`]).
+fn gives_input(ty: gdk::EventType) -> bool {
+    use gdk::EventType as T;
+    matches!(
+        ty,
+        T::MotionNotify
+            | T::ButtonPress
+            | T::ButtonRelease
+            | T::KeyPress
+            | T::KeyRelease
+            | T::Scroll
+            | T::TouchBegin
+            | T::TouchUpdate
+            | T::TouchEnd
+    )
 }
 
 /// The pointer left a window (or a popup of one of its overlays): nothing
@@ -902,6 +925,22 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, state: gdk::ModifierType)
             let target = crate::selectable_view::area_of(v).unwrap_or_else(|| v.clone());
             edit_menu(surface, &target, x, y)
         }
+        Some(ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers(state),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            surface.event(
+                views[i].state().id,
+                EventKind::ContextMenu,
+                EventPayload::ContextMenu(event),
+            );
+            true
+        }
         Some(ContextMenuTarget::Field(_)) | None => false,
     }
 }
@@ -913,6 +952,7 @@ fn context_menu_hop(state: &crate::view::ViewState) -> input::ContextMenuHop {
         field: state.kind == ViewKind::Input,
         selectable_text: crate::text::selectable(state),
         selectable_view: state.props.selectable_view,
+        press_outside: state.events.contains(EventKind::PressOutside),
     }
 }
 
@@ -1331,6 +1371,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
 /// the keys typed next would replace.
 fn focus_native(widget: &gtk::Widget) {
+    crate::text_input::choose_focus(widget);
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
     {

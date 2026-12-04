@@ -129,7 +129,7 @@ view.read(cx).load(App::Js(Bundle::source(code)));
 - `open_app_window(source, options, cx)` 在运行中的 GPUI 应用里打开一个带 `AppView` 的宿主窗口，并在第一帧之前应用
   nsh.json 中 `window` 的设置。普通 JS 根视图会在隐式的第一个窗口中显示（[应用宿主与第一个窗口](../modules/nsh-desktop.md#应用宿主与第一个窗口)）。
   GPUI 的宿主窗口仍然沿用旧的主窗口模型，不是 v2 的隐藏宿主。在 Linux 上，空白的宿主窗口会先于应用窗口显示。
-  旧的 `"defaultVisible"` 键不再控制宿主窗口是否显示。该后端待平台验证。
+  旧的 `"defaultVisible"` 键会被忽略并给出警告。该后端待平台验证。
 - `run_app(source, options)` 启动 GPUI，在一个窗口中运行一个应用直到窗口关闭（开发宿主就是这样做的）。
 - `AppView::register_component(name, factory)` 在加载前注册你自己的原生组件（[原生组件](./native-components.md)）。
 - `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小：`CacheOptions { location, images }`，`CacheLocation::System`（默认）、`Dir(path)` 或 `Off`，`CachePolicy::Default`（256 MiB）、`MaxSize(ByteSize::mib(n))` 或 `Off`。

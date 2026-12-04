@@ -2436,6 +2436,25 @@ pub trait Interactive: Element {
         self
     }
 
+    /// The view's corners are its parent's, inside the parent's borders:
+    /// a box clipping inside a parent whose style the app sets (a
+    /// component's root) clips to the parent's rounded corners.
+    #[doc(hidden)]
+    fn parent_corners(mut self) -> Self {
+        super::host::set(self.node(), Prop::ParentCorners(true));
+        self
+    }
+
+    /// The view is a box of its own even when nothing styles its layout:
+    /// a component's root holding one view of its own that fills it, which
+    /// would otherwise be laid out in the root's place and fill the root's
+    /// parent.
+    #[doc(hidden)]
+    fn own_box(mut self) -> Self {
+        super::host::set(self.node(), Prop::OwnBox(true));
+        self
+    }
+
     /// The elevation shadow (Android).
     fn elevation(mut self, elevation: impl Into<Points>) -> Self {
         super::host::set(self.node(), Prop::Elevation(elevation.into()));

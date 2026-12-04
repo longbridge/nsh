@@ -1053,11 +1053,18 @@ pub(crate) fn discard_implicit(cx: *mut JsContext, implicit: Implicit) {
 /// Keeps the implicit first window unopened: the app declares `<Window>`
 /// scenes of its own, whose nodes were inserted into its node (the app
 /// root's only content). The node stays in the app root as their home.
-pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) {
+pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) -> Result<(), JsValue> {
     windows(cx).pending.borrow_mut().take();
+    // A home is not shown: it appears at once, without the motion of a
+    // dialog presented over the main window, which a platform would play
+    // (and a test wait for) at launch, though nothing on screen moves.
+    let none = string(cx, "none");
+    let animation = dom::set_prop_value(cx, implicit.node, "animation", none);
+    free(cx, none);
     // The app root's context points at its ref.
     windows(cx).unopened.borrow_mut().push(implicit.handle);
     free(cx, implicit.node);
+    animation
 }
 
 /// Opens the implicit first window, around its node in the app root, with
@@ -1901,6 +1908,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keymap_size(&host), 0);
+    }
+
+    /// The animations the modals of `host`'s ops were given.
+    fn modal_animations(host: &Host) -> Vec<(u32, nsh_core::ScreenAnimation)> {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    id,
+                    prop: Prop::Screen(nsh_core::ScreenProp::Animation(animation)),
+                } => Some((id, animation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A root declaring `<Window>` scenes keeps the implicit first window's
+    /// node, unopened, as their home: it appears at once, as nothing shows
+    /// it. A root returning views opens that window, which keeps the
+    /// default.
+    #[test]
+    fn the_home_of_declared_windows_appears_at_once() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element } from "nsh:rt";
+            mount(() => Window({ id: "main", get children() { return element("view"); } }));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            modal_animations(&host)
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>(),
+            [nsh_core::ScreenAnimation::None]
+        );
+
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { element } from "nsh:rt";
+            mount(() => element("view"));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(modal_animations(&host), []);
     }
 
     #[test]

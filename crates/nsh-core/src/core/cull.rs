@@ -20,7 +20,7 @@
 
 use taffy::Position;
 
-use super::{Core, Key, Kind, NO_KEY, Origin, rounded, scroll_extent};
+use super::{Core, Key, Kind, NO_KEY, Origin, centers_content, rounded, scroll_extent};
 use crate::{geometry::Bounds, mount::MountItem, ops::EventKind, text::TextEngine};
 
 /// How far around its viewport a scroll view mounts its content, in
@@ -217,7 +217,11 @@ impl<M: TextEngine> Core<M> {
             if node.kind == Kind::Scroll
                 && let Some(scroll) = node.scroll.as_mut()
             {
-                scroll.culled_content = Some(scroll_extent(&l, scroll.horizontal));
+                scroll.culled_content = Some(scroll_extent(
+                    &l,
+                    scroll.horizontal,
+                    centers_content(&scroll.behavior),
+                ));
             }
             if let Some(parent) = self.nodes.get(self.nodes[key as usize].parent as usize)
                 && parent.rtl
