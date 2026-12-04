@@ -13,11 +13,12 @@ import java.util.List;
 /**
  * A page's shared elements (`ScreenConfig.shared_elements`) flying with its
  * push, its pop or the back gesture: each pair's view on the page below and
- * the page's own hide, and the one that showed when the change started is
- * drawn over the stack, moving and scaling from where one rests to where the
- * other does on the same progress as the pages ({@link StackBox#place}'s `t`:
- * 0 the page covers the stack, 1 it is gone). The views draw live, so an
- * image still loading or a video keeps playing as it flies.
+ * the page's own hide, and both are drawn over the stack, moving and scaling
+ * from where one rests to where the other does on the same progress as the
+ * pages ({@link StackBox#place}'s `t`: 0 the page covers the stack, 1 it is
+ * gone) and fading into each other, so neither's text is seen stretched at
+ * the other end. The views draw live, so an image still loading or a video
+ * keeps playing as it flies.
  */
 final class SharedFlight extends Drawable {
     private static final class Pair {
@@ -26,9 +27,11 @@ final class SharedFlight extends Drawable {
         final int fromVisibility, toVisibility;
         /** Where each rests in the stack, once both are laid out. */
         RectF fromRect, toRect;
-        /** The view drawn while it flies: the one showing as the change started. */
-        View shown;
+        /** Whether it flies: both views have their frames and are hidden. */
+        boolean flying;
         final RectF now = new RectF();
+        /** The progress it is at: how much of the page below's view shows. */
+        float t;
 
         Pair(View from, View to) {
             this.from = from;
@@ -40,21 +43,17 @@ final class SharedFlight extends Drawable {
 
     private final StackBox stack;
     private final List<Pair> pairs;
-    /** Where the change started: it flies the view showing there. */
-    private final float from;
     private boolean ended;
 
-    private SharedFlight(StackBox stack, List<Pair> pairs, float from) {
+    private SharedFlight(StackBox stack, List<Pair> pairs) {
         this.stack = stack;
         this.pairs = pairs;
-        this.from = from;
     }
 
     /**
-     * The flight of `upper`'s shared elements with `lower` from
-     * `progress`, or null when it has none (or no view of them).
+     * The flight of `upper`'s shared elements with `lower`, or null when it has none (or no view of them).
      */
-    static SharedFlight start(StackBox stack, StackBox.ScreenBox lower, StackBox.ScreenBox upper, float progress) {
+    static SharedFlight start(StackBox stack, StackBox.ScreenBox lower, StackBox.ScreenBox upper) {
         int[] ids = upper.shared;
         if (ids == null || ids.length == 0) return null;
         List<Pair> pairs = new ArrayList<>();
@@ -66,7 +65,7 @@ final class SharedFlight extends Drawable {
             pairs.add(new Pair(from, to));
         }
         if (pairs.isEmpty()) return null;
-        SharedFlight f = new SharedFlight(stack, pairs, progress);
+        SharedFlight f = new SharedFlight(stack, pairs);
         f.setBounds(0, 0, stack.getWidth(), stack.getHeight());
         stack.getOverlay().add(f);
         return f;
@@ -80,17 +79,18 @@ final class SharedFlight extends Drawable {
     void place(float t) {
         if (ended) return;
         for (Pair p : pairs) {
-            if (p.shown == null) {
+            if (!p.flying) {
                 if (!laidOut(p.from) || !laidOut(p.to)) continue;
                 p.fromRect = rest(p.from);
                 p.toRect = rest(p.to);
                 if (p.fromRect == null || p.toRect == null) continue;
-                p.shown = from >= 0.5f ? p.from : p.to;
+                p.flying = true;
                 p.from.setVisibility(View.INVISIBLE);
                 p.to.setVisibility(View.INVISIBLE);
             }
             p.now.set(lerp(p.toRect.left, p.fromRect.left, t), lerp(p.toRect.top, p.fromRect.top, t),
                     lerp(p.toRect.right, p.fromRect.right, t), lerp(p.toRect.bottom, p.fromRect.bottom, t));
+            p.t = Math.max(0f, Math.min(1f, t));
         }
         invalidateSelf();
     }
@@ -101,7 +101,7 @@ final class SharedFlight extends Drawable {
         ended = true;
         stack.getOverlay().remove(this);
         for (Pair p : pairs) {
-            if (p.shown == null) continue;
+            if (!p.flying) continue;
             p.from.setVisibility(p.fromVisibility);
             p.to.setVisibility(p.toVisibility);
         }
@@ -111,14 +111,26 @@ final class SharedFlight extends Drawable {
     public void draw(Canvas canvas) {
         if (ended) return;
         for (Pair p : pairs) {
-            View v = p.shown;
-            if (v == null || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
-            int save = canvas.save();
-            canvas.translate(p.now.left, p.now.top);
-            canvas.scale(p.now.width() / v.getWidth(), p.now.height() / v.getHeight());
-            v.draw(canvas);
-            canvas.restoreToCount(save);
+            if (!p.flying) continue;
+            // Each shows fully over the half of the way nearer its end and
+            // fades over the other half: one of them always covers the
+            // element, which a plain cross-fade leaves a quarter
+            // see-through halfway.
+            drawAt(canvas, p.to, p.now, Math.min(1f, 2f * (1f - p.t)));
+            drawAt(canvas, p.from, p.now, Math.min(1f, 2f * p.t));
         }
+    }
+
+    /** Draws `v` stretched over `rect` at `alpha`. */
+    private static void drawAt(Canvas canvas, View v, RectF rect, float alpha) {
+        if (alpha <= 0f || v.getWidth() <= 0 || v.getHeight() <= 0) return;
+        int save = alpha >= 1f
+                ? canvas.save()
+                : canvas.saveLayerAlpha(rect, Math.round(alpha * 255));
+        canvas.translate(rect.left, rect.top);
+        canvas.scale(rect.width() / v.getWidth(), rect.height() / v.getHeight());
+        v.draw(canvas);
+        canvas.restoreToCount(save);
     }
 
     private static float lerp(float a, float b, float t) {

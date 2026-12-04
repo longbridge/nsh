@@ -3353,13 +3353,47 @@ pub(crate) fn controller_of(view: &UIView) -> Option<Retained<UIViewController>>
 }
 
 /// One shared element flying with a page transition: the view it starts
-/// as, where it starts and ends (in the window, the page it lands on at
-/// rest), and the two ends it stands in for.
+/// as and a picture of the view it lands as (which fade into each other on
+/// the way, so neither's text is seen stretched at the other end), where it
+/// starts and ends (in the window, the page it lands on at rest), and the
+/// two ends it stands in for.
 pub(crate) struct Flight {
     pub(crate) snapshot: Retained<UIView>,
+    pub(crate) landing: Option<Retained<UIView>>,
     pub(crate) start: CGRect,
     pub(crate) end: CGRect,
     pub(crate) ends: [Retained<UIView>; 2],
+}
+
+/// A picture of `view` as it is laid out now, at its size: what a shared
+/// element shows as it lands. Drawn from the layer tree, so `view` need not
+/// be in the window yet (the page a push brings is added later).
+pub(crate) fn landing_picture(view: &UIView) -> Option<Retained<UIView>> {
+    let bounds = view.bounds();
+    if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
+        return None;
+    }
+    let layer = view.layer();
+    crate::shader::display_tree(&layer);
+    // SAFETY: UIGraphicsImageRenderer draws on this (main) thread; the
+    // block runs inside `imageWithActions:`, where the context's CGContext
+    // is valid. UIImageView takes the image.
+    unsafe {
+        let renderer_class = objc2::runtime::AnyClass::get(c"UIGraphicsImageRenderer")?;
+        let renderer: Retained<objc2::runtime::AnyObject> =
+            msg_send![msg_send![renderer_class, alloc], initWithBounds: bounds];
+        let draw = RcBlock::new(move |context: *mut objc2::runtime::AnyObject| {
+            let cg: *mut objc2_core_graphics::CGContext = msg_send![context, CGContext];
+            if let Some(cg) = cg.as_ref() {
+                layer.renderInContext(cg);
+            }
+        });
+        let image: Option<Retained<objc2::runtime::AnyObject>> =
+            msg_send![&*renderer, imageWithActions: &*draw];
+        let image = image?;
+        let image_view_class = objc2::runtime::AnyClass::get(c"UIImageView")?;
+        msg_send![msg_send![image_view_class, alloc], initWithImage: &*image]
+    }
 }
 
 /// Flies `flights` with the transition `nav` is starting (a push or pop,
@@ -3380,12 +3414,18 @@ pub(crate) fn fly_shared_elements(nav: &UINavigationController, flights: Vec<Fli
         let start = host.convertRect_fromView(f.start, None);
         f.snapshot.setFrame(start);
         host.addSubview(&f.snapshot);
+        if let Some(landing) = &f.landing {
+            landing.setFrame(start);
+            landing.setAlpha(0.0);
+            host.addSubview(landing);
+        }
         let hidden = f.ends.each_ref().map(|v| v.isHidden());
         for v in &f.ends {
             v.setHidden(true);
         }
         kept.push((
             f.snapshot,
+            f.landing,
             host.convertRect_fromView(f.end, None),
             f.ends,
             hidden,
@@ -3395,16 +3435,51 @@ pub(crate) fn fly_shared_elements(nav: &UINavigationController, flights: Vec<Fli
     let moving = kept.clone();
     let along = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            for (snapshot, end, ..) in moving.iter() {
+            for (snapshot, landing, end, ..) in moving.iter() {
                 snapshot.setFrame(*end);
+                let Some(landing) = landing else {
+                    continue;
+                };
+                landing.setFrame(*end);
+                // The landing view fades in over the start in the first
+                // half, then the start fades out under it: one of them
+                // always covers the element, which a plain cross-fade
+                // leaves a quarter see-through halfway.
+                let mtm = snapshot.mtm();
+                let (shown, gone) = (landing.clone(), snapshot.clone());
+                let keys = RcBlock::new(move || {
+                    let shown = shown.clone();
+                    let fade_in = RcBlock::new(move || shown.setAlpha(1.0));
+                    UIView::addKeyframeWithRelativeStartTime_relativeDuration_animations(
+                        0.0, 0.5, &fade_in, mtm,
+                    );
+                    let gone = gone.clone();
+                    let fade_out = RcBlock::new(move || gone.setAlpha(0.0));
+                    UIView::addKeyframeWithRelativeStartTime_relativeDuration_animations(
+                        0.5, 0.5, &fade_out, mtm,
+                    );
+                });
+                // Nested in the transition's animation: it takes the
+                // transition's duration and, when interactive, its progress.
+                UIView::animateKeyframesWithDuration_delay_options_animations_completion(
+                    0.0,
+                    0.0,
+                    objc2_ui_kit::UIViewKeyframeAnimationOptions(0),
+                    &keys,
+                    None,
+                    mtm,
+                );
             }
         },
     );
     let landed = kept.clone();
     let done = RcBlock::new(
         move |_: NonNull<ProtocolObject<dyn UIViewControllerTransitionCoordinatorContext>>| {
-            for (snapshot, _, ends, hidden) in landed.iter() {
+            for (snapshot, landing, _, ends, hidden) in landed.iter() {
                 snapshot.removeFromSuperview();
+                if let Some(landing) = landing {
+                    landing.removeFromSuperview();
+                }
                 for (v, h) in ends.iter().zip(hidden) {
                     v.setHidden(*h);
                 }
@@ -3413,8 +3488,11 @@ pub(crate) fn fly_shared_elements(nav: &UINavigationController, flights: Vec<Fli
     );
     if !coordinator.animateAlongsideTransition_completion(Some(&along), Some(&done)) {
         // Refused (the transition is already ending): nothing flies.
-        for (snapshot, _, ends, hidden) in kept.iter() {
+        for (snapshot, landing, _, ends, hidden) in kept.iter() {
             snapshot.removeFromSuperview();
+            if let Some(landing) = landing {
+                landing.removeFromSuperview();
+            }
             for (v, h) in ends.iter().zip(hidden) {
                 v.setHidden(*h);
             }

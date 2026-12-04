@@ -272,7 +272,7 @@ final class StackBox extends FrameLayout implements Node {
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(push ? 1 : progress, push ? 0 : 1);
         a.setDuration(push ? 300 : Math.round(300 * (1 - progress)));
         a.setInterpolator(new DecelerateInterpolator(1.5f));
-        if (flight == null) flight = SharedFlight.start(this, lower, upper, push ? 1 : progress);
+        if (flight == null) flight = SharedFlight.start(this, lower, upper);
         SharedFlight f = flight;
         a.addUpdateListener(x -> {
             float t = (float) x.getAnimatedValue();
@@ -428,7 +428,7 @@ final class StackBox extends FrameLayout implements Node {
         top().setLayerType(LAYER_TYPE_HARDWARE, null);
         place(lower, top(), 0, getWidth(), false);
         endFlight();
-        flight = SharedFlight.start(this, lower, top(), 0);
+        flight = SharedFlight.start(this, lower, top());
         if (flight != null) flight.place(0);
     }
 

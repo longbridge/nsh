@@ -5007,11 +5007,13 @@ impl Mounter {
                 let (start, end) = if push { (below, above) } else { (above, below) };
                 start.window()?;
                 let snapshot = start.snapshotViewAfterScreenUpdates(false)?;
+                let picture = crate::navigation::landing_picture(&end);
                 let mut to_rect = end.convertRect_toView(end.bounds(), Some(&landing));
                 to_rect.origin.x += origin.x;
                 to_rect.origin.y += origin.y;
                 Some(crate::navigation::Flight {
                     snapshot,
+                    landing: picture,
                     start: start.convertRect_toView(start.bounds(), None),
                     end: to_rect,
                     ends: [start, end],
