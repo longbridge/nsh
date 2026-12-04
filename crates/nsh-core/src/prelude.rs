@@ -112,6 +112,7 @@ pub use crate::element::{
     Later,
     LayoutDirection,
     Length,
+    List,
     ListAlignment,
     ListLayout,
     ListScrollPosition,
@@ -212,7 +213,6 @@ pub use crate::element::{
     View,
     Viewability,
     ViewableItems,
-    VirtualList,
     WebNavigation,
     WebView,
     WheelDelta,
@@ -231,6 +231,7 @@ pub use crate::element::{
     hsla,
     image,
     input_accessory_view,
+    list,
     methods,
     module,
     native,
@@ -259,7 +260,6 @@ pub use crate::element::{
     transparent_white,
     video,
     view,
-    virtual_list,
     web_view,
     web_view_html,
     white,
@@ -297,8 +297,8 @@ pub use crate::{
         provide_context, reads_active_descendants, reduce_motion, register_font,
         request_animation_frame, request_notification_permission, reserved_regions, resource,
         resource_with_value, reveal_path, round_to_nearest_pixel, run_on_main_thread, safe_area,
-        screen_reader, set_app_url, set_app_url_with, set_badge, set_clipboard_image,
-        set_clipboard_item, set_clipboard_text, set_color_scheme, set_fps_enabled, set_fps_mode,
+        screen_reader, set_app_url, set_app_url_with, set_badge, set_clipboard,
+        set_clipboard_image, set_clipboard_item, set_color_scheme, set_fps_enabled, set_fps_mode,
         set_interval, set_timeout, set_tokens, shaders_available, show_notification, signal,
         signal_with, spawn, stored, text_metrics, timer, timer_until, tokens, try_apple_keys,
         try_global, try_os, untracked, use_context, vertical_size_class, wake_count, watch_scroll,
@@ -311,3 +311,6 @@ pub use crate::{
     i18n::{add_translations, available_locales, set_locale},
     t,
 };
+
+#[allow(deprecated)]
+pub use crate::element::{VirtualList, virtual_list};

@@ -4,6 +4,75 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+A scrolled frame's work bounded by what is near the viewport (`core/cull.rs`, `core/overlay.rs`, 2026-12-04, macOS
+arm64, release, against `9d574fccd`, the entry below): what a scrolled frame cost still grew with the rows, in three
+ways. Culling looked at every row of a long column for the few near the viewport; it now notes a column whose children
+are one below the other (`Column`: their tops, bottoms and which are made, kept while no op, layout or frame changes
+them) and looks at those within reach of the viewport and the made ones, found by binary search. Each view made
+marked every overlay dirty, so with a hint each, every frame worked out every hint's host; a view made or given up now
+queues the overlays in it alone (`queued`), and what listens, keeps rows or orders Tab looks at the overlays in the
+view (`near`), not at all of them. And a row holding a hint not shown was never given up (an overlay counted as a view
+to keep, shown or not), so the made rows grew as the scroll went on. The same bench and setup as below, µs a scrolled
+frame; the first mount and its 427 mount items are unchanged:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a scroll view | 19.9–20.7 → 8.8–9.1 | 174.7–182.5 → 22.1–22.5 | 1,176.3–1,260.4 → 81.7–83.0 |
+| With a hint each | 58.1–61.4 → 10.9–11.0 | 1,056.6–1,366.0 → 25.3–26.0 | 20,896.4–21,225.5 → 125.8–177.8 |
+
+`examples/counter` and `examples/bench/RowsTs.tsx` scrolled 3,000 pt and back keep their counts (56 ops, 50 mount
+items; 1,040 ops, 915 mount items). `examples/bench/jank/jank.py --runs 3` on macOS: startup 701 → 698 ms, scroll
+frame p95 1.25 → 1.38 ms, gap p95 8.33 ms either way, no frame over budget.
+
+Text a scroll view makes measured as it was estimated (`core/cull.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-04,
+macOS arm64, release, against `7d33c400b`): a text culled far from the viewport is estimated, and when a scroll made
+it, it was measured for real and its node marked dirty, unconditionally; nearly every scrolled frame made a row, so
+nearly every frame laid the whole column out again, all its rows through Taffy's flexbox. Two changes let the real
+measurement leave the layout standing: an estimated line is as high as the engine sets a line of the text's style
+(measured once a style, on one character), so a text whose lines are as many as estimated is estimated at its real
+height; and a made text goes through `measures_as_before` like a changed one, which now also takes an answer whose
+scrollable overflow alone changed, inside the leaf's box, for the same (`answers_alike`: a box adds its overflow to
+its parent's only where it leaves the box). Content culling is on for iOS and Linux; headless tests and the test
+drivers turn it off. `cargo test --release -p nsh-core --lib bench_each_mount -- --ignored --nocapture` (`FakeEngine`,
+320 × 480, three alternating runs of the two test binaries), µs a scrolled frame (20 points, 200 frames), with the
+mount items of the first commit:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 | Mount items |
+|---|---:|---:|---:|---:|
+| In a scroll view | 214.2–221.9 → 19.6–20.5 | 3,392.7–5,109.3 → 174.8–183.1 | 37,252.9–40,606.0 → 1,072.5–1,240.1 | 520–548 → 427 |
+| With a hint each | 267.3–272.2 → 60.2–63.7 | 9,276.8–9,709.7 → 984.7–1,644.5 | 73,180.2–74,796.2 → 19,820.0–21,530.4 | 520–548 → 427 |
+
+The first mount is unchanged (50,000 rows: 505.1–517.6 → 501.1–509.2 ms). What a scrolled frame still cost grew with
+the rows (the entry above).
+
+Work counts a test holds to numbers (`WorkCounts`, `core/mod.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-03, macOS
+arm64, against `7d33c400b`): the core counts the ops it applies, its commits and their mount items, the layouts it
+computes rather than takes from a cache and the texts the text engine measures, an add each, always on, for
+`app.workCounts()`. Release `nsh-core` benches, five alternating runs of the two test binaries: `bench_row_relayout`
+1.14–1.52 → 1.17–1.31 µs a commit, `bench_measure_list_row` 8 / 8–19 → 8–9 / 8–10 ns (settled / in flight, medians),
+`bench_each_mount` within its run-to-run spread (50,000 rows mounted: 508–577 → 507–595 ms). `nsh test
+examples/counter/App.tsx --trace` (debug, seven alternating runs): 56 ops, 50 mount items and 15 nodes both, the commit
+410–673 µs (median 466) before and 382–725 µs (median 415) after; `examples/bench/RowsTs.tsx` scrolled 3,000 pt down
+and back: 1,040 ops and 915 mount items both, its commits 5,298–6,112 µs (median 5,877) before and 5,266–6,180 µs
+(median 5,858) after.
+
+The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
+`a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
+node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so
+the macOS host presented it over the main window, which never shows, with a slide of about 300 ms; its `onShow` came
+after it, and the test agent, waiting for the platform's animations to end, counted it in the launch. The home now
+appears at once (`animation: "none"`); the window the app declared already showed with its first frame, 22 ms after it
+opened. `examples/bench/jank/jank.py --runs 3`, two alternating sets of this change's binaries and the same tree
+without it (the first run of a set is a cold start):
+
+| | Startup (ms) | Scroll frame p95 (ms) | Gap p95 (ms) |
+|---|---:|---:|---:|
+| Before | 690, 703 (runs 673–727) | 1.43, 1.49 | 8.33 |
+| After | **412, 440** (runs 392–440) | 1.28, 1.37 | 8.33 |
+
+The jank app's first commit on macOS has one op more (463 → 464, the home's `animation`), the same 431 mount items;
+`examples/counter` keeps its 56 ops and 50 mount items.
+
 Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
 x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
 size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view
@@ -438,7 +507,7 @@ Out-of-line rare attributes (`core/element/builder.rs`, 2026-11-18, macOS arm64,
 and `size_of` on the same machine, `main` against the change): `Attrs` keeps its common
 fields inline and boxes eighteen rare ones (`src`, `drawing`, `element_ref`, `animated`, `bound`, `inset_*`,
 `projected_*`, `render`, `window`, the accessibility set) behind `Option<Box<RareAttrs>>`, allocated on first
-non-default write; `Expanded` boxes its `VirtualList`-only `ListConfig` the same way. `Attrs::PartialEq`,
+non-default write; `Expanded` boxes its `List`-only `ListConfig` the same way. `Attrs::PartialEq`,
 `Attrs::changes`, `slots::split` / `merged` and attribute application take a `rare.is_none()` fast path, and
 `None` equals an all-default box, so cleared rare fields do not keep a node unequal.
 
@@ -1033,6 +1102,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   backdrop at the nearest group whose opaque background covers it (`Backdrop.coveredFrom`): `prepareTree` 4–7 ms, the
   slowest frame of the open 300–357 → 88–116 ms, p90 150–250 → 53–69 ms. What remains is drawing the five blurs during
   the push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
+- Android, backdrops over animations (vivo V2454A, Android 17, packaged release; rows under two-layer edge blurs at the
+  top and bottom, two round glass buttons and a blurred dock, a canvas of 504 dots drawn again at 30 fps, `gfxinfo
+  framestats` medians over three interleaved runs of 10 s each): backdrops referring to the window's render nodes were
+  replayed and blurred again whenever the canvas drew, wherever it was. Recording into pictures, and again only after
+  something behind changed (`Backdrop.changed`): canvas outside the blurs 20.8 → 16.9 ms a frame (RenderThread 13.0 →
+  9.1 ms), a blur over another blur 25.3 → 18.0 ms (17.6 → 10.3 ms), rows scrolling under the blurs 17.4 → 9.6 ms (13.8
+  → 7.4 ms; the UI thread 0.55 → 1.8 ms drawing the pictures again; janky frames 3.5–9 % → 0.2–1.5 %), the canvas under
+  the blurs 23.2 → 20.4 ms (back on render nodes: a picture of it took ~3 ms), a WebView behind the dock 20.2 → 19.8 ms
+  (render nodes, unchanged).
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

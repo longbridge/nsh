@@ -43,6 +43,8 @@ mod gpu_view;
 #[cfg(target_os = "macos")]
 mod hover_cursor;
 #[cfg(target_os = "macos")]
+mod image_filter_transition;
+#[cfg(target_os = "macos")]
 mod image_natural_size;
 #[cfg(target_os = "macos")]
 mod image_placeholder;
@@ -101,6 +103,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod popover_input;
+#[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
@@ -112,6 +116,8 @@ mod refresh_dismiss;
 mod removed_focus;
 #[cfg(target_os = "macos")]
 mod scaled_input;
+#[cfg(target_os = "macos")]
+mod scroll_hover;
 #[cfg(all(target_os = "macos", feature = "dev"))]
 mod scroll_indicator_hold;
 #[cfg(target_os = "macos")]
@@ -236,6 +242,8 @@ fn main() {
                 input_baseline::run();
             } else if std::env::var_os("NSH_INPUT_FOCUS_CHECK_ONLY").is_some() {
                 input_focus::run();
+            } else if std::env::var_os("NSH_IMAGE_FILTER_TRANSITION_CHECK_ONLY").is_some() {
+                image_filter_transition::run();
             } else if std::env::var_os("NSH_IMAGE_NATURAL_SIZE_CHECK_ONLY").is_some() {
                 image_natural_size::run();
             } else if std::env::var_os("NSH_IMAGE_PLACEHOLDER_CHECK_ONLY").is_some() {
@@ -262,6 +270,8 @@ fn main() {
                 fps_collapse::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
+            } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
+                popover_input::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -299,6 +309,8 @@ fn main() {
                 input_wheel_chain::run();
             } else if std::env::var_os("NSH_SELECTION_AUTOSCROLL_CHECK_ONLY").is_some() {
                 selection_autoscroll::run();
+            } else if std::env::var_os("NSH_SCROLL_HOVER_CHECK_ONLY").is_some() {
+                scroll_hover::run();
             } else if std::env::var_os("NSH_SCROLL_INDICATOR_CHECK_ONLY").is_some() {
                 scroll_indicator_layout::run();
             } else if std::env::var_os("NSH_SELECTION_KEYS_CHECK_ONLY").is_some() {
@@ -370,6 +382,7 @@ fn main() {
                 input_hidden::run();
                 input_tab_stops::run();
                 input_clip::run();
+                image_filter_transition::run();
                 image_natural_size::run();
                 image_placeholder::run();
                 fitting_input::run();
@@ -385,6 +398,7 @@ fn main() {
                 text_view_selection::run();
                 fps_collapse::run();
                 scaled_input::run();
+                popover_input::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
@@ -393,6 +407,7 @@ fn main() {
                 clamped_scroll::run();
                 #[cfg(feature = "dev")]
                 scroll_indicator_hold::run();
+                scroll_hover::run();
                 scroll_indicator_layout::run();
                 download_redirect::run();
                 web_load_wait::run();

@@ -6085,12 +6085,18 @@ dependencies = [
  "nsh-i18n",
  "nsh-js",
  "oxc",
+ "oxc_resolver",
  "oxc_sourcemap",
  "resvg 0.48.1",
  "rolldown",
  "rolldown_common",
+ "rolldown_devtools",
+ "rolldown_devtools_action",
  "rolldown_error",
+ "rolldown_fs",
  "rolldown_sourcemap",
+ "rolldown_std_utils",
+ "rolldown_tracing",
  "serde_json",
  "string_wizard",
  "tokio",
@@ -6188,6 +6194,7 @@ dependencies = [
 name = "nsh-js"
 version = "0.8.0"
 dependencies = [
+ "futures-util",
  "getrandom 0.4.3",
  "libc",
  "log",
@@ -6197,11 +6204,14 @@ dependencies = [
  "quickjs-jit",
  "quickjs-jit-stdlib",
  "rustc-hash 2.1.3",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-tungstenite",
  "url",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -9080,9 +9090,9 @@ dependencies = [
 
 [[package]]
 name = "rolldown_devtools"
-version = "1.2.14"
+version = "1.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "742f4183c897d4774054c8419fefd2c5b7c6880f0520e2bb685e56083a56612c"
+checksum = "0539fef780da719bad7ebdbf7e759d946c252e5d1911bc485ec037685586c604"
 dependencies = [
  "blake3",
  "rolldown_devtools_action",
@@ -9095,9 +9105,9 @@ dependencies = [
 
 [[package]]
 name = "rolldown_devtools_action"
-version = "1.2.14"
+version = "1.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdfa9d976f52dbdbc5eb6943ec910f6f836e698d0a6be8fbafe21ff93cb28726"
+checksum = "ba8655bb147e97a04961e9cf39cdc76109db734ab0b4df48b0e939870e2a2617"
 dependencies = [
  "serde",
  "ts-rs",
@@ -9149,9 +9159,9 @@ dependencies = [
 
 [[package]]
 name = "rolldown_fs"
-version = "1.2.14"
+version = "1.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eba45f953c68bd8a6cc44c19a4e0653a3131bfe9ab92c71b21ea0ceeff676fc"
+checksum = "245a61b5f037445fb4471fec07ce81b9c88ad4f949866520f1e37b253a45a4f7"
 dependencies = [
  "oxc_resolver",
  "vfs",
@@ -9335,9 +9345,9 @@ dependencies = [
 
 [[package]]
 name = "rolldown_std_utils"
-version = "1.2.14"
+version = "1.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f76d241eb7b665726fca0d567354357aa2abb912311a3980f13e6b2181fbcbe1"
+checksum = "c0bee5bc57d519795768b20b864fdc50ced8354ad5f937358120e81df3283f34"
 dependencies = [
  "regex",
  "sugar_path",
@@ -9345,9 +9355,9 @@ dependencies = [
 
 [[package]]
 name = "rolldown_tracing"
-version = "1.2.14"
+version = "1.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a529a6c3b9157621ed3a3a6a002db664aa12a3a3de244657c5e43e6eb71fd4d0"
+checksum = "618ea31d066a25057739f33d9b64503e679d700a941ef2c7355e4ce0b1f87ec9"
 dependencies = [
  "tracing",
  "tracing-subscriber",

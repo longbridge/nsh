@@ -1689,12 +1689,16 @@ enum Message {
         url: String,
         handled: bool,
     },
-    /// Moves a manual clock forward by this much, then calls back.
-    Advance(std::time::Duration, Box<dyn FnOnce() + Send>),
+    /// Moves a manual clock forward by this much, then calls back; unless
+    /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
+    Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle and when the next timer is due
     /// ([`EngineControl::flush_until_due`]).
     Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// Calls back with the core's work so far
+    /// ([`EngineControl::work_counts`]).
+    WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
@@ -1727,6 +1731,60 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A move of a manual clock sent to the engine
+/// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
+/// withdraw until the engine takes it up.
+///
+/// A driver that stops waiting for the move withdraws it, so an engine
+/// that was stalled cannot move the clock later, under a step meant to
+/// hold it still. Once the engine took the move up, it cannot be stopped:
+/// the clock moves when the engine gets there.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClockAdvance(Arc<std::sync::atomic::AtomicU8>);
+
+impl ClockAdvance {
+    /// Sent, not taken up yet.
+    const QUEUED: u8 = 0;
+    /// The engine took it up: the clock moves, or moved.
+    const TAKEN: u8 = 1;
+    /// Withdrawn before the engine took it up: the clock never moves for it.
+    const WITHDRAWN: u8 = 2;
+
+    fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(Self::QUEUED)))
+    }
+
+    /// Withdraws the move: true when the engine had not taken it up, so it
+    /// never moves the clock and its callback never runs; false when the
+    /// engine took it up (it moves, or moved, the clock).
+    pub fn withdraw(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
+
+    /// The engine takes the move up: false when it was withdrawn.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 /// A cheap, cloneable handle for sending input to the engine from any thread.
 #[derive(Clone)]
@@ -1966,7 +2024,25 @@ impl EngineControl {
     /// `done` runs, after the batches of what ran were submitted. With the
     /// system's clock it only runs `done`.
     pub fn advance_clock(&self, by: std::time::Duration, done: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Message::Advance(by, Box::new(done)));
+        self.advance_clock_withdrawable(by, done);
+    }
+
+    /// [`EngineControl::advance_clock`], with a handle that withdraws the
+    /// move while the engine has not taken it up yet (it is busy, or
+    /// stalled): then neither the clock moves nor `done` runs. A driver
+    /// that stops waiting for the move withdraws it, so it does not land
+    /// under a later step.
+    #[doc(hidden)]
+    pub fn advance_clock_withdrawable(
+        &self,
+        by: std::time::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) -> ClockAdvance {
+        let advance = ClockAdvance::new();
+        let _ = self
+            .tx
+            .send(Message::Advance(by, advance.clone(), Box::new(done)));
+        advance
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -1990,6 +2066,15 @@ impl EngineControl {
     #[doc(hidden)]
     pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
+    }
+
+    /// Calls back on the engine thread with the work its core did so far
+    /// ([`nsh_core::WorkCounts`]), once the messages sent before this one
+    /// are handled: what a test (`nsh/test`'s `App.workCounts()`) holds to
+    /// a number.
+    #[doc(hidden)]
+    pub fn work_counts(&self, done: impl FnOnce(nsh_core::WorkCounts) + Send + 'static) {
+        let _ = self.tx.send(Message::WorkCounts(Box::new(done)));
     }
 
     /// The user gave the surface input with `modality`: a pointer, finger
@@ -3077,7 +3162,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::Advance(by, done) => {
+            Message::Advance(by, advance, done) => {
+                // Withdrawn, the move came too late for its sender: moving
+                // the clock now would move it under a later step.
+                if !advance.take() {
+                    return true;
+                }
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
                 done();
                 running
@@ -3920,6 +4010,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -4202,40 +4351,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4598,6 +4714,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
@@ -4889,6 +5007,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.open_url_on_platform(id, url);
             }
         }
+        Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),

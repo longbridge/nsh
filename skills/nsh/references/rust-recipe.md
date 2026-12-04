@@ -18,7 +18,7 @@ What to notice:
   calling one in a binding tracks it. Listeners read with `get_untracked`: they react to an event, not to a signal.
 - `task_detail` gets an `id`, not a `Task`, and reads the task through a closure: it follows the store, and shows
   nothing wrong once the task is gone.
-- `task_row` keeps no state, because `virtual_list` makes a cell once and gives it other rows as it recycles: all it
+- `task_row` keeps no state, because `list` makes a cell once and gives it other rows as it recycles: all it
   shows is bound to `at.index()`, and `task_at` answers `None` for a row past the end. `.keys` gives the rows their
   identities, since rows are removed from the middle.
 - The draft is a signal of the page that renders it: transient view state stays out of the store. The input is
@@ -434,7 +434,7 @@ pub(crate) fn task_list() -> NavPage {
                     ),
             )
             .child(
-                virtual_list(store::task_count, task_row)
+                list(store::task_count, task_row)
                     .keys(store::task_ids)
                     .estimated_item_size(px(48.0))
                     .flex_1(),

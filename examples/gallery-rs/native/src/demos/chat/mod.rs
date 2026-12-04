@@ -1441,11 +1441,11 @@ impl ChatState {
     /// The conversation, virtualized: a cell binds to the message it shows,
     /// and is made again only when it shows another kind of message. `wide`
     /// (the desktop layout) keeps the rows in a centered column.
-    fn list_view(self, list: ElementRef, wide: bool) -> VirtualList {
+    fn list_view(self, list: ElementRef, wide: bool) -> List {
         let messages = self.messages;
         let count = messages.with_untracked(Vec::len);
         let (following, dragging) = (self.following, self.dragging);
-        virtual_list(
+        nsh_core::element::list(
             move || messages.with(Vec::len),
             move |at: Position| {
                 let item = computed(move || messages.with(|m| m.get(at.index()).cloned()));

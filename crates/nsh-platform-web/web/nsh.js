@@ -238,7 +238,12 @@ function sameOrigin(src) {
 /** `logo@2x.png` → 2: the pixel density a file name declares, 1 without
  * (`nsh_core::image::loader::density`). */
 function imageDensity(uri) {
-  const name = String(uri).split(/[/\\]/).pop();
+  let s = String(uri);
+  if (s.startsWith("http://") || s.startsWith("https://")) {
+    const cut = s.search(/[?#]/);
+    if (cut >= 0) s = s.slice(0, cut);
+  }
+  const name = s.split(/[/\\]/).pop();
   const dot = name.lastIndexOf(".");
   const stem = dot < 0 ? name : name.slice(0, dot);
   const at = stem.lastIndexOf("@");
@@ -5614,9 +5619,10 @@ class Player {
     return el._kind === "scroll" && !!b && b.maxZoom > b.minZoom;
   }
 
-  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport (`centerContent`). */
+  /** Where the zoomed content starts in the scrolled area: centered while smaller than the viewport in a zoomable
+   * view with `centerContent` (`ScrollState::centered`); a layer that only pulls (to refresh) centers nothing. */
   layerOffset(el) {
-    if (!el._behavior?.centerContent || !el._frame || !el._content) return [0, 0];
+    if (!this.zooms(el) || !el._behavior.centerContent || !el._frame || !el._content) return [0, 0];
     const z = el._zoom ?? 1;
     return [Math.max(0, (el._frame[2] - el._content[0] * z) / 2), Math.max(0, (el._frame[3] - el._content[1] * z) / 2)];
   }
@@ -9762,6 +9768,10 @@ class Player {
         p.scrolls = null;
         this.pointerUp({ pointerId, buttons: 0 }, true);
       }
+      if (this._selectionDrag != null) {
+        this._selectionDrag = null;
+        this.areaSelectionChanged();
+      }
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
@@ -9888,8 +9898,18 @@ class Player {
    * another is part of it. */
   areaOf(el) {
     let area = null;
-    for (let a = el?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
+    const start = el?.closest ? el : el?.parentElement;
+    for (let a = start?.closest?.(".nsh-area"); a; a = a.parentElement?.closest(".nsh-area")) area = a;
     return area;
+  }
+
+  /** Whether a primary press on `target` can start a browser text selection
+   * inside a selectable view (`.nsh-area`). */
+  areaSelects(target) {
+    const el = target?.closest ? target : target?.parentElement;
+    if (!el || !this.areaOf(el)) return false;
+    if (el.closest(".nsh-field, [contenteditable], iframe, video, img, .nsh-noselect")) return false;
+    return this.editable(el);
   }
 
   /** This player takes the keys: the focus is in it, or it was the last
@@ -10493,10 +10513,11 @@ class Player {
     if (last && last !== area) {
       this._selectedArea = null;
       if (last._selectedText && last._events?.has("onSelectionChange") && last.isConnected) {
-        this.event(last._id, "onSelectionChange", { text: "", start: 0 });
+        this.event(last._id, "onSelectionChange", { text: "", start: 0, dragging: false });
       }
       last._selectedText = "";
       last._selectedBox = "";
+      last._selectedDragging = false;
     }
     if (!area) return;
     this._selectedArea = area;
@@ -10504,10 +10525,16 @@ class Player {
     const text = this.selectedText(area) ?? "";
     const box = text ? this.selectionBounds(area) : null;
     const key = box ? box.join() : "";
-    if (text === (area._selectedText ?? "") && key === (area._selectedBox ?? "")) return;
+    const dragging = Boolean(text && this._selectionDrag?.area === area);
+    if (
+      text === (area._selectedText ?? "")
+      && key === (area._selectedBox ?? "")
+      && dragging === (area._selectedDragging ?? false)
+    ) return;
     area._selectedText = text;
     area._selectedBox = key;
-    const payload = { text, start: text ? this.selectionStart(area) : 0 };
+    area._selectedDragging = dragging;
+    const payload = { text, start: text ? this.selectionStart(area) : 0, dragging };
     if (box) {
       const [x, y, width, height] = box;
       payload.bounds = { origin: { x, y }, size: { width, height } };
@@ -11332,6 +11359,9 @@ class Player {
     // A drag selects in selectable text and fields instead of panning a
     // zoomable view.
     const selects = this.editable(e.target);
+    if (this._selectionDrag == null && e.isPrimary !== false && this.areaSelects(e.target)) {
+      this._selectionDrag = { id: e.pointerId, area: this.areaOf(e.target) };
+    }
     // A press elsewhere clears a selection in text, as on a web page (the
     // browser does not, as presses here select nothing).
     const sel = getSelection();
@@ -11718,6 +11748,10 @@ class Player {
   }
 
   pointerUp(e, cancelled) {
+    if (this._selectionDrag != null && e.pointerId === this._selectionDrag.id) {
+      this._selectionDrag = null;
+      this.areaSelectionChanged();
+    }
     if (e.pointerType === "mouse") {
       this.hoverButtons = e.buttons;
       // Before the press's end, as the desktops report it, and for every
