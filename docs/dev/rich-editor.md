@@ -195,7 +195,10 @@ again would stop the held Delete. Since the sink holds text, a deletion in it ca
 caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
 `shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
 than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
-too, and the sink set again. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
+too, and the sink set again. UIKit reports the caret a deletion leaves, at the range's start, before the deletion's
+text, which the engine can take a turn later: the editor does not follow that caret (`sink_selection`), or its own
+would step back over the text about to go and the deletion, made there, take the character before it ("abcd|" to
+"ab|d"). Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
 marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
