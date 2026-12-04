@@ -1017,6 +1017,10 @@ pub(super) struct Components {
     /// ([`Core::preceding`], `native_before_at`, `first_overlay_in`).
     #[cfg(test)]
     pub(super) placing_work: std::cell::Cell<usize>,
+    /// Children moved a place along by an insert before them
+    /// ([`Core::shifting`]).
+    #[cfg(test)]
+    pub(super) shift_work: std::cell::Cell<usize>,
     /// Children culling looked at and overlays whose hosts were worked out
     /// again ([`Core::scrolling`]).
     #[cfg(test)]
@@ -1266,6 +1270,8 @@ impl Default for Components {
             handler_visits: Default::default(),
             #[cfg(test)]
             placing_work: Default::default(),
+            #[cfg(test)]
+            shift_work: Default::default(),
             #[cfg(test)]
             scroll_work: Default::default(),
             #[cfg(test)]
@@ -5224,6 +5230,18 @@ impl<M: TextEngine> Core<M> {
     #[cfg(not(test))]
     #[inline(always)]
     pub(super) fn placing(&self, _n: usize) {}
+
+    /// `n` more children moved a place along by an insert before them
+    /// ([`Components::shift_work`]).
+    #[cfg(test)]
+    pub(super) fn shifting(&self, n: usize) {
+        let work = &self.components.shift_work;
+        work.set(work.get() + n);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn shifting(&self, _n: usize) {}
 
     /// One more child culling looked at, or overlay whose host was worked
     /// out again ([`Components::scroll_work`]).

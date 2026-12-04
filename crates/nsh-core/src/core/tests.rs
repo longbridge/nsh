@@ -27261,6 +27261,57 @@ mod views {
         );
     }
 
+    thread_local! {
+        static MANY: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// `MANY` rows of an `each`, then a view after them.
+    #[derive(Default)]
+    struct ManyRows;
+
+    impl Component for ManyRows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(_: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let items = signal((0..MANY.with(Cell::get)).collect::<Vec<_>>());
+            view()
+                .child(text("before"))
+                .child(each(
+                    items,
+                    |n| *n,
+                    |item, _| text(move || item.get().to_string()),
+                ))
+                .child(text("after"))
+        }
+    }
+
+    /// An `each` mounted goes in before what follows it in order: placed
+    /// from the last, each row went before the one placed last and moved
+    /// every row placed so far, the square of the rows.
+    #[test]
+    fn an_each_mounts_its_rows_in_order_before_what_follows() {
+        let work = |rows: u32| {
+            MANY.with(|m| m.set(rows));
+            let mut c = core();
+            c.mount_root(&Root::new::<ManyRows>(|| RowsProps {}));
+            let batch = c.commit().unwrap();
+            let host = root_host(&batch);
+            let order = order(&c, host);
+            assert_eq!(order.len(), rows as usize + 2);
+            assert_eq!(order[1], "0");
+            assert_eq!(order[rows as usize], (rows - 1).to_string());
+            assert_eq!(order[rows as usize + 1], "after");
+            c.components.shift_work.get()
+        };
+        let (few, many) = (work(400), work(1_600));
+        // Four times the rows: about four times the work (sixteen before).
+        assert!(
+            many <= few * 6,
+            "{few} children moved for 400 rows, {many} for 1,600"
+        );
+    }
+
     /// A list whose rows are regions: row 2 shows nothing until `LATE`.
     #[derive(Default)]
     struct RegionRows;
