@@ -5802,12 +5802,17 @@ mod tests {
         use std::time::{Duration, SystemTime};
         let base = std::env::temp_dir().join(format!("nsh-built-move-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
+        // The long form, joined part by part: Windows' temp directory can be
+        // an 8.3 short path (`RUNNER~1`), and `join("a/b")` keeps the `/`;
+        // either way the paths in the command never match the canonical roots.
+        fs::create_dir_all(&base).unwrap();
+        let base = dunce::canonicalize(&base).unwrap();
         let setup = |home: &Path| {
-            let workspace = home.join("builds/abc");
+            let workspace = home.join("builds").join("abc");
             let member = workspace.join("rust-host");
             (workspace, member)
         };
-        let first = base.join("one/.nsh");
+        let first = base.join("one").join(".nsh");
         let (workspace, member) = setup(&first);
         fs::create_dir_all(&member).unwrap();
         fs::write(
@@ -5821,7 +5826,7 @@ mod tests {
             "[package]\nname = \"rust-host\"\n",
         )
         .unwrap();
-        let binary = first.join("target/debug/rust-host");
+        let binary = first.join("target").join("debug").join("rust-host");
         fs::create_dir_all(binary.parent().unwrap()).unwrap();
         fs::write(&binary, b"host binary").unwrap();
         let command = |home: &Path, workspace: &Path| {
@@ -5847,11 +5852,11 @@ mod tests {
         assert_eq!(once.built(), Some(canon(&binary)));
 
         // The whole home elsewhere, the binary with another time.
-        let second = base.join("two/.nsh");
+        let second = base.join("two").join(".nsh");
         fs::create_dir_all(second.parent().unwrap()).unwrap();
         fs::rename(&first, &second).unwrap();
         let (workspace, _) = setup(&second);
-        let binary = second.join("target/debug/rust-host");
+        let binary = second.join("target").join("debug").join("rust-host");
         fs::File::options()
             .write(true)
             .open(&binary)

@@ -109,6 +109,9 @@ struct LayoutNode<C> {
     /// Its style is a view's that nothing styles ([`unstyled`]); kept for
     /// holders only.
     unstyled: bool,
+    /// A box of its own even as an unstyled holder of one node
+    /// ([`LayoutTree::set_boxed`]).
+    boxed: bool,
     /// Its layout, its style or its children changed, or a node's under it
     /// did, since the core last emitted its frame
     /// ([`LayoutTree::mark_stale`]); a stale node's ancestors are stale.
@@ -146,6 +149,7 @@ impl<C> LayoutNode<C> {
             queued: false,
             holder: false,
             unstyled: false,
+            boxed: false,
             measured: Some(Vec::new()),
         }
     }
@@ -382,6 +386,24 @@ impl<C> LayoutTree<C> {
         }
     }
 
+    /// Keeps `node` a box of its own (`boxed`) even while it is a holder
+    /// that nothing styles and holds one node: a component's root whose
+    /// one child is its own and fills it (`flex: 1`), which laid out in the
+    /// root's place would fill the root's parent instead
+    /// ([`crate::Prop::OwnBox`]). Returns whether that changed.
+    pub(crate) fn set_boxed(&mut self, node: NodeId, boxed: bool) -> bool {
+        let n = &mut self.nodes[key(node)];
+        if n.boxed == boxed {
+            return false;
+        }
+        n.boxed = boxed;
+        n.clear_cache();
+        if let Some(parent) = n.parent {
+            self.mark_dirty(parent);
+        }
+        true
+    }
+
     /// Whether `node` is aligned by its baseline in its parent: the item of
     /// a flex or grid container whose `align-self` (or, without one, the
     /// container's `align-items`) is `baseline`. Only then does its layout
@@ -408,7 +430,7 @@ impl<C> LayoutTree<C> {
     /// out in its place is its one child.
     fn through(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.holder && n.unstyled && n.children.len() == 1
+        n.holder && n.unstyled && !n.boxed && n.children.len() == 1
     }
 
     /// What is laid out in `node`'s place: `node`, or the node the holders

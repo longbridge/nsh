@@ -2778,6 +2778,19 @@ mod tests {
     }
 
     #[test]
+    fn named_imports_with_swapped_letters_suggest_the_export() {
+        let dir = single(
+            "missing-swapped",
+            "import { mount, Txet } from \"nsh\";\n\
+             mount(() => <Txet>hi</Txet>);\n",
+        );
+        let error = bundling(&dir).unwrap_err().plain;
+        assert!(error.contains("`nsh` has no export `Txet`"), "{error}");
+        assert!(error.contains("did you mean `Text`?"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn named_imports_of_what_a_module_exports_and_types_bundle() {
         let dir = single(
             "present",
@@ -2789,6 +2802,91 @@ mod tests {
              mount(() => <Text>{String(V)}{String(animated)}</Text>);\n",
         );
         bundling(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An `App.tsx` bundled with a module `re.ts` of `code` it imports, next
+    /// to a module `local.ts` that exports `Local`.
+    fn reexporting(name: &str, code: &str) -> (PathBuf, Result<Bundle, BundleError>) {
+        let dir = single(
+            name,
+            "import { mount } from \"nsh\";\n\
+             import * as re from \"./re\";\n\
+             mount(() => String(re));\n",
+        );
+        std::fs::write(dir.join("re.ts"), code).unwrap();
+        std::fs::write(dir.join("local.ts"), "export const Local = 1;\n").unwrap();
+        let bundle = bundling(&dir);
+        (dir, bundle)
+    }
+
+    #[test]
+    fn reexports_the_module_does_not_export_fail_the_build() {
+        let (dir, bundle) = reexporting(
+            "reexport-missing",
+            "export { Text } from \"nsh\";\nexport { Txt as T } from \"nsh\";\n",
+        );
+        let error = bundle.unwrap_err().plain;
+        assert!(error.contains("re.ts"), "{error}");
+        assert!(error.contains("`nsh` has no export `Txt`"), "{error}");
+        assert!(error.contains("2:"), "{error}");
+        assert!(error.contains("did you mean `Text`?"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+        // A type re-exported without `type` stays, and is no export.
+        let (dir, bundle) = reexporting("reexport-type", "export { NoSuchProps } from \"nsh\";\n");
+        let error = bundle.unwrap_err().plain;
+        assert!(
+            error.contains("`nsh` has no export `NoSuchProps`"),
+            "{error}"
+        );
+        assert!(
+            error.contains("if `NoSuchProps` is a type, write `export type`"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reexports_of_what_a_module_exports_and_types_bundle() {
+        let (dir, bundle) = reexporting(
+            "reexport-present",
+            "export { Text, AnimatedValue as V } from \"nsh\";\n\
+             export type { NoSuchType } from \"nsh\";\n\
+             export { type NoSuchProps, signal } from \"nsh\";\n\
+             export * from \"nsh\";\n\
+             export * as animated from \"nsh\";\n\
+             export { Local as Txet } from \"./local\";\n",
+        );
+        bundle.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A module without JSX, which the bundler compiles itself, is checked
+    /// alike: its names used as values, not its types.
+    #[test]
+    fn named_imports_of_modules_without_jsx_are_checked() {
+        let (dir, bundle) = reexporting(
+            "import-ts",
+            "import { signal, NoSuchProps, type NoSuchType } from \"nsh\";\n\
+             import { AnimatedValu } from \"nsh\";\n\
+             let props: NoSuchProps | NoSuchType | typeof AnimatedValu | undefined;\n\
+             export const count = signal(0);\n",
+        );
+        bundle.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let (dir, bundle) = reexporting(
+            "import-ts-missing",
+            "import { signal } from \"nsh\";\n\
+             import { AnimatedValu } from \"nsh\";\n\
+             export const count = signal(AnimatedValu);\n",
+        );
+        let error = bundle.unwrap_err().plain;
+        assert!(error.contains("re.ts"), "{error}");
+        assert!(
+            error.contains("`nsh` has no export `AnimatedValu`"),
+            "{error}"
+        );
+        assert!(error.contains("did you mean `AnimatedValue`?"), "{error}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
