@@ -30,8 +30,8 @@
 //! parent with `overflow: hidden`) still do.
 //!
 //! Nothing runs while no view carries a key: the keys are kept beside the
-//! nodes, removing a view looks at them only while there is one, and the
-//! commit returns at once on empty lists.
+//! nodes, removing a view looks at them only while there is one (or a
+//! move still lifts views), and the commit returns at once on empty lists.
 
 use std::sync::Arc;
 
@@ -89,8 +89,12 @@ pub(super) struct SharedElements {
     /// Views keyed in this commit (made with a key, or given one).
     entering: Vec<(Key, NodeId)>,
     /// The views lifted above their siblings while a shared element moves:
-    /// their own `zIndex` and how many moves lift them.
-    lifted: FxHashMap<Key, (NodeId, i32, u32)>,
+    /// their own `zIndex` and how many moves lift them. By node id, which
+    /// is never given to another node: a lifted view can be released
+    /// before the moves lifting it settle (the row a large view opened in
+    /// goes with it when it closes), and its slab key freed or reused
+    /// meanwhile.
+    pub(super) lifted: FxHashMap<NodeId, (i32, u32)>,
     /// The moves running, by the moving view: the views each lifts, and
     /// the timer that sets them back when it settles.
     moving: FxHashMap<NodeId, Move>,
@@ -103,7 +107,7 @@ pub(super) struct SharedElements {
 /// A shared element moving: what it lifts until its timer fires.
 #[derive(Debug)]
 struct Move {
-    lifts: Vec<Key>,
+    lifts: Vec<NodeId>,
     _settled: Task<()>,
 }
 
@@ -201,9 +205,14 @@ impl<M: TextEngine> Core<M> {
         {
             self.zoom_sources_changed(&name);
         }
+        let id = self.nodes[key as usize].id;
+        // Nothing to put back on it, and the moves still lifting it pass
+        // over it when they settle.
+        if !self.shared.lifted.is_empty() {
+            self.shared.lifted.remove(&id);
+        }
         // A move it was making ends with it: its timer goes with its node.
         if !self.shared.moving.is_empty() {
-            let id = self.nodes[key as usize].id;
             self.settle_shared(id);
         }
     }
@@ -331,15 +340,15 @@ impl<M: TextEngine> Core<M> {
             {
                 break;
             }
-            let node = &mut self.nodes[k as usize];
+            let node = &self.nodes[k as usize];
             let (node_id, parent) = (node.id, node.parent);
             let lifted = self
                 .shared
                 .lifted
-                .entry(k)
-                .or_insert((node_id, node.z_index, 0));
-            lifted.2 += 1;
-            lifts.push(k);
+                .entry(node_id)
+                .or_insert((node.z_index, 0));
+            lifted.1 += 1;
+            lifts.push(node_id);
             if node.z_index != LIFTED {
                 self.set_shared_z(k, LIFTED);
             }
@@ -368,19 +377,20 @@ impl<M: TextEngine> Core<M> {
         let Some(m) = self.shared.moving.remove(&id) else {
             return;
         };
-        for k in m.lifts {
-            let Some(lifted) = self.shared.lifted.get_mut(&k) else {
+        for node_id in m.lifts {
+            // Gone from the table once released.
+            let Some(lifted) = self.shared.lifted.get_mut(&node_id) else {
                 continue;
             };
-            lifted.2 -= 1;
-            if lifted.2 != 0 {
+            lifted.1 -= 1;
+            if lifted.1 != 0 {
                 continue;
             }
-            let (node_id, z, _) = *lifted;
-            self.shared.lifted.remove(&k);
-            let node = &mut self.nodes[k as usize];
-            // Released, or given another `zIndex` meanwhile: not ours.
-            if node.id != node_id || node.z_index != LIFTED {
+            let (z, _) = *lifted;
+            self.shared.lifted.remove(&node_id);
+            let Ok(k) = self.key(node_id) else { continue };
+            // Given another `zIndex` meanwhile: not ours.
+            if self.nodes[k as usize].z_index != LIFTED {
                 continue;
             }
             self.set_shared_z(k, z);

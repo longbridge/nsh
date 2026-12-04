@@ -8344,7 +8344,12 @@ impl<M: TextEngine> Core<M> {
             // Deleting the view also detaches it natively.
             self.unlink(key, false);
         }
-        if !self.shared.views.is_empty() || !self.shared.zooming.is_empty() {
+        // A view a shared element's move lifts can be released without a
+        // key of its own (the row the moving view is in).
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.lifted.is_empty()
+        {
             self.shared_released(key);
         }
         // Out of the view it was virtualized against, before its key is
