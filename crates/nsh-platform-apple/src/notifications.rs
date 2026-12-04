@@ -465,6 +465,18 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
                 pressed(id);
             }
         }
+        NotificationCommand::Schedule { id, scheduled } => match center() {
+            Some(center) => schedule(&center, control.clone(), *id, scheduled),
+            None => answer_scheduled(control, *id, false),
+        },
+        NotificationCommand::CancelSchedule(id) => {
+            let Some(center) = center() else { return };
+            let ids = NSArray::from_retained_slice(&[NSString::from_str(id)]);
+            // SAFETY: documented methods taking an array of identifiers.
+            let () = unsafe {
+                msg_send![&*center, removePendingNotificationRequestsWithIdentifiers: &*ids]
+            };
+        }
         _ => {}
     }
 }
@@ -587,6 +599,85 @@ fn show(center: &AnyObject, control: EngineControl, id: u32, notification: &Noti
                 log::warn!("notifications: not shown: {}", error.localizedDescription());
             }
             answer_shown(&control, id, error.is_none());
+        });
+        let () = msg_send![
+            center,
+            addNotificationRequest: &*request,
+            withCompletionHandler: &*done
+        ];
+    }
+}
+
+/// Schedules `scheduled` with the notification center: a time interval
+/// trigger from now, repeating for one that repeats, which the center keeps
+/// while the app does not run. iOS keeps at most 64 of an app's pending,
+/// which the core counts ([`nsh_core::notifications::MAX_SCHEDULED`]).
+fn schedule(
+    center: &AnyObject,
+    control: EngineControl,
+    id: u32,
+    scheduled: &nsh_core::notifications::ScheduledNotification,
+) {
+    install();
+    let (Some(content), Some(request), Some(trigger_class), Some(sound)) = (
+        AnyClass::get(c"UNMutableNotificationContent"),
+        AnyClass::get(c"UNNotificationRequest"),
+        AnyClass::get(c"UNTimeIntervalNotificationTrigger"),
+        AnyClass::get(c"UNNotificationSound"),
+    ) else {
+        answer_scheduled(&control, id, false);
+        return;
+    };
+    let notification = &scheduled.notification;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64);
+    // The center fires no sooner than a second from now (a minute for one
+    // that repeats).
+    let seconds = scheduled.at.saturating_sub(now) as f64 / 1000.0;
+    let interval = seconds.max(if scheduled.repeat.is_some() {
+        60.0
+    } else {
+        1.0
+    });
+    // SAFETY: documented classes, properties and factory methods.
+    unsafe {
+        let content: Retained<AnyObject> = msg_send![content, new];
+        let () = msg_send![&*content, setTitle: &*NSString::from_str(&notification.title)];
+        let () = msg_send![&*content, setBody: &*NSString::from_str(&notification.body)];
+        let marker = NSString::from_str(MARKER);
+        let yes = NSNumber::new_bool(true);
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(&[&*marker], &[yes.as_ref()]);
+        let () = msg_send![&*content, setUserInfo: &*info];
+        if let Some(path) = notification.sound_path() {
+            let name = NSString::from_str(Notification::sound_file_name(path));
+            let sound: Retained<AnyObject> = msg_send![sound, soundNamed: &*name];
+            let () = msg_send![&*content, setSound: &*sound];
+        } else if !notification.silent {
+            let sound: Retained<AnyObject> = msg_send![sound, defaultSound];
+            let () = msg_send![&*content, setSound: &*sound];
+        }
+        let trigger: Retained<AnyObject> = msg_send![
+            trigger_class,
+            triggerWithTimeInterval: interval,
+            repeats: scheduled.repeat.is_some()
+        ];
+        let request: Retained<AnyObject> = msg_send![
+            request,
+            requestWithIdentifier: &*NSString::from_str(&notification.id),
+            content: &*content,
+            trigger: &*trigger
+        ];
+        let done = RcBlock::new(move |error: *mut NSError| {
+            // SAFETY: an error of the call or nil.
+            let error = error.as_ref();
+            if let Some(error) = error {
+                log::warn!(
+                    "notifications: not scheduled: {}",
+                    error.localizedDescription()
+                );
+            }
+            answer_scheduled(&control, id, error.is_none());
         });
         let () = msg_send![
             center,
@@ -728,6 +819,20 @@ fn answer_permission(control: &EngineControl, id: u32, permission: NotificationP
                 NotificationEvent::PERMISSION,
                 PayloadValue::Str(permission.as_str().to_owned()),
             ),
+        ]),
+    );
+}
+
+/// The platform keeps a schedule and shows it by itself; Apple platforms
+/// keep its time to the second, which is as exact as the center promises.
+fn answer_scheduled(control: &EngineControl, id: u32, scheduled: bool) {
+    control.dispatch_event(
+        ROOT_ID,
+        EventKind::Notification,
+        EventPayload::Map(vec![
+            (NotificationEvent::ID, PayloadValue::Number(f64::from(id))),
+            (NotificationEvent::SCHEDULED, PayloadValue::Bool(scheduled)),
+            (NotificationEvent::EXACT, PayloadValue::Bool(scheduled)),
         ]),
     );
 }

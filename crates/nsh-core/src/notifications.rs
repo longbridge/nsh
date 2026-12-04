@@ -150,6 +150,142 @@ impl Notification {
     }
 }
 
+/// How often a scheduled notification shows again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+#[non_exhaustive]
+pub enum NotificationRepeat {
+    /// Every hour.
+    #[default]
+    Hourly,
+    /// Every day, at the same time.
+    Daily,
+    /// Every week, at the same time and weekday.
+    Weekly,
+}
+
+impl NotificationRepeat {
+    /// Its name in TS and in the platforms' answers.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hourly => "hourly",
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+        }
+    }
+
+    /// The repeat named `name` ([`Self::as_str`]).
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Hourly, Self::Daily, Self::Weekly]
+            .into_iter()
+            .find(|repeat| repeat.as_str() == name)
+    }
+
+    /// How long one period lasts, in milliseconds.
+    pub const fn period_millis(self) -> u64 {
+        match self {
+            Self::Hourly => 60 * 60 * 1000,
+            Self::Daily => 24 * 60 * 60 * 1000,
+            Self::Weekly => 7 * 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
+/// A notification the app scheduled (TS: `Notifications.schedule`): its
+/// content and when it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ScheduledNotification {
+    /// What shows: its `id` is the app's name for the schedule, so
+    /// scheduling another with it replaces it.
+    pub notification: Notification,
+    /// When it first shows, in milliseconds since the Unix epoch.
+    pub at: u64,
+    /// How often it shows again, `None` for once.
+    pub repeat: Option<NotificationRepeat>,
+    /// Whether the app asked for the time to be kept exactly. A platform
+    /// that cannot (Android without the exact-alarm permission, iOS) keeps
+    /// it approximately and says so in its answer
+    /// ([`NotificationEvent::EXACT`]).
+    pub exact: bool,
+}
+
+impl ScheduledNotification {
+    /// A notification showing `notification` once at `at`.
+    pub fn new(notification: Notification, at: u64) -> Self {
+        Self {
+            notification,
+            at,
+            repeat: None,
+            exact: false,
+        }
+    }
+
+    /// Repeats it ([`Self::repeat`]).
+    pub fn repeat(mut self, repeat: NotificationRepeat) -> Self {
+        self.repeat = Some(repeat);
+        self
+    }
+
+    /// Asks for its time exactly ([`Self::exact`]).
+    pub fn exact(mut self, exact: bool) -> Self {
+        self.exact = exact;
+        self
+    }
+
+    /// The first time it shows at or after `now` (milliseconds since the
+    /// Unix epoch): [`Self::at`], moved on by whole periods for a repeat
+    /// that has passed.
+    pub fn next_at(&self, now: u64) -> u64 {
+        let Some(repeat) = self.repeat else {
+            return self.at;
+        };
+        if self.at >= now {
+            return self.at;
+        }
+        let period = repeat.period_millis();
+        self.at + (now - self.at).div_ceil(period) * period
+    }
+
+    /// What the platform's answer to [`NotificationCommand::Schedule`]
+    /// reports ([`NotificationEvent::SCHEDULED`] and
+    /// [`NotificationEvent::EXACT`]), the content's `title` and `body` read
+    /// from the app's own request.
+    pub fn to_pending(&self, now: u64, exact: bool) -> PendingNotification {
+        PendingNotification {
+            id: self.notification.id.clone(),
+            title: self.notification.title.clone(),
+            body: self.notification.body.clone(),
+            at: self.next_at(now),
+            repeat: self.repeat,
+            exact,
+        }
+    }
+}
+
+/// A notification waiting to show (TS: `Notifications.pending`), as the app
+/// scheduled it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PendingNotification {
+    /// Its id.
+    pub id: String,
+    /// Its title.
+    pub title: String,
+    /// Its text, `""` for none.
+    pub body: String,
+    /// When it shows next, in milliseconds since the Unix epoch.
+    pub at: u64,
+    /// How often it shows again, `None` for once.
+    pub repeat: Option<NotificationRepeat>,
+    /// Whether its time is kept exactly.
+    pub exact: bool,
+}
+
+/// The most notifications scheduled at once. iOS keeps at most 64 of an
+/// app's, so every platform keeps the same: scheduling another one rejects
+/// until one is cancelled, or one that shows once has shown.
+pub const MAX_SCHEDULED: usize = 64;
+
 /// What the core asks of the platform (on the root,
 /// [`crate::Command::Notification`]). Sent only where
 /// [`Environment::notifications`](crate::platform::Environment::notifications)
@@ -185,6 +321,21 @@ pub enum NotificationCommand {
     /// Shows `count` on the app's icon; 0 clears it. Where the platform has
     /// no badge, nothing happens.
     SetBadge(u32),
+    /// Schedule `scheduled` to show by itself and report whether the
+    /// platform keeps it as request `id`, with whether it keeps the time
+    /// exactly (`exact`). Sent where the platform schedules
+    /// ([`Environment::notification_schedules`]).
+    ///
+    /// [`Environment::notification_schedules`]: crate::platform::Environment::notification_schedules
+    Schedule {
+        /// The request.
+        id: u32,
+        /// What to show and when.
+        scheduled: ScheduledNotification,
+    },
+    /// Stop scheduling the notification called this; one that shows already
+    /// stays. Sent where the platform schedules.
+    CancelSchedule(String),
 }
 
 /// The fields of a platform's [`EventKind::Notification`](crate::EventKind::Notification)
@@ -200,6 +351,13 @@ impl NotificationEvent {
     pub const PERMISSION: &'static str = "permission";
     /// Whether the system took the notification (a boolean).
     pub const SHOWN: &'static str = "shown";
+    /// Whether the platform keeps a scheduled notification and shows it by
+    /// itself (a boolean, [`NotificationCommand::Schedule`]'s answer).
+    pub const SCHEDULED: &'static str = "scheduled";
+    /// Whether the time of a scheduled notification is kept exactly (a
+    /// boolean): false when the platform falls back to an approximate alarm,
+    /// as Android does without its exact-alarm permission.
+    pub const EXACT: &'static str = "exact";
     /// The id of the notification the user pressed.
     pub const PRESSED: &'static str = "pressed";
 }

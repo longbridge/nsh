@@ -22946,6 +22946,143 @@ mod components {
         );
     }
 
+    /// Schedules a notification a second from now, asks what waits and
+    /// cancels it.
+    #[component]
+    fn Scheduler() -> impl IntoElement {
+        let said = signal(String::new());
+        let add = move |line: String| said.set(format!("{} {line}", untracked(|| said.get())));
+        view()
+            .child(text(move || format!("said{}", said.get())))
+            .child(view().h(px(10.0)).on_press(move |_: &()| {
+                spawn(async move {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as u64;
+                    let scheduled = schedule_notification(
+                        crate::notifications::ScheduledNotification::new(
+                            crate::notifications::Notification::new("a", "Title", "Body"),
+                            now + 1000,
+                        )
+                        .repeat(crate::notifications::NotificationRepeat::Hourly),
+                    )
+                    .await;
+                    add(format!("scheduled {scheduled}"));
+                    let pending = pending_notifications().await;
+                    add(format!(
+                        "pending {}",
+                        pending
+                            .iter()
+                            .map(|p| format!(
+                                "{}:{}:{}",
+                                p.id,
+                                p.repeat.map_or("once", |r| r.as_str()),
+                                p.exact
+                            ))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                    cancel_scheduled_notification("a");
+                    add(format!("left {}", pending_notifications().await.len()));
+                });
+            }))
+    }
+
+    /// Presses [`Scheduler`]'s button and runs its task to its end, handing
+    /// every command it sends to `answer`, which may answer as the platform
+    /// (false: the platform answers none). What it showed.
+    fn schedule(
+        c: &mut Core<FakeEngine>,
+        mut answer: impl FnMut(
+            &crate::notifications::NotificationCommand,
+            &mut Core<FakeEngine>,
+        ) -> bool,
+    ) -> Vec<String> {
+        c.mount_root(&crate::element::Root::new::<Scheduler>(|| ()));
+        let batch = c.commit().unwrap();
+        let button = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(c.component_event(button, EventKind::Press, &EventPayload::None));
+        let mut shown = Vec::new();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            c.run_component_tasks();
+            if let Some(batch) = c.commit() {
+                shown.extend(texts(&batch));
+                for command in notification_commands(&batch.items) {
+                    answer(&command, c);
+                }
+                if shown.iter().any(|t| t.contains("left")) {
+                    return shown;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        panic!("not done: {shown:?}");
+    }
+
+    #[test]
+    fn a_schedule_goes_to_a_platform_that_keeps_it() {
+        use crate::notifications::{NotificationCommand as N, NotificationEvent as Field};
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            notifications: true,
+            notification_schedules: true,
+            ..Default::default()
+        });
+        let mut sent = Vec::new();
+        let shown = schedule(&mut c, |command, c| {
+            sent.push(command.clone());
+            let N::Schedule { id, scheduled } = command else {
+                return false;
+            };
+            assert_eq!(scheduled.notification.id, "a");
+            assert_eq!(
+                scheduled.repeat,
+                Some(crate::notifications::NotificationRepeat::Hourly)
+            );
+            // The platform keeps it, inexactly.
+            notification_event(
+                c,
+                vec![
+                    (Field::ID, PayloadValue::Number(f64::from(*id))),
+                    (Field::SCHEDULED, PayloadValue::Bool(true)),
+                    (Field::EXACT, PayloadValue::Bool(false)),
+                ],
+            );
+            true
+        });
+        assert_eq!(sent, [sent[0].clone(), N::CancelSchedule("a".into())]);
+        assert!(matches!(sent[0], N::Schedule { .. }));
+        assert_eq!(
+            shown.last().unwrap(),
+            "said scheduled true pending a:hourly:false left 0"
+        );
+    }
+
+    #[test]
+    fn a_schedule_is_the_cores_where_the_platform_keeps_none() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            notifications: true,
+            ..Default::default()
+        });
+        // Neither the schedule nor its cancellation is the platform's: the
+        // core keeps it with its own timer while the app runs.
+        let shown = schedule(&mut c, |_, _| false);
+        assert_eq!(
+            shown.last().unwrap(),
+            "said scheduled true pending a:hourly:false left 0"
+        );
+    }
+
     #[test]
     fn notifications_answer_at_once_where_the_platform_shows_none() {
         use crate::notifications::NotificationCommand as N;

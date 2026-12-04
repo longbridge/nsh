@@ -104,7 +104,32 @@ final class Notifications {
                 badge = b.getInt();
                 return;
             }
+            case 6: {
+                int request = b.getInt();
+                String id = (String) objects[b.getInt()];
+                String title = (String) objects[b.getInt()];
+                String body = (String) objects[b.getInt()];
+                boolean silent = b.getInt() != 0;
+                String sound = (String) objects[b.getInt()];
+                long at = b.getLong();
+                int repeat = b.getInt();
+                boolean exact = b.getInt() != 0;
+                boolean kept = permission(context).equals("granted");
+                boolean exactTaken = false;
+                if (kept) {
+                    exactTaken = NotificationSchedules.schedule(context,
+                            new NotificationSchedules.Entry(id, title, body, silent, sound, at, repeat, exact));
+                }
+                mounter.eventMap(1, Native.NOTIFICATION, new String[] {"id", "scheduled", "exact"},
+                        new Object[] {(double) request, kept, exactTaken});
+                return;
+            }
+            case 7: {
+                NotificationSchedules.cancel(context, (String) objects[b.getInt()]);
+                return;
+            }
             case 5: {
+                NotificationSchedules.cancelAll(context);
                 // NSH's own, those an earlier run left included; an embedding app's notifications stay.
                 NotificationManager manager = manager(context);
                 for (StatusBarNotification n : manager.getActiveNotifications()) {
@@ -235,7 +260,7 @@ final class Notifications {
     }
 
     @SuppressWarnings("deprecation")
-    private static boolean show(Context context, String id, String title, String body, boolean silent, String sound) {
+    static boolean show(Context context, String id, String title, String body, boolean silent, String sound) {
         if (!permission(context).equals("granted")) return false;
         NotificationManager manager = manager(context);
         // The app's sound, a raw resource `nsh package` added; none found plays the default.

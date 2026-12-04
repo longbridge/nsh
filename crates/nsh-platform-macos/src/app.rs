@@ -644,6 +644,7 @@ fn initial_environment() -> Environment {
         canvas_render: true,
         file_requests: true,
         notifications: true,
+        notification_schedules: true,
         audio: true,
         web_input: true,
         web_evaluate: true,

@@ -4355,6 +4355,7 @@ fn ui_environment(env: &Environment, window: Size<Points>) -> nsh_core::element:
         scheme_links: env.scheme_links(),
         file_requests: env.file_requests,
         notifications: env.notifications,
+        notification_schedules: env.notification_schedules,
         audio: env.audio,
         tab_bar: env.tab_bar,
         cell: env.cell,

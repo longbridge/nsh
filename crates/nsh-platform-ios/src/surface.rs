@@ -617,6 +617,7 @@ impl RootView {
                 && !objc2_foundation::NSProcessInfo::processInfo().isiOSAppOnMac(),
             // The notification center.
             notifications: true,
+            notification_schedules: true,
             // AVAudioEngine and AVPlayer.
             audio: true,
             web_evaluate: true,

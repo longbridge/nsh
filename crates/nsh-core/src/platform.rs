@@ -549,6 +549,14 @@ pub struct Environment {
     /// [`crate::notifications`]); without it, the permission is
     /// `unavailable` and nothing shows.
     pub notifications: bool,
+    /// The platform schedules notifications itself
+    /// ([`crate::notifications::NotificationCommand::Schedule`]), so they
+    /// show while the app does not run. Android stores them for the system's
+    /// alarms and Apple platforms as notification triggers; where it is
+    /// false, the core fires them with its own timers while the app runs
+    /// ([`crate::notifications::NotificationCommand::Schedule`] is then
+    /// never sent).
+    pub notification_schedules: bool,
     /// The platform plays sound ([`crate::Command::Audio`],
     /// [`crate::audio`]); without it, sounds and players fail at once
     /// (`unavailable`) unless the core has a [`crate::audio::AudioBackend`].
@@ -684,6 +692,7 @@ impl Default for Environment {
             scheme_links: None,
             file_requests: false,
             notifications: false,
+            notification_schedules: false,
             audio: false,
             tab_bar: true,
             clipboard_images: None,

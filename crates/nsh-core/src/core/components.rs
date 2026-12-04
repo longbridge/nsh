@@ -783,6 +783,14 @@ struct PendingFetch {
     answer: AnswerSlot<Result<crate::element::HttpResponse, FetchFailure>>,
 }
 
+/// The wall clock in milliseconds since the Unix epoch: when a scheduled
+/// notification shows, as TS's epoch milliseconds.
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
 /// What notifications wait for ([`crate::notifications`]).
 #[derive(Default)]
 struct Notifications {
@@ -798,6 +806,23 @@ struct Notifications {
     presses: std::collections::VecDeque<String>,
     /// The listener waiting for a press.
     next_press: Option<AnswerSlot<String>>,
+    /// The notifications waiting to show, in the order they were
+    /// scheduled: the app's id and its timer, where the core keeps them.
+    scheduled: Vec<Scheduled>,
+    /// Schedule requests waiting for the platform's answer: its id and the
+    /// app's.
+    schedule_requests: FxHashMap<u32, String>,
+    /// Schedule requests waiting for the platform's answer.
+    schedule_answers: FxHashMap<u32, AnswerSlot<bool>>,
+}
+
+/// One notification waiting to show ([`crate::notifications`]).
+struct Scheduled {
+    /// What shows and when.
+    scheduled: crate::notifications::ScheduledNotification,
+    /// The core's timer for it, where the platform does not keep the
+    /// schedule; dropping it cancels the timer.
+    timer: Option<crate::element::Task<()>>,
 }
 
 /// The links that open the app ([`crate::url_scheme`]).
@@ -6670,6 +6695,35 @@ impl<M: TextEngine> Core<M> {
         );
     }
 
+    /// Starts the core's timer for the scheduled notification at `index`,
+    /// dropping the one it had: the platform does not keep this schedule.
+    fn arm_schedule(&mut self, index: usize) {
+        let now = now_millis();
+        let executor = self.components.executor.clone();
+        let Some(entry) = self.components.notifications.scheduled.get_mut(index) else {
+            return;
+        };
+        let at = entry.scheduled.next_at(now);
+        let id = entry.scheduled.notification.id.clone();
+        let task = crate::element::task::act_after(
+            &executor,
+            crate::ROOT_ID,
+            std::time::Duration::from_millis(at.saturating_sub(now)),
+            crate::element::task::Action::Notification(crate::element::NotificationAction::Fired(
+                id,
+            )),
+        );
+        entry.timer = Some(task);
+    }
+
+    /// Sends a notification command to the platform on the root.
+    fn send_notification_command(&mut self, command: crate::notifications::NotificationCommand) {
+        let _ = self.apply_op(Op::Command {
+            id: crate::ROOT_ID,
+            command: Command::Notification(command),
+        });
+    }
+
     /// Applies what the app asks about notifications: granted and where
     /// the platform shows them, the platform answers with
     /// [`EventKind::Notification`]; otherwise the answer is given here.
@@ -6718,6 +6772,8 @@ impl<M: TextEngine> Core<M> {
                 if !available {
                     return;
                 }
+                // The notifications waiting to show go with those shown.
+                self.components.notifications.scheduled.clear();
                 NotificationCommand::CloseAll
             }
             NotificationAction::SetBadge(count) => {
@@ -6738,6 +6794,131 @@ impl<M: TextEngine> Core<M> {
                 }
                 state.listening = true;
                 NotificationCommand::Listen
+            }
+            NotificationAction::Schedule { scheduled, answer } => {
+                use crate::notifications::MAX_SCHEDULED;
+
+                if !available {
+                    answer.borrow_mut().deliver(false);
+                    return;
+                }
+                let id = scheduled.notification.id.clone();
+                let request;
+                {
+                    let state = &mut self.components.notifications;
+                    if let Some(at) = state
+                        .scheduled
+                        .iter()
+                        .position(|s| s.scheduled.notification.id == id)
+                    {
+                        state.scheduled.remove(at);
+                    }
+                    if state.scheduled.len() >= MAX_SCHEDULED {
+                        log::warn!(
+                            "notification {id} not scheduled: {MAX_SCHEDULED} wait already (Notifications.pending)"
+                        );
+                        answer.borrow_mut().deliver(false);
+                        return;
+                    }
+                    request = state.next;
+                    state.next = request.wrapping_add(1);
+                    state.scheduled.push(Scheduled {
+                        scheduled,
+                        timer: None,
+                    });
+                }
+                if self.components.environment.notification_schedules {
+                    let scheduled = self
+                        .components
+                        .notifications
+                        .scheduled
+                        .last()
+                        .expect("just pushed")
+                        .scheduled
+                        .clone();
+                    let state = &mut self.components.notifications;
+                    state.schedule_requests.insert(request, id);
+                    state.schedule_answers.insert(request, answer);
+                    self.send_notification_command(NotificationCommand::Schedule {
+                        id: request,
+                        scheduled,
+                    });
+                    return;
+                }
+                let at = self.components.notifications.scheduled.len() - 1;
+                self.arm_schedule(at);
+                answer.borrow_mut().deliver(true);
+                return;
+            }
+            NotificationAction::CancelSchedule(id) => {
+                let state = &mut self.components.notifications;
+                state
+                    .scheduled
+                    .retain(|s| s.scheduled.notification.id != id);
+                if !available || !self.components.environment.notification_schedules {
+                    return;
+                }
+                NotificationCommand::CancelSchedule(id)
+            }
+            NotificationAction::Pending(answer) => {
+                let now = now_millis();
+                let state = &mut self.components.notifications;
+                let pending: Vec<_> = state
+                    .scheduled
+                    .iter()
+                    .filter(|s| s.scheduled.repeat.is_some() || s.scheduled.at > now)
+                    .map(|s| s.scheduled.to_pending(now, s.scheduled.exact))
+                    .collect();
+                answer.borrow_mut().deliver(pending);
+                return;
+            }
+            NotificationAction::Fired(id) => {
+                let now = now_millis();
+                let notification;
+                let repeat;
+                {
+                    let state = &mut self.components.notifications;
+                    let Some(at) = state
+                        .scheduled
+                        .iter()
+                        .position(|s| s.scheduled.notification.id == id)
+                    else {
+                        return;
+                    };
+                    notification = state.scheduled[at].scheduled.notification.clone();
+                    repeat = state.scheduled[at].scheduled.repeat;
+                    // A repeat moves on to its next time; one that shows
+                    // once is done.
+                    let next = state.scheduled[at].scheduled.next_at(now.saturating_add(1));
+                    if repeat.is_some() {
+                        state.scheduled[at].scheduled.at = next;
+                    } else {
+                        state.scheduled.remove(at);
+                    }
+                }
+                if repeat.is_some() {
+                    let at = self
+                        .components
+                        .notifications
+                        .scheduled
+                        .iter()
+                        .position(|s| s.scheduled.notification.id == id)
+                        .expect("the repeat moved on");
+                    self.arm_schedule(at);
+                }
+                let state = &mut self.components.notifications;
+                let request = state.next;
+                state.next = request.wrapping_add(1);
+                // Nobody waits for this answer: the notification shows by
+                // itself, and a press reports it.
+                let (waiter, slot) = crate::element::Answer::new();
+                drop(waiter);
+                state.shows.insert(request, slot);
+                self.send_notification_command(NotificationCommand::Show {
+                    id: request,
+                    notification,
+                });
+                return;
             }
         };
         let _ = self.apply_op(Op::Command {
@@ -6872,33 +7053,74 @@ impl<M: TextEngine> Core<M> {
         let EventPayload::Map(entries) = payload else {
             return;
         };
-        let state = &mut self.components.notifications;
+        let flag = |key: &str| {
+            entries.iter().find_map(|(k, v)| match v {
+                crate::PayloadValue::Bool(flag) if *k == key => Some(*flag),
+                _ => None,
+            })
+        };
         let id = entries.iter().find_map(|(k, v)| match v {
             crate::PayloadValue::Number(n) if *k == Field::ID => Some(*n as u32),
             _ => None,
         });
-        for (key, value) in entries {
-            match (*key, value) {
-                (Field::PERMISSION, crate::PayloadValue::Str(name)) => {
-                    if let Some(answer) = id.and_then(|id| state.permissions.remove(&id)) {
-                        let permission = NotificationPermission::from_name(name)
-                            .unwrap_or(NotificationPermission::Unavailable);
-                        answer.borrow_mut().deliver(permission);
+        // A schedule the platform does not keep falls back to the core's
+        // timer, which is any platform without schedules; one it keeps
+        // inexactly keeps the app's `exact` as false.
+        let mut arm = None;
+        {
+            let state = &mut self.components.notifications;
+            for (key, value) in entries {
+                match (*key, value) {
+                    (Field::PERMISSION, crate::PayloadValue::Str(name)) => {
+                        if let Some(answer) = id.and_then(|id| state.permissions.remove(&id)) {
+                            let permission = NotificationPermission::from_name(name)
+                                .unwrap_or(NotificationPermission::Unavailable);
+                            answer.borrow_mut().deliver(permission);
+                        }
                     }
-                }
-                (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
-                    if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
-                        answer.borrow_mut().deliver(*shown);
+                    (Field::SHOWN, crate::PayloadValue::Bool(shown)) => {
+                        if let Some(answer) = id.and_then(|id| state.shows.remove(&id)) {
+                            answer.borrow_mut().deliver(*shown);
+                        }
                     }
-                }
-                (Field::PRESSED, crate::PayloadValue::Str(pressed)) => {
-                    match state.next_press.take() {
-                        Some(answer) => answer.borrow_mut().deliver(pressed.clone()),
-                        None => state.presses.push_back(pressed.clone()),
+                    (Field::PRESSED, crate::PayloadValue::Str(pressed)) => {
+                        match state.next_press.take() {
+                            Some(answer) => answer.borrow_mut().deliver(pressed.clone()),
+                            None => state.presses.push_back(pressed.clone()),
+                        }
                     }
+                    (Field::SCHEDULED, crate::PayloadValue::Bool(scheduled)) => {
+                        let Some(request) = id else { continue };
+                        let Some(answer) = state.schedule_answers.remove(&request) else {
+                            continue;
+                        };
+                        let app_id = state.schedule_requests.remove(&request);
+                        let exact = *scheduled && flag(Field::EXACT).unwrap_or(false);
+                        if let Some(entry) = app_id.as_ref().and_then(|id| {
+                            state
+                                .scheduled
+                                .iter_mut()
+                                .find(|s| &s.scheduled.notification.id == id)
+                        }) {
+                            entry.scheduled.exact = exact;
+                        }
+                        if !*scheduled {
+                            arm = app_id;
+                        }
+                        answer.borrow_mut().deliver(true);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+        }
+        if let Some(at) = arm.and_then(|id| {
+            self.components
+                .notifications
+                .scheduled
+                .iter()
+                .position(|s| s.scheduled.notification.id == id)
+        }) {
+            self.arm_schedule(at);
         }
     }
 

@@ -1017,6 +1017,12 @@ fn declared_permissions(apk: &Apk<'_>) -> Vec<String> {
     ];
     for (declared, name) in [
         (apk.notifications, "POST_NOTIFICATIONS"),
+        // Scheduled notifications: the alarms are armed again after a
+        // reboot (`ScheduleReceiver`), and Android 12+ keeps exact alarms
+        // behind this permission, which the user gives in the settings; NSH
+        // falls back to an inexact alarm without it.
+        (apk.notifications, "RECEIVE_BOOT_COMPLETED"),
+        (apk.notifications, "SCHEDULE_EXACT_ALARM"),
         (apk.microphone, "RECORD_AUDIO"),
         (apk.camera, "CAMERA"),
     ] {
@@ -1162,6 +1168,24 @@ fn manifest_xml(
             xml_attribute(&apk.share_mime_types.join(" "))
         )
     };
+    // Scheduled notifications: NSH's own receiver, so an app needs no Java
+    // for them. It shows them at their time and arms them again after a
+    // reboot; an app without the notifications capability has none.
+    let schedules = if apk.notifications {
+        r#"
+        <!-- Shows the notifications `Notifications.schedule` scheduled
+            (`NotificationSchedules`). Not exported: only the system's alarms
+            and the boot broadcast reach it. -->
+        <receiver android:name="com.longbridge.nsh.ScheduleReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>"#
+    } else {
+        ""
+    };
     let queries = &additions.queries;
     let components = &additions.application;
     format!(
@@ -1187,7 +1211,7 @@ fn manifest_xml(
             android:authorities="{package}.files"
             android:exported="false"
             android:grantUriPermissions="true" />
-        <activity android:name="{activity}" android:exported="true"{launch_mode}
+{schedules}<activity android:name="{activity}" android:exported="true"{launch_mode}
             android:windowSoftInputMode="adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|locale|layoutDirection">
             <intent-filter>
@@ -2416,6 +2440,30 @@ mod tests {
         let permission = "android.permission.POST_NOTIFICATIONS";
         assert!(manifest_of(&apk(false, true)).contains(permission));
         assert!(!manifest_of(&apk(false, false)).contains(permission));
+    }
+
+    #[test]
+    fn an_app_granted_notifications_declares_what_schedules_them() {
+        // `Notifications.schedule` arms the system's alarms, which the
+        // app's own receiver shows and arms again after a reboot.
+        let manifest = manifest_of(&apk(false, true));
+        let receiver = "<receiver android:name=\"com.longbridge.nsh.ScheduleReceiver\"";
+        assert!(manifest.contains(receiver), "{manifest}");
+        assert!(manifest.contains("android.permission.SCHEDULE_EXACT_ALARM"));
+        assert!(manifest.contains("android.permission.RECEIVE_BOOT_COMPLETED"));
+        assert!(manifest.contains("android.intent.action.BOOT_COMPLETED"));
+        assert!(manifest.contains("android.intent.action.MY_PACKAGE_REPLACED"));
+        // Not exported: only the system's alarms and broadcasts reach it.
+        let at = manifest.find(receiver).unwrap();
+        let rest = &manifest[at..];
+        let end = rest.find("/>").unwrap();
+        assert!(rest[..end].contains("android:exported=\"false\""));
+        let application = manifest.find("<application").unwrap();
+        assert!(application < at, "{manifest}");
+        // An app without notifications declares none of it.
+        let none = manifest_of(&apk(false, false));
+        assert!(!none.contains("ScheduleReceiver"), "{none}");
+        assert!(!none.contains("SCHEDULE_EXACT_ALARM"), "{none}");
     }
 
     #[test]

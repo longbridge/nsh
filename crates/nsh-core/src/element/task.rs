@@ -331,6 +331,19 @@ pub(crate) enum NotificationAction {
     SetBadge(u32),
     /// The id of the next notification pressed resolves the slot.
     NextPress(AnswerSlot<String>),
+    /// Schedules a notification to show by itself; whether it is scheduled
+    /// resolves the slot.
+    Schedule {
+        scheduled: crate::notifications::ScheduledNotification,
+        answer: AnswerSlot<bool>,
+    },
+    /// Stops scheduling the notification called this.
+    CancelSchedule(String),
+    /// The notifications waiting to show resolve the slot.
+    Pending(AnswerSlot<Vec<crate::notifications::PendingNotification>>),
+    /// A scheduled notification's time came, where the core keeps its
+    /// timers: show it, and schedule the next of a repeat.
+    Fired(String),
 }
 
 /// A request on local paths waiting for the platform's answer

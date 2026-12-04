@@ -98,6 +98,11 @@ pub struct Environment {
     /// The platform shows notifications
     /// ([`crate::platform::Environment::notifications`]).
     pub notifications: bool,
+    /// The platform schedules notifications itself
+    /// ([`crate::platform::Environment::notification_schedules`]). Where it
+    /// does not, the core fires them with its own timers while the app
+    /// runs.
+    pub notification_schedules: bool,
     /// The platform plays sound
     /// ([`crate::platform::Environment::audio`]).
     pub audio: bool,
@@ -170,6 +175,7 @@ impl Default for Environment {
             scheme_links: true,
             file_requests: false,
             notifications: false,
+            notification_schedules: false,
             audio: false,
             tab_bar: true,
             cell: None,

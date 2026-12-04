@@ -100,6 +100,13 @@ impl Encoded {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
 
+    /// A 64-bit integer (`ByteBuffer.getLong`), for a time in epoch
+    /// milliseconds.
+    #[inline]
+    fn long(&mut self, v: i64) {
+        self.bytes.extend_from_slice(&v.to_le_bytes());
+    }
+
     #[inline]
     fn float(&mut self, v: f32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
@@ -964,6 +971,34 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                                 e.int(count as i32);
                             }
                             N::CloseAll => e.int(5),
+                            N::Schedule { id, scheduled } => {
+                                let sound = scheduled
+                                    .notification
+                                    .sound_path()
+                                    .map(nsh_core::notifications::Notification::sound_resource_name)
+                                    .unwrap_or_default();
+                                e.int(6);
+                                e.int(id as i32);
+                                e.string(scheduled.notification.id.clone());
+                                e.string(scheduled.notification.title.clone());
+                                e.string(scheduled.notification.body.clone());
+                                e.bool(scheduled.notification.silent);
+                                e.string(sound);
+                                // Epoch milliseconds; the app's repeat (0 hourly, 1 daily,
+                                // 2 weekly, -1 once) and whether the time is asked exactly.
+                                e.long(scheduled.at as i64);
+                                e.int(scheduled.repeat.map_or(-1, |repeat| match repeat {
+                                    nsh_core::notifications::NotificationRepeat::Hourly => 0,
+                                    nsh_core::notifications::NotificationRepeat::Daily => 1,
+                                    nsh_core::notifications::NotificationRepeat::Weekly => 2,
+                                    _ => -1,
+                                }));
+                                e.bool(scheduled.exact);
+                            }
+                            N::CancelSchedule(id) => {
+                                e.int(7);
+                                e.string(id.clone());
+                            }
                             _ => e.int(-1),
                         }
                     }

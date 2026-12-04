@@ -2200,7 +2200,9 @@ async function notifyMe() {
 ```
 
 Rust code calls `request_notification_permission`, `show_notification`, `close_notification`,
-`close_all_notifications`, `set_badge` and `next_notification_press` of `nsh_core::prelude`.
+`close_all_notifications`, `set_badge` and `next_notification_press` of `nsh_core::prelude`, and
+`schedule_notification`, `cancel_scheduled_notification` and `pending_notifications` for
+[scheduled ones](#notificationsschedule).
 
 | Platform | Notifications | Badge |
 | --- | --- | --- |
@@ -2241,10 +2243,42 @@ import ding from "./sounds/message.caf";
 await Notifications.show({ id: "chat:42", title: "Ada", body: "Are you there?", sound: ding });
 ```
 
+### Notifications.schedule
+
+`schedule` shows a notification at a time, once or repeating, without the app running where the platform keeps
+schedules. Give `at` (epoch milliseconds) or `after` (seconds), one of them, and `repeat` for `"hourly"`, `"daily"` or
+`"weekly"`. It resolves with whether it is scheduled: `false` without the permission, where the platform shows no
+notifications, and once 64 wait at the same time (iOS keeps no more of an app's). Scheduling another with the same `id`
+replaces it.
+
+```tsx
+await Notifications.schedule({ id: "standup", title: "Standup", body: "In 10 minutes", after: 600, exact: true });
+await Notifications.schedule({ id: "review", title: "Weekly review", at: nextMonday9am(), repeat: "weekly" });
+```
+
+`exact: true` asks for the time to be kept. Android keeps exact alarms behind a permission the user gives in the
+system's settings (`SCHEDULE_EXACT_ALARM`, which `nsh package` declares for an app granted `notifications`); without it
+NSH arms an inexact alarm, which the system may delay, and `pending()` reports that entry's `exact` as `false`. Apple
+platforms keep the time to the second. Elsewhere the core's own timer shows it while the app runs, and nothing does
+after the app exits: Windows and Linux have no scheduling NSH uses.
+
+`cancel(id)` stops a schedule; a notification showing already stays. `pending()` lists the schedules of this run, in the
+order they were made, each with `at`, the next time it shows:
+
+```tsx
+for (const { id, at, repeat, exact } of await Notifications.pending()) console.log(id, at, repeat, exact);
+```
+
+Where the platform keeps the schedule, it shows while the app does not run: Android arms the system's alarms with an
+NSH receiver (`nsh package` declares it, so an app needs no Java of its own) that shows them and arms every schedule
+again after a reboot; Apple platforms keep them in the notification center. An Android app embedded through `nsh.aar`
+schedules only while its view runs unless its app declares `com.longbridge.nsh.ScheduleReceiver`.
+
 ### Notifications.closeAll
 
-`closeAll()` removes every notification the app showed, shown or waiting to show. Call it when the user signs out, so
-what the notifications said goes with the account. On Apple platforms, Windows and Android the system's notification
+`closeAll()` removes every notification the app showed, shown or waiting to show, and stops every
+[scheduled one](#notificationsschedule). Call it when the user signs out, so what the notifications said goes with the
+account. On Apple platforms, Windows and Android the system's notification
 center keeps notifications across runs, and `closeAll()` removes the ones NSH showed there, an earlier run's included,
 while an embedding app's own notifications stay. On Linux and the web it removes those the running app showed.
 

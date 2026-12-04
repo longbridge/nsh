@@ -2120,6 +2120,9 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 "opened" => "opened",
                 "permission" => "permission",
                 "shown" => "shown",
+                // `NotificationEvent`'s schedule answer.
+                "scheduled" => "scheduled",
+                "exact" => "exact",
                 "pressed" => "pressed",
                 "reason" => "reason",
                 "composing" => "composing",

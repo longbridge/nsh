@@ -1096,6 +1096,47 @@ pub fn show_notification(notification: crate::notifications::Notification) -> An
     answer
 }
 
+/// Schedules `scheduled` to show by itself (TS: `Notifications.schedule`),
+/// answering whether it is scheduled: not without the `notifications`
+/// capability, the user's permission or a platform that shows them. It
+/// shows while the app does not run where the platform keeps schedules
+/// ([`Environment::notification_schedules`]: Android and Apple platforms,
+/// the stores an earlier run left included), and else while the app runs
+/// (the core's own timers). Scheduling another with the same `id` replaces
+/// it, and at most [`MAX_SCHEDULED`] wait at once. To await in a task.
+///
+/// [`Environment::notification_schedules`]: crate::platform::Environment::notification_schedules
+/// [`MAX_SCHEDULED`]: crate::notifications::MAX_SCHEDULED
+pub fn schedule_notification(
+    scheduled: crate::notifications::ScheduledNotification,
+) -> Answer<bool> {
+    let (answer, slot) = Answer::new();
+    act(Action::Notification(super::NotificationAction::Schedule {
+        scheduled,
+        answer: slot,
+    }));
+    answer
+}
+
+/// Stops scheduling the notification called `id` (TS:
+/// `Notifications.cancel`); one showing already stays.
+pub fn cancel_scheduled_notification(id: impl Into<String>) {
+    act(Action::Notification(
+        super::NotificationAction::CancelSchedule(id.into()),
+    ));
+}
+
+/// The notifications waiting to show (TS: `Notifications.pending`), in the
+/// order they were scheduled, whose `at` is the next time each shows. To
+/// await in a task.
+pub fn pending_notifications() -> Answer<Vec<crate::notifications::PendingNotification>> {
+    let (answer, slot) = Answer::new();
+    act(Action::Notification(super::NotificationAction::Pending(
+        slot,
+    )));
+    answer
+}
+
 /// Removes the notification called `id`, shown or waiting to show (TS:
 /// `Notifications.close`).
 pub fn close_notification(id: impl Into<String>) {

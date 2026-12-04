@@ -109,6 +109,47 @@ impl Notifications {
         Ok(())
     }
 
+    /// Schedules a notification to show by itself (TS's options object):
+    /// at `at` (epoch milliseconds) or `after` seconds (one of them), once
+    /// or every `repeat`, with `exact` asking for its time to be kept.
+    /// Resolves with whether it is scheduled: false without the
+    /// permission, where the platform shows none, and once 64 wait at the
+    /// same time. Scheduling another with the same `id` replaces it, and a
+    /// notification shown once leaves the list. Rejects with
+    /// `ERR_ACCESS_DENIED` without the `notifications` capability and with
+    /// a `RangeError` for an empty `id` or `title`, for both `at` and
+    /// `after` or neither, and for a time that is not in the future.
+    pub(crate) async fn schedule(
+        options: ScheduleNotificationOptions,
+        sys: System,
+    ) -> Result<bool, JsError> {
+        granted(&sys)?;
+        let scheduled = options.scheduled()?;
+        Ok(crate::prelude::schedule_notification(scheduled).await)
+    }
+
+    /// Stops scheduling the notification called `id` (TS:
+    /// `Notifications.cancel`); one showing already stays. Rejects with
+    /// `ERR_ACCESS_DENIED` when the `notifications` capability is not
+    /// granted. Resolves whoever scheduled it, and whatever `id` named.
+    pub(crate) async fn cancel(id: String, sys: System) -> Result<(), JsError> {
+        granted(&sys)?;
+        crate::prelude::cancel_scheduled_notification(id);
+        Ok(())
+    }
+
+    /// The notifications waiting to show (TS: `Notifications.pending`), in
+    /// the order the app scheduled them, each with the next time it shows.
+    /// This run of the app's: one an earlier run scheduled is the system's,
+    /// and one whose time passed already has shown. Rejects with
+    /// `ERR_ACCESS_DENIED` when the `notifications` capability is not
+    /// granted.
+    pub(crate) async fn pending(sys: System) -> Result<Vec<PendingNotification>, JsError> {
+        granted(&sys)?;
+        let pending = crate::prelude::pending_notifications().await;
+        Ok(pending.into_iter().map(Into::into).collect())
+    }
+
     /// Listens to `event`. `press`: the user pressed a notification (the
     /// app comes to the front), the one that started the app included, which
     /// waits for the first listener. Returns a function that stops
@@ -183,6 +224,129 @@ impl ShowNotificationOptions {
             notification = notification.sound(sound);
         }
         Ok(notification)
+    }
+}
+
+/// `Notifications.schedule`'s options.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub(crate) struct ScheduleNotificationOptions {
+    /// The app's name for it, as `show`'s `id`: scheduling another with it
+    /// replaces it, `cancel` stops it and a press reports it.
+    id: String,
+    /// Its title.
+    title: String,
+    /// Its text.
+    body: Option<String>,
+    /// Shows it without a sound or vibration (false: with the system's).
+    silent: Option<bool>,
+    /// A sound the app ships, as `show`'s.
+    sound: Option<String>,
+    /// When it first shows, in milliseconds since the Unix epoch:
+    /// `at` or `after`.
+    at: Option<f64>,
+    /// How long from now it first shows, in seconds: `at` or `after`.
+    after: Option<f64>,
+    /// Shows it again every hour, day or week.
+    repeat: Option<crate::notifications::NotificationRepeat>,
+    /// Asks for its time to be kept exactly: Android keeps it
+    /// approximately without its exact-alarm permission, and iOS and the
+    /// core's own timers never promise the second. `pending` reports what
+    /// the platform keeps.
+    exact: Option<bool>,
+}
+
+impl ScheduleNotificationOptions {
+    fn scheduled(self) -> Result<crate::notifications::ScheduledNotification, JsError> {
+        use crate::notifications::ScheduledNotification;
+
+        if self.id.is_empty() || self.title.is_empty() {
+            return Err(JsError::Range(
+                "Notifications.schedule: `id` and `title` must not be empty".into(),
+            ));
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let at = match (self.at, self.after) {
+            (Some(at), None) => {
+                if !(at >= 0.0 && at.is_finite()) {
+                    return Err(JsError::Range(format!(
+                        "Notifications.schedule: `at` must be epoch milliseconds, not {at}"
+                    )));
+                }
+                let at = at as u64;
+                if at <= now {
+                    return Err(JsError::Range(
+                        "Notifications.schedule: `at` must be in the future (epoch milliseconds)"
+                            .into(),
+                    ));
+                }
+                at
+            }
+            (None, Some(after)) => {
+                if !(after >= 0.0 && after.is_finite()) {
+                    return Err(JsError::Range(format!(
+                        "Notifications.schedule: `after` must be seconds from now, not {after}"
+                    )));
+                }
+                now + (after * 1000.0) as u64
+            }
+            _ => {
+                return Err(JsError::Range(
+                    "Notifications.schedule: give `at` (epoch milliseconds) or `after` (seconds), not both"
+                        .into(),
+                ));
+            }
+        };
+        let mut notification =
+            Notification::new(self.id, self.title, self.body.unwrap_or_default())
+                .silent(self.silent.unwrap_or_default());
+        if let Some(sound) = self.sound {
+            if (sound.contains("://") && !sound.starts_with("asset:")) || sound.starts_with("data:")
+            {
+                return Err(JsError::Range(format!(
+                    "Notifications.schedule: `sound` must be a sound the app ships (an asset), not {sound}"
+                )));
+            }
+            notification = notification.sound(sound);
+        }
+        let mut scheduled =
+            ScheduledNotification::new(notification, at).exact(self.exact.unwrap_or_default());
+        if let Some(repeat) = self.repeat {
+            scheduled = scheduled.repeat(repeat);
+        }
+        Ok(scheduled)
+    }
+}
+
+/// A notification waiting to show (`Notifications.pending`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct PendingNotification {
+    /// Its id.
+    id: String,
+    /// Its title.
+    title: String,
+    /// Its text, `""` for none.
+    body: String,
+    /// When it shows next, in milliseconds since the Unix epoch.
+    at: f64,
+    /// How often it shows again, `null` for once.
+    repeat: Option<crate::notifications::NotificationRepeat>,
+    /// Whether its time is kept exactly.
+    exact: bool,
+}
+
+impl From<crate::notifications::PendingNotification> for PendingNotification {
+    fn from(pending: crate::notifications::PendingNotification) -> Self {
+        Self {
+            id: pending.id,
+            title: pending.title,
+            body: pending.body,
+            at: pending.at as f64,
+            repeat: pending.repeat,
+            exact: pending.exact,
+        }
     }
 }
 
