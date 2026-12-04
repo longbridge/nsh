@@ -1,4 +1,4 @@
-import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
+import { type Bounds, Canvas, type CanvasRenderingContext2D, cleanup, computed, type JSX, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { Animated, type AnimatedNode, type CompositeAnimation, createAnimatedValue, createMotion, Easing, LayoutAnimation, type LayoutAnimationConfig, type MotionName, type MotionPreset, type MotionSpec, motions } from "nsh";
 import { Button as BaseButton, Tab, Tabs } from "nsh/base";
 import { Icon } from "../icons";
@@ -1359,7 +1359,7 @@ function ScopedLayout() {
  * (`sharedElement`): the view that comes starts where its pair showed. */
 function SharedElements() {
   const open = signal<number | null>(null);
-  const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
   const tile = (id: number, large: boolean) => (
     <View
       testID={large ? "shared-large" : `shared-tile-${id}`}
@@ -1373,13 +1373,18 @@ function SharedElements() {
         borderRadius: large ? 16 : 12,
         borderCurve: "continuous",
         padding: 10,
-        justifyContent: "flex-end",
         ...toneFill(tones()[id % tones().length]),
       }}
     >
       <Text style={{ fontSize: large ? 22 : 13, fontWeight: "700", color: onTone() }}>{`Photo ${id}`}</Text>
     </View>
   );
+  // Each tile keeps its own slot: opening one leaves the others where
+  // they are, instead of re-rendering the row and nudging them.
+  const slot = (id: number) => {
+    const shown = computed(() => open() !== id);
+    return <View style={{ height: 64, flexGrow: 1, flexBasis: 0, flexDirection: "row" }}>{shown() ? tile(id, false) : null}</View>;
+  };
   return (
     <Card icon="mobile" title="Shared element" subtitle="A tile opens into the large view and goes back" right={<Badge label="sharedElement" tone="accent" />}>
       <View style={{ height: 160 }}>
@@ -1391,11 +1396,7 @@ function SharedElements() {
           <View style={{ flex: 1, flexDirection: "row" }}>{tile(open()!, true)}</View>
         )}
       </View>
-      <View style={{ flexDirection: "row", gap: 8 }}>
-        {[1, 2, 3, 4].map((id) =>
-          open() === id ? <View style={{ height: 64, flexGrow: 1, flexBasis: 0 }} /> : tile(id, false),
-        )}
-      </View>
+      <View style={{ flexDirection: "row", gap: 8 }}>{[1, 2, 3, 4].map(slot)}</View>
     </Card>
   );
 }
@@ -1404,7 +1405,7 @@ function SharedElements() {
  * bounds move, the content crossfades and the corners morph. */
 function SharedBounds() {
   const open = signal<number | null>(null);
-  const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+  const spring = { type: "spring", stiffness: 380, damping: 39 } as const;
   const card = (id: number) => (
     <View
       testID={`bounds-card-${id}`}
