@@ -2844,11 +2844,12 @@ impl RustApp {
     /// runtime made for a TSX app links it ([`SetSplit`]).
     pub(crate) fn describe(&self) -> anyhow::Result<(Vec<SetDescription>, Vec<SetSplit>)> {
         let what = self.crates_what();
-        let program = self.build(
+        let program = self.build_profiled(
             &self.workspace,
             &self.bin("describe"),
             None,
             false,
+            self.describe_profile(),
             &[],
             &what,
         )?;
@@ -2895,6 +2896,16 @@ impl RustApp {
                     .any(|(_, _, copy)| krate.dir.starts_with(copy));
         }
         Ok((sets, splits))
+    }
+
+    /// The profile the describing program builds with: built alone for
+    /// this machine (a package for a phone or the web, a bundle, a check),
+    /// it shares nothing with another build and runs once, so it builds
+    /// quickly and small ([`DESCRIBE_PROFILE`]). With a host, runner or
+    /// test runner of this machine it keeps `dev` (`None`), whose build
+    /// they share ([`Self::unify_features`]).
+    fn describe_profile(&self) -> Option<&'static str> {
+        (!self.unify).then_some(DESCRIBE_PROFILE)
     }
 
     /// The app's headless runner (`nsh test`), built for this machine.
@@ -2958,6 +2969,22 @@ inherits = \"release\"
 lto = \"fat\"
 codegen-units = 1
 strip = true
+
+# The program that describes the app's sets when nothing else is built for
+# this machine (`nsh package` for a phone or the web, `nsh build`, `nsh
+# check`): it runs once, so no optimization, debug info or incremental cache.
+# It inherits `release`, which names no package here: `dev`'s package
+# settings (optimized dependencies, the app's crates with debug info) would
+# carry over. Its assertions stay as in `dev`, so it describes the same.
+[profile.{DESCRIBE_PROFILE}]
+inherits = \"release\"
+opt-level = 0
+debug = false
+debug-assertions = true
+overflow-checks = true
+lto = false
+codegen-units = 256
+incremental = false
 {web_dev}"),
             false,
         )?;
@@ -5491,6 +5518,10 @@ fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
 /// (`nsh package`): `release` with fat LTO over one codegen unit.
 const RUNNER_PROFILE: &str = "runner";
 
+/// The profile the describing program builds with when it is the only
+/// program the command builds for this machine ([`RustApp::describe`]).
+const DESCRIBE_PROFILE: &str = "describe";
+
 /// The profile the app's web runtime of `kind` builds with: `web` for
 /// published apps, `web-dev` for development ([`RustApp::web_dev_profile`]).
 fn web_profile(kind: crate::runtime::WebKind) -> &'static str {
@@ -7848,6 +7879,52 @@ mod tests {
         ] {
             assert_eq!(manifest.matches(table).count(), 1, "{table}: {manifest}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_describing_program_built_alone_skips_optimization_and_debug_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-rust-describe-{}", std::process::id()));
+        let mut app = app(&dir, &[("app-charts", dir.join("charts"))], None);
+        app.write_workspace().unwrap();
+        let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        let profile = |name: &str| -> Vec<String> {
+            let header = format!("[{name}]");
+            manifest
+                .lines()
+                .skip_while(|l| *l != header)
+                .skip(1)
+                .take_while(|l| !l.starts_with('[') && !l.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(
+            profile(&format!("profile.{}", super::DESCRIBE_PROFILE)),
+            [
+                "inherits = \"release\"",
+                "opt-level = 0",
+                "debug = false",
+                "debug-assertions = true",
+                "overflow-checks = true",
+                "lto = false",
+                "codegen-units = 256",
+                "incremental = false",
+            ],
+            "{manifest}"
+        );
+        // It inherits `release` because nothing here names a package for
+        // it: `dev`'s package tables (optimized dependencies, the app's
+        // crates with full debug info) would carry over to a profile
+        // inheriting `dev`.
+        assert!(!manifest.contains("[profile.release."), "{manifest}");
+        assert!(
+            !manifest.contains(&format!("[profile.{}.", super::DESCRIBE_PROFILE)),
+            "{manifest}"
+        );
+        // Only a command that builds nothing else for this machine uses it.
+        assert_eq!(app.describe_profile(), None);
+        app.unify = false;
+        assert_eq!(app.describe_profile(), Some(super::DESCRIBE_PROFILE));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1221,6 +1221,9 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   own old `.nsh/rust` is removed.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
+- When a command builds nothing else for this machine (a package for a phone or the web, `nsh build`, `nsh check`),
+  `describe` builds with the generated `describe` profile instead of `dev`: it shares no build there and runs once, so it
+  is unoptimized, without debug info or an incremental cache (`RustApp::describe_profile`).
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
   with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
