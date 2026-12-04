@@ -209,3 +209,44 @@ fn break_opportunities() {
     assert!(breaks_between(&object, &a("。")));
     assert!(breaks_between(&a("「"), &object));
 }
+
+/// No-break spaces and word joiners hold on both sides where the text is
+/// cut into pieces anyway: at the edge of a styled run ("Total:\u{a0}" in
+/// one run, a bold "$660" after it) and beside a CJK character.
+#[test]
+fn no_break_spaces_and_word_joiners_never_wrap_where_pieces_meet() {
+    let a = |s: &str| Atom(s.to_owned(), Piece::Text);
+    let space = Atom(" ".to_owned(), Piece::Space);
+    for glue in [
+        '\u{a0}', '\u{202f}', '\u{2007}', '\u{2011}', '\u{2060}', '\u{feff}',
+    ] {
+        let alone = glue.to_string();
+        assert!(
+            !breaks_between(&a(&format!("Total:{glue}")), &a("$660")),
+            "{glue:?} ending a run"
+        );
+        assert!(
+            !breaks_between(&a("Total:"), &a(&format!("{glue}$660"))),
+            "{glue:?} starting a run"
+        );
+        assert!(!breaks_between(&a("中"), &a(&alone)), "{glue:?} after CJK");
+        assert!(!breaks_between(&a(&alone), &a("文")), "{glue:?} before CJK");
+        // A space before it is still a break.
+        assert!(breaks_between(&space, &a(&format!("{glue}$660"))));
+    }
+    // "one two\u{a0}" then a run "three": the line breaks at the space,
+    // and "two\u{a0}" goes to the next line with "three".
+    let runs = [
+        a("one"),
+        Atom(" ".to_owned(), Piece::Space),
+        a("two\u{a0}"),
+        a("three"),
+    ];
+    let filled: Vec<_> = fill(&runs, Some(100.0))
+        .iter()
+        .map(|l| (l.start, l.end))
+        .collect();
+    assert_eq!(filled, [(0, 2), (2, 4)]);
+    // Inside one run, beside CJK characters (each its own piece).
+    assert_eq!(lines("一二三\u{2060}四", 40.0), ["一二", "三\u{2060}四"]);
+}

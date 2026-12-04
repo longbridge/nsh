@@ -8,7 +8,8 @@
 //! 4051) forbid it: closing brackets and quotes, full stops, commas and
 //! similar punctuation never start a line, opening brackets and quotes
 //! never end one. Small kana and the prolonged sound mark may start a line,
-//! as with CSS `line-break: normal`.
+//! as with CSS `line-break: normal`. No-break spaces and word joiners hold
+//! on both sides, also where a styled run ends.
 
 /// What a piece of text is, for line breaking.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -138,9 +139,46 @@ pub(crate) fn no_break_after(c: char) -> bool {
     )
 }
 
+/// Characters a line never breaks on either side of: the no-break spaces,
+/// the non-breaking hyphen and the other glue of UAX #14 (GL, Unicode 17)
+/// and the word joiners (WJ). Inside a piece they hold already; this keeps
+/// them holding where the text is cut into pieces anyway: at the edge of a
+/// styled run, or beside a CJK character.
+pub(crate) fn glue(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00A0}'
+            | '\u{035C}'..='\u{0362}'
+            | '\u{0F08}'
+            | '\u{0F0C}'
+            | '\u{0F12}'
+            | '\u{0FD9}'..='\u{0FDA}'
+            | '\u{180E}'
+            | '\u{1AEB}'
+            | '\u{1DCD}'
+            | '\u{1DFC}'
+            | '\u{2007}'
+            | '\u{2011}'
+            | '\u{202F}'
+            | '\u{2060}'
+            | '\u{FE20}'
+            | '\u{FE22}'
+            | '\u{FE24}'
+            | '\u{FE26}'..='\u{FE27}'
+            | '\u{FE29}'
+            | '\u{FE2B}'
+            | '\u{FE2D}'..='\u{FE2E}'
+            | '\u{FEFF}'
+            | '\u{1107F}'
+            | '\u{13430}'..='\u{13436}'
+            | '\u{13439}'..='\u{1343B}'
+            | '\u{16FE4}'
+    )
+}
+
 /// Whether a line may break between `before` and `after`, two neighbouring
 /// pieces. After spaces it always may (before them never: spaces end the
-/// line); around attachments too.
+/// line); around attachments too. Between two texts never beside [`glue`].
 pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
     match (before.piece(), after.piece()) {
         (_, Piece::Space | Piece::Newline) => false,
@@ -151,8 +189,12 @@ pub(crate) fn breaks_between(before: &impl Item, after: &impl Item) -> bool {
                 .text()
                 .chars()
                 .next_back()
-                .is_some_and(no_break_after)
-                && !after.text().chars().next().is_some_and(no_break_before)
+                .is_some_and(|c| no_break_after(c) || glue(c))
+                && !after
+                    .text()
+                    .chars()
+                    .next()
+                    .is_some_and(|c| no_break_before(c) || glue(c))
         }
     }
 }
