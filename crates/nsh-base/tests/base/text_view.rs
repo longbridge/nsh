@@ -2473,9 +2473,9 @@ fn AlignedImages() -> impl IntoElement {
 
 #[test]
 fn images_line_up_as_their_block_aligns() {
-    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
-        AlignedImages,
-    >()))
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedImages>(),
+    ))
     .unwrap();
     app.wait_for("label:Start").unwrap();
     let x = |selector: &str| {

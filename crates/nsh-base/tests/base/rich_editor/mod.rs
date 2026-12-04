@@ -14,6 +14,7 @@ mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
 mod node_view_presses;
+mod resize_cost;
 mod selection;
 mod sizing;
 mod structure;

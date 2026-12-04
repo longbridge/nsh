@@ -2143,22 +2143,46 @@ fn slot(
 /// The selection's boxes in textblock `id`, in its text's box. Drawn in
 /// the block, under its text and over its background: a block with a
 /// background of its own (a code block) would hide boxes drawn under all
-/// the blocks.
+/// the blocks. A box is known by its place in the block: when the text
+/// wraps again (a width change) the boxes move and resize rather than
+/// being made again (#4353).
 fn selection_rects(rv: Rv, id: u64) -> impl IntoElement {
     let rects = rv.watch_selection_rects(id);
-    dynamic(move || {
-        rects
-            .get()
-            .into_iter()
-            .map(|b| {
-                part(
-                    rect(b).bg(move || theme().selection()),
-                    &rv,
-                    Part::Selection,
-                )
-            })
-            .collect::<Vec<_>>()
-    })
+    if std::env::var_os("NSH_AB_OLD").is_some() {
+        return dynamic(move || {
+            rects
+                .get()
+                .into_iter()
+                .map(|b| {
+                    part(
+                        rect(b).bg(move || theme().selection()),
+                        &rv,
+                        Part::Selection,
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .into_element();
+    }
+    each(
+        move || rects.get().into_iter().enumerate().collect::<Vec<_>>(),
+        |&(i, _): &(usize, Bounds<Points>)| i,
+        move |item, _| {
+            let b = move || item.get().1;
+            part(
+                view()
+                    .absolute()
+                    .left(move || Length::from(b().origin.x))
+                    .top(move || Length::from(b().origin.y))
+                    .w(move || Length::from(b().size.width))
+                    .h(move || Length::from(b().size.height))
+                    .pointer_events(PointerEvents::None)
+                    .bg(move || theme().selection()),
+                &rv,
+                Part::Selection,
+            )
+        },
+    )
 }
 
 /// The gap cursor: a horizontal caret at the gap, blinking as the caret.
