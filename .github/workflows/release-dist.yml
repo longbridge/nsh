@@ -199,6 +199,14 @@ jobs:
           test -f "$ANDROID_HOME/platforms/android-35/android.jar"
           ls "$ANDROID_HOME/ndk" || true
 
+      # `cargo xtask dist` makes the runners' link kits with Node
+      # (`crates/nsh-*-app/script/link-kit.js`): GitHub's images have it, a
+      # self-hosted runner gets it in its tool cache.
+      - uses: actions/setup-node@v4
+        if: runner.environment == 'self-hosted'
+        with:
+          node-version: lts/*
+
       # rust-toolchain.toml lists Apple silicon's iOS targets; an Intel Mac
       # builds the simulator and Mac Catalyst runtimes for x86_64.
       - name: Setup Rust
@@ -385,7 +393,13 @@ jobs:
             rm -f nsh-android.tar.gz nsh-android-symbols.tar.gz nsh-web.tar.gz
           fi
           if [[ "$RUNNER_OS" == Windows ]]; then
-            7z a -tzip "$ARCHIVE.zip" nsh > /dev/null
+            # A self-hosted runner may lack 7-Zip: Windows' own bsdtar
+            # writes zip archives too.
+            if command -v 7z > /dev/null; then
+              7z a -tzip "$ARCHIVE.zip" nsh > /dev/null
+            else
+              /c/Windows/System32/tar.exe -a -c -f "$ARCHIVE.zip" nsh
+            fi
           else
             tar -czf "$ARCHIVE.tar.gz" nsh
           fi
