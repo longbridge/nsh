@@ -36,9 +36,10 @@ import java.util.function.BooleanSupplier;
  * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3 Expressive's
  * navigation bar, the short one (the system's look, as {@code NavStack}'s
  * toolbar has it), made of the framework's views: each tab an icon in its
- * active indicator over its label, on the theme's {@code background} (the
- * pages' color), in the system's dynamic colors on Android 12 and later and
- * Material's baseline colors before where the theme has none. The app places
+ * active indicator over its label, on the element's background color (the
+ * app gives it the page's), else the theme's {@code background}, else in the
+ * system's dynamic colors on Android 12 and later and Material's baseline
+ * colors before. The app places
  * it and shows the selected tab's content; at the bottom of the window the
  * bar reaches under the navigation bar, as Material's does.
  */
@@ -83,8 +84,13 @@ final class TabBarComponent implements NshComponent {
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
-    /** The theme's {@code background} (null: none, the system's surface color): the bar's. */
+    /** The theme's {@code background} (null: none, the system's surface color): the bar's, unless the element has one. */
     private Integer background;
+    /**
+     * The element's own background color, its {@code class} / {@code style} (ARGB, 0: none): the bar's, over the
+     * theme's. The app sets it to the color of the page shown, which can change with it.
+     */
+    private int elementBackground;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
     /** The tabs' height, in px: {@link #BAR_DP}, or more for the labels at the font size. */
@@ -228,6 +234,16 @@ final class TabBarComponent implements NshComponent {
         paint();
     }
 
+    /**
+     * The element's background color ({@link ComponentBox#filled}; 0: none). It changes at once, as the page under
+     * it does, unless the app gives the element a color transition.
+     */
+    void setElementBackground(int color) {
+        if (color == elementBackground) return;
+        elementBackground = color;
+        paint();
+    }
+
     /** {@code #RRGGBB} or {@code #RRGGBBAA} (the core's hex) as ARGB; null when it is neither. */
     private static Integer argb(String hex) {
         String digits = hex.startsWith("#") ? hex.substring(1) : hex;
@@ -316,11 +332,13 @@ final class TabBarComponent implements NshComponent {
     private void paint() {
         boolean dark = night.getAsBoolean();
         int surface = color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
-        // The core sends the theme's color for the appearance shown, again when it changes. The bar stays opaque, as
-        // Material's is: with the navigation bar's scrim turned off ({@link Bar#holdContrast}) a see-through bar would
-        // leave the navigation bar's buttons over whatever lies behind the window. A translucent theme color is
-        // blended over the system's surface color (a transparent one leaves that color).
-        bar.setBackgroundColor(background != null ? over(background, surface) : surface);
+        // The element's color, else the theme's, else the system's; the core sends the first two for the appearance
+        // shown, again when it changes. The bar stays opaque, as Material's is: with the navigation bar's scrim
+        // turned off ({@link Bar#holdContrast}) a see-through bar would leave the navigation bar's buttons over
+        // whatever lies behind the window. A translucent color is blended over the one it replaces (a transparent
+        // theme color leaves the system's).
+        int theme = background != null ? over(background, surface) : surface;
+        bar.setBackgroundColor(elementBackground != 0 ? over(elementBackground, theme) : theme);
         for (Item item : items) item.paint(dark);
     }
 

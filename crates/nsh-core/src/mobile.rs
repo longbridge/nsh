@@ -206,10 +206,12 @@ pub enum TabBarEvent {
 /// with its `class` and `style` and shows the selected tab's content; the
 /// bar's height is the system's where the style leaves it open. The
 /// selected tab takes the theme's `primary` (the other tabs keep the
-/// system's); on Android the bar takes the theme's `background`, the pages'
-/// color. The desktops and the web have no system tab bar: there it takes
-/// no room and shows nothing, and the app shows its tabs with `nsh/base`'s
-/// `Tabs`.
+/// system's). On Android the bar's color is the element's background color
+/// (`class`, `style`, which an app sets to the page shown), else the theme's
+/// `background`; iOS keeps the system's material, with the element's
+/// background behind it as any element's. The desktops and the web have no
+/// system tab bar: there it takes no room and shows nothing, and the app
+/// shows its tabs with `nsh/base`'s `Tabs`.
 #[component]
 pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     if !crate::element::has_tab_bar() {
@@ -241,9 +243,10 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
                 cx.emit(TabBarEvent::Change(index as u32));
             }
         });
-    // Android draws the bar's own background: the theme's `background`, the
-    // pages' own, so the bar and the page read as one surface (one color,
-    // for the appearance shown, as `tint`). iOS keeps the system's material.
+    // Android draws the bar's own background: the element's background
+    // color, which the platform reads from the element's style, else the
+    // theme's `background`, the pages' own (one color, for the appearance
+    // shown, as `tint`). iOS keeps the system's material.
     if os() == crate::platform::Os::Android {
         bar.prop("background", || {
             tokens()
