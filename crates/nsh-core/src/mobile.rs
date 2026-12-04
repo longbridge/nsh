@@ -200,21 +200,23 @@ pub enum TabBarEvent {
 }
 
 /// The system's tab bar: `UITabBar` on iOS (Liquid Glass on iOS 26), a
-/// Material 3 navigation bar on Android, each in the system's look. The app
-/// gives the tabs (`items`), says which is selected (`selectedIndex`), hears
-/// the user's choice (`onChange`), places the bar with its `class` and
-/// `style` and shows the selected tab's content; the bar's height is the
-/// system's where the style leaves it open. The selected tab takes the
-/// theme's `primary` (the other tabs keep the system's). The desktops and
-/// the web have no system tab bar: there it takes no room and shows
-/// nothing, and the app shows its tabs with `nsh/base`'s `Tabs`.
+/// Material 3 Expressive navigation bar on Android, each in the system's
+/// look. The app gives the tabs (`items`), says which is selected
+/// (`selectedIndex`), hears the user's choice (`onChange`), places the bar
+/// with its `class` and `style` and shows the selected tab's content; the
+/// bar's height is the system's where the style leaves it open. The
+/// selected tab takes the theme's `primary` (the other tabs keep the
+/// system's); on Android the bar takes the theme's `background`, the pages'
+/// color. The desktops and the web have no system tab bar: there it takes
+/// no room and shows nothing, and the app shows its tabs with `nsh/base`'s
+/// `Tabs`.
 #[component]
 pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
     if !crate::element::has_tab_bar() {
         return view().hidden().into_element();
     }
     let items = props.items;
-    native(TAB_BAR_COMPONENT)
+    let bar = native(TAB_BAR_COMPONENT)
         // The bar's own view fills the element and takes every press it
         // wants; the element must not take the strip it leaves once it is
         // out of sight (`hidden`, or the navigation stack's
@@ -238,8 +240,22 @@ pub fn TabBar(props: TabBarProps, cx: Scope<TabBarEvent>) -> impl IntoElement {
             {
                 cx.emit(TabBarEvent::Change(index as u32));
             }
+        });
+    // Android draws the bar's own background: the theme's `background`, the
+    // pages' own, so the bar and the page read as one surface (one color,
+    // for the appearance shown, as `tint`). iOS keeps the system's material.
+    if os() == crate::platform::Os::Android {
+        bar.prop("background", || {
+            tokens()
+                .color("background")
+                .map_or(JsonValue::Null, |background| {
+                    color(background).to_hex().into()
+                })
         })
         .into_element()
+    } else {
+        bar.into_element()
+    }
 }
 
 /// The tabs as the platforms read them: `[{ title, icon?, svg?, badge? }]`

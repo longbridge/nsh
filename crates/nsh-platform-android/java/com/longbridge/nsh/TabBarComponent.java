@@ -2,6 +2,7 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -16,6 +17,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
@@ -31,27 +33,37 @@ import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 
 /**
- * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3's navigation bar
- * (the system's look, as {@code NavStack}'s toolbar has it), made of the
- * framework's views: each tab an icon in its active indicator over its label,
- * in the system's dynamic colors on Android 12 and later and Material's
- * baseline colors before. The app places it and shows the selected tab's
- * content; at the bottom of the window the bar reaches under the navigation
- * bar, as Material's does.
+ * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3 Expressive's
+ * navigation bar, the short one (the system's look, as {@code NavStack}'s
+ * toolbar has it), made of the framework's views: each tab an icon in its
+ * active indicator over its label, on the theme's {@code background} (the
+ * pages' color), in the system's dynamic colors on Android 12 and later and
+ * Material's baseline colors before where the theme has none. The app places
+ * it and shows the selected tab's content; at the bottom of the window the
+ * bar reaches under the navigation bar, as Material's does.
  */
 final class TabBarComponent implements NshComponent {
     /** Its name ({@code nsh_core::platform::TAB_BAR_COMPONENT}). */
     static final String NAME = "nsh/tab-bar";
 
     /**
-     * Material 3: the bar's height (its least: a label scaled up by the font size makes it taller), the indicator's
-     * size, the icon's and the label's.
+     * Material 3 Expressive's short navigation bar ({@code md.comp.nav-bar}): the bar's height (its least: a label
+     * scaled up by the font size makes it taller), the vertical item's indicator size, the icon's and the label's
+     * (Label Medium).
      */
-    private static final float BAR_DP = 80, INDICATOR_W_DP = 64, INDICATOR_H_DP = 32, ICON_DP = 24, LABEL_SP = 12;
+    private static final float BAR_DP = 64, INDICATOR_W_DP = 56, INDICATOR_H_DP = 32, ICON_DP = 24, LABEL_SP = 12;
     /** Material 3's badges: the small one's size, the large one's height and label size. */
     private static final float DOT_DP = 6, BADGE_DP = 16, BADGE_SP = 11;
-    /** A tab's space above its indicator, between the indicator and the label, and below the label. */
-    private static final float TOP_DP = 12, LABEL_GAP_DP = 4, BOTTOM_DP = 16;
+    /**
+     * A tab's space above its indicator, between the indicator and the label, and below the label: the vertical
+     * item's container space above and below, and its indicator-to-label space.
+     */
+    private static final float TOP_DP = 6, LABEL_GAP_DP = 4, BOTTOM_DP = 6;
+    /**
+     * The windows whose navigation bar contrast the bars at their bottom turned off ({@link Bar#holdContrast}): how
+     * many bars hold it, and the window's own setting (1: enforced), put back when the last of them leaves.
+     */
+    private static final Map<Window, int[]> contrastHolds = new java.util.WeakHashMap<>();
 
     private final Context context;
     private final NshComponentContext events;
@@ -71,6 +83,8 @@ final class TabBarComponent implements NshComponent {
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
+    /** The theme's {@code background} (null: none, the system's surface color): the bar's. */
+    private Integer background;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
     /** The tabs' height, in px: {@link #BAR_DP}, or more for the labels at the font size. */
@@ -91,11 +105,11 @@ final class TabBarComponent implements NshComponent {
 
     /**
      * Sizes the bar for its labels: with a larger font size (the system's font scale), a label is taller than
-     * Material's 80 dp bar leaves it, and the bar grows to keep it whole (80 dp is Material's least height).
+     * Material's 64 dp bar leaves it, and the bar grows to keep it whole (64 dp is Material's least height).
      */
     private void fit() {
         // A label down to its text's descent: the font's padding below that is empty, and may reach into the space
-        // under the label (at the default size the label then fits Material's 80 dp).
+        // under the label (at the default size the label then fits Material's 64 dp).
         int labels = 0;
         for (Item item : items) {
             item.label.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
@@ -132,6 +146,9 @@ final class TabBarComponent implements NshComponent {
                 break;
             case "tint":
                 setTint(value instanceof String ? argb((String) value) : null);
+                break;
+            case "background":
+                setBackground(value instanceof String ? argb((String) value) : null);
                 break;
             default:
                 break;
@@ -201,6 +218,13 @@ final class TabBarComponent implements NshComponent {
     private void setTint(Integer color) {
         if (java.util.Objects.equals(color, tint)) return;
         tint = color;
+        paint();
+    }
+
+    /** The theme's {@code background} (null: none, the system's surface color). */
+    private void setBackground(Integer color) {
+        if (java.util.Objects.equals(color, background)) return;
+        background = color;
         paint();
     }
 
@@ -291,7 +315,10 @@ final class TabBarComponent implements NshComponent {
     /** The colors of the appearance shown (the app's, else the system's). */
     private void paint() {
         boolean dark = night.getAsBoolean();
-        bar.setBackgroundColor(color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50));
+        // The core sends the theme's color for the appearance shown, again when it changes.
+        bar.setBackgroundColor(background != null
+                ? background
+                : color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50));
         for (Item item : items) item.paint(dark);
     }
 
@@ -311,6 +338,8 @@ final class TabBarComponent implements NshComponent {
     /** The bar: the tabs side by side, equally wide. */
     private final class Bar extends LinearLayout {
         private boolean wasNight;
+        /** The window whose navigation bar contrast this bar holds off (null: none). */
+        private Window held;
 
         Bar(Context context) {
             super(context);
@@ -355,10 +384,48 @@ final class TabBarComponent implements NshComponent {
                 inset = bottom;
                 events.setSize(0, (content + inset) / density);
             }
+            Activity activity = bottom > 0 ? SystemUi.activity(getContext()) : null;
+            holdContrast(activity != null ? activity.getWindow() : null);
             if (left != getPaddingLeft() || right != getPaddingRight() || inset != getPaddingBottom()) {
                 setPadding(left, 0, right, inset);
                 // The tabs were just laid out with the old padding: once more.
                 post(this::requestLayout);
+            }
+        }
+
+        @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            holdContrast(null);
+        }
+
+        /**
+         * Turns off the navigation bar contrast of {@code window} while the bar reaches under its navigation bar
+         * (null: of none). With three-button navigation the system lays a translucent scrim over a transparent
+         * navigation bar (API 29+, {@code isNavigationBarContrastEnforced}), which over the bar is a band of another
+         * color across its bottom: the bar is what shows under the buttons, whose color follows the appearance, as
+         * Material's bar has it. Gesture navigation has no scrim either way. Hidden (the app's {@code hidden}, or a
+         * pushed screen's {@code hidesBottomBarWhenPushed}) the bar keeps it: the navigation bar does not change its
+         * look in the middle of a transition.
+         */
+        void holdContrast(Window window) {
+            if (Build.VERSION.SDK_INT < 29 || window == held) return;
+            if (held != null) {
+                int[] hold = contrastHolds.get(held);
+                if (hold != null && --hold[0] == 0) {
+                    contrastHolds.remove(held);
+                    held.setNavigationBarContrastEnforced(hold[1] != 0);
+                }
+            }
+            held = window;
+            if (window != null) {
+                int[] hold = contrastHolds.get(window);
+                if (hold == null) {
+                    hold = new int[] {0, window.isNavigationBarContrastEnforced() ? 1 : 0};
+                    contrastHolds.put(window, hold);
+                    window.setNavigationBarContrastEnforced(false);
+                }
+                hold[0]++;
             }
         }
 

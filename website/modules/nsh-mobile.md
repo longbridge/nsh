@@ -54,7 +54,7 @@ is `true` while [`AppSettings.available()`](#appsettings) is `false`.
 
 A tab bar switches between the top-level sections of an app: records and stats, inbox and settings. `TabBar` is the
 system's own bar, so it looks and behaves as the system's apps do: `UITabBar` on iOS and iPadOS (Liquid Glass and its
-selection on iOS 26), Material 3's navigation bar on Android, in the system's colors, light and dark. The app gives the
+selection on iOS 26), Material 3 Expressive's navigation bar on Android, light and dark. The app gives the
 tabs (`items`), says which one is selected (`selectedIndex`), hears the user's choice (`onChange`), places the bar with
 its `class` and `style`, and shows the selected section's content itself. For tabs inside a page, and on every
 platform, use `nsh/base`'s [Tabs](../elements/tabs.md).
@@ -187,10 +187,12 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
   bar and its selection on iOS 26. The theme's `primary` is the bar's `tintColor`, the selected
   tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` the
   system's badge with no text, as large as a one-digit one.
-- **Android**: Material 3's navigation bar, made of the platform's views: an icon in its active indicator over each
-  label, a ripple on press, the system's dynamic colors on Android 12 and later and Material's baseline colors before,
-  light or dark as the app's appearance. At the bottom of the window it reaches under the navigation bar, taller by
-  its inset, as Material's does. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
+- **Android**: Material 3 Expressive's short navigation bar (64 dp, taller when a larger text size needs it), made
+  of the platform's views: an icon in its active indicator over each label, a ripple on press, light or dark as the
+  app's appearance. The bar takes the theme's `background`, the color of the app's pages; without one, the system's
+  dynamic colors on Android 12 and later and Material's baseline colors before. At the bottom of the window it reaches
+  under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
+  with three-button navigation as with gestures. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
   take the theme's `primary`, over an active indicator of it at 12% opacity; the other tabs keep the system's. A badge
   is Material 3's: `""` the small badge (a dot) at the icon's corner, a text the large badge from the icon's middle,
   in its error colors, ending in an ellipsis past the active indicator. The large badge holds a short text, a count

@@ -7499,6 +7499,55 @@ fn the_tab_bar_takes_the_themes_primary_color() {
     }
 }
 
+/// On Android the bar takes the theme's `background`, the pages' color, as
+/// one color for the appearance shown; iOS keeps the system's material and
+/// gets no such prop.
+#[test]
+fn the_android_tab_bar_takes_the_themes_background_color() {
+    use nsh_core::platform::{ColorScheme, Os};
+
+    let theme = r##"{ "theme": { "cssVars": {
+        "light": { "background": "#F2F2F2" }, "dark": { "background": "#141414" } } } }"##;
+    let background = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .rfind(|(name, _)| &**name == "background")
+            .map(|(_, value)| value.clone())
+    };
+    let environment = Environment {
+        os: Os::Android,
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(
+        background(&batches),
+        Some(Some(serde_json::json!("#F2F2F2")))
+    );
+    engine.control().set_environment(Environment {
+        color_scheme: ColorScheme::Dark,
+        ..environment
+    });
+    let dark = until(&rx, |batch| {
+        background(std::slice::from_ref(batch)) == Some(Some(serde_json::json!("#141414")))
+    });
+    assert_eq!(background(&dark), Some(Some(serde_json::json!("#141414"))));
+
+    let environment = Environment {
+        os: Os::Ios,
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(background(&batches), None);
+}
+
 /// Where the system has no tab bar it renders nothing: no component at all;
 /// `isAvailable` tells which platforms `nsh/mobile` serves.
 #[test]
