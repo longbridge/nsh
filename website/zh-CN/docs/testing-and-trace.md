@@ -340,13 +340,15 @@ fn autosaves() {
 ```
 
 响应带 `delay` 的 `StubNetwork` 用 `.with_clock(clock.clone())` 跟随手动时钟。下面是 `nsh test` 的步骤；`Headless` 都有对应的方法
-（`run_for`、`fast_forward`、`set_system_time`）。
+（`run_for`、`fast_forward`、`set_system_time`、`pause_clock`、`resume_clock`）。
 
 | 步骤 | 说明 |
 |---|---|
 | `await app.clock.runFor(ms)` | 把时钟推进 `ms` 毫秒，每次一个显示帧：定时器、`requestAnimationFrame`、原生动画和延迟的响应在到期时按顺序执行，各自在自己的时刻；应用空闲后 resolve。 |
 | `await app.clock.fastForward(ms)` | 一次把时钟推进 `ms` 毫秒，就像设备从睡眠中醒来：期间到期的定时器各执行一次。 |
 | `app.clock.setSystemTime(time)` | 把墙上时间（`Date.now()`、`new Date()`）设为某个 `Date` 或毫秒数，不触发任何定时器。 |
+| `app.clock.pause()` | 从此只有 `runFor`、`fastForward` 和手势（按其本身耗费的时间：长按的按住时长、拖动的各帧）推进时钟。其他步骤只执行当前时刻已到期的内容，时钟保持不动：应用请求的帧要等到下一次推进，原生动画停在当前值。`wait`、`waitFor` 和 `waitUntil` 只按真实时间等待，超时即 reject。目前仅支持无头运行。 |
+| `app.clock.resume()` | 恢复 `pause()` 之前的行为：应用在动画时，步骤和等待会再次推进时钟。 |
 
 `Date`、`performance.now()` 和 `Intl` 的默认日期都跟随这个时钟。步骤不再等待正在进行的内容：只要应用在请求帧或有原生
 动画在运行，帧就一帧接一帧地立即到来，每帧在时钟上相隔一帧的时间（1/60 s）；300 ms 的转场只需几毫秒，期间到期的
@@ -424,6 +426,7 @@ fn autosaves() {
 | `await app.fake(name, method, args?)` | 按名称调用原生模块在无界面运行中代替设备的模拟实现，`args` 是一个数组，应用静止后 resolve 为它的 JSON 回答。模拟实现有哪些方法由模块自己的文档说明：`nsh-extra` 的语音识别器是 `"nsh-extra/speech"`（[`Speech`](./nshm.md#speech)：`app.fake("nsh-extra/speech", "hear", ["hello"])` 代替用户说话），分享面板是 `"nsh-extra/share"`（[`Share`](./nshm.md#share)：`app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` 代替用户作答）。仅限无界面运行。 |
 | `app.audio()` | 应用对扬声器发出的请求（`Sound`、`AudioPlayer`），按顺序：`command`（`"load"`、`"play"`、`"stop"`、`"unload"`、`"open"`、`"preload"`、`"resume"`、`"pause"`、`"seek"`、`"set"`、`"close"`）、`src`，以及适用时的 `volume`、`rate`、`position`。仅限无界面运行。 |
 | `app.endAudio()` | 正在播放的播放器播到结尾（`end`；循环的从头再播）。仅限无界面运行。 |
+| `app.workCounts()` | 应用自打开以来做的工作：`ops`（应用代码发出的操作数）、`commits` 及其 `mountItems`、`layouts`（重新布局的视图数）和 `textMeasures`（重新测量的文本数）。每一项只增不减，只由应用和测试步骤决定；见[把工作量写成断言](#把工作量写成断言)。仅限无界面运行。 |
 | `app.clipboard()` | 剪贴板当前的文字，没有时为 `null`。 |
 | `app.clipboardItem()` | 剪贴板当前的条目 `{ text, html? }`（`Clipboard.write`；只有文字时没有 `html`），没有时为 `null`。仅无头测试。 |
 | `app.requests()` | 应用发出的请求，按顺序排列：`method`、`url`、`headers`、`body`。 |
@@ -779,6 +782,23 @@ perf commit: 10 ops, 672µs (list js 7µs), 7 mount items, 24 nodes
 单次运行的耗时很大程度上取决于 CPU 的频率状态（刚从空闲中唤醒的机器会比较慢）。请在同一台机器上比较多次运行，取多次
 运行中的最小值，并且更多地相信操作数和 item 数，而不是微秒数。
 
+### 把工作量写成断言
+
+`app.workCounts()` 在测试运行时读取 `--trace` 关注的那些计数，让测试把一个步骤的工作量固定下来。这些计数在每台机器、
+每次运行上都相同，耗时则不然。一个步骤的工作量是前后两次读数之差：
+
+```tsx
+const before = app.workCounts();
+await app.press("id:recolor");
+const after = app.workCounts();
+// 换一种颜色，不重新布局任何视图，也不测量任何文本。
+expect(after.layouts - before.layouts).toBe(0);
+expect(after.textMeasures - before.textMeasures).toBe(0);
+expect(after.mountItems - before.mountItems).toBe(1);
+```
+
+在 Rust 中，`Headless::work_counts` 返回同样的计数（`nsh_core::WorkCounts`）。
+
 ### 滚动
 
 ```rust
@@ -805,7 +825,8 @@ perf commit: 55 ops, 1667µs (list js 771µs), 46 mount items, 414 nodes
 ### 在 CI 中
 
 无界面测试不需要设备或显示器，因此可以在 Linux runner 上运行：Rust 应用的测试用 `cargo test`，`nsh test` 则只需要 CLI。只要有测试
-失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常，都算失败。
+失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常、应用的引擎因 panic
+而停止（失败信息给出 panic 的内容和位置，该应用之后的步骤立即失败），都算失败。
 
 ```yaml
 # .github/workflows/test.yml

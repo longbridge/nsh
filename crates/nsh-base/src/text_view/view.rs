@@ -319,6 +319,9 @@ pub struct TextViewSelectionEvent {
     /// The same box in the root view the view is in, as of the event (an
     /// `Overlay`'s `anchor`).
     pub page_bounds: Option<Bounds<Points>>,
+    /// True while a pointer or selection-handle drag is still extending the
+    /// selection; flips to `false` once the drag ends.
+    pub dragging: bool,
 }
 
 /// An action of the code blocks of a [`TextView`] (`codeBlockActions`).
@@ -492,6 +495,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 start: e.start,
                 bounds: e.bounds,
                 page_bounds: e.page_bounds,
+                dragging: e.dragging,
             }));
         })
         .map(|mut el| {
@@ -1393,7 +1397,7 @@ impl Cx {
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
-                let probe = virtual_list(1, move |_| {
+                let probe = list(1, move |_| {
                     if !asked.replace(true) {
                         shown.show(from);
                     }
@@ -1817,7 +1821,7 @@ impl Cx {
             .label(label)
             .on_press(move || {
                 if copy {
-                    drop(set_clipboard(event.code.code.clone()));
+                    drop(set_clipboard_text(event.code.code.clone()));
                     let _ = done.spring(
                         1.0,
                         Spring {
@@ -2631,7 +2635,7 @@ fn context_menu(
                             press_link(scope, links, url, Modifiers::default())
                         }
                         (TextViewMenuItem::COPY_LINK, Some(url)) => {
-                            drop(set_clipboard(url.to_string()))
+                            drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}
                     }

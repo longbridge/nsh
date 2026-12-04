@@ -685,6 +685,7 @@ expect Markdown title
 style text:"Markdown title" fontWeight 600
 prop text:"Markdown title" role header
 expect Read the guide now.
+expect Estimates: ~1.1M 字符，~100~200 轮，旧价。
 expect First item
 expect Second item
 expect Name
@@ -772,6 +773,7 @@ expect Unknown tag: <US tech> up
 expect Aligned: paragraph center, heading right, paragraph center, paragraph none
 expect Centered heading
 expect Right paragraph
+expect Line breaks: one,break,two
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
@@ -828,6 +830,10 @@ expect Own selected: none
 listens id:area onSelectionChange
 event id:area onSelectionChange text=first
 expect Area selected: first
+event id:area onSelectionChange text=first dragging=true
+expect Area selected: first (dragging)
+event id:area onSelectionChange text=first dragging=false
+expect Area selected: first
 event id:area onSelectionChange text=
 expect Area selected: nothing
 # The list items the ends are in (`anchor`, `focus`: a key and the offset
@@ -836,7 +842,9 @@ event id:area onSelectionChange text=tests anchorKey=row-b anchorOffset=10 focus
 expect Area selected: tests from row-b@10 to row-a@4
 event id:area onSelectionChange text=
 expect Area selected: nothing
-event id:own onSelectionChange text=Own
+event id:own onSelectionChange text=Own dragging=true
+expect Own selected: Own (dragging)
+event id:own onSelectionChange text=Own dragging=false
 expect Own selected: Own
 expect Own read: Own | **Own** | <p><strong>Own</strong></p>
 event id:own onSelectionChange text=

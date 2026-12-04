@@ -16,11 +16,12 @@
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
 //! their anchors and root views listen to touches while they are shown)
-//! and Escape / the back button (`onCancel`, to the top overlay listening:
-//! a binding of the root's table and the root's back listener while one
-//! is shown). Closing is the app's (`nsh-base`'s components). A shown
-//! overlay's content goes in the Tab order where the app put it, after the
-//! view before it there ([`Core::order_overlays_for_tab`],
+//! and Escape / the back button (`onCancel`, to the top overlay listening
+//! that no dialog is shown above: a binding of the root's table and the
+//! root's back listener while one is shown; a dialog above takes them).
+//! Closing is the app's (`nsh-base`'s components). A shown overlay's
+//! content goes in the Tab order where the app put it, after the view
+//! before it there ([`Core::order_overlays_for_tab`],
 //! [`crate::ViewProps::tab_after`]), not after its root view's children.
 //!
 //! A hint overlay ([`OverlayConfig::hint`]) is shown by the core: its
@@ -229,7 +230,8 @@ pub(super) struct Overlays {
     pub(super) watched: Vec<(Key, NodeId)>,
     /// The root views overlays watching presses are shown in.
     pub(super) hosts: Vec<(Key, NodeId)>,
-    /// A shown overlay listens to `onCancel`: Escape is bound and the back
+    /// A shown overlay listens to `onCancel` and no dialog is shown above
+    /// its root view ([`Core::under_dialog`]): Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
     /// The keyboard focus is inside the top overlay listening to
@@ -254,6 +256,14 @@ pub(super) struct Overlays {
     /// How many overlays are shown (their host is some). Hidden hints,
     /// numerous in a document, are not walked to be placed.
     pub(super) shown: usize,
+    /// Overlays whose parent's view was made or given up: their hosts are
+    /// worked out again, theirs alone, unless [`Self::hosts_dirty`] has
+    /// every overlay's worked out. A scroll making rows with a hint each
+    /// does not look at every hint of the document.
+    pub(super) queued: Vec<Key>,
+    /// The overlays in the view (`in_view`), in no order: what their
+    /// listeners are built from (a shown overlay is in the view).
+    pub(super) near: Vec<Key>,
 }
 
 impl<M: TextEngine> Core<M> {
@@ -430,6 +440,9 @@ impl<M: TextEngine> Core<M> {
             self.overlay_state.shown -= 1;
         }
         self.overlays.retain(|&k| k != key);
+        if let Some(i) = self.overlay_state.near.iter().position(|&k| k == key) {
+            self.overlay_state.near.swap_remove(i);
+        }
         self.dirty_overlays();
         self.layout.remove(wrapper);
     }
@@ -548,7 +561,7 @@ impl<M: TextEngine> Core<M> {
     /// this commit's overlay sync runs, the cached state is the last
     /// commit's: read the current tree instead.
     fn overlay_is_in_view(&self, key: Key) -> bool {
-        if self.overlay_state.hosts_dirty {
+        if self.overlay_state.hosts_dirty || !self.overlay_state.queued.is_empty() {
             self.overlay_in_view_live(key)
         } else {
             self.overlay(key).is_some_and(|s| s.in_view)
@@ -600,7 +613,9 @@ impl<M: TextEngine> Core<M> {
     /// views, and hides the others (and the hints the pointer has not
     /// asked for); then what they listen to. Commits that changed nothing
     /// they are built from skip both passes in O(1); one that did looks at
-    /// every overlay once, however many nodes the change touched.
+    /// every overlay once, however many nodes the change touched. Views
+    /// made or given up (a scroll's rows) look at the overlays in them
+    /// alone (`queued`), and the listeners at those in the view (`near`).
     pub(super) fn sync_overlays(&mut self) {
         if self.overlays.is_empty() {
             self.overlay_state.hosts_dirty = false;
@@ -612,6 +627,9 @@ impl<M: TextEngine> Core<M> {
             }
             self.overlay_state.listeners_dirty = false;
             return;
+        }
+        if !self.overlay_state.hosts_dirty {
+            self.sync_queued_overlays();
         }
         if !self.overlay_state.hosts_dirty && !self.overlay_state.listeners_dirty {
             return;
@@ -647,11 +665,74 @@ impl<M: TextEngine> Core<M> {
         // not a reason for another one.
         self.overlay_state.hosts_dirty = false;
         self.overlay_state.listeners_dirty = false;
+        self.overlay_state.queued.clear();
+    }
+
+    /// Works out the hosts of the overlays queued as views around them were
+    /// made or given up, and of the overlays in those whose host changed;
+    /// their listeners when one changed.
+    fn sync_queued_overlays(&mut self) {
+        if self.overlay_state.queued.is_empty() {
+            return;
+        }
+        if !self.overlay_state.tooltips.is_empty() {
+            self.adopt_hint_tooltips();
+        }
+        let mut opened = Vec::new();
+        let mut changed = false;
+        // Outer ones first: an inner one's host is in theirs. Making a
+        // shown one's view queues those in it.
+        while !self.overlay_state.queued.is_empty() {
+            let mut queued = std::mem::take(&mut self.overlay_state.queued);
+            queued.sort_unstable();
+            queued.dedup();
+            let mut order: Vec<(u32, Key)> = queued
+                .iter()
+                .filter(|&&k| self.overlay(k).is_some())
+                .map(|&k| (self.overlay_depth(k), k))
+                .collect();
+            order.sort_by_key(|&(depth, _)| depth);
+            for (_, key) in order {
+                let before = self.overlay(key).map(|s| (s.host, s.in_view));
+                self.sync_overlay_host(key, &mut opened);
+                if self.overlay(key).map(|s| (s.host, s.in_view)) != before {
+                    changed = true;
+                    self.queue_overlays_in(key, true);
+                }
+            }
+        }
+        if !opened.is_empty() {
+            self.overlays.retain(|k| !opened.contains(k));
+            self.overlays.extend(opened);
+        }
+        if changed {
+            self.overlay_state.listeners_dirty = true;
+        }
+    }
+
+    /// Queues the overlays in `key`'s subtree, not those in them (their
+    /// hosts are in these, queued as these change). Not `through_views`:
+    /// not those in the views in it either, whose own views, made, queue
+    /// them (a made view's spans have none).
+    pub(super) fn queue_overlays_in(&mut self, key: Key, through_views: bool) {
+        let mut stack = std::mem::take(&mut self.overlay_scratch);
+        stack.clear();
+        stack.extend_from_slice(&self.nodes[key as usize].children);
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            if node.is_overlay() {
+                self.overlay_state.queued.push(k);
+            } else if through_views || node.layout.is_none() {
+                stack.extend_from_slice(&node.children);
+            }
+        }
+        self.overlay_scratch = stack;
     }
 
     /// Works out overlay `key`'s host again and moves its native view when
     /// it changed.
     fn sync_overlay_host(&mut self, key: Key, opened: &mut Vec<Key>) {
+        self.scrolling();
         if self.overlay(key).is_none() {
             return;
         }
@@ -715,8 +796,16 @@ impl<M: TextEngine> Core<M> {
                 opened.push(key);
             }
         }
-        if let Some(state) = self.overlay_mut(key) {
+        if let Some(state) = self.overlay_mut(key)
+            && state.in_view != in_view
+        {
             state.in_view = in_view;
+            let near = &mut self.overlay_state.near;
+            if in_view {
+                near.push(key);
+            } else if let Some(i) = near.iter().position(|&k| k == key) {
+                near.swap_remove(i);
+            }
         }
     }
 
@@ -802,19 +891,20 @@ impl<M: TextEngine> Core<M> {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
         let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
-        let watching = self.overlays.iter().any(|&k| {
+        let dialogs = self.shown_dialogs();
+        let watching = self.overlay_state.near.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
                 && self.nodes[k as usize]
                     .events
                     .contains(EventKind::PressOutside)
         });
-        for &key in &self.overlays {
+        for &key in &self.overlay_state.near {
             let Some(state) = self.overlay(key) else {
                 continue;
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |= node.events.contains(EventKind::Cancel);
+            cancel |= node.events.contains(EventKind::Cancel) && !self.under_dialog(&dialogs, host);
             if !watching {
                 continue;
             }
@@ -852,7 +942,7 @@ impl<M: TextEngine> Core<M> {
             .idiom
             .desktop_on(self.components.environment.os)
         {
-            for &key in &self.overlays {
+            for &key in &self.overlay_state.near {
                 let in_view = self
                     .overlay(key)
                     .is_some_and(|state| state.in_view && state.config.hint.is_some());
@@ -1187,6 +1277,29 @@ impl<M: TextEngine> Core<M> {
         self.hide_hint(key, false, HintReason::Pointer);
     }
 
+    /// A press went down or a context menu was asked for: every hint the
+    /// pointer shows or waits for hides, as the systems' tooltips do on a
+    /// click. It shows again only once the pointer comes to an anchor anew.
+    /// A hint the keyboard focus shows stays.
+    pub(super) fn overlay_pressed(&mut self) {
+        let hints: Vec<Key> = self
+            .overlays
+            .iter()
+            .copied()
+            .filter(|&k| {
+                self.overlay(k)
+                    .is_some_and(|s| s.config.hint.is_some() && (s.hinted || s.waiting.is_some()))
+            })
+            .collect();
+        if hints.is_empty() {
+            return;
+        }
+        self.overlay_state.grace_from = None;
+        for key in hints {
+            self.unhint(key);
+        }
+    }
+
     /// Scroll view or list `scroll` moved its content: a hint on a link of
     /// a text in it, placed where the pointer came over the link (a point
     /// of the root view, which does not move with the link), would show
@@ -1195,8 +1308,11 @@ impl<M: TextEngine> Core<M> {
     /// A hint the keyboard focus shows stays, placed against the link's
     /// text block, which the scroll moves.
     pub(super) fn overlay_scrolled(&mut self, scroll: Key) {
+        // A hint the pointer is on is in the view (`sync_overlay_host`
+        // ended those that went out of it).
         let hints: Vec<Key> = self
-            .overlays
+            .overlay_state
+            .near
             .iter()
             .copied()
             .filter(|&k| {
@@ -1537,11 +1653,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(top) = top else {
+        let Some(top) = self.top_cancel_overlay() else {
             return false;
         };
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
@@ -1572,14 +1684,53 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The top shown overlay listening to `onCancel` that no dialog is
+    /// shown above ([`Self::under_dialog`]).
+    fn top_cancel_overlay(&self) -> Option<Key> {
+        let dialogs = self.shown_dialogs();
+        self.overlays.iter().rev().copied().find(|&k| {
+            self.nodes[k as usize].events.contains(EventKind::Cancel)
+                && self
+                    .overlay(k)
+                    .and_then(|s| s.host)
+                    .is_some_and(|host| !self.under_dialog(&dialogs, host))
+        })
+    }
+
+    /// The dialogs shown: made, displayed modals that are not windows of
+    /// the app's own.
+    fn shown_dialogs(&self) -> Vec<Key> {
+        self.roots
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let node = &self.nodes[k as usize];
+                node.kind == Kind::Modal
+                    && node.created
+                    && !self.window_ids.values().any(|(root, _)| *root == node.id)
+                    && self.displayed_in_tree(k)
+            })
+            .collect()
+    }
+
+    /// Whether one of `dialogs` is shown above root view `host`: opened
+    /// inside it, so it takes Escape and back itself (`onRequestClose`)
+    /// before the overlays `host` shows, as a modal `<dialog>` does on the
+    /// Web above an open popover. A modal around `host` (the window it is
+    /// in) is under it, not above.
+    fn under_dialog(&self, dialogs: &[Key], host: NodeId) -> bool {
+        let Ok(host) = self.key(host) else {
+            return false;
+        };
+        dialogs
+            .iter()
+            .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
+    }
+
     /// Escape or back: `onCancel` of the top overlay listening to it;
     /// whether one took it.
     pub(super) fn overlay_cancel(&mut self) -> bool {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(key) = top else {
+        let Some(key) = self.top_cancel_overlay() else {
             return false;
         };
         let id = self.nodes[key as usize].id;
@@ -2527,8 +2678,12 @@ impl<M: TextEngine> Core<M> {
     /// move the focus with their own keys, and Tab leaves them for the
     /// control after their trigger).
     pub(super) fn order_overlays_for_tab(&mut self) {
-        for i in 0..self.overlays.len() {
-            let key = self.overlays[i];
+        // A shown one is in the view: not every hint of a document.
+        let mut shown = std::mem::take(&mut self.overlay_scratch);
+        shown.clear();
+        shown.extend_from_slice(&self.overlay_state.near);
+        shown.sort_unstable();
+        for &key in &shown {
             if self.overlay(key).is_none_or(|s| s.host.is_none())
                 || !self.nodes[key as usize].created
             {
@@ -2550,6 +2705,7 @@ impl<M: TextEngine> Core<M> {
                 props: node.mounted_props(),
             });
         }
+        self.overlay_scratch = shown;
     }
 
     /// Whether `key` or a view of its own `depth` levels below it (not of

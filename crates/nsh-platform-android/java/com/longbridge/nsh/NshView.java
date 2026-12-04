@@ -148,6 +148,8 @@ public class NshView extends FrameLayout {
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus) cancelUnfocusedReport();
+        AppFocus.FOCUS.set(this, hasWindowFocus);
         if (!hasWindowFocus) {
             // The releases of the keys held may never come.
             keys.focusLost();
@@ -742,6 +744,7 @@ public class NshView extends FrameLayout {
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
+        mounter.closeModals();
         mounter.destroyComponents();
         mounter.cancelAnimations();
         endShaders();
@@ -844,10 +847,18 @@ public class NshView extends FrameLayout {
      */
     private float modalKeyboard;
     /**
-     * Whether the app is in use (`lifecycle()`): its activity's state, 0 resumed (active), 1 paused or started
-     * again (inactive: visible without the focus), 2 stopped (background). Active until the activity says otherwise.
+     * Whether the app is in use (`lifecycle()`): 0 active, 1 inactive (visible without the focus), 2 background. Its
+     * activity's state ({@link #activityLifecycle}), inactive too while none of the app's windows has the focus
+     * ({@link WindowFocus}): the notification shade or a system dialog over a resumed activity.
      */
     private int lifecycle;
+    /**
+     * The activity's state: 0 resumed, 1 paused or started again, 2 stopped. Resumed until the activity says
+     * otherwise.
+     */
+    private int activityLifecycle;
+    /** The app's windows gained or lost the focus. */
+    private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
     /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
@@ -1048,8 +1059,52 @@ public class NshView extends FrameLayout {
 
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
-        if (activity != activity(getContext()) || state == lifecycle) return;
-        lifecycle = state;
+        if (activity != activity(getContext())) return;
+        activityLifecycle = state;
+        updateLifecycle();
+    }
+
+    /** How long after its first draw a window that opens takes the focus, at most (ms). */
+    private static final long FIRST_FOCUS_MS = 1000;
+
+    /**
+     * Attached to a window without the focus: a window that opens takes it as it first draws, so the view says it
+     * has none only if it still has none a while after that (the notification shade was open as an embedding app
+     * attached it).
+     */
+    private void reportUnfocusedAfterDraw() {
+        cancelUnfocusedReport();
+        firstDraw = () -> {
+            cancelUnfocusedReport();
+            postDelayed(unfocused, FIRST_FOCUS_MS);
+            return true;
+        };
+        getViewTreeObserver().addOnPreDrawListener(firstDraw);
+    }
+
+    /** Waits for the first draw ({@link #reportUnfocusedAfterDraw}). */
+    private android.view.ViewTreeObserver.OnPreDrawListener firstDraw;
+
+    /** The window still has no focus a while after its first draw. */
+    private final Runnable unfocused = () -> {
+        if (isAttachedToWindow() && !hasWindowFocus()) AppFocus.FOCUS.set(this, false);
+    };
+
+    /** Forgets {@link #reportUnfocusedAfterDraw}: the focus came, or the view leaves its window. */
+    private void cancelUnfocusedReport() {
+        if (firstDraw != null) {
+            android.view.ViewTreeObserver observer = getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(firstDraw);
+            firstDraw = null;
+        }
+        removeCallbacks(unfocused);
+    }
+
+    /** `lifecycle()` from the activity's state and the app's windows' focus. */
+    private void updateLifecycle() {
+        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
+        if (next == lifecycle) return;
+        lifecycle = next;
         publishEnvironment(getRootWindowInsets());
     }
 
@@ -1245,6 +1300,13 @@ public class NshView extends FrameLayout {
             Integer state = lifecycles.state(activity);
             if (state != null) activityState(activity, state);
         }
+        AppFocus.FOCUS.listen(appFocusChanged);
+        if (hasWindowFocus()) {
+            AppFocus.FOCUS.set(this, true);
+        } else {
+            reportUnfocusedAfterDraw();
+        }
+        updateLifecycle();
         // The route's changes, while attached (`network()`); the insets
         // applied next report the route as it is now.
         network.views.add(this);
@@ -1264,6 +1326,8 @@ public class NshView extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
+        // While the window's observer is still the view's.
+        cancelUnfocusedReport();
         super.onDetachedFromWindow();
         keys.focusLost();
         backKeyDown = false;
@@ -1272,6 +1336,8 @@ public class NshView extends FrameLayout {
         releaseBackCallback();
         accessibility().removeTouchExplorationStateChangeListener(screenReader);
         if (Lifecycles.registered != null) Lifecycles.registered.views.remove(this);
+        AppFocus.FOCUS.unlisten(appFocusChanged);
+        AppFocus.FOCUS.set(this, false);
         network.views.remove(this);
         getContext().unregisterReceiver(timeChanged);
     }

@@ -1112,7 +1112,7 @@ pub fn Command(props: CommandProps, cx: Scope<CommandEvent>) -> impl IntoElement
         render_item: props.render_item,
         render_group: props.render_group,
     };
-    let rows = virtual_list(
+    let rows = list(
         move || shown.with(|s| s.rows.len()),
         move |at| row(palette, parts, at),
     )

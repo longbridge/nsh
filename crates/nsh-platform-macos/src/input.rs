@@ -173,6 +173,10 @@ pub(crate) struct Input {
     /// Views that are hovered now (innermost first). Those listening hear
     /// `onMouseMove`: a move needs no hit test past the hover's.
     hovered: RefCell<Vec<NshView>>,
+    /// The innermost view the pointer hit when [`Self::hovered`] was set.
+    /// Kept separately so scroll steps can verify the actual hit target (for
+    /// example, a non-hoverable child inside a `BoxNone` hover wrapper).
+    hover_target: RefCell<Option<NshView>>,
     /// The link of a text the mouse is over, with its text view
     /// ([`hover_link`]).
     link_hovered: RefCell<Option<(NshView, nsh_core::TextLink)>>,
@@ -334,6 +338,7 @@ pub(crate) fn reset(surface: &Surface) {
     input.pinch_listener.borrow_mut().clear();
     input.hover_tracked.borrow_mut().clear();
     input.hovered.borrow_mut().clear();
+    input.hover_target.borrow_mut().take();
     input.link_hovered.borrow_mut().take();
     input.last.set(None);
     input.cursor.set(None);
@@ -398,6 +403,9 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         for v in &left {
             set_state(surface, v, HOVERED, false);
         }
+    }
+    if input.hover_target.borrow().as_ref().is_some_and(inside) {
+        input.hover_target.borrow_mut().take();
     }
     if input
         .link_hovered
@@ -947,24 +955,86 @@ pub(crate) fn cursor_update(surface: &Surface, root: &NshView, event: Option<&NS
 /// burst re-arms the deadline so the pick lands once, when it settles.
 const REPICK_MS: f64 = 120.0;
 
-/// What is under the mouse may have moved (`scrolled`: a scroll step, else
-/// a batch): hovered views and the cursor follow it, as AppKit's tracking
-/// areas do, though the mouse did not move. Once per main-queue turn,
-/// however many scroll views moved or batches came — and during a scroll
-/// burst it defers to `repick_at`, one trailing pick rather than a hit
-/// test per step. Non-scroll batches also update the cursor immediately so
-/// nested hover updates never wait a frame.
-pub(crate) fn content_moved(surface: &Surface, scrolled: bool) {
+/// A scroll step clears hover inside the moving content at once, so a
+/// tooltip does not follow its old trigger. A scroll burst still gets one
+/// trailing hit test to pick what ended up under the mouse. Non-scroll
+/// batches also update the cursor immediately so nested hover updates never
+/// wait a frame.
+pub(crate) fn content_moved(surface: &Surface, scrolled: Option<&NshView>) {
     let input = &surface.input;
-    if input.last.get().is_none() {
+    let Some((position, root)) = pointer_root(surface) else {
         input.cursor_dirty.set(false);
         return;
+    };
+    let (x, y) = (position.x, position.y);
+    if let Some(scroll) = scrolled
+        && scroll.is_within(root.ns())
+    {
+        let mut traced: Option<(NshView, Option<(f32, f32)>)> = None;
+        let kept = {
+            let hovered = input.hovered.borrow();
+            let in_scroll = |v: &NshView| v != scroll && v.is_within(scroll.ns());
+            if hovered.first().is_some_and(in_scroll) {
+                let target = input.hover_target.borrow().clone();
+                let leaf = target
+                    .as_ref()
+                    .filter(|t| t.is_within(hovered[0].ns()))
+                    .unwrap_or(&hovered[0]);
+                let has_target = target.as_ref().is_some_and(|t| std::ptr::eq(leaf, t));
+                let (views, in_bounds, direct) = trace_hit(leaf, x, y);
+                traced = Some((leaf.clone(), direct));
+                let moved = if has_target && direct.is_some() {
+                    0
+                } else {
+                    let mut idx = 0;
+                    hovered
+                        .iter()
+                        .take_while(|view| {
+                            if !in_scroll(view) {
+                                return false;
+                            }
+                            while idx < views.len() && &views[idx] != *view {
+                                idx += 1;
+                            }
+                            !in_bounds.get(idx).copied().unwrap_or(false)
+                        })
+                        .count()
+                };
+                (moved > 0).then(|| hovered[moved..].to_vec())
+            } else {
+                None
+            }
+        };
+        if let Some(kept) = kept {
+            input.hover_target.borrow_mut().take();
+            set_hovered(surface, kept, x, y, Mouse::now());
+        }
+        let leaves_link = input
+            .link_hovered
+            .borrow()
+            .as_ref()
+            .is_some_and(|(view, link)| {
+                if view == scroll || !view.is_within(scroll.ns()) {
+                    return false;
+                }
+                let direct = match &traced {
+                    Some((leaf, direct)) if leaf == view => *direct,
+                    _ => trace_hit(view, x, y).2,
+                };
+                !direct.is_some_and(|(lx, ly)| {
+                    crate::text::link_at(&view.state(), lx, ly)
+                        .is_some_and(|hit| hit.node == link.node)
+                })
+            });
+        if leaves_link {
+            hover_link(surface, None, x, y);
+        }
     }
     let t = crate::scroll::now();
     let armed = input.repick.replace(true);
-    let at = repick_deadline(armed, input.repick_at.get(), t, scrolled);
+    let at = repick_deadline(armed, input.repick_at.get(), t, scrolled.is_some());
     input.repick_at.set(at);
-    if !scrolled && input.cursor_dirty.replace(false) && (!armed || at <= t) {
+    if scrolled.is_none() && input.cursor_dirty.replace(false) && (!armed || at <= t) {
         refresh_cursor(surface);
     }
     if armed {
@@ -1804,6 +1874,11 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
 fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
     if crate::popup::any_open() {
         for overlay in crate::popup::overlays_of(root).iter().rev() {
+            // A pad raised directly above the overlay, in its panel
+            // (`NshView::set_raised`), is over it.
+            if let Some(hit) = raised_above(root, overlay, (x, y)) {
+                return Some(hit);
+            }
             if let Some(hit) = into_child(overlay, (x, y)).and_then(|cp| pick_in(overlay, cp)) {
                 return Some(hit);
             }
@@ -1812,28 +1887,52 @@ fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
     pick_in(root, (x, y))
 }
 
+/// A native of `root` raised directly above `overlay` at `p` (root
+/// coordinates), as its picking finds it.
+fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit> {
+    let sub = root
+        .state()
+        .natives
+        .iter()
+        .rev()
+        .find(|n| {
+            n.above
+                .as_deref()
+                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                && native_contains(n, p)
+        })
+        .map(|n| n.view.clone())?;
+    Some(Hit {
+        view: crate::text_input::pad_owner(&sub).unwrap_or_else(|| root.clone()),
+        native: Some(sub),
+    })
+}
+
+/// Evaluates `view`'s hit area and pointer-events policy at local point `p`.
+fn view_hit(view: &NshView, p: (f32, f32)) -> (PointerEvents, bool, bool) {
+    let s = view.state();
+    let at = point(Points(p.0), Points(p.1));
+    let HitArea {
+        in_slop, children, ..
+    } = input::hit_area(
+        at,
+        s.frame.size,
+        s.props.hit_slop,
+        s.overflow,
+        s.clips(),
+        laid_out(s.kind, s.id),
+    )
+    .clipped(s.style.clip_path(), at, s.frame.size);
+    (s.props.pointer_events, in_slop, children)
+}
+
 fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {
     // Hidden (screens under the top one, `hidden`), animating out, or
     // `pointerEvents: none`: neither it nor its subtree.
     if !view.can_target() {
         return None;
     }
-    let (pe, in_slop, children) = {
-        let s = view.state();
-        let at = point(Points(p.0), Points(p.1));
-        let HitArea {
-            in_slop, children, ..
-        } = input::hit_area(
-            at,
-            s.frame.size,
-            s.props.hit_slop,
-            s.overflow,
-            s.clips(),
-            laid_out(s.kind, s.id),
-        )
-        .clipped(s.style.clip_path(), at, s.frame.size);
-        (s.props.pointer_events, in_slop, children)
-    };
+    let (pe, in_slop, children) = view_hit(view, p);
     let own = || {
         (pe != PointerEvents::BoxNone && in_slop).then(|| Hit {
             view: view.clone(),
@@ -1952,14 +2051,61 @@ fn into_container(view: &NshView, p: (f32, f32)) -> (f32, f32) {
 }
 
 /// A point in the coordinates of `child`'s parent's container in
-/// `child`'s: its frame's origin and its transform, inverted.
+/// `child`'s: its live layer origin (including any uncommitted sticky shift)
+/// and its transform, inverted.
 fn into_child(child: &NshView, p: (f32, f32)) -> Option<(f32, f32)> {
-    let origin = child.ns().frame().origin;
+    let origin = child.layer_origin();
     let d = (p.0 - origin.x as f32, p.1 - origin.y as f32);
     match child.state().transform() {
         Some(m) => unproject(&m, d),
         None => Some(d),
     }
+}
+
+/// Walks `chain(leaf)` once from root to `leaf` under live scroll offsets,
+/// sticky layer shifts, transforms, and clipping. Returns the chain (innermost
+/// first), whether `(x, y)` still reaches each view or its unclipped subtree
+/// (`may_hit`, including overflow bounds), and `leaf`'s local coordinates when
+/// `leaf` itself still takes a direct hit (`pe != PointerEvents::BoxNone`).
+fn trace_hit(leaf: &NshView, x: f32, y: f32) -> (Vec<NshView>, Vec<bool>, Option<(f32, f32)>) {
+    let views = chain(leaf);
+    let mut may_hit = vec![false; views.len()];
+    let mut p = (x, y);
+    for (i, node) in views.iter().enumerate().rev() {
+        if !node.can_target() {
+            return (views, may_hit, None);
+        }
+        let (pe, in_slop, children) = view_hit(node, p);
+        may_hit[i] = match pe {
+            PointerEvents::Auto => in_slop || children,
+            PointerEvents::BoxNone => children,
+            PointerEvents::BoxOnly => in_slop,
+            PointerEvents::None => false,
+        };
+        if i == 0 {
+            let direct = (pe != PointerEvents::BoxNone && in_slop).then_some(p);
+            return (views, may_hit, direct);
+        }
+        if !children || pe == PointerEvents::BoxOnly {
+            return (views, may_hit, None);
+        }
+        let child = &views[i - 1];
+        let in_container = node.container_view().is_some_and(|c| {
+            // SAFETY: `child` is a mounted `NshView` on the main thread;
+            // reading its superview only checks container membership.
+            child.is_leaf_layer() || unsafe { child.ns().superview() }.as_deref() == Some(&*c)
+        });
+        let cp = if in_container {
+            into_container(node, p)
+        } else {
+            p
+        };
+        let Some(next) = into_child(child, cp) else {
+            return (views, may_hit, None);
+        };
+        p = next;
+    }
+    (views, may_hit, None)
 }
 
 /// The point of a view's plane (z = 0) that row-vector transform `m`
@@ -2689,7 +2835,7 @@ fn finish(surface: &Rc<Surface>, mut p: Pointer, cancelled: bool) {
 /// The button pressed on selecting `view` (an area's or a text's) went
 /// up. True if it ended a selecting drag.
 fn selection_up(surface: &Surface, view: &NshView) -> bool {
-    if crate::selectable_view::is_area(view) {
+    if crate::selectable_view::is_area(view) || surface.selection.area.is(view) {
         crate::selectable_view::up(surface)
     } else {
         crate::text::selection_up(view)
@@ -3372,10 +3518,14 @@ fn hover(surface: &Surface, root: &NshView, x: f32, y: f32, mouse: Mouse) {
     if input.hover_tracked.borrow().is_empty() && input.hovered.borrow().is_empty() {
         return;
     }
-    let views = match pick(root, x, y) {
-        Some(hit) => chain(&hit.view).into_iter().filter(hoverable).collect(),
-        None => Vec::new(),
+    let (target, views) = match pick(root, x, y) {
+        Some(hit) => {
+            let views = chain(&hit.view).into_iter().filter(hoverable).collect();
+            (Some(hit.view), views)
+        }
+        None => (None, Vec::new()),
     };
+    *input.hover_target.borrow_mut() = target;
     set_hovered(surface, views, x, y, mouse);
 }
 
@@ -3396,6 +3546,9 @@ fn reveal_indicators(surface: &Rc<Surface>, x: f32, y: f32) {
 /// those it came over from the outside in, as with the DOM's `mouseleave`
 /// / `mouseenter`.
 fn set_hovered(surface: &Surface, views: Vec<NshView>, x: f32, y: f32, mouse: Mouse) {
+    if views.is_empty() {
+        surface.input.hover_target.borrow_mut().take();
+    }
     let old = std::mem::replace(&mut *surface.input.hovered.borrow_mut(), views.clone());
     let (left, entered) = input::hover_changes(&old, &views);
     for v in left {

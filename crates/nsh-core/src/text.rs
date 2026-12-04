@@ -403,6 +403,8 @@ pub struct AttributedText {
     /// The block is laid out right to left: `auto` alignment is the right
     /// side.
     pub rtl: bool,
+    /// Active BCP 47 locale for platform glyph selection (such as CJK Han unification variants).
+    pub locale: Option<crate::platform::Locale>,
     /// A long press copies the text (`userSelect: "text"` or `select-text`;
     /// drawing only): `Some(false)` when set off, `None` when not set, which
     /// is not selectable except where text is by default (desktop
@@ -1174,6 +1176,7 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
@@ -1191,6 +1194,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -1267,6 +1271,7 @@ impl AttributedText {
             links,
             writing_direction,
             rtl,
+            locale,
             selectable,
             selection_color,
             attachments,
@@ -1286,6 +1291,7 @@ impl AttributedText {
             && links == &other.links
             && writing_direction == &other.writing_direction
             && rtl == &other.rtl
+            && locale == &other.locale
             && selectable == &other.selectable
             && selection_color == &other.selection_color
             && attachments == &other.attachments
@@ -1298,6 +1304,7 @@ impl AttributedText {
             && self.paragraph_strut_layout_eq(other)
             && self.writing_direction == other.writing_direction
             && self.rtl == other.rtl
+            && self.locale == other.locale
             && self.max_lines == other.max_lines
             && self.ellipsize == other.ellipsize
             && self.no_wrap == other.no_wrap
@@ -1326,7 +1333,13 @@ impl AttributedText {
             strut.font_variant,
         )
             .hash(&mut h);
-        (self.align as u8, self.writing_direction, self.rtl).hash(&mut h);
+        (
+            self.align as u8,
+            self.writing_direction,
+            self.rtl,
+            self.locale,
+        )
+            .hash(&mut h);
         (self.max_lines, self.ellipsize, self.no_wrap).hash(&mut h);
         for s in &self.spans {
             (s.start, s.end, s.style.font_weight).hash(&mut h);
@@ -2205,6 +2218,13 @@ pub(crate) struct MeasureCache {
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
+    /// The height of a line of each style (with the paragraph's strut) a
+    /// text far from the screen was estimated in, measured on one
+    /// character ([`MeasureCache::line`]): a few styles make most texts.
+    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// How many times the text engine measured a text, which no clearing
+    /// resets ([`crate::WorkCounts::text_measures`]).
+    pub(crate) measures: u64,
 }
 
 impl Default for MeasureCache {
@@ -2215,12 +2235,17 @@ impl Default for MeasureCache {
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
+            lines: Vec::new(),
+            measures: 0,
         }
     }
 }
 
 impl MeasureCache {
     const GENERATION: usize = 512;
+    /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
+    /// another style is estimated as before.
+    const LINES: usize = 32;
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {
@@ -2271,6 +2296,33 @@ impl MeasureCache {
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.lines.clear();
+    }
+
+    /// The height of a line of text in `style` under `strut`, as measured
+    /// and kept by [`MeasureCache::learn_line`].
+    pub(crate) fn line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Points> {
+        self.lines
+            .iter()
+            .find(|(s, t, _)| s == style && t == strut)
+            .map(|&(_, _, line)| line)
+    }
+
+    /// Keeps the height of a line of text in `style` under `strut`, up to
+    /// [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+    ) {
+        if self.lines.len() < Self::LINES {
+            self.lines.push((style, strut, line));
+        }
     }
 
     #[inline]

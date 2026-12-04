@@ -95,10 +95,15 @@ fn rect(b: Bounds<Points>) -> View {
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let desktop = is_desktop();
+    // On a touch screen the selection's handles hang their knobs past the
+    // text, above the first line and below the last: the root does not
+    // clip them (the viewport inside it clips the text), as iOS's and
+    // Android's text views let their handles out of their bounds.
     let root = part(
         view()
             .relative()
-            .overflow_hidden()
+            .when(desktop, |v| v.overflow_hidden())
             .text_color(move || theme().foreground),
         &rv,
         Part::Root,
@@ -107,33 +112,66 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // the root insets both together and the sink stays in the viewport's
     // coordinates. Both use `flex_auto` so an editor without a height is as
     // tall as its document, and past its `max-height` it scrolls.
-    root.child(
+    let viewport = view()
+        .relative()
+        .flex_auto()
+        .overflow_hidden()
+        // On a touch screen the root does not clip: the viewport clips to
+        // its rounded corners instead.
+        .when(!desktop, |v| v.parent_corners())
+        .child(
+            scroll()
+                .element_ref(&rv.scroll)
+                .flex_auto()
+                // The editor's own taps keep its keyboard (Android's scroll
+                // views dismiss it on a tap otherwise).
+                .keyboard_taps(KeyboardTaps::Always)
+                .on_scroll(move |e: &ScrollEvent| {
+                    scroll_rv.scroll_y.set(e.offset.y);
+                    scroll_rv.scrolled.set(e.offset.y);
+                    scroll_rv.viewport.set(e.size);
+                })
+                .on_layout(move |b: &Bounds<Points>| {
+                    layout_rv.viewport.set(b.size);
+                    // The viewport moving moves the content on the page
+                    // with no layout of the content's own.
+                    layout_rv.place();
+                })
+                .child(content(rv.clone())),
+        )
+        .child(sink(rv.clone()));
+    if desktop {
+        return root.child(viewport);
+    }
+    // On a touch screen, the viewport and the handles' layer over it in a
+    // box that does not clip (its corners, the root's inside its borders
+    // and padding, pass on to the viewport). The root, which no longer
+    // clips, stays a box of its own when the app styles none of its layout:
+    // laid out through, the box would fill the editor's parent rather than
+    // the editor (an editor without a height in a `flex: 1` column).
+    root.own_box().child(
         view()
             .relative()
             .flex_auto()
-            .overflow_hidden()
-            .child(
-                scroll()
-                    .element_ref(&rv.scroll)
-                    .flex_auto()
-                    // The editor's own taps keep its keyboard (Android's scroll
-                    // views dismiss it on a tap otherwise).
-                    .keyboard_taps(KeyboardTaps::Always)
-                    .on_scroll(move |e: &ScrollEvent| {
-                        scroll_rv.scroll_y.set(e.offset.y);
-                        scroll_rv.scrolled.set(e.offset.y);
-                        scroll_rv.viewport.set(e.size);
-                    })
-                    .on_layout(move |b: &Bounds<Points>| {
-                        layout_rv.viewport.set(b.size);
-                        // The viewport moving moves the content on the page
-                        // with no layout of the content's own.
-                        layout_rv.place();
-                    })
-                    .child(content(rv.clone())),
-            )
-            .child(sink(rv)),
+            .parent_corners()
+            .child(viewport)
+            .child(handle_layer(rv)),
     )
+}
+
+/// The layer the touch selection's handles are in: over the viewport, in
+/// the root rather than in the scroll view, so neither the scroll view nor
+/// the box around it cuts the knobs hanging above the first line and below
+/// the last. The handles follow the scrolling themselves
+/// ([`super::touch::handles`]).
+fn handle_layer(rv: Rv) -> impl IntoElement {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        // The touch selection's handles take touches of their own.
+        .child(super::touch::handles(rv.clone()))
+        .child(super::touch::caret_handles(rv))
 }
 
 /// The content box: what presses and drags select in.
@@ -276,9 +314,6 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
     .child(caret(rv.clone()))
-    // The touch selection's handles take touches of their own.
-    .child(super::touch::handles(rv.clone()))
-    .child(super::touch::caret_handles(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
 }
@@ -1470,16 +1505,36 @@ fn inline_of(
         offset += len;
     }
     emit_widgets(&mut out, &mut text_at, size, true);
-    if text_at == 0 {
+    // An empty textblock, and one whose text ends in a line break (a hard
+    // break, a code block's last newline): the text engine gives the line
+    // after a trailing newline no line box with a glyph, so the caret there
+    // would be drawn on the line before or too short. A zero-width space
+    // gives it one; it maps to the content's end, before which the caret
+    // stands. Widgets at the end (a collaborator's cursor) draw no line
+    // break of their own and are looked past.
+    let last = out
+        .pieces
+        .iter()
+        .rev()
+        .find(|p| !matches!(p, Piece::Widget { .. }));
+    let ends_in_break = match last {
+        Some(Piece::Text { text, .. }) => text.ends_with('\n'),
+        Some(Piece::Leaf { node, text, .. }) => text
+            .as_deref()
+            .or(node.ty().spec().leaf_text.as_deref())
+            .is_some_and(|t| t.ends_with('\n')),
+        _ => false,
+    };
+    if text_at == 0 || ends_in_break {
         out.pieces.push(Piece::Filler);
         out.map.runs.push(Run {
-            doc: 0,
+            doc: size,
             doc_len: 0,
-            text: 0,
+            text: text_at,
             text_len: 1,
             side: -1,
         });
-        text_at = 1;
+        text_at += 1;
     }
     out.map.size = size;
     out.map.len = text_at;
@@ -2927,6 +2982,77 @@ mod tests {
         let inline = inline_of(&p, 1, &[], None, &[], |_| None);
         assert_eq!(inline.pieces, [Piece::Filler]);
         assert_eq!(inline.map.to_text(0), 1);
+    }
+
+    #[test]
+    fn a_textblock_ending_in_a_line_break_has_a_filler_after_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"}
+                ]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        // "ab", the break, then the filler: the content's end is after the
+        // filler, on the empty line, and the filler maps back to it.
+        assert_eq!(inline.map.len, 4);
+        assert_eq!(inline.map.to_text(2), 2);
+        assert_eq!(inline.map.to_text(3), 4);
+        assert_eq!(inline.map.to_doc(3), 3);
+        assert_eq!(inline.map.to_doc(4), 3);
+    }
+
+    #[test]
+    fn a_widget_after_a_trailing_line_break_keeps_the_filler() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"}
+                ]}
+            ]}))
+            .unwrap();
+        let widget = Decoration::widget(4, "cursor", 1);
+        let inline = inline_of(&doc.child(0).clone(), 1, &[widget], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        assert_eq!(inline.map.len, 5);
+    }
+
+    #[test]
+    fn a_line_break_inside_a_textblock_has_no_filler() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "c"}
+                ]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(!inline.pieces.contains(&Piece::Filler));
+        assert_eq!(inline.map.len, 4);
+        assert_eq!(inline.map.to_text(4), 4);
+    }
+
+    #[test]
+    fn a_code_block_ending_in_a_newline_has_a_filler_after_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "codeBlock", "content": [{"type": "text", "text": "a\n"}]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        assert_eq!(inline.map.to_text(2), 3);
+        assert_eq!(inline.map.to_doc(3), 2);
     }
 }
 

@@ -27,7 +27,12 @@
 //!   layout asked of it since its cache was last cleared
 //!   ([`LayoutTree::measures_as_before`]): every layout above was computed
 //!   from those answers alone, so all of them stand. A price that keeps its
-//!   width, a wrapped paragraph that keeps its lines, cost their text.
+//!   width, a wrapped paragraph that keeps its lines, cost their text. An
+//!   answer whose scrollable overflow alone changed, inside the leaf's box,
+//!   is the same to every layout above ([`answers_alike`]): a label
+//!   stretched across a column whose text grows or shrinks within it, and a
+//!   text a scroll view makes as it comes near, measured for real where it
+//!   was estimated, cost no layout either.
 //! - **holders laid out through.** A holder of the app's JSX in a Rust
 //!   component's tree (a slot's, a render's: [`LayoutTree::set_holder`])
 //!   that nothing styles and holds one node is not a box of its own: that
@@ -104,6 +109,9 @@ struct LayoutNode<C> {
     /// Its style is a view's that nothing styles ([`unstyled`]); kept for
     /// holders only.
     unstyled: bool,
+    /// A box of its own even as an unstyled holder of one node
+    /// ([`LayoutTree::set_boxed`]).
+    boxed: bool,
     /// Its layout, its style or its children changed, or a node's under it
     /// did, since the core last emitted its frame
     /// ([`LayoutTree::mark_stale`]); a stale node's ancestors are stale.
@@ -141,6 +149,7 @@ impl<C> LayoutNode<C> {
             queued: false,
             holder: false,
             unstyled: false,
+            boxed: false,
             measured: Some(Vec::new()),
         }
     }
@@ -170,10 +179,9 @@ pub(crate) struct LayoutTree<C> {
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
-    /// How many layouts were computed rather than taken from a cache: what
-    /// tests count.
-    #[cfg(test)]
-    pub(super) computed: usize,
+    /// How many layouts were computed rather than taken from a cache
+    /// ([`crate::WorkCounts::layouts`]).
+    pub(super) computed: u64,
 }
 
 /// How many recent styles [`LayoutTree::share`] looks among.
@@ -192,7 +200,6 @@ impl<C> LayoutTree<C> {
             plain: Style::DEFAULT,
             shared: Vec::with_capacity(SHARED),
             default_style: Rc::new(crate::style::unstyled_layout()),
-            #[cfg(test)]
             computed: 0,
         }
     }
@@ -377,6 +384,24 @@ impl<C> LayoutTree<C> {
         }
     }
 
+    /// Keeps `node` a box of its own (`boxed`) even while it is a holder
+    /// that nothing styles and holds one node: a component's root whose
+    /// one child is its own and fills it (`flex: 1`), which laid out in the
+    /// root's place would fill the root's parent instead
+    /// ([`crate::Prop::OwnBox`]). Returns whether that changed.
+    pub(crate) fn set_boxed(&mut self, node: NodeId, boxed: bool) -> bool {
+        let n = &mut self.nodes[key(node)];
+        if n.boxed == boxed {
+            return false;
+        }
+        n.boxed = boxed;
+        n.clear_cache();
+        if let Some(parent) = n.parent {
+            self.mark_dirty(parent);
+        }
+        true
+    }
+
     /// Whether `node` is aligned by its baseline in its parent: the item of
     /// a flex or grid container whose `align-self` (or, without one, the
     /// container's `align-items`) is `baseline`. Only then does its layout
@@ -403,7 +428,7 @@ impl<C> LayoutTree<C> {
     /// out in its place is its one child.
     fn through(&self, node: NodeId) -> bool {
         let n = &self.nodes[key(node)];
-        n.holder && n.unstyled && n.children.len() == 1
+        n.holder && n.unstyled && !n.boxed && n.children.len() == 1
     }
 
     /// What is laid out in `node`'s place: `node`, or the node the holders
@@ -671,7 +696,8 @@ impl<C> LayoutTree<C> {
         };
         let style = if plain { &self.plain } else { &n.style };
         measured.iter().all(|(input, output)| {
-            measure(*input, node, n.context.as_deref_mut(), style, aligned) == *output
+            let now = measure(*input, node, n.context.as_deref_mut(), style, aligned);
+            answers_alike(output, &now, input, style)
         })
     }
 
@@ -938,6 +964,42 @@ fn reads_parent(style: &Style) -> Size<bool> {
     }
 }
 
+/// Whether a leaf that answered `was` to `input` and now answers `now`
+/// leaves every layout computed from that answer standing: the same
+/// answer, or one whose scrollable overflow alone changed, inside its
+/// border box both times (a text's lines narrower or wider within the
+/// width it is given). A box adds its overflow to its parent's only where
+/// the overflow leaves the box (`compute_scrollable_overflow_contribution`
+/// in Taffy), and a leaf's own overflow is read only by a scroll view's
+/// extent, which no leaf has.
+fn answers_alike(
+    was: &LayoutOutput,
+    now: &LayoutOutput,
+    input: &LayoutInput,
+    style: &Style,
+) -> bool {
+    if was == now {
+        return true;
+    }
+    let mut same = now.clone();
+    same.scrollable_overflow_rect = was.scrollable_overflow_rect;
+    if same != *was {
+        return false;
+    }
+    use taffy::ResolveOrZero as _;
+    let border = style
+        .border
+        .resolve_or_zero(input.parent_size.width, |_, _| 0.0);
+    let size = now.size;
+    let inside = |o: taffy::ScrollableOverflow| {
+        o.left() + border.left >= 0.0
+            && o.top() + border.top >= 0.0
+            && o.right() + border.left <= size.width
+            && o.bottom() + border.top <= size.height
+    };
+    inside(was.scrollable_overflow_rect) && inside(now.scrollable_overflow_rect)
+}
+
 /// Whether `style` is a view's that nothing styles: React Native's
 /// defaults ([`crate::style::unstyled_layout`]), in either direction.
 fn unstyled(style: &Style) -> bool {
@@ -1030,10 +1092,7 @@ where
             }
         }
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
-            #[cfg(test)]
-            {
-                view.tree.computed += 1;
-            }
+            view.tree.computed += 1;
             if let Some(grid) = view.tree.grid {
                 return if view.tree.displays_none(node) {
                     compute_hidden_layout(view, node)

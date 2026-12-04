@@ -1108,6 +1108,42 @@ unsafe extern "C" fn node_mark(rt: *mut qjs::JSRuntime, obj: JsValue, mark: qjs:
 
 // --- The tree mirror ----------------------------------------------------------
 
+/// Where `node` is among `children`, looked for from both ends at once: a
+/// node rows are inserted before is most often near the end (what follows an
+/// `<Each>`), one moved or removed near either end. Looked for from the
+/// front alone, mounting n rows before what follows them looked at n²/2
+/// children.
+fn child_position(children: &[JsValue], node: JsValue) -> Option<usize> {
+    let (mut front, mut back) = (0, children.len());
+    while front < back {
+        looking(2);
+        if same(children[front], node) {
+            return Some(front);
+        }
+        back -= 1;
+        if same(children[back], node) {
+            return Some(back);
+        }
+        front += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Children [`child_position`] looked at, for tests of how that grows.
+    pub(crate) static CHILDREN_LOOKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn looking(n: usize) {
+    CHILDREN_LOOKED.with(|c| c.set(c.get() + n));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn looking(_: usize) {}
+
 /// The node after `child` in its parent (`None`: the last one, or not a
 /// child).
 fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
@@ -1122,7 +1158,7 @@ fn next_sibling(cx: *mut JsContext, child: JsValue) -> Option<JsValue> {
         return None;
     }
     let children = unsafe { &(*p).children };
-    let i = children.iter().position(|&v| same(v, child))?;
+    let i = child_position(children, child)?;
     children.get(i + 1).copied()
 }
 
@@ -1218,14 +1254,14 @@ fn insert_before(
         let op = d.by_id(old);
         if !op.is_null() {
             let children = unsafe { &mut (*op).children };
-            if let Some(i) = children.iter().position(|&v| same(v, child)) {
+            if let Some(i) = child_position(children, child) {
                 held = Some(children.remove(i));
             }
         }
     }
     let children = unsafe { &mut (*p).children };
     let (pos, before_id) = match before {
-        Some(b) => match children.iter().position(|&v| same(v, b)) {
+        Some(b) => match child_position(children, b) {
             Some(i) => (i, Some(unsafe { (*node_ptr(cx, b)).id })),
             None => (children.len(), None),
         },
@@ -1338,7 +1374,7 @@ fn remove_child(cx: *mut JsContext, parent: JsValue, child: JsValue) -> Result<(
         return Ok(());
     }
     let children = unsafe { &mut (*p).children };
-    let Some(i) = children.iter().position(|&v| same(v, child)) else {
+    let Some(i) = child_position(children, child) else {
         return Ok(());
     };
     let owned = children.remove(i);
@@ -3727,7 +3763,11 @@ pub(crate) unsafe extern "C" fn mount(
             // The root declares the app's windows: they live in its node,
             // which stays unopened. The old model's main window was not
             // one of an app's windows either.
-            crate::window::forget_implicit(cx, implicit);
+            if let Err(e) = crate::window::forget_implicit(cx, implicit) {
+                free_values(cx, before);
+                reactive::dispose_owner(cx, owner);
+                return e;
+            }
         } else {
             // Views and text, or nothing: the main window a released app
             // rendered in, opened around its content.

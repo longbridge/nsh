@@ -220,9 +220,24 @@ pub(crate) fn draw_layered(cx: &mut DrawCx<'_>, view: &NshView, world: Mat4) {
     cx.set_transform(world);
 }
 
+/// Window-space rectangle read behind a view of size `(w, h)` with a
+/// `backdropFilter` whose blur/outset is `outset` DIPs under `world`, shared
+/// between backdrop capture and partial-damage expansion.
+pub(crate) fn backdrop_filter_bounds(
+    world: &crate::geom::Mat4,
+    w: f32,
+    h: f32,
+    outset: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let lin = layer::linear(world);
+    let o = outset * layer::length_scale(&lin);
+    let (x, y, bw, bh) = world.bounds(0.0, 0.0, w, h)?;
+    Some((x - o, y - o, bw + 2.0 * o, bh + 2.0 * o))
+}
+
 /// Draws the view's backdrop filter: what the window drew behind it,
 /// filtered, inside its rounded bounds.
-pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
+pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, view: &crate::view::NshView, state: &ViewState) {
     #[cfg(test)]
     probe::count(state.id, |counts| counts.backdrops += 1);
     if !cx.backdrop {
@@ -238,17 +253,17 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    if cx.records && !cx.filter_readers.contains(&state.id) {
-        cx.filter_readers.push(state.id);
+    if cx.records && !cx.filter_readers.iter().any(|v| v == view) {
+        cx.filter_readers.push(view.clone());
     }
     let world = cx.transform;
     let lin = layer::linear(&world);
-    // What lies around the bounds blurs into them.
-    let o = layer::filters_outset(&e.backdrop_filters) * layer::length_scale(&lin);
-    let Some((x, y, bw, bh)) = world.bounds(0.0, 0.0, w, h) else {
+    let Some((rx, ry, rw, rh)) =
+        backdrop_filter_bounds(&world, w, h, layer::filters_outset(&e.backdrop_filters))
+    else {
         return;
     };
-    let Some((back, bx, by)) = layer::backdrop(cx, x - o, y - o, bw + 2.0 * o, bh + 2.0 * o) else {
+    let Some((back, bx, by)) = layer::backdrop(cx, rx, ry, rw, rh) else {
         return;
     };
     let image = match layer::apply_filters(cx.dc, back, &e.backdrop_filters, &lin, true) {

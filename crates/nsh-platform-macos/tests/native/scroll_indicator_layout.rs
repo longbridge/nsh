@@ -75,7 +75,7 @@ fn Scene() -> impl IntoElement {
         .flex_row()
         .bg(rgb(0xffffff))
         .child(
-            virtual_list(200, move |at| {
+            list(200, move |at| {
                 view()
                     .h(move || Length::from(px(if narrow.get() { 44.0 } else { 28.0 })))
                     .px(px(12.0))
