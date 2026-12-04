@@ -8,6 +8,7 @@ group: tools
 # 性能报告
 
 NSH 应用的实测开销。NSH 如何保持高速、如何测量你自己的应用，见[性能](./performance.md)。
+NSH 与其他 GUI 框架（Slint、Qt、Flutter、Tauri 及各 Rust GUI 框架）用同一个应用、在真实输入下的对比，见 [GUI Bench](https://huacnlee.github.io/gui-bench/)。
 
 ## 基线
 
