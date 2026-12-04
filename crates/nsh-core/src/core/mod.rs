@@ -6487,11 +6487,12 @@ impl<M: TextEngine> Core<M> {
                 crate::shader::ShaderProgress::Number(n) => (n, None),
                 crate::shader::ShaderProgress::Animated(node) => (Percentage(0.0), Some(node)),
             };
-            let mut layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
-                .with_paused(state.paused)
-                .with_role(state.role)
-                .with_overflow(state.overflow)
-                .with_progress(progress, animated);
+            let mut layer =
+                crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
+                    .with_paused(state.paused)
+                    .with_role(state.role)
+                    .with_overflow(state.overflow)
+                    .with_progress(progress, animated);
             if state.role == R::Fill {
                 layer.source_revision = match &state.layer {
                     Some(old) if old.shader == layer.shader => old.source_revision,
