@@ -2175,10 +2175,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2207,7 +2209,6 @@
 			reactive.renderEffect(() => {
 				trigger();
 				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();

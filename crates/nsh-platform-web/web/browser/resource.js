@@ -12,11 +12,13 @@ export function createResource(invoke, reactive, live, wake) {
     const read = () => value();
     finalizers.register(read, id);
     let refetching = false;
+    let controller;
     const settle = (run, ok, result) => {
       void read; // Pending loads retain their resource through settlement.
       if (!live()) return;
       const next = invoke(ok ? 804 : 805, [id, run]);
       if (next === undefined) return;
+      controller = undefined; // A load that ended is not aborted later.
       reactive.batch(() => { if (ok) value.set(result); error.set(ok ? undefined : result); state.set(next); });
       wake();
     };
@@ -30,7 +32,6 @@ export function createResource(invoke, reactive, live, wake) {
       void read;
       trigger();
       const key = sourced ? (typeof source === "function" ? source() : source) : undefined;
-      let controller;
       reactive.cleanup(() => { invoke(803, [id]); controller?.abort(); });
       reactive.untracked(() => {
         const refreshing = refetching; refetching = false;
