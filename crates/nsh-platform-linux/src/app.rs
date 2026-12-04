@@ -626,7 +626,10 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             }
         });
     });
-    app.connect_shutdown(|_| crate::session::end());
+    app.connect_shutdown(|_| {
+        release_renderer();
+        crate::session::end();
+    });
     if links {
         let mut mime_types: Vec<String> = Vec::new();
         for mime in options.file_types.iter().flat_map(|t| &t.mime_types) {
@@ -804,6 +807,12 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
             #[cfg(not(feature = "dev"))]
             Err(_) => {}
         }
+        // The engine builds the first frame on its thread now: the GPU
+        // renderer starts meanwhile, rather than when the first window
+        // shows (the host's, or the app's own).
+        if !held {
+            prepare_renderer();
+        }
         install_shortcuts(app, &window, &view.surface);
         *shown.borrow_mut() = Some((window.clone(), view.clone()));
         let surface = view.surface.clone();
@@ -830,6 +839,68 @@ pub fn run_app(source: AppSource, mut options: AppOptions) -> glib::ExitCode {
         }
     }
     code
+}
+
+thread_local! {
+    /// The renderer [`prepare_renderer`] realized, kept so the display's GPU
+    /// device it opened stays open for the windows.
+    static PREPARED: RefCell<Option<gtk::gsk::Renderer>> = const { RefCell::new(None) };
+}
+
+/// Realizes, for the display, the renderer GTK will draw the windows with,
+/// while the main thread waits for the engine's first frame: opening the
+/// GPU device (Vulkan's instance and device, or EGL's display) is the
+/// costliest part of realizing a window, ~15 ms of a cold start, and GDK
+/// keeps it per display, so the first window then realizes in ~2 ms. The
+/// renderer follows GTK's choice: `GSK_RENDERER`'s, else Vulkan (GTK's
+/// default since 4.16, unless `GDK_DISABLE` turns it off), else GL; any
+/// other (`cairo`) needs nothing. A guess GTK does not take costs only the
+/// time it took.
+fn prepare_renderer() {
+    unsafe extern "C" {
+        fn gsk_vulkan_renderer_get_type() -> glib::ffi::GType;
+        fn gsk_gl_renderer_get_type() -> glib::ffi::GType;
+    }
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let vulkan_off = gtk::minor_version() < 16
+        || std::env::var("GDK_DISABLE")
+            .is_ok_and(|v| v.split([',', ' ', ':']).any(|f| f == "vulkan"));
+    let candidates: &[bool] = match std::env::var("GSK_RENDERER").as_deref() {
+        Ok("gl" | "ngl" | "opengl") => &[false],
+        Ok("vulkan") => &[true],
+        Err(_) | Ok("") if !vulkan_off => &[true, false],
+        Err(_) | Ok("") => &[false],
+        _ => &[],
+    };
+    for &vulkan in candidates {
+        // SAFETY: GSK's type functions, which register the types on their
+        // first call.
+        let ty: glib::Type = unsafe {
+            glib::translate::from_glib(if vulkan {
+                gsk_vulkan_renderer_get_type()
+            } else {
+                gsk_gl_renderer_get_type()
+            })
+        };
+        let Ok(renderer) = glib::Object::with_type(ty).downcast::<gtk::gsk::Renderer>() else {
+            continue;
+        };
+        if renderer.realize_for_display(&display).is_ok() {
+            PREPARED.with(|p| *p.borrow_mut() = Some(renderer));
+            return;
+        }
+    }
+}
+
+/// Lets go of [`prepare_renderer`]'s renderer while the display is still
+/// open, as the app shuts down.
+fn release_renderer() {
+    use gtk::prelude::*;
+    if let Some(renderer) = PREPARED.take() {
+        renderer.unrealize();
+    }
 }
 
 /// Draws with GSK's GL renderer instead of its Vulkan one (GTK's default
