@@ -1386,10 +1386,17 @@ fn text_selection<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let ends = nsh_core::selection::ITEM_FIELDS;
     let obj = rquickjs::Object::new(cx.clone())?;
+    let mut has_dragging = false;
     for (key, value) in fields {
         if !ends.iter().any(|(k, o)| key == k || key == o) {
+            if *key == "dragging" {
+                has_dragging = true;
+            }
             obj.set(*key, payload_value(cx, value)?)?;
         }
+    }
+    if !has_dragging {
+        obj.set("dragging", false)?;
     }
     let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
     for ((key, offset), name) in ends.into_iter().zip(["anchor", "focus"]) {
@@ -1998,6 +2005,32 @@ mod tests {
         assert_eq!(host.target(), Release(0, 11, 3));
         // Per VM: another host keeps its own.
         assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
+
+    /// Nodes inserted before what follows them find it at once: looked for
+    /// from the front, n rows before a last child looked at n²/2 children.
+    #[test]
+    fn rows_inserted_before_a_last_child_look_at_few_children() {
+        let looked = |rows: usize| {
+            let host = Host::new().unwrap();
+            crate::dom::CHILDREN_LOOKED.with(|c| c.set(0));
+            host.eval_source(&format!(
+                r#"import {{ append, element, insert, text }} from "nsh:rt";
+                const view = element("view");
+                append(view, text("before"));
+                const after = text("after");
+                append(view, after);
+                insert(view, Array.from({{ length: {rows} }}, (_, i) => text(String(i))), after);"#
+            ))
+            .unwrap();
+            crate::dom::CHILDREN_LOOKED.with(|c| c.get())
+        };
+        let (few, many) = (looked(400), looked(1_600));
+        // Four times the rows: about four times the looking (sixteen before).
+        assert!(
+            many <= few * 6,
+            "{few} children looked at for 400 rows, {many} for 1,600"
+        );
     }
 
     #[test]

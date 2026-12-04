@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -1025,6 +1025,36 @@ test("Tab stops are the pressables and the focusable views, pressable or not", (
   delete globalThis.document;
 });
 
+test("only a view that takes presses is a Tab stop; one that hears its press going down is none", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag), activeElement: null };
+  try {
+    const { player } = fakePlayer();
+    Object.assign(player, { views: new Map(), mouseTracked: new Set(), wheelTracked: new Set() });
+    player.seenByKeys = () => true;
+    const view = (events, props = {}) => {
+      const el = fakeElement("div", { class: "nsh-v" });
+      Object.assign(el, { _id: 6, _kind: "view", _props: props, _frame: [0, 0, 40, 20] });
+      player.views.set(6, el);
+      player.op_e([, 6, events]);
+      return { stop: el.hasAttribute("tabindex") ? el.tabIndex : null, role: el.getAttribute("role") };
+    };
+    // As `ViewProps::focus_stop` decides on the other platforms.
+    assert.deepEqual(view(["onPress"]), { stop: 0, role: "button" });
+    assert.deepEqual(view(["onPressIn"]), { stop: null, role: null }, "press down only");
+    assert.deepEqual(view(["onPressOut"]), { stop: null, role: null }, "press up only");
+    assert.deepEqual(view(["onPressIn", "onPressOut"]), { stop: null, role: null }, "press down and up");
+    // A long press makes a button for assistive technologies, but no stop
+    // Return or Space would press.
+    assert.deepEqual(view(["onLongPress"]), { stop: null, role: "button" }, "long press only");
+    assert.deepEqual(view(["onPressIn", "onPress"]), { stop: 0, role: "button" });
+    // `focusable` still makes a stop of any view.
+    assert.deepEqual(view(["onPressIn"], { focusable: true }), { stop: 0, role: null });
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("an input's view is no Tab stop, pressable or focusable: its field is its one stop", () => {
   const { player } = fakePlayer();
   player.updateAria = () => {};
@@ -1066,10 +1096,10 @@ test("an input that takes presses is no button, and keeps the role its app gives
     return el.attrs.get("role") ?? null;
   };
   const field = element({ tagName: "INPUT" });
-  const input = element({ _kind: "input", _pressable: true, _props: { label: "Search" }, _field: field });
+  const input = element({ _kind: "input", _pressable: true, _button: true, _props: { label: "Search" }, _field: field });
   assert.equal(role(input), null, "no button around its text box");
   assert.equal(field.attrs.get("aria-label"), "Search", "its name stays on its field");
-  assert.equal(role(element({ _kind: "input", _pressable: true, _props: {} })), null, "before its field");
+  assert.equal(role(element({ _kind: "input", _pressable: true, _button: true, _props: {} })), null, "before its field");
   // A role of its app's still applies.
   input._props.role = "search";
   assert.equal(role(input), "searchbox");
@@ -1078,8 +1108,8 @@ test("an input that takes presses is no button, and keeps the role its app gives
   assert.equal(role(input), null);
   assert.equal(field.attrs.get("role"), "combobox");
   // A view that takes presses is still a button.
-  assert.equal(role(element({ _kind: "view", _pressable: true, _props: {} })), "button");
-  assert.equal(role(element({ _kind: "view", _pressable: true, _props: { role: "link" } })), "link");
+  assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: {} })), "button");
+  assert.equal(role(element({ _kind: "view", _pressable: true, _button: true, _props: { role: "link" } })), "link");
 });
 
 test("a view laid out at no size, as in a display none subtree, is no Tab stop, nor is its field", () => {
@@ -2662,6 +2692,89 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
   });
 });
 
+test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
+  const { player } = fakePlayer();
+  const scroll = (behavior) => ({
+    _kind: "scroll",
+    _behavior: { minZoom: 1, maxZoom: 1, centerContent: true, ...behavior },
+    _frame: [0, 0, 600, 300],
+    _content: [200, 200],
+    _zoom: 1,
+  });
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8 })), [200, 50]);
+  assert.deepEqual(player.layerOffset(Object.assign(scroll({ maxZoom: 8 }), { _zoom: 2 })), [100, 0]);
+  assert.deepEqual(player.layerOffset(scroll({ maxZoom: 8, centerContent: false })), [0, 0]);
+  // A layer for a pull to refresh, not a zoom.
+  assert.deepEqual(player.layerOffset(scroll({ refreshIndicator: { height: 40 } })), [0, 0]);
+});
+
+test("closing a modal opened from another gives the focus back to what opened it in that one", () => {
+  const { player } = fakePlayer();
+  const children = [];
+  const root = {
+    children,
+    append: (el) => (children.includes(el) || children.push(el), el.parentNode = root),
+    // The page's controls and the modals' are all in the player's root.
+    contains: () => true,
+  };
+  Object.assign(player, {
+    root,
+    size: [320, 240],
+    scopeFocus() {},
+    syncHistorySoon() {},
+    releaseFrame() {},
+    dropLeftWith() {},
+    placeModal() {},
+  });
+  const saved = [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout];
+  const body = {};
+  globalThis.document = { activeElement: body, body };
+  globalThis.requestAnimationFrame = () => {};
+  globalThis.setTimeout = () => 0;
+  const control = (name) => ({
+    name,
+    isConnected: true,
+    focus() { document.activeElement = this; },
+    blur() { if (document.activeElement === this) document.activeElement = body; },
+  });
+  const modal = (id, ...inside) => ({
+    _id: id,
+    _kind: "modal",
+    _modal: { animation: "none" },
+    style: {},
+    setAttribute() {},
+    remove() {},
+    contains: (el) => inside.includes(el),
+  });
+  try {
+    const page = control("page");
+    const open = control("open confirm");
+    const outer = modal(6, open);
+    const inner = modal(7);
+    page.focus();
+    player.present(outer);
+    open.focus();
+    player.present(inner);
+    assert.equal(document.activeElement, body, "the focus left the outer modal");
+    player.dismiss(inner, true);
+    assert.equal(document.activeElement, open, "back on the button that opened it");
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, page);
+
+    // A modal under another that closes first leaves the focus in the top one.
+    open.focus();
+    player.present(outer);
+    const kept = control("in the top modal");
+    const top = modal(8, kept);
+    player.present(top);
+    kept.focus();
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, kept);
+  } finally {
+    [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
+});
+
 test("a picture of an unchanged size draws into its canvas again without reallocating it", () => {
   const { player } = fakePlayer();
   const sizes = [];
@@ -4092,6 +4205,20 @@ test("drawImage without a size draws the source's pixels over the file name's de
   ]);
 });
 
+test("imageDensity ignores query and fragment on remote URLs only", () => {
+  assert.equal(imageDensity("https://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png?from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png?src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png#src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png#a?b=1.2"), 2);
+  // Local paths and asset URIs may contain `?` or `#` in file names.
+  assert.equal(imageDensity("/a/b#1@2x.png"), 2);
+  assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
+});
+
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
   fakeOffscreen(t, { noContext: 100 });
   const { player, answers } = renderingPlayer();
@@ -4404,7 +4531,7 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   // In the view's own points, from its top left corner.
   assert.deepEqual(reports(), [
-    { text: "beta\nDel", start: 6, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
+    { text: "beta\nDel", start: 6, dragging: false, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
   ]);
   // The same selection where it was: nothing to report.
   player.areaSelectionChanged();
@@ -4414,10 +4541,102 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   assert.equal(reports().length, 2);
   assert.deepEqual(reports()[1].bounds, { origin: { x: 0, y: 0 }, size: { width: 150, height: 48 } });
-  // Nothing selected: no box.
+  assert.equal(reports()[1].dragging, false);
+  // Active drag via real pointerDown/areaSelects/editable/textAt/areaGap/areaOf:
+  // selectable text and area gaps start a drag, while fields, noselect, press
+  // targets' non-text padding, and non-primary pointers do not.
+  const domNode = (classes, parent = null) => {
+    const set = new Set(classes);
+    const matches = (sel) =>
+      sel.split(",").some((part) => {
+        const token = part.trim();
+        return token.startsWith(".") ? set.has(token.slice(1)) : set.has(token);
+      });
+    const node = {
+      parentElement: parent,
+      closest(sel) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (cur._matches(sel)) return cur;
+        }
+        return null;
+      },
+      contains(other) {
+        for (let cur = other; cur; cur = cur.parentElement) {
+          if (cur === this) return true;
+        }
+        return false;
+      },
+      _matches: matches,
+    };
+    return node;
+  };
+  const domArea = domNode(["nsh-area"]);
+  const domAutoText = domNode(["nsh-autoselect"], domArea);
+  const domSelectableText = domNode(["nsh-selectable"], domArea);
+  const domTextChild = { parentElement: domAutoText };
+  const domNoSelect = domNode(["nsh-noselect"], domArea);
+  const domField = domNode(["nsh-field"], domArea);
+  const domPress = domNode(["nsh-press"], domArea);
+  const domOutside = domNode(["nsh-autoselect"]);
+  const savedAreaOf = player.areaOf;
+  delete player.areaOf;
+  Object.assign(player, {
+    dropFieldPress: () => {},
+    viewOf: () => null,
+    pointers: new Map(),
+  });
+  // Targets that must NOT start an area selection drag.
+  for (const [id, target, extra] of [
+    [5, domAutoText, { isPrimary: false }],
+    [6, domField, {}],
+    [7, domNoSelect, {}],
+    [8, domPress, {}],
+    [9, domOutside, {}],
+  ]) {
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target, ...extra });
+    assert.equal(player._selectionDrag ?? null, null, `pointer ${id} should not start selection drag`);
+  }
+  // Targets inside .nsh-area that MUST start an area selection drag.
+  for (const [id, target] of [
+    [10, domAutoText],
+    [11, domSelectableText],
+    [12, domTextChild],
+    [13, domArea],
+  ]) {
+    player._selectionDrag = null;
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target });
+    assert.deepEqual(player._selectionDrag, { id, area: domArea }, `pointer ${id} should start selection drag`);
+  }
+  // A second primary pointer of another device type (e.g. touch while mouse is
+  // dragging) must not steal ownership or flip dragging to false when it lifts.
+  player._selectionDrag = null;
+  player.pointerDown({ pointerId: 20, pointerType: "mouse", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  player.pointerDown({ pointerId: 21, pointerType: "touch", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  // Bind active drag to `area` (used by areaSelectionChanged) and verify dragging lifecycle.
+  player._selectionDrag = { id: 20, area };
+  player.areaOf = savedAreaOf;
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 3);
+  assert.equal(reports()[2].dragging, true);
+  // The concurrent touch ending does not end the active mouse selection drag.
+  player.pointerUp({ pointerId: 21, pointerType: "touch", buttons: 0 }, false);
+  assert.deepEqual(player._selectionDrag, { id: 20, area });
+  assert.equal(reports().length, 3);
+  player.pointerUp({ pointerId: 20, pointerType: "mouse", buttons: 0 }, false);
+  assert.equal(player._selectionDrag, null);
+  assert.equal(reports().length, 4);
+  assert.equal(reports()[3].dragging, false);
+  // A drag in another area does not mark this area as dragging.
+  player._selectionDrag = { id: 22, area: domArea };
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 4);
+  // Nothing selected: no box and dragging stays false even while a pointer is down.
+  player._selectionDrag = { id: 23, area };
   player.selectedText = () => "";
   player.areaSelectionChanged();
-  assert.deepEqual(reports().slice(2), [{ text: "", start: 0 }]);
+  assert.deepEqual(reports().slice(4), [{ text: "", start: 0, dragging: false }]);
 });
 
 test("text with its HTML goes on the clipboard as one item of both types", async (t) => {

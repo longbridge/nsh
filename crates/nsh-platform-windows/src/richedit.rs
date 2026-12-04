@@ -51,8 +51,8 @@ use windows::{
             },
             Input::Ime::{HIMC, ImmGetContext, ImmReleaseContext},
             WindowsAndMessaging::{
-                HCURSOR, KillTimer, SetTimer, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
-                WM_TIMER,
+                HCURSOR, KillTimer, SetTimer, WM_CHAR, WM_IME_CHAR, WM_IME_ENDCOMPOSITION,
+                WM_IME_STARTCOMPOSITION, WM_PASTE, WM_TIMER, WM_UNICHAR,
             },
         },
     },
@@ -335,6 +335,10 @@ pub(crate) struct Notes {
     /// (`pending` values or `pending_gdi` font switches) without emitting
     /// spurious composition events.
     composition_ended_unseen: bool,
+    /// Native UTF-16 range inserted or replaced by non-composing edit messages
+    /// (`WM_CHAR`, `WM_UNICHAR`, `WM_IME_CHAR`, `WM_PASTE`, `EM_REPLACESEL`)
+    /// since the last `take_notes()`, computed in O(1) from pre/post `EM_EXGETSEL`.
+    pub(crate) inserted: Option<(u32, u32)>,
 }
 
 impl Notes {
@@ -376,6 +380,10 @@ struct Host {
     /// `EN_ENDCOMPOSITION`, before the deferred `NOTES_LATER` timer reaches
     /// `InputState::process`.
     en_composing: Cell<bool>,
+    /// UTF-16 start offset recorded synchronously on `EN_STARTCOMPOSITION`
+    /// and consumed on `EN_ENDCOMPOSITION` to capture the exact committed span
+    /// even when compositions coalesce or end before `take_notes()`.
+    active_comp_start: Cell<Option<u32>>,
     /// Set synchronously while an IMM32 composition message sequence
     /// (`WM_IME_STARTCOMPOSITION` .. `WM_IME_ENDCOMPOSITION`) is active.
     ime_composing: Cell<bool>,
@@ -476,6 +484,7 @@ impl Editor {
             caret: Cell::new(Caret::default()),
             notes: Cell::new(Notes::default()),
             en_composing: Cell::new(false),
+            active_comp_start: Cell::new(None),
             ime_composing: Cell::new(false),
             services: Cell::new(std::ptr::null_mut()),
             drawing: Cell::new(false),
@@ -672,12 +681,80 @@ impl Editor {
         empty
     }
 
+    /// Runs `f` with RichEdit's undo recording suspended (`tomSuspend` /
+    /// `tomResume`) so programmatic format updates do not push spurious undo
+    /// entries onto the user's undo stack.
+    pub(crate) fn without_undo(&self, f: impl FnOnce()) {
+        use windows::{
+            Win32::UI::Controls::RichEdit::{ITextDocument, tomResume, tomSuspend},
+            core::Interface,
+        };
+        let doc = self.services.cast::<ITextDocument>().ok();
+        if let Some(doc) = &doc {
+            // SAFETY: valid COM interface queried from live `self.services`.
+            let _ = unsafe { doc.Undo(tomSuspend.0) };
+        }
+        f();
+        if let Some(doc) = &doc {
+            // SAFETY: pairs with `tomSuspend` above.
+            let _ = unsafe { doc.Undo(tomResume.0) };
+        }
+    }
+
+    /// Sets `CFM_LCID` on only the UTF-16 range `start..end` via TOM without
+    /// touching selection, keyboard layout, or the user's undo stack.
+    pub(crate) fn set_range_lcid(&self, start: u32, end: u32, lcid: u32) {
+        use windows::{Win32::UI::Controls::RichEdit::ITextDocument, core::Interface};
+        if start >= end {
+            return;
+        }
+        let Ok(doc) = self.services.cast::<ITextDocument>() else {
+            return;
+        };
+        self.without_undo(|| {
+            // SAFETY: valid live COM interface queried from `self.services`.
+            if let Ok(range) = unsafe { doc.Range(start as i32, end as i32) }
+                && let Ok(font) = unsafe { range.GetFont() }
+            {
+                let _ = unsafe { font.SetLanguageID(lcid as i32) };
+            }
+        });
+    }
+
+    /// Current RichEdit selection as raw UTF-16 offsets via `EM_EXGETSEL`,
+    /// without reading the document text.
+    fn raw_selection(&self) -> (u32, u32) {
+        let mut range = CHARRANGE::default();
+        let mut result = LRESULT(0);
+        // SAFETY: valid `CHARRANGE` out-pointer for `EM_EXGETSEL`.
+        let hr = unsafe {
+            (Interface::vtable(&*self.services).base__.TxSendMessage)(
+                self.services.as_raw(),
+                EM_EXGETSEL,
+                WPARAM(0),
+                LPARAM(&mut range as *mut CHARRANGE as isize),
+                &mut result,
+            )
+        };
+        if hr == S_OK {
+            (range.cpMin.max(0) as u32, range.cpMax.max(0) as u32)
+        } else {
+            (0, 0)
+        }
+    }
+
     /// Sends the services a message: its result, and whether they handled
     /// it (else the window's default handling applies).
     pub(crate) fn send(&self, msg: u32, wparam: usize, lparam: isize) -> (LRESULT, bool) {
+        const EM_REPLACESEL: u32 = 0x00C2;
         if msg == WM_IME_STARTCOMPOSITION {
             self.host().ime_composing.set(true);
         }
+        let track_insert = matches!(
+            msg,
+            WM_CHAR | WM_UNICHAR | WM_IME_CHAR | WM_PASTE | EM_REPLACESEL
+        ) && !self.is_composing();
+        let before = track_insert.then(|| self.raw_selection());
         let mut result = LRESULT(0);
         // SAFETY: the vtable's call with an out value; S_FALSE (not
         // handled) is a success the binding would hide.
@@ -692,6 +769,19 @@ impl Editor {
         };
         if msg == WM_IME_ENDCOMPOSITION {
             self.host().ime_composing.set(false);
+        }
+        if let Some((start, _)) = before
+            && !self.is_composing()
+        {
+            let (_, end) = self.raw_selection();
+            if end > start {
+                let mut notes = self.host().notes.get();
+                notes.inserted = Some(match notes.inserted {
+                    Some((s, e)) => (s.min(start), e.max(end)),
+                    None => (start, end),
+                });
+                self.host().notes.set(notes);
+            }
         }
         (result, hr == S_OK)
     }
@@ -1730,7 +1820,9 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
                     );
                     let len = text_of(services, host.props.borrow().bits).len() as u32;
                     let at = |cp: i32| (cp.max(0) as u32).min(len);
-                    notes.composition_start = Some((at(range.cpMin), at(range.cpMax), len));
+                    let start = at(range.cpMin);
+                    host.active_comp_start.set(Some(start));
+                    notes.composition_start = Some((start, at(range.cpMax), len));
                 }
             }
         }
@@ -1738,6 +1830,32 @@ unsafe extern "system" fn tx_notify(this: This, code: u32, _: *mut c_void) -> HR
             host.en_composing.set(false);
             host.visual_dirty.set(true);
             host.text_empty.set(None);
+            if let Some(start) = host.active_comp_start.take() {
+                let services = host.services.get();
+                if !services.is_null() {
+                    let mut range = CHARRANGE::default();
+                    let mut r = LRESULT(0);
+                    // SAFETY: queries the selection at the exact end of the
+                    // composition, before any subsequent composition starts.
+                    unsafe {
+                        let services =
+                            ITextServices2::from_raw_borrowed(&services).expect("services");
+                        let _ = services.TxSendMessage(
+                            EM_EXGETSEL,
+                            WPARAM(0),
+                            LPARAM(&mut range as *mut _ as isize),
+                            &mut r,
+                        );
+                    }
+                    let end = range.cpMax.max(0) as u32;
+                    if end > start {
+                        notes.inserted = Some(match notes.inserted {
+                            Some((s, e)) => (s.min(start), e.max(end)),
+                            None => (start, end),
+                        });
+                    }
+                }
+            }
             // A composition that started since the field last looked ended
             // unseen: its commit stays in the text as a plain edit.
             if notes.composition_start.take().is_none() {

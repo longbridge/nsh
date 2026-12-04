@@ -1311,6 +1311,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 field: s.kind == ViewKind::Input,
                 selectable_text: crate::text::selectable(&s),
                 selectable_view: s.props.selectable_view,
+                press_outside: s.events.contains(EventKind::PressOutside),
             }
         })
         .collect();
@@ -1326,6 +1327,18 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 Some(nsh_core::PointerType::Mouse),
             );
             let id = v.state().id;
+            surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+        }
+        Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers.core(),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
         }
         Some(nsh_core::input::ContextMenuTarget::Field(i)) => {
@@ -3348,7 +3361,7 @@ mod tests {
     fn root() -> NshView {
         let root = NshView::new(ROOT_ID, ViewKind::View);
         root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         root
     }
 

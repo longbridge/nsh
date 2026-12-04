@@ -309,6 +309,7 @@ struct Selected {
     /// The anchor's and the focus's text nodes and offsets
     /// (`SelectionModel::ends`), which the core places in list items.
     ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 /// Reports the selected text of the area that has the selection to its
@@ -334,11 +335,14 @@ fn report(surface: &Surface) {
             Selected::default()
         } else {
             let texts = collect(&area);
+            let text = active.model.text(&texts);
+            let dragging = !text.is_empty() && active.dragging.get();
             Selected {
-                text: active.model.text(&texts),
+                text,
                 start: active.model.start_offset(&texts),
                 bounds: active.model.selected_bounds(&texts),
                 ends: active.model.ends(&texts),
+                dragging,
             }
         };
         if selected == active.reported {
@@ -355,6 +359,7 @@ fn send(surface: &Surface, (id, selected): (NodeId, Selected)) {
     let mut fields = vec![
         ("text", PayloadValue::Str(selected.text)),
         ("start", PayloadValue::Number(f64::from(selected.start))),
+        ("dragging", PayloadValue::Bool(selected.dragging)),
     ];
     if let Some(bounds) = selected.bounds {
         fields.push(("bounds", PayloadValue::Bounds(bounds)));
@@ -401,7 +406,7 @@ impl AreaSelection {
     }
 
     /// Whether `area` has the selection.
-    fn is(&self, area: &NshView) -> bool {
+    pub(crate) fn is(&self, area: &NshView) -> bool {
         self.active
             .borrow()
             .as_ref()
@@ -635,7 +640,7 @@ fn extend(surface: &Surface, area: &NshView, x: f32, y: f32) {
 /// The primary button, pressed in an area, went up. True if it ended a
 /// selecting drag.
 pub(crate) fn up(surface: &Surface) -> bool {
-    surface
+    let ended = surface
         .selection
         .area
         .active
@@ -644,7 +649,11 @@ pub(crate) fn up(surface: &Surface) -> bool {
         .is_some_and(|a| {
             a.pointer.set(None);
             a.dragging.replace(false)
-        })
+        });
+    if ended {
+        report(surface);
+    }
+    ended
 }
 
 /// The innermost scroll view around the selection's focus that can still
@@ -745,6 +754,11 @@ pub(crate) fn end_batch(surface: &Surface) {
         *slot = None;
         return;
     };
+    if !area.state().props.selectable_view {
+        drop(slot);
+        surface.selection.area.clear(surface);
+        return;
+    }
     if active.model.is_empty() && !active.dragging.get() {
         return;
     }

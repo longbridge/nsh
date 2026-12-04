@@ -2484,9 +2484,9 @@ pub struct ContextMenuProps {
 /// finger held on the trigger opens it on touch screens, as a popup where
 /// the finger is on an iPad in a regular width, as a sheet at the bottom
 /// of the screen on phones, the other tablets and an iPad in a compact
-/// width (`Menu`'s presentations). While it is open, a secondary click on
-/// the trigger opens it again where the pointer is (it reports closing,
-/// then opening); one elsewhere closes it. Shift+F10 or the Menu key on the focused
+/// width (`Menu`'s presentations). While it is open, a secondary click
+/// outside it, on the trigger or elsewhere, only closes it: it opens no
+/// other menu, the app's or the platform's. Shift+F10 or the Menu key on the focused
 /// trigger (the web, Linux) and a screen reader's "show menu" action (VoiceOver's
 /// VO-Shift-M on macOS, UI Automation's `ShowContextMenu` on Windows) open
 /// it below the trigger with the keyboard focus on its first enabled item,
@@ -3239,7 +3239,7 @@ pub fn MenuList(props: MenuListProps, cx: Scope<NoEvent>) -> impl IntoElement {
     let items = menu.as_ref().map(|m| m.items.clone());
     let sheet = menu.filter(|m| m.sheet);
     let (made, seen) = (rows.clone(), rows);
-    virtual_list(
+    nsh_core::element::list(
         move || count.get() as usize,
         move |at: Position| {
             let cell = made.next_cell.get() + 1;

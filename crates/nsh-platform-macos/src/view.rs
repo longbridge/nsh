@@ -858,7 +858,7 @@ define_class!(
                 let view = NshView(self.retain());
                 crate::input::set_state(&surface, &view, nsh_core::tailwind::state::FOCUSED, true);
                 // The stops Tab reaches report it, as inputs do.
-                if view.id() != ROOT_ID {
+                if view.id() != ROOT_ID && !crate::popup::refocusing() {
                     surface.event(view.id(), nsh_core::EventKind::Focus, nsh_core::EventPayload::None);
                     // A stop the keyboard or the app focuses scrolls into
                     // view, as a field does; one a click focuses is
@@ -1636,6 +1636,17 @@ impl ViewObj {
             }
             parent = superview(&view);
         }
+        // A view of an overlay shown in a panel of its own
+        // ([`crate::popup`]): its root view is its logical ancestor.
+        if crate::popup::any_open() {
+            let mut parent = NshView::from_ns(self).and_then(|v| v.parent_view());
+            while let Some(view) = parent {
+                if let Some(surface) = view.0.input_surface() {
+                    return Some(surface);
+                }
+                parent = view.parent_view();
+            }
+        }
         None
     }
 
@@ -1930,7 +1941,10 @@ fn holds_focus(container: &NSView, view: &NSView) -> bool {
     if superview(view).as_deref() != Some(container) {
         return false;
     }
-    let Some(responder) = view.window().and_then(|w| w.firstResponder()) else {
+    let Some(responder) = view
+        .window()
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
+    else {
         return false;
     };
     responder
@@ -2118,6 +2132,29 @@ pub(crate) fn scripted<R>(event: &NSEvent, f: impl FnOnce() -> R) -> R {
 }
 
 /// `view`'s superview.
+/// Whether `view` is `ancestor` or in its subtree, as `isDescendantOf:`,
+/// with the views of an overlay shown in a panel of its own
+/// ([`crate::popup`]) counted in its root's: AppKit sees them in the panel,
+/// while the keyboard focus, the keys and the modals treat them as part of
+/// the window they belong to. A native view inside one of ours (an input's
+/// editor) is in what that view is in.
+pub(crate) fn is_descendant(view: &NSView, ancestor: &NSView) -> bool {
+    if view.isDescendantOf(ancestor) {
+        return true;
+    }
+    if !crate::popup::any_open() {
+        return false;
+    }
+    let mut at = Some(view.retain());
+    while let Some(v) = at {
+        if let Some(ours) = NshView::from_ns(&v) {
+            return ours.is_within(ancestor);
+        }
+        at = superview(&v);
+    }
+    false
+}
+
 pub(crate) fn superview(view: &NSView) -> Option<Retained<NSView>> {
     // SAFETY: a plain getter, on the main thread (views are main-thread
     // only); AppKit keeps the superview alive while `view` is in it.
@@ -3191,7 +3228,7 @@ impl NshView {
 
     /// Where its layer is: its frame's origin, or with
     /// [`NshView::shift_layer`] the origin its shift puts it at.
-    fn layer_origin(&self) -> NSPoint {
+    pub(crate) fn layer_origin(&self) -> NSPoint {
         if self.ivars().layer_shifted.get() {
             self.placed_rect().origin
         } else {
@@ -3793,6 +3830,14 @@ impl NshView {
             && s.input_count == 0
     }
 
+    /// The window whose first responder it is when it has the keyboard
+    /// focus: its own, or for a view of an overlay shown in a panel of its
+    /// own ([`crate::popup`]) the window the panel belongs to, which keeps
+    /// the keyboard.
+    pub(crate) fn key_window(&self) -> Option<Retained<objc2_app_kit::NSWindow>> {
+        self.ns().window().map(crate::popup::key_window)
+    }
+
     /// Whether it is `ancestor` or in its subtree: `isDescendantOf:`, which
     /// for a leaf (in no view hierarchy) asks of its parent.
     pub(crate) fn is_within(&self, ancestor: &NSView) -> bool {
@@ -3800,8 +3845,25 @@ impl NshView {
             Some(parent) => {
                 std::ptr::eq::<NSView>(self.ns(), ancestor) || parent.is_within(ancestor)
             }
-            None => self.ns().isDescendantOf(ancestor),
+            None => {
+                self.ns().isDescendantOf(ancestor)
+                    || (crate::popup::any_open() && self.logically_within(ancestor))
+            }
         }
+    }
+
+    /// Whether `ancestor` is it or one of its logical parents: a view of an
+    /// overlay shown in a panel of its own ([`crate::popup`]) is not in its
+    /// root view's AppKit hierarchy.
+    fn logically_within(&self, ancestor: &NSView) -> bool {
+        let mut at = Some(self.clone());
+        while let Some(view) = at {
+            if std::ptr::eq::<NSView>(view.ns(), ancestor) {
+                return true;
+            }
+            at = view.parent_view();
+        }
+        false
     }
 
     /// Whether its layer is in its parent's with no view in the hierarchy.
@@ -3985,6 +4047,8 @@ impl NshView {
     /// at `rect` (the node's coordinates) for picking. A lifted input's pad
     /// lives here rather than among the node's subviews, so siblings stacked
     /// over the transformed subtree that holds the input stay over it.
+    /// Above an overlay shown in a panel of its own, it goes into that
+    /// panel ([`NshView::raised_container`]).
     pub(crate) fn set_raised(&self, view: &NSView, rect: Bounds<Points>, anchor: &NSView) {
         {
             let mut s = self.state_mut();
@@ -4000,9 +4064,18 @@ impl NshView {
                 }),
             }
         }
-        let container = self.container();
+        let container = self.raised_container(anchor);
         container.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, Some(anchor));
         view.setFrame(container_frame(self, rect));
+    }
+
+    /// Where a native raised directly above `anchor`, one of its children,
+    /// lives: the node's container, or for an overlay of this root view
+    /// moved into a panel of its own (`crate::popup`), the panel's host,
+    /// which has the container's coordinates. In the container, behind the
+    /// panel and in another window, the native would not show.
+    fn raised_container(&self, anchor: &NSView) -> Retained<NSView> {
+        crate::popup::host_of(self, anchor).unwrap_or_else(|| self.container())
     }
 
     /// Whether `view` is one of this view's natives raised into its
@@ -4032,8 +4105,8 @@ impl NshView {
         if raised.is_empty() {
             return;
         }
-        let container = self.container();
         for (view, anchor, rect) in raised {
+            let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
                 continue;
@@ -4088,7 +4161,7 @@ impl NshView {
     }
 
     /// Whether `view` is hosted by this view: a subview of it or of its
-    /// container (a raised native).
+    /// container, or of the panel of one of its overlays (a raised native).
     fn hosts(&self, view: &NSView) -> bool {
         let Some(superview) = superview(view) else {
             return false;
@@ -4097,6 +4170,7 @@ impl NshView {
             || self
                 .container_view()
                 .is_some_and(|c| std::ptr::eq(&*superview, &*c))
+            || crate::popup::is_host_of(self, &superview)
     }
 
     /// Whether the pointer may target it (`pointerEvents` and visibility).
@@ -4146,6 +4220,14 @@ impl NshView {
     pub(crate) fn top_shown(&self) -> bool {
         let ns = self.ns();
         ns.window().is_some() && !ns.isHiddenOrHasHiddenAncestor()
+    }
+
+    /// Whether it was ever placed. A view inserted and not placed yet sits
+    /// at its parent's origin with no size, and what it holds shows there:
+    /// its clip and decor come with its first placement.
+    pub(crate) fn placed_once(&self) -> bool {
+        let f = self.ivars().ns_frame.get();
+        f.size.width != 0.0 || f.size.height != 0.0 || f.origin.x != 0.0 || f.origin.y != 0.0
     }
 
     /// Its placed frame as a [`crate::sight::Span`], read from the cached
@@ -4237,7 +4319,9 @@ impl crate::sight::Tree for Views {
     }
 
     fn parent(&self, node: &NshView) -> Option<NshView> {
+        // An overlay in a panel of its own is the top of what shows there.
         node.parent_view()
+            .filter(|_| !crate::popup::any_open() || !crate::popup::adopted(node))
     }
 
     fn hidden(&self, node: &NshView) -> bool {

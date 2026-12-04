@@ -367,6 +367,9 @@ struct View {
     hidden: bool,
     /// It clips what it holds to its bounds (`overflow: hidden`).
     clips: bool,
+    /// The radii of its corners (top left, top right, bottom right,
+    /// bottom left).
+    corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
     clip_path: Option<nsh_core::ClipInset>,
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
@@ -390,6 +393,9 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// An overlay the platform shows beyond its root view
+    /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
+    beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
 }
@@ -520,6 +526,9 @@ pub struct LayoutNode {
     pub hidden: bool,
     /// It clips what it holds (`overflow: hidden`).
     pub clips: bool,
+    /// The radii of its corners, which a view that clips clips to: top
+    /// left, top right, bottom right, bottom left.
+    pub corners: [Points; 4],
     /// Its scrolling, for a scroll view.
     pub scroll: Option<LayoutScroll>,
     /// Its text, for a text view.
@@ -536,6 +545,7 @@ impl Default for LayoutNode {
             bounds: Bounds::default(),
             hidden: false,
             clips: false,
+            corners: [Points::ZERO; 4],
             scroll: None,
             text: None,
         }
@@ -751,6 +761,9 @@ impl Screen {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
                 view.clips = style.overflow_hidden;
+                let c = style.corner_radius;
+                view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+                    .map(|r| r.unwrap_or(style.border_radius));
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
@@ -790,6 +803,7 @@ impl Screen {
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
+                view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -1416,6 +1430,7 @@ impl Screen {
                     bounds,
                     hidden,
                     clips: view.clips,
+                    corners: view.corners,
                     scroll: view.scroll.as_ref().map(|s| LayoutScroll {
                         horizontal: s.horizontal,
                         content_size: s.content,
@@ -1919,6 +1934,25 @@ impl Screen {
         }
     }
 
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    pub(crate) fn beyond_root(&self, mut id: NodeId) -> bool {
+        loop {
+            let Some(view) = self.nodes.get(&id) else {
+                return false;
+            };
+            if view.beyond_root {
+                return true;
+            }
+            match view.parent {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// Where the window that view `id` is in lies, in the root's points: the
     /// edges an edge pan starts at. `None` before the window has a size.
     pub(crate) fn window_area(&self, id: NodeId) -> Option<Bounds<Points>> {
@@ -2334,6 +2368,18 @@ impl Screen {
             at = view.parent;
         }
         found
+    }
+
+    /// True if view `id` is an `Input` or sits inside one.
+    pub(crate) fn in_input(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.kind == Some(ViewKind::Input) {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
     }
 
     /// The texts of selectable view `area` that take part in its selection,
@@ -3162,7 +3208,23 @@ impl Screen {
 
     /// The view a right click on `id` asks for a context menu: it, or the
     /// nearest around it listening to `onContextMenu`.
+    ///
+    /// Outside the overlays watching presses shown in its root view, the
+    /// root hears it, which only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
+    /// pick it).
     pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
+            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
+            at = view.1.parent;
+        }
+        if let Some(((root, true), inner)) = chain.split_last()
+            && !inner.iter().any(|&(_, p)| p)
+        {
+            return Some(*root);
+        }
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
     }
 

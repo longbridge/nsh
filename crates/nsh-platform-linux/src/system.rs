@@ -557,6 +557,10 @@ pub(crate) fn environment_applied(surface: &Surface) {
 /// Attaches [`UNCOMPOSITED_CSS`] only while `display` lacks a compositor, and
 /// removes it if compositing starts later.
 fn sync_composited(display: &gdk::Display) {
+    // Overlays show beyond their windows only with a compositor.
+    for surface in Surface::all() {
+        crate::popup::sync(&surface);
+    }
     let want = !display.is_composited();
     let toggle = SYSTEM.with(|s| {
         let mut s = s.borrow_mut();

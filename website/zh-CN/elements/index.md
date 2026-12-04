@@ -76,7 +76,7 @@ TSX 从 `nsh` 导入，Rust 从 `nsh_core::prelude` 导入。
 | `<Text>` | `text(content)` | CoreText 视图 / StaticLayout 视图 | [Text](./text.md) |
 | `<Image>` | `image(src)` | 带图片图层的视图 / 图片视图 | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
-| `<List>` | `virtual_list(count, \|at\| row)` | 复用单元格的 UIScrollView / ScrollView | [List](./list.md) |
+| `<List>` | `list(count, \|at\| row)` | 复用单元格的 UIScrollView / ScrollView | [List](./list.md) |
 | `<Canvas>` | `canvas(painter)` | 回放 2D 绘制的视图 | [Canvas](./canvas.md) |
 | `<Shader>` | `shader(program)` | 由 WGSL 程序在 GPU 上绘制其区域的视图，绘制在子元素之下 | [Shader](./shader.md) |
 | `<WebView>` | `web_view(url)`、`web_view_html(html, base)` | WKWebView / android.webkit.WebView | [WebView](./web-view.md) |

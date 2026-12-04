@@ -175,6 +175,8 @@ nsh check [ENTRY] [--tsc <TSC>] [-- <TSC ARGS>...]
 | `--tsc <TSC>` | 改为运行这个 `tsc`（也可用 `NSH_TSC`），例如 `node_modules` 里的，或者给没有网络的机器准备的副本。 |
 | `-- <TSC ARGS>` | 原样传给 `tsc`，例如 `nsh check -- --pretty false`。 |
 
+编译器下载停滞时，命令会报告超时和下载 URL。
+
 ## nsh build
 
 ```sh
@@ -262,6 +264,8 @@ nsh package my-app --target miniprogram --out dist
 nsh upgrade [stable|nightly]
 ```
 
+发布服务器或代理停止响应时，命令会报告超时。
+
 ## nsh add
 
 为当前目录（或向上最近的有 `nsh.json` 的目录）的应用添加 [nshm](./nshm.md)（NSH 模块）：来自 crates.io、Git 或本地目录的 Rust crate，或 Git 仓库里的 TSX，应用导入它导出的组件、模块和类（`import { Gauge } from "acme-gauge"`，Rust 中则是 `acme_gauge::gauge()`）。
@@ -311,6 +315,8 @@ nsh component list
 nsh component add <NAME>...
 nsh component remove <NAME>...
 ```
+
+组件下载停滞时，命令会报告超时和下载 URL。
 
 ## 签名命令
 

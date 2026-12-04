@@ -340,6 +340,12 @@ final class Mounter {
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
     /**
+     * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
+     * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
+     * `onLoad`'s natural size, as on the other platforms.
+     */
+    private final java.util.ArrayList<ImageBox> unsizedImages = new java.util.ArrayList<>();
+    /**
      * The inputs whose value from JS the batch being applied dropped as stale:
      * a selection JS set with it in the batch is stale too (its offsets are for
      * the text JS had, not for what the user typed since).
@@ -815,6 +821,7 @@ final class Mounter {
         }
         created.clear();
         staleValues.clear();
+        if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
         // Commands run before the navigation: a page's `focus()` in the
         // batch that pushes it finds the page placed only now, so it is
@@ -1308,6 +1315,11 @@ final class Mounter {
         return Decor.of(v);
     }
 
+    /** The background color of {@code v}'s decor changed: a native component box tells its component. */
+    private static void filled(View v) {
+        if (v instanceof ComponentBox) ((ComponentBox) v).filled();
+    }
+
     private void style(ByteBuffer b) {
         int id = b.getInt();
         View v = views.get(id);
@@ -1493,6 +1505,7 @@ final class Mounter {
                 if (colors) {
                     decor.fill = lerpColor(from.fill, fill, t);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
+                    filled(v);
                 }
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
@@ -1539,6 +1552,7 @@ final class Mounter {
         if (decor != null && colors) {
             decor.fill = from.fill;
             System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
+            filled(v);
         }
         if (clip) decor.clipPath = clipNow;
         a.start();
@@ -1750,6 +1764,7 @@ final class Mounter {
             decor.fill = d.background;
             System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
             v.invalidate();
+            filled(v);
         }
         if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
     }
@@ -1852,7 +1867,7 @@ final class Mounter {
                 return android.graphics.PixelFormat.TRANSLUCENT;
             }
         };
-        android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
+        android.graphics.drawable.RippleDrawable ripple = new Ripple(
                 android.content.res.ColorStateList.valueOf(c), null, mask);
         if (radius >= 0) ripple.setRadius(Math.round(radius * density));
         f.ripple = ripple;
@@ -2225,6 +2240,7 @@ final class Mounter {
                 if (decor != null && decor.fill != color) {
                     decor.fill = color;
                     v.invalidate();
+                    filled(v);
                 }
                 break;
             }
@@ -2530,6 +2546,16 @@ final class Mounter {
         for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
     }
 
+    /**
+     * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
+     * ({@link ModalHost#leaveWindow}), and do not come back. No {@code DELETE} closes them any more, so their windows
+     * would otherwise stay over the activity until it goes, and a window still laid out reports its insets
+     * ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has released.
+     */
+    void closeModals() {
+        for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
     /** Shows the dialogs and alerts {@link #leaveWindows} took in the activity made again, the focus as it was. */
     void enterWindows() {
         for (ModalHost m : shownModals) m.enterWindow();
@@ -2656,9 +2682,38 @@ final class Mounter {
     }
 
     private void loadImage(ImageBox image) {
+        int maxPx = longestSide(image);
+        if (maxPx <= 0) {
+            if (wantsLoad(image)) unsizedImages.add(image);
+            return;
+        }
+        loadImage(image, maxPx);
+    }
+
+    private static int longestSide(ImageBox image) {
         Box.Frame f = Box.frame(image);
-        int maxPx = Math.max(f.right - f.left, f.bottom - f.top);
-        if (maxPx <= 0) return;
+        return Math.max(f.right - f.left, f.bottom - f.top);
+    }
+
+    /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
+    private static boolean wantsLoad(ImageBox image) {
+        return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
+                || (image.placeholderUri != null
+                        && !image.imageShown
+                        && !image.placeholderSettled
+                        && image.placeholderPx == 0);
+    }
+
+    /** Loads the images still without a size at the end of a batch. */
+    private void loadUnsizedImages() {
+        for (int i = 0; i < unsizedImages.size(); i++) {
+            ImageBox image = unsizedImages.get(i);
+            if (views.get(image.id) == image && longestSide(image) <= 0) loadImage(image, Images.UNSIZED);
+        }
+        unsizedImages.clear();
+    }
+
+    private void loadImage(ImageBox image, int maxPx) {
         if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
             Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
@@ -2689,8 +2744,8 @@ final class Mounter {
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx > 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
-        if (image.placeholderUri != null && image.placeholderPx > 0) {
+        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;

@@ -114,6 +114,12 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
 
+/// How far from its window's origin, in points, a view in an overlay shown
+/// beyond its window counts as on screen: farther than any display reaches,
+/// so only its scroll views hide it (the core keeps the overlay on the
+/// window's display).
+const BEYOND_ROOT_REACH: f32 = 100_000.0;
+
 /// What a host's app shows, as test steps see it: the batches the host
 /// applied and the errors the app reported.
 #[derive(Default)]
@@ -407,12 +413,19 @@ impl Model {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            engine.advance_clock(by, move || {
+            let advance = engine.advance_clock_withdrawable(by, move || {
                 let _ = tx.send(());
             });
             rx.recv_timeout(CLOCK_TIMEOUT).map_err(|_| {
+                // Withdrawn, a move the engine has not taken up yet cannot
+                // move the clock later, under the next change.
+                let late = if advance.withdraw() {
+                    ""
+                } else {
+                    " (it may still get there later)"
+                };
                 format!(
-                    "the app's clock did not get there in {} s",
+                    "the app's clock did not get there in {} s{late}",
                     CLOCK_TIMEOUT.as_secs()
                 )
             })
@@ -597,6 +610,13 @@ pub trait Scene: Send + Sync {
         let _ = id;
         Ok(nsh_core::ROOT_ID)
     }
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 impl Scene for Model {
@@ -623,6 +643,9 @@ impl Scene for Model {
     }
     fn window_of(&self, id: NodeId) -> Result<NodeId, String> {
         Ok(self.lock().screen.window_of(id))
+    }
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self.lock().screen.beyond_root(id))
     }
     fn canvas_node(&self, selector: &str) -> Result<Option<(NodeId, Point<Points>)>, String> {
         Ok(self.lock().screen.canvas_node(&Selector::parse(selector)?))
@@ -2376,6 +2399,20 @@ impl Agent {
             .window_size(window_root)
             .unwrap_or_else(|| self.native.viewport());
         let window = Bounds::new(Point::new(Points(0.0), Points(0.0)), window);
+        // An overlay shown beyond its window (a desktop's popup window) is
+        // where the core placed it on the display, whatever the window's
+        // bounds: only its scroll views hide what is in it.
+        let window = if self.scene.beyond_root(id)? {
+            Bounds::new(
+                Point::new(Points(-BEYOND_ROOT_REACH), Points(-BEYOND_ROOT_REACH)),
+                Size::new(
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                ),
+            )
+        } else {
+            window
+        };
         // Where a scroll view shows its content: its bounds clear of what
         // draws over its edges ([`Native::scroll_insets`]). A view under
         // those is hidden as one outside it is, and a finger scrolling it

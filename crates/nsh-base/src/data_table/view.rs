@@ -1285,6 +1285,11 @@ fn body_row(
         let hover = dt.hover;
         computed(move || row.get().is_some() && hover.get() == row.get())
     };
+    // What `renderCell` may read of the row: hashed once for its cells.
+    let row_hash = custom.then(|| {
+        let dt = dt.clone();
+        computed(move || row.get().map_or(0, |row| dt.row_hash(row)))
+    });
     let (press_dt, menu_dt, class_dt) = (dt.clone(), dt.clone(), dt.clone());
     let el = parts_with(
         view()
@@ -1354,7 +1359,7 @@ fn body_row(
                         computed(move || Some(def)),
                         which,
                         w,
-                        custom,
+                        row_hash,
                     )
                 },
             )),
@@ -1372,7 +1377,7 @@ fn body_row(
                         (display < st.columns.len()).then(|| st.columns.def(display))
                     })
                 };
-                cell(dt.clone(), row, def, which, w, custom)
+                cell(dt.clone(), row, def, which, w, row_hash)
             },
         )),
     }
@@ -1430,14 +1435,17 @@ fn next_cell_key() -> u64 {
     })
 }
 
+/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
+/// row's fields (`body_row`), else its text.
 fn cell(
     dt: Dt,
     row: Memo<Option<usize>>,
     def: Memo<Option<usize>>,
     which: Region,
     w: Windows,
-    custom: bool,
+    row_hash: Option<Memo<u64>>,
 ) -> impl IntoElement {
+    let custom = row_hash.is_some();
     let props = dt.props;
     let align = {
         let dt = dt.clone();
@@ -1557,13 +1565,15 @@ fn cell(
         CELL_PARTS,
         list,
     );
-    if custom {
+    if let Some(row_hash) = row_hash {
         // The cell holds what the app draws itself: no view of the
         // render's own between them.
         let render_dt = dt.clone();
         // One key per cell view, not per row: a view showing another row
         // as the table scrolls keeps JS's holder, the app's function
-        // renders the new row into it.
+        // renders the new row into it. A row whose fields change renders
+        // again though its cell's text stays: the app's function reads its
+        // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
             let render = props.render_cell.get()?;
@@ -1584,7 +1594,7 @@ fn cell(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value))
+            Some((render, key.clone(), value, row_hash.get()))
         })
         .into_element()
     } else {

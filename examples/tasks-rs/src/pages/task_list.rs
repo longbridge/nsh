@@ -54,7 +54,7 @@ pub(crate) fn task_list() -> NavPage {
                     ),
             )
             .child(
-                virtual_list(store::task_count, task_row)
+                list(store::task_count, task_row)
                     .keys(store::task_ids)
                     .estimated_item_size(px(48.0))
                     .flex_1(),

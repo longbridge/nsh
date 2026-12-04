@@ -395,7 +395,7 @@ Rust docs:
 /// Taking `cx` makes it an op, run in order with the UI changes TS made before it.
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```
@@ -696,6 +696,47 @@ and listed by several apps, and only the crates listed in `"rust"` export to TSX
 name and a specifier of its own; `nsh` reports a repeated one with the two paths that share it. A Rust app's
 `"root"` is a component of the first crate listed. During `nsh run` and `nsh dev`, a change to any of them, or to a
 crate they depend on by path, rebuilds the app and restarts it.
+
+## Only the components the app imports
+
+On the web, a TSX app links only the components of a Rust set that its code imports, so an app that uses one
+component of a large library does not ship the whole library. Nothing changes in how the set is written: each
+statement of the `#[native_module]` function that registers through the registry's own methods (`register`, `module`,
+`setup`, …) gives each component it registers code of its own.
+
+```rust
+#[native_module("acme/ui")]
+fn native(registry: &mut Registry) {
+    registry.tokens_from(read_tokens); // kept whenever the app imports `acme/ui`
+    registry.register::<Button>(); // kept when the app imports `Button`
+    registry
+        .register::<DatePicker>() // each component on its own
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // kept whenever the app imports `acme/ui`
+}
+```
+
+The rest of the function (tokens, setups, files, modules, any other code) is kept whenever the app imports the set,
+even for its effects only. A component registered another way (in a loop, a helper function, a block or under a
+`cfg`) is kept the same way, so a component that Rust code makes by name (`ComponentElement::by_name`) and the app
+never imports can be registered inside a block. Components that only code loaded with `import()` uses are downloaded
+with that code ([Split bundles](./web.md#split-bundles)). Native runners, and a Rust app's root (`"root"`), link the
+whole set.
+
+The split is checked on the machine that builds the app: when `nsh` describes the app, it makes the set both ways,
+from the function as written and from its parts, and links the set whole if they register anything differently
+(components, modules, files, setups, fakes, tokens or renderers). Native runners, tests and
+`registry()` run the function as written. In the web runtime the rest of the function runs before the components
+registered in statements of their own, so code that reads the set while registering (a helper function given the
+registry) sees it without them, and code that only the web target compiles (a helper function that does something
+else under a `cfg`) is not part of the check.
+
+A function that returns early, declares an item other than a `use` (a type, a constant), defines a macro, rebinds its
+parameter, calls a macro in a statement of its own before registering a component (other than `log`'s or the standard
+library's named by its crate, `log::info!`), or names the registry in code under a `cfg` (other than a statement of
+the registry's own methods) is not split, and the app links the whole set. When an app imports only some
+components of such a set, `nsh package --target web` names the set and how many of its components every import
+keeps, and says when the set comes from a library the app cannot change.
 
 ## Browser APIs on the web
 

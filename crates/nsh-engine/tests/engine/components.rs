@@ -7499,6 +7499,119 @@ fn the_tab_bar_takes_the_themes_primary_color() {
     }
 }
 
+/// On Android the bar takes the theme's `background`, the pages' color, as
+/// one color for the appearance shown; iOS keeps the system's material and
+/// gets no such prop.
+#[test]
+fn the_android_tab_bar_takes_the_themes_background_color() {
+    use nsh_core::platform::{ColorScheme, Os};
+
+    let theme = r##"{ "theme": { "cssVars": {
+        "light": { "background": "#F2F2F2" }, "dark": { "background": "#141414" } } } }"##;
+    let background = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ComponentProps { props, .. } => Some(props),
+                _ => None,
+            })
+            .flatten()
+            .rfind(|(name, _)| &**name == "background")
+            .map(|(_, value)| value.clone())
+    };
+    let environment = Environment {
+        os: Os::Android,
+        ..Environment::default()
+    };
+    let (engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(
+        background(&batches),
+        Some(Some(serde_json::json!("#F2F2F2")))
+    );
+    engine.control().set_environment(Environment {
+        color_scheme: ColorScheme::Dark,
+        ..environment
+    });
+    let dark = until(&rx, |batch| {
+        background(std::slice::from_ref(batch)) == Some(Some(serde_json::json!("#141414")))
+    });
+    assert_eq!(background(&dark), Some(Some(serde_json::json!("#141414"))));
+
+    let environment = Environment {
+        os: Os::Ios,
+        ..Environment::default()
+    };
+    let (_engine, rx) = start_with(TAB_BAR, environment, None, Some(theme));
+    let batches = until(&rx, |batch| batch.items.iter().any(is_tab_bar));
+    assert_eq!(background(&batches), None);
+}
+
+/// A `TabBar`'s background color (`class`, `style`) is its element's view
+/// style, as any element's, which Android's bar takes as its own color: the
+/// app gives it the color of the page shown and changes it with the page,
+/// here only on Android (`android:`).
+#[test]
+fn the_tab_bars_background_follows_its_class() {
+    use nsh_core::platform::Os;
+
+    let app = r#"import { mount, signal, Text, View } from "nsh";
+import { TabBar } from "nsh/mobile";
+const selected = signal(0);
+mount(() => <View>
+  <TabBar items={[{ title: "Chats" }, { title: "Me" }]} selectedIndex={selected()}
+    class={selected() === 0 ? "android:bg-[#f2f2f2]" : "android:bg-[#ffffff]"}
+    onChange={({ index }) => selected.set(index)} />
+  <Text>{`Selected: ${selected()}`}</Text>
+</View>);
+"#;
+    let background = |batches: &[MountBatch], bar: nsh_core::NodeId| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .filter_map(|item| match item {
+                MountItem::ViewStyle { id, style } if *id == bar => Some(style.background_color.0),
+                _ => None,
+            })
+            .next_back()
+    };
+    let bar_of = |batches: &[MountBatch]| {
+        batches
+            .iter()
+            .flat_map(|batch| &batch.items)
+            .find_map(|item| match item {
+                MountItem::Component { id, .. } if is_tab_bar(item) => Some(*id),
+                _ => None,
+            })
+            .expect("the system bar")
+    };
+    let environment = |os| Environment {
+        os,
+        ..Environment::default()
+    };
+
+    let (engine, rx) = start_in(app, environment(Os::Android));
+    let initial = until(&rx, |batch| shows(batch, "Selected: 0"));
+    let bar = bar_of(&initial);
+    assert_eq!(background(&initial, bar), Some(0xf2f2_f2ff));
+    engine.control().dispatch_event(
+        bar,
+        EventKind::NativeEvent,
+        EventPayload::Native {
+            name: "change".into(),
+            data: serde_json::json!(1),
+        },
+    );
+    let updates = until(&rx, |batch| shows(batch, "Selected: 1"));
+    assert_eq!(background(&updates, bar), Some(0xffff_ffff));
+
+    let (_engine, rx) = start_in(app, environment(Os::Ios));
+    let initial = until(&rx, |batch| shows(batch, "Selected: 0"));
+    let bar = bar_of(&initial);
+    assert_eq!(background(&initial, bar).unwrap_or(0), 0);
+}
+
 /// Where the system has no tab bar it renders nothing: no component at all;
 /// `isAvailable` tells which platforms `nsh/mobile` serves.
 #[test]
@@ -12850,4 +12963,85 @@ fn a_context_menu_draws_its_children_on_the_desktops() {
             .any(|i| is_component(i, CONTEXT_MENU_COMPONENT))),
         "{os:?}"
     );
+}
+
+const ORDERED: &str = r#"import { mount, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+function App() {
+  const log = signal<string[]>([]);
+  const note = (s: string) => log.update((l) => [...l, s]);
+  return (
+    <View>
+      <View
+        testID="hold"
+        style={{ height: 20 }}
+        onPress={() => {
+          // Busy, so the next inputs reach the engine in one batch.
+          const until = Date.now() + 300;
+          while (Date.now() < until) {}
+          note("hold");
+        }}
+      />
+      <Button title="Press" onPress={() => note("button")} />
+      <View testID="after" style={{ height: 20 }} onPress={() => note("after")} />
+      <Text>{"log " + log().join("|")}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+/// A Rust component's event and a plain view's that come after it in the
+/// same batch of input reach JS in the order they happened (#4256).
+#[test]
+fn a_components_event_reaches_js_before_a_later_plain_event_in_one_batch() {
+    let (engine, rx) = start(ORDERED);
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first frame");
+    let test_id = |wanted: &str| {
+        first
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some(wanted) => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{wanted} is mounted"))
+    };
+    let (hold, after) = (test_id("hold"), test_id("after"));
+    let button = first
+        .items
+        .iter()
+        .find_map(|i| match i {
+            MountItem::Events { id, events }
+                if events.contains(EventKind::Press) && *id != hold && *id != after =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("the button");
+    let control = engine.control();
+    control.dispatch_event(hold, EventKind::Press, EventPayload::None);
+    // JS is busy in the hold's handler: both presses wait in one batch.
+    std::thread::sleep(Duration::from_millis(100));
+    control.dispatch_event(button, EventKind::Press, EventPayload::None);
+    control.dispatch_event(after, EventKind::Press, EventPayload::None);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut last = String::new();
+    while last.matches('|').count() < 2 {
+        let batch = rx.recv_deadline(deadline).expect("the three presses' log");
+        if let Some(text) = batch.items.iter().find_map(|i| match i {
+            MountItem::Text { text, .. } if text.text.starts_with("log ") => Some(&text.text),
+            _ => None,
+        }) {
+            last = text.clone();
+        }
+    }
+    assert_eq!(last, "log hold|button|after");
 }

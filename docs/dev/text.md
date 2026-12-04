@@ -255,7 +255,8 @@
   font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
   The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
   (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
-  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline. CSS's
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's
   `TextBox` is a ViewGroup for this), on the placeholder (`TextEngine::attachments`); attachments cut off by the line limit or
