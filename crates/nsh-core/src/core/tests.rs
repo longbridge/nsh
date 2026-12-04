@@ -63753,3 +63753,183 @@ fn a_page_zooms_from_the_shared_element_on_the_page_below() {
     let batch = c.commit().unwrap();
     assert_eq!(zoom_of(&batch), None);
 }
+
+/// Plays `batch`'s inserts and removals onto `tree` (each parent's native
+/// subviews, bottom to top).
+fn play_native(tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>, batch: &MountBatch) {
+    let detach = |tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>, id: NodeId| {
+        for kids in tree.values_mut() {
+            kids.retain(|&k| k != id);
+        }
+    };
+    for item in &batch.items {
+        match *item {
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
+                detach(tree, child);
+                let kids = tree.entry(parent).or_default();
+                let at = before
+                    .and_then(|b| kids.iter().position(|&k| k == b))
+                    .unwrap_or(kids.len());
+                kids.insert(at, child);
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => detach(tree, id),
+            _ => {}
+        }
+    }
+}
+
+/// The gallery's shared element card: a 160 tall box over a row of four
+/// tiles (`tile-N`). Opening tile 4 puts a new row with the large view
+/// (`tile-4`) in the box, and the whole row of tiles is made again (tile 4
+/// a blank). The large view moves from tile 4 up over tiles 2 and 3: the
+/// box must go above the tiles' row for the move (NSH #4247). Tiles 1–3
+/// move too (the blank has no padding, so they grow a little) but only
+/// within the row: they must not lift the row back over the box.
+#[test]
+fn an_opening_shared_element_draws_above_the_row_it_leaves() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let tile = |id: NodeId, n: u32| {
+        vec![
+            Op::Create { id, tag: Tag::View },
+            style_op(
+                id,
+                &[
+                    ("height", Number(64.0)),
+                    ("flexGrow", Number(1.0)),
+                    ("flexBasis", Number(0.0)),
+                    ("padding", Number(10.0)),
+                ],
+            ),
+            Op::SetProp {
+                id,
+                prop: Prop::SharedElement(Some(format!("tile-{n}").into())),
+            },
+            Op::Insert {
+                parent: 6,
+                child: id,
+                before: None,
+            },
+        ]
+    };
+    let mut ops = Vec::new();
+    for (id, parent, style) in [
+        (2, 1, vec![("padding", Number(14.0)), ("gap", Number(12.0))]),
+        (4, 2, vec![("height", Number(160.0))]),
+        (
+            6,
+            2,
+            vec![("flexDirection", Str("row")), ("gap", Number(8.0))],
+        ),
+        (8, 4, vec![("flex", Number(1.0))]),
+    ] {
+        ops.push(Op::Create { id, tag: Tag::View });
+        ops.push(style_op(id, &style));
+        ops.push(Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        });
+    }
+    for (i, n) in (1..=4).enumerate() {
+        ops.extend(tile(10 + 2 * i as NodeId, n));
+    }
+    apply(&mut c, ops);
+    let mut tree = rustc_hash::FxHashMap::default();
+    play_native(&mut tree, &c.commit().unwrap());
+    assert_eq!(tree[&2], vec![4, 6]);
+
+    // Open tile 4.
+    let mut ops = vec![
+        Op::Remove {
+            parent: 4,
+            child: 8,
+        },
+        Op::Release { id: 8 },
+    ];
+    for id in [10, 12, 14, 16] {
+        ops.push(Op::Remove {
+            parent: 6,
+            child: id,
+        });
+        ops.push(Op::Release { id });
+    }
+    ops.extend([
+        Op::Create {
+            id: 20,
+            tag: Tag::View,
+        },
+        style_op(20, &[("flex", Number(1.0)), ("flexDirection", Str("row"))]),
+        Op::Create {
+            id: 22,
+            tag: Tag::View,
+        },
+        style_op(22, &[("height", Number(160.0)), ("flexGrow", Number(1.0))]),
+        Op::SetProp {
+            id: 22,
+            prop: Prop::SharedElement(Some("tile-4".into())),
+        },
+        Op::Insert {
+            parent: 20,
+            child: 22,
+            before: None,
+        },
+        Op::Insert {
+            parent: 4,
+            child: 20,
+            before: None,
+        },
+    ]);
+    for (i, n) in (1..=3).enumerate() {
+        ops.extend(tile(30 + 2 * i as NodeId, n));
+    }
+    ops.extend([
+        Op::Create {
+            id: 36,
+            tag: Tag::View,
+        },
+        style_op(
+            36,
+            &[
+                ("height", Number(64.0)),
+                ("flexGrow", Number(1.0)),
+                ("flexBasis", Number(0.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 6,
+            child: 36,
+            before: None,
+        },
+    ]);
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    play_native(&mut tree, &batch);
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|m| matches!(m, MountItem::Frame { id: 22, frame } if frame.origin.y.0 > 100.0)),
+        "the large view starts at tile 4: {:?}",
+        batch.items
+    );
+    assert!(
+        animated_frames(&batch)
+            .iter()
+            .any(|&(id, t)| id == 30 && t.is_some()),
+        "tile 1 moves as well: {:?}",
+        batch.items
+    );
+    assert_eq!(
+        tree[&2],
+        vec![6, 4],
+        "the box goes above the tiles: {:?}",
+        batch.items
+    );
+    assert_eq!(tree[&4], vec![20]);
+    assert_eq!(tree[&20], vec![22]);
+}

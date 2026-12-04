@@ -40,7 +40,7 @@ use crate::{
     LayoutAnimation, LayoutCurve, LayoutProperty, LayoutTransition, MountItem, NodeId, Transition,
     TransitionProps,
     element::task::{Action, Task, act_after},
-    geometry::{Bounds, Points, point, px},
+    geometry::{Bounds, Points, point, px, size},
     style::ViewStyle,
     text::TextEngine,
 };
@@ -291,18 +291,45 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.crossfade(key, id, old, old_target, &old_style, transition);
             }
-            self.lift_shared(key, id, &transition);
+            // The window area it crosses: from its pair's frame to its own.
+            let path = union(
+                &from,
+                &Bounds {
+                    origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
+                    size: target.size,
+                },
+            );
+            self.lift_shared(key, id, path, &transition);
         }
     }
 
-    /// Shared element `key` (`id`) starts moving with `transition`: it and
-    /// the views it is in go above their siblings until it settles.
-    fn lift_shared(&mut self, key: Key, id: NodeId, transition: &LayoutTransition) {
+    /// Shared element `key` (`id`) starts moving with `transition` across
+    /// `path` (in the window): it and the views it is in that `path` goes
+    /// out of go above their siblings until it settles. A view holding the
+    /// whole path stays among its siblings, as the move covers none of
+    /// them: when the large view opening out of a row of tiles moves while
+    /// the tiles left in the row shift a little, the shifting tiles lift
+    /// no more than themselves, and so never put the row back over the
+    /// view the large one opens in (NSH #4247).
+    fn lift_shared(
+        &mut self,
+        key: Key,
+        id: NodeId,
+        path: Bounds<Points>,
+        transition: &LayoutTransition,
+    ) {
         // A move it was still making gives way to this one.
         self.settle_shared(id);
         let mut lifts = Vec::new();
         let mut k = key;
         while k != NO_KEY && k != self.root {
+            if k != key
+                && self
+                    .window_frame_unclipped(k)
+                    .is_some_and(|f| contains(&f, &path))
+            {
+                break;
+            }
             let node = &mut self.nodes[k as usize];
             let (node_id, parent) = (node.id, node.parent);
             let lifted = self
@@ -646,6 +673,29 @@ fn settle_ms(transition: &LayoutTransition) -> f32 {
         1000.0
     };
     transition.delay_ms.max(0.0) + run.min(10_000.0)
+}
+
+/// The smallest bounds holding `a` and `b`.
+fn union(a: &Bounds<Points>, b: &Bounds<Points>) -> Bounds<Points> {
+    let (x0, y0) = (
+        a.origin.x.0.min(b.origin.x.0),
+        a.origin.y.0.min(b.origin.y.0),
+    );
+    let x1 = (a.origin.x.0 + a.size.width.0).max(b.origin.x.0 + b.size.width.0);
+    let y1 = (a.origin.y.0 + a.size.height.0).max(b.origin.y.0 + b.size.height.0);
+    Bounds {
+        origin: point(px(x0), px(y0)),
+        size: size(px(x1 - x0), px(y1 - y0)),
+    }
+}
+
+/// Whether `outer` holds `inner` (to half a point: layout rounds).
+fn contains(outer: &Bounds<Points>, inner: &Bounds<Points>) -> bool {
+    const SLACK: f32 = 0.5;
+    inner.origin.x.0 >= outer.origin.x.0 - SLACK
+        && inner.origin.y.0 >= outer.origin.y.0 - SLACK
+        && inner.origin.x.0 + inner.size.width.0 <= outer.origin.x.0 + outer.size.width.0 + SLACK
+        && inner.origin.y.0 + inner.size.height.0 <= outer.origin.y.0 + outer.size.height.0 + SLACK
 }
 
 /// A frame layout gave (not NaN, as before the first layout).
