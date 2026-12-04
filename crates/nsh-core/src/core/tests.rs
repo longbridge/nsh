@@ -196,6 +196,33 @@ fn rust_prop<P: crate::element::Props>(
 }
 
 #[test]
+fn a_listeners_task_leaves_the_app_idle_and_started_work_does_not() {
+    use crate::element::{RustCall, RustOp, listener_task, started_task};
+    let task = |start| {
+        Op::Rust(RustOp {
+            call: 0,
+            run: RustCall::Task(start),
+        })
+    };
+    let mut c = core();
+    // A listener's loop (`CallCx::listen`, as `Storage.on("change")` and
+    // `UrlScheme.on` start), waiting for events for the VM's life.
+    c.apply(task(listener_task(std::future::pending())))
+        .unwrap();
+    assert!(!c.async_calls_pending());
+    // Work `CallCx::start` started (a process's output, a sound playing)
+    // keeps the app busy until it ends, though no promise waits for it.
+    c.apply(task(started_task(std::future::pending()))).unwrap();
+    assert!(c.async_calls_pending());
+    // A listener's start run outside the core leaves its mark; the next
+    // task the core starts is not taken for a listener's.
+    let mut c = core();
+    drop(listener_task(std::future::pending())());
+    c.apply(task(started_task(std::future::pending()))).unwrap();
+    assert!(c.async_calls_pending());
+}
+
+#[test]
 fn calls_into_rust_settle_their_promises_whatever_happens() {
     use crate::element::{RustCall, RustOp, ToJs};
     let op = |call, run| Op::Rust(RustOp { call, run });
