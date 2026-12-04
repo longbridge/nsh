@@ -1017,6 +1017,10 @@ pub(super) struct Components {
     /// ([`Core::preceding`], `native_before_at`, `first_overlay_in`).
     #[cfg(test)]
     pub(super) placing_work: std::cell::Cell<usize>,
+    /// Children culling looked at and overlays whose hosts were worked out
+    /// again ([`Core::scrolling`]).
+    #[cfg(test)]
+    pub(super) scroll_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1259,6 +1263,8 @@ impl Default for Components {
             handler_visits: Default::default(),
             #[cfg(test)]
             placing_work: Default::default(),
+            #[cfg(test)]
+            scroll_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -5197,6 +5203,18 @@ impl<M: TextEngine> Core<M> {
     #[cfg(not(test))]
     #[inline(always)]
     pub(super) fn placing(&self, _n: usize) {}
+
+    /// One more child culling looked at, or overlay whose host was worked
+    /// out again ([`Components::scroll_work`]).
+    #[cfg(test)]
+    pub(super) fn scrolling(&self) {
+        let work = &self.components.scroll_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn scrolling(&self) {}
 
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).

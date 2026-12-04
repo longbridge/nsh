@@ -4,6 +4,26 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+A scrolled frame's work bounded by what is near the viewport (`core/cull.rs`, `core/overlay.rs`, 2026-12-04, macOS
+arm64, release, against `9d574fccd`, the entry below): what a scrolled frame cost still grew with the rows, in three
+ways. Culling looked at every row of a long column for the few near the viewport; it now notes a column whose children
+are one below the other (`Column`: their tops, bottoms and which are made, kept while no op, layout or frame changes
+them) and looks at those within reach of the viewport and the made ones, found by binary search. Each view made
+marked every overlay dirty, so with a hint each, every frame worked out every hint's host; a view made or given up now
+queues the overlays in it alone (`queued`), and what listens, keeps rows or orders Tab looks at the overlays in the
+view (`near`), not at all of them. And a row holding a hint not shown was never given up (an overlay counted as a view
+to keep, shown or not), so the made rows grew as the scroll went on. The same bench and setup as below, µs a scrolled
+frame; the first mount and its 427 mount items are unchanged:
+
+| Rows of an `each` | 1,000 | 10,000 | 50,000 |
+|---|---:|---:|---:|
+| In a scroll view | 19.9–20.7 → 8.8–9.1 | 174.7–182.5 → 22.1–22.5 | 1,176.3–1,260.4 → 81.7–83.0 |
+| With a hint each | 58.1–61.4 → 10.9–11.0 | 1,056.6–1,366.0 → 25.3–26.0 | 20,896.4–21,225.5 → 125.8–177.8 |
+
+`examples/counter` and `examples/bench/RowsTs.tsx` scrolled 3,000 pt and back keep their counts (56 ops, 50 mount
+items; 1,040 ops, 915 mount items). `examples/bench/jank/jank.py --runs 3` on macOS: startup 701 → 698 ms, scroll
+frame p95 1.25 → 1.38 ms, gap p95 8.33 ms either way, no frame over budget.
+
 Text a scroll view makes measured as it was estimated (`core/cull.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-04,
 macOS arm64, release, against `7d33c400b`): a text culled far from the viewport is estimated, and when a scroll made
 it, it was measured for real and its node marked dirty, unconditionally; nearly every scrolled frame made a row, so
@@ -22,9 +42,8 @@ mount items of the first commit:
 | In a scroll view | 214.2–221.9 → 19.6–20.5 | 3,392.7–5,109.3 → 174.8–183.1 | 37,252.9–40,606.0 → 1,072.5–1,240.1 | 520–548 → 427 |
 | With a hint each | 267.3–272.2 → 60.2–63.7 | 9,276.8–9,709.7 → 984.7–1,644.5 | 73,180.2–74,796.2 → 19,820.0–21,530.4 | 520–548 → 427 |
 
-The first mount is unchanged (50,000 rows: 505.1–517.6 → 501.1–509.2 ms). What a scrolled frame still costs grows with
-the rows: `sync_culled_in` looks at every row of the column, and with a hint each, every overlay's host is worked out
-again whenever a view is made (`dirty_overlays`).
+The first mount is unchanged (50,000 rows: 505.1–517.6 → 501.1–509.2 ms). What a scrolled frame still cost grew with
+the rows (the entry above).
 
 Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
 x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
