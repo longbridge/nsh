@@ -51,6 +51,11 @@ thread_local! {
     static TYPE_INTO: RefCell<Option<gtk::Widget>> = const { RefCell::new(None) };
 }
 
+/// Whether a Tab key is moving the focus right now.
+pub(crate) fn tabbing() -> bool {
+    TABBING.get()
+}
+
 /// Lets a view take part in the Tab GTK is moving the focus for
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
