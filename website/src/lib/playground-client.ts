@@ -171,7 +171,10 @@ export async function mountPlayground(root: HTMLElement) {
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
         try {
-          storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+          const store = storage();
+          store?.setItem(STORAGE_KEY, update.state.doc.toString());
+          // The address still names the pre-edit code; the saved copy is newer.
+          if (store && location.hash) history.replaceState(null, '', location.pathname + location.search);
         } catch {}
         clearTimeout(timer);
         timer = window.setTimeout(run, RUN_DELAY);
