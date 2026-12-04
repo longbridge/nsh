@@ -3234,6 +3234,79 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A zoomable scroll view with `centerContent` reports its content's own
+/// extent on both axes: an image narrower than the viewport is what it
+/// centers, where a viewport-wide extent left it at the leading edge on
+/// every platform. Without either prop the cross axis spans the viewport.
+#[test]
+fn zoomable_centered_scroll_content_is_its_own_extent_on_both_axes() {
+    let mut c = core();
+    let zoom = |id, prop| Op::SetProp {
+        id,
+        prop: Prop::Scroll(prop),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(240.0)),
+                ],
+            ),
+            zoom(2, ScrollProp::MinZoom(1.0)),
+            zoom(2, ScrollProp::MaxZoom(8.0)),
+            zoom(2, ScrollProp::CenterContent(true)),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("height", StyleValue::Number(80.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let content = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollContent { id: 2, size } => Some(*size),
+            _ => None,
+        })
+    };
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // No longer centering, it spans the viewport's width again; centering
+    // again, it is its own width, with nothing else changed.
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(false))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(true))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // A view that does not zoom centers nothing.
+    apply(&mut c, vec![zoom(2, ScrollProp::MaxZoom(1.0))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+}
+
 /// A scroll view 236 points long on its axis with 8 points of padding
 /// around one child `child` long, and `extra` ops after.
 fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
@@ -39077,6 +39150,222 @@ fn anchored_overlays_go_within_the_area_the_platform_shows_them_in() {
 }
 
 #[test]
+fn each_root_view_has_its_own_overlay_area_and_presses_beyond_it() {
+    use StyleValue::Number;
+    // The same 320 × 480 root and trigger as above; another root view
+    // (a desktop window of the app's own) is node 900.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(420.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", Number(80.0)),
+            ("height", Number(40.0)),
+            ("marginLeft", Number(120.0)),
+        ],
+    );
+    add(&mut c, 10, Tag::Overlay, 4, &[]);
+    add(
+        &mut c,
+        12,
+        Tag::View,
+        10,
+        &[("width", Number(360.0)), ("height", Number(200.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                10,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(4)),
+            ),
+            overlay_prop(10, crate::OverlayProp::Align(crate::overlay::Align::Start)),
+            overlay_prop(10, crate::OverlayProp::Margin(px(8.0))),
+            Op::Listen {
+                id: 10,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+
+    // Another root view's area leaves this one's overlays where they are:
+    // nothing to commit.
+    c.set_root_overlay_area(900, Some(rect(-100.0, -50.0, 1280.0, 800.0)));
+    assert!(
+        c.commit()
+            .is_none_or(|batch| frame_of(&batch, 10).is_none())
+    );
+
+    // Whether a batch marks the overlay shown beyond its root view.
+    let beyond = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id: 10, props } => Some(props.beyond_root),
+            _ => None,
+        })
+    };
+
+    // Its own, given by root, is `set_overlay_area`'s; the overlay placed
+    // in it is marked shown beyond the root view.
+    c.set_root_overlay_area(ROOT_ID, Some(rect(-100.0, -50.0, 1280.0, 800.0)));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 460.0, 360.0, 200.0)));
+    assert_eq!(beyond(&batch), Some(true));
+
+    // A press beyond this root view is outside its overlay; one beyond the
+    // other root view is not.
+    js_events(&mut c);
+    let page = point(px(500.0), px(-20.0));
+    assert!(c.presses_beyond_root_of(900, page).is_empty());
+    let pressed = c.presses_beyond_root_of(ROOT_ID, page);
+    assert_eq!(pressed.len(), 1);
+    assert_eq!(pressed[0].0, 10);
+
+    // Back to the root view, and no longer marked.
+    c.set_root_overlay_area(ROOT_ID, None);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+    assert_eq!(beyond(&batch), Some(false));
+}
+
+#[test]
+fn a_platform_places_the_overlays_beyond_a_root_view_and_says_where_they_went() {
+    use StyleValue::Number;
+    // The same 320 × 480 root and trigger: the trigger's bottom is at 460.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(420.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::View,
+        ROOT_ID,
+        &[
+            ("width", Number(80.0)),
+            ("height", Number(40.0)),
+            ("marginLeft", Number(120.0)),
+        ],
+    );
+    add(&mut c, 10, Tag::Overlay, 4, &[]);
+    add(
+        &mut c,
+        12,
+        Tag::View,
+        10,
+        &[("width", Number(360.0)), ("height", Number(200.0))],
+    );
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                10,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(4)),
+            ),
+            overlay_prop(10, crate::OverlayProp::Align(crate::overlay::Align::Start)),
+            overlay_prop(10, crate::OverlayProp::Margin(px(8.0))),
+            Op::Listen {
+                id: 10,
+                event: EventKind::Position,
+                enabled: true,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    js_events(&mut c);
+
+    let anchor = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::ViewProps { id: 10, props } => {
+                Some((props.beyond_root, props.overlay_anchor))
+            }
+            _ => None,
+        })
+    };
+    let told = |c: &mut Core<FakeEngine>| {
+        js_events(c).into_iter().rev().find_map(|e| match e {
+            (10, EventKind::Position, payload) => Some(payload),
+            _ => None,
+        })
+    };
+
+    // The platform places them: on the side asked for, from the trigger's
+    // start, as if nothing were in the way (past the root's bottom and
+    // right edge), told the display's room less the margin.
+    c.set_root_overlay_room(ROOT_ID, Some(crate::geometry::size(px(1920.0), px(1080.0))));
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 460.0, 360.0, 200.0)));
+    let (beyond, placed) = anchor(&batch).unwrap();
+    assert!(beyond);
+    let placed = placed.unwrap();
+    assert_eq!(placed.bounds, rect(120.0, 420.0, 80.0, 40.0));
+    assert_eq!(placed.placement, crate::overlay::Placement::Bottom);
+    let payload = told(&mut c).unwrap();
+    assert!(format!("{payload:?}").contains("1904"));
+
+    // It flipped it above the trigger to keep it on screen: the frame and
+    // `onPosition` follow, and the anchor carries the side it went on.
+    c.set_overlay_placed(
+        10,
+        point(px(120.0), px(220.0)),
+        crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(200.0)),
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(120.0, 220.0, 360.0, 200.0)));
+    assert_eq!(
+        anchor(&batch).unwrap().1.unwrap().placement,
+        crate::overlay::Placement::Top
+    );
+    assert!(format!("{:?}", told(&mut c).unwrap()).contains("top"));
+
+    // It had only 150 of its height on screen there (a compositor shrinks
+    // such a popup): that is its room beside this trigger, told as
+    // `available`, so a list scrolls within it.
+    c.set_overlay_placed(
+        10,
+        point(px(120.0), px(270.0)),
+        crate::overlay::Placement::Top,
+        crate::geometry::size(px(360.0), px(150.0)),
+    );
+    c.commit().unwrap();
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(payload.contains("150"), "{payload}");
+    assert!(payload.contains("1904"), "{payload}");
+
+    // The trigger moved: what it said was for the old one, so the overlay
+    // goes on its side of the new one until the platform says again.
+    apply(
+        &mut c,
+        vec![style_op(
+            4,
+            &[
+                ("width", Number(80.0)),
+                ("height", Number(40.0)),
+                ("marginLeft", Number(40.0)),
+            ],
+        )],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(40.0, 460.0, 360.0, 200.0)));
+    // The room it had beside the old one went with it.
+    let payload = format!("{:?}", told(&mut c).unwrap());
+    assert!(
+        payload.contains("1064") && !payload.contains("150"),
+        "{payload}"
+    );
+
+    // Back to the root view.
+    c.set_root_overlay_room(ROOT_ID, None);
+    let batch = c.commit().unwrap();
+    assert_eq!(frame_of(&batch, 10), Some(rect(8.0, 220.0, 360.0, 200.0)));
+    assert_eq!(anchor(&batch).map(|a| a.0), Some(false));
+}
+
+#[test]
 fn anchored_overlays_keep_clear_of_the_software_keyboard() {
     use StyleValue::{Number, Str};
     // A 320 × 480 root with a 34 point bottom safe area, and a 40 point
@@ -39567,6 +39856,98 @@ fn overlays_hear_presses_outside_and_cancel_from_the_top() {
         _ => None,
     });
     assert!(root_events.is_some_and(|e| !e.contains(EventKind::Touch)));
+}
+
+#[test]
+fn the_root_view_of_an_overlay_watching_presses_tells_its_platform_view() {
+    use StyleValue::Number;
+    let root_events = |batch: &crate::mount::MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Events {
+                id: ROOT_ID,
+                events,
+            } => Some(*events),
+            _ => None,
+        })
+    };
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // A secondary click outside the overlay only closes it
+    // (`ContextMenuTarget::Dismiss`): the platform knows from the root.
+    assert!(root_events(&batch).is_some_and(|e| e.contains(EventKind::PressOutside)));
+    // Its anchor is not the root: a click on it is the platform's as before.
+    assert!(!batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: 2, events } if events.contains(EventKind::PressOutside)
+    )));
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert!(root_events(&batch).is_some_and(|e| !e.contains(EventKind::PressOutside)));
+}
+
+#[test]
+fn an_overlay_a_press_outside_leaves_open_does_not_take_secondary_clicks() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+            ),
+            overlay_prop(4, crate::OverlayProp::StaysOpen(true)),
+            Op::Listen {
+                id: 4,
+                event: EventKind::PressOutside,
+                enabled: true,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    // A popover `closeOnPressOutside={false}`: still told of presses, but a
+    // secondary click outside it goes on to its menu.
+    assert!(!c.closes_on_press_outside(4));
+    assert!(!batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::StaysOpen(false))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(c.closes_on_press_outside(4));
+    assert!(batch.items.iter().any(|i| matches!(
+        i,
+        MountItem::Events { id: ROOT_ID, events } if events.contains(EventKind::PressOutside)
+    )));
 }
 
 #[test]
@@ -62997,6 +63378,122 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
         laid("self-start w-40 h-10 text-base whitespace-nowrap").0,
         0
     );
+}
+
+/// A view taking its parent's corners (`Prop::ParentCorners`) has the
+/// parent's radii less its border and padding, whether a class or the
+/// inline style sets them, and takes new ones when the parent's change;
+/// one inside it taking its corners too passes them on (#4258).
+#[test]
+fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "rounded-3xl border");
+    let child = |c: &mut Core<FakeEngine>, id: NodeId, parent: NodeId| {
+        apply(
+            c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: Prop::ParentCorners(true),
+                },
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    };
+    child(&mut c, 3, 2);
+    child(&mut c, 4, 3);
+    let radii = |s: &ViewStyle| {
+        let r = s.corner_radius;
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left].map(|r| r.unwrap().0)
+    };
+    let batch = c.commit().unwrap();
+    // `rounded-3xl` is 24 points, `border` 1.
+    assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [23.0; 4]);
+    assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [23.0; 4]);
+    // Padding moves the inner edge in further.
+    c.apply(class_op(2, "rounded-3xl border p-2")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [15.0; 4]);
+    assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [15.0; 4]);
+    // The inline style's corners, one of them its own.
+    apply(
+        &mut c,
+        vec![
+            class_op(2, ""),
+            style_op(
+                2,
+                &[
+                    ("borderRadius", StyleValue::Number(10.0)),
+                    ("borderTopLeftRadius", StyleValue::Number(30.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        radii(&view_style_of(&batch, 4).unwrap()),
+        [30.0, 10.0, 10.0, 10.0]
+    );
+}
+
+/// A holder that nothing styles and holds one node is laid out through,
+/// that node an item of the holder's parent, unless it is a box of its own
+/// (`Prop::OwnBox`, a component's root holding a view of its own that
+/// fills it): then a `flex: 1` view in it fills the holder, not the
+/// holder's parent (#4258).
+#[test]
+fn an_own_box_holder_keeps_its_flex_item_inside_it() {
+    let laid = |own: bool| {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(300.0))]),
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ComponentSlot("default".into()),
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(20.0))]),
+        ];
+        if own {
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::OwnBox(true),
+            });
+        }
+        for (parent, child) in [(3, 4), (2, 3), (7, 2), (ROOT_ID, 7)] {
+            ops.push(Op::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        frame_of(&batch, 2).map(|f| f.size.height.0)
+    };
+    assert_eq!(laid(false), Some(300.0));
+    assert_eq!(laid(true), Some(20.0));
 }
 
 /// Without a native header (desktop), a screen's drawn `header` is a view

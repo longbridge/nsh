@@ -645,6 +645,27 @@ fn resolves_uris() {
     assert_eq!(density("/a/b.png"), 1.0);
 }
 
+#[test]
+fn density_ignores_remote_query_and_fragment() {
+    assert_eq!(density("https://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png?from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png?src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png?v=1.2"), 2.0);
+    assert_eq!(density("https://example.com/logo@2x.png#v=1.2"), 2.0);
+    assert_eq!(
+        density("https://example.com/logo@2x.png#from=/a/b.png"),
+        2.0
+    );
+    assert_eq!(density("https://example.com/logo.png#src=x@3x.png"), 1.0);
+    assert_eq!(density("http://example.com/logo@2x.png#a?b=1.2"), 2.0);
+    // Local paths and asset URIs may contain `?` or `#` in file names.
+    assert_eq!(density("/a/b#1@2x.png"), 2.0);
+    assert_eq!(density("asset:/a/b?1@2x.png"), 2.0);
+}
+
 /// A PNG header of `w`×`h` (all `imagesize` reads).
 fn png(w: u32, h: u32) -> Vec<u8> {
     let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
