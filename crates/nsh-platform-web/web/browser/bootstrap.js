@@ -4413,7 +4413,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4444,7 +4445,7 @@
 				return { width: call(603, [
 					this.font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
+					String(text)
 				]) };
 			},
 			isPointInPath(...args) {
