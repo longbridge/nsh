@@ -3181,12 +3181,17 @@ class Player {
     defineClass(own ? this.classPrefix + name : name, text, own);
   }
 
-  /** Visual style: its class replaces the previous one; the frame and
-   * animated properties are inline. */
-  op_s([, id, css, border, tint, ...corners]) {
+  /** Visual style: its class replaces the previous one; the frame,
+   * style transform, and animated properties are inline. */
+  op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    const nextTransform = transform || "";
+    if (nextTransform !== (el._transform || "")) {
+      el._transform = nextTransform;
+      if (!el._animation.transform) el.style.transform = nextTransform;
+    }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
@@ -3292,6 +3297,12 @@ class Player {
     // The animator sends every bound value with each batch. Compared with
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
+    if (prop === "transform" && value === "") {
+      el._animation[prop] = "";
+      const base = el._transform || "";
+      if (el.style.transform !== base) el.style.transform = base;
+      return;
+    }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;

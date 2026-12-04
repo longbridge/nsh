@@ -509,13 +509,6 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if !shadows.is_empty() {
         let _ = write!(css, "box-shadow:{};", shadows.join(","));
     }
-    if !s.transform.is_identity() {
-        let _ = write!(
-            css,
-            "transform:{};",
-            css_transform(&s.transform, |_| None).trim_end()
-        );
-    }
     let o = s.transform_origin;
     if o.x != relative(0.5) || o.y != relative(0.5) {
         let _ = write!(css, "transform-origin:{} {};", origin(o.x), origin(o.y));
@@ -1145,6 +1138,11 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 Some(c) => out.str(&css_color(c)),
                 None => out.raw("null"),
             };
+            if style.transform.is_identity() {
+                out.raw("null");
+            } else {
+                out.str(css_transform(&style.transform, |_| None).trim_end());
+            }
             // `borderCurve: "continuous"`: `nsh.js`'s `placeCorners` draws
             // them, by the frame too.
             if style.continuous_corners {
@@ -2237,5 +2235,65 @@ mod tests {
             out.finish(),
             r#"[["cprops",4,[["flvUrl","https://cdn.test/a.flv"],["muted"]]],["cmd",4,"native","seek",{"to":3}]]"#
         );
+    }
+
+    #[test]
+    fn style_transform_stays_inline_in_op_s_instead_of_generating_css_classes() {
+        let id = 99_991;
+        let mut classes = Vec::new();
+        for i in 0..(OWN_RULES_AFTER + 3) {
+            let mut style = ViewStyle::default();
+            style.background_color = Color::rgba(25, 51, 76, 255);
+            style
+                .transform
+                .push(TransformKind::TranslateX, i as f32 + 0.5);
+            let mut out = Out::new();
+            encode(
+                &mut out,
+                &MountItem::ViewStyle {
+                    id,
+                    style: Box::new(style),
+                },
+            );
+            let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+            let items = batch.as_array().unwrap();
+            let css_ops: Vec<_> = items.iter().filter(|it| it[0] == "css").collect();
+            if i == 0 {
+                assert_eq!(css_ops.len(), 1);
+                assert!(!css_ops[0][2].as_str().unwrap().contains("transform"));
+            } else {
+                assert!(
+                    css_ops.is_empty(),
+                    "step {i} unexpectedly emitted css ops: {css_ops:?}"
+                );
+            }
+            let s_op = items.iter().find(|it| it[0] == "s").unwrap();
+            classes.push(s_op[2].as_str().unwrap().to_owned());
+            assert_eq!(
+                s_op[5].as_str().unwrap(),
+                format!("translateX({}px)", i as f32 + 0.5)
+            );
+        }
+        assert!(classes.iter().all(|c| c == &classes[0]));
+        assert!(!classes[0].starts_with('i'));
+
+        let mut reset_style = ViewStyle::default();
+        reset_style.background_color = Color::rgba(25, 51, 76, 255);
+        let mut out = Out::new();
+        encode(
+            &mut out,
+            &MountItem::ViewStyle {
+                id,
+                style: Box::new(reset_style),
+            },
+        );
+        let batch: serde_json::Value = serde_json::from_str(&out.finish()).unwrap();
+        let s_op = batch
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it[0] == "s")
+            .unwrap();
+        assert!(s_op[5].is_null());
     }
 }

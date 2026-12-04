@@ -5455,6 +5455,55 @@ test("animated values skip a view that left the page until it is back, and reach
   assert.equal(inline.get("opacity"), "0.6");
 });
 
+test("op_s applies style transform inline and coordinates with op_a animations", () => {
+  const { player } = fakePlayer();
+  const inline = new Map();
+  const classes = new Set();
+  const el = {
+    isConnected: true,
+    _animation: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: () => {},
+      contains: (c) => classes.has(c),
+    },
+    style: {
+      get transform() {
+        return inline.get("transform") ?? "";
+      },
+      set transform(v) {
+        inline.set("transform", v);
+      },
+      getPropertyValue: (name) => inline.get(name) ?? "",
+      setProperty: (name, value) => inline.set(name, value),
+    },
+  };
+  player.views = new Map([[2, el]]);
+  player.placeCorners = () => {};
+
+  // Unset transform does not clobber a transient inline transform (e.g. navigation motion).
+  el.style.transform = "translateY(24px)";
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "translateY(24px)");
+
+  // Static style transform is applied inline without changing the class.
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(12px) translateY(34px)"]);
+  assert.equal(el.style.transform, "translateX(12px) translateY(34px)");
+
+  // Animated transform overrides the static transform; clearing restores it.
+  player.op_a(["a", 2, "transform", "scale(1.5)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(56px)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_a(["a", 2, "transform", ""]);
+  assert.equal(el.style.transform, "translateX(56px)");
+
+  // Resetting style transform to identity clears inline transform.
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "");
+});
+
 test("the runtime's rules are sheets the document adopts, which a strict style-src allows", () => {
   const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
   const appended = [];
