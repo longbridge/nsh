@@ -4,6 +4,8 @@
 //! space places the caret with the caret's menu. The menu leaves out what
 //! cannot apply.
 
+use nsh_testing::DragOptions;
+
 use super::*;
 
 /// One line, with `beta` at 6..10 (7..11 in the document).
@@ -519,4 +521,53 @@ fn a_rounded_root_clips_the_text_to_its_corners() {
     for (knob, shown) in knobs {
         assert_eq!(shown, Some(knob), "the knob shows whole");
     }
+}
+
+/// Mac Catalyst (UIKit's Mac idiom) runs the iOS backend, which reports the
+/// mouse as a finger: a drag across the text still selects what it swept,
+/// as the mouse does on macOS (#4414).
+#[test]
+fn a_mouse_drag_selects_under_mac_catalyst() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Ios, true, Idiom::Mac);
+    // From the middle of the line's view (past the text's end) back past
+    // its start: the whole line.
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(selection(&app), (1, LINE.len() + 1));
+    // A mouse drag opens no touch edit menu.
+    assert!(app.menu().is_none());
+}
+
+/// Under Mac Catalyst a click that wobbles less than a press's slop stays
+/// a click: it selects nothing.
+#[test]
+fn a_click_that_wobbles_under_mac_catalyst_selects_nothing() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Ios, true, Idiom::Mac);
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-5.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let (from, to) = selection(&app);
+    assert_eq!(from, to, "nothing selected: {from}-{to}");
+}
+
+/// On a phone a finger's drag across the text scrolls rather than
+/// selecting (a long press selects).
+#[test]
+fn a_finger_drag_on_a_phone_selects_nothing() {
+    let mut app = phone(paragraphs(&[LINE]));
+    app.drag(
+        &format!("text:{LINE}"),
+        Point::new(px(-400.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let (from, to) = selection(&app);
+    assert_eq!(from, to, "nothing selected: {from}-{to}");
 }
