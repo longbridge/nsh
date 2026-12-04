@@ -825,7 +825,8 @@ perf commit: 55 ops, 1667µs (list js 771µs), 46 mount items, 414 nodes
 ### 在 CI 中
 
 无界面测试不需要设备或显示器，因此可以在 Linux runner 上运行：Rust 应用的测试用 `cargo test`，`nsh test` 则只需要 CLI。只要有测试
-失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常，都算失败。
+失败，两者都以非零退出码退出：测试本身失败、应用无法构建或什么都没渲染、应用在某一步中抛出异常、应用的引擎因 panic
+而停止（失败信息给出 panic 的内容和位置，该应用之后的步骤立即失败），都算失败。
 
 ```yaml
 # .github/workflows/test.yml

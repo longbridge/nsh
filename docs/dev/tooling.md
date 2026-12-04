@@ -294,6 +294,12 @@ applied to a model of the native views (`headless::Screen`, `headless/screen.rs`
 An observer sees every batch with the step it came in; `print_batch` prints it as `nsh test --trace` does
 (`── press(id:save): 8 items`).
 
+An engine thread that panics ends the app's run (`headless/engine_panic.rs`): the step it happened in and every step
+after it fail at once with the panic's message and location, instead of waiting for an engine that is gone, and the
+runner fails the test with it when no step came after (`Driver::unreported_stop`). The panic is still printed by the
+hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's own Rust code is not one: the core
+catches it and the app keeps running.
+
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
 an inline view or image on the line its character wraps to) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
