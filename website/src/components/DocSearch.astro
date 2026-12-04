@@ -81,6 +81,7 @@ const copy = isZh
   trigger?.addEventListener('click', open);
   modal?.addEventListener('input', syncEmptyState);
   modal?.addEventListener('click', (event) => {
+    if (event.target !== modal) return;
     const box = modal.getBoundingClientRect();
     const outside = event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom;
     if (outside) modal.close();
