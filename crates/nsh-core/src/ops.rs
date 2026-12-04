@@ -2424,6 +2424,15 @@ pub enum ScreenProp {
     /// `animation`: how the page enters and leaves.
     #[prop(js = "animation", on = SCREEN)]
     Animation(ScreenAnimation),
+    /// `ios={{ zoomTransition }}` (iOS 18+; elsewhere and on older iOS
+    /// the page moves with its `animation`): the page zooms in from, and
+    /// back into, the shared element of this key (`sharedElement` /
+    /// `sharedBounds`) showing on the pages below it, as UIKit's
+    /// `preferredTransition = .zoom` does, the swipe back and the pinch
+    /// following the finger. No view showing with the key: the page moves
+    /// as without it.
+    #[prop(ios = "zoomTransition", on = SCREEN)]
+    ZoomTransition(Option<Arc<str>>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view
     /// controller's `preferredStatusBarStyle` decides it on iOS. The most
@@ -3643,6 +3652,24 @@ pub enum Prop {
     /// How a view that follows an element moves when it follows another
     /// one (`View::follow_transition`); `None` jumps there.
     FollowTransition(Option<crate::LayoutTransition>),
+    /// `sharedElement`: the view is the element of this key. A view that
+    /// comes in the commit that releases another one with the same key
+    /// starts at the frame that one showed at and moves to its own
+    /// (`View::shared_element`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedElement")]
+    SharedElement(Option<std::sync::Arc<str>>),
+    /// `sharedBounds`: the view is the container of this key, whose
+    /// content differs at its two ends: it pairs and moves as a
+    /// `sharedElement` does, its content crossfading with its pair's and
+    /// its corners going from its pair's to its own
+    /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedBounds")]
+    SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedTransition`: how a shared element moves from its pair's
+    /// frame, as a layout animation's phase (`{ type, duration, stiffness,
+    /// damping, mass, bezier }`); `null`: ease in and out over 300ms.
+    #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
+    SharedTransition(Option<crate::LayoutTransition>),
     /// `uniforms` (shaders): the values of the members of the shader's
     /// `struct Uniforms`, by name: numbers, colors, lists of them (vectors,
     /// arrays of `vec4f`) and animated values, which move it natively.

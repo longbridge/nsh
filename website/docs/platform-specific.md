@@ -95,6 +95,7 @@ What exists today:
 | `.header_right_system_item(..)` | `ios={{ headerRightSystemItem }}` | `NavPage` | UIKit's own bar button at the end of the header, pressing `headerRight`. |
 | `.header_left_system_item(..)` | `ios={{ headerLeftSystemItem }}` | `NavPage` | UIKit's own bar button at the start of the header, pressing `headerLeft`. |
 | `.header_right_symbol(..)` | `ios={{ headerRightSymbol }}` | `NavPage` | UIKit's own bar button showing an SF Symbol at the end of the header, pressing `headerRight`. |
+| `.ios_zoom_transition(..)` | `ios={{ zoomTransition }}` | `NavPage` | iOS 18+: UIKit's zoom transition from the view with that shared element key on the pages below. |
 | `.header_left_symbol(..)` | `ios={{ headerLeftSymbol }}` | `NavPage` | UIKit's own bar button showing an SF Symbol at the start of the header, pressing `headerLeft`. |
 | `.header_right_items(..)` | `ios={{ headerRightItems }}` | `NavPage` | Several UIKit bar buttons at the end of the header; each takes `onPress` / a `nsh/desktop` `MenuItem` menu; see [Navigation](./navigation.md). |
 | `.header_left_items(..)` | `ios={{ headerLeftItems }}` | `NavPage` | The same at the start of the header. |

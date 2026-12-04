@@ -2113,6 +2113,9 @@ impl Mounter {
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
             MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
             MountItem::ScreenConfig { id, config } => {
+                // Found before the screen is borrowed; it lives on a page
+                // below, already mounted.
+                let zoom = config.zoom_source.and_then(|s| self.ui_view(s));
                 if let Some(Slot {
                     native: Native::Screen(screen),
                     ..
@@ -2123,6 +2126,7 @@ impl Mounter {
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
                     screen.set_hides_bottom_bar(hides);
+                    screen.set_zoom_source(zoom.as_deref());
                     self.dirty_headers.push(id);
                     if let Some(&stack) = self.hosts.get(&id) {
                         self.dirty_stacks.push(stack);
