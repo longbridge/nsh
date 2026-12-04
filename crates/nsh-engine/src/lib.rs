@@ -1601,8 +1601,7 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
-enum Message {
-    Event(NodeId, EventKind, EventPayload),
+enum Message {    Event(NodeId, EventKind, EventPayload),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -1907,7 +1906,9 @@ impl EngineControl {
     /// Reports the device's confirmed pipeline refusal for a fill's mounted
     /// [source revision](nsh_core::shader::ShaderLayer::source_revision).
     pub fn shader_pipeline_refused(&self, id: NodeId, source_revision: u64) {
-        let _ = self.tx.send(Message::ShaderPipelineRefused(id, source_revision));
+        let _ = self
+            .tx
+            .send(Message::ShaderPipelineRefused(id, source_revision));
     }
 
     /// Reports the displays (desktops: on start, in

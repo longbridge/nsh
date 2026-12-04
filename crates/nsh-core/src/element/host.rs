@@ -593,7 +593,11 @@ impl ShaderView {
     /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
     /// transitions do not report this event.
     pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
-        self.listen(EventKind::Error, listener.into_listener(), events::shader_error)
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
     }
 
     /// The program that draws its box, compiled once with

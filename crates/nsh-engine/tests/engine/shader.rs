@@ -111,16 +111,25 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
         rx.try_iter().flat_map(|b| b.items).collect::<Vec<_>>()
     };
     let fill = |items: &[MountItem]| {
-        items.iter().find_map(|item| match item {
-            MountItem::Shader { id, layer: Some(layer) } => Some((*id, layer.source_revision)),
-            _ => None,
-        }).unwrap()
+        items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Shader {
+                    id,
+                    layer: Some(layer),
+                } => Some((*id, layer.source_revision)),
+                _ => None,
+            })
+            .unwrap()
     };
     let texts = |items: &[MountItem]| {
-        items.iter().filter_map(|item| match item {
-            MountItem::Text { text, .. } => Some(text.text.clone()),
-            _ => None,
-        }).collect::<Vec<_>>()
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
     let (id, a) = fill(&pump(&mut engine));
     control.dispatch_event(id, EventKind::Press, EventPayload::None);
@@ -137,7 +146,10 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
     assert!(texts(&pump(&mut engine)).is_empty());
     control.shader_pipeline_refused(id, current);
     control.shader_pipeline_refused(id, current);
-    assert_eq!(texts(&pump(&mut engine)), [r#"2:{"message":"Shader pipeline refused"}"#]);
+    assert_eq!(
+        texts(&pump(&mut engine)),
+        [r#"2:{"message":"Shader pipeline refused"}"#]
+    );
 }
 
 #[test]
