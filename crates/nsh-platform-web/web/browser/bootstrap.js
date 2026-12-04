@@ -4969,7 +4969,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5451,9 +5451,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
