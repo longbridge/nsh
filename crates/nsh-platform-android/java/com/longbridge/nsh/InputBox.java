@@ -78,7 +78,7 @@ final class InputBox extends FrameLayout implements Node {
     private boolean watching;
     /** `pasteBehavior` is `"insert"`: a paste inserts its text. */
     boolean pasteInserts = true;
-    /** `pasteMaxSize`: the largest pasted file read, in bytes (-1: any the heap holds). */
+    /** `pasteMaxSize`: the largest pasted file read, in bytes (-1: any up to {@code Integer.MAX_VALUE}). */
     int pasteMaxSize = -1;
     /** The EditText's own floating text toolbar (its selection or insertion action mode), while it is open. */
     private android.view.ActionMode textActions;
@@ -376,20 +376,26 @@ final class InputBox extends FrameLayout implements Node {
 
     /**
      * Reports what {@code clip} holds (`onPaste`), if the app listens: its text,
-     * its images' bytes (read from their content URIs as the user pastes; one
-     * larger than {@link #pasteMaxSize} or the Java heap holds is not read, only
-     * its name, type and size reported) and local files' URLs. True when it
-     * reported.
+     * its images' bytes (opened from their content URIs as the user pastes and
+     * read by the engine into native memory; one larger than {@link
+     * #pasteMaxSize} or than memory holds is not read, only its name, type and
+     * size reported) and local files' URLs. True when it reported.
      */
     boolean pasted(android.content.ClipData clip) {
         if (!mounter.wants(id, Native.PASTE)) return false;
+        java.util.ArrayList<Picker.Opened> images = new java.util.ArrayList<>();
+        try {
+            pasted(clip, images);
+        } finally {
+            Picker.Opened.closeAll(images);
+        }
+        return true;
+    }
+
+    /** {@link #pasted(android.content.ClipData)}, the images it opens kept in {@code images} for it to close. */
+    private void pasted(android.content.ClipData clip, java.util.ArrayList<Picker.Opened> images) {
         StringBuilder text = new StringBuilder();
-        java.util.ArrayList<byte[]> images = new java.util.ArrayList<>();
         java.util.ArrayList<String> uris = new java.util.ArrayList<>();
-        java.util.ArrayList<String> largeNames = new java.util.ArrayList<>();
-        java.util.ArrayList<String> largeTypes = new java.util.ArrayList<>();
-        java.util.ArrayList<Long> largeLengths = new java.util.ArrayList<>();
-        int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
         android.content.ContentResolver resolver = getContext().getContentResolver();
         for (int i = 0; i < clip.getItemCount(); i++) {
             android.content.ClipData.Item item = clip.getItemAt(i);
@@ -406,27 +412,17 @@ final class InputBox extends FrameLayout implements Node {
             String type = resolver.getType(uri);
             if (type != null && type.startsWith("image/")) {
                 try {
-                    Picker.Picked file = Picker.readFile(resolver, uri, maxBytes);
-                    if (file.bytes != null) {
-                        images.add(file.bytes);
-                    } else {
-                        largeNames.add(file.name);
-                        largeTypes.add(file.type);
-                        largeLengths.add(file.length);
-                    }
+                    images.add(Picker.open(resolver, uri));
                 } catch (Exception e) {
-                    android.util.Log.w("nsh", "a pasted image could not be read: " + e);
+                    android.util.Log.w("nsh", "a pasted image could not be opened: " + e);
                 }
             } else {
                 CharSequence t = item.coerceToText(getContext());
                 if (t != null) text.append(t);
             }
         }
-        long[] lengths = new long[largeLengths.size()];
-        for (int i = 0; i < lengths.length; i++) lengths[i] = largeLengths.get(i);
-        mounter.paste(id, text.toString(), images.toArray(new byte[0][]), uris.toArray(new String[0]),
-                largeNames.toArray(new String[0]), largeTypes.toArray(new String[0]), lengths);
-        return true;
+        int maxBytes = pasteMaxSize < 0 ? Integer.MAX_VALUE : pasteMaxSize;
+        mounter.paste(id, text.toString(), images, maxBytes, uris.toArray(new String[0]));
     }
 
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
