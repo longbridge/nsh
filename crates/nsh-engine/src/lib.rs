@@ -3998,6 +3998,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -4280,40 +4339,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4676,6 +4702,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);

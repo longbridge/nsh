@@ -3234,6 +3234,79 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A zoomable scroll view with `centerContent` reports its content's own
+/// extent on both axes: an image narrower than the viewport is what it
+/// centers, where a viewport-wide extent left it at the leading edge on
+/// every platform. Without either prop the cross axis spans the viewport.
+#[test]
+fn zoomable_centered_scroll_content_is_its_own_extent_on_both_axes() {
+    let mut c = core();
+    let zoom = |id, prop| Op::SetProp {
+        id,
+        prop: Prop::Scroll(prop),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(240.0)),
+                ],
+            ),
+            zoom(2, ScrollProp::MinZoom(1.0)),
+            zoom(2, ScrollProp::MaxZoom(8.0)),
+            zoom(2, ScrollProp::CenterContent(true)),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("height", StyleValue::Number(80.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let content = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollContent { id: 2, size } => Some(*size),
+            _ => None,
+        })
+    };
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // No longer centering, it spans the viewport's width again; centering
+    // again, it is its own width, with nothing else changed.
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(false))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(true))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // A view that does not zoom centers nothing.
+    apply(&mut c, vec![zoom(2, ScrollProp::MaxZoom(1.0))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+}
+
 /// A scroll view 236 points long on its axis with 8 points of padding
 /// around one child `child` long, and `extra` ops after.
 fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
