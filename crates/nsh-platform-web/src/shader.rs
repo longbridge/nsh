@@ -134,9 +134,8 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
             json!([s.word, kind])
         })
         .collect();
-    json!({
+    let mut encoded = json!({
         "key": format!("{:016x}", shader.hash()),
-        "sourceRevision": layer.source_revision.to_string(),
         "vs": program.vertex,
         "fs": program.fragment,
         "nsh": program.builtins_block,
@@ -164,6 +163,9 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
         "renderScale": layer.render_scale,
         "progress": layer.progress,
         "progressSlot": layer.progress_slot(),
-    })
-    .to_string()
+    });
+    if layer.role == ShaderRole::Fill && layer.source_revision != 0 {
+        encoded["sourceRevision"] = layer.source_revision.to_string().into();
+    }
+    encoded.to_string()
 }

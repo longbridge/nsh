@@ -99,6 +99,7 @@ const a = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }";
 const b = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 1.0, 1.0); }";
 mount(() => <Shader source={step() % 2 === 0 ? a : b}
   onPress={() => step.update(n => n + 1)}
+  onMouseMove={() => step.update(n => n + 1)}
   onError={e => errors.update(s => s + JSON.stringify(e))}>
   <Text>{step() + ":" + errors()}</Text>
 </Shader>);"#;
@@ -117,7 +118,7 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
                 MountItem::Shader {
                     id,
                     layer: Some(layer),
-                } => Some((*id, layer.source_revision)),
+                } => Some((*id, layer.clone())),
                 _ => None,
             })
             .unwrap()
@@ -131,16 +132,26 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
             })
             .collect::<Vec<_>>()
     };
-    let (id, a) = fill(&pump(&mut engine));
-    control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let (id, first) = fill(&pump(&mut engine));
+    let a = first.source_revision;
+    control.dispatch_event(
+        id,
+        EventKind::MouseMove,
+        EventPayload::Mouse(Default::default()),
+    );
     control.shader_pipeline_refused(id, a);
     let replacement = pump(&mut engine);
-    let (_, b) = fill(&replacement);
+    let (_, second) = fill(&replacement);
+    let b = second.source_revision;
+    assert_ne!(first, second);
     assert_eq!(texts(&replacement), ["1:"]);
 
     control.dispatch_event(id, EventKind::Press, EventPayload::None);
     let same_source_again = pump(&mut engine);
-    let (_, current) = fill(&same_source_again);
+    let (_, again) = fill(&same_source_again);
+    let current = again.source_revision;
+    assert_eq!(first, again);
+    assert_ne!(a, current);
     control.shader_pipeline_refused(id, a);
     control.shader_pipeline_refused(id, b);
     assert!(texts(&pump(&mut engine)).is_empty());
@@ -150,6 +161,67 @@ mount(() => <Shader source={step() % 2 === 0 ? a : b}
         texts(&pump(&mut engine)),
         [r#"2:{"message":"Shader pipeline refused"}"#]
     );
+}
+
+#[test]
+fn a_retained_shader_receives_its_refusal_once_when_its_ancestor_returns() {
+    use nsh_core::{ApproxTextEngine, EventKind, EventPayload};
+    use nsh_engine::LocalEngine;
+
+    let app = r#"import { mount, Shader, Text, View, signal } from "nsh";
+mount(() => {
+  const visible = signal(true), errors = signal(0);
+  const kept = <View><Shader source="fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }"
+    onError={() => errors.update(n => n + 1)} /></View>;
+  return <View onPress={() => visible.update(v => !v)}>
+    {visible() ? kept : null}<Text>{(visible() ? "in:" : "out:") + errors()}</Text>
+  </View>;
+});"#;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = crate::components::app_config(app, Default::default(), None, None);
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, crate::ChannelSink(tx)).unwrap();
+    let control = engine.control();
+    engine.pump();
+    let first: Vec<_> = rx.try_iter().flat_map(|batch| batch.items).collect();
+    let toggle = first
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let (id, revision) = first
+        .iter()
+        .find_map(|item| match item {
+            MountItem::Shader {
+                id,
+                layer: Some(layer),
+            } => Some((*id, layer.source_revision)),
+            _ => None,
+        })
+        .unwrap();
+    let press = || control.dispatch_event(toggle, EventKind::Press, EventPayload::None);
+    let texts = |engine: &mut LocalEngine<ApproxTextEngine>| {
+        engine.pump();
+        rx.try_iter()
+            .flat_map(|batch| batch.items)
+            .filter_map(|item| match item {
+                MountItem::Text { text, .. } => Some(text.text.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    press();
+    control.shader_pipeline_refused(id, revision);
+    control.shader_pipeline_refused(id, revision);
+    assert_eq!(texts(&mut engine), ["out:0"]);
+    press();
+    assert_eq!(texts(&mut engine), ["in:0", "in:1"]);
+    press();
+    control.shader_pipeline_refused(id, revision);
+    assert_eq!(texts(&mut engine), ["out:1"]);
+    press();
+    assert_eq!(texts(&mut engine), ["in:1"]);
 }
 
 #[test]

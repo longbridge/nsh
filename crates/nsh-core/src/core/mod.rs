@@ -1563,6 +1563,9 @@ pub struct Core<M: TextEngine> {
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
+    /// Confirmed refusals whose fills (or ancestors) are detached. Renderers
+    /// report a revision once, so reinsertion must not rely on another report.
+    detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
     /// `allowOrigin` may come later in the same render, so they are
@@ -1997,6 +2000,7 @@ impl<M: TextEngine> Core<M> {
             inset_warned: false,
             text_outside_warned: Default::default(),
             shaders: Default::default(),
+            detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
             pictured: Default::default(),
@@ -6379,18 +6383,48 @@ impl<M: TextEngine> Core<M> {
     #[doc(hidden)]
     pub fn shader_pipeline_refused(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
         let key = self.key(id).ok()?;
-        let node = &mut self.nodes[key as usize];
-        if !node.created || !node.mounted_events().contains(EventKind::Error) {
-            return None;
-        }
-        let state = node.shader.as_mut()?;
+        let node = &self.nodes[key as usize];
+        let state = node.shader.as_ref()?;
         if state.refused_revision == revision || state.layer.as_ref()?.source_revision != revision {
             return None;
         }
-        state.refused_revision = revision;
+        if !node.created || !self.in_tree(key) {
+            if !self.detached_shader_refusals.contains(&(id, revision)) {
+                self.detached_shader_refusals.push((id, revision));
+            }
+            return None;
+        }
+        if !node.mounted_events().contains(EventKind::Error) {
+            return None;
+        }
+        self.nodes[key as usize].shader.as_mut()?.refused_revision = revision;
         Some(EventPayload::Error {
             message: "Shader pipeline refused".into(),
         })
+    }
+
+    /// Resubmits retained fills' results after a commit reattaches them.
+    /// Delivery rechecks the revision and tree after earlier queued input.
+    #[doc(hidden)]
+    pub fn reattach_shader_refusals(&mut self, mut report: impl FnMut(NodeId, u64)) {
+        if self.detached_shader_refusals.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.detached_shader_refusals);
+        pending.retain(|&(id, revision)| {
+            let Ok(key) = self.key(id) else { return false };
+            let node = &self.nodes[key as usize];
+            let layer = node.shader.as_ref().and_then(|state| state.layer.as_ref());
+            if layer.is_none_or(|layer| layer.source_revision != revision) {
+                return false;
+            }
+            if node.created && self.in_tree(key) {
+                report(id, revision);
+                return false;
+            }
+            true
+        });
+        self.detached_shader_refusals = pending;
     }
 
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
@@ -6503,8 +6537,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        if layer == state.layer {
-            return;
+        match (&layer, &state.layer) {
+            (None, None) => return,
+            (Some(next), Some(old))
+                if next.source_revision == old.source_revision && next == old =>
+            {
+                return;
+            }
+            _ => {}
         }
         let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
             l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()

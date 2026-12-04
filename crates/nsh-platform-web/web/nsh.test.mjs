@@ -2437,10 +2437,12 @@ test("Shader reports a GL compile or link refusal once for the current mount", a
     player.op_sh(["sh", 2, { ...shaderLayer(0, key), sourceRevision: String(revision), words }]));
   const first = 9007199254740993n;
   mount(1, first);
-  el._events.add("onError");
+  el.isConnected = false;
   mount(1, first, [1]);
   await Promise.resolve();
-  assert.deepEqual(notices, [[2, first]]);
+  assert.deepEqual(notices, [[2, first]], "the core receives the refusal even while the view is detached");
+  el.isConnected = true;
+  el._events.add("onError");
   mount(1, first, [2]);
   compiled = true;
   linked = false;

@@ -352,7 +352,8 @@ A valid shader can still be refused by the device when it builds its pipeline. O
 `onError={({ message }) => …}` (Rust: `.on_error(|e: &ShaderErrorEvent| …)`) reports that refusal once for
 the current source, so the app can replace just that view with a canvas or image. The event's `message` is
 `"Shader pipeline refused"`, without driver diagnostics. Changing uniforms does not repeat it, and a
-late refusal for a replaced source is ignored. Waiting for the first frame, a source validation error
+late refusal for a replaced source is ignored. A view kept off the tree hears its refusal when it returns
+with the same source. Waiting for the first frame, a source validation error
 and a device without shader support do not raise this event. It does not change `shadersAvailable()`.
 
 ## Rules and limits

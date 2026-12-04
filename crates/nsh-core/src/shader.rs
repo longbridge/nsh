@@ -1176,7 +1176,8 @@ pub struct UniformSlot {
 
 /// A shader as a view shows it: the program, the words of its uniforms
 /// as the app set them, and the slots of its animated values.
-#[derive(Debug, Clone, PartialEq)]
+/// Equality compares what it draws, not the assignment's revision.
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ShaderLayer {
     /// The program.
@@ -1208,6 +1209,20 @@ pub struct ShaderLayer {
     /// platform stretches a smaller frame over the box; `nsh.scale`
     /// reports the pixels per point it renders at.
     pub render_scale: f32,
+}
+
+impl PartialEq for ShaderLayer {
+    fn eq(&self, other: &Self) -> bool {
+        self.shader == other.shader
+            && self.uniforms == other.uniforms
+            && self.slots == other.slots
+            && self.nodes == other.nodes
+            && self.paused == other.paused
+            && self.role == other.role
+            && self.overflow == other.overflow
+            && self.progress == other.progress
+            && self.render_scale == other.render_scale
+    }
 }
 
 impl ShaderLayer {

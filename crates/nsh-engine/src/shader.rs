@@ -1592,6 +1592,7 @@ mod tests {
 
         let mut effect = layer(source, &[]);
         Arc::make_mut(&mut effect).role = ShaderRole::Effect;
+        Arc::make_mut(&mut effect).source_revision = 4;
         view.set_layer(Some(effect));
         assert_eq!(lookup(&mut view, Pipeline::Refused), None);
     }

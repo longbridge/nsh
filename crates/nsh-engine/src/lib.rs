@@ -1601,7 +1601,8 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 /// once): a task that keeps waking itself leaves the engine busy.
 const MAX_FLUSH_ROUNDS: usize = 64;
 
-enum Message {    Event(NodeId, EventKind, EventPayload),
+enum Message {
+    Event(NodeId, EventKind, EventPayload),
     Scroll(NodeId, Point<Points>, u32),
     KeyScrolled(NodeId, nsh_core::scroll::KeyMove),
     Kept(Vec<NodeId>),
@@ -3174,12 +3175,16 @@ impl<M: TextEngine + 'static> Driver<M> {
                 // A preceding handler may have replaced the source in this same
                 // turn. Apply its JS ops and Rust bindings before checking the result.
                 let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
                 let batch = self.state.commit(script);
                 if !self.quitting {
                     self.state.submit_mount(&*self.sink, batch);
                 }
                 if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
-                    self.state.events.push(JsEvent::Event(id, EventKind::Error, payload));
+                    self.state
+                        .events
+                        .push(JsEvent::Event(id, EventKind::Error, payload));
                     self.state.deliver_events(script);
                 }
                 true
@@ -4482,6 +4487,12 @@ impl<M: TextEngine> State<M> {
                 self.core.node_count(),
             );
         }
+        self.core.reattach_shader_refusals(|id, revision| {
+            let _ = self
+                .net
+                .tx
+                .send(Message::ShaderPipelineRefused(id, revision));
+        });
         merged
     }
 

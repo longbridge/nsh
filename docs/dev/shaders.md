@@ -96,7 +96,8 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
   Uniform, scale and pause updates keep it. Only a confirmed backend pipeline refusal reports the node id and
   revision through `EngineControl::shader_pipeline_refused`. Before delivering `onError` the engine applies pending
   source changes, and the core checks the current revision and drops duplicates. This rejects late results even
-  if the view returns to the original source or its id is reused. The app receives an event with a single
+  if the view returns to the original source or its id is reused. A detached fill waits: if it rejoins the tree
+  with the same source, the core resubmits the refusal for delivery. The app receives an event with a single
   `message` field (`ShaderErrorEvent` in Rust), not a revision or driver diagnostic. Other shader roles and the surface's
   shader availability do not change.
 

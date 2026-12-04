@@ -55163,20 +55163,19 @@ fn a_pipeline_refusal_does_not_follow_a_source_to_another_node_or_lifetime() {
     let old = mount(&mut c, 2);
     let other = mount(&mut c, 4);
     assert_eq!(c.shader_pipeline_refused(4, old), None);
-    apply(
-        &mut c,
-        vec![
-            Op::Remove {
-                parent: ROOT_ID,
-                child: 2,
-            },
-            Op::Release { id: 2 },
-        ],
-    );
+    c.apply(Op::Remove {
+        parent: ROOT_ID,
+        child: 2,
+    })
+    .unwrap();
+    c.commit();
+    assert_eq!(c.shader_pipeline_refused(2, old), None);
+    c.apply(Op::Release { id: 2 }).unwrap();
     c.commit();
     assert_eq!(c.shader_pipeline_refused(2, old), None);
     let new = mount(&mut c, 2);
     assert_eq!(c.shader_pipeline_refused(2, old), None);
+    c.reattach_shader_refusals(|_, _| panic!("a released fill has no pending refusal"));
     let error = Some(EventPayload::Error {
         message: "Shader pipeline refused".into(),
     });

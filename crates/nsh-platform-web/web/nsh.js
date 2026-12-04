@@ -4919,12 +4919,12 @@ class Player {
     const gl = this.shaderGl();
     if (!gl || gl.isContextLost()) return false;
     const program = this.shaderProgram(gl, layer);
-    if (program === false && layer.role === 0 && el && el._refusedRevision !== layer.sourceRevision) {
-      const revision = layer.sourceRevision;
+    const revision = layer.sourceRevision;
+    if (program === false && revision && el && el._refusedRevision !== revision) {
       el._refusedRevision = revision;
-      // Its event mask may come later in the batch, or a new source may replace it.
+      // The core handles attachment and listeners; only a replaced view or source is stale.
       queueMicrotask(() => {
-        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision && el._events.has("onError")) {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision) {
           this.call((w) => w.nsh_shader_pipeline_refused(el._id, BigInt(revision)));
         }
       });
