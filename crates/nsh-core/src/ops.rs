@@ -292,6 +292,7 @@ events! {
     DragOver = "onDragOver": "A drag the drop destination takes moved over it, and as it came (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core).",
     DragLeave = "onDragLeave": "A drag left the drop destination without dropping on it: it moved away, ended elsewhere or was cancelled (payload: [`EventPayload::Drag`]; raised by the core).",
     Drop = "onDrop": "A drag was let go over the view, a drop destination that takes it (payload: [`EventPayload::Drag`] with the pointer in it; raised by the core). Listening makes a view a drop destination.",
+    ShareText = "onShareText": "Text another app shared to this app (root only; payload: `text`, `subject`, [`crate::share_text`]); the core keeps what came before the app listened ([`crate::element::next_open_text`]).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
