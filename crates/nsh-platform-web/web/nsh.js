@@ -8041,7 +8041,14 @@ class Player {
     if (url !== el._src) {
       el._src = url;
       if (url) video.src = url;
-      else video.removeAttribute("src");
+      else {
+        // Removing `src` leaves the old video playing: `load()` without one
+        // unloads it, and fires no `pause` to stop the progress events.
+        clearInterval(el._progressTimer);
+        el._progressTimer = 0;
+        video.removeAttribute("src");
+        video.load();
+      }
     }
     el._progressInterval = progressInterval > 0 ? progressInterval : 250;
     video.muted = muted;
