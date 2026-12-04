@@ -618,6 +618,7 @@ impl Surface {
         if self.answer_late.load(Ordering::Acquire) {
             return;
         }
+        crate::text_input::flush_pending();
         let (tx, rx) = crossbeam_channel::bounded(1);
         let late = self.answer_late.clone();
         match &*self.control.borrow() {
