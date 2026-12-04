@@ -608,7 +608,7 @@ fn new_indices_of(diff: &ListDiff, olds: &[Option<u32>]) -> Vec<Option<u32>> {
     }
     sorted.sort_unstable();
     let mut at = 0;
-    for run in &diff.runs {
+    for run in diff.runs() {
         if let Some(from) = run.from() {
             let start = sorted.partition_point(|&(old, _)| old < from);
             for &(old, n) in &sorted[start..] {
@@ -2470,7 +2470,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 1, len: 239 },
                 DiffRun::Inserted { len: 1 }
@@ -2548,7 +2548,7 @@ mod tests {
         let diffs = diffs(&ops);
         assert_eq!(diffs.len(), 1, "{diffs:?}");
         assert_eq!(
-            diffs[0].runs,
+            diffs[0].runs(),
             [
                 DiffRun::Kept { from: 0, len: 2 },
                 DiffRun::Moved { from: 10, len: 1 },
