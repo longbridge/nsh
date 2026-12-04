@@ -1315,6 +1315,11 @@ final class Mounter {
         return Decor.of(v);
     }
 
+    /** The background color of {@code v}'s decor changed: a native component box tells its component. */
+    private static void filled(View v) {
+        if (v instanceof ComponentBox) ((ComponentBox) v).filled();
+    }
+
     private void style(ByteBuffer b) {
         int id = b.getInt();
         View v = views.get(id);
@@ -1500,6 +1505,7 @@ final class Mounter {
                 if (colors) {
                     decor.fill = lerpColor(from.fill, fill, t);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
+                    filled(v);
                 }
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
@@ -1546,6 +1552,7 @@ final class Mounter {
         if (decor != null && colors) {
             decor.fill = from.fill;
             System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
+            filled(v);
         }
         if (clip) decor.clipPath = clipNow;
         a.start();
@@ -1757,6 +1764,7 @@ final class Mounter {
             decor.fill = d.background;
             System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
             v.invalidate();
+            filled(v);
         }
         if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
     }
@@ -2232,6 +2240,7 @@ final class Mounter {
                 if (decor != null && decor.fill != color) {
                     decor.fill = color;
                     v.invalidate();
+                    filled(v);
                 }
                 break;
             }
