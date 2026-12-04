@@ -6465,6 +6465,11 @@ impl<M: TextEngine> Core<M> {
             };
             self.overlay_hover(id, kind, at);
         }
+        // A press or a context menu ends what the pointer's rest showed, as
+        // the systems' tooltips hide on a click.
+        if matches!(kind, EventKind::PressDown | EventKind::ContextMenu) {
+            self.overlay_pressed();
+        }
         // A download event's listener gets a handle bound to the native
         // web view node the platform reported, not the component host its
         // handlers were registered on: only this dispatch can make one.
