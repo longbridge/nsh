@@ -181,10 +181,11 @@ struct Node<H: Host> {
     failed: bool,
     /// Monotonic run token of the latest started execution of this node.
     last_run: u64,
-    /// The epoch of the node's latest queue entry.
-    queue_epoch: u32,
-    /// Whether the node's latest queue entry still waits in a scheduler queue.
-    queued: bool,
+    /// Left dirty when runaway protection discarded its queue entry. The
+    /// next write through one of its sources schedules it again. The bit is
+    /// meaningful only for a dirty node; it is cleared when the node runs or
+    /// is queued again.
+    orphaned: bool,
 }
 
 impl<H: Host> Node<H> {
@@ -209,23 +210,12 @@ impl<H: Host> Node<H> {
             disposing: false,
             failed: false,
             last_run: 0,
-            queue_epoch: 0,
-            queued: false,
+            orphaned: false,
         }
     }
 
     fn is_computation(&self) -> bool {
         matches!(self.kind, Kind::Memo | Kind::Effect | Kind::UserEffect)
-    }
-
-    /// Whether invalidating this node must give it a new queue entry. One
-    /// without a waiting entry needs one. An effect's waiting entry is
-    /// always reached later in this flush, so it keeps that place, as in
-    /// Solid. A clean memo gets one even so: `look_upstream` marks the memo
-    /// it brings up to date clean while its entry waits in a suspended
-    /// outer queue, and the read needs it updated in the active round.
-    fn needs_entry(&self) -> bool {
-        !self.queued || (self.state == CLEAN && self.kind == Kind::Memo)
     }
 }
 
@@ -262,16 +252,6 @@ pub struct SavedOwner {
     last_run: u64,
 }
 
-/// A computation waiting in a scheduler queue. The epoch names the node's
-/// latest entry, so an older entry cannot consume its place. Entries do not
-/// outlive their round; wrapping the clock onto a live epoch would take 2^32
-/// enqueues before that round ends.
-#[derive(Clone, Copy)]
-struct Queued {
-    id: u32,
-    epoch: u32,
-}
-
 /// The nodes and the scheduler's state.
 pub struct Graph<H: Host> {
     nodes: Vec<Node<H>>,
@@ -280,12 +260,11 @@ pub struct Graph<H: Host> {
     owner: u32,
     /// Solid's `Updates`: computations to run in this round (`None`: not
     /// in a round).
-    updates: Option<Vec<Queued>>,
+    updates: Option<Vec<u32>>,
     /// Solid's `Effects`.
-    effects: Option<Vec<Queued>>,
+    effects: Option<Vec<u32>>,
     exec: u64,
     runs: u64,
-    queue_clock: u32,
     /// Monotonic per-run counter used to ignore superseded failure rollbacks.
     run_seq: u64,
     /// The generation a slot added at the end starts at: above every
@@ -311,7 +290,6 @@ impl<H: Host> Graph<H> {
             effects: None,
             exec: 0,
             runs: 0,
-            queue_clock: 0,
             run_seq: 0,
             floor: 1,
             companions: rustc_hash::FxHashMap::default(),
@@ -701,53 +679,31 @@ impl<H: Host> Graph<H> {
 
     /// A round ended: the runaway count starts over.
     pub fn reset_runs(&mut self) {
+        // A write made while the aborted round unwound can dirty another
+        // computation after protection has already fired. Mark what is still
+        // dirty once the round is over so those writes are recoverable too.
+        if self.runs > MAX_RUNS {
+            for n in &mut self.nodes {
+                if n.is_computation() && !n.disposed && n.state != CLEAN {
+                    n.orphaned = true;
+                }
+            }
+        }
         self.runs = 0;
-    }
-
-    fn queue_entry(&mut self, id: u32) -> Queued {
-        self.queue_clock = self.queue_clock.wrapping_add(1);
-        let epoch = self.queue_clock;
-        let n = &mut self.nodes[id as usize];
-        n.queue_epoch = epoch;
-        n.queued = true;
-        Queued { id, epoch }
     }
 
     /// Queues user effect `id` after the render effects of the round.
     pub fn queue_effect(&mut self, id: u32) {
-        let entry = self.queue_entry(id);
         match &mut self.effects {
-            Some(q) => q.push(entry),
-            None => self.effects = Some(vec![entry]),
+            Some(q) => q.push(id),
+            None => self.effects = Some(vec![id]),
         }
     }
 
     fn queue_update(&mut self, id: u32) {
-        let entry = self.queue_entry(id);
         match &mut self.updates {
-            Some(q) => q.push(entry),
-            None => self.updates = Some(vec![entry]),
-        }
-    }
-
-    fn entry_live(&self, entry: Queued) -> bool {
-        self.nodes
-            .get(entry.id as usize)
-            .is_some_and(|n| n.queue_epoch == entry.epoch && n.queued)
-    }
-
-    fn take_queued(&mut self, entry: Queued) -> Option<u32> {
-        let n = self.nodes.get_mut(entry.id as usize)?;
-        if n.queue_epoch != entry.epoch || !n.queued {
-            return None;
-        }
-        n.queued = false;
-        Some(entry.id)
-    }
-
-    fn unqueue_all(&mut self) {
-        for n in &mut self.nodes {
-            n.queued = false;
+            Some(q) => q.push(id),
+            None => self.updates = Some(vec![id]),
         }
     }
 
@@ -832,20 +788,24 @@ impl<H: Host> Graph<H> {
                 continue;
             }
             let clean = n.state == CLEAN;
-            let requeue = n.needs_entry();
+            let orphaned = !clean && n.orphaned;
             let kind = n.kind;
-            if clean {
-                self.nodes[o as usize].state = PENDING;
-            }
-            if requeue {
+            let observed = !n.observers.is_empty();
+            if clean || orphaned {
+                if clean {
+                    self.nodes[o as usize].state = PENDING;
+                }
                 if kind == Kind::Memo {
                     self.queue_update(o);
                 } else {
                     self.queue_effect(o);
                 }
-            }
-            if (clean || requeue) && !self.nodes[o as usize].observers.is_empty() {
-                self.mark_downstream(o);
+                if orphaned {
+                    self.nodes[o as usize].orphaned = false;
+                }
+                if observed {
+                    self.mark_downstream(o);
+                }
             }
         }
     }
@@ -986,22 +946,10 @@ fn run_queued_updates<H: Host>(h: H) {
     let mut i = 0;
     while let Some(next) = g(h).updates.as_ref().and_then(|q| q.get(i).copied()) {
         i += 1;
-        if !g(h).entry_live(next) {
-            continue;
-        }
-        // A memo can be brought up to date by a read before its entry is
-        // reached. Such an entry is only queue noise: consume it without
-        // spending the round's run budget on a computation that will not run.
-        if g(h).nodes[next.id as usize].state == CLEAN {
-            g(h).take_queued(next);
-            continue;
-        }
         if !count_run(h) {
             break;
         }
-        if let Some(id) = g(h).take_queued(next) {
-            run_top(h, id);
-        }
+        run_top(h, next);
     }
     g(h).updates = None;
 }
@@ -1013,11 +961,12 @@ fn count_run<H: Host>(h: H) -> bool {
     if graph.runs <= MAX_RUNS {
         return true;
     }
-    graph.unqueue_all();
     graph.updates = Some(Vec::new());
-    // Keep the round's effect collection open: otherwise a nested memo read
-    // would mistake itself for the outermost round and reset the run count
-    // while the computation that called it is still in this aborted flush.
+    // Keep collecting effects: `effects` is also how a nested memo read
+    // knows that an outer round exists. If it became `None`, that read would
+    // end as the outermost round, reset `runs`, and let the aborted flush
+    // resume. Effects made after the abort run at once instead of joining a
+    // queue this round discards.
     graph.effects = Some(Vec::new());
     if graph.runs == MAX_RUNS + 1 {
         h.runaway();
@@ -1026,24 +975,12 @@ fn count_run<H: Host>(h: H) -> bool {
 }
 
 /// Solid's `runEffects` with user effects after the render effects.
-fn run_effects<H: Host>(h: H, effects: &[Queued]) {
+fn run_effects<H: Host>(h: H, effects: &[u32]) {
     for user in [false, true] {
         for &e in effects {
-            if !g(h).entry_live(e) {
-                continue;
-            }
-            let kind = g(h).nodes[e.id as usize].kind;
-            if (kind == Kind::UserEffect) != user {
-                continue;
-            }
-            if g(h).nodes[e.id as usize].state == CLEAN {
-                g(h).take_queued(e);
-                continue;
-            }
-            if count_run(h)
-                && let Some(id) = g(h).take_queued(e)
-            {
-                run_top(h, id);
+            let kind = g(h).nodes[e as usize].kind;
+            if (kind == Kind::UserEffect) == user && count_run(h) {
+                run_top(h, e);
             }
         }
     }
@@ -1091,8 +1028,10 @@ fn run_top<H: Host>(h: H, id: u32) {
 
 /// Solid's `lookUpstream`: brings the stale memos `id` reads up to date.
 fn look_upstream<H: Host>(h: H, id: u32, ignore: u32) {
-    g(h).nodes[id as usize].state = CLEAN;
-    let generation = g(h).nodes[id as usize].generation;
+    let n = &mut g(h).nodes[id as usize];
+    n.state = CLEAN;
+    n.orphaned = false;
+    let generation = n.generation;
     let mut i = 0;
     loop {
         let graph = g(h);
@@ -1125,7 +1064,9 @@ pub fn update_computation<H: Host>(h: H, id: u32) {
         return;
     }
     let generation = g(h).nodes[id as usize].generation;
-    g(h).nodes[id as usize].failed = false;
+    let n = &mut g(h).nodes[id as usize];
+    n.failed = false;
+    n.orphaned = false;
     clean_node(h, id);
     // A cleanup let the node go: nothing runs in its slot.
     if g(h).left(id, generation) {
@@ -1253,22 +1194,26 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         while i < graph.nodes[id as usize].observers.len() {
             let o = graph.nodes[id as usize].observers[i].0;
             i += 1;
-            let n = &graph.nodes[o as usize];
-            if n.disposed {
+            if graph.nodes[o as usize].disposed {
                 continue;
             }
+            let n = &graph.nodes[o as usize];
             let clean = n.state == CLEAN;
-            let requeue = n.needs_entry();
+            let orphaned = !clean && n.orphaned;
             let kind = n.kind;
-            if requeue {
+            let observed = !n.observers.is_empty();
+            if clean || orphaned {
                 if kind == Kind::Memo {
                     graph.queue_update(o);
                 } else {
                     graph.queue_effect(o);
                 }
-            }
-            if (clean || requeue) && !graph.nodes[o as usize].observers.is_empty() {
-                graph.mark_downstream(o);
+                if orphaned {
+                    graph.nodes[o as usize].orphaned = false;
+                }
+                if observed {
+                    graph.mark_downstream(o);
+                }
             }
             graph.nodes[o as usize].state = STALE;
         }
@@ -1353,7 +1298,6 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     let n = &mut g(h).nodes[id as usize];
     n.disposed = true;
     n.disposing = true;
-    n.queued = false;
     // Code running under it goes on under no owner it could reuse the slot
     // of: what it makes from now on goes at once (its cleanups' too).
     if g(h).owner == id {
@@ -1365,6 +1309,7 @@ pub fn dispose<H: Host>(h: H, id: u32) {
     let n = &mut graph.nodes[id as usize];
     n.disposing = false;
     n.state = CLEAN;
+    n.orphaned = false;
     if n.handle {
         let func = n.func.take();
         let context = n.context.take();
@@ -1412,17 +1357,12 @@ pub fn effect<H: Host>(h: H, kind: Kind, func: H::Func, value: H::Value) -> u32 
     let id = graph.computation(kind, func, value);
     if gone {
         dispose(h, id);
-    } else if kind == Kind::UserEffect && graph.effects.is_some() {
-        if graph.runs <= MAX_RUNS {
-            graph.queue_effect(id);
-        } else {
-            // The aborted flush keeps collecting effects (`count_run`) but
-            // runs nothing more, so a user effect made now runs at once. A
-            // dropped entry would lose it for good, since it has read nothing
-            // a write could queue it from.
-            update_computation(h, id);
-        }
+    } else if kind == Kind::UserEffect && graph.effects.is_some() && graph.runs <= MAX_RUNS {
+        graph.queue_effect(id);
     } else {
+        // Once protection has fired, this round discards what is queued. A
+        // user effect made while it unwinds must run now, as it did when the
+        // abort closed the effect queue.
         update_computation(h, id);
     }
     id
