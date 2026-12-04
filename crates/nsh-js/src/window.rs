@@ -1248,12 +1248,19 @@ unsafe extern "C" fn window_component(
     // The app root declares the app's windows, open or not: `mount` makes
     // no implicit first window for a root that does.
     dom::note_declared_window(cx);
+    // Whether `open` lets the window open, notifying only when that
+    // changes: the scene follows the value, not each run of the expression
+    // that gives it, so a re-run that stays true leaves the open window
+    // (and its content) as it is, as other props re-running do.
+    let open_run = native(cx, window_open_run, 0, 0, &mut [props]);
+    let open = reactive::memo(cx, open_run, true);
     // A terminal app fills the terminal: its one surface is the app's, as
     // on the phones and the web, and no window root is made.
     if !windows_supported(cx) {
         // One surface: the scene is its content while `open`, and follows
         // `open` as a scene does on the desktops.
-        let run = native(cx, mobile_window_run, 0, 0, &mut [props]);
+        let run = native(cx, mobile_window_run, 0, 0, &mut [props, open]);
+        free(cx, open);
         let shown = reactive::memo(cx, run, false);
         return reactive::finish_value(cx, shown);
     }
@@ -1264,9 +1271,10 @@ unsafe extern "C" fn window_component(
     // object's flag) and `tick`, which runs the memo again.
     let state = new_object(cx);
     let tick = reactive::new_signal(cx, number(0.0));
-    let run = native(cx, window_run, 0, 0, &mut [props, state, tick]);
+    let run = native(cx, window_run, 0, 0, &mut [props, state, tick, open]);
     free(cx, state);
     free(cx, tick);
+    free(cx, open);
     let shown = reactive::memo(cx, run, false);
     reactive::finish_value(cx, shown)
 }
@@ -1280,12 +1288,38 @@ unsafe extern "C" fn mobile_window_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: one data value (props).
-    let props = unsafe { *data };
-    if !window_is_open(cx, props) {
+    // SAFETY: two data values (props, the `open` memo).
+    let (props, open) = unsafe { (*data, *data.add(1)) };
+    if !read_open(cx, open) {
         return qjs::JS_NULL;
     }
     get(cx, props, c"children")
+}
+
+/// `<Window>`'s `open` memo (data: props): whether it lets it open.
+unsafe extern "C" fn window_open_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (props).
+    let props = unsafe { *data };
+    if window_is_open(cx, props) {
+        qjs::JS_TRUE
+    } else {
+        qjs::JS_FALSE
+    }
+}
+
+/// Reads the `open` memo (tracked).
+fn read_open(cx: *mut JsContext, open: JsValue) -> bool {
+    let v = read(cx, open);
+    let on = truthy(cx, v);
+    free(cx, v);
+    on
 }
 
 /// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open.
@@ -1311,7 +1345,8 @@ fn flag(cx: *mut JsContext, state: JsValue, key: &CStr) -> bool {
     on
 }
 
-/// `<Window>`'s memo: its dialog root while it is open, else `null`.
+/// `<Window>`'s memo (data: props, state, tick, the `open` memo): its
+/// dialog root while it is open, else `null`.
 unsafe extern "C" fn window_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1320,11 +1355,10 @@ unsafe extern "C" fn window_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (props, state, tick).
-    let (props, state, tick) = unsafe { (*data, *data.add(1), *data.add(2)) };
+    // SAFETY: four data values (props, state, tick, the `open` memo).
+    let (props, state, tick, open) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     free(cx, read(cx, tick));
-    let open = window_is_open(cx, props);
-    if !open {
+    if !read_open(cx, open) {
         // The app followed (or closed it itself): the next `open` opens it.
         set(cx, state, c"closed", qjs::JS_FALSE);
         return qjs::JS_NULL;
