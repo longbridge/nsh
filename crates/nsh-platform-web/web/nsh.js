@@ -8723,6 +8723,8 @@ class Player {
     const el = player.el;
     if (!el) return;
     el.volume = Math.min(1, Math.max(0, player.settings.volume));
+    // Loading a source resets the rate to the default one.
+    el.defaultPlaybackRate = player.settings.rate;
     el.playbackRate = player.settings.rate;
     el.loop = Boolean(player.settings.loop);
   }

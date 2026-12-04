@@ -6290,3 +6290,22 @@ test("registering replaces a component of that name and refuses NSH's own names"
   assert.throws(() => player.registerComponent("nsh/mobile.tabBar", () => ({})), /cannot register/);
   assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
 });
+
+test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  // As in a browser, loading a source resets the rate to the default one.
+  globalThis.Audio = class {
+    playbackRate = 1;
+    defaultPlaybackRate = 1;
+    set src(_) { this.playbackRate = this.defaultPlaybackRate; }
+    addEventListener() {}
+    getAttribute() { return "sound.mp3"; }
+    play() { return Promise.resolve(); }
+  };
+  const { player } = fakePlayer();
+  player.audioEvent = () => {};
+  player.playerOpen(1, "sound.mp3", { volume: 1, rate: 1.5, loop: false });
+  player.playerResume(1);
+  assert.equal(player.audioState().players.get(1).el.playbackRate, 1.5);
+});
