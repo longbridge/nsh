@@ -62,7 +62,7 @@ use crate::{
     compose::Composition,
     input::KeyEvent,
     surface::Surface,
-    view::{Hosted, NshView},
+    view::{Hosted, InvalidateTarget, NshView},
 };
 
 /// The timer that shows a window whose first frame did not come in time.
@@ -457,7 +457,7 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         invalid: Cell::new(false),
         painting: Cell::new(false),
         pending_release: Cell::new(false),
-        damage: Default::default(),
+        damage: crate::surface::Damage::new_full(id),
         positioned: Cell::new(false),
         reported: Cell::new(None),
         show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -466,13 +466,14 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         state: Cell::new(None),
     });
     let weak = Rc::downgrade(&window);
-    view.set_invalidate(Rc::new(move |view, rect| {
+    view.set_invalidate(Rc::new(move |target| {
         if let Some(window) = weak.upgrade() {
-            match rect {
-                Some(rect) => window.damage.view_rect(view, rect),
-                None => window.damage.view(view),
+            match target {
+                InvalidateTarget::All => invalidate(&window),
+                InvalidateTarget::View(view) => invalidate_view(&window, view),
+                InvalidateTarget::ViewRect(view, rect) => invalidate_view_rect(&window, view, rect),
+                InvalidateTarget::DetachedRect(rect) => invalidate_detached_rect(&window, rect),
             }
-            request_paint(&window);
         }
     }));
     surface.windows.borrow_mut().push(window.clone());
@@ -662,6 +663,25 @@ fn main_title(surface: &Surface) -> String {
 /// asked before it is).
 fn invalidate(window: &AppWindow) {
     window.damage.whole();
+    request_paint(window);
+}
+
+/// Asks for `view` and its subtree in `window` to be drawn again.
+fn invalidate_view(window: &AppWindow, view: &NshView) {
+    window.damage.view(view);
+    request_paint(window);
+}
+
+/// Asks for `rect` of `view` in `window` to be drawn again.
+fn invalidate_view_rect(window: &AppWindow, view: &NshView, rect: Bounds<Points>) {
+    window.damage.view_rect(view, rect);
+    request_paint(window);
+}
+
+/// Records the previously painted rectangle of a detached subtree in `window`
+/// and schedules a repaint.
+fn invalidate_detached_rect(window: &AppWindow, rect: crate::view::WindowRect) {
+    window.damage.invalidate_detached_rect(rect);
     request_paint(window);
 }
 
@@ -933,7 +953,7 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
                 hwnd: window.hwnd,
                 base: window.composition.as_deref(),
                 composition: web.as_deref(),
-                swap: &mut window.swap.borrow_mut(),
+                swap: &window.swap,
                 target_scale: &window.target_scale,
                 size: window.pixels.get(),
                 scale: window.scale.get(),
@@ -951,6 +971,32 @@ fn paint(surface: &Rc<Surface>, window: &AppWindow) {
     if deferred && crate::window::is_paintable(window.hwnd) && window.swap.borrow().is_some() {
         window.invalid.set(true);
     }
+    // Overlays shown beyond it changed with the rest of its tree: their popup
+    // windows draw them.
+    crate::popup::paint(surface);
+}
+
+/// The windows of the app's own whose anchored overlays may show in popup
+/// windows ([`crate::popup`]): each one's dialog root, native window and
+/// root view.
+pub(crate) fn hosts(surface: &Surface) -> Vec<(NodeId, HWND, NshView)> {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .filter(|w| !w.closed.get())
+        .map(|w| (w.id, w.hwnd, w.view.clone()))
+        .collect()
+}
+
+/// Whether `f` holds for one of [`hosts`] (its native window and root
+/// view), without collecting them: what each batch asks first.
+pub(crate) fn hosts_any(surface: &Surface, mut f: impl FnMut(HWND, &NshView) -> bool) -> bool {
+    surface
+        .windows
+        .borrow()
+        .iter()
+        .any(|w| !w.closed.get() && f(w.hwnd, &w.view))
 }
 
 // --- Policies ---------------------------------------------------------------------------
@@ -1447,7 +1493,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1503,7 +1549,7 @@ mod tests {
 
         let make_window = |surface: &Rc<Surface>, id: NodeId| -> (HWND, NshView) {
             let view = NshView::new(id, ViewKind::Modal);
-            view.set_invalidate(Rc::new(|_, _| {}));
+            view.set_invalidate(Rc::new(|_| {}));
             let attributes = WindowAttributes::default();
             let hwnd = crate::window::create_app_window(
                 surface,
@@ -1532,7 +1578,7 @@ mod tests {
                 invalid: Cell::new(false),
                 painting: Cell::new(false),
                 pending_release: Cell::new(false),
-                damage: Default::default(),
+                damage: crate::surface::Damage::new_full(id),
                 positioned: Cell::new(true),
                 reported: Cell::new(None),
                 show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1755,7 +1801,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -1810,7 +1856,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Waiting { focus: false }),
@@ -2675,7 +2721,7 @@ mod tests {
             invalid: Cell::new(false),
             painting: Cell::new(false),
             pending_release: Cell::new(false),
-            damage: Default::default(),
+            damage: crate::surface::Damage::new_full(id),
             positioned: Cell::new(true),
             reported: Cell::new(None),
             show_state: Cell::new(ShowState::Opened),
@@ -2821,5 +2867,76 @@ mod tests {
         })
         .join()
         .expect("isolated dialog owner test thread panicked");
+    }
+
+    #[test]
+    fn window_frame_releases_swap_borrow_before_items_placed() {
+        use std::rc::Weak;
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        struct ProbeHosted {
+            window: Weak<AppWindow>,
+            swap_unborrowed: Rc<Cell<Option<bool>>>,
+        }
+        impl crate::view::Hosted for ProbeHosted {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+            fn placed(&self, _rect: Option<RECT>) {
+                let unborrowed = self
+                    .window
+                    .upgrade()
+                    .is_some_and(|w| w.swap.try_borrow_mut().is_ok());
+                self.swap_unborrowed.set(Some(unborrowed));
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let app = crate::app::AppView::new(None, Default::default()).unwrap();
+        let surface = app.surface();
+        let sec_hwnd = open_test_window(surface, 96, None);
+        let sec = get(surface, 96).expect("test app window");
+        sec.show_state.set(ShowState::Opened);
+        sec.positioned.set(true);
+        sec.pixels.set((200, 140));
+        sec.view.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(200.0), Points(140.0)),
+        );
+
+        let swap_unborrowed = Rc::new(Cell::new(None));
+        let host = NshView::new(97, ViewKind::View);
+        host.insert_before(&sec.view, None);
+        host.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(10.0), Points(10.0)),
+            Size::new(Points(60.0), Points(40.0)),
+        );
+        host.state_mut().natives.push(crate::view::Native {
+            item: Rc::new(ProbeHosted {
+                window: Rc::downgrade(&sec),
+                swap_unborrowed: swap_unborrowed.clone(),
+            }),
+            rect: Bounds::new(
+                nsh_core::Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(60.0), Points(40.0)),
+            ),
+        });
+
+        // SAFETY: show test window without stealing focus.
+        let _ = unsafe { ShowWindow(sec_hwnd, SW_SHOWNOACTIVATE) };
+        if let Some(chain) = sec.swap.borrow().as_ref() {
+            let _ = chain.wait_ready();
+        }
+        sec.damage.whole();
+        paint(surface, &sec);
+        assert_eq!(
+            swap_unborrowed.get(),
+            Some(true),
+            "window_frame must drop its swap borrow before calling items_placed"
+        );
+
+        close_all(surface);
+        // SAFETY: destroying the test app host window.
+        let _ = unsafe { DestroyWindow(app.hwnd()) };
     }
 }

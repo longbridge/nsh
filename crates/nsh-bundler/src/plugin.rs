@@ -763,6 +763,16 @@ impl Plugin for NshPlugin {
         // (JSON, text and CSS modules are not code, whatever they say.)
         let meta = script && args.code.contains("import.meta");
         if !(jsx_module || entry || self.hot && script || meta) {
+            // Rolldown compiles it; its imports and re-exports of native
+            // modules are checked all the same.
+            if script {
+                let source_type = match args.module_type {
+                    ModuleType::Ts => SourceType::ts(),
+                    _ => SourceType::mjs(),
+                };
+                crate::compile::check_module(source_type, args.code, &self.modules)
+                    .map_err(|detail| self.fail(path, &detail))?;
+            }
             return Ok(None);
         }
         let hot_key = self.hot.then(|| self.rel(path));

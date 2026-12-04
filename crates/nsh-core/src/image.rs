@@ -406,6 +406,11 @@ impl InlineImages {
 
 /// `logo@2x.png` -> 2: the pixel density a file name declares (1 without).
 pub fn density(uri: &str) -> f32 {
+    let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        uri.split_once(['?', '#']).map_or(uri, |(path, _)| path)
+    } else {
+        uri
+    };
     let name = uri.rsplit(['/', '\\']).next().unwrap_or(uri);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.rsplit_once('@')

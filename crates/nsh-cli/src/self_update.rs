@@ -20,12 +20,14 @@ use std::{
     fs,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use anyhow::{Context as _, bail};
 use nsh_updater::install::Installation;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
+use ureq::{config::ConfigBuilder, typestate::AgentScope};
 
 use crate::{runtime, ui};
 
@@ -35,6 +37,10 @@ const REPOSITORY: &str = "longbridge/nsh";
 const NIGHTLY: &str = "nightly";
 /// The nightly's description of itself, an asset of the release.
 const RELEASE_INFO: &str = "nsh-release.json";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A release channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -329,10 +335,28 @@ pub(crate) fn asset_url(tag: &str, asset: &str) -> String {
     format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{asset}")
 }
 
+/// Timeouts shared by release and TypeScript downloads.
+pub(crate) fn download_config() -> ConfigBuilder<AgentScope> {
+    download_config_with_timeouts(CONNECT_TIMEOUT, RESPONSE_TIMEOUT, DOWNLOAD_TIMEOUT)
+}
+
+fn download_config_with_timeouts(
+    connect: Duration,
+    response: Duration,
+    total: Duration,
+) -> ConfigBuilder<AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
+        .timeout_recv_response(Some(response))
+        .timeout_per_read(Some(response))
+        .timeout_global(Some(total))
+}
+
 /// Errors as statuses, redirects not followed: `releases/latest` names the
 /// latest release in its `Location`.
 pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
+    download_config()
         .http_status_as_error(false)
         .max_redirects(0)
         .build()
@@ -473,7 +497,98 @@ pub(crate) fn download(
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        io::{BufRead as _, BufReader},
+        net::{SocketAddr, TcpListener},
+        thread::{self, JoinHandle},
+    };
+
     use super::*;
+
+    fn serve(response: &'static [u8], keep_open: bool) -> (SocketAddr, JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            stream.write_all(response).unwrap();
+            if keep_open {
+                // Wait for the client to close, with a deadline even if its timeout is broken.
+                let _ = stream.read(&mut [0]);
+            }
+            request
+        });
+        (address, server)
+    }
+
+    fn test_download_config() -> ConfigBuilder<AgentScope> {
+        download_config_with_timeouts(
+            Duration::from_millis(200),
+            Duration::from_millis(400),
+            Duration::from_secs(3),
+        )
+        .proxy(None)
+    }
+
+    #[test]
+    fn a_silent_proxy_times_out_while_connecting() {
+        let (address, server) = serve(b"", true);
+        let proxy = ureq::Proxy::new(&format!("http://{address}")).unwrap();
+        let agent = test_download_config().proxy(Some(proxy)).build().into();
+        let url = "https://127.0.0.1:1/archive";
+        let error = get(&agent, url).unwrap_err();
+        assert!(format!("{error:#}").contains(url));
+        assert!(
+            matches!(
+                error.downcast_ref::<ureq::Error>(),
+                Some(ureq::Error::Timeout(ureq::Timeout::Connect))
+            ),
+            "{error:#}"
+        );
+        assert_eq!(server.join().unwrap(), "CONNECT 127.0.0.1:1 HTTP/1.1");
+    }
+
+    #[test]
+    fn a_stalled_response_body_times_out_while_reading() {
+        let (address, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello", true);
+        let agent = test_download_config().build().into();
+        let response = get(&agent, &format!("http://{address}/archive")).unwrap();
+        let mut body = Vec::new();
+        let error = response
+            .into_body()
+            .into_reader()
+            .read_to_end(&mut body)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error
+                    .get_ref()
+                    .and_then(|err| err.downcast_ref::<ureq::Error>()),
+                Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+            ),
+            "{error}"
+        );
+        assert_eq!(body, b"hello");
+        assert_eq!(server.join().unwrap(), "GET /archive HTTP/1.1");
+    }
+
+    #[test]
+    fn a_complete_response_body_is_read() {
+        let (address, server) = serve(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false);
+        let agent = test_download_config().build().into();
+        let response = get(&agent, &format!("http://{address}/archive")).unwrap();
+        assert_eq!(response.into_body().read_to_vec().unwrap(), b"hello");
+        assert_eq!(server.join().unwrap(), "GET /archive HTTP/1.1");
+    }
 
     #[test]
     fn the_latest_release_is_read_from_its_url() {

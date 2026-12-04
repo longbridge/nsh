@@ -4,6 +4,34 @@ Performance is the project's first priority; the rules are in `AGENTS.md`. Chang
 after `nsh test --trace` timings and item counts (`nsh trace` before it, in the records below). Current baselines
 (Apple Silicon except where noted):
 
+Work counts a test holds to numbers (`WorkCounts`, `core/mod.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-03, macOS
+arm64, against `7d33c400b`): the core counts the ops it applies, its commits and their mount items, the layouts it
+computes rather than takes from a cache and the texts the text engine measures, an add each, always on, for
+`app.workCounts()`. Release `nsh-core` benches, five alternating runs of the two test binaries: `bench_row_relayout`
+1.14–1.52 → 1.17–1.31 µs a commit, `bench_measure_list_row` 8 / 8–19 → 8–9 / 8–10 ns (settled / in flight, medians),
+`bench_each_mount` within its run-to-run spread (50,000 rows mounted: 508–577 → 507–595 ms). `nsh test
+examples/counter/App.tsx --trace` (debug, seven alternating runs): 56 ops, 50 mount items and 15 nodes both, the commit
+410–673 µs (median 466) before and 382–725 µs (median 415) after; `examples/bench/RowsTs.tsx` scrolled 3,000 pt down
+and back: 1,040 ops and 915 mount items both, its commits 5,298–6,112 µs (median 5,877) before and 5,266–6,180 µs
+(median 5,858) after.
+
+The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
+`a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
+node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so
+the macOS host presented it over the main window, which never shows, with a slide of about 300 ms; its `onShow` came
+after it, and the test agent, waiting for the platform's animations to end, counted it in the launch. The home now
+appears at once (`animation: "none"`); the window the app declared already showed with its first frame, 22 ms after it
+opened. `examples/bench/jank/jank.py --runs 3`, two alternating sets of this change's binaries and the same tree
+without it (the first run of a set is a cold start):
+
+| | Startup (ms) | Scroll frame p95 (ms) | Gap p95 (ms) |
+|---|---:|---:|---:|
+| Before | 690, 703 (runs 673–727) | 1.43, 1.49 | 8.33 |
+| After | **412, 440** (runs 392–440) | 1.28, 1.37 | 8.33 |
+
+The jank app's first commit on macOS has one op more (463 → 464, the home's `animation`), the same 431 mount items;
+`examples/counter` keeps its 56 ops and 50 mount items.
+
 Layouts cached without the sides of the parent's size they do not read (`core/layout_tree.rs`, 2026-12-03, Linux
 x86_64, AMD Ryzen 9 7950X, release, one CPU, against `de5c273e2`): Taffy keys a node's final layout by its parent's
 size, so every row of a column whose height changed missed its cache and was laid out from scratch. A scroll view
@@ -98,6 +126,25 @@ views deep, the move one commit reinserting every row under another parent):
 
 `a_late_created_explicit_hint_anchor_starts_listening`, `an_off_tree_hint_sharing_an_anchor_takes_no_hover` and
 `hiding_the_last_anchored_overlay_clears_its_native_anchor` pin the listener, in-view and native-anchor cases.
+
+Strict fenced code blocks read in line fragments (`text_view/markdown/incremental.rs`, 2026-12-03, Apple Silicon,
+release, other Rust work on the machine): a strict top-level fenced code block reuses its completed, newline-
+terminated literal lines while it streams. The opening line is still parsed by markdown-rs once, so information
+and meta strings, character references, the `math` fence conversion and declarative language extensions are the
+general converter's. Tab-expanded indentation, byte-order marks, private preprocessing characters and anything
+but blank lines after the closer fall back to the general parser, as does every plugin. In three repeats of
+`cargo test --release -p nsh-base --lib bench_long_texts -- --ignored --nocapture --test-threads=1`,
+`one code block, 20,000 lines` read in parts without a plugin took 3.9, 3.8 and 4.6 ms after (80.2, 81.7 and
+81.4 ms before; medians 3.9 and 81.4 ms). One parse took 80.5, 75.0 and 90.9 ms after (78.4, 79.2 and 77.8 ms
+before), the same work within load noise. With a plugin the block still reads from its start: 82.0, 76.4 and
+87.7 ms after (80.1, 79.5 and 84.4 ms before). In three repeats of
+`cargo test --release -p nsh-base --lib bench_streaming -- --ignored --nocapture --test-threads=1`, the
+400-line code reply's kept parse was 9.2 / 0.019, 9.3 / 0.021 and 11.3 / 0.023 ms total over the stream /
+average of the last ten updates after (168.2 / 0.462, 158.4 / 0.355 and 166.3 / 0.366 ms before; medians
+9.3 / 0.021 and 166.3 / 0.366 ms). Reading both memos with it added nothing measurable: 9.2 / 0.019,
+9.3 / 0.021 and 11.4 / 0.023 ms. The probe that finds a large strict block behind blank lines skips blocks
+already closed before it: `short code, then 20,000 rows` reads in parts in 140.3 ms, the pure table's
+145.5 ms (one parse 10222.7 ms).
 
 Strict pipe tables read in row fragments (`text_view/markdown/incremental.rs`, 2026-12-02, Apple Silicon,
 release, other Rust work on the machine): a strict top-level GFM pipe table (unindented, every body line starts
@@ -1031,6 +1078,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   backdrop at the nearest group whose opaque background covers it (`Backdrop.coveredFrom`): `prepareTree` 4–7 ms, the
   slowest frame of the open 300–357 → 88–116 ms, p90 150–250 → 53–69 ms. What remains is drawing the five blurs during
   the push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
+- Android, backdrops over animations (vivo V2454A, Android 17, packaged release; rows under two-layer edge blurs at the
+  top and bottom, two round glass buttons and a blurred dock, a canvas of 504 dots drawn again at 30 fps, `gfxinfo
+  framestats` medians over three interleaved runs of 10 s each): backdrops referring to the window's render nodes were
+  replayed and blurred again whenever the canvas drew, wherever it was. Recording into pictures, and again only after
+  something behind changed (`Backdrop.changed`): canvas outside the blurs 20.8 → 16.9 ms a frame (RenderThread 13.0 →
+  9.1 ms), a blur over another blur 25.3 → 18.0 ms (17.6 → 10.3 ms), rows scrolling under the blurs 17.4 → 9.6 ms (13.8
+  → 7.4 ms; the UI thread 0.55 → 1.8 ms drawing the pictures again; janky frames 3.5–9 % → 0.2–1.5 %), the canvas under
+  the blurs 23.2 → 20.4 ms (back on render nodes: a picture of it took ~3 ms), a WebView behind the dock 20.2 → 19.8 ms
+  (render nodes, unchanged).
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

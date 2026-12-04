@@ -417,6 +417,20 @@ pub struct Headless {
     /// The app left (`process.exit`, `Command::ExitApp`): no more batches
     /// come, and waits end.
     exited: bool,
+    /// Why the manual clock can no longer be trusted: a move the engine
+    /// took up did not finish, so it may still move the clock under a later
+    /// step. Every step fails from then on (`check`).
+    clock_lost: Option<String>,
+    /// Why the step's clock move did not happen: the engine took it up
+    /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
+    /// withdrawn and the clock stayed. The step fails with it (`check`).
+    clock_stalled: Option<String>,
+    /// How long a move of the manual clock is waited for before it is
+    /// withdrawn ([`MAX_IDLE`]).
+    clock_wait: Duration,
+    /// How much longer a move the engine took up by then is waited for
+    /// before the clock is lost ([`MAX_IDLE`]).
+    clock_grace: Duration,
     /// The surface's environment and size, as the platform last reported.
     environment: Environment,
     viewport: Size<Points>,
@@ -657,6 +671,10 @@ impl Headless {
             applied: 0,
             reported: 0,
             exited: false,
+            clock_lost: None,
+            clock_stalled: None,
+            clock_wait: MAX_IDLE,
+            clock_grace: MAX_IDLE,
             environment,
             viewport,
             observer: None,
@@ -710,9 +728,11 @@ impl Headless {
         Ok(())
     }
 
-    /// An error unless the app's clock is manual.
+    /// An error unless the app's clock is manual, and still trusted.
     fn manual_clock(&self, what: &str) -> Result<(), String> {
-        if self.clock.is_manual() {
+        if let Some(lost) = &self.clock_lost {
+            Err(lost.clone())
+        } else if self.clock.is_manual() {
             Ok(())
         } else {
             Err(format!(
@@ -722,16 +742,58 @@ impl Headless {
     }
 
     /// Moves the manual clock by `by` and waits until the engine got
-    /// there (its batches sent).
-    fn advance(&self, by: Duration) {
+    /// there (its batches sent), [`MAX_IDLE`] at most.
+    ///
+    /// A move the engine has not taken up by then is withdrawn: the clock
+    /// stays where it is, instead of moving when a stalled engine comes
+    /// back, under a later step that holds it still, and the step fails
+    /// (`clock_stalled`). One the engine took up is waited for as long
+    /// again, so it lands in this step; one that outlasts that leaves the
+    /// clock untrusted, and every later step fails (`clock_lost`). False
+    /// when the clock did not get there.
+    fn advance(&mut self, by: Duration) -> bool {
+        // A failed move asks for no more: the step fails at its check.
+        if self.clock_failed() {
+            return false;
+        }
         let (tx, rx) = crossbeam_channel::bounded(1);
-        self.engine.control().advance_clock(by, move || {
-            let _ = tx.send(());
-        });
-        // A gone engine never moves the clock: the steps that wait for it
-        // to move would wait for good.
-        if let Err(crossbeam_channel::RecvTimeoutError::Disconnected) = rx.recv_timeout(MAX_IDLE) {
-            panic!("the engine stopped (its thread panicked?): the manual clock cannot move");
+        let advance = self
+            .engine
+            .control()
+            .advance_clock_withdrawable(by, move || {
+                let _ = tx.send(());
+            });
+        let mut waited = rx.recv_timeout(self.clock_wait);
+        if let Err(crossbeam_channel::RecvTimeoutError::Timeout) = waited {
+            if advance.withdraw() {
+                self.clock_stalled = Some(format!(
+                    "the engine did not take up a {} ms move of the manual clock in {} ms (it \
+                     was busy or stalled): the clock stayed where it was",
+                    by.as_millis(),
+                    self.clock_wait.as_millis()
+                ));
+                return false;
+            }
+            // The engine is moving the clock: it gets there in this step.
+            waited = rx.recv_timeout(self.clock_grace);
+        }
+        match waited {
+            Ok(()) => true,
+            // A gone engine never moves the clock: the steps that wait for
+            // it to move would wait for good.
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                panic!("the engine stopped (its thread panicked?): the manual clock cannot move")
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                self.clock_lost = Some(format!(
+                    "the engine took up a {} ms move of the manual clock and did not finish it \
+                     in {} ms: it may still move the clock under a later step, so this run \
+                     cannot go on",
+                    by.as_millis(),
+                    (self.clock_wait + self.clock_grace).as_millis()
+                ));
+                false
+            }
         }
     }
 
@@ -757,21 +819,33 @@ impl Headless {
         }
     }
 
+    /// A move of the manual clock failed in this step, or for good.
+    fn clock_failed(&self) -> bool {
+        self.clock_lost.is_some() || self.clock_stalled.is_some()
+    }
+
     /// One display frame on the manual clock, `by` after the last: the
     /// clock moves, then the frame comes if the engine asked for one, and
-    /// the native animations take it.
-    fn frame(&mut self, by: Duration) {
-        self.advance(by);
+    /// the native animations take it. False when a move of the clock failed
+    /// (`clock_failed`): a frame whose move was withdrawn is not sent, so it
+    /// never runs at the time before.
+    fn frame(&mut self, by: Duration) -> bool {
+        if !self.advance(by) {
+            return false;
+        }
         if self
             .wanted
             .as_ref()
             .is_some_and(|w| w.swap(false, Ordering::Relaxed))
         {
             self.engine.control().frame();
-            self.advance(Duration::ZERO);
+            if !self.advance(Duration::ZERO) {
+                return false;
+            }
         }
         self.animator.tick();
         self.report_finished();
+        true
     }
 
     /// Whether, on a manual clock, the app wants frames: it asked for one,
@@ -798,7 +872,7 @@ impl Headless {
             return;
         }
         let end = self.clock.now() + time;
-        while !self.exited && self.clock.now() < end {
+        while !self.exited && !self.clock_failed() && self.clock.now() < end {
             let by = end.saturating_duration_since(self.clock.now()).min(FRAME);
             self.frame(by);
             self.drain();
@@ -1098,6 +1172,19 @@ impl Headless {
         let answer = fake.call(method, args)?;
         self.done()?;
         Ok(answer)
+    }
+
+    /// The work the app's core did since it started
+    /// ([`nsh_core::WorkCounts`]), the steps taken so far all of it: counts
+    /// that only the app and the steps decide, which a test holds to a
+    /// number where a timing would vary with the machine.
+    pub fn work_counts(&self) -> Result<nsh_core::WorkCounts, String> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.engine.control().work_counts(move |counts| {
+            let _ = tx.send(counts);
+        });
+        rx.recv_timeout(WAIT)
+            .map_err(|_| "the app's engine did not answer with its work counts".to_string())
     }
 
     /// What the app asked of the speaker so far (`Sound`, `AudioPlayer`),
@@ -1495,8 +1582,8 @@ impl Headless {
             // On a manual clock a wanted frame comes at once; with no
             // batch from it, the caller looks again (and bounds the frames).
             let framed = self.wants_frames();
-            if framed {
-                self.frame(FRAME);
+            if framed && !self.frame(FRAME) {
+                return Pumped::Error;
             }
             let wake = match self.animator.next_frame() {
                 _ if framed => Instant::now(),
@@ -1593,7 +1680,7 @@ impl Headless {
         let end = Instant::now() + limit;
         let clock_end = self.clock.now() + limit;
         loop {
-            if self.exited || !self.errors.is_empty() {
+            if self.exited || !self.errors.is_empty() || self.clock_failed() {
                 return true;
             }
             if self.clock.now() >= clock_end || Instant::now() >= end {
@@ -1757,6 +1844,12 @@ impl Headless {
     /// failure is the log's only), or with what it asked that only a real
     /// platform answers.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(lost) = &self.clock_lost {
+            return Err(lost.clone());
+        }
+        if let Some(stalled) = self.clock_stalled.take() {
+            return Err(stalled);
+        }
         while let Ok(error) = self.errors.try_recv() {
             self.seen.push(error);
         }
@@ -1775,6 +1868,13 @@ impl Headless {
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
         self.settle();
+        if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
+            // `settle()` stops as soon as an error arrives; do a single flush of
+            // events already queued by this step (such as a drag's release) so
+            // their errors are drained here rather than leaking into the next step.
+            let _ = self.flush(Instant::now() + SETTLE);
+            self.drain();
+        }
         self.check()?;
         loop {
             match (&mut self.dialogs, self.screen.pending_dialog()) {
@@ -2097,8 +2197,14 @@ impl Headless {
         while moved < timeout {
             // An app that left takes no frame, but the wait's time runs out.
             let by = WAIT_STEP.min(timeout - moved);
+            let before = self.clock.now();
             let pumped = self.wait_frame(by);
-            moved += by;
+            // A withdrawn move did not move the clock: it does not count.
+            moved += if self.exited {
+                by
+            } else {
+                self.clock.now().saturating_duration_since(before)
+            };
             if !matches!(pumped, Pumped::Timeout) {
                 break;
             }
@@ -2113,7 +2219,11 @@ impl Headless {
         if self.exited {
             return Pumped::Exited;
         }
-        self.frame(by);
+        if !self.frame(by) {
+            // The clock did not move: the wait would never see it reach
+            // its end. The step fails at its check.
+            return Pumped::Error;
+        }
         if self.drain() {
             return Pumped::Batch;
         }
@@ -7239,5 +7349,290 @@ mod tests {
         )
         .unwrap();
         app.wait_for("Ends 3@6 4@6").unwrap();
+    }
+
+    /// A gate a stalled engine waits at until the test opens it (30 s at
+    /// most, so a failing test cannot hang the run).
+    struct Gate {
+        open: std::sync::Mutex<bool>,
+        opened: std::sync::Condvar,
+    }
+
+    impl Gate {
+        const fn new() -> Self {
+            Self {
+                open: std::sync::Mutex::new(false),
+                opened: std::sync::Condvar::new(),
+            }
+        }
+
+        fn wait(&self) {
+            let open = self.open.lock().unwrap();
+            let _ = self
+                .opened
+                .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+                .unwrap();
+        }
+
+        /// Opens the gate `after` from now, from another thread.
+        fn open_after(&'static self, after: Duration) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                *self.open.lock().unwrap() = true;
+                self.opened.notify_all();
+            })
+        }
+    }
+
+    /// One gate per test that stalls the engine inside a move of the clock.
+    static STALLS: [Gate; 3] = [Gate::new(), Gate::new(), Gate::new()];
+
+    /// "Stall <n>" starts a 5 ms timer that holds the engine at gate
+    /// [`STALLS`]`[n]`: the next move of the clock past it stalls midway.
+    #[component]
+    fn StallingTimer() -> impl IntoElement {
+        let mut root = view();
+        for (n, gate) in STALLS.iter().enumerate() {
+            root = root.child(text(format!("Stall {n}")).on_press(move || {
+                set_timeout(Duration::from_millis(5), move || gate.wait());
+            }));
+        }
+        root
+    }
+
+    fn open_stalling_timer() -> Headless {
+        let mut config = EngineConfig::new(crate::windowed_root::<StallingTimer>());
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app
+    }
+
+    /// Opens [`StallingTimer`] with stall `n`'s timer started but not due:
+    /// the next move of the clock stalls at its gate.
+    fn start_stalling(n: usize) -> Headless {
+        let app = open_stalling_timer();
+        // Pressed without a step, whose settling could move the clock past
+        // the timer; the flush answers once the press ran.
+        let id = app.screen().id(&format!("Stall {n}")).unwrap();
+        let control = app.engine().control();
+        control.dispatch_event(id, EventKind::Press, EventPayload::None);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        control.flush(move |_| {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        app
+    }
+
+    /// Stalls the engine on its thread (a flush's callback) until the
+    /// returned sender sends, or 30 s pass.
+    fn stall_engine(app: &Headless) -> crossbeam_channel::Sender<()> {
+        let (release, gate) = crossbeam_channel::bounded::<()>(1);
+        let (entered, stalled) = crossbeam_channel::bounded::<()>(1);
+        app.engine().control().flush(move |_| {
+            let _ = entered.send(());
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+        });
+        stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+        release
+    }
+
+    #[test]
+    fn a_clock_move_withdrawn_at_its_timeout_fails_its_step_and_never_lands() {
+        let mut app = open_stalling_timer();
+        app.clock_wait = Duration::from_millis(50);
+        let release = stall_engine(&app);
+        let before = app.clock().now();
+        let err = app.run_for(FRAME).unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        assert_eq!(app.clock().now(), before);
+        // A wait fails the same way, counting no time it did not move.
+        let err = app.next_frame(FRAME).unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("did not take up"), "{err}");
+        assert_eq!(app.clock().now(), before);
+
+        // The engine comes back: the withdrawn moves never land, and the
+        // next steps move the clock as asked.
+        release.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.settle());
+        assert_eq!(app.clock().now(), before);
+        app.run_for(FRAME).unwrap();
+        assert_eq!(app.clock().now(), before + FRAME);
+        assert_eq!(app.next_frame(FRAME).unwrap(), FRAME);
+        assert_eq!(app.clock().now(), before + FRAME * 2);
+    }
+
+    #[test]
+    fn a_clock_move_already_taken_up_at_its_timeout_finishes_in_its_step() {
+        let mut app = start_stalling(0);
+        app.clock_wait = Duration::from_millis(50);
+        let before = app.clock().now();
+        let opener = STALLS[0].open_after(Duration::from_millis(300));
+        let started = Instant::now();
+        // One move, not a step that would ask again: it returns only once
+        // the move it timed out on got there.
+        assert!(app.advance(FRAME), "the move was withdrawn");
+        let took = started.elapsed();
+        assert_eq!(app.clock().now(), before + FRAME);
+        opener.join().unwrap();
+        assert!(
+            took >= Duration::from_millis(250),
+            "the move returned while it ran ({took:?})"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.settle());
+        assert_eq!(app.clock().now(), before + FRAME);
+    }
+
+    #[test]
+    fn a_wait_whose_clock_move_never_finishes_fails_at_once() {
+        let mut app = start_stalling(2);
+        app.clock_wait = Duration::from_millis(50);
+        app.clock_grace = Duration::from_millis(100);
+        let opener = STALLS[2].open_after(Duration::from_millis(500));
+        let started = Instant::now();
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "the wait went on"
+        );
+        opener.join().unwrap();
+    }
+
+    #[test]
+    fn a_clock_move_that_never_finishes_fails_every_later_step() {
+        let mut app = start_stalling(1);
+        app.clock_wait = Duration::from_millis(50);
+        app.clock_grace = Duration::from_millis(100);
+        let opener = STALLS[1].open_after(Duration::from_millis(500));
+        let err = app.run_for(FRAME).unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+
+        // Even once the engine finished the move, the run stays failed.
+        opener.join().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(app.press("Stall 1").is_err());
+        // Steps that move the clock fail at once instead of asking again,
+        // or waiting for a clock that no longer moves.
+        let started = Instant::now();
+        let err = app.run_for(Duration::from_secs(1)).unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        let err = app
+            .wait_until("never", Duration::from_secs(5), |_| false)
+            .unwrap_err();
+        assert!(err.contains("cannot go on"), "{err}");
+        assert!(app.next_frame(Duration::from_secs(5)).is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "a step kept asking or waiting"
+        );
+        // Nor do the other clock changes go through.
+        let now = app.clock().now();
+        assert!(app.fast_forward(Duration::from_secs(1)).is_err());
+        assert!(app.set_system_time(std::time::SystemTime::now()).is_err());
+        assert_eq!(app.clock().now(), now);
+    }
+
+    #[component]
+    fn DraggingSelection() -> impl IntoElement {
+        let state = signal(String::from("none"));
+        let nested_input = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                view()
+                    .selectable(true)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        state.set(format!("{}:{}", e.text, e.dragging));
+                    })
+                    .child(text("alpha beta gamma"))
+                    .child(
+                        input()
+                            .element_ref(&nested_input)
+                            .test_id("nested-input")
+                            .value("inside field"),
+                    ),
+            )
+            .child(
+                view()
+                    .test_id("select-from-input")
+                    .on_press(move || nested_input.select_all())
+                    .child(text("Select from input")),
+            )
+            .child(text("outside"))
+            .child(text(move || format!("State {}", state.get())))
+    }
+
+    #[test]
+    fn selection_drag_reports_dragging_until_release() {
+        let mut config = EngineConfig::new(crate::windowed_root::<DraggingSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let read_state = |app: &Headless| -> String {
+            app.screen()
+                .texts()
+                .into_iter()
+                .find(|t| t.starts_with("State "))
+                .expect("state text")
+                .trim_start_matches("State ")
+                .to_string()
+        };
+
+        // Dragging inside a nested Input must not claim the outer selectable view.
+        app.drag_and_hold(
+            "id:nested-input",
+            point(px(30.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read_state(&app), "none");
+        app.drop_held().unwrap();
+        assert_eq!(read_state(&app), "none");
+
+        // While the mouse is held mid-drag, dragging is true; releasing flips it to false
+        // while keeping the exact same selected text.
+        app.drag_and_hold(
+            "alpha beta gamma",
+            point(px(40.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        let held = read_state(&app);
+        let (held_text, held_dragging) = held.rsplit_once(':').unwrap();
+        assert!(
+            !held_text.is_empty(),
+            "expected non-empty selection, got {held:?}"
+        );
+        assert_eq!(
+            held_dragging, "true",
+            "expected dragging=true while held, got {held:?}"
+        );
+
+        app.drop_held().unwrap();
+        assert_eq!(
+            read_state(&app),
+            format!("{held_text}:false"),
+            "expected dragging=false with same text after release"
+        );
+
+        app.drag("outside", point(px(20.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        assert_eq!(read_state(&app), ":false");
+
+        // Programmatic ref.selectAll() on the nested Input still selects the enclosing area.
+        app.press("id:select-from-input").unwrap();
+        assert_eq!(read_state(&app), "alpha beta gamma:false");
     }
 }

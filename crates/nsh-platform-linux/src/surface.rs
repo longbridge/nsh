@@ -28,7 +28,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use gtk4::{self as gtk, glib, prelude::*};
+use gtk4::{self as gtk, gdk, glib, prelude::*};
 use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size};
 use nsh_engine::{Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink};
 use rustc_hash::FxHashMap;
@@ -71,6 +71,25 @@ static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// ([`Surface::keep_deadline`], seconds): more than a frame, so while the
 /// window shows the frame clock's frame always comes first.
 const LATE: f64 = 0.05;
+
+/// A frame clock [`Surface::answer_before_paint`] runs on, and whether
+/// input came since its last frame.
+type AnsweredClock = (glib::WeakRef<gdk::FrameClock>, Rc<Cell<bool>>);
+
+/// How long a frame of `clock` waits for the engine's answer to input
+/// ([`Surface::answer_before_paint`]): 3 ms, at most 40% of the display's
+/// refresh, so a frame that waits still makes its refresh.
+fn answer_budget(clock: &gdk::FrameClock) -> Duration {
+    let budget = Duration::from_millis(3);
+    let refresh = clock
+        .current_timings()
+        .map_or(0, |t| t.refresh_interval())
+        .max(0) as u64;
+    if refresh == 0 {
+        return budget;
+    }
+    budget.min(Duration::from_micros(refresh * 2 / 5))
+}
 
 /// Forwards batches from the engine thread to the main thread.
 struct Sink {
@@ -144,6 +163,9 @@ pub(crate) struct Surface {
     /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
     /// window of its own, not one embedded in another app's.
     pub(crate) standalone: Cell<bool>,
+    /// The overlays shown beyond their windows, in popups of their own
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
@@ -174,6 +196,12 @@ pub(crate) struct Surface {
     /// The view whose frame clock runs the tick callback
     /// ([`crate::window::tick_root`]), while it runs.
     ticking: RefCell<Option<NshView>>,
+    /// The frame clocks of the windows the user gave input to, each with
+    /// whether input came since its last frame ([`Surface::input_given`]).
+    answered_clocks: RefCell<Vec<AnsweredClock>>,
+    /// The engine did not answer input within a frame's budget and has not
+    /// yet: frames do not wait for it ([`Surface::answer_before_paint`]).
+    answer_late: Arc<AtomicBool>,
     /// Frame callbacks of the platform's own animations (transitions,
     /// screen transitions, scroll glides), called on every frame until
     /// they are done, each with its deadline ([`Next::At`]; a new one's is
@@ -289,6 +317,7 @@ impl Surface {
             windows: RefCell::default(),
             main_window: RefCell::default(),
             standalone: Cell::new(false),
+            popups: Default::default(),
             reader_focus: RefCell::default(),
             input: Default::default(),
             file_drop: Default::default(),
@@ -303,6 +332,8 @@ impl Surface {
             host_tokens: RefCell::new(None),
             js_frame: Cell::new(false),
             ticking: RefCell::new(None),
+            answered_clocks: RefCell::default(),
+            answer_late: Arc::default(),
             frame_callbacks: RefCell::default(),
             last_frame: Cell::new(0.0),
             frames: Cell::new(0),
@@ -541,6 +572,74 @@ impl Surface {
         }
     }
 
+    /// The user gave input on the window whose frames `clock` runs (a
+    /// pointer, key or scroll event reached it): that window's next frame
+    /// waits for what the engine makes of it
+    /// ([`Surface::answer_before_paint`]). Only input: what animations and
+    /// resizes send every frame is not waited for, which would cost an
+    /// engine round trip a frame.
+    pub(crate) fn input_given(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.testing() {
+            return;
+        }
+        let mut clocks = self.answered_clocks.borrow_mut();
+        clocks.retain(|(c, _)| c.upgrade().is_some());
+        if let Some((_, sent)) = clocks
+            .iter()
+            .find(|(c, _)| c.upgrade().as_ref() == Some(clock))
+        {
+            sent.set(true);
+            return;
+        }
+        // GDK runs a frame as soon as it has delivered an input event, so
+        // the engine's batch for a hover, press or key, a fraction of a
+        // millisecond later, missed that frame and waited a whole refresh
+        // for the next.
+        let sent = Rc::new(Cell::new(true));
+        clocks.push((clock.downgrade(), sent.clone()));
+        let weak = Rc::downgrade(self);
+        clock.connect_before_paint(move |clock| {
+            if sent.take()
+                && let Some(surface) = weak.upgrade()
+            {
+                surface.answer_before_paint(clock);
+            }
+        });
+    }
+
+    /// Before a frame of a window the user gave input to paints: waits up
+    /// to [`answer_budget`] for the engine to run what came of the input
+    /// and applies the batches it made, so the frame shows the answer
+    /// instead of the next one. An engine that takes longer (a slow
+    /// handler) is not waited for, nor again until it has answered: its
+    /// batch comes in a later frame, as before, and the frames meanwhile
+    /// keep their time for the platform's own animations.
+    fn answer_before_paint(self: &Rc<Self>, clock: &gdk::FrameClock) {
+        if self.answer_late.load(Ordering::Acquire) {
+            return;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let late = self.answer_late.clone();
+        match &*self.control.borrow() {
+            Some(control) => control.flush(move |_| {
+                late.store(false, Ordering::Release);
+                let _ = tx.send(());
+            }),
+            None => return,
+        }
+        if rx.recv_timeout(answer_budget(clock)).is_err() {
+            // The callback clears it once the engine gets there.
+            self.answer_late.store(true, Ordering::Release);
+            if rx.try_recv().is_err() {
+                return;
+            }
+            self.answer_late.store(false, Ordering::Release);
+        }
+        // Batches applied here are laid out and painted by this frame; what
+        // they ask of the window itself (a size, a task) comes next frame.
+        self.drain();
+    }
+
     /// Sends an event to JS.
     pub(crate) fn event(&self, id: NodeId, kind: EventKind, payload: EventPayload) {
         self.control(|c| c.dispatch_event(id, kind, payload));
@@ -679,6 +778,8 @@ impl Surface {
             }
         }
         self.mounter.borrow_mut().end_batch(self);
+        // Overlays shown beyond their windows get their popups.
+        crate::popup::sync(self);
         // Windows whose first frame this was show.
         crate::window::batch_applied(self);
         #[cfg(feature = "dev")]

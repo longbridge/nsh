@@ -10,6 +10,7 @@
 //! its parent's children did not move since (`known_position`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
+use crate::geometry::Corners;
 use crate::{
     element::JsEvent,
     geometry::{Points, Size},
@@ -928,6 +929,16 @@ impl<M: TextEngine> Core<M> {
         let parent = node.parent;
         if parent == NO_KEY || node.inline {
             return style;
+        }
+        if node.parent_corners {
+            let (corners, continuous) = self.inner_corners(node.parent);
+            style.corner_radius = Corners {
+                top_left: Some(corners.top_left),
+                top_right: Some(corners.top_right),
+                bottom_right: Some(corners.bottom_right),
+                bottom_left: Some(corners.bottom_left),
+            };
+            style.continuous_corners = continuous;
         }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
@@ -2585,5 +2596,56 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+}
+
+impl<M: TextEngine> Core<M> {
+    /// The corners of what is inside `key`'s borders and padding: each of
+    /// its radii less the wider of the insets beside it (CSS's content
+    /// edge, with one radius a corner), so a box filling it clips as its
+    /// rounded border does. A view whose own corners follow its parent
+    /// ([`crate::Prop::ParentCorners`]) passes its parent's on.
+    fn inner_corners(&self, key: Key) -> (Corners<Points>, bool) {
+        let node = &self.nodes[key as usize];
+        let view = &node.view_style;
+        let (radii, continuous) = if node.parent_corners && node.parent != NO_KEY {
+            self.inner_corners(node.parent)
+        } else {
+            let c = view.corner_radius;
+            let r = |r: Option<Points>| r.unwrap_or(view.border_radius);
+            let radii = Corners {
+                top_left: r(c.top_left),
+                top_right: r(c.top_right),
+                bottom_right: r(c.bottom_right),
+                bottom_left: r(c.bottom_left),
+            };
+            (radii, view.continuous_corners)
+        };
+        let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
+            taffy::CompactLength::LENGTH_TAG => p.into_raw().value().max(0.0),
+            _ => 0.0,
+        };
+        let padding = node
+            .layout
+            .map(|l| self.layout.style(l).padding)
+            .or_else(|| node.base_layout.as_deref().map(|s| s.padding));
+        let w = view.borders.widths;
+        let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
+            border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
+        };
+        let (top, right, bottom, left) = (
+            side(w.top, |p| p.top),
+            side(w.right, |p| p.right),
+            side(w.bottom, |p| p.bottom),
+            side(w.left, |p| p.left),
+        );
+        let inner = |r: Points, a: f32, b: f32| Points((r.0 - a.max(b)).max(0.0));
+        let corners = Corners {
+            top_left: inner(radii.top_left, top, left),
+            top_right: inner(radii.top_right, top, right),
+            bottom_right: inner(radii.bottom_right, bottom, right),
+            bottom_left: inner(radii.bottom_left, bottom, left),
+        };
+        (corners, continuous)
     }
 }

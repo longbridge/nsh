@@ -299,6 +299,12 @@ style id:shadow transitionProperty shadow
 style id:shadow transitionTimingFunction cubic-bezier(0.42, 0, 1, 1)
 style id:shape transitionProperty shape
 style id:shape transitionTimingFunction cubic-bezier(0, 0, 0.58, 1)
+# filter alone is accepted (sets a transition with CSS default 0 ms duration),
+# and combining it with the other 7 transition bits reaches TransitionProps::ALL
+# ("all") — distinguishing FILTER (bit 7) from both an unknown property and 0.
+style id:filter transitionDuration 0
+style id:filter-all-bits transitionProperty all
+style id:transition-class transitionDuration 150
 style id:none transitionProperty none
 style id:bezier transitionDuration 150
 style id:bezier transitionTimingFunction cubic-bezier(0.4, 0, 0.2, 1)
