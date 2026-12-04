@@ -565,7 +565,8 @@ mod imp {
     impl WidgetImpl for NshView {
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) {
+            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            {
                 return false;
             }
             crate::key_focus::offer(&view);
