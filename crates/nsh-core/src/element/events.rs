@@ -163,7 +163,7 @@ pub struct TextSelectionEvent {
 pub struct TextSelectionEndpoint {
     /// The item's key, as the list names it: a TSX `List`'s
     /// `keyExtractor`, else the item's `key` or `id`, else its index. A
-    /// Rust component's list (`virtual_list`) in a TSX `List`'s item leaves
+    /// Rust component's list (`list`) in a TSX `List`'s item leaves
     /// the key to that item; with no TSX list around, its row goes by its
     /// index. The index is written in decimal.
     pub key: String,

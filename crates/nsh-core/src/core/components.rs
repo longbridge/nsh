@@ -81,7 +81,7 @@ enum Inner {
         place: PlaceFn,
         index: usize,
     },
-    /// A cell of a component's own list ([`crate::element::virtual_list`]): it
+    /// A cell of a component's own list ([`crate::element::list`]): it
     /// renders row `index` with the list's row function.
     VirtualRow {
         list: NodeId,
@@ -602,7 +602,7 @@ pub(super) struct Expanded {
     style: StyleRefinement,
     classes: Classes,
     events: EventMask,
-    /// A list's layout, when this element is a `VirtualList`.
+    /// A list's layout, when this element is a `List`.
     list: Option<Box<ListConfig>>,
     pub(super) part: Part,
     pub(super) children: Vec<Expanded>,
@@ -1017,6 +1017,14 @@ pub(super) struct Components {
     /// ([`Core::preceding`], `native_before_at`, `first_overlay_in`).
     #[cfg(test)]
     pub(super) placing_work: std::cell::Cell<usize>,
+    /// Children moved a place along by an insert before them
+    /// ([`Core::shifting`]).
+    #[cfg(test)]
+    pub(super) shift_work: std::cell::Cell<usize>,
+    /// Children culling looked at and overlays whose hosts were worked out
+    /// again ([`Core::scrolling`]).
+    #[cfg(test)]
+    pub(super) scroll_work: std::cell::Cell<usize>,
     /// Siblings looked at to find children's positions among them
     /// ([`Core::positions_changed`], `position_bits`).
     #[cfg(test)]
@@ -1262,6 +1270,10 @@ impl Default for Components {
             handler_visits: Default::default(),
             #[cfg(test)]
             placing_work: Default::default(),
+            #[cfg(test)]
+            shift_work: Default::default(),
+            #[cfg(test)]
+            scroll_work: Default::default(),
             #[cfg(test)]
             position_work: Default::default(),
             #[cfg(test)]
@@ -5219,6 +5231,30 @@ impl<M: TextEngine> Core<M> {
     #[inline(always)]
     pub(super) fn placing(&self, _n: usize) {}
 
+    /// `n` more children moved a place along by an insert before them
+    /// ([`Components::shift_work`]).
+    #[cfg(test)]
+    pub(super) fn shifting(&self, n: usize) {
+        let work = &self.components.shift_work;
+        work.set(work.get() + n);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn shifting(&self, _n: usize) {}
+
+    /// One more child culling looked at, or overlay whose host was worked
+    /// out again ([`Components::scroll_work`]).
+    #[cfg(test)]
+    pub(super) fn scrolling(&self) {
+        let work = &self.components.scroll_work;
+        work.set(work.get() + 1);
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn scrolling(&self) {}
+
     /// `n` more mount items looked at for views taking the kind of their
     /// component's root ([`Components::retag_work`]).
     #[cfg(test)]
@@ -6464,6 +6500,11 @@ impl<M: TextEngine> Core<M> {
                 _ => None,
             };
             self.overlay_hover(id, kind, at);
+        }
+        // A press or a context menu ends what the pointer's rest showed, as
+        // the systems' tooltips hide on a click.
+        if matches!(kind, EventKind::PressDown | EventKind::ContextMenu) {
+            self.overlay_pressed();
         }
         // A download event's listener gets a handle bound to the native
         // web view node the platform reported, not the component host its

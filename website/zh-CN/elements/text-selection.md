@@ -119,7 +119,7 @@ fn reply(markdown: SharedString, quote: Signal<String>) -> impl IntoElement {
 </View>
 ```
 
-Rust 中对应的是 `TextSelectionEvent::anchor` 和 `focus`（`TextSelectionEndpoint { key, offset }`）。外层没有 TSX 列表为其命名时，Rust `virtual_list` 的行按下标命名（`"3"`），因为它的 `.keys(..)` 可以是任意可哈希的值。Web 目前还不报告这两端。
+Rust 中对应的是 `TextSelectionEvent::anchor` 和 `focus`（`TextSelectionEndpoint { key, offset }`）。外层没有 TSX 列表为其命名时，Rust `list` 的行按下标命名（`"3"`），因为它的 `.keys(..)` 可以是任意可哈希的值。Web 目前还不报告这两端。
 
 在可选择视图（或它里面的视图）的 ref 上调用 `clearSelection()` 会清除选区，效果和点击别处一样：高亮消失，`onSelectionChange` 收到 `""`。选区上方的操作栏在完成操作后调用它即可。Rust 中为 `ElementRef::clear_selection`。
 

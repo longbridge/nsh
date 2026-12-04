@@ -56,27 +56,12 @@ env:
   DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
 
 jobs:
-  # Whether to publish from a self-hosted runner (docs/dev/tooling.md
-  # "Runners"), as `release.yml`'s Plan decides for its builds.
-  pick:
-    runs-on: ubuntu-latest
-    outputs:
-      linux: ${{ steps.runners.outputs.linux }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          sparse-checkout: .github/actions
-      - id: runners
-        uses: ./.github/actions/runners
-        with:
-          github: ${{ inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github' }}
-          token: ${{ secrets.RUNNERS_TOKEN }}
-
+  # On a self-hosted runner first (docs/dev/tooling.md "Runners"), unless
+  # the run or the variable `RELEASE_RUNNERS=github` asks for GitHub's.
   publish:
-    needs: pick
     # 24.04 has GTK 4.14 and Pango 1.52+, what `nsh-platform-linux` needs to
     # build when `cargo publish` verifies it.
-    runs-on: ${{ needs.pick.outputs.linux == 'true' && fromJSON('["public", "Linux", "X64"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ (inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github') && 'ubuntu-24.04' || fromJSON('["public", "Linux", "X64"]') }}
     steps: &publish
       - uses: actions/checkout@v6
         with:
@@ -179,7 +164,7 @@ jobs:
   # Published again from GitHub's runner when the self-hosted one failed:
   # crates already on crates.io are skipped, so it finishes what is left.
   publish-github:
-    needs: [pick, publish]
-    if: ${{ !cancelled() && needs.publish.result == 'failure' && needs.pick.outputs.linux == 'true' }}
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'failure' && !(inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github') }}
     runs-on: ubuntu-24.04
     steps: *publish

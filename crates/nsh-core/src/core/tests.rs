@@ -13901,7 +13901,7 @@ fn approx_engine_and_offscreen_text_estimate_agree_on_line_height() {
             ..Default::default()
         },
     );
-    let estimated = super::estimate_text(&text, None);
+    let estimated = super::estimate_text(&text, None, None);
     assert_eq!(estimated.height, px(28.0));
 
     let mut c = Core::new(crate::text::ApproxTextEngine, size_pt(320.0, 480.0));
@@ -20347,7 +20347,7 @@ mod components {
             )
             .child(catch_error(
                 move || {
-                    virtual_list(
+                    list(
                         move || rows.with(Vec::len),
                         move |at| {
                             view()
@@ -20428,7 +20428,7 @@ mod components {
                     .flex_row()
                     .flex_1()
                     .child(
-                        virtual_list(6, move |at| {
+                        list(6, move |at| {
                             // 160, 320 and 480 points of text at 8 a char.
                             text("x".repeat(20 * (at.index() % 3 + 1)))
                         })
@@ -20530,7 +20530,7 @@ mod components {
             .flex_1()
             .child(view().h(px(20.0)).on_press(move |_: &()| menu.set(false)))
             .child(
-                virtual_list(500, move |at| {
+                list(500, move |at| {
                     view()
                         .h(px(40.0))
                         .child(text(move || format!("row {}", at.index())))
@@ -20637,7 +20637,7 @@ mod components {
             .child(view().h(px(20.0)).label("up").on_press(move_row(10, 2)))
             .child(view().h(px(20.0)).label("down").on_press(move_row(3, 90)))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         view()
@@ -20738,7 +20738,7 @@ mod components {
                 rows.update(change);
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         view()
@@ -20765,7 +20765,7 @@ mod components {
                 })
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         let tall = move || {
@@ -21028,7 +21028,7 @@ mod components {
                 rows.update(change);
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         let cell = ID_CELLS.get();
@@ -21197,7 +21197,7 @@ mod components {
     /// A long list of its own rows, each a stop of Tab.
     #[component]
     fn FocusableRows() -> impl IntoElement {
-        virtual_list(500, move |at| {
+        list(500, move |at| {
             view()
                 .h(px(40.0))
                 .focusable(true)
@@ -21295,7 +21295,7 @@ mod components {
             .child(when(open, move || {
                 provide_context(BranchContext("provided"));
                 let local = signal(1u32);
-                virtual_list(3, move |at| {
+                list(3, move |at| {
                     let label = use_context::<BranchContext>().map_or("missing", |c| c.0);
                     effect(move || {
                         tick.get();
@@ -21348,12 +21348,12 @@ mod components {
     fn ReownedVirtualList() -> impl IntoElement {
         let use_b = signal(false);
         let (owner_a, list_a) = crate::element::create_root(|| {
-            virtual_list(1, |_| text("A").h(px(40.0)))
+            list(1, |_| text("A").h(px(40.0)))
                 .estimated_item_size(px(40.0))
                 .flex_1()
         });
         let (owner_b, list_b) = crate::element::create_root(|| {
-            virtual_list(1, |_| {
+            list(1, |_| {
                 let live = signal(7u32);
                 REOWNED_B_ROW.with(|r| r.set(Some(live)));
                 text("B").h(px(40.0))
@@ -21448,7 +21448,7 @@ mod components {
             provide_context(BranchContext("provided"));
             ScopedItemsHost::element(ScopedItemsProps::initial())
                 .flex_1()
-                .items(virtual_list(1, |at| {
+                .items(list(1, |at| {
                     let label = use_context::<BranchContext>().map_or("missing", |c| c.0);
                     text(format!("{label} {}", at.index())).h(px(40.0))
                 }))
@@ -21476,7 +21476,7 @@ mod components {
                     .on_press(move |_: &()| tall.update(|t| *t = !*t)),
             )
             .child(
-                virtual_list(20, move |at| {
+                list(20, move |at| {
                     view().h(move || {
                         px(if tall.get() && at.is_last() {
                             120.0
@@ -21666,7 +21666,7 @@ mod components {
         view()
             .child(text(move || format!("pasted {}", pasted.get())))
             .child(view().h(px(10.0)).on_press(move |_: &()| {
-                let (has, text) = (clipboard_has_string(), clipboard_string());
+                let (has, text) = (clipboard_has_text(), clipboard_text());
                 spawn(async move {
                     let value = if has.await { text.await } else { "-".into() };
                     pasted.set(value);
@@ -21760,7 +21760,7 @@ mod components {
             .child(text(move || format!("copied {}", results.get())))
             .child(view().h(px(10.0)).on_press(move |_: &()| {
                 let (first, second) = (
-                    set_clipboard("a"),
+                    set_clipboard_text("a"),
                     set_clipboard_item(ClipboardItem {
                         text: "b".into(),
                         html: Some("<b>b</b>".into()),
@@ -23905,6 +23905,90 @@ mod components {
                 .items
                 .iter()
                 .any(|i| matches!(i, MountItem::Remove { id } if *id == overlay))
+        );
+    }
+
+    #[test]
+    fn a_context_menu_or_press_hides_a_links_hint() {
+        let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let _clock = clock.enter();
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: crate::platform::Os::Linux,
+            idiom: crate::platform::Idiom::Desktop,
+            ..crate::element::Environment::default()
+        });
+        c.mount_root(&crate::element::Root::new::<HintedLink>(|| ()));
+        let mut paragraph = None;
+        for _ in 0..2 {
+            if let Some(batch) = c.commit() {
+                for item in &batch.items {
+                    if let MountItem::Text { text, .. } = item
+                        && text.text.starts_with("Read")
+                    {
+                        paragraph = Some(text.clone());
+                    }
+                }
+            }
+        }
+        let link = paragraph.expect("the paragraph").links[0];
+        let at = crate::geometry::point(px(60.0), px(8.0));
+        let mouse = EventPayload::Mouse(crate::MouseEvent::new(
+            crate::geometry::point(px(20.0), px(8.0)),
+            at,
+            crate::keymap::Modifiers::default(),
+            None,
+        ));
+        let rest = |c: &mut Core<FakeEngine>| {
+            c.run_component_tasks();
+            clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+            c.run_component_tasks();
+        };
+        let menu = EventPayload::ContextMenu(crate::ContextMenuEvent::default());
+        for kind in [EventKind::ContextMenu, EventKind::PressDown] {
+            c.component_event(link.node, EventKind::MouseEnter, &mouse);
+            rest(&mut c);
+            let batch = c.commit().expect("the hint shows");
+            let overlay = inserts(&batch)
+                .into_iter()
+                .find(|&(p, ..)| p == ROOT_ID)
+                .map(|(_, child, _)| child)
+                .expect("the hint in the root view");
+            let payload = if kind == EventKind::ContextMenu {
+                &menu
+            } else {
+                &EventPayload::None
+            };
+            c.component_event(link.node, kind, payload);
+            let batch = c.commit().expect("the hint hides");
+            assert!(
+                batch
+                    .items
+                    .iter()
+                    .any(|i| matches!(i, MountItem::Remove { id } if *id == overlay)),
+                "{kind:?}"
+            );
+            // Resting on there still does not bring it back.
+            c.component_event(link.node, EventKind::MouseMove, &mouse);
+            rest(&mut c);
+            assert!(
+                c.commit()
+                    .is_none_or(|b| !texts(&b).iter().any(|t| t == "https://example.com/docs")),
+                "{kind:?}"
+            );
+            c.component_event(link.node, EventKind::MouseLeave, &mouse);
+            c.commit();
+            clock.advance_to(crate::time::now() + std::time::Duration::from_secs(5));
+        }
+
+        // A pending hint stops waiting too.
+        c.component_event(link.node, EventKind::MouseEnter, &mouse);
+        c.run_component_tasks();
+        c.component_event(link.node, EventKind::ContextMenu, &menu);
+        rest(&mut c);
+        assert!(
+            c.commit()
+                .is_none_or(|b| !texts(&b).iter().any(|t| t == "https://example.com/docs"))
         );
     }
 
@@ -27261,6 +27345,57 @@ mod views {
         );
     }
 
+    thread_local! {
+        static MANY: Cell<u32> = const { Cell::new(0) };
+    }
+
+    /// `MANY` rows of an `each`, then a view after them.
+    #[derive(Default)]
+    struct ManyRows;
+
+    impl Component for ManyRows {
+        type Props = RowsProps;
+        type Event = NoEvent;
+
+        fn view(_: RowsProps, _: Scope<NoEvent>) -> impl IntoElement {
+            let items = signal((0..MANY.with(Cell::get)).collect::<Vec<_>>());
+            view()
+                .child(text("before"))
+                .child(each(
+                    items,
+                    |n| *n,
+                    |item, _| text(move || item.get().to_string()),
+                ))
+                .child(text("after"))
+        }
+    }
+
+    /// An `each` mounted goes in before what follows it in order: placed
+    /// from the last, each row went before the one placed last and moved
+    /// every row placed so far, the square of the rows.
+    #[test]
+    fn an_each_mounts_its_rows_in_order_before_what_follows() {
+        let work = |rows: u32| {
+            MANY.with(|m| m.set(rows));
+            let mut c = core();
+            c.mount_root(&Root::new::<ManyRows>(|| RowsProps {}));
+            let batch = c.commit().unwrap();
+            let host = root_host(&batch);
+            let order = order(&c, host);
+            assert_eq!(order.len(), rows as usize + 2);
+            assert_eq!(order[1], "0");
+            assert_eq!(order[rows as usize], (rows - 1).to_string());
+            assert_eq!(order[rows as usize + 1], "after");
+            c.components.shift_work.get()
+        };
+        let (few, many) = (work(400), work(1_600));
+        // Four times the rows: about four times the work (sixteen before).
+        assert!(
+            many <= few * 6,
+            "{few} children moved for 400 rows, {many} for 1,600"
+        );
+    }
+
     /// A list whose rows are regions: row 2 shows nothing until `LATE`.
     #[derive(Default)]
     struct RegionRows;
@@ -28196,7 +28331,7 @@ mod views {
                     });
                 }))
                 .child(
-                    virtual_list(
+                    list(
                         move || rows.with(Vec::len),
                         move |at| {
                             view()
@@ -28302,7 +28437,7 @@ mod views {
             .child(dynamic(move || {
                 let replaced = replacement.get();
                 let source = if replaced { "second" } else { "first" };
-                let list = virtual_list(
+                let list = list(
                     move || rows.with(Vec::len),
                     move |at| {
                         text(move || rows.with(|r| format!("{source}: {}", r[at.index()].1)))
@@ -28359,7 +28494,7 @@ mod views {
             .child(view().on_press(move || padding.set(100.0)))
             .child(dynamic(move || {
                 let replaced = replacement.get();
-                let list = virtual_list(1, move |_| {
+                let list = list(1, move |_| {
                     text(if replaced { "new" } else { "old" }).h(px(40.0))
                 })
                 .flex_1();
@@ -28459,7 +28594,7 @@ mod views {
                 .flex_1()
                 .on_press(move |_: &()| padded.update(|p| *p = !*p))
                 .child(
-                    virtual_list(3, |at| text(format!("row {}", at.index())).h(px(40.0)))
+                    list(3, |at| text(format!("row {}", at.index())).h(px(40.0)))
                         .content_padding_top(move || if padded.get() { 10.0_f32 } else { 0.0 })
                         .flex_1(),
                 )
@@ -31183,7 +31318,7 @@ mod views {
     #[component]
     fn FilledRows() -> impl IntoElement {
         view().flex_1().child(
-            virtual_list(200, move |at| {
+            list(200, move |at| {
                 let i = at.index();
                 view()
                     .h(px(40.0))
@@ -31284,7 +31419,7 @@ mod views {
 
     fn messages(newest: f32) -> impl IntoElement {
         view().flex_1().child(
-            virtual_list(50, move |at| {
+            list(50, move |at| {
                 let i = at.index();
                 text(format!("m{i}")).h(px(if i == 49 { newest } else { 60.0 }))
             })
@@ -37075,7 +37210,7 @@ mod renders {
         let (items, render) = (props.items, props.render_item);
         view().max_h(px(300.0)).child(
             scroll().flex_shrink(1.0).min_h(px(0.0)).child(
-                virtual_list(
+                list(
                     move || items.with(Vec::len),
                     move |at| {
                         view().child(dynamic(move || -> Option<Rendered> {
@@ -47601,6 +47736,124 @@ fn a_text_that_measures_as_before_lays_nothing_out_again() {
 }
 
 #[test]
+fn a_text_narrower_or_wider_within_its_box_lays_nothing_out_again() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: "Row 1".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let root = c.nodes[c.root as usize].layout.unwrap();
+    // Stretched across the column, its lines wider within the box: only
+    // its overflow inside the box changed, which adds nothing to its
+    // parent's.
+    c.apply(Op::SetText {
+        id: 5,
+        text: "Row 12".into(),
+    })
+    .unwrap();
+    c.flush_dirty();
+    assert!(!c.needs_layout && !c.layout.dirty(root));
+    let batch = c.commit().unwrap();
+    assert!(matches!(&batch.items[..], [MountItem::Text { id: 4, .. }]));
+    // Past a box it cannot wrap in: its overflow leaves the box, and its
+    // parent's grows.
+    c.apply(class_op(4, "w-20 whitespace-nowrap")).unwrap();
+    c.commit().unwrap();
+    c.apply(Op::SetText {
+        id: 5,
+        text: "Row 123456789".into(),
+    })
+    .unwrap();
+    c.flush_dirty();
+    assert!(c.needs_layout && c.layout.dirty(root));
+}
+
+#[test]
+fn text_a_scroll_makes_as_it_was_estimated_lays_nothing_out_again() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..200u32 {
+        let id = 10 + 2 * i;
+        ops.extend([
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: id + 1,
+                text: format!("Row {i}"),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    // The rows far down were estimated a line high in their style's real
+    // line height (16 in the tests' engine): made as the scroll comes, each
+    // measures as estimated, and nothing is laid out again.
+    c.layout.computed = 0;
+    for step in 1..=20 {
+        c.set_scroll_offset(2, point(Points::ZERO, Points(50.0 * step as f32)), 0);
+        let batch = c.commit().unwrap();
+        for id in created_in(&batch) {
+            let i = (id - 10) / 2;
+            assert_eq!(
+                frame_of(&batch, id),
+                Some(rect(0.0, 16.0 * i as f32, 320.0, 16.0)),
+                "row {i}"
+            );
+        }
+    }
+    assert_eq!(c.layout.computed, 0);
+}
+
+#[test]
 fn a_videos_fit_is_its_object_fit_unless_rust_sets_one() {
     let mut c = core();
     apply(
@@ -57276,6 +57529,61 @@ mod each_updates {
         assert!(grew.is_empty(), "{grew:#?}");
     }
 
+    /// A scroll looks at the rows near its viewport and the hints in them,
+    /// not at every row of a long column and every hint of the document:
+    /// a frame's work stays as the rows grow, hinted or not.
+    #[test]
+    fn a_scroll_looks_at_the_rows_near_its_viewport_only() {
+        SCROLLED.with(|s| s.set(true));
+        let mut grew = Vec::new();
+        for hinted in [false, true] {
+            HINTED.with(|h| h.set(hinted));
+            let work = |rows| {
+                let (mut c, scroll) = rows_mounted(rows, 20);
+                let id = scroll.expect("the scroll view");
+                c.components.scroll_work.set(0);
+                for n in 21..=40 {
+                    c.set_scroll_offset(id, point(px(0.0), px(20.0 * n as f32)), u32::MAX);
+                    c.commit();
+                }
+                c.components.scroll_work.get()
+            };
+            let (few, many) = (work(1_000), work(4_000));
+            // Four times the rows: about the same work (four times, with
+            // every row or hint looked at in each frame).
+            if many > few * 3 / 2 {
+                grew.push(format!(
+                    "hinted {hinted}: {few} for 1,000 rows, {many} for 4,000"
+                ));
+            }
+        }
+        SCROLLED.with(|s| s.set(false));
+        HINTED.with(|h| h.set(false));
+        assert!(grew.is_empty(), "{grew:#?}");
+    }
+
+    /// Rows scrolled far away are given up, a hint not shown in them too:
+    /// it has no view to keep.
+    #[test]
+    fn rows_with_a_hint_not_shown_are_given_up_far_away() {
+        SCROLLED.with(|s| s.set(true));
+        HINTED.with(|h| h.set(true));
+        let (c, _) = rows_mounted(2_000, 400);
+        SCROLLED.with(|s| s.set(false));
+        HINTED.with(|h| h.set(false));
+        let made = c
+            .overlays
+            .iter()
+            .filter(|&&k| c.nodes[c.nodes[k as usize].parent as usize].created)
+            .count();
+        assert!(made < 400, "{made} rows made, scrolled 8,000 points down");
+        assert!(
+            c.overlay_state.near.len() == made,
+            "{} hints in the view, {made} rows made",
+            c.overlay_state.near.len()
+        );
+    }
+
     /// The rows end up in order, after the text before them and before the
     /// view after them, mounted at once and made as they scroll into
     /// sight.
@@ -57407,8 +57715,7 @@ mod each_updates {
     /// changes the kind of its `Create`.
     #[component]
     fn ParentList() -> impl IntoElement {
-        virtual_list(|| 3usize, |_| view().h(px(20.0)).child(text("row")))
-            .viewport(ListViewport::Parent)
+        list(|| 3usize, |_| view().h(px(20.0)).child(text("row"))).viewport(ListViewport::Parent)
     }
 
     /// Tips and lists in their parent's viewport, all components' roots
@@ -57516,7 +57823,7 @@ mod each_updates {
             .flex_col()
             .child(Tip::element(TipProps {}))
             .child(
-                virtual_list(
+                list(
                     || 40usize,
                     |_| view().h(px(30.0)).child(Tip::element(TipProps {})),
                 )
@@ -58748,7 +59055,7 @@ fn a_list_bound_after_the_mount_budget_makes_the_rows_that_show_at_once() {
                         .children((0..64).map(|_| view().w(px(10.0)).h(px(26.0)))),
                 )
                 .child(
-                    virtual_list(3_usize, |_| {
+                    list(3_usize, |_| {
                         view().h(px(26.0)).test_id("row").child(
                             view().child(
                                 view().child(view().w(px(40.0)).h(px(20.0)).test_id("label")),
@@ -58805,7 +59112,7 @@ fn a_list_bound_after_the_mount_budget_gives_its_row_a_frame() {
                         .children((0..64).map(|_| view().w(px(10.0)).h(px(26.0)))),
                 )
                 .child(
-                    virtual_list(1_usize, |_| {
+                    list(1_usize, |_| {
                         view()
                             .h(px(26.0))
                             .test_id("row")
@@ -64719,6 +65026,282 @@ fn open_tile_card(
     let batch = c.commit().unwrap();
     play_native(tree, &batch);
     batch
+}
+
+/// Plays `batch` onto `tree` as a platform shows it: a view removed under
+/// a layout animation with a delete phase stays where it is, drawn, until
+/// it is deleted (its fade). Returns each item with the layout animation
+/// in effect for it.
+fn play_fading(
+    tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    batch: &MountBatch,
+) -> Vec<(MountItem, crate::LayoutAnimation)> {
+    let detach = |tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>, id: NodeId| {
+        for kids in tree.values_mut() {
+            kids.retain(|&k| k != id);
+        }
+    };
+    let mut current = crate::LayoutAnimation::default();
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match *item {
+            MountItem::LayoutAnimation(a) => current = a,
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
+                detach(tree, child);
+                let kids = tree.entry(parent).or_default();
+                let at = before
+                    .and_then(|b| kids.iter().position(|&k| k == b))
+                    .unwrap_or(kids.len());
+                kids.insert(at, child);
+            }
+            MountItem::Remove { id } if current.delete.is_none() => detach(tree, id),
+            MountItem::Delete { id } => detach(tree, id),
+            _ => {}
+        }
+        out.push((item.clone(), current));
+    }
+    out
+}
+
+/// The gallery's shared bounds card: a 232 tall box (2) holding two rows
+/// (4, 6) of album cards (10, 12 / 14, 16, each with a label), keyed
+/// `card-N`. Opening card 3 renders its detail (20, with a label) in the
+/// box instead of the rows; closing renders the rows again. At no frame
+/// may neither end show (NSH #4247): the old view shows at its frame first
+/// and fades while the bounds move, even when it leaves with its row, and
+/// it is kept natively until the move settles.
+#[test]
+fn a_shared_bounds_old_view_shows_until_the_move_settles() {
+    use StyleValue::{Number, Str};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let row = |id: NodeId, cards: [(NodeId, u32); 2]| {
+        let mut ops = vec![
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("flexDirection", Str("row")), ("gap", Number(8.0))]),
+        ];
+        for (card, n) in cards {
+            ops.extend([
+                Op::Create {
+                    id: card,
+                    tag: Tag::View,
+                },
+                style_op(
+                    card,
+                    &[
+                        ("height", Number(72.0)),
+                        ("flexGrow", Number(1.0)),
+                        ("flexBasis", Number(0.0)),
+                        ("borderRadius", Number(18.0)),
+                    ],
+                ),
+                Op::SetProp {
+                    id: card,
+                    prop: Prop::SharedBounds(Some(format!("card-{n}").into())),
+                },
+                Op::Create {
+                    id: card + 1,
+                    tag: Tag::View,
+                },
+                style_op(card + 1, &[("height", Number(16.0))]),
+                Op::Insert {
+                    parent: card,
+                    child: card + 1,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: id,
+                    child: card,
+                    before: None,
+                },
+            ]);
+        }
+        ops.push(Op::Insert {
+            parent: 2,
+            child: id,
+            before: None,
+        });
+        ops
+    };
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("width", Number(324.0)),
+                ("height", Number(232.0)),
+                ("gap", Number(8.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(row(4, [(10, 1), (12, 2)]));
+    ops.extend(row(6, [(14, 3), (16, 4)]));
+    apply(&mut c, ops);
+    play_fading(&mut tree, &c.commit().unwrap());
+    let deletes = |items: &[(MountItem, crate::LayoutAnimation)]| -> Vec<NodeId> {
+        items
+            .iter()
+            .filter_map(|(m, _)| match m {
+                MountItem::Delete { id } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    let frames_of = |items: &[(MountItem, crate::LayoutAnimation)], of: NodeId| {
+        items
+            .iter()
+            .filter_map(|(m, a)| match m {
+                MountItem::Frame { id, frame } if *id == of => Some((*frame, a.update.is_some())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let fades = |items: &[(MountItem, crate::LayoutAnimation)], of: NodeId| {
+        items.iter().any(|(m, a)| {
+            matches!(m, MountItem::Remove { id } if *id == of)
+                && a.delete
+                    .is_some_and(|t| t.property == crate::LayoutProperty::Opacity)
+        })
+    };
+
+    // Open card 3: both rows go (with card 3 in the second) and are
+    // released, and the detail comes in the box.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 6,
+            },
+            Op::Release { id: 4 },
+            Op::Release { id: 10 },
+            Op::Release { id: 11 },
+            Op::Release { id: 12 },
+            Op::Release { id: 13 },
+            Op::Release { id: 6 },
+            Op::Release { id: 14 },
+            Op::Release { id: 15 },
+            Op::Release { id: 16 },
+            Op::Release { id: 17 },
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            style_op(20, &[("flex", Number(1.0)), ("borderRadius", Number(6.0))]),
+            Op::SetProp {
+                id: 20,
+                prop: Prop::SharedBounds(Some("card-3".into())),
+            },
+            Op::Create {
+                id: 21,
+                tag: Tag::View,
+            },
+            style_op(21, &[("height", Number(27.0))]),
+            Op::Insert {
+                parent: 20,
+                child: 21,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let items = play_fading(&mut tree, &batch);
+    // Card 3 and its label stay natively for the fade; the rest goes.
+    let gone = deletes(&items);
+    assert!(
+        !gone.contains(&14) && !gone.contains(&15),
+        "card 3 is kept for its fade: {:?}",
+        batch.items
+    );
+    assert!(gone.contains(&6) && gone.contains(&16), "{gone:?}");
+    // It shows in the box, over the detail, where it showed (the second
+    // row's place), and fades out while its frame moves onto the detail's.
+    assert_eq!(tree[&2], vec![20, 14], "{:?}", batch.items);
+    assert_eq!(tree[&14], vec![15]);
+    assert_eq!(
+        frames_of(&items, 14),
+        vec![
+            (rect(0.0, 80.0, 158.0, 72.0), false),
+            (rect(0.0, 0.0, 324.0, 232.0), true)
+        ],
+        "{:?}",
+        batch.items
+    );
+    assert!(fades(&items, 14), "{:?}", batch.items);
+    // The batch's layout animation is back after it.
+    assert_eq!(items.last().unwrap().1, crate::LayoutAnimation::default());
+
+    // Once the move settles, card 3 is deleted with its label.
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    let batch = c.commit().expect("the old card's deletion");
+    let items = play_fading(&mut tree, &batch);
+    assert_eq!(deletes(&items), vec![14, 15], "{:?}", batch.items);
+
+    // Close: the detail is removed and released, the rows come back.
+    let mut ops = vec![
+        Op::Remove {
+            parent: 2,
+            child: 20,
+        },
+        Op::Release { id: 20 },
+        Op::Release { id: 21 },
+    ];
+    ops.extend(row(30, [(32, 1), (34, 2)]));
+    ops.extend(row(36, [(38, 3), (40, 4)]));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let items = play_fading(&mut tree, &batch);
+    let gone = deletes(&items);
+    assert!(
+        !gone.contains(&20) && !gone.contains(&21),
+        "the detail is kept for its fade: {:?}",
+        batch.items
+    );
+    // It shows over the rows, at its frame, and fades out while it moves
+    // onto card 3's bounds.
+    assert_eq!(tree[&2], vec![30, 36, 20], "{:?}", batch.items);
+    assert_eq!(
+        frames_of(&items, 20),
+        vec![
+            (rect(0.0, 0.0, 324.0, 232.0), false),
+            (rect(0.0, 80.0, 158.0, 72.0), true)
+        ],
+        "{:?}",
+        batch.items
+    );
+    assert!(fades(&items, 20), "{:?}", batch.items);
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    let batch = c.commit().expect("the detail's deletion");
+    let items = play_fading(&mut tree, &batch);
+    assert_eq!(deletes(&items), vec![20, 21], "{:?}", batch.items);
+    assert_eq!(c.next_task_timer(), None);
 }
 
 #[test]

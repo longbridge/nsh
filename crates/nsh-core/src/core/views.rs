@@ -17,7 +17,7 @@
 use std::{cell::RefCell, rc::Rc};
 
 use super::{
-    Core,
+    Core, NO_KEY,
     components::{Classes, Expanded, Instance, NewChild, Part, Placement},
 };
 use crate::{
@@ -825,6 +825,25 @@ impl<M: TextEngine> Core<M> {
                     .all(|(&child, &id)| self.nodes[child as usize].id == id)
             })
         {
+            return;
+        }
+        // All of them new (a region's first rows, an `each` mounted): each
+        // goes right before the anchor, in order. Placed from the last, each
+        // would go before the one placed last and move every node placed
+        // so far: n rows moved n²/2 children.
+        if !nested
+            && nodes.iter().all(|&id| {
+                self.key(id)
+                    .is_ok_and(|k| self.nodes[k as usize].parent == NO_KEY)
+            })
+        {
+            for &child in &nodes {
+                let _ = self.apply_op(Op::Insert {
+                    parent,
+                    child,
+                    before,
+                });
+            }
             return;
         }
         for &child in nodes.iter().rev() {

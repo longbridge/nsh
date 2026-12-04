@@ -708,7 +708,7 @@ pub(crate) enum ElKind {
     EachChild(PlaceFn),
     /// The glue's list of an [`Items`] prop.
     List(Box<ListEl>),
-    /// A list of the component's own rows ([`super::virtual_list`]).
+    /// A list of the component's own rows ([`super::list`]).
     VirtualList(Box<super::virtual_list::VirtualListEl>),
     /// A piece of a text's content among its spans (a raw text node, as
     /// JS's strings in a `<text>`).
@@ -3396,7 +3396,7 @@ impl<C: Component> ComponentElement<C> {
     /// and handled by this component; the layout and the styles are the
     /// placing component's ([`ParentElement::list`]), so `list`'s own are
     /// left out.
-    pub fn items(mut self, list: super::VirtualList) -> Self {
+    pub fn items(mut self, list: super::List) -> Self {
         match <C::Props as super::Props>::ITEMS {
             Some(name) => self.node.children.push(list.into_items(name)),
             None => {

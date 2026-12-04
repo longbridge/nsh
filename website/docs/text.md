@@ -337,7 +337,7 @@ In desktop browsers text is selectable by default, as on a web page, except insi
 text(order_number).select_text().selection_color(rgb(0x7c3aed))
 ```
 
-To copy from code (a Copy button), use `set_clipboard(..)` in Rust or [`Clipboard`](../modules/nsh.md#clipboard) in TSX.
+To copy from code (a Copy button), use `set_clipboard_text(..)` in Rust or [`Clipboard`](../modules/nsh.md#clipboard) in TSX.
 
 In the terminal host, drag across a selectable view or Text to select whole graphemes; a double click selects a word and a triple click its paragraph, and dragging on from either extends the selection by words or paragraphs.
 Selected Cells use reversed colors. Copy with Ctrl+C, Ctrl+Shift+C, Ctrl+Insert, Alt+W or Cmd+C; the host sends the

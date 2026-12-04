@@ -9,10 +9,10 @@ test("the tab bar is tall enough for its labels at the system's text size", asyn
   // The tabs, above the navigation bar the bar reaches under.
   const tabs = app.layout("id:tab-bar")!.height - app.layout("id:inset")!.height;
   if (app.shows("Default text")) {
-    // Material 3's 80 dp.
-    expect(Math.round(tabs)).toBe(80);
+    // Material 3 Expressive's 64 dp.
+    expect(Math.round(tabs)).toBe(64);
   } else if (app.shows("Larger text")) {
-    // 12 sp labels at 1.5× and more need more than the 16 dp 80 dp leaves them.
-    expect(tabs).toBeGreaterThan(80);
+    // 12 sp labels at 1.5× and more need more than the 16 dp 64 dp leaves them.
+    expect(tabs).toBeGreaterThan(64);
   }
 });

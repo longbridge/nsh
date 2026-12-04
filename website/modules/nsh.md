@@ -1637,14 +1637,14 @@ For a pan the platform recognizes, `TouchClaim::on_pan(PanActivation::horizontal
 
 ## Clipboard
 
-The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard`, `clipboard_string`, ...); TSX imports `Clipboard` from `nsh`.
+The clipboard API reads and writes the system clipboard: text everywhere (`UIPasteboard` on iOS, `ClipboardManager` on Android, `NSPasteboard`, GDK and the Win32 clipboard on desktops, `navigator.clipboard` on the web), images on iOS, the desktops and the web, and the files copied in a file manager on the desktops and Mac Catalyst. Rust code calls the functions of `nsh_core::prelude` (`set_clipboard_text`, `clipboard_text`, ...); TSX imports `Clipboard` from `nsh`.
 
 ```tsx tabs
 import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard, clipboard_string, clipboard_image, ...
+use nsh_core::prelude::*; // set_clipboard_text, clipboard_text, clipboard_image, ...
 use nsh_core::element::ClipboardImage;
 ```
 
@@ -1675,10 +1675,10 @@ interface ClipboardImage {
 
 | TS | Rust (`nsh_core::prelude`) |
 |---|---|
-| `await Clipboard.writeText(text)` | `set_clipboard(text).await -> ClipboardWrite` |
+| `await Clipboard.writeText(text)` | `set_clipboard_text(text).await -> ClipboardWrite` |
 | `await Clipboard.write({ text, html })` | `set_clipboard_item(item).await -> ClipboardWrite` (a `ClipboardItem`) |
-| `await Clipboard.readText()` | `clipboard_string().await -> String` |
-| `await Clipboard.hasText()` | `clipboard_has_string().await -> bool` |
+| `await Clipboard.readText()` | `clipboard_text().await -> String` |
+| `await Clipboard.hasText()` | `clipboard_has_text().await -> bool` |
 | `await Clipboard.writeImage(src)` | `set_clipboard_image(src)` |
 | `await Clipboard.readImage()` | `clipboard_image().await -> Option<ClipboardImage>` |
 | `await Clipboard.hasImage()` | `clipboard_has_image().await -> bool` |
@@ -1698,7 +1698,7 @@ The user can also copy from a [selectable text](../elements/text.md) themselves;
 writeText(text: string): Promise<ClipboardWrite>;
 ```
 
-Puts `text` on the clipboard, replacing what was there. Rust: `set_clipboard(text)`.
+Puts `text` on the clipboard, replacing what was there. Rust: `set_clipboard_text(text)`.
 
 It resolves to what became of the write: `"written"` when the system clipboard took it (Windows, macOS, the web),
 `"failed"` when it refused it (another app holds the clipboard, the browser declined), and `"requested"` where the
@@ -1730,7 +1730,7 @@ fn copy_button(code: Signal<String>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
         .on_press(move || {
-            set_clipboard(code.get());
+            set_clipboard_text(code.get());
             copied.set(true);
         })
         .child(text(move || if copied.get() { "Copied" } else { "Copy" }))
@@ -1779,7 +1779,7 @@ set_clipboard_item(item);
 readText(): Promise<string>;
 ```
 
-Resolves with the clipboard's text, or `""` when it holds none. Rust: `clipboard_string()`. On iOS, reading the clipboard can show the system's paste notice ("App pasted from …"), and on Android 10 and later only the app in the foreground can read it. Read it when the user asks to paste, not on every screen.
+Resolves with the clipboard's text, or `""` when it holds none. Rust: `clipboard_text()`. On iOS, reading the clipboard can show the system's paste notice ("App pasted from …"), and on Android 10 and later only the app in the foreground can read it. Read it when the user asks to paste, not on every screen.
 
 ```tsx tabs
 const pasted = await Clipboard.readText();
@@ -1788,7 +1788,7 @@ if (pasted) code.set(pasted.trim());
 
 ```rust tabs
 spawn(async move {
-    let pasted = clipboard_string().await;
+    let pasted = clipboard_text().await;
     if !pasted.is_empty() {
         code.set(pasted.trim().to_string());
     }
@@ -1801,7 +1801,7 @@ spawn(async move {
 hasText(): Promise<boolean>;
 ```
 
-Resolves with whether the clipboard holds text, without reading it: no paste notice on iOS. Rust: `clipboard_has_string()`. Use it to decide whether to show a Paste button. On the web, browsers only tell by reading, so it may ask the user for permission.
+Resolves with whether the clipboard holds text, without reading it: no paste notice on iOS. Rust: `clipboard_has_text()`. Use it to decide whether to show a Paste button. On the web, browsers only tell by reading, so it may ask the user for permission.
 
 ```tsx tabs
 const canPaste = signal(false);
@@ -1810,7 +1810,7 @@ Clipboard.hasText().then((has) => canPaste.set(has));
 
 ```rust tabs
 let can_paste = signal(false);
-spawn(async move { can_paste.set(clipboard_has_string().await) });
+spawn(async move { can_paste.set(clipboard_has_text().await) });
 ```
 
 ### Clipboard.readImage
@@ -1905,7 +1905,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
         if clipboard_has_image().await {
             paste().await;
         } else {
-            insert_text(&clipboard_string().await);
+            insert_text(&clipboard_text().await);
         }
     });
 });

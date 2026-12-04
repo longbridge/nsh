@@ -194,7 +194,7 @@ NSH 使用持久状态与声明式构建，采用 Solid 的模型（[响应式](
 | `computed(fn)` | 创建时 | 它读取的 signal 变化时 |
 | `effect(fn)` | 本轮的元素创建之后 | 它读取的 signal 变化时 |
 | `each` / `<Each>` 的一行 | 它的 key 第一次出现时 | 从不；变化的是它的 item 和 index signal |
-| `virtual_list` / `<List>` 的一个单元格 | 每个单元格一次 | 从不；单元格会被分配给其他行 |
+| `list` / `<List>` 的一个单元格 | 每个单元格一次 | 从不；单元格会被分配给其他行 |
 
 - 正在运行的组件是**归属者**：它运行期间创建的 effect、computed 值、任务、定时器、按键绑定和 cleanup 都属于它，随它一起
   释放；
@@ -789,7 +789,7 @@ view()
 
 ## 列表、表格与大数据集
 
-数据可能超过小型有界集合时，使用 [`List`](./lists.md)（Rust 中的 `virtual_list`）。行的标识与可见位置分开，不要在每次
+数据可能超过小型有界集合时，使用 [`List`](./lists.md)（Rust 中的 `list`）。行的标识与可见位置分开，不要在每次
 更新时复制全量数据。让列表拥有复用、滚动协调与可见范围，行函数拥有行的表现。
 
 分离以下状态：
@@ -826,7 +826,7 @@ const liked = signal<Set<number>>(new Set());
 ```rust tabs
 let liked = signal(HashSet::<u32>::new());
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()

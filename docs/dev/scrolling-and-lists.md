@@ -189,5 +189,5 @@
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
   lists bind in the core, unpaced.
-- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `virtual_list(..)`) and
-  `VirtualList`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.
+- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
+  `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

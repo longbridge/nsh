@@ -1238,7 +1238,7 @@ fn content(lb: Listbox, sheet: bool, parts: Parts, hooks: Hooks) -> Vec<AnyEleme
     );
     let rows = {
         let hooks = hooks.clone();
-        virtual_list(
+        list(
             move || lb.shown.with(|s| s.rows.len()),
             move |at| row(lb, parts, hooks.clone(), at),
         )
