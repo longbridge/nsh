@@ -494,6 +494,10 @@ impl<H: Host> Graph<H> {
         &self.nodes[id as usize].value
     }
 
+    pub(crate) fn value_mut(&mut self, id: u32) -> &mut H::Value {
+        &mut self.nodes[id as usize].value
+    }
+
     /// Replaces node `id`'s value with `value`, without notifying: the old
     /// one, to change and write back ([`write`]).
     pub fn replace_value(&mut self, id: u32, value: H::Value) -> H::Value {
@@ -1141,13 +1145,22 @@ pub fn write<H: Host>(h: H, id: u32, next: H::Value) {
         h.free(next);
         return;
     }
-    let graph = g(h);
-    let old = std::mem::replace(&mut graph.nodes[id as usize].value, next);
-    let observed = !graph.nodes[id as usize].observers.is_empty();
-    h.free(old);
-    if !observed {
+    let old = g(h).replace_value(id, next);
+    finish_write(h, id, || h.free(old));
+}
+
+/// The new value is in the graph. Release the old one before observers run.
+pub(crate) fn finish_write<H: Host>(h: H, id: u32, release: impl FnOnce()) {
+    let n = &g(h).nodes[id as usize];
+    let (observed, generation) = (!n.observers.is_empty(), n.generation);
+    release();
+    if !observed || g(h).left(id, generation) {
         return;
     }
+    notify_observers(h, id);
+}
+
+fn notify_observers<H: Host>(h: H, id: u32) {
     run_updates(h, false, || {
         let graph = g(h);
         let mut i = 0;

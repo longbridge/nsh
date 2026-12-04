@@ -36,6 +36,25 @@ fn signals_drive_memos_and_effects() {
 }
 
 #[test]
+fn a_signal_reuses_its_value_unless_a_reader_still_holds_it() {
+    run(
+        || signal(1_i32),
+        |s| {
+            let at = s.with(std::ptr::from_ref);
+            s.set(2);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.update(|n| *n += 1);
+            assert_eq!(s.with(std::ptr::from_ref), at);
+            s.with(|old| {
+                assert!(s.try_set(4));
+                assert_eq!(*old, 3);
+                assert_eq!(s.get(), 4);
+            });
+        },
+    );
+}
+
+#[test]
 fn signals_without_equality_notify_every_write() {
     let runs = Rc::new(RefCell::new(0));
     let r = runs.clone();

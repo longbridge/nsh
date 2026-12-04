@@ -555,6 +555,8 @@ pub(crate) struct Executor {
     /// they come due, and the engine's loop wakes for the soonest, as it does
     /// for JS's timers.
     timers: Arc<Timers>,
+    /// Slots delivered at the last display frame, in request order.
+    last_frame: RefCell<VecDeque<AnswerSlot<Instant>>>,
     /// What waits for the app to answer the events emitted before it
     /// ([`super::after_answer`]).
     answers: RefCell<Answers>,
@@ -643,6 +645,27 @@ impl Drop for TimerKey {
 }
 
 impl Executor {
+    pub(crate) fn next_frame(&self) -> Answer<Instant> {
+        let slot = self
+            .last_frame
+            .borrow_mut()
+            .pop_front()
+            .filter(|slot| !awaited(slot))
+            .unwrap_or_default();
+        slot.borrow_mut().value = None;
+        self.act(Action::Frame(slot.clone()));
+        Answer { slot }
+    }
+
+    pub(crate) fn deliver_frame(&self, frames: &mut VecDeque<AnswerSlot<Instant>>, at: Instant) {
+        for slot in frames.iter() {
+            slot.borrow_mut().deliver(at);
+        }
+        let mut last = self.last_frame.borrow_mut();
+        last.clear();
+        std::mem::swap(&mut *last, frames);
+    }
+
     /// The derived nodes and their handles.
     pub(crate) fn derived(&self) -> std::cell::RefMut<'_, super::animated::Derived> {
         self.derived.borrow_mut()
