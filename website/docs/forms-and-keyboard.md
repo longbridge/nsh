@@ -204,6 +204,8 @@ In Rust, each prop is a method of `input()` named in snake case (`.placeholder(.
 | `ios={{ inputAccessoryViewID }}` | `string` | | iOS: the bar shown over the keyboard (see below). |
 | `ios={{ textContentType }}` | `TextContentType` | | iOS's names for `autoComplete` values. |
 
+A [`RichEditor`](../elements/rich-editor.md#corrections-and-capitals) takes `autoCapitalize` and `autoCorrect` too, both off by default.
+
 Events:
 
 | Event | Payload | When |

@@ -204,6 +204,8 @@ input()
 | `ios={{ inputAccessoryViewID }}` | `string` | | iOS：显示在键盘上方的工具栏（见下文）。 |
 | `ios={{ textContentType }}` | `TextContentType` | | iOS 对 `autoComplete` 取值的叫法。 |
 
+[`RichEditor`](../elements/rich-editor.md#自动更正与自动大写) 也接受 `autoCapitalize` 和 `autoCorrect`，两者默认关闭。
+
 事件：
 
 | 事件 | 参数 | 触发时机 |

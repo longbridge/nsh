@@ -119,6 +119,18 @@ pub struct RichEditorProps {
     /// platforms without one show nothing.
     #[prop(rename = "inputAccessoryViewID")]
     pub input_accessory: Prop<Option<SharedString>>,
+    /// The keyboard corrects what is typed, as an `Input`'s `auto_correct`
+    /// (TS `autoCorrect`) lets it: spelling, the suggestions over a soft
+    /// keyboard and, on iOS and macOS, smart quotes, dashes and text
+    /// replacement. Default false: a document may hold code and
+    /// identifiers. Turn it on for an editor of prose (notes, a message).
+    #[prop(default)]
+    pub auto_correct: Prop<bool>,
+    /// Automatic capitalization, as an `Input`'s `auto_capitalize` (TS
+    /// `autoCapitalize`). Default `"none"`; `"sentences"` is what a
+    /// platform's own text view does for prose.
+    #[prop(default = AutoCapitalize::None)]
+    pub auto_capitalize: Prop<AutoCapitalize>,
     /// Tiptap's bubble menu: shown next to the selection while the app
     /// fills it (the app decides when, from the session's state: a link
     /// under the caret, a selection of text), above it, below it where
