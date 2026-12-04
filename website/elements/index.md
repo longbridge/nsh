@@ -89,7 +89,7 @@ Imported from `nsh` in TSX, from `nsh_core::prelude` in Rust.
 | `<Text>` | `text(content)` | CoreText view / StaticLayout view | [Text](./text.md) |
 | `<Image>` | `image(src)` | a view with an image layer / an image view | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
-| `<List>` | `virtual_list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
+| `<List>` | `list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
 | `<Canvas>` | `canvas(painter)` | a view replaying a 2D drawing | [Canvas](./canvas.md) |
 | `<Shader>` | `shader(program)` | a view whose box a WGSL program draws on the GPU, under its children | [Shader](./shader.md) |
 | `<WebView>` | `web_view(url)`, `web_view_html(html, base)` | WKWebView / android.webkit.WebView | [WebView](./web-view.md) |

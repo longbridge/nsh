@@ -286,6 +286,18 @@ nsh test --target tui
 以 UTF-8 JSON 返回屏幕内容，每个 Cell 一项，包含字符、颜色和修饰符，测试可以逐字节比较渲染结果
 （[测试](./testing-and-trace.md#在真实平台上运行)）。
 
+## 打包
+
+```sh
+nsh package my-app --target tui
+```
+
+为当前机器的系统和处理器生成终端应用：`.nsh/out/<Name>/` 中有可执行文件（应用名的小写，Windows 上为 `<name>.exe`），
+旁边的 `nsh/` 中有 bundle、资源和 `app.json`；同样内容的 `<Name>.tar.gz` 用于分发。可执行文件就是终端宿主：带 Rust
+crate 的应用（`nsh.json` `"rust"` 或 `"root"`）得到自己的宿主，与这些 crate 一起以优化模式构建，和 `nsh run --target tui`
+运行的一样；TSX 应用使用预构建的宿主。它运行旁边的 bundle（通过符号链接运行，比如放在 `~/.local/bin`，也能找到），
+命令行参数留给应用；`nsh.json` 的 `tui.pointsPerCell` 和 `"dataDir"` 生效。要分发到哪些系统和处理器，就在对应机器上各打一次包。
+
 ## 运行 bundle
 
 开发宿主也能独立运行构建好的 bundle，或连接你自己启动的开发服务器：

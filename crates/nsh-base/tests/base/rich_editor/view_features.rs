@@ -334,10 +334,7 @@ fn a_task_checkbox_toggles_checked() {
 
     // With one, a done item's box holds the mark, and an open one's none.
     let mut app = start_features_with(doc, true, Some("text-primary".into()));
-    assert!(
-        !app.shows("\u{2713}"),
-        "no mark while the item is open"
-    );
+    assert!(!app.shows("\u{2713}"), "no mark while the item is open");
     app.press("role:checkbox").unwrap();
     see_json(&mut app, "\"checked\":true");
     app.wait_for("text:\u{2713}").unwrap();
@@ -388,6 +385,124 @@ fn the_session_answers_where_its_view_shows_it() {
     // The caret's box, the position back at its left edge, and the focus.
     app.wait_for("text:/^Geometry true Some\\(\\d\\) true$/")
         .unwrap();
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct GeometryLifetimeProps {
+    session: Option<EditorSession>,
+}
+
+#[component]
+fn GeometryLifetime(props: GeometryLifetimeProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let shown = signal(true);
+    let answer = signal(String::new());
+    let query = session.clone();
+    view()
+        .child(
+            view()
+                .test_id("query-geometry")
+                .h(px(24.0))
+                .on_press(move || {
+                    let caret = query.coords_at_pos(1);
+                    let back = caret.and_then(|rect| {
+                        query.pos_at_coords(
+                            rect.origin + Point::new(px(0.0), rect.size.height / 2.0),
+                        )
+                    });
+                    answer.set(format!(
+                        "Live geometry {}",
+                        caret.is_some()
+                            && caret != Some(fallback_rect())
+                            && back == Some(1)
+                            && query.selection_rect() == caret
+                    ));
+                }),
+        )
+        .child(
+            view()
+                .test_id("toggle-geometry")
+                .h(px(24.0))
+                .on_press(move || {
+                    answer.set(String::new());
+                    shown.update(|visible| *visible = !*visible);
+                }),
+        )
+        .child(text(move || format!("Geometry mounted {}", shown.get())))
+        .child(text(move || answer.get()))
+        .child(dynamic(move || {
+            shown.get().then(|| {
+                rich_editor()
+                    .editor(session.clone())
+                    .w(px(600.0))
+                    .h(px(400.0))
+            })
+        }))
+}
+
+fn fallback_rect() -> Bounds<Points> {
+    Bounds::new(
+        Point::new(px(777.0), px(888.0)),
+        Size::new(px(1.0), px(2.0)),
+    )
+}
+
+struct FallbackGeometry;
+
+impl nsh_base::rich_editor::view::ViewGeometry for FallbackGeometry {
+    fn coords_at_pos(&self, _: usize) -> Option<Bounds<Points>> {
+        Some(fallback_rect())
+    }
+
+    fn pos_at_coords(&self, _: Point<Points>) -> Option<usize> {
+        Some(99)
+    }
+
+    fn selection_rect(&self) -> Option<Bounds<Points>> {
+        Some(fallback_rect())
+    }
+}
+
+#[test]
+fn geometry_registration_follows_real_component_disposal_and_remount() {
+    let session = session(paragraphs(&["hi"]));
+    let fallback = session.attach_geometry(Arc::new(FallbackGeometry));
+    let held = session.clone();
+    let config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<GeometryLifetime>(
+            move || GeometryLifetimeProps {
+                session: Some(held.clone()),
+            },
+        ))
+    };
+    let mut app = Headless::start(config).unwrap();
+
+    for _ in 0..2 {
+        see(&mut app, "Geometry mounted true");
+        // The component's geometry belongs to the engine, not this test thread.
+        assert_eq!(session.coords_at_pos(1), None);
+        assert_eq!(session.pos_at_coords(Point::default()), None);
+        assert_eq!(session.selection_rect(), None);
+        app.press("id:query-geometry").unwrap();
+        see(&mut app, "Live geometry true");
+
+        app.press("id:toggle-geometry").unwrap();
+        see(&mut app, "Geometry mounted false");
+        // Disposing the actual component unregisters its proxy, revealing the
+        // previous view; a fresh component must register its own live geometry.
+        assert_eq!(session.coords_at_pos(1), Some(fallback_rect()));
+        assert_eq!(session.pos_at_coords(Point::default()), Some(99));
+        assert_eq!(session.selection_rect(), Some(fallback_rect()));
+        app.press("id:toggle-geometry").unwrap();
+    }
+
+    see(&mut app, "Geometry mounted true");
+    app.press("id:toggle-geometry").unwrap();
+    see(&mut app, "Geometry mounted false");
+    session.unsubscribe(fallback);
+    assert_eq!(session.coords_at_pos(1), None);
+    assert_eq!(session.selection_rect(), None);
 }
 
 #[derive(Clone, PartialEq, Props)]
@@ -1332,4 +1447,258 @@ fn the_caret_follows_a_slot_its_view_moved() {
         "!h went down under the part: {before:?} -> {after:?}"
     );
     assert!(off < 2.0, "the sink followed !h: {off}");
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct CappedViewedProps {
+    session: Option<EditorSession>,
+}
+
+#[component]
+fn CappedViewed(props: CappedViewedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view()
+        .w(px(300.0))
+        .child(
+            view()
+                .test_id("capped_viewed")
+                .child(rich_editor().editor(session).max_h(px(60.0))),
+        )
+        .child(text("Ready"))
+}
+
+/// When an editable node view's header grows above its slot in a capped
+/// viewport, a scroll request waits for the slot's remeasured origin so the
+/// caret line scrolls into view instead of settling at the stale pre-growth y.
+#[test]
+fn scrolled_caret_follows_a_slot_whose_header_grew_past_viewport() {
+    let schema = schema();
+    let doc = schema
+        .node_from_json(&paragraphs(&["a", "b", "c", "h"]))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema.clone())
+            .doc(doc)
+            .plugins(starter::plugins(&schema)),
+    )
+    .unwrap();
+    let session = EditorSession::new(state, NodeViews::new().with("paragraph", Arc::new(Headed)));
+    let mounted = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<CappedViewed>(move || {
+            CappedViewedProps {
+                session: Some(mounted.clone()),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let editor = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("capped_viewed"))
+        .expect("capped_viewed node")
+        .bounds;
+
+    app.type_text("id:capped_viewed", "").unwrap();
+    keys(&mut app, &["ctrl+end"]);
+    let text_bounds = |app: &Headless, label: &str| {
+        app.screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == label))
+            .map(|n| n.bounds)
+    };
+    app.wait_until(
+        "h visible in capped viewport",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "h")
+                    && n.bounds.top() >= editor.top() - px(0.5)
+                    && n.bounds.bottom() <= editor.bottom() + px(0.5)
+            })
+        },
+    )
+    .expect("h scrolled into view");
+    let before_h = text_bounds(&app, "h").expect("h bounds");
+    assert!(before_h.bottom() <= editor.bottom() + px(0.5));
+
+    // Insert '!' at the start of paragraph "h" with a scroll request: Headed's
+    // 40pt header grows above the slot and pushes "!h" below the 60pt viewport.
+    {
+        let st = session.state();
+        let h_start = st.doc().content().size() - 2;
+        let mut tr = st.tr();
+        tr.insert_text("!", Some(h_start), Some(h_start));
+        tr.scroll_into_view();
+        session.dispatch(tr).unwrap();
+    }
+
+    app.wait_until(
+        "!h scrolled back into viewport",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "!h")
+                    && n.bounds.top() >= editor.top() - px(0.5)
+                    && n.bounds.bottom() <= editor.bottom() + px(0.5)
+            })
+        },
+    )
+    .expect("!h must scroll into capped viewport after slot header grows");
+    let after_h = text_bounds(&app, "!h").expect("!h bounds");
+    assert!(
+        after_h.top() >= editor.top() - px(0.5) && after_h.bottom() <= editor.bottom() + px(0.5),
+        "!h outside capped viewport: {after_h:?} vs {editor:?}"
+    );
+    app.wait(Duration::from_millis(50)).unwrap();
+    let (off, _) = sink_off(&app, "!h");
+    assert!(off < 2.0, "the sink followed !h: {off}");
+}
+
+/// A custom node view whose header keeps resizing on every layout keeps its
+/// editable slot's origin measurement continuously in flight. Caret scrolling
+/// must bound the wait to one extra display frame instead of stalling
+/// indefinitely.
+#[test]
+fn continuous_slot_measure_does_not_stall_caret_scrolling() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct OscillatingSlot {
+        active: Arc<AtomicBool>,
+        flips: Arc<AtomicUsize>,
+    }
+
+    impl NodeView for OscillatingSlot {
+        fn create(&self, cx: &NodeViewCx, node: &Node) -> AnyElement {
+            let content = cx.take_content().expect("editable content slot");
+            if node.text_content() != "osc" {
+                return view().child(content).into_element();
+            }
+            let tall = signal(false);
+            let active = self.active.clone();
+            let flips = self.flips.clone();
+            view()
+                .flex_col()
+                .on_layout(move |_: &Bounds<Points>| {
+                    if active.load(Ordering::Relaxed) {
+                        flips.fetch_add(1, Ordering::Relaxed);
+                        tall.set(!tall.get_untracked());
+                    }
+                })
+                .child(view().h(move || px(if tall.get() { 16.0 } else { 10.0 })))
+                .child(content)
+                .into_element()
+        }
+
+        fn editable_content_slot(&self) -> bool {
+            true
+        }
+    }
+
+    let active = Arc::new(AtomicBool::new(true));
+    let flips = Arc::new(AtomicUsize::new(0));
+    let schema = schema();
+    let doc = schema
+        .node_from_json(&paragraphs(&[
+            "p0", "p1", "p2", "p3", "p4", "p5", "target", "osc",
+        ]))
+        .unwrap();
+    let state = EditorState::create(
+        EditorStateConfig::new(schema.clone())
+            .doc(doc)
+            .plugins(starter::plugins(&schema)),
+    )
+    .unwrap();
+    let session = EditorSession::new(
+        state,
+        NodeViews::new().with(
+            "paragraph",
+            Arc::new(OscillatingSlot {
+                active: active.clone(),
+                flips: flips.clone(),
+            }),
+        ),
+    );
+    let mounted = session.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<CappedViewed>(move || {
+            CappedViewedProps {
+                session: Some(mounted.clone()),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let editor = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.test_id.as_deref() == Some("capped_viewed"))
+        .expect("capped_viewed node")
+        .bounds;
+
+    // Wait until the oscillating node view is actively re-triggering layout
+    // and slot measurements.
+    app.wait_until("oscillating slot active", Duration::from_secs(5), |_| {
+        flips.load(Ordering::Relaxed) >= 3
+    })
+    .expect("oscillating slot did not start");
+
+    // Request scroll_into_view on the last paragraph while the oscillating
+    // slot keeps re-measuring continuously.
+    let flips_before = flips.load(Ordering::Relaxed);
+    {
+        let st = session.state();
+        // Inside paragraph 6 ("target"), just before the oscillating "osc" block.
+        let mut target_pos = 0;
+        for i in 0..6 {
+            target_pos += st.doc().child(i).node_size();
+        }
+        target_pos += 1;
+        let mut tr = st.tr();
+        let rp = tr.doc().resolve(target_pos).unwrap();
+        tr.set_selection(nsh_base::rich_editor::state::Selection::near(&rp, 1));
+        tr.scroll_into_view();
+        session.dispatch(tr).unwrap();
+    }
+
+    app.wait_until(
+        "target scrolled into capped viewport despite continuous slot measure",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "target")
+                    && n.bounds.top() >= editor.top() - px(0.5)
+                    && n.bounds.bottom() <= editor.bottom() + px(0.5)
+            })
+        },
+    )
+    .unwrap_or_else(|err| {
+        let target_b = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == "target"))
+            .map(|n| n.bounds);
+        panic!(
+            "caret scroll stalled: err={err}, editor={editor:?}, target={target_b:?}, flips_before={flips_before}, flips_now={}",
+            flips.load(Ordering::Relaxed)
+        );
+    });
+    assert!(
+        flips.load(Ordering::Relaxed) > flips_before,
+        "oscillating slot should still have been measuring during scroll"
+    );
+    active.store(false, Ordering::Relaxed);
 }

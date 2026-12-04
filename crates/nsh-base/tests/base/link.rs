@@ -528,6 +528,34 @@ mod url_hint {
         assert!(!app.shows("/old"));
     }
 
+    /// A link to a file of the app's, its `href` percent-encoded as a URL
+    /// writes it, logging what `onOpen` receives.
+    #[component]
+    fn Encoded() -> impl IntoElement {
+        let opened = signal(String::new());
+        view()
+            .child(
+                link()
+                    .href("/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md")
+                    .on_open(move |href: &SharedString| opened.set(href.to_string()))
+                    .child(text("Draft")),
+            )
+            .child(text(move || format!("opened:{}", opened.get())))
+    }
+
+    #[test]
+    fn a_file_links_hint_shows_its_path_decoded_and_on_open_gets_its_href_as_written() {
+        let mut app = start::<Encoded>(Os::MacOs, Idiom::Desktop);
+        app.hover("text:Draft").unwrap();
+        app.wait(Duration::from_millis(600)).unwrap();
+        // The path reads; the hint is what the user checks before opening.
+        assert!(app.shows("/docs/My Docs/草稿.md"));
+        app.press("text:Draft").unwrap();
+        // The app receives the `href` as written, the hint changed nothing.
+        app.wait_for("text:opened:/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md")
+            .unwrap();
+    }
+
     #[test]
     fn a_touch_screen_shows_no_url_on_hover() {
         // The web on a phone: a pointer may pass, nothing follows it.

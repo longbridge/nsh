@@ -1628,8 +1628,22 @@ enum Message {
     /// Where the root view's anchored overlays may go
     /// ([`EngineControl::set_overlay_area`]).
     OverlayArea(Option<nsh_core::Bounds<Points>>),
+    /// The same for root view `id` ([`EngineControl::set_root_overlay_area`]).
+    RootOverlayArea(NodeId, Option<nsh_core::Bounds<Points>>),
+    /// Root view `id`'s platform places its overlays itself
+    /// ([`EngineControl::set_root_overlay_room`]).
+    RootOverlayRoom(NodeId, Option<Size<Points>>),
+    /// Where the platform placed an overlay ([`EngineControl::set_overlay_placed`]).
+    OverlayPlaced(
+        NodeId,
+        nsh_core::Point<Points>,
+        nsh_core::overlay::Placement,
+        Size<Points>,
+    ),
     /// A press beyond the root view ([`EngineControl::press_beyond_root`]).
     PressBeyondRoot(nsh_core::Point<Points>),
+    /// A press beyond root view `id` ([`EngineControl::press_beyond_root_of`]).
+    PressBeyondRootOf(NodeId, nsh_core::Point<Points>),
     /// A press on a view's native content ([`EngineControl::press_on_native`]).
     PressOnNative(NodeId, nsh_core::Point<Points>),
     ScreenHeader(NodeId, Option<Points>),
@@ -1675,12 +1689,16 @@ enum Message {
         url: String,
         handled: bool,
     },
-    /// Moves a manual clock forward by this much, then calls back.
-    Advance(std::time::Duration, Box<dyn FnOnce() + Send>),
+    /// Moves a manual clock forward by this much, then calls back; unless
+    /// the sender withdrew it first ([`ClockAdvance::withdraw`]).
+    Advance(std::time::Duration, ClockAdvance, Box<dyn FnOnce() + Send>),
     /// Runs what is queued and due now, then calls back with whether the
     /// engine is idle and when the next timer is due
     /// ([`EngineControl::flush_until_due`]).
     Flush(Box<dyn FnOnce(bool, Option<Instant>) + Send>),
+    /// Calls back with the core's work so far
+    /// ([`EngineControl::work_counts`]).
+    WorkCounts(Box<dyn FnOnce(nsh_core::WorkCounts) + Send>),
     /// Sent by a dropped [`Engine`] (there is none in WebAssembly).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Shutdown,
@@ -1713,6 +1731,60 @@ const MAX_LIST_ROUNDS: usize = 8;
 const PACED_BIND_OPS: usize = 150;
 /// See [`PACED_BIND_OPS`].
 const PACED_BIND_TIME: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// A move of a manual clock sent to the engine
+/// ([`EngineControl::advance_clock_withdrawable`]), which its sender can
+/// withdraw until the engine takes it up.
+///
+/// A driver that stops waiting for the move withdraws it, so an engine
+/// that was stalled cannot move the clock later, under a step meant to
+/// hold it still. Once the engine took the move up, it cannot be stopped:
+/// the clock moves when the engine gets there.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ClockAdvance(Arc<std::sync::atomic::AtomicU8>);
+
+impl ClockAdvance {
+    /// Sent, not taken up yet.
+    const QUEUED: u8 = 0;
+    /// The engine took it up: the clock moves, or moved.
+    const TAKEN: u8 = 1;
+    /// Withdrawn before the engine took it up: the clock never moves for it.
+    const WITHDRAWN: u8 = 2;
+
+    fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU8::new(Self::QUEUED)))
+    }
+
+    /// Withdraws the move: true when the engine had not taken it up, so it
+    /// never moves the clock and its callback never runs; false when the
+    /// engine took it up (it moves, or moved, the clock).
+    pub fn withdraw(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.0.compare_exchange(
+            Self::QUEUED,
+            Self::WITHDRAWN,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(state) => state == Self::WITHDRAWN,
+        }
+    }
+
+    /// The engine takes the move up: false when it was withdrawn.
+    fn take(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.0
+            .compare_exchange(
+                Self::QUEUED,
+                Self::TAKEN,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
 
 /// A cheap, cloneable handle for sending input to the engine from any thread.
 #[derive(Clone)]
@@ -1853,12 +1925,58 @@ impl EngineControl {
         let _ = self.tx.send(Message::OverlayArea(area));
     }
 
+    /// Where root view `id`'s anchored overlays may be placed, in its
+    /// coordinates, when the platform shows them beyond it (a desktop's
+    /// popup windows: the work area of the window's display); `None` keeps
+    /// them to the root view ([`nsh_core::Core::set_root_overlay_area`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_area(&self, id: NodeId, area: Option<nsh_core::Bounds<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayArea(id, area));
+    }
+
+    /// Root view `id`'s platform shows its anchored overlays beyond it
+    /// and places them itself, laid out in `room` (a Wayland compositor:
+    /// the display's size); `None` keeps them to the root view
+    /// ([`nsh_core::Core::set_root_overlay_room`]).
+    #[doc(hidden)]
+    pub fn set_root_overlay_room(&self, id: NodeId, room: Option<Size<Points>>) {
+        let _ = self.tx.send(Message::RootOverlayRoom(id, room));
+    }
+
+    /// Where the platform placed overlay `id` of a root view it places
+    /// overlays for: its origin in the root view's coordinates, the side
+    /// of its anchor it went on and the size it shows it at, less than the
+    /// overlay's where the screen had no room for all of it
+    /// ([`nsh_core::Core::set_overlay_placed`]).
+    #[doc(hidden)]
+    pub fn set_overlay_placed(
+        &self,
+        id: NodeId,
+        origin: nsh_core::Point<Points>,
+        placement: nsh_core::overlay::Placement,
+        size: Size<Points>,
+    ) {
+        let _ = self
+            .tx
+            .send(Message::OverlayPlaced(id, origin, placement, size));
+    }
+
     /// A press at `page` (in the root view's coordinates) beyond the root
     /// view, where the platform shows its anchored overlays too (the web
     /// page around the player): the overlays watching presses hear
     /// `onPressOutside` ([`nsh_core::Core::presses_beyond_root`]).
     pub fn press_beyond_root(&self, page: nsh_core::Point<Points>) {
         let _ = self.tx.send(Message::PressBeyondRoot(page));
+    }
+
+    /// A press at `page` (in root view `id`'s coordinates) beyond that root
+    /// view, where the platform shows its anchored overlays too (a desktop
+    /// window's frame, another app): the overlays shown in it that watch
+    /// presses hear `onPressOutside`, the app's other windows' do not
+    /// ([`nsh_core::Core::presses_beyond_root_of`]).
+    #[doc(hidden)]
+    pub fn press_beyond_root_of(&self, id: NodeId, page: nsh_core::Point<Points>) {
+        let _ = self.tx.send(Message::PressBeyondRootOf(id, page));
     }
 
     /// A press at `page` (root view coordinates) that view `id`'s native
@@ -1906,7 +2024,25 @@ impl EngineControl {
     /// `done` runs, after the batches of what ran were submitted. With the
     /// system's clock it only runs `done`.
     pub fn advance_clock(&self, by: std::time::Duration, done: impl FnOnce() + Send + 'static) {
-        let _ = self.tx.send(Message::Advance(by, Box::new(done)));
+        self.advance_clock_withdrawable(by, done);
+    }
+
+    /// [`EngineControl::advance_clock`], with a handle that withdraws the
+    /// move while the engine has not taken it up yet (it is busy, or
+    /// stalled): then neither the clock moves nor `done` runs. A driver
+    /// that stops waiting for the move withdraws it, so it does not land
+    /// under a later step.
+    #[doc(hidden)]
+    pub fn advance_clock_withdrawable(
+        &self,
+        by: std::time::Duration,
+        done: impl FnOnce() + Send + 'static,
+    ) -> ClockAdvance {
+        let advance = ClockAdvance::new();
+        let _ = self
+            .tx
+            .send(Message::Advance(by, advance.clone(), Box::new(done)));
+        advance
     }
 
     /// Runs everything sent to the engine before it and everything due on
@@ -1930,6 +2066,15 @@ impl EngineControl {
     #[doc(hidden)]
     pub fn flush_until_due(&self, done: impl FnOnce(bool, Option<Instant>) + Send + 'static) {
         let _ = self.tx.send(Message::Flush(Box::new(done)));
+    }
+
+    /// Calls back on the engine thread with the work its core did so far
+    /// ([`nsh_core::WorkCounts`]), once the messages sent before this one
+    /// are handled: what a test (`nsh/test`'s `App.workCounts()`) holds to
+    /// a number.
+    #[doc(hidden)]
+    pub fn work_counts(&self, done: impl FnOnce(nsh_core::WorkCounts) + Send + 'static) {
+        let _ = self.tx.send(Message::WorkCounts(Box::new(done)));
     }
 
     /// The user gave the surface input with `modality`: a pointer, finger
@@ -3017,7 +3162,12 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
-            Message::Advance(by, done) => {
+            Message::Advance(by, advance, done) => {
+                // Withdrawn, the move came too late for its sender: moving
+                // the clock now would move it under a later step.
+                if !advance.take() {
+                    return true;
+                }
                 let running = self.advance(by, rx, self.clock.moves_with_frames());
                 done();
                 running
@@ -3860,6 +4010,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -4142,40 +4351,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4538,6 +4714,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
@@ -4568,12 +4746,18 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.limit_paste(id, &mut payload);
             }
             // A secondary click goes down as a press does: the overlays it
-            // is outside of hear `onPressOutside` first, then the view its
-            // `onContextMenu`, so a context menu open on the view closes
-            // before the view asks for one again where the pointer is.
+            // is outside of hear `onPressOutside`. When one of them closes
+            // on it, it is done: a click that closes an open menu opens no
+            // other one, as with the platforms' own menus.
             if let EventPayload::ContextMenu(menu) = &payload {
                 let pressed = state.core.context_menu_presses_outside(id, menu);
+                let dismiss = pressed
+                    .iter()
+                    .any(|&(overlay, _)| state.core.closes_on_press_outside(overlay));
                 press_outside(script, &mut state.core, pressed);
+                if dismiss {
+                    return true;
+                }
             }
             // Key transitions bubble to the focused view's enabled
             // ancestors within its window, for Rust and JS listeners
@@ -4702,8 +4886,17 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             }
         }
         Message::OverlayArea(area) => state.core.set_overlay_area(area),
+        Message::RootOverlayArea(id, area) => state.core.set_root_overlay_area(id, area),
+        Message::RootOverlayRoom(id, room) => state.core.set_root_overlay_room(id, room),
+        Message::OverlayPlaced(id, origin, placement, size) => {
+            state.core.set_overlay_placed(id, origin, placement, size)
+        }
         Message::PressBeyondRoot(page) => {
             let pressed = state.core.presses_beyond_root(page);
+            press_outside(script, &mut state.core, pressed);
+        }
+        Message::PressBeyondRootOf(root, page) => {
+            let pressed = state.core.presses_beyond_root_of(root, page);
             press_outside(script, &mut state.core, pressed);
         }
         Message::PressOnNative(id, page) => {
@@ -4814,6 +5007,7 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 state.core.open_url_on_platform(id, url);
             }
         }
+        Message::WorkCounts(done) => done(state.core.work_counts()),
         // The driver handles it ([`Driver::handle`]), and keeps the ones
         // sent before it started for after the first frame.
         Message::Advance(..) | Message::Flush(..) => unreachable!("the driver moves the clock"),

@@ -372,13 +372,16 @@ fn autosaves() {
 ```
 
 A `StubNetwork` whose responses have a `delay` follows a manual clock with `.with_clock(clock.clone())`. The steps below
-are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_system_time`).
+are `nsh test`'s; `Headless` has each of them (`run_for`, `fast_forward`, `set_system_time`, `pause_clock`,
+`resume_clock`).
 
 | Step | Description |
 |---|---|
 | `await app.clock.runFor(ms)` | Moves the clock by `ms` milliseconds, one display frame at a time. Timers, `requestAnimationFrame`, native animations and delayed responses run as they come due, in order, each at its time. Resolves once the app is quiet. |
 | `await app.clock.fastForward(ms)` | Moves the clock by `ms` milliseconds at once, as a device waking from sleep does: the timers due meanwhile run once each. |
 | `app.clock.setSystemTime(time)` | Sets the wall time (`Date.now()`, `new Date()`) to a `Date` or milliseconds, moving no timer. |
+| `app.clock.pause()` | From now on only `runFor`, `fastForward` and gestures (by the time they take: a long press's hold, a drag's frames) move the clock. Other steps run what is due now and leave the clock where it is: a frame the app asks for waits for the next move, and native animations hold their values. `wait`, `waitFor` and `waitUntil` wait in real time only and reject at their timeout. Headless only for now. |
+| `app.clock.resume()` | Steps and waits move the clock again while the app animates, as before `pause()`. |
 
 `Date`, `performance.now()` and `Intl`'s default date follow the clock. Steps finish what is running without waiting
 for it: while the app asks for frames or a native animation runs, frames come one after another, each a frame's time
@@ -462,6 +465,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.fake(name, method, args?)` | Calls the fake a native module gives headless runs in place of a device, by its name, with `args` (an array), and resolves with its JSON answer once the app is quiet. The module documents its fake's methods: `nsh-extra`'s speech recognizer is `"nsh-extra/speech"` ([`Speech`](./nshm.md#speech): `app.fake("nsh-extra/speech", "hear", ["hello"])` speaks for the user), its share sheet `"nsh-extra/share"` ([`Share`](./nshm.md#share): `app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` answers for the user). Headless runs. |
 | `app.audio()` | What the app asked of the speaker (`Sound`, `AudioPlayer`), in order: `command` (`"load"`, `"play"`, `"stop"`, `"unload"`, `"open"`, `"preload"`, `"resume"`, `"pause"`, `"seek"`, `"set"`, `"close"`), `src`, and `volume`, `rate`, `position` where they apply. Headless runs. |
 | `app.endAudio()` | The players playing reach their end (`end`; those that loop start again). Headless runs. |
+| `app.workCounts()` | The work the app did since it opened: `ops` (operations the app's code sent), `commits` and their `mountItems`, `layouts` (views laid out anew) and `textMeasures` (texts measured anew). Each only grows, and the app and the steps alone decide them; see [Holding the work to numbers](#holding-the-work-to-numbers). Headless runs only. |
 | `app.clipboard()` | The text on the clipboard now, `null` when it holds none. |
 | `app.clipboardItem()` | The item on the clipboard now, `{ text, html? }` (`Clipboard.write`; text alone has no `html`), `null` when it holds none. Headless tests only. |
 | `app.requests()` | The requests the app made, in order: `method`, `url`, `headers`, `body`. |
@@ -885,6 +889,24 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 
 Single-run timings depend a lot on the CPU's clock state (a machine that just woke from idle is slow). Compare runs on
 the same machine, look at the minimum of several runs, and trust the op and item counts more than the microseconds.
+
+### Holding the work to numbers
+
+`app.workCounts()` reads the counts `--trace` is about while a test runs, so a test keeps a step's work where it is.
+They are the same on every machine and every run, where a timing is not. A step's work is the difference of two
+readings:
+
+```tsx
+const before = app.workCounts();
+await app.press("id:recolor");
+const after = app.workCounts();
+// A new color lays nothing out and measures no text.
+expect(after.layouts - before.layouts).toBe(0);
+expect(after.textMeasures - before.textMeasures).toBe(0);
+expect(after.mountItems - before.mountItems).toBe(1);
+```
+
+In Rust, `Headless::work_counts` returns the same counts (`nsh_core::WorkCounts`).
 
 ### Scrolling
 

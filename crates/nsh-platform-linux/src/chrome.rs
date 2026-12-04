@@ -959,13 +959,18 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
                 _ => "selection.select-all",
             };
             // Once the menu closed and gave the focus back to the field.
+            // The bindings of the role's key where the focus is come first,
+            // as when the key is pressed (a focused table copies its
+            // cells); else the focused widget's own action.
             let weak = Rc::downgrade(surface);
             glib::idle_add_local_once(move || {
-                let focus = weak
-                    .upgrade()
-                    .and_then(|s| window(&s))
-                    .and_then(|w| GtkWindowExt::focus(&w));
-                if let Some(focus) = focus {
+                let Some(surface) = weak.upgrade() else {
+                    return;
+                };
+                if crate::keymap::menu_command(&surface, role) {
+                    return;
+                }
+                if let Some(focus) = window(&surface).and_then(|w| GtkWindowExt::focus(&w)) {
                     let _ = focus.activate_action(name, None);
                 }
             });

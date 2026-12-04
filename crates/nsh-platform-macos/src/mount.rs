@@ -344,7 +344,7 @@ impl Mounter {
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
-        crate::input::content_moved(surface, false);
+        crate::input::content_moved(surface, None);
         crate::selectable_view::end_batch(surface);
         release_later(surface, &self.released);
     }
@@ -506,8 +506,12 @@ impl Mounter {
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 // Plain views go through `place_shown`, which needs no
-                // answer from anything they contain.
+                // answer from anything they contain. Not a view never
+                // placed: left at its parent's origin, what it holds would
+                // show over the view there (a virtual list's new cell over
+                // its first row) until the resize ends.
                 if self.live_resize
+                    && view.placed_once()
                     && self.layout_animation.is_none()
                     && matches!(view.kind(), ViewKind::View | ViewKind::Text)
                     && view.state().live.is_none()
@@ -887,7 +891,12 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let parent = self.0.get(node)?.parent_id()?;
+        let view = self.0.get(node)?;
+        // An overlay in a panel of its own is the top of what shows there.
+        if crate::popup::any_open() && crate::popup::adopted(view) {
+            return None;
+        }
+        let parent = view.parent_id()?;
         self.0.contains_key(&parent).then_some(parent)
     }
 

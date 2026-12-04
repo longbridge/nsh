@@ -37,8 +37,8 @@ use objc2_core_text::{
     kCTFontAttributeName, kCTFontCascadeListAttribute, kCTFontFamilyNameAttribute,
     kCTFontFeatureSettingsAttribute, kCTFontOpenTypeFeatureTag, kCTFontOpenTypeFeatureValue,
     kCTFontTraitsAttribute, kCTFontWeightTrait, kCTForegroundColorFromContextAttributeName,
-    kCTKernAttributeName, kCTParagraphStyleAttributeName, kCTRunDelegateAttributeName,
-    kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
+    kCTKernAttributeName, kCTLanguageAttributeName, kCTParagraphStyleAttributeName,
+    kCTRunDelegateAttributeName, kCTRunDelegateCurrentVersion, kCTUnderlineStyleAttributeName,
 };
 use rustc_hash::FxHashMap;
 
@@ -610,6 +610,17 @@ impl CoreTextEngine {
             unsafe { kCTParagraphStyleAttributeName },
             paragraph.as_ref(),
         );
+        if let Some(locale) = text.locale {
+            let language = CFString::from_str(locale.as_str());
+            set(
+                CFRange {
+                    location: 0,
+                    length,
+                },
+                unsafe { kCTLanguageAttributeName },
+                language.as_ref(),
+            );
+        }
         for span in &text.spans {
             let range = CFRange {
                 location: span.start as CFIndex,
@@ -1953,6 +1964,28 @@ pub(crate) fn draw(cx: &CGContext, state: &crate::view::ViewState, layer: CGSize
         range.or(drawn.area_range.get()),
         color,
     );
+}
+
+/// The width of the layer a text whose view is `width` wide draws in: a
+/// `whitespace-nowrap` line the core laid out past the view's box
+/// (`content`) shows past it, as `overflow` is visible, unless the view
+/// clips.
+pub(crate) fn drawn_width(drawn: &DrawnText, width: CGFloat, clips: bool) -> CGFloat {
+    overflow_width(&drawn.text, drawn.content, width, clips)
+}
+
+/// [`drawn_width`] of `text` in its box `content`.
+pub(crate) fn overflow_width(
+    text: &AttributedText,
+    content: nsh_core::Bounds<nsh_core::Points>,
+    width: CGFloat,
+    clips: bool,
+) -> CGFloat {
+    if !text.no_wrap || clips {
+        return width;
+    }
+    let reach = (content.origin.x.0 + content.size.width.0) as CGFloat;
+    width.max(reach.ceil())
 }
 
 /// Whether a picture drawn in a layer of `layer`'s size misses some of a
@@ -5573,5 +5606,113 @@ mod truncated_tail {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod overflow_regressions {
+    use super::*;
+
+    /// A `whitespace-nowrap` line laid out past its 160pt box (#4205).
+    fn nowrap(no_wrap: bool) -> (AttributedText, nsh_core::Bounds<Points>) {
+        let mut text = AttributedText {
+            no_wrap,
+            ..AttributedText::default()
+        };
+        text.push(
+            "hello world this is a long title",
+            ResolvedTextStyle::default(),
+        );
+        let content = nsh_core::Bounds::new(
+            nsh_core::Point::new(Points(4.0), Points(0.0)),
+            Size::new(Points(230.4), Points(20.0)),
+        );
+        (text, content)
+    }
+
+    #[test]
+    fn nowrap_line_past_the_box_draws_past_it_unless_the_view_clips() {
+        let (text, content) = nowrap(true);
+        // `overflow` visible: its layer reaches the line's end.
+        assert_eq!(overflow_width(&text, content, 160.0, false), 235.0);
+        // `overflow-hidden`: cut at the box.
+        assert_eq!(overflow_width(&text, content, 160.0, true), 160.0);
+        // A box wider than the line keeps its own width.
+        assert_eq!(overflow_width(&text, content, 300.0, false), 300.0);
+    }
+
+    #[test]
+    fn wrapping_text_keeps_its_box() {
+        // Lines that wrap (or ellipsize) stay in the box, whatever their
+        // box says.
+        let (text, content) = nowrap(false);
+        assert_eq!(overflow_width(&text, content, 160.0, false), 160.0);
+    }
+}
+
+#[cfg(test)]
+mod cjk_locale_shaping {
+    use super::*;
+    use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext};
+
+    fn rasterize_line(tag: &str, sample: &str) -> Vec<u8> {
+        let engine = CoreTextEngine::default();
+        let mut text = AttributedText {
+            locale: nsh_core::platform::Locale::parse(tag),
+            ..Default::default()
+        };
+        text.push(sample, ResolvedTextStyle::default());
+        let attr =
+            engine.attributed_string(&text, &nsh_core::AttachmentAlignments::default(), None);
+        // SAFETY: valid attributed string built by CoreTextEngine.
+        let line = unsafe { CTLine::with_attributed_string(attr.as_ref()) };
+        let width = 128usize;
+        let height = 32usize;
+        let mut pixels = vec![0u8; width * height];
+        let space = CGColorSpace::new_device_gray().expect("gray colorspace");
+        // SAFETY: `pixels` is valid for `width * height` 8-bit grayscale bytes.
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                width,
+                height,
+                8,
+                width,
+                Some(&space),
+                0,
+            )
+        }
+        .expect("bitmap context");
+        CGContext::set_gray_fill_color(Some(&ctx), 1.0, 1.0);
+        CGContext::set_text_position(Some(&ctx), 4.0, 8.0);
+        // SAFETY: valid CTLine and CGContext.
+        unsafe { line.draw(&ctx) };
+        pixels
+    }
+
+    #[test]
+    fn cjk_locales_render_distinct_han_variant_glyph_bitmaps() {
+        let renders: Vec<(&str, Vec<u8>)> = ["zh-CN", "zh-TW", "zh-HK", "ja", "ko"]
+            .into_iter()
+            .map(|tag| {
+                let pixels = rasterize_line(tag, "直骨海刃");
+                assert!(
+                    pixels.iter().any(|&p| p > 0),
+                    "{tag} rendered an empty bitmap"
+                );
+                (tag, pixels)
+            })
+            .collect();
+        let by_tag = |target: &str| {
+            renders
+                .iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, p)| p.as_slice())
+                .unwrap()
+        };
+        assert_ne!(by_tag("zh-CN"), by_tag("zh-TW"));
+        assert_ne!(by_tag("zh-TW"), by_tag("zh-HK"));
+        assert_ne!(by_tag("zh-CN"), by_tag("ja"));
+        assert_ne!(by_tag("ja"), by_tag("ko"));
     }
 }

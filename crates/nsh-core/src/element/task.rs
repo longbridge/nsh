@@ -241,6 +241,9 @@ pub(crate) enum Action {
     /// A hint overlay's delay is over with the pointer on its anchor: it
     /// shows.
     Hint(NodeId),
+    /// A shared element's move has settled: the views it lifted above
+    /// their siblings go back.
+    SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.

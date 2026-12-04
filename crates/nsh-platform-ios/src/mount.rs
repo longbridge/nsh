@@ -2113,6 +2113,9 @@ impl Mounter {
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
             MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
             MountItem::ScreenConfig { id, config } => {
+                // Found before the screen is borrowed; it lives on a page
+                // below, already mounted.
+                let zoom = config.zoom_source.and_then(|s| self.ui_view(s));
                 if let Some(Slot {
                     native: Native::Screen(screen),
                     ..
@@ -2123,6 +2126,7 @@ impl Mounter {
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
                     screen.set_hides_bottom_bar(hides);
+                    screen.set_zoom_source(zoom.as_deref());
                     self.dirty_headers.push(id);
                     if let Some(&stack) = self.hosts.get(&id) {
                         self.dirty_stacks.push(stack);
@@ -3882,11 +3886,18 @@ impl Mounter {
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
         use crate::image::LoadEvent;
         match event {
-            LoadEvent::Decoded { key, result } => self.image_loaded(&key, result),
-            LoadEvent::Bytes { uri, result } => self.images.bytes_ready(&uri, result),
-            LoadEvent::Download { uri, headers } => self.images.download(&uri, &headers),
-            LoadEvent::Progress { uri, loaded, total } => {
-                for id in self.images.waiting(&uri) {
+            LoadEvent::Decoded { id, key, result } => self.image_loaded(id, &key, result),
+            LoadEvent::Bytes { id, uri, result } => self.images.bytes_ready(id, &uri, result),
+            LoadEvent::Download { id, uri, headers } => {
+                self.images.download(id, &uri, &headers);
+            }
+            LoadEvent::Progress {
+                id: download_id,
+                uri,
+                loaded,
+                total,
+            } => {
+                for id in self.images.waiting(download_id, &uri) {
                     let Some(s) = self.slot(id) else { continue };
                     if s.image.as_ref().is_some_and(|i| *i.uri == *uri)
                         && s.events.contains(EventKind::Progress)
@@ -3920,9 +3931,17 @@ impl Mounter {
         }
     }
 
-    pub(crate) fn image_loaded(&mut self, key: &str, result: Result<DecodedImage, String>) {
+    pub(crate) fn image_loaded(
+        &mut self,
+        request: u64,
+        key: &str,
+        result: Result<DecodedImage, String>,
+    ) {
+        let Some(ids) = self.images.finish(request, key, &result) else {
+            return;
+        };
         self.offscreen.image_loaded(key, &result, &self.control);
-        for id in self.images.finish(key, &result) {
+        for id in ids {
             if let Some(Slot {
                 native: Native::Canvas(view),
                 ..

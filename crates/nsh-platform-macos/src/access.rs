@@ -93,23 +93,22 @@ fn spoken(text: &AttributedText) -> std::borrow::Cow<'_, str> {
 /// outermost layer-backed view bridges back to window coordinates, also
 /// when the surface is embedded in another view.
 pub(crate) fn frame(view: &NSView) -> Option<NSRect> {
-    // A cell leaf (#2066) is shown by its box, not its view's layer.
-    // A cell leaf (#2066) is shown by its box, and a leaf in one by its
-    // layer in that box, not by their views' layers: their rectangle is
-    // at the shown layer's origin.
-    let shown = NshView::from_ns(view)
-        .filter(|v| {
-            v.is_leaf_layer()
-                && (v.kind() == nsh_core::ViewKind::View
-                    || v.parent_view().is_some_and(|p| p.is_leaf_layer()))
-        })
-        .and_then(|v| v.shown_layer());
-    if let Some(layer) = shown {
+    if let Some(layer) = leaf_layer(view) {
         let size = view.frame().size;
         let rect = NSRect::new(objc2_foundation::NSPoint::new(0.0, 0.0), size);
         return frame_in(view, &layer, rect);
     }
     frame_of(view, view.layer()?.bounds())
+}
+
+/// The layer that shows `view` when it is a leaf (#2066): its layer in its
+/// parent's (a cell leaf's box, a text's content layer), with its origin at
+/// the view's. Its view's own layer is in no layer tree, so converting from
+/// it drops every ancestor's offset (#4314).
+fn leaf_layer(view: &NSView) -> Option<Retained<objc2_quartz_core::CALayer>> {
+    NshView::from_ns(view)
+        .filter(NshView::is_leaf_layer)
+        .and_then(|v| v.shown_layer())
 }
 
 /// `children` (AppKit's accessibility children of `view`) with `view`'s
@@ -182,7 +181,10 @@ fn hosting(view: &NSView) -> Retained<NSView> {
 
 /// A rectangle of a view in AppKit screen coordinates, including layer transforms.
 pub(crate) fn frame_of(view: &NSView, rect: NSRect) -> Option<NSRect> {
-    frame_in(view, &*view.layer()?, rect)
+    match leaf_layer(view) {
+        Some(layer) => frame_in(view, &layer, rect),
+        None => frame_in(view, &*view.layer()?, rect),
+    }
 }
 
 /// [`frame_of`] for a rectangle of `layer`, which shows `view`.
@@ -957,9 +959,9 @@ pub(crate) fn focus(view: &NshView) {
     if view.kind() == ViewKind::Input {
         crate::text_input::focus(view);
     } else if crate::input::is_key_stop(view)
-        && let Some(window) = view.ns().window()
+        && let Some(window) = view.key_window()
     {
-        window.makeFirstResponder(Some(view.ns()));
+        crate::popup::make_first_responder(&window, Some(view.ns()));
     }
     // An input's element is its editor (`editor_field`).
     let element = crate::text_input::accessibility_element(view);

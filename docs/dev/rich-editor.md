@@ -256,7 +256,8 @@ textblock; a long press selects the word under the finger, or places the caret w
 (a space, past a line's end), and arms a sweep: the content claims the touches as the finger moves
 (`claim_touches(on_move)`, kept from the scroll views) and extends the selection by whole words from the pressed one.
 The range a gesture made is the touch selection; while it is the selection and the editor has the focus, a handle
-(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's) stands at
+(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
+Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
 selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`

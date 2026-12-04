@@ -64,11 +64,15 @@ async function get(url) {
 }
 
 const path = (uri) => uri.replace(/^asset:\/+/, "");
-// Each font once: before the app starts, or with the chunk that needs it.
+// Each font once, and again after a download fails: before the app starts,
+// or with the chunk that needs it.
 const loads = new Map();
 const loadFont = (font) => {
   if (!loads.has(font)) {
-    loads.set(font, get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer()))));
+    const load = get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer())));
+    loads.set(font, load);
+    // A failed download is forgotten, so the next call starts a new one.
+    load.catch(() => loads.get(font) === load && loads.delete(font));
   }
   return loads.get(font);
 };

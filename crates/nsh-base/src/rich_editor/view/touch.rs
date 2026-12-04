@@ -55,6 +55,9 @@ const HANDLE_WIDTH: f32 = 32.0;
 const KNOB_ROOM: f32 = 16.0;
 /// The knob's default diameter.
 const KNOB: f32 = 10.0;
+/// The width of a selection handle's stem, the bar along the end's line
+/// (iOS's text views draw one, as a selectable view's handles do).
+const STEM: f32 = 2.0;
 /// How long the insertion handle stays untouched before it goes (Android's
 /// text views hide theirs after about four seconds).
 const CARET_HANDLE_TIMEOUT: Duration = Duration::from_secs(4);
@@ -287,6 +290,32 @@ pub(crate) fn handle_box(edge: Edge, caret: Bounds<Points>) -> Bounds<Points> {
         Point::new(caret.origin.x - px(HANDLE_WIDTH / 2.0), top),
         Size::new(px(HANDLE_WIDTH), caret.size.height + px(KNOB_ROOM)),
     )
+}
+
+/// `handle` (a handle's hit area in the content box, as [`handle_box`]
+/// makes it for `edge`) in the viewport, `scroll_y` scrolled down a
+/// `viewport` tall: `None` once the middle of the end's line is out of
+/// it, so a handle goes with its line as the text scrolls away instead of
+/// being drawn over what is around the editor.
+pub(crate) fn handle_in_viewport(
+    edge: Edge,
+    handle: Bounds<Points>,
+    scroll_y: Points,
+    viewport: Size<Points>,
+) -> Option<Bounds<Points>> {
+    let line = handle.size.height - px(KNOB_ROOM);
+    let line_top = match edge {
+        Edge::Start => handle.origin.y + px(KNOB_ROOM),
+        Edge::End => handle.origin.y,
+    } - scroll_y;
+    let middle = line_top + line / 2.0;
+    if middle < px(0.0) || middle > viewport.height {
+        return None;
+    }
+    Some(Bounds::new(
+        Point::new(handle.origin.x, handle.origin.y - scroll_y),
+        handle.size,
+    ))
 }
 
 /// `selection`'s box grown by the room the handles' knobs hang in, above
@@ -939,7 +968,8 @@ pub(crate) fn caret_handles(rv: Rv) -> impl IntoElement {
 }
 
 /// The insertion handle under the caret (Android): a hit area below the
-/// caret's line holding the knob (the `selectionHandle` part).
+/// caret's line holding the knob (the `selectionHandle` part), placed in
+/// the viewport (the editor's handle layer).
 fn caret_handle(rv: Rv) -> impl IntoElement {
     let at = {
         let rv = rv.clone();
@@ -948,7 +978,9 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
             rv.layout_rev.get();
             rv.doc_rev.get();
             rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
             rv.caret_handle_at()
+                .and_then(|b| handle_in_viewport(Edge::End, b, scroll_y, viewport))
         })
     };
     let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
@@ -976,6 +1008,11 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
         .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
         .w(px(HANDLE_WIDTH))
         .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if at.get_untracked().is_some() {
                 request.claim();
@@ -990,8 +1027,43 @@ fn caret_handle(rv: Rv) -> impl IntoElement {
         .child(slot)
 }
 
+/// Whether a selection handle has a stem along the end's line under its
+/// knob: iOS's text views draw one; Android's handles are a knob alone.
+fn has_stem() -> bool {
+    os() != Os::Android
+}
+
+/// The paint a handle's knob and stem share: the tint, or the color the
+/// handle's parts give the knob.
+fn handle_paint() -> View {
+    view()
+        .bg(move || theme().primary)
+        .pointer_events(PointerEvents::None)
+}
+
+/// A selection handle's stem, the line's height, painted as `paint` (the
+/// knob's paint, so styling the knob's color styles the stem's too). Only
+/// the paint's color shows: its box is clipped to the stem's box.
+fn stem(paint: View, height: impl Fn() -> Length + Clone + 'static) -> View {
+    view()
+        .w(px(STEM))
+        .h(height.clone())
+        .items_center()
+        .overflow_hidden()
+        .pointer_events(PointerEvents::None)
+        // At least the line's height, whatever height the knob's parts give.
+        .child(
+            paint
+                .w(px(STEM))
+                .h(height.clone())
+                .min_h(height)
+                .flex_shrink_0(),
+        )
+}
+
 /// `edge`'s handle: a hit area around the end, holding the knob (the
-/// `selectionHandle` part).
+/// `selectionHandle` part) and, on iOS, the stem along the end's line,
+/// placed in the viewport (the editor's handle layer).
 fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
     let at = {
         let rv = rv.clone();
@@ -1000,7 +1072,9 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
             rv.layout_rev.get();
             rv.doc_rev.get();
             rv.touch.rev.get();
+            let (scroll_y, viewport) = (rv.scroll_y.get(), rv.viewport.get());
             rv.handle_at(edge)
+                .and_then(|b| handle_in_viewport(edge, b, scroll_y, viewport))
         })
     };
     let height = move || Length::from(at.get().map_or(px(0.0), |b| b.size.height - px(KNOB_ROOM)));
@@ -1018,13 +1092,23 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
         &rv,
         list,
     );
+    let stem = has_stem().then(|| stem(parts(handle_paint(), &rv, list), height));
+    // With a stem, the knob ends it: above the start's, below the end's.
     let slot = view()
         .h(px(KNOB_ROOM))
         .items_center()
-        .justify_center()
         .pointer_events(PointerEvents::None)
         .child(knob);
-    let line = view().h(height).pointer_events(PointerEvents::None);
+    let slot = match (stem.is_some(), edge) {
+        (false, _) => slot.justify_center(),
+        (true, Edge::Start) => slot.justify_end(),
+        (true, Edge::End) => slot.justify_start(),
+    };
+    let line = view()
+        .h(height)
+        .items_center()
+        .pointer_events(PointerEvents::None)
+        .children(stem);
     let (grant, mov, release, terminate) = (rv.clone(), rv.clone(), rv.clone(), rv);
     let el = view()
         .absolute()
@@ -1032,6 +1116,11 @@ fn handle(rv: Rv, edge: Edge) -> impl IntoElement {
         .top(move || Length::from(at.get().map_or(px(0.0), |b| b.origin.y)))
         .w(px(HANDLE_WIDTH))
         .opacity(move || if at.get().is_some() { 1.0_f32 } else { 0.0 })
+        // Hidden, it takes no touch from the text under it.
+        .pointer_events(move || match at.get() {
+            Some(_) => PointerEvents::Auto,
+            None => PointerEvents::None,
+        })
         .claim_touches(TouchClaim::on_start().ask(move |request: &ClaimRequest| {
             if at.get_untracked().is_some() {
                 request.claim();

@@ -324,6 +324,7 @@ where
     /// Like [`Self::insert`], but drops the entry as soon as its last lease
     /// ends rather than retaining it in the LRU. Used for unique, unrepeatable
     /// sources such as `ImageSrc::rgba` pixel buffers.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn insert_transient(&self, key: K, value: V, cost: usize) -> Lease {
         self.insert_with(key, value, cost, true)
     }

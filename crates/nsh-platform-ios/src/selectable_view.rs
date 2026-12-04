@@ -357,6 +357,7 @@ struct Selected {
     /// The anchor's and the focus's text nodes and offsets
     /// (`SelectionModel::ends`), which the core places in list items.
     ends: Option<[(u64, u32); 2]>,
+    dragging: bool,
 }
 
 #[derive(Default)]
@@ -374,6 +375,8 @@ pub(crate) struct AreaIvars {
     touch: Cell<bool>,
     /// The end a handle drag moves, and from the finger to the caret.
     dragging: Cell<Option<(Handle, CGPoint)>>,
+    /// True while a long-press selection drag is still extending before lift.
+    long_press_dragging: Cell<bool>,
     /// The engine, told which virtual list rows the ends are in.
     control: RefCell<Option<EngineControl>>,
     /// Those rows, kept rendered.
@@ -520,9 +523,12 @@ define_class!(
                     let mut model = self.ivars().model.borrow_mut();
                     (model.select_word_at(&*texts, at), !model.is_empty())
                 };
+                self.ivars().long_press_dragging.set(selected);
                 self.becomeFirstResponder();
                 if changed {
                     self.redraw();
+                } else if selected {
+                    self.report();
                 }
                 if selected {
                     self.press_haptic();
@@ -536,8 +542,13 @@ define_class!(
                     self.redraw();
                     self.selection_haptic();
                 }
-            } else if state == UIGestureRecognizerState::Ended {
-                self.show_menu();
+            } else {
+                if self.ivars().long_press_dragging.replace(false) {
+                    self.report();
+                }
+                if state == UIGestureRecognizerState::Ended {
+                    self.show_menu();
+                }
             }
         }
 
@@ -592,6 +603,10 @@ define_class!(
                 self.becomeFirstResponder();
                 if changed {
                     self.redraw();
+                } else if self.ivars().pointer_dragging.get()
+                    && !self.ivars().model.borrow().is_empty()
+                {
+                    self.report();
                 }
             } else if state == UIGestureRecognizerState::Changed {
                 if !self.ivars().pointer_dragging.get() {
@@ -622,8 +637,11 @@ define_class!(
             } else {
                 self.ivars().pointer.set(None);
                 self.ivars().pointer_start.set(None);
-                self.ivars().pointer_dragging.set(false);
+                let ended = self.ivars().pointer_dragging.replace(false);
                 self.stop_autoscroll();
+                if ended {
+                    self.report();
+                }
             }
         }
 
@@ -669,6 +687,7 @@ define_class!(
                 self.ivars()
                     .dragging
                     .set(Some((handle, CGPoint::new(mid.x - finger.x, mid.y - finger.y))));
+                self.report();
             } else if state == UIGestureRecognizerState::Changed {
                 let Some((handle, delta)) = self.ivars().dragging.get() else { return };
                 let at = pt(CGPoint::new(finger.x + delta.x, finger.y + delta.y));
@@ -701,11 +720,15 @@ define_class!(
                     self.redraw();
                     self.selection_haptic();
                 }
-            } else if state == UIGestureRecognizerState::Ended
-                || state == UIGestureRecognizerState::Cancelled
-            {
-                self.ivars().dragging.set(None);
-                self.show_menu();
+            } else {
+                if self.ivars().dragging.take().is_some() {
+                    self.report();
+                }
+                if state == UIGestureRecognizerState::Ended
+                    || state == UIGestureRecognizerState::Cancelled
+                {
+                    self.show_menu();
+                }
             }
         }
 
@@ -928,6 +951,8 @@ impl AreaResponder {
         self.ivars().pointer.set(None);
         self.ivars().pointer_start.set(None);
         self.ivars().pointer_dragging.set(false);
+        self.ivars().long_press_dragging.set(false);
+        self.ivars().dragging.set(None);
         self.stop_autoscroll();
         self.clear_selection();
         if self.isFirstResponder() {
@@ -1344,14 +1369,20 @@ impl AreaResponder {
                 Selected::default()
             } else {
                 let texts = self.ivars().texts.borrow();
+                let text = model.text(&*texts);
+                let dragging = !text.is_empty()
+                    && (self.ivars().pointer_dragging.get()
+                        || self.ivars().long_press_dragging.get()
+                        || self.ivars().dragging.get().is_some());
                 Selected {
-                    text: model.text(&*texts),
+                    text,
                     start: model.start_offset(&*texts),
                     bounds: model.selected_bounds(&*texts),
                     ends: model.ends(&*texts),
                     origin: texts.area.as_ref().map_or(Point::default(), |area| {
                         pt(area.convertPoint_toView(CGPoint::ZERO, None))
                     }),
+                    dragging,
                 }
             }
         };
@@ -1362,6 +1393,7 @@ impl AreaResponder {
         let mut fields = vec![
             ("text", PayloadValue::Str(selected.text)),
             ("start", PayloadValue::Number(f64::from(selected.start))),
+            ("dragging", PayloadValue::Bool(selected.dragging)),
         ];
         if let Some(bounds) = selected.bounds {
             fields.push(("bounds", PayloadValue::Bounds(bounds)));

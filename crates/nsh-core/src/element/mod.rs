@@ -112,6 +112,8 @@ pub use nsh_macros::{
 pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[allow(deprecated)]
+pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
@@ -215,7 +217,7 @@ pub use self::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
         render_params_of, ts_of,
     },
-    virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
+    virtual_list::{List, ListLayout, ViewableItems, list},
     watch::OrderWatch,
 };
 #[doc(hidden)]
@@ -338,6 +340,13 @@ pub mod __private {
     /// is not at the crate's root (as [`no_native_module`]).
     pub fn native_module_not_at_root<R: NotAtRoot>() -> R {
         unreachable!("never compiles")
+    }
+
+    /// Stands in for the entry `#[native_module]` makes that lists the
+    /// parts of the set of an app's crate (`app::__nsh_native_module_split`)
+    /// when the crate has none: the set is not split.
+    pub fn native_module_unsplit() -> Option<super::description::Split> {
+        None
     }
 
     /// Stands in for the entry `#[native_components(…)]` makes for a

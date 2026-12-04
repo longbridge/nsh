@@ -183,7 +183,7 @@ A floor, not a substitute for the guides.
 - **Icons are SVG from one family through the `ui` `Icon`.** Never text characters
   (`▾ › ✕ ☰`) or emoji as icons in GUI targets.
 - **Use a virtualized list by default for collections that can grow,** including chat,
-  feeds and history: `List` in TSX, `virtual_list` in Rust. Use `Scroll` and `Each`
+  feeds and history: `List` in TSX, `list` in Rust. Use `Scroll` and `Each`
   for small, bounded content. Keep per-item state in data keyed by id, never in a
   signal created in a row: cells are reused for other rows. Test recycling and
   off-screen jumps, and preserve the visible position as data changes.
