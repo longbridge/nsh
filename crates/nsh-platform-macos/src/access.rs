@@ -957,9 +957,9 @@ pub(crate) fn focus(view: &NshView) {
     if view.kind() == ViewKind::Input {
         crate::text_input::focus(view);
     } else if crate::input::is_key_stop(view)
-        && let Some(window) = view.ns().window()
+        && let Some(window) = view.key_window()
     {
-        window.makeFirstResponder(Some(view.ns()));
+        crate::popup::make_first_responder(&window, Some(view.ns()));
     }
     // An input's element is its editor (`editor_field`).
     let element = crate::text_input::accessibility_element(view);
