@@ -57,7 +57,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   };
   const prop = (node, name, value) => {
     if (name === "children") return;
-    if (touches?.isProp(name)) { touches.set(node,name,value); return; }
+    if (touches?.isProp(name)) { touches.set(node,name,value,owners.get(node)); return; }
     if (name === "panActivation") touches?.gate(node,value);
     if (name === "ref") { ref(value, node); return; }
     // A `tooltip` given by a function (in a development bundle an app's

@@ -3512,7 +3512,7 @@
 		const prop = (node, name, value) => {
 			if (name === "children") return;
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -3938,7 +3938,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -3964,7 +3964,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -4150,11 +4151,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
