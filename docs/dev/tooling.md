@@ -453,7 +453,9 @@ device's services; `RecordingNetwork` keeps the requests a network gets. On a ma
 sleeping thread, and while it is set or a native animation that ends by itself runs, every wait (`pump`) takes a frame at once
 (`Headless::frame`: `advance_clock` by a frame's time, the frame, the animator's tick on the clock's time); `wait`,
 a long press's hold and scroll frames move the clock by their time; `run_for` / `fast_forward` / `set_system_time` are
-the test's (`app.clock`); a loop that never ends takes no frames of its own (it would move the clock for as long as
+the test's (`app.clock`); after `pause_clock` (`app.clock.pause()`, `Headless.clock_paused`) only those and gestures
+move it: `wants_frames` is false, so neither settling nor `pump` runs a frame, `wait` passes real time, and
+`wait_until` / `next_frame` / `quiet` wait in real time; `fast_forward` then delivers a wanted frame once, at its time; a loop that never ends takes no frames of its own (it would move the clock for as long as
 a step or `waitFor` waits), its values move as the clock does; the settle limit is also 2 s of the clock's time; `StubNetwork::with_clock` holds delayed
 responses back as the clock's alarms. A step settles without waiting for quiet (`Headless::idle_on_manual_clock`):
 `EngineControl::flush` has the engine run what was sent to it and what is due at the clock's time, again while that

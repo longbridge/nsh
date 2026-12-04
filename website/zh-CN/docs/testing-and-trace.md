@@ -340,13 +340,15 @@ fn autosaves() {
 ```
 
 响应带 `delay` 的 `StubNetwork` 用 `.with_clock(clock.clone())` 跟随手动时钟。下面是 `nsh test` 的步骤；`Headless` 都有对应的方法
-（`run_for`、`fast_forward`、`set_system_time`）。
+（`run_for`、`fast_forward`、`set_system_time`、`pause_clock`、`resume_clock`）。
 
 | 步骤 | 说明 |
 |---|---|
 | `await app.clock.runFor(ms)` | 把时钟推进 `ms` 毫秒，每次一个显示帧：定时器、`requestAnimationFrame`、原生动画和延迟的响应在到期时按顺序执行，各自在自己的时刻；应用空闲后 resolve。 |
 | `await app.clock.fastForward(ms)` | 一次把时钟推进 `ms` 毫秒，就像设备从睡眠中醒来：期间到期的定时器各执行一次。 |
 | `app.clock.setSystemTime(time)` | 把墙上时间（`Date.now()`、`new Date()`）设为某个 `Date` 或毫秒数，不触发任何定时器。 |
+| `app.clock.pause()` | 从此只有 `runFor`、`fastForward` 和手势（按其本身耗费的时间：长按的按住时长、拖动的各帧）推进时钟。其他步骤只执行当前时刻已到期的内容，时钟保持不动：应用请求的帧要等到下一次推进，原生动画停在当前值。`wait`、`waitFor` 和 `waitUntil` 只按真实时间等待，超时即 reject。目前仅支持无头运行。 |
+| `app.clock.resume()` | 恢复 `pause()` 之前的行为：应用在动画时，步骤和等待会再次推进时钟。 |
 
 `Date`、`performance.now()` 和 `Intl` 的默认日期都跟随这个时钟。步骤不再等待正在进行的内容：只要应用在请求帧或有原生
 动画在运行，帧就一帧接一帧地立即到来，每帧在时钟上相隔一帧的时间（1/60 s）；300 ms 的转场只需几毫秒，期间到期的
