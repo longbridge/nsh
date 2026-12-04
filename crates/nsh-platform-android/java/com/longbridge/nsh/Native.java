@@ -229,13 +229,19 @@ final class Native {
     static native void packageFree(long pkg);
 
     /**
-     * The images or files picked for pick {@code id} (none: cancelled); {@code sizes} holds each one's width and height
-     * in pixels; a file not read (larger than the pick reads) has {@code null} data and its size in bytes in
-     * {@code lengths}. Images ({@code prepare}) are prepared as the pick asked ({@code maxDimension} 0: any;
-     * {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
+     * The images picked for pick {@code id} (none: cancelled), prepared as the pick asked ({@code maxDimension} 0:
+     * any; {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
      */
-    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int[] sizes,
-            long[] lengths, boolean prepare, int maxDimension, float quality, boolean current);
+    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int maxDimension,
+            float quality, boolean current);
+
+    /**
+     * The files picked for pick {@code id} (none: cancelled), opened ({@link Picker.Handles}): read here into native
+     * memory, at most {@code maxBytes} each; a larger one, or one memory cannot hold, answers with its name and size
+     * only. The descriptors stay open for the call, and the caller closes them.
+     */
+    static native void pickedFiles(long handle, int id, String[] names, String[] types, int[] fds, long[] offsets,
+            long[] lengths, int maxBytes);
 
     /** A native component emitted {@code name} with {@code json} data (null: none). */
     static native void componentEvent(long handle, int id, String name, String json);
@@ -365,11 +371,12 @@ final class Native {
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
 
     /**
-     * `onPaste`: the pasted text, the images' encoded bytes, local files' {@code file:} URLs and the names, types
-     * and sizes of the images too large to read (`tooLarge`).
+     * `onPaste`: the pasted text, the images opened ({@link Picker.Handles}: read here into native memory, at most
+     * {@code maxBytes} each; a larger one, or one memory cannot hold, reaches `tooLarge` with its name, type and
+     * size) and local files' {@code file:} URLs. The descriptors stay open for the call, and the caller closes them.
      */
-    static native void paste(long handle, int id, String text, byte[][] images, String[] uris, String[] largeNames,
-                             String[] largeTypes, long[] largeLengths);
+    static native void paste(long handle, int id, String text, String[] names, String[] types, int[] fds,
+                             long[] offsets, long[] lengths, int maxBytes, String[] uris);
 
     /**
      * A file drag for node {@code id}: {@link #FILE_DRAG_ENTER} with the files offered (none yet on Android, which

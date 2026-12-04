@@ -217,9 +217,11 @@
   desktops reuse the open dialog of `file_dialog` (`FilePickRequest::dialog`) and read the paths on a thread
   (`read_picked_files`); iOS: `UIDocumentPickerViewController` `asCopy` (`UTType` by extension, `public.data` for any
   file; UniformTypeIdentifiers loaded with `dlopen`); Android: `ACTION_OPEN_DOCUMENT` from the same headless fragment,
-  `EXTRA_MIME_TYPES` from `MimeTypeMap` unless an extension has no type; web: an `<input type=file>` without a canvas.
-  The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose renames serve images); a file larger
-  than `MAX_PICKED_FILE_BYTES` (512 MiB) is left out and logged, since its bytes must all fit in memory.
+  `EXTRA_MIME_TYPES` from `MimeTypeMap` unless an extension has no type, the files handed to Rust opened
+  (`Native.pickedFiles`), which reads their bytes into native memory, never through the Java heap; web: an
+  `<input type=file>` without a canvas. The bytes and the name stay as they are (`finish_files`: no `fill_in`, whose
+  renames serve images); a file larger than the request reads (at most `MAX_PICKED_FILE_BYTES`, 512 MiB, since its
+  bytes must all fit in memory) answers with its name and size only (`PickedStatus::TooLarge`).
 - **Pixel-density variants**: an `ImageSource` carries `scales` (`ImageScales`, a `Copy` bitmask over `IMAGE_SCALES`,
   `[1, 1.5, 2, 3, 4]`) when a bundled asset ships `@Nx` siblings (of a JS `scales` list, the first `SCALES_READ`
   entries). The core picks the variant when it emits `MountItem::Image` (`ImageSource::uri_for`, for the source and the

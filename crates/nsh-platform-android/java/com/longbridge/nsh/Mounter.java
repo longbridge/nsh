@@ -4289,9 +4289,9 @@ final class Mounter {
     }
 
     /** An event with an object payload. */
-    void paste(int id, String text, byte[][] images, String[] uris, String[] largeNames, String[] largeTypes,
-               long[] largeLengths) {
-        Native.paste(handle(), id, text, images, uris, largeNames, largeTypes, largeLengths);
+    void paste(int id, String text, java.util.List<Picker.Opened> images, int maxBytes, String[] uris) {
+        Picker.Handles h = new Picker.Handles(images);
+        Native.paste(handle(), id, text, h.names, h.types, h.fds, h.offsets, h.lengths, maxBytes, uris);
     }
 
     /** A file drag's enter or drop for {@code id} ({@link FileDrops}); a drop's point in the surface's pixels. */

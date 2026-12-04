@@ -709,16 +709,16 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   `UIImage` PNGs, file URLs, and the data of items that are no text, link or image, as a document copied in Files,
   named as its item provider suggests) and `canPerformAction:withSender:`; with a `maxLength` they insert the clipped text
   themselves (`paste_text`, the test agent's paste too) instead of UIKit's `paste:`; Android: `setOnReceiveContentListener` (API 31;
-  the clipboard and keyboards' rich content; images read from their content URIs, through `Native.paste`; the text
+  the clipboard and keyboards' rich content; images opened from their content URIs and read by Rust into native memory, through `Native.paste`; the text
   goes back to the EditText while it inserts) and `onTextContextMenuItem` before; on every version a paste from the
   EditText's text toolbar ends that toolbar, one that inserted nothing included; macOS: `TextArea` and a field
   editor of NSH's (`FieldEditor`, from `FieldCell`'s `fieldEditorForView:`, one per window; masked fields keep
   AppKit's) override `paste:` / `pasteAsPlainText:` and `validateUserInterfaceItem:`; Windows and GPUI: their own
   editors' paste (the clipboard's PNG or bitmap, `CF_HDROP`; GPUI's `ClipboardEntry::Image` / `ExternalPaths`);
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
-  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header). `nsh test`'s
-  `app.paste(selector, { text, html, files, uris })` pastes as the user does (files are paths whose bytes are read):
-  headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
+  of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
+  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root
