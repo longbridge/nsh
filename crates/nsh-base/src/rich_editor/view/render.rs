@@ -1528,7 +1528,10 @@ fn inline_of(
     if text_at == 0 || ends_in_break {
         out.pieces.push(Piece::Filler);
         out.map.runs.push(Run {
-            doc: size,
+            // An empty (or wholly concealed) textblock's filler anchors the
+            // start of the block; a filler after a trailing line break anchors
+            // the content's end.
+            doc: if text_at == 0 { 0 } else { size },
             doc_len: 0,
             text: text_at,
             text_len: 1,
