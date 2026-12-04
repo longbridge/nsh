@@ -42,3 +42,53 @@ test("a drag down on a button over a scrolled list moves the sheet", async () =>
   await app.drag("Button over the list", { x: 0, y: 300 });
   await app.waitFor("text:sheet: closed");
 });
+
+async function openDetentedSheet(detent: "compact" | "expanded") {
+  const app = await open("./fixtures/sheet-scroll.tsx");
+  if (!app.shows("Platform: android")) return;
+  await app.waitFor("text:sheet: shown");
+  await app.host.send("test:close-sheet");
+  await app.waitFor("text:sheet: shown", { state: "gone" });
+  await app.host.send(`test:${detent}-detent`);
+  await app.waitFor("text:sheet: shown");
+  if (detent === "expanded") await app.waitFor("text:list offset: 176");
+  return app;
+}
+
+test("a short drag up on a detented sheet expands it before scrolling", async () => {
+  const app = await openDetentedSheet("compact");
+  if (!app) return;
+  // Row 6 has no press handler in this mode: ScrollView takes DOWN itself.
+  await app.drag("Row 6", { y: -100 });
+  await app.waitFor("text:detent: expanded");
+  expect(app.texts()).toContain("list: at top");
+});
+
+test("a long drag up on a detented sheet expands it and then scrolls", async () => {
+  const app = await openDetentedSheet("compact");
+  if (!app) return;
+  await app.drag("Row 6", { y: -220 });
+  await app.waitFor("text:detent: expanded");
+  await app.waitFor("text:list: scrolled");
+});
+
+test("a short drag down on a detented sheet scrolls without lowering it", async () => {
+  const app = await openDetentedSheet("expanded");
+  if (!app) return;
+  await app.drag("Row 5", { y: 50 });
+  const prefix = "list offset: ";
+  await app.waitUntil(() =>
+    app.texts().some((t) => t.startsWith(prefix) && Number(t.slice(prefix.length)) < 176),
+  );
+  await app.wait(500);
+  expect(app.texts()).toContain("detent: expanded");
+});
+
+test("a long drag down on a detented sheet scrolls to the top and then lowers it", async () => {
+  const app = await openDetentedSheet("expanded");
+  if (!app) return;
+  await app.drag("Row 5", { y: 300 });
+  await app.waitFor("text:list: at top");
+  await app.waitFor("text:detent: compact");
+  expect(app.texts()).toContain("sheet: open");
+});

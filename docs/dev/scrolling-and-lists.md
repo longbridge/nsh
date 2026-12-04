@@ -1,5 +1,11 @@
 # Scrolling and lists
 
+- **Android sheet detents**: a vertical `ScrollBox` inside a bottom `Sheet` with movable detents keeps the drag.
+  Its native pre-scroll gives upward motion to the panel until its largest detent, and downward motion to the
+  panel only after the content reaches the top. The pre-scroll reports both the consumed distance and the
+  scroll view's window offset as the panel moves. The panel's existing pan end settles it; scroll momentum stays
+  in the scroll view.
+
 - **A resize keeps what a scroll view shows** (`core/resize_anchor.rs`): as a browser's scroll anchoring, in the layout
   after a change of the viewport a plain vertical scroll view past its start scrolls by as much as the first view it
   shows moved, with a `ScrollBy` in the same batch, clamped to its content. Text above the viewport wrapping onto more

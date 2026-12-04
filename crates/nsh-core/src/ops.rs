@@ -3952,6 +3952,9 @@ pub enum Prop {
     /// A vertical pan cooperates with descendant scroll views on iOS:
     /// scrolling consumes the drag until its top, then the pan follows.
     PanScrollHandoff(bool),
+    /// An Android bottom sheet with detents shares a drag with its vertical scroll view.
+    #[doc(hidden)]
+    SheetScrollHandoff(bool),
     /// `activeStyle`: the style while pressed (and not disabled), over the
     /// view's style; applied natively, no JS round trip.
     ActiveStyle(Option<std::rc::Rc<StylePatch>>),

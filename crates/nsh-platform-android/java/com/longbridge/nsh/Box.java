@@ -74,6 +74,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     /** Opacity factor while pressed, or NaN. */
     /** Pan axis lock: 0 free, 1 horizontal, 2 vertical. */
     int panAxis;
+    boolean sheetScrollHandoff;
     boolean pinchable, rotatable;
     /**
      * The area descendants cover outside the bounds (px, own coordinates;
@@ -1373,6 +1374,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     private boolean pannable() {
         return wants(Native.PAN_START) || wants(Native.PAN_END) || mounter.hasPan(id);
+    }
+
+    /** A detented sheet's pan can share a vertical drag with its scroll view while enabled. */
+    boolean sharesSheetScroll() {
+        return sheetScrollHandoff && panAxis == 2;
     }
 
     private boolean twoFinger() {

@@ -6968,6 +6968,13 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW_PROPS;
                 }
             }
+            Prop::SheetScrollHandoff(value) => {
+                let props = node.props.get_or_insert_default();
+                if props.sheet_scroll_handoff != value {
+                    props.sheet_scroll_handoff = value;
+                    flags |= dirty::VIEW_PROPS;
+                }
+            }
             Prop::PinchValue(value) => {
                 if let Some(value) = value {
                     self.reach.drive(value);
