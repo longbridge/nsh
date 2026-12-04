@@ -7,7 +7,8 @@
 //! iOS backend answers without JS, its children the menu elsewhere.
 //!
 //! One structure for every device, presented as it suits (`popup.rs`): on
-//! the desktops, and on an iPad whose window is regular in width, a popup
+//! the desktops, and on an iPad (or a touch tablet's browser) whose window
+//! is regular in width, a popup
 //! at the trigger (or the pointer) whose submenus cascade beside the item
 //! that opens them, on hover or press; on phones and the other tablets,
 //! and on an iPad in a compact width, a sheet at the bottom of the screen,
@@ -1683,7 +1684,7 @@ struct Asked {
 
 /// Whether a menu is a sheet at the bottom of the screen rather than a
 /// popup at its trigger or the pointer: on phones and tablets, an iPad
-/// only while its window is compact in width by UIKit's horizontal size
+/// (and a touch tablet's browser, which follows it) only while its window is compact in width by UIKit's horizontal size
 /// class (Slide Over, a narrow Split View or Stage Manager window),
 /// as UIKit's own menus and popovers are anchored in a regular width and
 /// adapt to a sheet in a compact one. Mac Catalyst keeps the sheet. Read
@@ -1692,8 +1693,10 @@ fn as_sheet() -> bool {
     if is_desktop() {
         return false;
     }
-    let ipad = os() == Os::Ios && idiom() == Idiom::Pad && !is_catalyst();
-    !(ipad && horizontal_size_class() == SizeClass::Regular)
+    // A touch tablet's browser follows the iPad: the page cannot reliably
+    // tell an iPad from another tablet.
+    let pad = idiom() == Idiom::Pad && ((os() == Os::Ios && !is_catalyst()) || os() == Os::Web);
+    !(pad && horizontal_size_class() == SizeClass::Regular)
 }
 
 /// The menu's popup or sheet, as [`as_sheet`] has it: made again the other
