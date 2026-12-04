@@ -639,7 +639,7 @@ holds; with `--trace` that is the headless trace of the app: every batch under i
 An app this command line serves runs in its process (`TestRun::compile` builds with the CLI's sets). An app with Rust
 crates of its own runs in its headless runner (`.nsh/rust/test`, `nsh_testing::runner`, `runner.rs`), which links the
 app's crates and `nsh-testing` without its feature `bundle`: no bundler. `nsh` starts it with a `TestRequest` (JSON) as
-its argument, the protocol version and `BYTECODE_VERSION` checked; the runner's `TestRun::compile` asks `nsh` to build
+its argument. The runner checks protocol version 5 and `BYTECODE_VERSION`. Its `TestRun::compile` asks `nsh` to build
 each entry (`RunnerMessage::Build` on its stderr, one JSON line), `nsh` writes the bytecode and source map into
 `.nsh/test/build` and answers with a `Reply` on the runner's stdin, or `Reply::Root` for a Rust app's `nsh.json` (or its
 directory): the runner then makes the app's root (`app_root()`), so `open(".")` starts a Rust app. Results, file
@@ -649,6 +649,10 @@ the development hosts built with its crates (`runtime::test_host`, `test_web`, `
 runners have no dev server client). A Rust app's hosts know its root (the platforms' `set_root`, Android's `root!`, the
 web runtime's `rust_app!`); for its `nsh.json` the test session's server publishes no bundle but
 `DevServer::publish_root` (`ServerMessage::Root`, after the test's setup), and the host runs the root.
+
+For `--coverage`, `TestRequest.coverage_root` gives the absolute app directory to use for source paths.
+The runner sends a `RunnerMessage::Coverage` snapshot when a test or app VM retires. The CLI merges the snapshots
+and writes `.nsh/coverage/lcov.info` after the test summary, even if a runner exits with an error.
 
 `--trace` on a real platform is the host's: the test's setup says so (`DevServer::set_test_trace`,
 `ServerMessage::TestSetup`'s `trace`), the host's engine runs with `EngineConfig::trace` (`Model::set_up_engine`), so
