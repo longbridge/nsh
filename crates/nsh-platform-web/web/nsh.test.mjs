@@ -6309,3 +6309,14 @@ test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
   player.playerResume(1);
   assert.equal(player.audioState().players.get(1).el.playbackRate, 1.5);
 });
+
+test("a playing video stops when its source goes away", () => {
+  const { player } = fakePlayer();
+  const calls = [];
+  const video = { removeAttribute: (name) => calls.push(name), load: () => calls.push("load") };
+  const el = { _id: 7, _video: video, _src: "https://example.test/app/old.mp4", _paused: false, _poster: "", _progressTimer: 123 };
+  player.views = new Map([[7, el]]);
+  player.op_video(["video", 7, null, null, false, false, 1, 1, false, "cover", false, 250]);
+  assert.deepEqual(calls.slice(-2), ["src", "load"]);
+  assert.equal(el._progressTimer, 0);
+});
