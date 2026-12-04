@@ -673,6 +673,20 @@ public class NshView extends FrameLayout {
     }
 
     /**
+     * Hands the app text another app shared to it, as its {@code openText} event ({@code Application.on("openText")}):
+     * the text and the subject the sender gave it ({@code ""} for none). Text given before the app listens is kept
+     * until it does. UI thread.
+     *
+     * @param text the shared text
+     * @param subject the sender's subject, {@code ""} for none
+     */
+    public void openText(String text, String subject) {
+        if (text == null || text.isEmpty() || handle == 0) return;
+        mounter.eventMap(1, Native.SHARE_TEXT, new String[] {"text", "subject"},
+                new Object[] {text, subject == null ? "" : subject});
+    }
+
+    /**
      * Hands the app the URL {@code intent} carries, if it is an {@code ACTION_VIEW} intent with one ({@link #openUrl}).
      * The activity showing this view calls it from {@code onCreate} (with the launch intent, when it is not being
      * recreated) and {@code onNewIntent}.

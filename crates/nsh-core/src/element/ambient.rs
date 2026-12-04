@@ -1145,6 +1145,19 @@ pub fn next_open_files() -> Answer<Vec<std::path::PathBuf>> {
     answer
 }
 
+/// The next text another app shared to the app (TS:
+/// `Application.on("openText", ...)`): the text and the subject the sender
+/// gave it, from Android's share sheet, at launch or while the app runs.
+/// Those that came before anything listened, the share that launched the
+/// app included, come first (at most [`crate::share_text::MAX_PENDING`]).
+/// Files shared with the text come apart ([`next_open_files`]). One call
+/// waits at a time. To await in a task.
+pub fn next_open_text() -> Answer<crate::share_text::SharedText> {
+    let (answer, slot) = Answer::new();
+    act(Action::NextOpenText(slot));
+    answer
+}
+
 /// The next later launch of the app (TS: `Application.on("secondInstance",
 /// ...)`): with `nsh.json` `"singleInstance": true`, a second launch on
 /// Windows or Linux hands the running instance its arguments and working

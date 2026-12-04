@@ -954,6 +954,16 @@ struct OpenFiles {
     next: Option<AnswerSlot<Vec<std::path::PathBuf>>>,
 }
 
+/// Text other apps shared to the app ([`crate::share_text`]).
+#[derive(Default)]
+struct SharedTexts {
+    /// Shares no listener took yet, at most
+    /// [`crate::share_text::MAX_PENDING`].
+    pending: std::collections::VecDeque<crate::share_text::SharedText>,
+    /// The listener waiting for a share.
+    next: Option<AnswerSlot<crate::share_text::SharedText>>,
+}
+
 /// Later launches of the app ([`crate::single_instance`]).
 #[derive(Default)]
 struct SecondInstances {
@@ -1095,6 +1105,8 @@ pub(super) struct Components {
     url_schemes: UrlScheme,
     second_instances: SecondInstances,
     open_files: OpenFiles,
+    /// Text other apps shared to the app ([`crate::share_text`]).
+    shared_texts: SharedTexts,
     /// Calls of the embedding app's functions (`nsh/host`), by request id:
     /// their answers.
     host_calls:
@@ -1297,6 +1309,7 @@ impl Default for Components {
             url_schemes: UrlScheme::default(),
             second_instances: SecondInstances::default(),
             open_files: OpenFiles::default(),
+            shared_texts: SharedTexts::default(),
             host_calls: FxHashMap::default(),
             next_host_call: 1,
             host_requests: Vec::new(),
@@ -7349,6 +7362,13 @@ impl<M: TextEngine> Core<M> {
                     None => launches.next = Some(answer),
                 }
             }
+            Action::NextOpenText(answer) => {
+                let shares = &mut self.components.shared_texts;
+                match shares.pending.pop_front() {
+                    Some(share) => answer.borrow_mut().deliver(share),
+                    None => shares.next = Some(answer),
+                }
+            }
             Action::NextAppUrlChange(answer) => {
                 let links = &mut self.components.url_schemes;
                 links.hears_changes = true;
@@ -8219,6 +8239,21 @@ impl<M: TextEngine> Core<M> {
             }
             EventKind::Notification if id == crate::ROOT_ID => {
                 self.notification_event(payload);
+                true
+            }
+            EventKind::ShareText if id == crate::ROOT_ID => {
+                let Some(share) = crate::share_text::SharedText::from_payload(payload) else {
+                    return false;
+                };
+                let shares = &mut self.components.shared_texts;
+                if let Some(answer) = shares.next.take() {
+                    answer.borrow_mut().deliver(share);
+                } else {
+                    if shares.pending.len() == crate::share_text::MAX_PENDING {
+                        shares.pending.pop_front();
+                    }
+                    shares.pending.push_back(share);
+                }
                 true
             }
             EventKind::SecondInstance if id == crate::ROOT_ID => {

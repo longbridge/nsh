@@ -2341,10 +2341,11 @@ mod tests {
         let types = nsh_core::file_type::file_types_from_json(&serde_json::json!([
             { "name": "Images", "extensions": ["png"], "mimeTypes": ["image/png"] },
             { "name": "Documents", "extensions": ["pdf"], "mimeTypes": ["application/pdf", "image/png"] },
+            { "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] },
             { "name": "Notes", "extensions": ["note"] }
         ]));
         let mime_types = crate::package::file_mime_types(&types);
-        assert_eq!(mime_types, ["image/png", "application/pdf"]);
+        assert_eq!(mime_types, ["image/png", "application/pdf", "text/plain"]);
         let manifest = manifest_of(&super::Apk {
             share_mime_types: &mime_types,
             ..apk(false, false)
@@ -2364,20 +2365,23 @@ mod tests {
             );
             assert!(filter.contains(r#"<data android:mimeType="image/png" />"#));
             assert!(filter.contains(r#"<data android:mimeType="application/pdf" />"#));
+            // Text shared to the app comes through the same filter, once.
+            assert!(filter.contains(r#"<data android:mimeType="text/plain" />"#));
+            assert_eq!(filter.matches("text/plain").count(), 1, "{filter}");
             assert!(!filter.contains("BROWSABLE"), "{filter}");
         }
         // The running app gets the share (`onNewIntent`), and `AppActivity`
         // checks it against the same list.
         assert!(manifest.contains(r#"android:launchMode="singleTask""#));
         assert!(manifest.contains(
-            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf" />"#
+            r#"<meta-data android:name="com.longbridge.nsh.SHARE_MIME_TYPES" android:value="image/png application/pdf text/plain" />"#
         ));
         let application = manifest.find("<application").unwrap();
         let activity = manifest.find("<activity").unwrap();
         let at = manifest.find("SHARE_MIME_TYPES").unwrap();
         assert!(application < at && at < activity, "{manifest}");
         // Opt in: neither an absent declaration nor extensions alone adds share filters.
-        let extensions_only = crate::package::file_mime_types(&types[2..]);
+        let extensions_only = crate::package::file_mime_types(&types[3..]);
         for share_mime_types in [&[][..], &extensions_only] {
             let none = manifest_of(&super::Apk {
                 share_mime_types,

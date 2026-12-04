@@ -187,6 +187,9 @@ pub(crate) enum Action {
     /// ([`crate::single_instance::SecondInstance`]) resolves the slot, those
     /// that came before first.
     NextSecondInstance(AnswerSlot<crate::single_instance::SecondInstance>),
+    /// The next text another app shared to the app ([`crate::share_text`])
+    /// resolves the slot, those that came before first.
+    NextOpenText(AnswerSlot<crate::share_text::SharedText>),
     /// The next address move the app did not make
     /// ([`crate::url_scheme::AppUrlChange`]) resolves the slot.
     NextAppUrlChange(AnswerSlot<crate::url_scheme::AppUrlChange>),

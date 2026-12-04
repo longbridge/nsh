@@ -150,7 +150,13 @@ impl Application {
     /// including those that launched the app, go to the next listener at
     /// once (at most 64, the oldest dropped). Opening a file does not grant
     /// the `fs` capability. On desktops a link, a file or a second launch that
-    /// brings the app forward also reports `reopen` first. `quit`: the app is quitting (its Quit
+    /// brings the app forward also reports `reopen` first. `openText`: another
+    /// app shared text to this one, on Android (its share sheet, when the app
+    /// accepts `text/plain`), at launch or while it runs: `text` and the
+    /// `subject` the sender gave it, `""` for none. Text that came while
+    /// nothing listened, the one that launched the app included, goes to the
+    /// next listener at once (at most 16, the oldest dropped). Files shared
+    /// with the text come as `openFiles`. `quit`: the app is quitting (its Quit
     /// item, `quit()`, its last window closing, the system ending it, a host
     /// app removing its view, on the web the page going, once, however the
     /// user left it; a page the browser keeps to come back to keeps the app
@@ -187,6 +193,7 @@ impl Application {
     /// Returns a function that stops listening.
     #[overload(fn(event: ApplicationSecondInstanceEvent, #[args(launch)] listener: Callback<ApplicationSecondInstance, Settles>) -> Stop)]
     #[overload(fn(event: ApplicationOpenFilesEvent, #[args(files)] listener: Callback<ApplicationOpenFiles, Settles>) -> Stop)]
+    #[overload(fn(event: ApplicationOpenTextEvent, #[args(shared)] listener: Callback<ApplicationOpenText, Settles>) -> Stop)]
     #[overload(fn(event: ApplicationQuitEvent, listener: Callback<(), Settles>) -> Stop)]
     #[overload(fn(event: ApplicationQuitRequestEvent, listener: Callback<(), Settles>) -> Stop)]
     #[overload(fn(event: ApplicationReopenEvent, listener: Callback<(), Settles>) -> Stop)]
@@ -200,6 +207,7 @@ impl Application {
         match event {
             ApplicationEvent::SecondInstance => second_instance(listener, &sys, cx),
             ApplicationEvent::OpenFiles => open_files(listener, &sys, cx),
+            ApplicationEvent::OpenText => open_text(listener, &sys, cx),
             ApplicationEvent::Quit => quit(listener, &sys, cx),
             ApplicationEvent::QuitRequest => quit_request(listener, &sys, cx),
             ApplicationEvent::Reopen => reopen(listener, &sys, cx),
@@ -484,6 +492,8 @@ pub(crate) enum ApplicationEvent {
     SecondInstance,
     /// The system opened the app with files (nsh.json `fileTypes`).
     OpenFiles,
+    /// Another app shared text to the app (Android).
+    OpenText,
     /// The app is quitting.
     Quit,
     /// The user asked to quit the app.
@@ -530,11 +540,19 @@ pub(crate) enum ApplicationOpenFilesEvent {
     OpenFiles,
 }
 
+/// The event of text another app shared (`on`'s overload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, PropEnum)]
+pub(crate) enum ApplicationOpenTextEvent {
+    #[default]
+    OpenText,
+}
+
 /// What a listener gets.
 #[derive(Debug, Clone)]
 pub(crate) enum Payload {
     SecondInstance(ApplicationSecondInstance),
     OpenFiles(ApplicationOpenFiles),
+    OpenText(ApplicationOpenText),
     Quit,
     QuitRequest,
     Reopen,
@@ -554,6 +572,7 @@ impl JsValue for Payload {
         match self {
             Payload::SecondInstance(launch) => launch.to_js(host),
             Payload::OpenFiles(files) => files.to_js(host),
+            Payload::OpenText(share) => share.to_js(host),
             Payload::Quit | Payload::QuitRequest | Payload::Reopen | Payload::LastWindowClosed => {
                 Ret::into_js((), host)
             }
@@ -635,6 +654,84 @@ impl ApplicationOpenFiles {
                 .collect(),
         }
     }
+}
+
+/// Text another app shared to the app (the `openText` event).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub(crate) struct ApplicationOpenText {
+    /// Its text.
+    text: String,
+    /// The subject the sender gave it, `""` for none.
+    subject: String,
+}
+
+impl From<crate::share_text::SharedText> for ApplicationOpenText {
+    fn from(share: crate::share_text::SharedText) -> Self {
+        Self {
+            text: share.text,
+            subject: share.subject,
+        }
+    }
+}
+
+/// The VM's `openText` listeners.
+#[derive(Default)]
+struct Shares {
+    listeners: RefCell<Vec<(u32, Callback<Payload, Settles>)>>,
+    next: Cell<u32>,
+    /// The task waiting for the core's shares started; it lasts as the VM
+    /// does.
+    started: Cell<bool>,
+    /// Shares that came with no listener, for the next one.
+    unheard: RefCell<Vec<crate::share_text::SharedText>>,
+}
+
+impl Local for Shares {
+    fn close(&self) {
+        self.listeners.borrow_mut().clear();
+    }
+}
+
+/// Posts the core's shares to the listeners, while the VM lasts.
+async fn deliver_shares(shares: Weak<Shares>) {
+    loop {
+        let share = crate::prelude::next_open_text().await;
+        let Some(shares) = shares.upgrade() else {
+            return;
+        };
+        let listeners = shares.listeners.borrow();
+        if listeners.is_empty() {
+            let mut unheard = shares.unheard.borrow_mut();
+            if unheard.len() == crate::share_text::MAX_PENDING {
+                unheard.remove(0);
+            }
+            unheard.push(share);
+            continue;
+        }
+        let payload = ApplicationOpenText::from(share);
+        for (_, listener) in &*listeners {
+            listener.post(Payload::OpenText(payload.clone()));
+        }
+    }
+}
+
+fn open_text(listener: Callback<Payload, Settles>, sys: &System, cx: CallCx<'_>) -> Stop {
+    let shares = sys.locals.get::<Shares>();
+    let id = shares.next.get();
+    shares.next.set(id.wrapping_add(1));
+    for share in shares.unheard.take() {
+        listener.post(Payload::OpenText(share.into()));
+    }
+    shares.listeners.borrow_mut().push((id, listener));
+    if !shares.started.replace(true) {
+        cx.start(deliver_shares(Rc::downgrade(&shares)));
+    }
+    let shares = Rc::downgrade(&shares);
+    Stop::new(move || {
+        if let Some(shares) = shares.upgrade() {
+            shares.listeners.borrow_mut().retain(|(i, _)| *i != id);
+        }
+    })
 }
 
 /// The VM's `openFiles` listeners.

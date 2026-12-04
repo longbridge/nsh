@@ -62,6 +62,7 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub mod shape;
+pub mod share_text;
 pub mod single_instance;
 pub mod storage;
 mod style;

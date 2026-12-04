@@ -417,6 +417,7 @@ const Application: {
   setLaunchAtLogin(enabled: boolean): Promise<void>;
   on(event: "secondInstance", listener: (launch: { args: string[]; cwd: string }) => void): () => void;
   on(event: "openFiles", listener: (files: { paths: string[] }) => void): () => void;
+  on(event: "openText", listener: (text: { text: string; subject: string }) => void): () => void;
   on(event: "quit", listener: () => void): () => void;
   on(event: "quitRequest", listener: () => void): () => void;
   on(event: "reopen", listener: () => void): () => void;
@@ -433,6 +434,7 @@ const Application: {
 | `setLaunchAtLogin(enabled)` | `set_launch_at_login(enabled)` | Turns opening the app at login on or off. |
 | `on("secondInstance", listener)` | `next_second_instance()` | The app was launched again while it runs ([Single instance](#single-instance)). |
 | `on("openFiles", listener)` | `next_open_files()` | The system opened the app with files of the types it declares ([Opening files](#opening-files)). |
+| `on("openText", listener)` | `next_open_text()` | Another app shared text to this one ([Shared text](#shared-text)). |
 | `on("quit", listener)` | `on_app_quit(f)` | The app is quitting: its cleanup runs ([Quitting](#quitting)). |
 | `on("quitRequest", listener)` | `on_quit_request(f)` | The user asked to quit; while it listens, the app decides when to quit ([Quitting](#quitting)). |
 | `on("reopen", listener)` | `on_reopen(f)` | The OS asked the app to show itself: a macOS Dock/Finder reopen, or a later launch on Windows and Linux. The app opens or focuses the window it wants; nothing shows implicitly. |
@@ -613,6 +615,27 @@ Application.on("openFiles", ({ paths }) => {
 Each type names `extensions` or `contentTypes`. Rust code awaits `next_open_files()` of `nsh_core::prelude`, a
 `Vec<PathBuf>`. Files that come while nothing listens go to the next listener at once (up to 64, the oldest dropped).
 NSH takes opened files only for an app that declares file types.
+
+### Shared text
+
+Text another app shares comes to `Application.on("openText")`: what the user selected in a browser, a message, a note.
+It is Android's share sheet today, so the app takes it there when it lists `text/plain` among its `fileTypes`'
+`mimeTypes`; the text arrives with the subject the sender gave it, `""` for none. Text that came while nothing
+listened, the share that launched the app included, goes to the next listener at once (up to 16, the oldest dropped).
+A share that carries files too reports them apart, on [`openFiles`](#opening-files).
+
+```json
+{ "fileTypes": [{ "name": "Text", "extensions": ["txt"], "mimeTypes": ["text/plain"] }] }
+```
+
+```tsx
+import { Application } from "nsh/desktop";
+
+Application.on("openText", ({ text, subject }) => compose(text, subject));
+```
+
+Rust code awaits `next_open_text()` of `nsh_core::prelude`, whose `SharedText` has `text` and `subject`. The text is
+another app's input: keep it as text, never as markup or a command.
 
 | Platform | How the app opens files |
 | --- | --- |
