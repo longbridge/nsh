@@ -126,9 +126,10 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   thread-locals are (the surface is found by key in the thread-local map of that thread). The process-wide image cache
   returns each load to the thread that asked, and releases a frame's bitmaps on every thread that drew it.
 - **Shader device startup.** The first shader layer or navigation shader starts `Renderer::open` off the UI thread.
-  Its result wakes the same batch drain, not the frame ticker. The drain starts the current layers of views mounted
-  meanwhile; stopping the app discards an outstanding open. Until the device is ready, effects show their children
-  and pages and dialogs use their ordinary motion. A transition skipped at startup is not replayed.
+  The worker wakes the window once, independently of the engine queue and frame ticker. The window visits the live
+  shader views, starting only those with work to draw; stopping the app discards an outstanding open. Until the
+  device is ready, effects show their children and pages and dialogs use their ordinary motion. A transition skipped
+  at startup is not replayed.
 - **Resizes wait for the layout** (`Surface::resized`, the one place the main thread waits for the engine, as on
   macOS): `WM_SIZE` waits for the layout at the new size (`MountSink::resized`), at most 16 ms, and applies it before
   it draws. An engine that misses the deadline (JS busy, a costly layout) is not waited for again until it reports a

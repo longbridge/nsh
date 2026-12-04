@@ -598,7 +598,7 @@ impl Motion {
     /// upper side, the views at rest.
     fn add_overlay(&mut self, surface: &Surface, shader: &nsh_core::NavShader) {
         // Without a GPU device it keeps its own motion.
-        let Some(renderer) = surface.shader_renderer(None) else {
+        let Some(renderer) = surface.shader_renderer() else {
             return;
         };
         let rest = |v: &NshView| {
@@ -1591,7 +1591,7 @@ pub(crate) fn device_lost(surface: &Rc<Surface>) {
 /// `NavShader`: how page or dialog `id` comes and goes through a shader.
 pub(crate) fn nav_shader(surface: &Rc<Surface>, id: NodeId, shader: Option<nsh_core::NavShader>) {
     if shader.is_some() {
-        let _ = surface.shader_renderer(None);
+        let _ = surface.shader_renderer();
     }
     let mut nav = surface.nav.borrow_mut();
     // A new page or dialog may take a deleted one's id: its shader stays.

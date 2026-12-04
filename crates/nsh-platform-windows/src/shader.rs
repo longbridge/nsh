@@ -526,11 +526,10 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
         if layer.is_none() && state.shader.is_none() {
             return;
         }
-        let id = state.id;
         let shader = state.shader.get_or_insert_with(Default::default);
         shader.surface = Rc::downgrade(surface);
         if layer.is_some() && shader.renderer.is_none() {
-            shader.renderer = surface.shader_renderer(Some(id));
+            shader.renderer = surface.shader_renderer();
             // A texture on another adapter fails to open and sends the view
             // back to reading its frames back (`reveal`).
             shader.view.show_on_surfaces(true);
@@ -1788,6 +1787,24 @@ mod tests {
         let surface = Surface::new(Default::default());
         let deleted = mount(&surface, 2, ShaderRole::Effect);
         apply(&surface, &[MountItem::Delete { id: 2 }]);
+        let layer = layer(ShaderRole::Fill);
+        for id in 100..200 {
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                    MountItem::Shader {
+                        id,
+                        layer: Some(layer.clone()),
+                    },
+                    MountItem::Delete { id },
+                ],
+            );
+        }
+        assert!(surface.mounter.borrow().views.shader_views().is_empty());
         let current = mount(&surface, 2, ShaderRole::Fill);
         let removed = mount(&surface, 4, ShaderRole::Effect);
         set(&surface, &removed, None);

@@ -135,9 +135,9 @@ milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
   mounts (on macOS and Windows, also the first page or dialog with a `transitionShader`). While the device opens,
   a shader view shows its background and children as they are, a transition starts no run and a page or a dialog
   comes and goes with its own `animation`, as without a device. Only when `done` returns `None` is the app told that
-  shaders are unavailable. Once the device is open, every shader view mounted meanwhile renders, and effects and transitions hide
-  their children as their frames show. Linux, Android and GPUI still open it with `Renderer::new` when the
-  first shader is mounted.
+  shaders are unavailable. Once the device is open, the current layers with work to draw begin rendering. Effects
+  and running transitions hide their children as their frames show. Linux, Android and GPUI still open it with
+  `Renderer::new` when the first shader is mounted.
 - **Pipelines.** A pipeline the cache does not hold is compiled on the renderer's worker thread (one per renderer,
   started with the first pipeline asked for, ended when the renderer drops); the cache marks it compiling, so it is
   asked for once. `ShaderView::render` renders nothing for a view whose pipeline compiles: it stays due
