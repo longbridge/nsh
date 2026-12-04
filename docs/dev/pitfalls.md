@@ -508,9 +508,15 @@ Things that were found the hard way. Read the section of the area you change bef
   back by its own scale, a property the RenderThread applies (a scale in the view's display list would stay stale
   when an older backdrop's pre-draw records the view first, #2101); a view with nothing on screen
   (`getGlobalVisibleRect`) records nothing. Four glass views of about the screen's size, without shadows, slid at
-  34 ms a frame on an emulator, 12 ms after. Every blurred view still records and blurs its backdrop again on
-  every frame, also when nothing behind it changed: a drawer sliding over blurred panes makes each of them blur
-  again (31 ms a frame on the emulator, 17 ms with the panes not blurred). A blurred view's display list holds its
+  34 ms a frame on an emulator, 12 ms after. A backdrop records again only after something that may show in it
+  changed (`Backdrop.changed`, reported by the outermost `Box` for every invalidation under it), and it records into
+  a `Picture` that is drawn into its node, so the node refers to no render node of the window: hwui's
+  `RenderNode::prepareTreeImpl` takes a node reached twice in a frame as wholly damaged, so a node that referred to
+  the siblings made every backdrop replay and blur again whenever anything in them animated, even far outside the
+  blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
+  nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
+  (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
+  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
