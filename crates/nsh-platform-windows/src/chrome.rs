@@ -452,7 +452,11 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::PerformMenuRole(role) => {
             // SAFETY: reads this thread's active window.
             let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
-            let hwnd = if active.0.is_null() { surface.hwnd() } else { active };
+            let hwnd = if active.0.is_null() {
+                surface.hwnd()
+            } else {
+                active
+            };
             choose(surface, hwnd, 0, Some(*role), None);
         }
         // Quits as above, then the runner starts the app again; an
