@@ -253,6 +253,49 @@ fn sink_context_limit() -> usize {
 }
 
 /// The view's controller. Cloned into the closures that need it.
+#[derive(Clone, Copy)]
+struct ScrollWait {
+    pending: bool,
+    /// Generation of the active scroll request (non-zero).
+    epoch: u64,
+    /// `epoch` for which an `after_answer` callback is currently queued (0 if none).
+    queued_epoch: u64,
+    /// `epoch` for which a bounded `next_frame` fallback is already armed (0 if none).
+    measure_fallback_epoch: u64,
+    /// Off-window estimated jumps issued for the active request.
+    unmounted_jumps: u8,
+    /// Editable node-view slots whose async origin measurement is in flight.
+    measuring_slots: u32,
+}
+
+impl Default for ScrollWait {
+    fn default() -> Self {
+        Self {
+            pending: false,
+            epoch: 1,
+            queued_epoch: 0,
+            measure_fallback_epoch: 0,
+            unmounted_jumps: 0,
+            measuring_slots: 0,
+        }
+    }
+}
+
+/// RAII guard keeping `ScrollWait::measuring_slots` elevated until an editable
+/// node-view slot finishes its async `measure()` round-trip or unmounts.
+pub(super) struct SlotMeasure(Rv);
+
+impl Drop for SlotMeasure {
+    fn drop(&mut self) {
+        let mut wait = self.0.scroll_wait.get();
+        wait.measuring_slots = wait.measuring_slots.saturating_sub(1);
+        self.0.scroll_wait.set(wait);
+        if wait.measuring_slots == 0 && wait.pending {
+            self.0.schedule_scroll(false);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Rv {
     pub(crate) session: EditorSession,
@@ -319,8 +362,12 @@ pub(crate) struct Rv {
     pub(crate) document_size: Signal<Size<Points>>,
     /// A drag scrolling on its own past the viewport's edge.
     autoscroll: Rc<RefCell<AutoScroll>>,
-    /// The state's scroll request was not carried out yet.
-    scroll_pending: Rc<Cell<bool>>,
+    /// Pending scroll-to-selection state and in-flight slot measurement count.
+    scroll_wait: Rc<Cell<ScrollWait>>,
+    /// Component owner used to schedule post-layout `after_answer` scrolls.
+    scroll_owner: Owner,
+    /// The top-level block index range currently mounted by `doc_window`.
+    pub(super) mounted_window: Rc<Cell<(usize, usize)>>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
     /// A press on a table's handle or grip being dragged.
@@ -389,7 +436,9 @@ impl Rv {
             content_height: signal(px(0.0)),
             document_size: signal(Size::default()),
             autoscroll: Rc::default(),
-            scroll_pending: Rc::default(),
+            scroll_wait: Rc::default(),
+            scroll_owner: Owner::current(),
+            mounted_window: Rc::default(),
             blink_task: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
@@ -524,13 +573,15 @@ impl Rv {
                 );
             }
         });
-        // Scrolls the selection into view once its place is known.
+        // Retries a pending scroll once initial viewport sizing or a newly
+        // windowed block's layout lands.
         let rv = self.clone();
         effect(move || {
             rv.layout_rev.get();
-            rv.sel_rev.get();
-            if rv.scroll_pending.get() {
-                untracked(|| rv.scroll_into_view());
+            rv.viewport.get();
+            let wait = rv.scroll_wait.get();
+            if wait.pending && wait.measuring_slots == 0 {
+                rv.schedule_scroll(false);
             }
         });
         let rv = self.clone();
@@ -595,7 +646,11 @@ impl Rv {
             self.touch_follow();
         }
         if state.scroll_to_selection() != old.scroll_to_selection() {
-            self.scroll_pending.set(true);
+            let mut wait = self.scroll_wait.get();
+            wait.pending = true;
+            wait.unmounted_jumps = 0;
+            self.scroll_wait.set(wait);
+            self.schedule_scroll(true);
         }
         if doc_changed {
             self.cx.emit(RichEditorEvent::Change(RichEditorChange {
@@ -1556,7 +1611,7 @@ impl Rv {
                 Ok(p) => Selection::near(&p, m.dir),
                 Err(_) => return,
             };
-            return self.set_selection(next, false);
+            return self.set_selection(next, true);
         }
         // Up and down from a selected node leave it on that side, as
         // ProseMirror moves out of a node selection.
@@ -3085,28 +3140,138 @@ impl Rv {
         handle.scroll_to(Point::new((*offset + delta).max(px(0.)), px(0.)), false);
     }
 
+    /// Schedules a post-layout scroll inside the current commit's merged
+    /// `after_answer` round, after this round's `on_layout` and `on_text_layout`
+    /// events have been delivered.
+    ///
+    /// `fresh_request` advances `epoch` so a newer scroll request waits for its
+    /// own commit boundary; retries for the same request coalesce when an
+    /// `after_answer` callback is already queued for the current epoch.
+    pub(crate) fn schedule_scroll(&self, fresh_request: bool) {
+        let mut wait = self.scroll_wait.get();
+        let target = if fresh_request {
+            wait.epoch = wait.epoch.wrapping_add(1).max(1);
+            wait.epoch
+        } else {
+            if wait.queued_epoch == wait.epoch {
+                return;
+            }
+            wait.epoch
+        };
+        wait.queued_epoch = target;
+        self.scroll_wait.set(wait);
+        let rv = self.clone();
+        self.scroll_owner.run(|| {
+            after_answer(move || {
+                let mut wait = rv.scroll_wait.get();
+                if wait.queued_epoch == target {
+                    wait.queued_epoch = 0;
+                    rv.scroll_wait.set(wait);
+                }
+                if wait.epoch == target && wait.pending {
+                    rv.scroll_into_view(false);
+                }
+            });
+        });
+    }
+
+    /// Marks an editable node-view slot origin measurement as in flight until
+    /// the returned guard drops (on measurement completion or unmount).
+    pub(super) fn begin_slot_measure(&self) -> SlotMeasure {
+        let mut wait = self.scroll_wait.get();
+        wait.measuring_slots = wait.measuring_slots.saturating_add(1);
+        self.scroll_wait.set(wait);
+        SlotMeasure(self.clone())
+    }
+
+    fn clear_scroll_pending(&self) {
+        let mut wait = self.scroll_wait.get();
+        wait.pending = false;
+        self.scroll_wait.set(wait);
+    }
+
+    fn scroll_target_rect(&self, state: &EditorState) -> Option<Bounds<Points>> {
+        use crate::rich_editor::state::SelectionKind;
+        let sel = state.selection();
+        match sel.kind() {
+            SelectionKind::Node(_) => self.node_selection_box(),
+            SelectionKind::Text(_) => self.caret_rect(),
+            SelectionKind::All(_) => self.block_edge_rect(sel.head()),
+            SelectionKind::Custom(_) => {
+                if let Some(cells) = sel.as_custom::<CellSelection>() {
+                    self.node_box(cells.head_cell().pos)
+                } else {
+                    self.caret_rect()
+                        .or_else(|| self.block_edge_rect(sel.head()))
+                }
+            }
+        }
+    }
+
     /// Scrolls the head into view, once it is laid out: a selected node
     /// whole, as ProseMirror scrolls its DOM node, else the caret.
-    fn scroll_into_view(&self) {
-        let state = self.session.state();
+    fn scroll_into_view(&self, allow_measuring: bool) {
+        let state = self.st.borrow().clone();
         if state
             .plugins()
             .iter()
             .any(|p| p.handle_scroll_to_selection(&state))
         {
-            self.scroll_pending.set(false);
+            self.clear_scroll_pending();
             return;
         }
-        let Some(caret) = self.node_selection_box().or_else(|| self.caret_rect()) else {
-            return;
-        };
-        self.scroll_pending.set(false);
-        self.scroll_selected_cell(&state, caret);
-        let top = self.scroll_y.get_untracked();
         let height = self.viewport.get_untracked().height;
         if height <= px(0.0) {
             return;
         }
+        if let Some((y, h)) = super::render::unmounted_block_span(self, state.selection().head()) {
+            let top = self.scroll_y.get_untracked();
+            let target = if y < top {
+                Some(y.max(px(0.0)))
+            } else if y + h > top + height {
+                Some((y + h - height).max(px(0.0)))
+            } else {
+                None
+            };
+            let mut wait = self.scroll_wait.get();
+            if let Some(target) = target
+                && (target - top).0.abs() > 0.5
+                && wait.unmounted_jumps < 2
+            {
+                wait.unmounted_jumps += 1;
+                self.scroll_wait.set(wait);
+                self.scroll.scroll_to(Point::new(px(0.0), target), false);
+            } else {
+                self.clear_scroll_pending();
+            }
+            return;
+        }
+        if !allow_measuring && self.scroll_wait.get().measuring_slots > 0 {
+            let mut wait = self.scroll_wait.get();
+            if wait.measure_fallback_epoch != wait.epoch {
+                let target = wait.epoch;
+                wait.measure_fallback_epoch = target;
+                self.scroll_wait.set(wait);
+                let rv = self.clone();
+                self.scroll_owner.run(|| {
+                    spawn(async move {
+                        next_frame().await;
+                        let wait = rv.scroll_wait.get();
+                        if wait.epoch == target && wait.pending {
+                            rv.scroll_into_view(true);
+                        }
+                    });
+                });
+            }
+            return;
+        }
+        let Some(caret) = self.scroll_target_rect(&state) else {
+            self.clear_scroll_pending();
+            return;
+        };
+        self.clear_scroll_pending();
+        self.scroll_selected_cell(&state, caret);
+        let top = self.scroll_y.get_untracked();
         let y = if caret.origin.y < top {
             caret.origin.y
         } else if caret.origin.y + caret.size.height > top + height {
