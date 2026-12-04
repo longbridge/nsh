@@ -716,9 +716,9 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   AppKit's) override `paste:` / `pasteAsPlainText:` and `validateUserInterfaceItem:`; Windows and GPUI: their own
   editors' paste (the clipboard's PNG or bitmap, `CF_HDROP`; GPUI's `ClipboardEntry::Image` / `ExternalPaths`);
   Linux: the `paste-clipboard` signal (stopped for `"report"`); web: the field's `paste` event (`preventDefault` for
-  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header). `nsh test`'s
-  `app.paste(selector, { text, html, files, uris })` pastes as the user does (files are paths whose bytes are read):
-  headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
+  `"report"`; `clipboardData.files`' bytes handed to `nsh_paste` with a JSON header, each file in WebAssembly memory
+  of its own that the engine takes over). `nsh test`'s `app.paste(selector, { text, html, files, uris })` pastes as
+  the user does (files are paths whose bytes are read): headless, and on macOS and iOS through a pasteboard of the test's own (`TestStep::Paste`), the machine's
   clipboard untouched. `onPaste` is kind 64: `EventMask` has two words.
 - **Edit menu** (internal, for components that draw their own selection: `RichEditor` on touch screens):
   `ElementRef::open_edit_menu(bounds, actions)` on a focused input (`Command::OpenEditMenu`, `bounds` in the root

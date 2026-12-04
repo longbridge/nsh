@@ -219,9 +219,8 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
         EventPayload::Paste(paste) => {
             let mut files = Vec::new();
             for file in &paste.files {
-                let data = nsh_core::ImageData::new(file.data.clone());
                 files.push(Value(
-                    host.new_file(&data, &file.mime, &file.name, None)?.0[0] as u32,
+                    host.file(&file.data, &file.mime, &file.name, None)?.0[0] as u32,
                 ));
             }
             let too_large = paste

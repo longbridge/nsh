@@ -293,12 +293,33 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+/** The files a `withFiles` table at `table` lists: each one's bytes. */
+function filesAt(memory, table, count) {
+  const view = new DataView(memory.buffer, table, count * 8);
+  return Array.from({ length: count }, (_, i) =>
+    [...new Uint8Array(memory.buffer, view.getUint32(i * 8, true), view.getUint32(i * 8 + 4, true))]);
+}
+
+/** Records `player`'s allocations and frees as `[ptr, len]`s. */
+function trackMemory(player) {
+  const allocs = [];
+  const frees = [];
+  const { nsh_alloc } = player.wasm;
+  player.wasm.nsh_alloc = (len) => {
+    const ptr = nsh_alloc(len);
+    allocs.push([ptr, len]);
+    return ptr;
+  };
+  player.wasm.nsh_dealloc = (ptr, len) => frees.push([ptr, len]);
+  return { allocs, frees };
+}
+
 test("a pasted file larger than pasteMaxSize is not read, only named", async () => {
   const { player } = fakePlayer();
   const pasted = [];
-  player.wasm.nsh_paste = (_id, jp, jl, bp, bl) => {
-    const memory = player.wasm.memory.buffer;
-    pasted.push([JSON.parse(new TextDecoder().decode(new Uint8Array(memory, jp, jl))), [...new Uint8Array(memory, bp, bl)]]);
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => {
+    const memory = player.wasm.memory;
+    pasted.push([JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl))), filesAt(memory, fp, fl)]);
     return -1;
   };
   const read = [];
@@ -332,9 +353,88 @@ test("a pasted file larger than pasteMaxSize is not read, only named", async () 
         ],
         uris: [],
       },
-      [1, 2, 3, 4],
+      [[1, 2, 3, 4]],
     ],
   ]);
+});
+
+// A file's bytes are one copy in WebAssembly: each file in memory of its
+// own that the engine takes over, never joined with the others first nor
+// copied again there.
+test("pasted and dropped files cross one by one, each taken over by the engine", async () => {
+  const { player } = fakePlayer();
+  const { allocs, frees } = trackMemory(player);
+  const received = [];
+  const receive = (jp, jl, fp, fl) => {
+    const memory = player.wasm.memory;
+    const view = new DataView(memory.buffer, fp, fl * 8);
+    received.push({
+      info: JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl))),
+      files: filesAt(memory, fp, fl),
+      ptrs: Array.from({ length: fl }, (_, i) => view.getUint32(i * 8, true)),
+    });
+    return -1;
+  };
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => receive(jp, jl, fp, fl);
+  player.wasm.nsh_file_drop = (_id, _kind, jp, jl, fp, fl) => receive(jp, jl, fp, fl);
+  const file = (name, bytes) => ({ name, type: "", size: bytes.length, arrayBuffer: () => Promise.resolve(new Uint8Array(bytes).buffer) });
+  player.pasted({ _id: 7, _events: new Set(["onPaste"]), _config: {} }, {
+    preventDefault() {},
+    clipboardData: { getData: () => "", files: [file("a", [1, 2, 3]), file("b", [4, 5])] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  player.fileDrop({ _id: 8 }, 1, { files: [] }, [new Uint8Array([6, 7, 8, 9]), new Uint8Array([10])]);
+  assert.deepEqual(received.map((r) => r.files), [[[1, 2, 3], [4, 5]], [[6, 7, 8, 9], [10]]]);
+  // Each file had an allocation of its own size: none of the joined size.
+  const sizes = allocs.map(([, len]) => len);
+  for (const len of [3, 2, 4, 1]) assert.ok(sizes.includes(len), `an allocation of ${len}`);
+  assert.ok(!sizes.includes(5), "the pasted files are not joined");
+  // The engine owns the files' memory: the page frees only the JSON and the table.
+  const owned = received.flatMap((r) => r.ptrs);
+  assert.equal(frees.filter(([ptr]) => owned.includes(ptr)).length, 0);
+  assert.equal(frees.length, 4);
+});
+
+test("a picked file's bytes are taken over by the engine and let go by the page", async () => {
+  const { player } = fakePlayer();
+  const { frees } = trackMemory(player);
+  const picked = [];
+  player.wasm.nsh_picked_file = (np, nl, tp, tl, bp, bl) => {
+    const memory = player.wasm.memory.buffer;
+    const text = (ptr, len) => new TextDecoder().decode(new Uint8Array(memory, ptr, len));
+    picked.push({ name: text(np, nl), type: text(tp, tl), ptr: bp, bytes: [...new Uint8Array(memory, bp, bl)] });
+  };
+  player.wasm.nsh_picked_too_large = () => {};
+  player.wasm.nsh_picked = () => -1;
+  let input;
+  const saved = globalThis.document;
+  globalThis.document = {
+    createElement: () => {
+      const handlers = {};
+      input = { style: {}, addEventListener: (name, f) => { handlers[name] = f; }, click() {}, remove() {}, fire: (name) => handlers[name]() };
+      return input;
+    },
+  };
+  try {
+    player.root = { append() {} };
+    player.app = 1;
+    player.pickFiles(3, 2, "", 1 << 20);
+  } finally {
+    globalThis.document = saved;
+  }
+  input.files = [
+    { name: "a.bin", type: "application/octet-stream", size: 3, lastModified: 1, arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) },
+    { name: "b.txt", type: "text/plain", size: 2, lastModified: 2, arrayBuffer: () => Promise.resolve(new Uint8Array([4, 5]).buffer) },
+  ];
+  input.fire("change");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(picked.map(({ name, type, bytes }) => [name, type, bytes]), [
+    ["a.bin", "application/octet-stream", [1, 2, 3]],
+    ["b.txt", "text/plain", [4, 5]],
+  ]);
+  // Only the names and types are freed by the page.
+  assert.equal(frees.filter(([ptr]) => picked.some((p) => p.ptr === ptr)).length, 0);
+  assert.equal(frees.length, 4);
 });
 
 test("a textarea reports its scrolling only while a bar of the app's follows it", () => {
