@@ -739,6 +739,124 @@ fn js_windows_open_with_their_kinds_defaults_and_report_back() {
     assert!(removed.contains(&id), "{removed:?}");
 }
 
+const WINDOW_OPEN_RERUN_APP: &str = r#"import { computed, mount, signal, Text } from "nsh";
+import { Window } from "nsh/desktop";
+
+// Bumping `tick` runs each `open` again; none changes value (#4284).
+const tick = signal(0);
+const stillTrue = computed(() => tick() >= 0);
+const opens = { plain: signal(0), memo: signal(0), other: signal(0) };
+
+let bumps = 0;
+const bump = () => {
+  tick.update((n) => n + 1);
+  if (++bumps < 3) setTimeout(bump, 10);
+};
+setTimeout(bump, 10);
+
+mount(() => (
+  <>
+    <Window id="main">
+      <Text>{`tick=${tick()} plain=${opens.plain()} memo=${opens.memo()} other=${opens.other()}`}</Text>
+    </Window>
+    <Window id="plain" kind="panel" open={tick() >= 0} ref={() => opens.plain.update((n) => n + 1)}>
+      <Text>plain</Text>
+    </Window>
+    <Window id="memo" kind="panel" open={stillTrue()} ref={() => opens.memo.update((n) => n + 1)}>
+      <Text>memo</Text>
+    </Window>
+    <Window
+      id="other"
+      kind="panel"
+      open
+      title={`t${tick()}`}
+      ref={() => opens.other.update((n) => n + 1)}
+    >
+      <Text>other</Text>
+    </Window>
+  </>
+));
+"#;
+
+/// An `open` that runs again with the same value keeps its window: no new
+/// window, no new ref (#4284).
+#[test]
+fn js_window_stays_open_when_its_open_reruns_unchanged() {
+    use nsh_core::{Command, desktop::DesktopCommand};
+    let dir = std::env::temp_dir().join(format!("nsh-window-rerun-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("App.tsx");
+    std::fs::write(&entry, WINDOW_OPEN_RERUN_APP).unwrap();
+    let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+        entry,
+        minify: false,
+        split: false,
+        ui_sets: vec![nsh_base::registry().into()],
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        environment: Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(nsh_engine::App::Js(Bundle::source(bundle.code)))
+    };
+    let _engine = Engine::start_with(config, || ApproxTextEngine, ChannelSink(tx), |_| {}).unwrap();
+    let mut texts = Vec::new();
+    let mut opened = Vec::new();
+    let until = "tick=3 plain=1 memo=1 other=1";
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !texts.iter().any(|t: &String| t.starts_with("tick=3")) {
+        let Ok(batch) = rx.recv_deadline(deadline) else {
+            break;
+        };
+        for item in batch.items {
+            match item {
+                MountItem::Text { text, .. } => texts.push(text.text.to_string()),
+                MountItem::Command {
+                    command: Command::Desktop(command),
+                    ..
+                } => {
+                    if let DesktopCommand::OpenWindow(open) = *command {
+                        opened.push(open.options.id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // Late batches of the last bump.
+    while let Ok(batch) = rx.recv_timeout(Duration::from_millis(200)) {
+        for item in batch.items {
+            match item {
+                MountItem::Text { text, .. } => texts.push(text.text.to_string()),
+                MountItem::Command {
+                    command: Command::Desktop(command),
+                    ..
+                } => {
+                    if let DesktopCommand::OpenWindow(open) = *command {
+                        opened.push(open.options.id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let last = texts.iter().rev().find(|t| t.starts_with("tick=")).cloned();
+    assert_eq!(last.as_deref(), Some(until), "{texts:?}");
+    for id in ["plain", "memo", "other"] {
+        assert_eq!(
+            opened.iter().filter(|o| *o == id).count(),
+            1,
+            "{id} opened once: {opened:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const WINDOW_POPOVER_APP: &str = r#"import { mount, Overlay, signal, Text, View, type ViewRef } from "nsh";
 import { Window } from "nsh/desktop";
 
