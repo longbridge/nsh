@@ -170,7 +170,9 @@ export async function mountPlayground(root: HTMLElement) {
       keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
-        storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+        try {
+          storage()?.setItem(STORAGE_KEY, update.state.doc.toString());
+        } catch {}
         clearTimeout(timer);
         timer = window.setTimeout(run, RUN_DELAY);
       }),
