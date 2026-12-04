@@ -367,6 +367,9 @@ platforms, Vulkan, Direct3D 12 or OpenGL elsewhere) at the screen's scale, and s
 children. Rendering runs alongside the UI: a frame appears one or two display frames after it is drawn, and the UI
 stays responsive while the GPU works. On the web, NSH translates the shader to GLSL and draws it with WebGL 2.
 
+On Windows, the first shader opens the GPU device in the background. Until it is ready, a shader view shows its
+background and children, and a page or dialog uses its regular transition rather than waiting for its shader.
+
 Shaders draw at most once per display frame, and only when what they show changes: a shader with fixed uniforms draws
 once, one that reads `nsh.time` every frame, and one with animated uniforms while they move.
 

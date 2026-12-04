@@ -106,6 +106,8 @@ pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
 /// bar, its borders), which [`root_proc`] passes on: beyond the surface's
 /// view, where its overlays' popups show ([`crate::popup`]).
 const WM_NSH_ROOT_PRESS: u32 = WM_APP + 14;
+/// The worker published this surface's shader device. No payload crosses the window.
+pub(crate) const WM_NSH_SHADER_READY: u32 = WM_APP + 15;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -933,6 +935,26 @@ pub(crate) fn wake(hwnd: isize) {
     }
 }
 
+/// Wakes a shader device's owning window independently of the engine queue.
+/// A sent notification does not use a posted-message slot.
+pub(crate) fn wake_shader(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd as *mut _);
+    // SAFETY: a pointer-free notification to the owning process. A send from
+    // the worker returns immediately. An inline no-device completion can enter
+    // the window procedure here, so the sent form only arms a one-shot timer.
+    unsafe {
+        if let Err(error) = PostMessageW(Some(hwnd), WM_NSH_SHADER_READY, WPARAM(0), LPARAM(0))
+            && error.code() == windows::Win32::Foundation::ERROR_NOT_ENOUGH_QUOTA.to_hresult()
+            && let Err(error) = SendNotifyMessageW(hwnd, WM_NSH_SHADER_READY, WPARAM(1), LPARAM(0))
+        {
+            log::debug!("shader: cannot notify the window of its device: {error}");
+        }
+    }
+}
+
 /// Fills the window's client area with its background: before the first
 /// frame, and as it is resized. Windows composites and animates a window
 /// that has not painted yet with its default light surface, which flashes
@@ -1423,6 +1445,22 @@ fn handle(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if msg == WM_NSH_SHADER_READY {
+        if wparam.0 == 0 {
+            surface.shader_ready();
+        } else {
+            // A sent message can interrupt a call holding a view's state.
+            // A one-shot thread timer returns to the ordinary message loop
+            // without needing a free slot in the posted-message queue.
+            let weak = Rc::downgrade(surface);
+            crate::input::after_ms(0, move || {
+                if let Some(surface) = weak.upgrade() {
+                    surface.shader_ready();
+                }
+            });
+        }
+        return Some(LRESULT(0));
+    }
     if surface.testing() && users_pointer(msg) {
         return None;
     }
