@@ -2285,6 +2285,67 @@ fn env_in_arbitrary_spacing() {
     assert_eq!(list.unknown().len(), 5, "{:?}", list.unknown());
 }
 
+/// `var()` of a design token inside an arbitrary value, which Tailwind CSS
+/// writes through to CSS and CSS resolves: the same as the `(--name)`
+/// shorthand Tailwind defines as `[var(--name)]`.
+#[test]
+fn var_of_a_token_in_an_arbitrary_value() {
+    let mut tokens = ui_theme();
+    tokens.set_number("press", 0.97);
+    tokens.set_number("ring-width", 3.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let same = |written: &str, shorthand: &str| {
+        let (a, b) = (styled_in(&theme, written), styled_in(&theme, shorthand));
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "{written} vs {shorthand}"
+        );
+    };
+    same("rounded-[var(--radius)]", "rounded-(--radius)");
+    same("bg-[var(--primary)]", "bg-(--primary)");
+    same("bg-[color:var(--primary)]", "bg-(color:--primary)");
+    same("scale-[var(--press)]", "scale-(--press)");
+    same("-scale-x-[var(--press)]", "-scale-x-(--press)");
+    same(
+        "ring-[length:var(--ring-width)]",
+        "ring-(length:--ring-width)",
+    );
+    same("scale-[number:var(--press)]", "scale-(number:--press)");
+    let radius = tokens.number("radius").unwrap();
+    assert_eq!(
+        styled_in(&theme, "rounded-[var(--radius)]")
+            .view
+            .border_radius,
+        px(radius)
+    );
+    // Two tokens in one value, inside a function that stays as written.
+    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap().light).0);
+    same(
+        "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
+        &format!(
+            "bg-[linear-gradient(90deg,{},{})]",
+            hex("primary"),
+            hex("muted")
+        ),
+    );
+    // It follows the tokens, as the shorthand does; a value naming none
+    // doesn't.
+    let list = parse(&theme, "rounded-[var(--radius)]");
+    assert_ne!(list.deps() & deps::THEME, 0);
+    let list = parse(&theme, "w-[nope(1px)] rounded-[myvar(--radius)]");
+    assert_eq!(list.deps() & deps::THEME, 0);
+    assert_eq!(list.unknown().len(), 2, "{:?}", list.unknown());
+    // A token there is not, a fallback, or a hint the token can't take
+    // stays unknown.
+    let list = parse(
+        &theme,
+        "rounded-[var(--nope)] rounded-[var(--radius,_4px)] bg-[image:var(--primary)]",
+    );
+    assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
+}
+
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.
 /// The gradient after it is drawn as the one written without the hint.
 mod bg_image_hint {
