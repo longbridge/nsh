@@ -21,10 +21,12 @@
 //! moving onto the new bounds, as Compose's `sharedBounds` does.
 //!
 //! While it moves, the view draws above the views around it: it and each
-//! view it is in up to the window's root go on top of their siblings (as
+//! view it is in that its move goes out of go on top of their siblings (as
 //! a `zIndex` above every other one would put them, through the same
 //! native restacking on each platform), and go back to their places when
-//! the move has settled. Views that clip it (a scroll view it is in, a
+//! the move has settled. A view holding the whole move stays in its place,
+//! so views moving within it (tiles shifting in a row) never put it back
+//! over a view another move goes into. Views that clip it (a scroll view it is in, a
 //! parent with `overflow: hidden`) still do.
 //!
 //! Nothing runs while no view carries a key: the keys are kept beside the
@@ -291,14 +293,13 @@ impl<M: TextEngine> Core<M> {
                 );
                 self.crossfade(key, id, old, old_target, &old_style, transition);
             }
-            // The window area it crosses: from its pair's frame to its own.
-            let path = union(
-                &from,
-                &Bounds {
-                    origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
-                    size: target.size,
-                },
-            );
+            // The window area it crosses: from its pair's frame to its own
+            // (through its parent's scroll offset and zoom).
+            let to = self.window_frame_unclipped(key).unwrap_or(Bounds {
+                origin: point(origin.x + target.origin.x, origin.y + target.origin.y),
+                size: target.size,
+            });
+            let path = union(&from, &to);
             self.lift_shared(key, id, path, &transition);
         }
     }
