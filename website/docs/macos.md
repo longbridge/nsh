@@ -405,6 +405,8 @@ what React Native reports: the typed text, `"Enter"`, `"Backspace"`, and `"Escap
 
 Not supported, or different:
 
+- **`brightness()`** above 1, or below 1 on a view without an opaque background, is drawn by Core Animation as CSS
+  multiplies the colors; the screenshot fallback, shader input pictures and page transitions do not show it.
 - **`mixBlendMode`** and **backdrops** are drawn by Core Animation:
   `mixBlendMode` as the view layer's compositing filter, `macos={{ backdrop: { material, blending, state } }}` as an
   `NSVisualEffectView` below the view (any AppKit material and state, whether or not a `backdropFilter` is set), and

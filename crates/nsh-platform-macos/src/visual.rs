@@ -524,6 +524,14 @@ fn layer_brightness(style: &ViewStyle, kind: crate::decor::Kind) -> f32 {
     })
 }
 
+/// Whether `brightness()` draws as the Core Image color matrix: always
+/// above 1, and below 1 unless the view's background is opaque, where the
+/// veil is exact and in-process pictures, which ignore layer filters, draw
+/// it too. Exactly 1 draws nothing.
+fn brightness_matrix(brightness: f32, opaque: bool) -> bool {
+    brightness > 1.0 || (brightness < 1.0 && !opaque)
+}
+
 /// Whether `style` has effects that draw outside the box (they need an
 /// unclipped layer, so clipping moves to a content view).
 pub(crate) fn draws_outside(style: &ViewStyle) -> bool {
@@ -676,11 +684,9 @@ impl Visual {
         self.set_outline(layer, style, local, radii);
         let brightness = layer_brightness(style, kind);
         // AppKit applies a layer's Core Image filters only when its view
-        // asks it to; a view that never had brightness keeps the default.
-        // Below 1 on an opaque background the veil is exact and drawn by
-        // in-process pictures too, which ignore the filter.
-        let matrix_wanted = brightness > 1.0 || (brightness < 1.0 && !opaque);
-        if matrix_wanted && !view.ns().layerUsesCoreImageFilters() {
+        // asks it to, before they are attached; a view that never had
+        // brightness keeps the default.
+        if brightness_matrix(brightness, opaque) && !view.ns().layerUsesCoreImageFilters() {
             view.ns().setLayerUsesCoreImageFilters(true);
         }
         self.set_brightness(layer, brightness, opaque);
@@ -1048,13 +1054,17 @@ impl Visual {
     /// changing the inputs of a filter a layer holds is undefined, and the
     /// blur's radius may have changed on the layer since.
     fn sync_filters(&self, layer: &CALayer) {
-        let filters: Vec<_> = [
-            self.foreground_blur.and_then(Self::blur_filter),
-            self.brightness.and_then(Self::brightness_filter),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut filters: Vec<_> = self
+            .foreground_blur
+            .and_then(Self::blur_filter)
+            .into_iter()
+            .collect();
+        if let Some(brightness) = self.brightness {
+            match Self::brightness_filters(brightness) {
+                Some(brightness) => filters.extend(brightness),
+                None => log::error!("cannot make Core Image filters: brightness is not drawn"),
+            }
+        }
         let filters = (!filters.is_empty()).then(|| NSArray::from_retained_slice(&filters));
         // SAFETY: this Visual is the sole owner of the view layer's Core
         // Image filter list.
@@ -1131,8 +1141,7 @@ impl Visual {
     /// partly transparent, so empty areas stay clear; below 1 on an opaque
     /// background [`Self::set_veil`] draws instead.
     fn set_brightness(&mut self, layer: &CALayer, brightness: f32, opaque: bool) {
-        let matrix = brightness > 1.0 || (brightness < 1.0 && !opaque);
-        let brightness = matrix.then_some(brightness);
+        let brightness = brightness_matrix(brightness, opaque).then_some(brightness);
         if self.brightness != brightness {
             self.brightness = brightness;
             self.sync_filters(layer);
@@ -1171,17 +1180,27 @@ impl Visual {
         mask.setPath(Some(&rounded(local, radii)));
     }
 
-    /// The `CIColorMatrix` scaling RGB by `brightness` (`CIColorControls`
-    /// adds a bias instead, leaving black grey as a veil does).
-    fn brightness_filter(brightness: f32) -> Option<Retained<AnyObject>> {
+    /// The filters that draw `brightness`: the `CIColorMatrix` named
+    /// `nshBrightness` scaling RGB by it (`CIColorControls` adds a bias
+    /// instead, leaving black grey as a veil does), between tone curves.
+    /// Core Animation runs layer filters in Core Image's linear working
+    /// space, where scaling is not CSS's: on a window, 50% grey at 2 drew
+    /// 176, not 255, and at 1.25 drew 142, not 160. The curves make the
+    /// matrix scale sRGB-encoded values, as CSS does (both then drew
+    /// exactly, opaque or half transparent).
+    fn brightness_filters(brightness: f32) -> Option<[Retained<AnyObject>; 3]> {
         let filter_class = AnyClass::get(c"CIFilter")?;
         let vector_class = AnyClass::get(c"CIVector")?;
         // SAFETY: Core Image's class methods and key-value setters; the
-        // filter and the vectors are the objects they return.
+        // filters and the vectors are the objects they return.
         unsafe {
-            let filter: Option<Retained<AnyObject>> =
-                msg_send![filter_class, filterWithName: ns_string!("CIColorMatrix")];
-            let filter = filter?;
+            let named = |name: &NSString| -> Option<Retained<AnyObject>> {
+                msg_send![filter_class, filterWithName: name]
+            };
+            let to_srgb = named(ns_string!("CILinearToSRGBToneCurve"))?;
+            let to_linear = named(ns_string!("CISRGBToneCurveToLinear"))?;
+            let filter = named(ns_string!("CIColorMatrix"))?;
+            let _: () = msg_send![&*filter, setName: ns_string!("nshBrightness")];
             let vector = |x: f64, y: f64, z: f64, w: f64| -> Retained<AnyObject> {
                 msg_send![vector_class, vectorWithX: x, Y: y, Z: z, W: w]
             };
@@ -1196,7 +1215,7 @@ impl Visual {
             set(&vector(0.0, 0.0, scale, 0.0), ns_string!("inputBVector"));
             set(&alpha, ns_string!("inputAVector"));
             set(&zero, ns_string!("inputBiasVector"));
-            Some(filter)
+            Some([to_srgb, filter, to_linear])
         }
     }
 
@@ -1696,9 +1715,10 @@ mod tests {
         assert!(visual.is_empty());
     }
 
-    /// `brightness()` above 1 is a Core Image color matrix: every RGB channel
-    /// is scaled, alpha is untouched (so black stays black), and exactly 1
-    /// leaves no filter. The layer carries it without a window.
+    /// `brightness()` above 1 is a Core Image color matrix between tone
+    /// curves (it scales sRGB-encoded values, as CSS does): every RGB
+    /// channel is scaled, alpha is untouched (so black stays black), and
+    /// exactly 1 leaves no filter. The layer carries it without a window.
     #[test]
     fn brightness_is_a_core_image_color_matrix() {
         let layer = CALayer::new();
@@ -1706,11 +1726,21 @@ mod tests {
 
         let matrix = |layer: &CALayer| {
             let filters = layer.filters().expect("a filter");
-            assert_eq!(filters.count(), 1);
-            let filter = filters.objectAtIndex(0);
-            // SAFETY: the filter in the layer's array is a CIFilter.
-            let name: Retained<NSString> = unsafe { msg_send![&*filter, name] };
-            assert_eq!(name.to_string(), "CIColorMatrix");
+            // SAFETY: the filters in the layer's array are CIFilters.
+            let names: Vec<String> = filters
+                .iter()
+                .map(|f| unsafe { msg_send![&*f, name] })
+                .map(|name: Retained<NSString>| name.to_string())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    "CILinearToSRGBToneCurve",
+                    "nshBrightness",
+                    "CISRGBToneCurveToLinear"
+                ]
+            );
+            let filter = filters.objectAtIndex(1);
             let row = |key: &NSString| -> [f64; 4] {
                 // SAFETY: CIFilter's value for the vector keys is a CIVector.
                 let v: Retained<AnyObject> = unsafe { msg_send![&*filter, valueForKey: key] };
@@ -1786,15 +1816,15 @@ mod tests {
 
         blur(&mut visual, "blur(18px)");
         visual.set_brightness(&layer, 2.0, true);
-        assert_eq!((count(), radius()), (2, 18.0));
+        assert_eq!((count(), radius()), (4, 18.0));
         blur(&mut visual, "blur(9px)");
         visual.set_brightness(&layer, 1.5, true);
-        assert_eq!((count(), radius()), (2, 9.0), "the radius drawn last");
+        assert_eq!((count(), radius()), (4, 9.0), "the radius drawn last");
         visual.set_brightness(&layer, 1.0, true);
         assert_eq!((count(), radius()), (1, 9.0));
         visual.set_brightness(&layer, 2.0, true);
         blur(&mut visual, "none");
-        assert_eq!(count(), 1, "the matrix stays");
+        assert_eq!(count(), 3, "the matrix stays");
         visual.set_brightness(&layer, 1.0, true);
         assert!(layer.filters().is_none());
         assert!(visual.is_empty());

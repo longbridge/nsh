@@ -324,6 +324,8 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
 
 不支持或有所不同：
 
+- **`brightness()`** 大于 1，或视图背景并非完全不透明时小于 1，由 Core Animation 像 CSS 一样按颜色相乘绘制；截图回退、
+  着色器输入图片和页面转场中看不到这种效果。
 - **`mixBlendMode`** 和**背景材质**由 Core Animation 绘制：
   `mixBlendMode` 是视图图层的合成滤镜，`macos={{ backdrop: { material, blending, state } }}` 是视图下方的
   `NSVisualEffectView`（任意 AppKit 材质和状态，无论是否设置了 `backdropFilter`），`glassTintColor` 是 macOS 26 上

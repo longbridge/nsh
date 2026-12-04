@@ -714,7 +714,9 @@ see: the window's rounded bottom corners are clear, and a sheet dims the window 
 `brightness()` below 1 on an opaque background is a black sublayer veil, which in-process rendering draws, so the
 screenshot fallback, shader input pictures and page-transition pictures show the dimming. Otherwise it is the Core
 Image color matrix: above 1, and below 1 where the view's background is transparent or partly transparent, where a
-veil would darken empty areas that CSS keeps clear. Those pictures ignore the filter, so a view drawn with it is
+veil would darken empty areas that CSS keeps clear. Core Animation runs layer filters in Core Image's linear working
+space, so the matrix sits between `CILinearToSRGBToneCurve` and `CISRGBToneCurveToLinear` and scales sRGB-encoded
+values, as CSS does (on a window, 50% grey at 2 drew 176 without them and 255 with them). Those pictures ignore the filter, so a view drawn with it is
 shown without the change in them; only the window server's composited screenshot shows it.
 
 Tests run while the screen is locked (an agent can run them while the user is away), as they run unlocked: nothing
