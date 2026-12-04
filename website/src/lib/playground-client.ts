@@ -184,11 +184,14 @@ export async function mountPlayground(root: HTMLElement) {
 
   async function pick(value: string) {
     const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
     history.replaceState(null, '', `#demo=${encodeURIComponent(value)}`);
   }
   root.querySelector('[data-reset]')?.addEventListener('click', async () => {
-    const code = await demoSource(select.value);
+    const value = select.value;
+    const code = await demoSource(value);
+    if (select.value !== value) return;
     if (code !== null) replace(code);
   });
   root.querySelector('[data-run]')?.addEventListener('click', run);
