@@ -1243,6 +1243,24 @@ struct SameLines {
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
 
+/// What a text block or an input takes from the views above it
+/// ([`Core::inherited_text`]). Texts and inputs read what they inherit
+/// here, and [`Core::insert`] compares it when a node moves in the tree,
+/// so a property they inherit is listed once: one read past it would not
+/// follow a moved node.
+#[derive(PartialEq)]
+struct InheritedText {
+    /// The text style ([`Core::inherited_text_style`]).
+    style: ResolvedTextStyle,
+    /// Wrapping, selection and the selection's highlight, and
+    /// `text-pretty` ([`Core::inherited_text_wrap`]).
+    wrap: (Option<bool>, Option<bool>, Option<Color>, bool),
+    /// The nearest alignment above ([`Core::inherited_text_align`]).
+    align: Option<(TextAlign, bool)>,
+    /// The indent in effect ([`Core::inherited_text_indent`]).
+    indent: Option<Points>,
+}
+
 /// The final text can have fitted font sizes, so retain it with its layout.
 struct LaidText {
     content: Bounds<Points>,
@@ -5027,7 +5045,7 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let style = scaled(
-            self.inherited_text_style(key).inherit(&node.text_style),
+            self.inherited_text(key).style.inherit(&node.text_style),
             node.paragraph.font_multiplier(self.font_scale),
         );
         text.paragraph_strut = Some(style);
@@ -5623,19 +5641,29 @@ impl<M: TextEngine> Core<M> {
     /// for `currentColor`.
     fn resolved_paint(&self, key: Key) -> (PaintStyle, crate::style::Color) {
         let node = &self.nodes[key as usize];
-        let mut paint = node.paint.as_deref().cloned().unwrap_or_default();
-        let mut k = node.parent;
+        let inherited = self.inherited_paint(key);
+        let paint = match node.paint.as_deref() {
+            Some(own) => own.inherit(&inherited),
+            None => inherited,
+        };
+        let color = node
+            .text_style
+            .color
+            .unwrap_or_else(|| self.inherited_text_style(key).color);
+        (paint, color)
+    }
+
+    /// The paint properties the views around `key` pass on to it.
+    fn inherited_paint(&self, key: Key) -> PaintStyle {
+        let mut paint = PaintStyle::default();
+        let mut k = self.nodes[key as usize].parent;
         while k != NO_KEY {
             if let Some(p) = self.nodes[k as usize].paint.as_deref() {
                 paint = paint.inherit(p);
             }
             k = self.nodes[k as usize].parent;
         }
-        let color = node
-            .text_style
-            .color
-            .unwrap_or_else(|| self.inherited_text_style(key).color);
-        (paint, color)
+        paint
     }
 
     /// The direction `key` lays out in: its own, else its parent's (the
@@ -6995,7 +7023,7 @@ impl<M: TextEngine> Core<M> {
                         self.mark_text_block(key);
                     } else {
                         // A view's: the texts and inputs inside take it
-                        // (`inherited_text_props`).
+                        // (`inherited_text_wrap`).
                         self.mark_inheriting_text(key);
                     }
                 }
@@ -8014,6 +8042,13 @@ impl<M: TextEngine> Core<M> {
         {
             return Err(ApplyError::BadAnchor(self.nodes[b as usize].id));
         }
+        // Under another parent in the tree, what the texts and drawings
+        // inside take from the views above changes: when it joins the tree,
+        // or moves in it.
+        let joins = from != parent && self.in_tree(parent);
+        // Moved in the tree: what they took from the views they leave.
+        let inherited =
+            (joins && from != NO_KEY && self.in_tree(from)).then(|| self.inherited_context(child));
 
         // Detach from the current position. A native view that stays visible
         // is moved by the insert below, so only emit a remove when the new
@@ -8080,17 +8115,35 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[child as usize].inherited_color != color {
             self.inherit_color_from(child, color);
         }
-        if from != parent && self.in_tree(parent) {
-            // Its texts and drawings were built with what the views where it
-            // was passed on, or with nothing out of the tree (a component's
-            // children waiting for its view, a slot's content for its target,
-            // a node removed and put back): made again with what the views
-            // here pass on when it joins the tree or moves under another
-            // parent in it, as CSS styles a node once it is connected. Out of
-            // the tree nothing is marked, so a subtree built from the inside
-            // out is walked once, where it joins.
-            self.mark_texts(vec![child]);
-            self.mark_view_painted(child);
+        // Its texts and drawings take what the views here pass on, as CSS
+        // styles a node once it is connected and follows it when it moves.
+        if joins {
+            match inherited {
+                // Moved in the tree: they were made with what the views where
+                // it was pass on (a change there marks them), so what reads a
+                // value that differs here is made again.
+                Some((text, paint)) => {
+                    let (text_here, paint_here) = self.inherited_context(child);
+                    if text_here != text {
+                        self.mark_texts(vec![child]);
+                    }
+                    // A drawing reads the paint and the text color
+                    // ([`Core::resolved_paint`]), not the font or the wrapping.
+                    if paint_here != paint || text_here.style.color != text.style.color {
+                        self.mark_view_painted(child);
+                    }
+                }
+                // Joining the tree: they were made out of it (a component's
+                // children waiting for its view, a slot's content for its
+                // target), or where it was before it was removed (a closed
+                // `Collapsible`'s content), so all are made again. Out of the
+                // tree nothing is marked: a subtree built from the inside out
+                // is walked once, where it joins.
+                None => {
+                    self.mark_texts(vec![child]);
+                    self.mark_view_painted(child);
+                }
+            }
         }
         self.groups_changed(child, parent);
         let child_node = &self.nodes[child as usize];
@@ -9664,14 +9717,14 @@ impl<M: TextEngine> Core<M> {
                     if let Some(c) = class {
                         config.placeholder_color = config.placeholder_color.or(c.placeholder_color);
                     }
-                    config.selection_color =
-                        config.selection_color.or(self.inherited_text_props(key).2);
+                    let inherited = self.inherited_text(key);
+                    config.selection_color = config.selection_color.or(inherited.wrap.2);
                     config.caret_color = config
                         .caret_color
                         .or(node.text_style.caret_color)
                         .or(class.and_then(|c| c.caret_color));
                     config.style = scaled(
-                        self.inherited_text_style(key).inherit(&node.text_style),
+                        inherited.style.inherit(&node.text_style),
                         node.paragraph.font_multiplier(self.font_scale),
                     );
                     config.align = directed_align(
@@ -9850,15 +9903,8 @@ impl<M: TextEngine> Core<M> {
     /// CSS's `white-space` and `user-select: auto` do, and `selection:bg-*`
     /// reaches the texts inside (Tailwind's `& *::selection`), as a view's
     /// own color does (Rust's `Element::selection_color`, over its
-    /// classes'). One walk up.
-    fn inherited_text_props(&self, key: Key) -> (Option<bool>, Option<bool>, Option<Color>) {
-        let (no_wrap, selectable, highlight, _) = self.inherited_text_wrap(key);
-        (no_wrap, selectable, highlight)
-    }
-
-    /// [`Core::inherited_text_props`] and whether its lines wrap
-    /// `text-pretty`, which inherits with `white-space` (the same classes
-    /// set both).
+    /// classes'); and whether its lines wrap `text-pretty`, which inherits
+    /// with `white-space` (the same classes set both). One walk up.
     fn inherited_text_wrap(&self, key: Key) -> (Option<bool>, Option<bool>, Option<Color>, bool) {
         let (mut no_wrap, mut selectable, mut highlight) = (None, None, None);
         let mut pretty = None;
@@ -9911,6 +9957,25 @@ impl<M: TextEngine> Core<M> {
             k = self.nodes[k as usize].parent;
         }
         None
+    }
+
+    /// What the texts and inputs at and below `key` take from the views
+    /// above it.
+    fn inherited_text(&self, key: Key) -> InheritedText {
+        InheritedText {
+            style: self.inherited_text_style(key),
+            wrap: self.inherited_text_wrap(key),
+            align: self.inherited_text_align(key),
+            indent: self.inherited_text_indent(key),
+        }
+    }
+
+    /// What the texts, inputs and drawings at and below `key` take from the
+    /// views above it: [`Core::inherited_text`], and the paint properties
+    /// [`Core::resolved_paint`] folds its own over (its `currentColor` is
+    /// the inherited text style's color).
+    fn inherited_context(&self, key: Key) -> (InheritedText, PaintStyle) {
+        (self.inherited_text(key), self.inherited_paint(key))
     }
 
     /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
@@ -9975,8 +10040,12 @@ impl<M: TextEngine> Core<M> {
         let class = node.class_props.as_deref();
         let explicit_ellipsize = class.and_then(|c| c.ellipsize);
         let ellipsize = explicit_ellipsize.unwrap_or_default();
-        let inherited = self.inherited_text_style(key);
-        let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        let InheritedText {
+            style: inherited,
+            wrap: (no_wrap, selectable, highlight, pretty),
+            align: inherited_align,
+            indent,
+        } = self.inherited_text(key);
         // As in CSS, a nowrap line that clips and sets an ellipsis is cut
         // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
         let clamps_nowrap = no_wrap == Some(true)
@@ -9991,7 +10060,7 @@ impl<M: TextEngine> Core<M> {
             .text_style
             .text_align
             .map(|align| (align, node.text_style.text_align_physical))
-            .or_else(|| self.inherited_text_align(key))
+            .or(inherited_align)
             .unwrap_or_default();
         let base = inherited.inherit(&node.text_style);
         let mut text = AttributedText {
@@ -10015,10 +10084,8 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
-        let options = crate::TextOptions::default().indent(
-            self.inherited_text_indent(key)
-                .map(|indent| indent * multiplier),
-        );
+        let options =
+            crate::TextOptions::default().indent(indent.map(|indent| indent * multiplier));
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {

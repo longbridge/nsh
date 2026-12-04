@@ -14212,7 +14212,8 @@ fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
 fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
     // A canvas filling with its view's `fill` and an svg drawn in
     // `currentColor`, moved from one view to another: drawn again with the
-    // fill and the color the new view passes on.
+    // fill and the color the new view passes on, and not again under a view
+    // that passes on the same ones (a drawing reads no font).
     use crate::{
         SvgPaint,
         canvas::{CanvasOp, Drawing, Paint, ViewPaint},
@@ -14224,7 +14225,11 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
         before: None,
     };
     let mut ops = Vec::new();
-    for (id, color) in [(2, "#ff0000"), (3, "#0000ff")] {
+    for (id, color, size) in [
+        (2, "#ff0000", 14.0),
+        (3, "#0000ff", 14.0),
+        (6, "#0000ff", 30.0),
+    ] {
         ops.extend([
             Op::Create { id, tag: Tag::View },
             style_op(
@@ -14232,6 +14237,7 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
                 &[
                     ("color", StyleValue::Str(color)),
                     ("fill", StyleValue::Str(color)),
+                    ("fontSize", StyleValue::Number(size)),
                 ],
             ),
             insert(ROOT_ID, id),
@@ -14289,6 +14295,10 @@ fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
     let batch = c.commit().unwrap();
     assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(blue))));
     assert_eq!(current(&batch), Some(blue));
+    apply(&mut c, vec![insert(6, 4), insert(6, 5)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), None);
+    assert_eq!(current(&batch), None);
 }
 
 #[test]
