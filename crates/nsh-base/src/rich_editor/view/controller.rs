@@ -234,6 +234,20 @@ impl Sink {
     }
 }
 
+/// Whether a caret move the platform reports (`selection`, UTF-16 in the
+/// sink's text) is the app's to follow.
+///
+/// Not while an input method composes there (its caret is the composition's),
+/// not for a range (that is a selection, not a caret), and not while a
+/// deletion the platform announced (`sink_key`) is still to come: UIKit moves
+/// its own caret past the character it is about to report deleting, so
+/// following it would leave the editor's caret at the end of the delete
+/// before the delete runs — and the delete then takes the character before
+/// that too. One keypress, two characters gone.
+fn follows_sink_caret(composing: bool, start: u32, end: u32, deleting: bool) -> bool {
+    !composing && start == end && !deleting
+}
+
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
 /// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
 /// up to words) only over text it sees before the input's caret; in an
@@ -1168,7 +1182,12 @@ impl Rv {
         let forward = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
-            if sink.composing || selection.start != selection.end {
+            if !follows_sink_caret(
+                sink.composing,
+                selection.start,
+                selection.end,
+                sink.deletion.is_some(),
+            ) {
                 return;
             }
             // Where the editor's caret already stands for (typing at it), or
@@ -4016,6 +4035,20 @@ mod tests {
         assert_eq!(typed_pieces("中文", false), ["中", "文"]);
         assert_eq!(typed_pieces("中文", true), ["中文"]);
         assert!(typed_pieces("", false).is_empty());
+    }
+
+    #[test]
+    fn a_deletion_the_platform_announced_is_not_a_caret_move_to_follow() {
+        // Typing: its caret moved, follow it.
+        assert!(follows_sink_caret(false, 4, 4, false));
+        // A range is a selection, not a caret.
+        assert!(!follows_sink_caret(false, 3, 5, false));
+        // An input method composes there: its caret is the composition's.
+        assert!(!follows_sink_caret(true, 4, 4, false));
+        // Backspace: UIKit already stands past the character it is about to
+        // report deleting. Following it would put the editor's caret one
+        // character too far, and the delete then takes that one as well.
+        assert!(!follows_sink_caret(false, 4, 4, true));
     }
 
     #[test]
