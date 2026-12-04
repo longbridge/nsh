@@ -35193,6 +35193,55 @@ mod rust_menus {
         assert!(first.commit().as_ref().and_then(labels_in).is_none());
     }
 
+    /// The menu labels are the core's own translation of the platform's
+    /// standard menus, not the app setting its application menu: an app
+    /// without `application` gets them, in its language, and no denial.
+    #[test]
+    fn menu_labels_reach_an_app_without_the_application_capability() {
+        use crate::platform::{Languages, Locale};
+        let mut c = core();
+        c.set_access(std::sync::Arc::new(crate::access::Access {
+            declared: crate::access::Capabilities::from_json(&serde_json::json!({
+                "network": { "hosts": ["*"] },
+            }))
+            .unwrap(),
+            granted: None,
+        }));
+        let mut env = crate::element::Environment {
+            os: Os::MacOs,
+            locale: Locale::parse("ja-JP").unwrap(),
+            ..Default::default()
+        };
+        env.locale_settings.languages = Languages::one(env.locale);
+        c.set_environment(env);
+        let batch = c.commit().unwrap();
+        let labels = batch.items.iter().filter_map(desktop).find_map(|command| {
+            if let DesktopCommand::SetMenuLabels(labels) = command {
+                Some((**labels).clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(labels.unwrap().label(MenuRole::Copy), "コピー");
+        assert!(c.denied.is_empty(), "{:?}", c.denied);
+        // The application menu itself is still what `application` grants.
+        let _ = c.apply_op(Op::Command {
+            id: ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetMenu(None))),
+        });
+        let batch = c.commit();
+        assert!(
+            batch
+                .iter()
+                .flat_map(|b| &b.items)
+                .filter_map(desktop)
+                .next()
+                .is_none(),
+            "{batch:?}"
+        );
+        assert_eq!(c.denied.len(), 1, "{:?}", c.denied);
+    }
+
     #[test]
     fn mobile_platforms_hear_the_language_the_app_shows() {
         use crate::platform::{Languages, Locale};
