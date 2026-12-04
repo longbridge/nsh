@@ -1131,10 +1131,13 @@ fn changed<H: Host>(h: H, id: u32, next: &H::Value) -> bool {
         Equals::Never => true,
         Equals::Truthiness => h.truthy(&n.value) != h.truthy(next),
         Equals::Custom(e) => {
+            let generation = n.generation;
             let (e, prev) = (h.dup_equals(e), h.dup(&n.value));
             let changed = h.custom_changed(&e, prev, next);
             h.free_equals(e);
-            changed
+            // The comparison may dispose the node and reuse its slot.
+            let graph = g(h);
+            changed && graph.live(id, generation, u32::MAX) && !graph.disposed(id)
         }
     }
 }
@@ -1154,7 +1157,7 @@ pub(crate) fn finish_write<H: Host>(h: H, id: u32, release: impl FnOnce()) {
     let n = &g(h).nodes[id as usize];
     let (observed, generation) = (!n.observers.is_empty(), n.generation);
     release();
-    if !observed || g(h).left(id, generation) {
+    if !observed || !g(h).live(id, generation, u32::MAX) {
         return;
     }
     notify_observers(h, id);

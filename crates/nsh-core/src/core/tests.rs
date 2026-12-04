@@ -13152,6 +13152,46 @@ fn a_frame_answer_keeps_its_own_tick_until_polled() {
 }
 
 #[test]
+fn a_panicking_frame_waker_does_not_leave_the_tick_pending() {
+    use std::{
+        future::Future,
+        panic::{AssertUnwindSafe, catch_unwind},
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    struct PanicOnWake;
+    impl Wake for PanicOnWake {
+        fn wake(self: Arc<Self>) {
+            panic!("frame wake")
+        }
+    }
+
+    let mut c = core();
+    let request = |c: &Core<FakeEngine>| {
+        let _entered = c.components.runtime.enter();
+        crate::element::next_frame()
+    };
+    let mut answer = request(&c);
+    c.run_component_tasks();
+    let waker = Waker::from(Arc::new(PanicOnWake));
+    let mut cx = Context::from_waker(&waker);
+    assert_eq!(Pin::new(&mut answer).poll(&mut cx), Poll::Pending);
+
+    let at = crate::time::now();
+    assert!(catch_unwind(AssertUnwindSafe(|| c.run_frame(at))).is_err());
+    assert!(!c.wants_frame());
+    let mut next = request(&c);
+    c.run_component_tasks();
+    assert!(c.wants_frame());
+    let later = at + crate::time::FRAME;
+    c.run_frame(later);
+    assert_eq!(Pin::new(&mut answer).poll(&mut cx), Poll::Ready(at));
+    assert_eq!(Pin::new(&mut next).poll(&mut cx), Poll::Ready(later));
+}
+
+#[test]
 fn a_blur_waits_for_the_frame_before_the_focus_leaves() {
     use crate::tailwind::state::FOCUSED;
     // Regression (#1188): a move reported as a blur then a focus in two

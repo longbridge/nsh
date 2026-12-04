@@ -658,12 +658,17 @@ impl Executor {
     }
 
     pub(crate) fn deliver_frame(&self, frames: &mut VecDeque<AnswerSlot<Instant>>, at: Instant) {
-        for slot in frames.iter() {
-            slot.borrow_mut().deliver(at);
+        let delivered = std::mem::take(frames);
+        let mut spare = self.last_frame.take();
+        spare.clear();
+        *frames = spare;
+        for slot in &delivered {
+            let waker = slot.borrow_mut().set_value(at);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         }
-        let mut last = self.last_frame.borrow_mut();
-        last.clear();
-        std::mem::swap(&mut *last, frames);
+        self.last_frame.replace(delivered);
     }
 
     /// The derived nodes and their handles.
@@ -924,10 +929,14 @@ impl<T> Default for Output<T> {
 }
 
 impl<T> Output<T> {
+    fn set_value(&mut self, value: T) -> Option<Waker> {
+        self.value = Some(value);
+        self.waker.take()
+    }
+
     /// Delivers `value`, waking the future waiting for it.
     pub(crate) fn deliver(&mut self, value: T) {
-        self.value = Some(value);
-        if let Some(waker) = self.waker.take() {
+        if let Some(waker) = self.set_value(value) {
             waker.wake();
         }
     }

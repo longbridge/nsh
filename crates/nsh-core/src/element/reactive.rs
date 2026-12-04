@@ -425,17 +425,19 @@ impl Node {
     }
 }
 
-fn write_signal<T: 'static>(handle: Handle, value: T) {
+fn write_signal<T: 'static>(handle: Handle, value: T) -> bool {
     let id = handle.id;
     if let Some(equal) = graph().custom_equals(id).copied() {
         let old = graph().value(id).clone();
-        if old.as_deref().is_some_and(|old| equal(old, &value)) {
-            return;
+        let unchanged = old.as_deref().is_some_and(|old| equal(old, &value));
+        drop(old);
+        // Equality and dropping the old value may have disposed the owner.
+        if !handle.live() {
+            return false;
         }
-    }
-    // Equality can dispose the owner and let another node take its slot.
-    if !handle.live() {
-        return;
+        if unchanged {
+            return true;
+        }
     }
     let current = graph().value_mut(id);
     if let Some(slot) = current
@@ -449,6 +451,7 @@ fn write_signal<T: 'static>(handle: Handle, value: T) {
         let old = current.replace(Rc::new(value));
         r::finish_write(Rust, id, || drop(old));
     }
+    true
 }
 
 fn read_value<T: 'static, R>(id: u32, tracked: bool, f: impl FnOnce(&T) -> R) -> R {
@@ -769,8 +772,7 @@ impl<T: 'static> Signal<T> {
         if !self.handle.live() {
             return false;
         }
-        write_signal(self.handle, value);
-        true
+        write_signal(self.handle, value)
     }
 
     /// Changes the value in place and writes it: every update notifies.
