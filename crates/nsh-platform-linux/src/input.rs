@@ -293,6 +293,11 @@ pub(crate) fn popup_event(
     }
     *surface.input.window_root.borrow_mut() = window.cloned();
     let propagation = handle(surface, event);
+    if gives_input(event.event_type())
+        && let Some(clock) = event.surface().map(|s| s.frame_clock())
+    {
+        surface.input_given(&clock);
+    }
     use gdk::EventType as T;
     let ty = event.event_type();
     if !matches!(
@@ -314,6 +319,24 @@ pub(crate) fn popup_event(
         focus_native(&native);
     }
     glib::Propagation::Stop
+}
+
+/// Whether an event of `ty` is the user's input, whose answer the frame
+/// after it waits for ([`Surface::input_given`]).
+fn gives_input(ty: gdk::EventType) -> bool {
+    use gdk::EventType as T;
+    matches!(
+        ty,
+        T::MotionNotify
+            | T::ButtonPress
+            | T::ButtonRelease
+            | T::KeyPress
+            | T::KeyRelease
+            | T::Scroll
+            | T::TouchBegin
+            | T::TouchUpdate
+            | T::TouchEnd
+    )
 }
 
 /// The pointer left a window (or a popup of one of its overlays): nothing
