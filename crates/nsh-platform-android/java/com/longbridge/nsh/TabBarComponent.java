@@ -83,7 +83,7 @@ final class TabBarComponent implements NshComponent {
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
-    /** The theme's {@code background}, opaque (null: none, the system's surface color): the bar's. */
+    /** The theme's {@code background} (null: none, the system's surface color): the bar's. */
     private Integer background;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
@@ -221,13 +221,8 @@ final class TabBarComponent implements NshComponent {
         paint();
     }
 
-    /**
-     * The theme's {@code background} (null: none, the system's surface color), at full opacity: the bar is opaque, as
-     * Material's is, and with the navigation bar's scrim turned off ({@link Bar#holdContrast}) a see-through bar
-     * would leave the navigation bar's buttons over whatever lies behind the window.
-     */
+    /** The theme's {@code background} (null: none, the system's surface color). */
     private void setBackground(Integer color) {
-        if (color != null) color |= 0xff000000;
         if (java.util.Objects.equals(color, background)) return;
         background = color;
         paint();
@@ -320,11 +315,24 @@ final class TabBarComponent implements NshComponent {
     /** The colors of the appearance shown (the app's, else the system's). */
     private void paint() {
         boolean dark = night.getAsBoolean();
-        // The core sends the theme's color for the appearance shown, again when it changes.
-        bar.setBackgroundColor(background != null
-                ? background
-                : color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50));
+        int surface = color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
+        // The core sends the theme's color for the appearance shown, again when it changes. The bar stays opaque, as
+        // Material's is: with the navigation bar's scrim turned off ({@link Bar#holdContrast}) a see-through bar would
+        // leave the navigation bar's buttons over whatever lies behind the window. A translucent theme color is
+        // blended over the system's surface color (a transparent one leaves that color).
+        bar.setBackgroundColor(background != null ? over(background, surface) : surface);
         for (Item item : items) item.paint(dark);
+    }
+
+    /** {@code top} drawn over the opaque {@code bottom} (source over): an opaque color. */
+    private static int over(int top, int bottom) {
+        int a = top >>> 24;
+        int out = 0xff000000;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int t = (top >>> shift) & 0xff, b = (bottom >>> shift) & 0xff;
+            out |= ((t * a + b * (255 - a) + 127) / 255) << shift;
+        }
+        return out;
     }
 
     /**
