@@ -1171,15 +1171,30 @@ mod tests {
         let table = typed_table();
         let none = Modifiers::default();
         let focus = KeyFocus::default();
-        assert_eq!(table.find_typed(7, "A", none, focus, false, false), KeyMatch::Fire(2));
-        assert_eq!(table.find_typed(9, "é", none, focus, false, false), KeyMatch::Fire(1));
-        assert_eq!(table.find_typed(9, "ж", none, focus, true, false), KeyMatch::Held);
-        assert_eq!(table.find_typed(7, "ж", none, focus, true, false), KeyMatch::Fire(2));
+        assert_eq!(
+            table.find_typed(7, "A", none, focus, false, false),
+            KeyMatch::Fire(2)
+        );
+        assert_eq!(
+            table.find_typed(9, "é", none, focus, false, false),
+            KeyMatch::Fire(1)
+        );
+        assert_eq!(
+            table.find_typed(9, "ж", none, focus, true, false),
+            KeyMatch::Held
+        );
+        assert_eq!(
+            table.find_typed(7, "ж", none, focus, true, false),
+            KeyMatch::Fire(2)
+        );
         let editing = KeyFocus {
             editing: true,
             ..KeyFocus::default()
         };
-        assert_eq!(table.find_typed(7, "a", none, editing, false, false), KeyMatch::None);
+        assert_eq!(
+            table.find_typed(7, "a", none, editing, false, false),
+            KeyMatch::None
+        );
         assert_eq!(
             Keymap::new(vec![]).find_typed(7, "a", none, focus, false, false),
             KeyMatch::None
