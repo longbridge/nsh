@@ -187,23 +187,7 @@ jobs:
       # into the runner's tool cache, which later releases reuse.
       - name: Install the Android SDK (self-hosted)
         if: inputs.shared && runner.environment == 'self-hosted' && runner.os == 'Linux'
-        env:
-          # Android's command-line tools 19.0.
-          CMDLINE_TOOLS: commandlinetools-linux-13114758_latest.zip
-        run: |
-          sdk="$RUNNER_TOOL_CACHE/android-sdk"
-          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
-          if [[ ! -x "$sdkmanager" ]]; then
-            curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
-            rm -rf "$RUNNER_TEMP/cmdline-tools" "$sdk/cmdline-tools/latest"
-            unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP"
-            mkdir -p "$sdk/cmdline-tools"
-            mv "$RUNNER_TEMP/cmdline-tools" "$sdk/cmdline-tools/latest"
-          fi
-          yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || true
-          "$sdkmanager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724" > /dev/null
-          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+        uses: ./.github/actions/android-sdk
 
       - name: Install the Android platform
         if: ${{ inputs.shared }}
