@@ -2667,6 +2667,65 @@ function presenting(f) {
   }
 }
 
+test("the test agent's animating answer adds the motion nsh.js drives to the engine's", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { views: new Map(), shaderViews: new Set(), root: { getAnimations: () => [] } });
+  // A dev build's engine, which answers tests; `native` is its graph's `finishing()` (a sheet sliding in).
+  let native = false;
+  player.wasm.nsh_test_answer = () => 0;
+  player.wasm.nsh_test_answer_ptr = () => 0;
+  player.withStrings = (_strings, f) => f(0, 0);
+  player.str = () => JSON.stringify({ done: native });
+  const animating = () => player.testStep({ query: { query: "animating" } }).value;
+  assert.equal(animating(), false);
+  native = true;
+  assert.equal(animating(), true, "a sheet sliding in, until it lands");
+  native = false;
+  assert.equal(animating(), false, "landed");
+  const scroll = { _smooth: {} };
+  player.views.set(4, scroll);
+  assert.equal(animating(), true, "a scroll nsh.js animates");
+  scroll._smooth = null;
+  assert.equal(animating(), false);
+  const shader = { isConnected: true, _shader: { running: {} } };
+  player.shaderViews.add(shader);
+  assert.equal(animating(), true, "a shader transition");
+  shader._shader.running = null;
+  assert.equal(animating(), false);
+  // An endless CSS animation never holds it (an app's own frame loop: scroll.test.mjs).
+  const loop = { playState: "running", effect: { getComputedTiming: () => ({ endTime: Infinity }) } };
+  player.root.getAnimations = () => [loop];
+  assert.equal(animating(), false, "endless");
+});
+
+test("a dialog counts as moving from its presentation until it comes in", () => {
+  presenting(({ player, dialog, frame, timers }) => {
+    Object.assign(player, { views: new Map([[6, dialog]]), shaderViews: new Set() });
+    player.root.getAnimations = () => [];
+    // The test agent's answer, from a dev build's engine with no native animation running.
+    Object.assign(player.wasm, { nsh_test_answer: () => 0, nsh_test_answer_ptr: () => 0 });
+    // Its answer only: the dialog's events still go through the fake engine's memory.
+    const animating = () => {
+      const { withStrings, str } = player;
+      Object.assign(player, { withStrings: (_strings, f) => f(0, 0), str: () => '{"done":false}' });
+      try {
+        return player.testStep({ query: { query: "animating" } }).value;
+      } finally {
+        Object.assign(player, { withStrings, str });
+      }
+    };
+    player.present(dialog);
+    assert.equal(animating(), true, "about to come in");
+    frame();
+    frame();
+    assert.equal(animating(), false, "come in: its own transition is the browser's");
+    player.present(dialog);
+    player.dismiss(dialog);
+    timers();
+    assert.equal(animating(), false, "dismissed before it came in");
+  });
+});
+
 test("a dialog dismissed before it came in reports it shown, then dismissed", () => {
   presenting(({ player, dialog, frame, timers, names }) => {
     player.present(dialog);

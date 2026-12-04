@@ -170,6 +170,11 @@ const BAR_HOLD = 700;
  * starts over every time a command retargets it, which a list does as it
  * measures the rows the scroll passes. */
 const SCROLL_MS = 300;
+/** The browser's momentum or a snap moves (the test agent's `animating`)
+ * while its scroll events come at most this far apart, for this long at
+ * most: browsers without `scrollend` never end it. */
+const MOMENTUM_QUIET_MS = 250;
+const MOMENTUM_MOST_MS = 5000;
 
 /* Keyframe animations (animate-spin, -ping, -pulse, -bounce) run with
    animation-composition: add: their transforms follow the view's own (as the
@@ -1795,8 +1800,9 @@ class Player {
     const answer = JSON.parse(this.str(this.wasm.nsh_test_answer_ptr(), len));
     if (step.query?.query === "animating" && "done" in answer) {
       // The native graph's, or the page's own (a screen sliding in, a
-      // dialog fading): a finite animation still running.
-      return { outcome: "done", value: answer.done === true || this.pageAnimating() };
+      // dialog fading, a scroll animated here): a finite animation still
+      // running.
+      return { outcome: "done", value: answer.done === true || this.pageMoving() };
     }
     if ("done" in answer) return { outcome: "done", value: answer.done ?? null };
     if ("failed" in answer) return { outcome: "failed", message: answer.failed };
@@ -1805,6 +1811,26 @@ class Player {
     } catch (e) {
       return { outcome: "failed", message: String(e?.message ?? e) };
     }
+  }
+
+  /** Whether the page moves something of the app's itself now, with an
+   * end: an animated scroll (`_smooth`), a glide's frames (`_glide`), a
+   * pan's momentum (`_panGlide`), the browser's momentum or a snap
+   * (`_momentum`, while its scroll events come), a zoom or a pull
+   * (`_zoomAnimation`, `_pullAnimation`), a field's smooth scroll, a
+   * dialog's frames before it comes in (`_entering`), a shader transition,
+   * or a finite CSS or Web Animations animation (`pageAnimating`). Never
+   * what a person holds (a wheel, a key, a drag) nor the app's own frame
+   * loops. */
+  pageMoving() {
+    const now = performance.now();
+    for (const el of this.views.values()) {
+      if (el._smooth || el._glide?.frame || el._panGlide || el._zoomAnimation || el._pullAnimation || el._entering) return true;
+      if (el._momentum && now - el._scrolledAt < MOMENTUM_QUIET_MS && now - el._momentumAt < MOMENTUM_MOST_MS) return true;
+      if (el._field && now < (el._field._smoothUntil ?? 0)) return true;
+    }
+    for (const el of this.shaderViews) if (el._shader?.running && el.isConnected) return true;
+    return this.root ? this.pageAnimating() : false;
   }
 
   /** Whether a finite CSS or Web Animations animation of the app runs. */
@@ -5556,12 +5582,14 @@ class Player {
   }
 
   scrolled(el) {
+    el._scrolledAt = performance.now();
     if (el._commandEnd) this.waitCommandEnd(el);
     if (this.desktopUI) this.showBar(el);
     // Still moving after the finger left (touch scrolling is the
     // browser's): a glide.
     if (el._released && !el._momentum && performance.now() - el._released < 150) {
       el._momentum = true;
+      el._momentumAt = el._scrolledAt;
       this.scrollEvent(el, "onMomentumStart");
     }
     // Pulled to refresh, the offset is negative, as on the native backends.
@@ -5676,11 +5704,14 @@ class Player {
 
   /** Animates the zoom to `scale` with content point (cx, cy) moving to (fx, fy). */
   animateZoom(el, scale, cx, cy, fx, fy, done) {
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const z0 = el._zoom;
     const [x0, y0] = this.contentPoint(el, fx, fy);
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._zoomAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       const k = 1 - Math.pow(1 - t, 3);
       this.zoomContent(el, z0 + (scale - z0) * k, x0 + (cx - x0) * k, y0 + (cy - y0) * k, fx, fy);
@@ -5688,6 +5719,12 @@ class Player {
       else done?.();
     };
     el._zoomAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s zoom animation (`animateZoom`) where it is. */
+  stopZoom(el) {
+    cancelAnimationFrame(el._zoomAnimation);
+    el._zoomAnimation = 0;
   }
 
   /** A zoom ended: back within the limits, and canvases drawn again at the new resolution. */
@@ -5733,7 +5770,7 @@ class Player {
     const dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
     const factor = Math.abs(dy) >= 50 ? Math.pow(1.25, -Math.sign(dy)) : Math.exp(-dy * 0.01);
     const [cx, cy] = this.contentPoint(el, fx, fy);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     this.zoomContent(el, this.limitZoom(el, el._zoom * factor, false), cx, cy, fx, fy);
     clearTimeout(el._wheelZoomTimer);
     el._wheelZoomTimer = setTimeout(() => this.zoomEnded(el, fx, fy), 200);
@@ -5878,7 +5915,7 @@ class Player {
         start.pulling = true;
         el._pulling = true;
         if (!el._refreshing) el._refreshDismissing = false;
-        cancelAnimationFrame(el._pullAnimation);
+        this.stopPull(el);
       }
       this.dragPull(el, v);
     }, { passive: false });
@@ -5928,16 +5965,25 @@ class Player {
   }
 
   animatePull(el, target) {
-    cancelAnimationFrame(el._pullAnimation);
+    this.stopPull(el);
     const from = el._pull ?? 0;
     if (from === target) return;
     const t0 = performance.now();
     const step = (now) => {
+      // Running while a frame is asked for: not after the last, nor after
+      // one that throws.
+      el._pullAnimation = 0;
       const t = Math.min(1, (now - t0) / 250);
       this.setPull(el, from + (target - from) * (1 - Math.pow(1 - t, 3)));
       if (t < 1) el._pullAnimation = requestAnimationFrame(step);
     };
     el._pullAnimation = requestAnimationFrame(step);
+  }
+
+  /** Stops `el`'s pull animation (`animatePull`) where it is. */
+  stopPull(el) {
+    cancelAnimationFrame(el._pullAnimation);
+    el._pullAnimation = 0;
   }
 
   /** The spinner above the content: its spokes appear as it is pulled, turn while refreshing, and keep turning while fading out on dismiss. */
@@ -8080,7 +8126,15 @@ class Player {
         if (!el) break;
         // A textarea's text (a built-in bar's drags).
         if (el._field) {
-          el._field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          const field = el._field;
+          field.scrollTo({ top: args[1], behavior: args[2] ? "smooth" : "instant" });
+          // Moving until its `scrollend`, or its time without one (a
+          // browser without the event): a later scroll takes the time on.
+          field._smoothUntil = args[2] ? performance.now() + SCROLL_MS + 200 : 0;
+          if (args[2] && !field._smoothEnds) {
+            field._smoothEnds = true;
+            field.addEventListener("scrollend", () => { field._smoothUntil = 0; });
+          }
           break;
         }
         this.scrollCommand(el, args[0], args[1], args[2]);
@@ -10991,6 +11045,7 @@ class Player {
     const h = !!el._horizontal;
     if (target == null || Math.abs(target - (h ? el.scrollLeft : el.scrollTop)) < 1) return false;
     el._momentum = true;
+    el._momentumAt = el._scrolledAt = performance.now();
     this.scrollEvent(el, "onMomentumStart");
     el.scrollTo({ [h ? "left" : "top"]: target, behavior: "smooth" });
     return true;
@@ -11591,7 +11646,7 @@ class Player {
         p.at = [p.scroll.scrollLeft, p.scroll.scrollTop];
         p.dragged = [0, 0];
         p.handoff = [null, null];
-        cancelAnimationFrame(p.scroll._zoomAnimation);
+        this.stopZoom(p.scroll);
         this.drive(p.scroll, 1);
         this.scrollEvent(p.scroll, "onScrollDragStart");
       }
@@ -11855,10 +11910,11 @@ class Player {
       s.scrollLeft += w * dt;
       v *= Math.pow(0.995, dt);
       w *= Math.pow(0.995, dt);
-      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) requestAnimationFrame(step);
+      s._panGlide = 0;
+      if (Math.abs(v) > 0.02 || Math.abs(w) > 0.02) s._panGlide = requestAnimationFrame(step);
       else end();
     };
-    requestAnimationFrame(step);
+    s._panGlide = requestAnimationFrame(step);
   }
 
   startTwoFinger() {
@@ -11895,7 +11951,7 @@ class Player {
   /** Two fingers on a zoomable scroll view: the content point between them stays between them as they spread and move. */
   startPinchZoom(el, a, b) {
     for (const p of [a, b]) this.pressOut(p, false);
-    cancelAnimationFrame(el._zoomAnimation);
+    this.stopZoom(el);
     const [left, top] = this.corner(el, a.layer);
     const fx = (a.x + b.x) / 2 - left;
     const fy = (a.y + b.y) / 2 - top;
