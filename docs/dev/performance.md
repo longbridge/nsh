@@ -507,7 +507,7 @@ Out-of-line rare attributes (`core/element/builder.rs`, 2026-11-18, macOS arm64,
 and `size_of` on the same machine, `main` against the change): `Attrs` keeps its common
 fields inline and boxes eighteen rare ones (`src`, `drawing`, `element_ref`, `animated`, `bound`, `inset_*`,
 `projected_*`, `render`, `window`, the accessibility set) behind `Option<Box<RareAttrs>>`, allocated on first
-non-default write; `Expanded` boxes its `VirtualList`-only `ListConfig` the same way. `Attrs::PartialEq`,
+non-default write; `Expanded` boxes its `List`-only `ListConfig` the same way. `Attrs::PartialEq`,
 `Attrs::changes`, `slots::split` / `merged` and attribute application take a `rare.is_none()` fast path, and
 `None` equals an all-default box, so cleared rare fields do not keep a node unequal.
 

@@ -225,7 +225,7 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `each`'s row gets its item and its index as signals: a moved row keeps its nodes and updates its index binding.
 - `.when(bool, ..)` and `.children(Option)` stay, with a plain `bool` / `Option`, for choices made once when the view
   is built. A choice that changes is a `when` (structure) or a `.style_when` (style).
-- Lists: `virtual_list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
+- Lists: `list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
   row, its `index: ReadSignal<usize>` changes and only the bindings that read it run. This is how JS's list cells work
   (`list::bind` writes the cell's item and index signals). Today every live cell renders again whenever the owner does.
 

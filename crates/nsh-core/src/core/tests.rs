@@ -20347,7 +20347,7 @@ mod components {
             )
             .child(catch_error(
                 move || {
-                    virtual_list(
+                    list(
                         move || rows.with(Vec::len),
                         move |at| {
                             view()
@@ -20428,7 +20428,7 @@ mod components {
                     .flex_row()
                     .flex_1()
                     .child(
-                        virtual_list(6, move |at| {
+                        list(6, move |at| {
                             // 160, 320 and 480 points of text at 8 a char.
                             text("x".repeat(20 * (at.index() % 3 + 1)))
                         })
@@ -20530,7 +20530,7 @@ mod components {
             .flex_1()
             .child(view().h(px(20.0)).on_press(move |_: &()| menu.set(false)))
             .child(
-                virtual_list(500, move |at| {
+                list(500, move |at| {
                     view()
                         .h(px(40.0))
                         .child(text(move || format!("row {}", at.index())))
@@ -20637,7 +20637,7 @@ mod components {
             .child(view().h(px(20.0)).label("up").on_press(move_row(10, 2)))
             .child(view().h(px(20.0)).label("down").on_press(move_row(3, 90)))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         view()
@@ -20738,7 +20738,7 @@ mod components {
                 rows.update(change);
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         view()
@@ -20765,7 +20765,7 @@ mod components {
                 })
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         let tall = move || {
@@ -21028,7 +21028,7 @@ mod components {
                 rows.update(change);
             }))
             .child(
-                virtual_list(
+                list(
                     move || rows.with(Vec::len),
                     move |at| {
                         let cell = ID_CELLS.get();
@@ -21197,7 +21197,7 @@ mod components {
     /// A long list of its own rows, each a stop of Tab.
     #[component]
     fn FocusableRows() -> impl IntoElement {
-        virtual_list(500, move |at| {
+        list(500, move |at| {
             view()
                 .h(px(40.0))
                 .focusable(true)
@@ -21295,7 +21295,7 @@ mod components {
             .child(when(open, move || {
                 provide_context(BranchContext("provided"));
                 let local = signal(1u32);
-                virtual_list(3, move |at| {
+                list(3, move |at| {
                     let label = use_context::<BranchContext>().map_or("missing", |c| c.0);
                     effect(move || {
                         tick.get();
@@ -21348,12 +21348,12 @@ mod components {
     fn ReownedVirtualList() -> impl IntoElement {
         let use_b = signal(false);
         let (owner_a, list_a) = crate::element::create_root(|| {
-            virtual_list(1, |_| text("A").h(px(40.0)))
+            list(1, |_| text("A").h(px(40.0)))
                 .estimated_item_size(px(40.0))
                 .flex_1()
         });
         let (owner_b, list_b) = crate::element::create_root(|| {
-            virtual_list(1, |_| {
+            list(1, |_| {
                 let live = signal(7u32);
                 REOWNED_B_ROW.with(|r| r.set(Some(live)));
                 text("B").h(px(40.0))
@@ -21448,7 +21448,7 @@ mod components {
             provide_context(BranchContext("provided"));
             ScopedItemsHost::element(ScopedItemsProps::initial())
                 .flex_1()
-                .items(virtual_list(1, |at| {
+                .items(list(1, |at| {
                     let label = use_context::<BranchContext>().map_or("missing", |c| c.0);
                     text(format!("{label} {}", at.index())).h(px(40.0))
                 }))
@@ -21476,7 +21476,7 @@ mod components {
                     .on_press(move |_: &()| tall.update(|t| *t = !*t)),
             )
             .child(
-                virtual_list(20, move |at| {
+                list(20, move |at| {
                     view().h(move || {
                         px(if tall.get() && at.is_last() {
                             120.0
@@ -28196,7 +28196,7 @@ mod views {
                     });
                 }))
                 .child(
-                    virtual_list(
+                    list(
                         move || rows.with(Vec::len),
                         move |at| {
                             view()
@@ -28302,7 +28302,7 @@ mod views {
             .child(dynamic(move || {
                 let replaced = replacement.get();
                 let source = if replaced { "second" } else { "first" };
-                let list = virtual_list(
+                let list = list(
                     move || rows.with(Vec::len),
                     move |at| {
                         text(move || rows.with(|r| format!("{source}: {}", r[at.index()].1)))
@@ -28359,7 +28359,7 @@ mod views {
             .child(view().on_press(move || padding.set(100.0)))
             .child(dynamic(move || {
                 let replaced = replacement.get();
-                let list = virtual_list(1, move |_| {
+                let list = list(1, move |_| {
                     text(if replaced { "new" } else { "old" }).h(px(40.0))
                 })
                 .flex_1();
@@ -28459,7 +28459,7 @@ mod views {
                 .flex_1()
                 .on_press(move |_: &()| padded.update(|p| *p = !*p))
                 .child(
-                    virtual_list(3, |at| text(format!("row {}", at.index())).h(px(40.0)))
+                    list(3, |at| text(format!("row {}", at.index())).h(px(40.0)))
                         .content_padding_top(move || if padded.get() { 10.0_f32 } else { 0.0 })
                         .flex_1(),
                 )
@@ -31183,7 +31183,7 @@ mod views {
     #[component]
     fn FilledRows() -> impl IntoElement {
         view().flex_1().child(
-            virtual_list(200, move |at| {
+            list(200, move |at| {
                 let i = at.index();
                 view()
                     .h(px(40.0))
@@ -31284,7 +31284,7 @@ mod views {
 
     fn messages(newest: f32) -> impl IntoElement {
         view().flex_1().child(
-            virtual_list(50, move |at| {
+            list(50, move |at| {
                 let i = at.index();
                 text(format!("m{i}")).h(px(if i == 49 { newest } else { 60.0 }))
             })
@@ -37075,7 +37075,7 @@ mod renders {
         let (items, render) = (props.items, props.render_item);
         view().max_h(px(300.0)).child(
             scroll().flex_shrink(1.0).min_h(px(0.0)).child(
-                virtual_list(
+                list(
                     move || items.with(Vec::len),
                     move |at| {
                         view().child(dynamic(move || -> Option<Rendered> {
@@ -57580,8 +57580,7 @@ mod each_updates {
     /// changes the kind of its `Create`.
     #[component]
     fn ParentList() -> impl IntoElement {
-        virtual_list(|| 3usize, |_| view().h(px(20.0)).child(text("row")))
-            .viewport(ListViewport::Parent)
+        list(|| 3usize, |_| view().h(px(20.0)).child(text("row"))).viewport(ListViewport::Parent)
     }
 
     /// Tips and lists in their parent's viewport, all components' roots
@@ -57689,7 +57688,7 @@ mod each_updates {
             .flex_col()
             .child(Tip::element(TipProps {}))
             .child(
-                virtual_list(
+                list(
                     || 40usize,
                     |_| view().h(px(30.0)).child(Tip::element(TipProps {})),
                 )
@@ -58921,7 +58920,7 @@ fn a_list_bound_after_the_mount_budget_makes_the_rows_that_show_at_once() {
                         .children((0..64).map(|_| view().w(px(10.0)).h(px(26.0)))),
                 )
                 .child(
-                    virtual_list(3_usize, |_| {
+                    list(3_usize, |_| {
                         view().h(px(26.0)).test_id("row").child(
                             view().child(
                                 view().child(view().w(px(40.0)).h(px(20.0)).test_id("label")),
@@ -58978,7 +58977,7 @@ fn a_list_bound_after_the_mount_budget_gives_its_row_a_frame() {
                         .children((0..64).map(|_| view().w(px(10.0)).h(px(26.0)))),
                 )
                 .child(
-                    virtual_list(1_usize, |_| {
+                    list(1_usize, |_| {
                         view()
                             .h(px(26.0))
                             .test_id("row")

@@ -540,7 +540,7 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
         }
     };
     let row_term = term.clone();
-    let rows = virtual_list(count, move |at| {
+    let rows = list(count, move |at| {
         row(row_term.clone(), props, font, cell_width, at)
     })
     .alignment(ListAlignment::Bottom)

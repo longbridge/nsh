@@ -1397,7 +1397,7 @@ impl Cx {
                 // render writes no state.
                 let asked = std::cell::Cell::new(false);
                 let shown = shown.clone();
-                let probe = virtual_list(1, move |_| {
+                let probe = list(1, move |_| {
                     if !asked.replace(true) {
                         shown.show(from);
                     }

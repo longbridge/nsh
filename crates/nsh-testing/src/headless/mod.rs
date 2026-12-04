@@ -5469,7 +5469,7 @@ mod tests {
     /// A list of 200 rows of its own, each a button showing its row.
     #[component]
     fn LongList() -> impl IntoElement {
-        virtual_list(200, |at| {
+        list(200, |at| {
             view()
                 .h(px(40.0))
                 .on_press(|| {})
@@ -5513,7 +5513,7 @@ mod tests {
             .flex_1()
             .child(text("Header").h(px(120.0)))
             .child(
-                virtual_list(200, |at| {
+                list(200, |at| {
                     view()
                         .h(px(40.0))
                         .on_press(|| {})
@@ -5555,7 +5555,7 @@ mod tests {
         view()
             .flex_1()
             .child(
-                virtual_list(30, move |at| {
+                list(30, move |at| {
                     view()
                         .h(px(40.0))
                         .on_press(|| {})
@@ -5643,7 +5643,7 @@ mod tests {
         let list = element_ref();
         let loaded = signal(false);
         let grown = signal(0.0f32);
-        let cards = virtual_list(200, move |at| {
+        let cards = nsh_core::element::list(200, move |at| {
             view()
                 .h(move || Length::from(px(card_height(at.index(), loaded.get(), grown.get()))))
                 .child(text(move || format!("Card {}", at.index())))
@@ -5759,7 +5759,7 @@ mod tests {
     #[component]
     fn InsertedRows() -> impl IntoElement {
         let rows = signal((0..100u32).collect::<Vec<_>>());
-        let list = virtual_list(
+        let list = list(
             move || rows.with(Vec::len),
             move |at| {
                 view().h(px(46.0)).child(text(move || {
@@ -7386,7 +7386,7 @@ mod tests {
                         });
                     })
                     .child(
-                        virtual_list(50, |at| {
+                        list(50, |at| {
                             view()
                                 .h(px(40.0))
                                 .items_start()

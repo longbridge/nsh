@@ -145,7 +145,7 @@ part of each message it spans:
 ```
 
 In Rust the same ends are `TextSelectionEvent::anchor` and `focus` (`TextSelectionEndpoint { key, offset }`). A Rust
-`virtual_list`'s rows go by their index (`"3"`) when no TSX list around names the item, as its `.keys(..)` are any
+`list`'s rows go by their index (`"3"`) when no TSX list around names the item, as its `.keys(..)` are any
 hashable value. The web reports no ends
 yet.
 
