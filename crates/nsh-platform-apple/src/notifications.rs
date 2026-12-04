@@ -429,6 +429,8 @@ pub fn command(control: &EngineControl, command: &NotificationCommand) {
                 answer_permission(control, *id, NotificationPermission::Unavailable)
             }
             NotificationCommand::Show { id, .. } => answer_shown(control, *id, false),
+            // The core shows it with its own timer while the app runs.
+            NotificationCommand::Schedule { id, .. } => answer_scheduled(control, *id, false),
             _ => {}
         }
         return;
