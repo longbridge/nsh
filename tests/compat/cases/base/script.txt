@@ -772,6 +772,7 @@ expect Unknown tag: <US tech> up
 expect Aligned: paragraph center, heading right, paragraph center, paragraph none
 expect Centered heading
 expect Right paragraph
+expect Line breaks: one,break,two
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
