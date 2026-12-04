@@ -1006,9 +1006,21 @@ fn scheme_of(uri: &str) -> Option<&str> {
 
 /// Whether an app without capabilities loads media source `uri`: as before
 /// its sources were read as WHATWG's parser reads them, anything without
-/// `://`, and URLs `allows_http` grants.
+/// `://`, Android MediaStore items, and URLs `allows_http` grants.
 fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
-    !uri.contains("://") || is_own_media(uri) || local_file(uri).is_some() || allows_http(uri)
+    !uri.contains("://")
+        || is_own_media(uri)
+        || local_file(uri).is_some()
+        || is_media_store(uri)
+        || allows_http(uri)
+}
+
+/// Whether `uri` is an Android MediaStore item (`content://media/…`). The
+/// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
+/// `MediaPlayer` opens it through the provider (#4075). Other providers'
+/// `content://` URIs stay refused: they can be another app's files.
+fn is_media_store(uri: &str) -> bool {
+    starts_with_ignoring_case(uri, "content://media/")
 }
 
 /// `serialized`, or `written` when the two are the same.
@@ -4750,6 +4762,26 @@ mod tests {
             Access::default().media_url("//bank.example/x.png", None, None),
             Some(std::borrow::Cow::Borrowed("//bank.example/x.png"))
         ));
+    }
+
+    #[test]
+    fn an_app_without_capabilities_plays_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        assert_eq!(
+            Access::default().media_url(item, None, None).as_deref(),
+            Some(item)
+        );
+        assert_eq!(
+            Access::default().media_url("content://com.other.app.files/secret", None, None),
+            None
+        );
+        let caps =
+            Capabilities::from_json(&serde_json::json!({ "network": { "hosts": ["*"] } })).unwrap();
+        let restricted = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert_eq!(restricted.media_url(item, None, None), None);
     }
 
     #[test]
