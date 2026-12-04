@@ -180,7 +180,8 @@ follow at once ([Device and environment](./device-and-environment.md#in-an-embed
 
 `AppView::set_theme_overrides(Some(json))` puts your app's brand over the app's [theme](./tailwind.md#theme-tokens): a theme file
 in the format of `nsh.json`'s `"theme"`, whose tokens win over the app's of the same names in light and dark mode
-while the app's others stay; classes such as `bg-primary` restyle at once, and apps loaded later start with it
+while the app's others stay (those naming an overridden token, as `var(--primary)`,
+follow it); classes such as `bg-primary` restyle at once, and apps loaded later start with it
 (`None` gives the app its own theme back; a file that does not parse is an error and changes nothing).
 
 Native components are registered with `AppView::register_component`; see

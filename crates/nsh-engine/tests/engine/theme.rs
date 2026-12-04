@@ -30,12 +30,30 @@ fn themed(hex: &str) -> Theme {
     .unwrap()
 }
 
+/// Squares of the theme's primary, ring and accent colors, in this order.
+#[component]
+fn Derived() -> impl IntoElement {
+    view()
+        .child(view().size_10().bg(move || theme().primary))
+        .child(view().size_10().bg(move || theme().ring))
+        .child(view().size_10().bg(move || theme().accent))
+}
+
 fn start(app_theme: Option<Theme>, host_theme: Option<Theme>) -> (Engine, Receiver<MountBatch>) {
-    let (tx, rx) = crossbeam_channel::unbounded();
     let mut root = Root::new::<Swatch>(|| ());
     if let Some(theme) = app_theme {
         root = root.tokens(theme.into_tokens());
     }
+    start_root(root, host_theme.map(Theme::into_tokens))
+}
+
+/// Starts `root`, with the embedding app's tokens `host` sent before the
+/// start.
+fn start_root(
+    root: Root,
+    host: Option<nsh_core::element::Tokens>,
+) -> (Engine, Receiver<MountBatch>) {
+    let (tx, rx) = crossbeam_channel::unbounded();
     let config = EngineConfig {
         app: App::Rust(root),
         viewport: Size::new(px(390.0), px(844.0)),
@@ -70,8 +88,8 @@ fn start(app_theme: Option<Theme>, host_theme: Option<Theme>) -> (Engine, Receiv
         || ApproxTextEngine,
         ChannelSink(tx),
         |control| {
-            if let Some(theme) = host_theme {
-                control.set_tokens(Some(theme.into_tokens()));
+            if host.is_some() {
+                control.set_tokens(host);
             }
         },
     )
@@ -199,15 +217,18 @@ fn backgrounds_by_id(rx: &Receiver<MountBatch>) -> BTreeMap<u32, Color> {
 }
 
 /// The SDKs' theme overrides (`nsh_base::theme_overrides`): what the host
-/// sets wins over the app's own theme (`nsh.json`), light and dark, and
-/// what it leaves out stays the app's.
+/// sets wins over the app's own theme (`nsh.json`), light and dark, the
+/// app's colors naming it follow it, and what it leaves out stays the
+/// app's.
 #[test]
 fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest() {
     let dir = std::env::temp_dir().join(format!("nsh-theme-overrides-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("nsh.json"),
-        r##"{ "theme": { "cssVars": { "light": { "primary": "#0000ff", "background": "#ffff00" } } } }"##,
+        r##"{ "theme": { "cssVars": { "light": {
+            "primary": "#0000ff", "background": "#ffff00", "ring": "var(--primary)"
+        } } } }"##,
     )
     .unwrap();
     let entry = dir.join("App.tsx");
@@ -218,6 +239,7 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
            <View>\n\
              <View class=\"h-10 w-10 bg-primary\" />\n\
              <View class=\"h-10 w-10 bg-background\" />\n\
+             <View class=\"h-10 w-10 bg-ring\" />\n\
            </View>\n\
          ));\n",
     )
@@ -275,10 +297,11 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
     )
     .unwrap();
     let colors = |seen: BTreeMap<u32, Color>| seen.into_values().collect::<Vec<_>>();
-    // The host's primary; the app's own background stays.
+    // The host's primary, the app's ring following it; the app's own
+    // background stays.
     assert_eq!(
         colors(backgrounds_by_id(&rx)),
-        vec![Color(0xe11d48ff), Color(0xffff00ff)]
+        vec![Color(0xe11d48ff), Color(0xffff00ff), Color(0xe11d48ff)]
     );
     // Dark: the override's dark value.
     engine.control().set_environment(Environment {
@@ -291,10 +314,67 @@ fn a_hosts_theme_overrides_win_over_the_apps_tokens_they_set_and_keep_the_rest()
         nsh_base::theme_overrides(r##"{ "cssVars": { "theme": { "primary": "#00ff00" } } }"##)
             .unwrap(),
     ));
-    assert_eq!(colors(backgrounds_by_id(&rx)), vec![Color(0x00ff00ff)]);
+    assert_eq!(
+        colors(backgrounds_by_id(&rx)),
+        vec![Color(0x00ff00ff), Color(0x00ff00ff)]
+    );
     engine.control().set_tokens(None);
     assert!(colors(backgrounds_by_id(&rx)).contains(&Color(0x0000ffff)));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The embedding app's overrides are read with the app's theme, as CSS
+/// variables cascade: the app's colors naming one they set follow it in
+/// each appearance, theirs may name the app's, and what of them does not
+/// read is logged and leaves the app's color. Cleared, the app's own again.
+#[test]
+fn the_hosts_theme_overrides_cascade_over_the_apps_theme() {
+    crate::logs::capture();
+    let app = Theme::from_json(
+        r##"{ "cssVars": {
+            "light": { "primary": "#0000ff", "ring": "var(--primary)", "brand": "#00ff00" },
+            "dark": { "primary": "#00ffff" }
+        } }"##,
+    )
+    .unwrap();
+    let app_accent = Color::from(app.accent.dark);
+    let overrides = nsh_base::theme_overrides(
+        r##"{ "cssVars": {
+            "light": { "primary": "#ff0000", "accent": "var(--brand)",
+                       "card": "var(--cascade-test-nothing)" },
+            "dark": { "primary": "#ffff00" }
+        } }"##,
+    )
+    .unwrap();
+    let root = Root::new::<Derived>(|| ()).tokens(app.into_tokens());
+    let (engine, rx) = start_root(root, Some(overrides));
+    let first = backgrounds_by_id(&rx);
+    let ids: Vec<u32> = first.keys().copied().collect();
+    // Primary, the app's ring naming it, the host's accent naming the
+    // app's brand.
+    assert_eq!(
+        first.into_values().collect::<Vec<_>>(),
+        vec![Color(0xff0000ff), Color(0xff0000ff), Color(0x00ff00ff)]
+    );
+    let logged = crate::logs::warnings_containing("cascade-test-nothing");
+    assert!(
+        logged
+            .iter()
+            .any(|l| l.starts_with("theme overrides: `card`") && l.ends_with("ignored")),
+        "{logged:?}"
+    );
+    engine.control().set_environment(Environment {
+        color_scheme: ColorScheme::Dark,
+        ..Environment::default()
+    });
+    let seen = backgrounds_by_id(&rx);
+    assert_eq!(seen.get(&ids[0]), Some(&Color(0xffff00ff)));
+    assert_eq!(seen.get(&ids[1]), Some(&Color(0xffff00ff)));
+    engine.control().set_tokens(None);
+    let seen = backgrounds_by_id(&rx);
+    assert_eq!(seen.get(&ids[0]), Some(&Color(0x00ffffff)));
+    assert_eq!(seen.get(&ids[1]), Some(&Color(0x00ffffff)));
+    assert_eq!(seen.get(&ids[2]), Some(&app_accent));
 }
 
 /// The texts of a batch.

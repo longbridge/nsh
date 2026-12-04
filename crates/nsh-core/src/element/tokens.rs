@@ -11,6 +11,11 @@
 //! `rounded-(--radius)`, `font-(family-name:--font-mono)`;
 //! `tailwind/theme.rs`), TS reads them with `nsh`'s `token()`, and Rust
 //! components with [`super::tokens`].
+//!
+//! Tokens a UI set reads from a theme file keep the file's CSS variables:
+//! laid over each other ([`Tokens::over`]), the variables cascade as CSS
+//! custom properties do, so a token naming another (`var(--primary)`)
+//! follows the value laid over it.
 
 use std::sync::Arc;
 
@@ -26,11 +31,56 @@ pub const FONT_MONO: &str = "font-mono";
 
 /// Design tokens by name: colors with a value per appearance, numbers and
 /// font families. The default has none.
-#[derive(Debug, Clone, PartialEq, Default)]
+///
+/// Equal when their tokens are: the CSS variables they were read from (a
+/// theme file's) are not compared.
+#[derive(Debug, Clone, Default)]
 pub struct Tokens {
     colors: FxHashMap<Box<str>, AdaptiveColor>,
     numbers: FxHashMap<Box<str>, f32>,
     fonts: FxHashMap<Box<str>, Arc<str>>,
+    /// The CSS variables the tokens were read from, which [`Tokens::over`]
+    /// resolves again with the ones laid over them (`None`: no theme
+    /// file's).
+    vars: Option<VarSource>,
+}
+
+impl PartialEq for Tokens {
+    fn eq(&self, other: &Self) -> bool {
+        self.colors == other.colors && self.numbers == other.numbers && self.fonts == other.fonts
+    }
+}
+
+/// A theme file's CSS variables by name, without their `--`, as each
+/// appearance has them: what a UI set reads tokens from
+/// ([`Tokens::with_vars`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TokenVars {
+    /// The values in the light appearance.
+    pub light: FxHashMap<Box<str>, Box<str>>,
+    /// The values in the dark appearance: every light one the file does
+    /// not set for dark included, so it names each variable.
+    pub dark: FxHashMap<Box<str>, Box<str>>,
+}
+
+/// How a UI set reads [`TokenVars`]: the token of each variable it can
+/// read, a variable naming one the variables do not set (`var(--ring)`)
+/// reading `under`'s; and what it cannot read, by variable.
+#[doc(hidden)]
+pub type ResolveVars = fn(&TokenVars, under: &Tokens) -> (Tokens, Vec<(Box<str>, String)>);
+
+/// The CSS variables tokens were read from, and how.
+#[derive(Clone)]
+struct VarSource {
+    vars: Arc<TokenVars>,
+    resolve: ResolveVars,
+}
+
+impl std::fmt::Debug for VarSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.vars.fmt(f)
+    }
 }
 
 /// A token's value.
@@ -89,7 +139,7 @@ impl ThemeTokens {
         })
     }
 
-    /// `app` under the embedding app's tokens.
+    /// `app` under the embedding app's tokens ([`Tokens::over`]).
     fn under_host(&self, app: Tokens) -> Tokens {
         match &self.host {
             Some(host) => host.over(&app),
@@ -106,6 +156,7 @@ impl Tokens {
 
     /// Sets the color named `name`.
     pub fn set_color(&mut self, name: &str, color: AdaptiveColor) {
+        self.set_aside(name);
         self.colors.insert(name.into(), color);
     }
 
@@ -116,6 +167,7 @@ impl Tokens {
 
     /// Sets the number named `name`.
     pub fn set_number(&mut self, name: &str, value: f32) {
+        self.set_aside(name);
         self.numbers.insert(name.into(), value);
     }
 
@@ -126,6 +178,7 @@ impl Tokens {
 
     /// Sets the font family named `name`.
     pub fn set_font(&mut self, name: &str, family: impl Into<Arc<str>>) {
+        self.set_aside(name);
         self.fonts.insert(name.into(), family.into());
     }
 
@@ -161,16 +214,135 @@ impl Tokens {
         self.fonts.iter().map(|(k, f)| (&**k, f))
     }
 
-    /// `self` with the tokens of `base` it does not have.
+    /// `self` with the tokens of `base` it does not have. When either was
+    /// read from a theme file, its CSS variables cascade as CSS custom
+    /// properties do: `self`'s are laid over `base`'s, a token `self` sets
+    /// without one replaces `base`'s variable of its name, and the result
+    /// is read again, so `base`'s tokens naming one `self` sets
+    /// (`ring: var(--primary)`) follow it and `self`'s may name `base`'s.
+    /// A variable that no longer reads keeps the token it had.
     pub fn over(&self, base: &Tokens) -> Tokens {
-        let mut out = base.clone();
+        self.over_listing(base).0
+    }
+
+    /// [`Tokens::over`], with what of `self`'s variables it cannot read
+    /// over `base`'s.
+    pub(crate) fn over_listing(&self, base: &Tokens) -> (Tokens, Vec<String>) {
+        let mut out = Tokens {
+            colors: base.colors.clone(),
+            numbers: base.numbers.clone(),
+            fonts: base.fonts.clone(),
+            vars: None,
+        };
         out.colors
             .extend(self.colors.iter().map(|(k, c)| (k.clone(), *c)));
         out.numbers
             .extend(self.numbers.iter().map(|(k, n)| (k.clone(), *n)));
         out.fonts
             .extend(self.fonts.iter().map(|(k, f)| (k.clone(), f.clone())));
-        out
+        let Some(resolve) = self.vars.as_ref().or(base.vars.as_ref()).map(|s| s.resolve) else {
+            return (out, Vec::new());
+        };
+        let own = |name: &str| {
+            self.vars
+                .as_ref()
+                .is_some_and(|s| s.vars.dark.contains_key(name))
+        };
+        let mut vars = TokenVars::default();
+        if let Some(source) = &base.vars {
+            // A token `self` sets without a variable replaces `base`'s.
+            let kept = |name: &str| own(name) || !self.has(name);
+            for (to, from) in [
+                (&mut vars.light, &source.vars.light),
+                (&mut vars.dark, &source.vars.dark),
+            ] {
+                to.extend(
+                    from.iter()
+                        .filter(|(k, _)| kept(k))
+                        .map(|(k, v)| (k.clone(), v.clone())),
+                );
+            }
+        }
+        if let Some(source) = &self.vars {
+            for (to, from) in [
+                (&mut vars.light, &source.vars.light),
+                (&mut vars.dark, &source.vars.dark),
+            ] {
+                to.extend(from.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        if vars.dark.is_empty() {
+            return (out, Vec::new());
+        }
+        // The variables name the tokens no variable makes.
+        let mut under = out.clone();
+        for name in vars.dark.keys() {
+            under.remove(name);
+        }
+        let (read, left_out) = resolve(&vars, &under);
+        for name in read.names() {
+            out.remove(name);
+        }
+        out.colors.extend(read.colors);
+        out.numbers.extend(read.numbers);
+        out.fonts.extend(read.fonts);
+        out.vars = Some(VarSource {
+            vars: Arc::new(vars),
+            resolve,
+        });
+        let left_out = left_out
+            .into_iter()
+            .filter(|(name, _)| own(name))
+            .map(|(_, what)| what)
+            .collect();
+        (out, left_out)
+    }
+
+    /// These tokens, read from CSS variables `vars` by `resolve` (a UI
+    /// set's theme file reader): [`Tokens::over`] reads the variables
+    /// again with those laid over them.
+    #[doc(hidden)]
+    pub fn with_vars(mut self, vars: TokenVars, resolve: ResolveVars) -> Self {
+        self.vars = (!vars.dark.is_empty()).then(|| VarSource {
+            vars: Arc::new(vars),
+            resolve,
+        });
+        self
+    }
+
+    /// Whether it has a token named `name`, of any kind.
+    fn has(&self, name: &str) -> bool {
+        self.colors.contains_key(name)
+            || self.numbers.contains_key(name)
+            || self.fonts.contains_key(name)
+    }
+
+    /// The name of each token, of any kind (a name of two kinds twice).
+    fn names(&self) -> impl Iterator<Item = &str> {
+        self.colors
+            .keys()
+            .chain(self.numbers.keys())
+            .chain(self.fonts.keys())
+            .map(|k| &**k)
+    }
+
+    /// Removes the token named `name`, of every kind.
+    fn remove(&mut self, name: &str) {
+        self.colors.remove(name);
+        self.numbers.remove(name);
+        self.fonts.remove(name);
+    }
+
+    /// A token set by value is no longer its variable's: the variable no
+    /// longer replaces it in [`Tokens::over`].
+    fn set_aside(&mut self, name: &str) {
+        if let Some(source) = &mut self.vars
+            && source.vars.dark.contains_key(name)
+        {
+            let vars = Arc::make_mut(&mut source.vars);
+            vars.light.remove(name);
+            vars.dark.remove(name);
+        }
     }
 }
 
@@ -225,5 +397,71 @@ mod tests {
         assert_eq!(tokens.font(FONT_SANS).map(|f| &**f), Some("Inter"));
         assert_eq!(tokens.font(FONT_MONO).map(|f| &**f), Some("Iosevka"));
         assert!(Tokens::default().is_empty());
+    }
+
+    /// A UI set's reader of variables, for the tests: a color is `rrggbb`
+    /// in both appearances, or `=name` for another's.
+    fn read(vars: &TokenVars, under: &Tokens) -> (Tokens, Vec<(Box<str>, String)>) {
+        let hex = |v: &str| u32::from_str_radix(v, 16).ok().map(|c| rgb(c).into());
+        let mut tokens = Tokens::default();
+        let mut left_out = Vec::new();
+        for (name, value) in &vars.dark {
+            let color = match value.strip_prefix('=') {
+                Some(other) => match vars.dark.get(other) {
+                    Some(v) => hex(v),
+                    None => under.color(other),
+                },
+                None => hex(value),
+            };
+            match color {
+                Some(c) => tokens.set_color(name, c),
+                None => left_out.push((name.clone(), format!("`{name}` does not read"))),
+            }
+        }
+        (tokens, left_out)
+    }
+
+    /// The tokens of `vars` as `read` reads them, keeping them.
+    fn read_from(vars: &[(&str, &str)]) -> Tokens {
+        let vars = TokenVars {
+            light: vars.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+            dark: vars.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+        };
+        read(&vars, &Tokens::default()).0.with_vars(vars, read)
+    }
+
+    #[test]
+    fn variables_cascade_over_each_other() {
+        let mut app = read_from(&[
+            ("primary", "0000ff"),
+            ("ring", "=primary"),
+            ("edge", "=nothing"),
+        ]);
+        app.set_color("muted", rgb(0x777777).into());
+        let host = read_from(&[
+            ("primary", "ff0000"),
+            ("accent", "=muted"),
+            ("glow", "=nothing"),
+        ]);
+        let (tokens, left_out) = host.over_listing(&app);
+        assert_eq!(tokens.color("primary"), Some(rgb(0xff0000).into()));
+        // The app's following the host's, the host's naming the app's.
+        assert_eq!(tokens.color("ring"), Some(rgb(0xff0000).into()));
+        assert_eq!(tokens.color("accent"), Some(rgb(0x777777).into()));
+        // Only what the host's cannot read is listed.
+        assert_eq!(left_out, ["`glow` does not read"]);
+        assert_eq!(tokens.color("glow"), None);
+        // Laid over again, the variables are the merged ones.
+        let (again, left_out) = Tokens::default().over_listing(&tokens);
+        assert_eq!(again, tokens);
+        assert!(left_out.is_empty());
+        // Tokens set by value replace the app's variables.
+        let mut host = Tokens::default();
+        host.set_color("primary", rgb(0x00ff00).into());
+        let (tokens, left_out) = host.over_listing(&app);
+        assert_eq!(tokens.color("ring"), Some(rgb(0x00ff00).into()));
+        assert!(left_out.is_empty());
+        // Without variables, as before.
+        assert_eq!(host.over(&Tokens::default()), host);
     }
 }

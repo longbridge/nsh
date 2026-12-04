@@ -442,6 +442,10 @@ try app.loadBundle(at: url)
 Call it before or after loading: classes such as `bg-primary` and `rounded-(--radius)` restyle at once, and every app
 loaded later starts with the overrides in its first frame. `setThemeOverrides(nil)` gives the app its own theme back.
 
+The overrides cascade over the app's theme as CSS variables do: the app's tokens that name one you set follow it (an
+app's `"ring": "var(--primary)"` takes your `primary`), and yours may name the app's own tokens
+(`"accent": "var(--brand)"`). A value that does not resolve is logged and leaves the app's token as it was.
+
 ## Links the app opens
 
 The URLs the app opens ([`openUrl`](../modules/nsh.md#openurl), a `TextView`'s links with `links="open"`)

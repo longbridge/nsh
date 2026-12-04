@@ -28,7 +28,7 @@ use std::sync::{Arc, LazyLock};
 use nsh_core::{
     Color, JsonValue,
     color::Hsla,
-    element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, Tokens},
+    element::{AdaptiveColor, FONT_MONO, FONT_SANS, SharedString, TokenVars, Tokens},
     geometry::{Points, px},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -152,9 +152,12 @@ macro_rules! theme {
 /// The default theme's tokens, which [`Theme::of`] falls back on (the
 /// default [`Theme`] is made of them).
 static DEFAULT_TOKENS: LazyLock<Tokens> = LazyLock::new(|| {
-    let mut tokens = Tokens::default();
-    let ignored = apply(&mut tokens, DEFAULT_THEME).expect("the default theme parses");
-    debug_assert!(ignored.is_empty(), "the default theme: {ignored:?}");
+    let (vars, ignored) = read_vars(DEFAULT_THEME).expect("the default theme parses");
+    let (tokens, left_out) = read_colors(&vars, &|_| None);
+    debug_assert!(
+        ignored.is_empty() && left_out.is_empty(),
+        "the default theme: {ignored:?} {left_out:?}"
+    );
     tokens
 });
 
@@ -243,8 +246,11 @@ impl Theme {
     /// [`Theme::from_json`], with what it left out, which the toolchain
     /// warns of (a newer NSH's, or a typo) and the runtime logs.
     pub fn from_json_lenient(json: &str) -> Result<(Self, Vec<String>), ThemeError> {
-        let mut tokens = DEFAULT_TOKENS.clone();
-        let ignored = apply(&mut tokens, json)?;
+        let (vars, mut ignored) = read_vars(json)?;
+        let (read, left_out) = read_colors(&vars, &|name| DEFAULT_TOKENS.color(name));
+        ignored.extend(left_out.into_iter().map(|(_, what)| what));
+        // What it cannot read keeps the default's.
+        let tokens = read.over(&DEFAULT_TOKENS).with_vars(vars, resolve_vars);
         Ok((Self::of(Arc::new(tokens)), ignored))
     }
 
@@ -414,47 +420,49 @@ fn font_family(value: &str) -> Option<&str> {
 /// overrides of the app's theme (the platforms' `AppView`s, the iOS and
 /// Android SDKs), which win over the app's tokens of the same names and
 /// leave its others as they are (`Core::set_host_tokens`). The file is the
-/// one [`Theme::from_json`] reads, shadcn's `cssVars`; a color it names
-/// (`var(--ring)`) and does not set is the default theme's.
+/// one [`Theme::from_json`] reads, shadcn's `cssVars`. Its variables are laid
+/// over those of the app's theme file and read with them, as CSS custom
+/// properties cascade: a color it names (`var(--brand)`) is its own, else
+/// the app's (the default theme's if the app sets none), and the app's
+/// colors naming one it sets (`ring: var(--primary)`) follow it. A value
+/// that does not read then is logged and leaves the app's token. Read
+/// alone, the tokens name the default theme's.
 pub fn theme_overrides(json: &str) -> Result<Tokens, ThemeError> {
-    let mut tokens = Tokens::default();
-    for what in apply_onto(&mut tokens, &DEFAULT_TOKENS, json)? {
+    let (vars, ignored) = read_vars(json)?;
+    for what in ignored {
         log::warn!("theme overrides: {what}, ignored");
     }
-    Ok(tokens)
+    // What does not read alone may with the app's theme, where the core
+    // reports what does not.
+    let (tokens, _) = resolve_vars(&vars, &Tokens::default());
+    Ok(tokens.with_vars(vars, resolve_vars))
 }
 
-/// Applies theme file `json` (shadcn's `cssVars`) over `tokens`.
-fn apply(tokens: &mut Tokens, json: &str) -> Result<Vec<String>, ThemeError> {
-    let base = tokens.clone();
-    apply_onto(tokens, &base, json)
-}
-
-/// Sets the tokens of theme file `json` in `tokens`; a color it names and
-/// does not set is `base`'s. Returns what it left out.
-fn apply_onto(tokens: &mut Tokens, base: &Tokens, json: &str) -> Result<Vec<String>, ThemeError> {
+/// The CSS variables of theme file `json` (shadcn's `cssVars`) per
+/// appearance: `theme`'s in both, `light`'s in the light one (and the dark
+/// one when `dark` leaves them out), `dark`'s in the dark one. Returns what
+/// of the file it left out.
+fn read_vars(json: &str) -> Result<(TokenVars, Vec<String>), ThemeError> {
     let value: JsonValue =
         serde_json::from_str(json).map_err(|e| ThemeError(format!("not JSON: {e}")))?;
     let mut ignored = Vec::new();
-    match value.get("cssVars") {
-        Some(vars) if vars.is_object() => apply_css_vars(tokens, base, vars, &mut ignored),
-        Some(_) => ignored.push("cssVars: expected an object".into()),
-        None => ignored.push("no shadcn `{ \"cssVars\": { ... } }`".into()),
-    }
-    Ok(ignored)
+    let vars = match value.get("cssVars") {
+        Some(vars) if vars.is_object() => css_vars(vars, &mut ignored),
+        Some(_) => {
+            ignored.push("cssVars: expected an object".into());
+            TokenVars::default()
+        }
+        None => {
+            ignored.push("no shadcn `{ \"cssVars\": { ... } }`".into());
+            TokenVars::default()
+        }
+    };
+    Ok((vars, ignored))
 }
 
-/// Applies shadcn's `cssVars`: `theme`'s values in both appearances,
-/// `light`'s in the light one (and the dark one when `dark` leaves them
-/// out), `dark`'s in the dark one. A color may name another
-/// (`var(--ring)`, in `color-mix()` too) of the same appearance: the
-/// file's or the one under it. Values of no kind a token has (shadows,
-/// letter spacing) are left out, as they are of no Tailwind utility NSH
-/// draws with a token. A value written as a color that is none is left
-/// out, and one that is no color where the other appearance has a color
-/// gives way to that color; both are listed in `ignored`.
-fn apply_css_vars(tokens: &mut Tokens, base: &Tokens, vars: &JsonValue, ignored: &mut Vec<String>) {
-    let mut section = |name: &str| -> FxHashMap<String, String> {
+/// The variables of shadcn's `cssVars` per appearance ([`read_vars`]).
+fn css_vars(vars: &JsonValue, ignored: &mut Vec<String>) -> TokenVars {
+    let mut section = |name: &str| -> FxHashMap<Box<str>, Box<str>> {
         let Some(v) = vars.get(name) else {
             return FxHashMap::default();
         };
@@ -467,10 +475,10 @@ fn apply_css_vars(tokens: &mut Tokens, base: &Tokens, vars: &JsonValue, ignored:
             match value {
                 JsonValue::Null => {}
                 JsonValue::String(s) => {
-                    out.insert(key.clone(), s.clone());
+                    out.insert(key.as_str().into(), s.as_str().into());
                 }
                 JsonValue::Number(n) => {
-                    out.insert(key.clone(), n.to_string());
+                    out.insert(key.as_str().into(), n.to_string().into());
                 }
                 v => ignored.push(format!(
                     "cssVars.{name}.{key}: expected a CSS value, got {v}"
@@ -480,30 +488,56 @@ fn apply_css_vars(tokens: &mut Tokens, base: &Tokens, vars: &JsonValue, ignored:
         out
     };
     let (both, light, dark) = (section("theme"), section("light"), section("dark"));
-    let mut light_vars = both.clone();
-    light_vars.extend(light.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let mut light_vars = both;
+    light_vars.extend(light);
     let mut dark_vars = light_vars.clone();
-    dark_vars.extend(dark.iter().map(|(k, v)| (k.clone(), v.clone())));
+    dark_vars.extend(dark);
+    TokenVars {
+        light: light_vars,
+        dark: dark_vars,
+    }
+}
 
-    let mut names: Vec<&String> = light_vars.keys().chain(dark.keys()).collect();
+/// Reads `vars` to tokens, for the core ([`nsh_core::element::ResolveVars`]):
+/// a color they name and do not set is `under`'s, else the default
+/// theme's.
+fn resolve_vars(vars: &TokenVars, under: &Tokens) -> (Tokens, Vec<(Box<str>, String)>) {
+    read_colors(vars, &|name| {
+        under.color(name).or_else(|| DEFAULT_TOKENS.color(name))
+    })
+}
+
+/// The tokens of `vars`, and what of them it cannot read, by variable. A
+/// color may name another (`var(--ring)`, in `color-mix()` too) of the same
+/// appearance: the variables', else `base`'s. Values of no kind a token has
+/// (shadows, letter spacing) are left out, as they are of no Tailwind
+/// utility NSH draws with a token. A value written as a color that is none
+/// is left out, and one that is no color where the other appearance has a
+/// color gives way to that color; both are listed.
+fn read_colors(vars: &TokenVars, base: &Base<'_>) -> (Tokens, Vec<(Box<str>, String)>) {
+    let (light_vars, dark_vars) = (&vars.light, &vars.dark);
+    let mut tokens = Tokens::default();
+    let mut ignored = Vec::new();
+    // The dark variables name every one.
+    let mut names: Vec<&str> = dark_vars.keys().map(|k| &**k).collect();
     names.sort();
-    names.dedup();
     for name in names {
-        let value = dark_vars.get(name).or_else(|| light_vars.get(name));
-        let Some(value) = value else { continue };
+        let Some(value) = dark_vars.get(name) else {
+            continue;
+        };
         if name.starts_with("font-") {
             if let Some(family) = font_family(value) {
                 tokens.set_font(name, family);
             }
             continue;
         }
-        let resolve = |vars: &FxHashMap<String, String>, dark: bool| {
+        let resolve = |vars: &FxHashMap<Box<str>, Box<str>>, dark: bool| {
             resolve_color(name, vars, base, dark, &mut FxHashSet::default())
         };
-        let (light, dark) = match (resolve(&light_vars, false), resolve(&dark_vars, true)) {
+        let (light, dark) = match (resolve(light_vars, false), resolve(dark_vars, true)) {
             (Ok(light), Ok(dark)) => (light, dark),
             (Err(e), _) | (_, Err(e)) => {
-                ignored.push(e.0);
+                ignored.push((name.into(), e.0));
                 continue;
             }
         };
@@ -513,12 +547,13 @@ fn apply_css_vars(tokens: &mut Tokens, base: &Tokens, vars: &JsonValue, ignored:
                 // Set in one appearance only, the color is both's; given in
                 // the other too, that value is no color.
                 let (other, vars) = match light {
-                    Some(_) => ("dark", &dark_vars),
-                    None => ("light", &light_vars),
+                    Some(_) => ("dark", dark_vars),
+                    None => ("light", light_vars),
                 };
                 if let Some(v) = vars.get(name) {
-                    ignored.push(format!(
-                        "`{name}`: {v} is no color in the {other} appearance"
+                    ignored.push((
+                        name.into(),
+                        format!("`{name}`: {v} is no color in the {other} appearance"),
                     ));
                 }
                 tokens.set_color(name, c.into());
@@ -527,40 +562,43 @@ fn apply_css_vars(tokens: &mut Tokens, base: &Tokens, vars: &JsonValue, ignored:
                 if let Some(n) = length(value) {
                     tokens.set_number(name, n);
                 }
-                let mut given: Vec<&String> = [light_vars.get(name), dark_vars.get(name)]
+                let mut given: Vec<&str> = [light_vars.get(name), dark_vars.get(name)]
                     .into_iter()
                     .flatten()
+                    .map(|v| &**v)
                     .collect();
                 given.dedup();
                 for v in given.into_iter().filter(|v| written_as_color(v)) {
-                    ignored.push(format!("`{name}`: {v} is no color"));
+                    ignored.push((name.into(), format!("`{name}`: {v} is no color")));
                 }
             }
         }
     }
+    (tokens, ignored)
 }
 
+/// The colors variables name that they do not set, by name.
+type Base<'a> = dyn Fn(&str) -> Option<AdaptiveColor> + 'a;
+
 /// The color `name` is in `vars` (of one appearance), with the colors it
-/// names (`var(--x)`, `var(--x, fallback)`) resolved: the file's, else
+/// names (`var(--x)`, `var(--x, fallback)`) resolved: the variables', else
 /// `base`'s. `None` when it is no color. A name that names itself is an
 /// error.
 fn resolve_color(
     name: &str,
-    vars: &FxHashMap<String, String>,
-    base: &Tokens,
+    vars: &FxHashMap<Box<str>, Box<str>>,
+    base: &Base<'_>,
     dark: bool,
     seen: &mut FxHashSet<String>,
 ) -> Result<Option<Hsla>, ThemeError> {
     let Some(value) = vars.get(name) else {
-        return Ok(base
-            .color(name)
-            .map(|c| if dark { c.dark } else { c.light }));
+        return Ok(base(name).map(|c| if dark { c.dark } else { c.light }));
     };
     if !seen.insert(name.to_owned()) {
         return Err(ThemeError(format!("`{name}` names itself")));
     }
     let mut out = String::with_capacity(value.len());
-    let mut rest = value.as_str();
+    let mut rest = &**value;
     while let Some(start) = rest.find("var(") {
         out.push_str(&rest[..start]);
         let inner = &rest[start + 4..];
@@ -878,5 +916,106 @@ mod tests {
         assert_eq!(tokens.color("background"), None);
         assert_eq!(theme_overrides("{}").unwrap().colors().count(), 0);
         assert!(theme_overrides("not json").is_err());
+    }
+
+    /// The app's theme of the overrides tests: a color of its own, and
+    /// shadcn's and its own naming others.
+    fn app_tokens() -> Tokens {
+        Theme::from_json(
+            r##"{ "cssVars": {
+                "light": { "primary": "#0000ff", "ring": "var(--primary)", "brand": "#00ff00",
+                           "glow": "color-mix(in srgb, var(--primary) 50%, #ffffff)" },
+                "dark": { "primary": "#000080" }
+            } }"##,
+        )
+        .unwrap()
+        .into_tokens()
+    }
+
+    #[test]
+    fn overrides_cascade_over_the_apps_theme() {
+        let app = app_tokens();
+        let host = theme_overrides(
+            r##"{ "cssVars": { "light": { "primary": "#ff0000", "accent": "var(--brand)" } } }"##,
+        )
+        .unwrap();
+        let tokens = host.over(&app);
+        let light = |name: &str| hex(tokens.color(name).unwrap().light);
+        assert_eq!(light("primary"), 0xff0000);
+        // The app's colors naming the host's follow it.
+        assert_eq!(light("ring"), 0xff0000);
+        let red = Theme::from_json(
+            r##"{ "cssVars": { "light": { "primary": "#ff0000",
+                  "glow": "color-mix(in srgb, var(--primary) 50%, #ffffff)" } } }"##,
+        )
+        .unwrap();
+        assert_eq!(tokens.color("glow"), red.color("glow"));
+        assert_ne!(tokens.color("glow"), app.color("glow"));
+        // The host's naming the app's read them.
+        assert_eq!(light("accent"), 0x00ff00);
+        // The app's own others stay.
+        assert_eq!(light("brand"), 0x00ff00);
+        assert_eq!(
+            tokens.color("muted"),
+            Theme::default().tokens().color("muted")
+        );
+        // Without the host's: the app's own again.
+        assert_eq!(hex(app.color("ring").unwrap().light), 0x0000ff);
+        assert_eq!(
+            app.color("accent"),
+            Theme::default().tokens().color("accent")
+        );
+    }
+
+    #[test]
+    fn overrides_cascade_in_each_appearance() {
+        let app = app_tokens();
+        let dark = |tokens: &Tokens, name: &str| hex(tokens.color(name).unwrap().dark);
+        assert_eq!(dark(&app, "ring"), 0x000080);
+        // Dark only: the light ones stay the app's.
+        let tokens = theme_overrides(r##"{ "cssVars": { "dark": { "primary": "#800000" } } }"##)
+            .unwrap()
+            .over(&app);
+        assert_eq!(dark(&tokens, "ring"), 0x800000);
+        assert_eq!(hex(tokens.color("ring").unwrap().light), 0x0000ff);
+        assert_eq!(hex(tokens.color("primary").unwrap().light), 0x0000ff);
+        // Light: both, as in a theme file.
+        let tokens = theme_overrides(r##"{ "cssVars": { "light": { "primary": "#ff0000" } } }"##)
+            .unwrap()
+            .over(&app);
+        assert_eq!(dark(&tokens, "ring"), 0xff0000);
+    }
+
+    #[test]
+    fn an_override_that_does_not_read_leaves_the_apps_token() {
+        let app = app_tokens();
+        let host = theme_overrides(
+            r##"{ "cssVars": { "light": { "accent": "var(--nothing)", "primary": "#zz" } } }"##,
+        )
+        .unwrap();
+        // Alone, they name the default's: neither reads.
+        assert_eq!(host.colors().count(), 0);
+        let tokens = host.over(&app);
+        assert_eq!(tokens.color("accent"), app.color("accent"));
+        assert_eq!(tokens.color("primary"), app.color("primary"));
+        assert_eq!(tokens.color("ring"), app.color("ring"));
+    }
+
+    #[test]
+    fn tokens_set_by_value_win_over_the_variables() {
+        let app = app_tokens();
+        let mut host = Tokens::default();
+        host.set_color("primary", AdaptiveColor::rgb(0xff0000, 0x800000));
+        let tokens = host.over(&app);
+        // The app's colors naming it follow it, in each appearance.
+        let ring = tokens.color("ring").unwrap();
+        assert_eq!((hex(ring.light), hex(ring.dark)), (0xff0000, 0x800000));
+        // An override set by value is no longer its variable's.
+        let mut host =
+            theme_overrides(r##"{ "cssVars": { "light": { "primary": "#ff0000" } } }"##).unwrap();
+        host.set_color("primary", AdaptiveColor::rgb(0x00ff00, 0x00ff00));
+        let tokens = host.over(&app);
+        assert_eq!(hex(tokens.color("primary").unwrap().light), 0x00ff00);
+        assert_eq!(hex(tokens.color("ring").unwrap().light), 0x00ff00);
     }
 }

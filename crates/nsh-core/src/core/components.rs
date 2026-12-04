@@ -1690,6 +1690,9 @@ impl<M: TextEngine> Core<M> {
     /// The embedding app's design tokens (`None`: the app's again): an app
     /// embedded in a native app looks like it, whatever the app sets.
     /// Text inherits its `foreground` token unless it sets its own color.
+    /// Tokens read from a theme file (`nsh_base::theme_overrides`) cascade
+    /// over the app's ([`Tokens::over`]); what of them does not read with
+    /// the app's theme is logged and leaves the app's token.
     pub fn set_host_tokens(&mut self, tokens: Option<Tokens>) {
         self.components.host_tokens = tokens.map(Arc::new);
         self.tokens_changed();
@@ -1722,8 +1725,15 @@ impl<M: TextEngine> Core<M> {
     /// bindings that read them run again, and only when they changed.
     fn tokens_changed(&mut self) {
         let tokens = match &self.components.host_tokens {
-            // The app's own tokens the host's do not have stay.
-            Some(host) => Arc::new(host.over(&self.components.app_tokens)),
+            // The app's own tokens the host's do not have stay; the host's
+            // overrides are read with the app's theme.
+            Some(host) => {
+                let (tokens, left_out) = host.over_listing(&self.components.app_tokens);
+                for what in left_out {
+                    log::warn!("theme overrides: {what}, ignored");
+                }
+                Arc::new(tokens)
+            }
             None => self.components.app_tokens.clone(),
         };
         if *tokens == *self.components.tokens {

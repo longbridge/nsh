@@ -406,6 +406,8 @@ try app.loadBundle(at: url)
 
 在加载之前或之后调用都可以：`bg-primary`、`rounded-(--radius)` 等类名立即更新样式，之后加载的每个应用在第一帧就带有这些覆盖。`setThemeOverrides(nil)` 恢复应用自己的主题。
 
+覆盖像 CSS 变量一样层叠在应用的主题之上：应用中引用了你所设 token 的 token 会随之变化（应用的 `"ring": "var(--primary)"` 会取你的 `primary`），你的覆盖也可以引用应用自己的 token（`"accent": "var(--brand)"`）。无法解析的值会记录在日志中，应用的该 token 保持原样。
+
 ## 应用打开的链接
 
 应用打开的 URL（[`openUrl`](../modules/nsh.md#openurl)，以及 `links="open"` 的 `TextView` 中的链接）先交给 `onOpenURL`，在主线程调用：宿主应用自己处理了这个 URL（例如交给自己的路由）时返回 `true`，返回 `false` 则由系统用 `UIApplication.open` 打开。没有设置 `onOpenURL` 时，所有 URL 都由系统打开。到达这里的 URL 都已通过应用的 `openUrl` 能力检查。
