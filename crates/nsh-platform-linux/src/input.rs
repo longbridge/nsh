@@ -1348,6 +1348,7 @@ pub(crate) fn simulate(surface: &Rc<Surface>, action: Simulated) {
 /// `grab_focus` selects all its text (`gtk-entry-select-on-focus`), which
 /// the keys typed next would replace.
 fn focus_native(widget: &gtk::Widget) {
+    crate::text_input::choose_focus(widget);
     if let Some(text) = text_inside(widget)
         && focus_text(&text)
     {

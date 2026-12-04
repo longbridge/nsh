@@ -1957,6 +1957,32 @@ mod tests {
         });
     }
 
+    /// GTK hands a window's focus to its first field as it shows: an input
+    /// without `autoFocus` gives it back, so no caret blinks (and repaints)
+    /// until the user or the app picks a field; `focus()` still focuses it.
+    #[test]
+    fn a_shown_window_leaves_an_input_without_auto_focus_unfocused() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            mount_target(&surface, 10, TargetKind::Input);
+            let window = show(&surface);
+            let target = view(&surface, 10);
+            assert!(wait_until(|| target.is_mapped()));
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+            wait_until(|| std::time::Instant::now() >= until);
+            assert!(
+                !has_target_focus(&window, &target, TargetKind::Input),
+                "GTK's initial focus is given back"
+            );
+            focus_target(&target, TargetKind::Input);
+            assert!(
+                wait_until(|| has_target_focus(&window, &target, TargetKind::Input)),
+                "focus() still focuses the input"
+            );
+            window.destroy();
+        });
+    }
+
     fn open_modal_over(kind: TargetKind) -> (Rc<Surface>, gtk::Window, NshView) {
         let surface = gtk_test::surface();
         mount_target(&surface, 10, kind);

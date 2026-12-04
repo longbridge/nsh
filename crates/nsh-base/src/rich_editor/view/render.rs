@@ -95,10 +95,15 @@ fn rect(b: Bounds<Points>) -> View {
 /// The editor.
 pub(crate) fn render(rv: Rv) -> impl IntoElement {
     let (scroll_rv, layout_rv) = (rv.clone(), rv.clone());
+    let desktop = is_desktop();
+    // On a touch screen the selection's handles hang their knobs past the
+    // text, above the first line and below the last: the root does not
+    // clip them (the viewport inside it clips the text), as iOS's and
+    // Android's text views let their handles out of their bounds.
     let root = part(
         view()
             .relative()
-            .overflow_hidden()
+            .when(desktop, |v| v.overflow_hidden())
             .text_color(move || theme().foreground),
         &rv,
         Part::Root,
@@ -107,33 +112,66 @@ pub(crate) fn render(rv: Rv) -> impl IntoElement {
     // the root insets both together and the sink stays in the viewport's
     // coordinates. Both use `flex_auto` so an editor without a height is as
     // tall as its document, and past its `max-height` it scrolls.
-    root.child(
+    let viewport = view()
+        .relative()
+        .flex_auto()
+        .overflow_hidden()
+        // On a touch screen the root does not clip: the viewport clips to
+        // its rounded corners instead.
+        .when(!desktop, |v| v.parent_corners())
+        .child(
+            scroll()
+                .element_ref(&rv.scroll)
+                .flex_auto()
+                // The editor's own taps keep its keyboard (Android's scroll
+                // views dismiss it on a tap otherwise).
+                .keyboard_taps(KeyboardTaps::Always)
+                .on_scroll(move |e: &ScrollEvent| {
+                    scroll_rv.scroll_y.set(e.offset.y);
+                    scroll_rv.scrolled.set(e.offset.y);
+                    scroll_rv.viewport.set(e.size);
+                })
+                .on_layout(move |b: &Bounds<Points>| {
+                    layout_rv.viewport.set(b.size);
+                    // The viewport moving moves the content on the page
+                    // with no layout of the content's own.
+                    layout_rv.place();
+                })
+                .child(content(rv.clone())),
+        )
+        .child(sink(rv.clone()));
+    if desktop {
+        return root.child(viewport);
+    }
+    // On a touch screen, the viewport and the handles' layer over it in a
+    // box that does not clip (its corners, the root's inside its borders
+    // and padding, pass on to the viewport). The root, which no longer
+    // clips, stays a box of its own when the app styles none of its layout:
+    // laid out through, the box would fill the editor's parent rather than
+    // the editor (an editor without a height in a `flex: 1` column).
+    root.own_box().child(
         view()
             .relative()
             .flex_auto()
-            .overflow_hidden()
-            .child(
-                scroll()
-                    .element_ref(&rv.scroll)
-                    .flex_auto()
-                    // The editor's own taps keep its keyboard (Android's scroll
-                    // views dismiss it on a tap otherwise).
-                    .keyboard_taps(KeyboardTaps::Always)
-                    .on_scroll(move |e: &ScrollEvent| {
-                        scroll_rv.scroll_y.set(e.offset.y);
-                        scroll_rv.scrolled.set(e.offset.y);
-                        scroll_rv.viewport.set(e.size);
-                    })
-                    .on_layout(move |b: &Bounds<Points>| {
-                        layout_rv.viewport.set(b.size);
-                        // The viewport moving moves the content on the page
-                        // with no layout of the content's own.
-                        layout_rv.place();
-                    })
-                    .child(content(rv.clone())),
-            )
-            .child(sink(rv)),
+            .parent_corners()
+            .child(viewport)
+            .child(handle_layer(rv)),
     )
+}
+
+/// The layer the touch selection's handles are in: over the viewport, in
+/// the root rather than in the scroll view, so neither the scroll view nor
+/// the box around it cuts the knobs hanging above the first line and below
+/// the last. The handles follow the scrolling themselves
+/// ([`super::touch::handles`]).
+fn handle_layer(rv: Rv) -> impl IntoElement {
+    view()
+        .absolute()
+        .inset_0()
+        .pointer_events(PointerEvents::BoxNone)
+        // The touch selection's handles take touches of their own.
+        .child(super::touch::handles(rv.clone()))
+        .child(super::touch::caret_handles(rv))
 }
 
 /// The content box: what presses and drags select in.
@@ -276,9 +314,6 @@ fn content(rv: Rv) -> impl IntoElement {
     .child(gap_cursor(rv.clone()))
     .child(drop_cursor(rv.clone()))
     .child(caret(rv.clone()))
-    // The touch selection's handles take touches of their own.
-    .child(super::touch::handles(rv.clone()))
-    .child(super::touch::caret_handles(rv.clone()))
     .child(content_layer(rv.clone()))
     .child(bubble_menu(rv))
 }
@@ -390,17 +425,7 @@ struct Window {
 /// (estimated from the measured ones where never mounted): the window of
 /// those within [`OVERSCAN`] viewports of the visible part, and the
 /// selection's blocks, so the caret's geometry is always there.
-fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
-    let n = items.len();
-    if n <= WINDOWED_BLOCKS {
-        return Window {
-            start: 0,
-            end: n,
-            above: 0.0,
-            below: 0.0,
-        };
-    }
-    let geo = rv.geo.borrow();
+fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f32> {
     // Each block's frame, looked up once.
     let frames: Vec<Option<&Bounds<Points>>> = items
         .iter()
@@ -433,12 +458,43 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         0.0
     };
-    let pitches: Vec<f32> = frames
+    frames
         .iter()
         .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    drop(frames);
-    drop(geo);
+        .collect()
+}
+
+fn block_index_at(
+    tree: &super::controller::Tree,
+    items: &[BlockItem],
+    pos: usize,
+) -> Option<usize> {
+    let holds = |i: usize| {
+        let it: &BlockItem = &items[i];
+        tree.pos(it.id)
+            .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
+    };
+    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
+    next.checked_sub(1)
+        .filter(|&i| holds(i))
+        .or_else(|| (next < items.len() && holds(next)).then_some(next))
+}
+
+fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
+    let n = items.len();
+    if n <= WINDOWED_BLOCKS {
+        rv.mounted_window.set((0, n));
+        return Window {
+            start: 0,
+            end: n,
+            above: 0.0,
+            below: 0.0,
+        };
+    }
+    let pitches = {
+        let geo = rv.geo.borrow();
+        block_pitches(&geo, items)
+    };
     let viewport = rv.viewport.get().height.0;
     let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
     let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
@@ -463,19 +519,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        // The blocks are in document order: the first holding `pos`, the
-        // last starting before it or the one starting at it.
-        let holds = |i: usize| {
-            let it: &BlockItem = &items[i];
-            tree.pos(it.id)
-                .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
-        };
-        let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
-        let at = next
-            .checked_sub(1)
-            .filter(|&i| holds(i))
-            .or_else(|| (next < n && holds(next)).then_some(next));
-        if let Some(i) = at
+        if let Some(i) = block_index_at(&tree, items, pos)
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
         {
@@ -484,6 +528,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         }
     }
     let end = end.min(n);
+    rv.mounted_window.set((start, end));
     let above = pitches[..start].iter().sum();
     let below = pitches[end..].iter().sum();
     Window {
@@ -492,6 +537,26 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         above,
         below,
     }
+}
+
+/// Estimated `(y, height)` of the top-level block containing `pos` when a
+/// windowed document has not mounted that block yet. Checks the renderer's
+/// cached window range in O(log N) and only computes pitches when outside it.
+pub(super) fn unmounted_block_span(rv: &Rv, pos: usize) -> Option<(Points, Points)> {
+    let tree = rv.tree.borrow();
+    let items = tree.children.get(&DOC)?;
+    if items.len() <= WINDOWED_BLOCKS {
+        return None;
+    }
+    let idx = block_index_at(&tree, items, pos)?;
+    let (start, end) = rv.mounted_window.get();
+    if idx >= start && idx < end {
+        return None;
+    }
+    let geo = rv.geo.borrow();
+    let pitches = block_pitches(&geo, items);
+    let y: f32 = pitches[..idx].iter().sum();
+    Some((px(y), px(pitches[idx])))
 }
 
 /// The document's blocks: every one, or, in a long document, those near
@@ -2015,9 +2080,11 @@ fn slot(
             if pending.replace(true) {
                 return;
             }
+            let guard = rv.begin_slot_measure();
             let (rv, pending) = (rv.clone(), pending.clone());
             owner.run(|| {
                 spawn(async move {
+                    let _guard = guard;
                     pending.set(false);
                     // Both asked before either is awaited: one commit's layout.
                     let (slot, block) = (r.measure(), block.measure());

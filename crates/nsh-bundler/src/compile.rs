@@ -323,22 +323,31 @@ fn closest_name<'a>(name: &str, names: &'a [String]) -> Option<&'a str> {
         .map(|(_, n)| n.as_str())
 }
 
-/// Levenshtein distance.
+/// Edit distance where swapping two neighbouring characters counts as one
+/// edit, like an insertion, deletion or substitution (the optimal string
+/// alignment distance): swapped letters are among the most common typos.
 fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut diagonal = row[0];
+    // The rows for `a[..i - 1]`, `a[..i]` and `a[..=i]`.
+    let mut before: Vec<usize> = vec![0; b.len() + 1];
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut row: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
         row[0] = i + 1;
         for (j, cb) in b.iter().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (diagonal + usize::from(ca != *cb))
-                .min(above + 1)
+            let mut d = (previous[j] + usize::from(ca != cb))
+                .min(previous[j + 1] + 1)
                 .min(row[j] + 1);
-            diagonal = above;
+            if i > 0 && j > 0 && *ca == b[j - 1] && a[i - 1] == *cb {
+                d = d.min(before[j - 1] + 1);
+            }
+            row[j + 1] = d;
         }
+        std::mem::swap(&mut before, &mut previous);
+        std::mem::swap(&mut previous, &mut row);
     }
-    row[b.len()]
+    previous[b.len()]
 }
 
 /// TypeScript's import elision, once the JSX is compiled (a primitive's
@@ -405,5 +414,33 @@ mod tests {
             Some("AnimatedValue")
         );
         assert_eq!(super::closest_name("createNative", &names), None);
+        // Two swapped neighbouring letters are one edit.
+        let names = ["Text".to_owned(), "View".to_owned(), "Button".to_owned()];
+        assert_eq!(super::closest_name("Txet", &names), Some("Text"));
+        assert_eq!(super::closest_name("Veiw", &names), Some("View"));
+        assert_eq!(super::closest_name("Btuotn", &names), Some("Button"));
+        // Still too far: two swaps in a short name, unrelated names.
+        assert_eq!(super::closest_name("Ttex", &names), None);
+        assert_eq!(super::closest_name("xeTt", &names), None);
+        assert_eq!(super::closest_name("Image", &names), None);
+        let names = ["AnimatedValue".to_owned(), "interpolate".to_owned()];
+        assert_eq!(
+            super::closest_name("AnimtaedValue", &names),
+            Some("AnimatedValue")
+        );
+    }
+
+    #[test]
+    fn edit_distance_counts_a_swap_as_one_edit() {
+        use super::edit_distance;
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("", "abc"), 3);
+        assert_eq!(edit_distance("abc", ""), 3);
+        assert_eq!(edit_distance("text", "text"), 0);
+        assert_eq!(edit_distance("txet", "text"), 1);
+        assert_eq!(edit_distance("ab", "ba"), 1);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+        // Optimal string alignment edits no substring twice.
+        assert_eq!(edit_distance("ca", "abc"), 3);
     }
 }
