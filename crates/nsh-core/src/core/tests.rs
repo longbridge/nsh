@@ -8461,6 +8461,144 @@ fn a_drawn_header_is_as_wide_as_the_screen() {
     }
 }
 
+/// Without a native header, a screen's `header` slot is laid out apart
+/// from the screen (its own layout root), so `display: none` around the
+/// screen's stack has to reach it too: top-level tabs that keep each
+/// stack mounted hide the inactive ones, and their headers drew over (and
+/// took presses meant for) the visible tab's header (#4348).
+#[test]
+fn a_drawn_header_hides_with_its_stack() {
+    let mut c = core();
+    c.set_header_heights(crate::NO_NATIVE_HEADER.0, crate::NO_NATIVE_HEADER.1);
+    c.set_viewport(size_pt(600.0, 400.0));
+    let size = |id, side: f32| {
+        style_op(
+            id,
+            &[
+                ("width", StyleValue::Number(side)),
+                ("height", StyleValue::Number(side)),
+            ],
+        )
+    };
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let display = |id, shown: bool| {
+        style_op(
+            id,
+            &[(
+                "display",
+                StyleValue::Str(if shown { "flex" } else { "none" }),
+            )],
+        )
+    };
+    // A tab (`base`) around a stack with one screen, its header holding a
+    // 44 pt button with a dot in it.
+    let tab = |base: NodeId, shown: bool, parent: NodeId| {
+        let (wrap, stack, screen, header, button) = (base, base + 1, base + 2, base + 3, base + 4);
+        vec![
+            Op::Create {
+                id: wrap,
+                tag: Tag::View,
+            },
+            style_op(wrap, &[("flex", StyleValue::Number(1.0))]),
+            display(wrap, shown),
+            Op::Create {
+                id: stack,
+                tag: Tag::Stack,
+            },
+            style_op(stack, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: screen,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: header,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: header,
+                prop: Prop::HeaderSlot(crate::HeaderSlot::Header),
+            },
+            Op::Create {
+                id: button,
+                tag: Tag::View,
+            },
+            style_op(
+                button,
+                &[
+                    ("width", StyleValue::Number(44.0)),
+                    ("height", StyleValue::Number(44.0)),
+                ],
+            ),
+            Op::Create {
+                id: base + 5,
+                tag: Tag::View,
+            },
+            size(base + 5, 10.0),
+            insert(button, base + 5),
+            insert(header, button),
+            insert(screen, header),
+            insert(stack, screen),
+            insert(wrap, stack),
+            insert(parent, wrap),
+        ]
+    };
+    let mut ops = tab(10, true, ROOT_ID);
+    ops.extend(tab(20, false, ROOT_ID));
+    apply(&mut c, ops);
+    let mut frames = std::collections::HashMap::new();
+    // The frames last emitted (a commit with nothing to mount has none).
+    let mut commit = |c: &mut Core<FakeEngine>| {
+        for item in c.commit().iter().flat_map(|b| &b.items) {
+            if let MountItem::Frame { id, frame } = item {
+                frames.insert(*id, *frame);
+            }
+        }
+        frames.clone()
+    };
+    let hidden = Bounds::default();
+    let frames_now = commit(&mut c);
+    assert_eq!(
+        frames_now[&13],
+        rect(0.0, 0.0, 600.0, 44.0),
+        "the shown header"
+    );
+    assert_eq!(frames_now[&23], hidden, "the hidden tab's header");
+    assert_eq!(frames_now[&24], hidden, "the button in the hidden header");
+    // Switching tabs swaps them, both ways.
+    for (first, second) in [(false, true), (true, false), (false, true)] {
+        apply(&mut c, vec![display(10, first), display(20, second)]);
+        let frames_now = commit(&mut c);
+        let (shown, gone) = if first { (13, 23) } else { (23, 13) };
+        assert_eq!(
+            frames_now[&shown],
+            rect(0.0, 0.0, 600.0, 44.0),
+            "{shown} shown"
+        );
+        assert_eq!(frames_now[&(shown + 1)], rect(0.0, 0.0, 44.0, 44.0));
+        assert_eq!(frames_now[&gone], hidden, "{gone} hidden");
+        assert_eq!(frames_now[&(gone + 1)], hidden);
+    }
+    // A view in the hidden header that changes size stays hidden.
+    apply(&mut c, vec![size(15, 20.0)]);
+    assert_eq!(commit(&mut c)[&15], hidden, "a view in the hidden header");
+    // A stack in a page of the hidden tab: its header hides with the tab,
+    // and shows with it.
+    apply(&mut c, tab(30, true, 12));
+    let frames_now = commit(&mut c);
+    assert_eq!(frames_now[&33], hidden, "the nested header");
+    assert_eq!(frames_now[&34], hidden);
+    apply(&mut c, vec![display(10, true), display(20, false)]);
+    let frames_now = commit(&mut c);
+    assert_eq!(frames_now[&33].size.width, px(600.0), "the nested header");
+    assert_eq!(frames_now[&34], rect(0.0, 0.0, 44.0, 44.0));
+    assert_eq!(frames_now[&15], rect(0.0, 0.0, 20.0, 20.0));
+    assert_eq!(frames_now[&23], hidden);
+}
+
 /// With a native header, a title view is as wide as its content, at most
 /// the room the bar leaves between its items: a long one-line title shrinks
 /// instead of running under the trailing item (#1895), a short one keeps

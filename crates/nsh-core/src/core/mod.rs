@@ -10855,6 +10855,45 @@ impl<M: TextEngine> Core<M> {
             })
     }
 
+    /// Whether `key` is in a drawn `header` slot (without a native header)
+    /// whose screen is out of the layout: `display: none` on it, its stack
+    /// or a view above them, across the pages of stacks it nests in. The
+    /// item and each screen are layout roots of their own, where
+    /// [`Core::displays_none`] stops, so `display: none` around a stack
+    /// (top-level tabs that keep their stacks mounted) would not reach it
+    /// (#4348).
+    fn drawn_header_hidden(&self, key: Key) -> bool {
+        if self.native_header() {
+            return false;
+        }
+        // The layout root `key` is in.
+        let mut k = key;
+        while !self.nodes[k as usize].is_layout_root() {
+            k = self.nodes[k as usize].parent;
+            if k == NO_KEY {
+                return false;
+            }
+        }
+        let n = &self.nodes[k as usize];
+        if n.kind != Kind::HeaderItem
+            || n.root.as_ref().is_none_or(|r| r.slot != HeaderSlot::Header)
+        {
+            return false;
+        }
+        let mut k = n.parent;
+        while k != NO_KEY {
+            let n = &self.nodes[k as usize];
+            if n.layout.is_some_and(|l| self.layout.displays_none(l)) {
+                return true;
+            }
+            if n.is_layout_root() && n.kind != Kind::Screen {
+                return false;
+            }
+            k = n.parent;
+        }
+        false
+    }
+
     /// Without a native header: the height of screen `key`'s `header` slot,
     /// laid out first (as wide as the screen), 0 without one.
     fn drawn_header(&mut self, key: Key) -> f32 {
@@ -10923,9 +10962,15 @@ impl<M: TextEngine> Core<M> {
             // A screen's `header` without a native header: as wide as the
             // screen, as tall as its content.
             Kind::HeaderItem if !native_header && root.slot == HeaderSlot::Header => {
-                let Some(screen) = self.screen_size(parent) else {
+                let Some(mut screen) = self.screen_size(parent) else {
                     return;
                 };
+                // Out of sight with its screen: of no width, so showing it
+                // again changes what it was laid out for (even where Taffy
+                // kept the hidden stack's former size) and emits its frames.
+                if self.drawn_header_hidden(key) {
+                    screen = Size::default();
+                }
                 (
                     size_pt(screen.width.0, 0.0),
                     0.0,
@@ -11650,7 +11695,8 @@ impl<M: TextEngine> Core<M> {
     /// Emits the frame of `key` and its subtree (if changed).
     fn emit_frames(&mut self, key: Key) {
         let parent = self.nodes[key as usize].parent;
-        let hidden = parent != NO_KEY && self.displays_none(parent);
+        let hidden =
+            parent != NO_KEY && (self.displays_none(parent) || self.drawn_header_hidden(key));
         let origin = self.nodes[key as usize]
             .layout
             .and_then(|l| self.layout.parent(l))
