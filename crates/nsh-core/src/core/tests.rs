@@ -13901,7 +13901,7 @@ fn approx_engine_and_offscreen_text_estimate_agree_on_line_height() {
             ..Default::default()
         },
     );
-    let estimated = super::estimate_text(&text, None);
+    let estimated = super::estimate_text(&text, None, None);
     assert_eq!(estimated.height, px(28.0));
 
     let mut c = Core::new(crate::text::ApproxTextEngine, size_pt(320.0, 480.0));
@@ -47601,6 +47601,124 @@ fn a_text_that_measures_as_before_lays_nothing_out_again() {
 }
 
 #[test]
+fn a_text_narrower_or_wider_within_its_box_lays_nothing_out_again() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 5,
+                text: "Row 1".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let root = c.nodes[c.root as usize].layout.unwrap();
+    // Stretched across the column, its lines wider within the box: only
+    // its overflow inside the box changed, which adds nothing to its
+    // parent's.
+    c.apply(Op::SetText {
+        id: 5,
+        text: "Row 12".into(),
+    })
+    .unwrap();
+    c.flush_dirty();
+    assert!(!c.needs_layout && !c.layout.dirty(root));
+    let batch = c.commit().unwrap();
+    assert!(matches!(&batch.items[..], [MountItem::Text { id: 4, .. }]));
+    // Past a box it cannot wrap in: its overflow leaves the box, and its
+    // parent's grows.
+    c.apply(class_op(4, "w-20 whitespace-nowrap")).unwrap();
+    c.commit().unwrap();
+    c.apply(Op::SetText {
+        id: 5,
+        text: "Row 123456789".into(),
+    })
+    .unwrap();
+    c.flush_dirty();
+    assert!(c.needs_layout && c.layout.dirty(root));
+}
+
+#[test]
+fn text_a_scroll_makes_as_it_was_estimated_lays_nothing_out_again() {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::Scroll,
+        },
+        style_op(2, &[("height", StyleValue::Number(100.0))]),
+        Op::Insert {
+            parent: ROOT_ID,
+            child: 2,
+            before: None,
+        },
+    ];
+    for i in 0..200u32 {
+        let id = 10 + 2 * i;
+        ops.extend([
+            Op::Create { id, tag: Tag::Text },
+            Op::CreateText {
+                id: id + 1,
+                text: format!("Row {i}"),
+            },
+            Op::Insert {
+                parent: id,
+                child: id + 1,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: id,
+                before: None,
+            },
+        ]);
+    }
+    apply(&mut c, ops);
+    c.commit().unwrap();
+    // The rows far down were estimated a line high in their style's real
+    // line height (16 in the tests' engine): made as the scroll comes, each
+    // measures as estimated, and nothing is laid out again.
+    c.layout.computed = 0;
+    for step in 1..=20 {
+        c.set_scroll_offset(2, point(Points::ZERO, Points(50.0 * step as f32)), 0);
+        let batch = c.commit().unwrap();
+        for id in created_in(&batch) {
+            let i = (id - 10) / 2;
+            assert_eq!(
+                frame_of(&batch, id),
+                Some(rect(0.0, 16.0 * i as f32, 320.0, 16.0)),
+                "row {i}"
+            );
+        }
+    }
+    assert_eq!(c.layout.computed, 0);
+}
+
+#[test]
 fn a_videos_fit_is_its_object_fit_unless_rust_sets_one() {
     let mut c = core();
     apply(
@@ -57274,6 +57392,61 @@ mod each_updates {
         SCROLLED.with(|s| s.set(false));
         HINTED.with(|h| h.set(false));
         assert!(grew.is_empty(), "{grew:#?}");
+    }
+
+    /// A scroll looks at the rows near its viewport and the hints in them,
+    /// not at every row of a long column and every hint of the document:
+    /// a frame's work stays as the rows grow, hinted or not.
+    #[test]
+    fn a_scroll_looks_at_the_rows_near_its_viewport_only() {
+        SCROLLED.with(|s| s.set(true));
+        let mut grew = Vec::new();
+        for hinted in [false, true] {
+            HINTED.with(|h| h.set(hinted));
+            let work = |rows| {
+                let (mut c, scroll) = rows_mounted(rows, 20);
+                let id = scroll.expect("the scroll view");
+                c.components.scroll_work.set(0);
+                for n in 21..=40 {
+                    c.set_scroll_offset(id, point(px(0.0), px(20.0 * n as f32)), u32::MAX);
+                    c.commit();
+                }
+                c.components.scroll_work.get()
+            };
+            let (few, many) = (work(1_000), work(4_000));
+            // Four times the rows: about the same work (four times, with
+            // every row or hint looked at in each frame).
+            if many > few * 3 / 2 {
+                grew.push(format!(
+                    "hinted {hinted}: {few} for 1,000 rows, {many} for 4,000"
+                ));
+            }
+        }
+        SCROLLED.with(|s| s.set(false));
+        HINTED.with(|h| h.set(false));
+        assert!(grew.is_empty(), "{grew:#?}");
+    }
+
+    /// Rows scrolled far away are given up, a hint not shown in them too:
+    /// it has no view to keep.
+    #[test]
+    fn rows_with_a_hint_not_shown_are_given_up_far_away() {
+        SCROLLED.with(|s| s.set(true));
+        HINTED.with(|h| h.set(true));
+        let (c, _) = rows_mounted(2_000, 400);
+        SCROLLED.with(|s| s.set(false));
+        HINTED.with(|h| h.set(false));
+        let made = c
+            .overlays
+            .iter()
+            .filter(|&&k| c.nodes[c.nodes[k as usize].parent as usize].created)
+            .count();
+        assert!(made < 400, "{made} rows made, scrolled 8,000 points down");
+        assert!(
+            c.overlay_state.near.len() == made,
+            "{} hints in the view, {made} rows made",
+            c.overlay_state.near.len()
+        );
     }
 
     /// The rows end up in order, after the text before them and before the
