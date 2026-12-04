@@ -495,10 +495,16 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let geo = rv.geo.borrow();
         block_pitches(&geo, items)
     };
-    let viewport = rv.viewport.get().height.0;
-    let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
-    let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
-    let bottom = rv.scroll_y.get().0 + viewport * (1.0 + OVERSCAN);
+    let size = rv.viewport.get();
+    let resizing = rv.window_resizing(size);
+    let viewport = if size.height.0 > 0.0 {
+        size.height.0
+    } else {
+        1000.0
+    };
+    let scroll_y = rv.scroll_y.get().0;
+    let top = scroll_y - viewport * OVERSCAN;
+    let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
@@ -511,7 +517,25 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         y += h;
     }
     let mut start = start.min(n.saturating_sub(1)) / WINDOW_STEP * WINDOW_STEP;
-    let mut end = end.div_ceil(WINDOW_STEP) * WINDOW_STEP;
+    let mut end = (end.div_ceil(WINDOW_STEP) * WINDOW_STEP).min(n);
+    // While the viewport is being resized, the window does not grow: a
+    // zoom to full screen would otherwise mount twice the blocks in its
+    // first steps and re-wrap them all at every step after. It keeps the
+    // blocks mounted that the new one also wants, as long as they still
+    // cover the visible part; the resize's end takes the new one.
+    if resizing {
+        let (was_start, was_end) = rv.mounted_window.get();
+        let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
+        if kept_start < kept_end {
+            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
+            if (kept_start == 0 || kept_top <= scroll_y)
+                && (kept_end == n || kept_bottom >= scroll_y + viewport)
+            {
+                (start, end) = (kept_start, kept_end);
+            }
+        }
+    }
     // The selection's blocks stay mounted: the caret, the keys and the
     // input method need their text. A selection far from the viewport
     // widens the window to it only when it is near; otherwise scrolling to
@@ -567,6 +591,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         window_rv.doc_rev.get();
         window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
+        window_rv.window_settled.get();
         let tree = window_rv.tree.borrow();
         let items = tree
             .children
