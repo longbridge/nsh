@@ -1662,6 +1662,66 @@ test("Return a shortcut takes does not submit the field as well", () => {
   assert.deepEqual(sent.find(([name]) => name === "onSubmitEditing")[1], { text: "/rev", count: 4 });
 });
 
+test("a submit that rebinds Return does not fire the new binding on the same key", () => {
+  const { player, sent } = fakePlayer();
+  // The app binds Return outside text fields (binding 7) until the field
+  // submits, then everywhere: the submit rebinds the key it handles.
+  let everywhere = false;
+  player.wasm.nsh_key = (code, _mods, focus) => (code === keyCode({ key: "Enter" }) && (everywhere || !(focus & 1)) ? 7 : -1);
+  const event = player.event.bind(player);
+  player.event = (id, name, payload) => {
+    event(id, name, payload);
+    if (name === "onSubmitEditing") everywhere = true;
+  };
+  const fired = [];
+  player.call = (f) => f({ ...player.wasm, nsh_key_command: (id) => fired.push(id) });
+  player.modifiersChanged = () => {};
+  player.selectionKey = () => false;
+  player.scrollKey = () => false;
+  player.back = () => false;
+  const body = { closest: () => null };
+  const listeners = {};
+  const field = {
+    tagName: "INPUT",
+    value: "hello",
+    _count: 5,
+    classList: { contains: () => true },
+    closest: (selector) => (selector.includes(".nsh-field") ? field : null),
+    addEventListener: (type, listener) => (listeners[type] = listener),
+    // Submitting leaves the field (`blurAndSubmit`).
+    blur: () => (document.activeElement = body),
+  };
+  const root = { children: [], contains: (el) => el === field };
+  player.root = root;
+  player.wireInput({ _id: 9, _events: new Set(["onSubmitEditing"]), _config: {} }, field);
+  globalThis.document = { activeElement: field, body };
+  Player.active = player;
+  try {
+    // One Return in the field: its own handler, then the window's.
+    const e = {
+      key: "Enter",
+      keyCode: 13,
+      defaultPrevented: false,
+      composedPath: () => [field, root, body],
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+      stopPropagation() {},
+    };
+    listeners.keydown(e);
+    player.keyDown(e);
+    assert.equal(sent.filter(([name]) => name === "onSubmitEditing").length, 1);
+    assert.deepEqual(fired, [], "the submitted key is not the new binding's too");
+    // The next Return, on the page, fires the new binding.
+    const next = { key: "Enter", composedPath: () => [body], preventDefault() {}, stopPropagation() {} };
+    player.keyDown(next);
+    assert.deepEqual(fired, [7]);
+  } finally {
+    delete globalThis.document;
+    Player.active = null;
+  }
+});
+
 test("selectTextOnFocus selects the text on focus and keeps a press's own selection", () => {
   const { player } = fakePlayer();
   player.setState = () => {};
