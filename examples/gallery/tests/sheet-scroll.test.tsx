@@ -75,20 +75,26 @@ test("a long drag up on a detented sheet expands it and then scrolls", async () 
 test("a short drag down on a detented sheet scrolls without lowering it", async () => {
   const app = await openDetentedSheet("expanded");
   if (!app) return;
-  await app.drag("Row 5", { y: 50 });
-  const prefix = "list offset: ";
-  await app.waitUntil(() =>
-    app.texts().some((t) => t.startsWith(prefix) && Number(t.slice(prefix.length)) < 176),
-  );
-  await app.wait(500);
+  // Row 7 is clear of the driver's edge margin at offset 176. Landing on
+  // Row 5 there would first scroll it into view in a separate gesture.
+  await app.drag("Row 7", { y: 50 });
+  const prefix = "list offset at release: ";
+  await app.waitFor("text:/^list offset at release:/");
+  const releaseOffset = Number(app.texts().find((t) => t.startsWith(prefix))?.slice(prefix.length));
+  expect(releaseOffset).toBeGreaterThanOrEqual(125);
+  expect(releaseOffset).toBeLessThan(176);
   expect(app.texts()).toContain("detent: expanded");
+  expect(app.texts()).toContain("sheet: open");
 });
 
 test("a long drag down on a detented sheet scrolls to the top and then lowers it", async () => {
   const app = await openDetentedSheet("expanded");
   if (!app) return;
-  await app.drag("Row 5", { y: 300 });
+  // Spend 176 pt on the list, then pass enough of the 140 pt gap to settle
+  // at compact without dragging below it into the swipe-to-close range.
+  await app.drag("Row 7", { y: 285 });
   await app.waitFor("text:list: at top");
   await app.waitFor("text:detent: compact");
+  expect(app.texts()).toContain("list offset at release: 0");
   expect(app.texts()).toContain("sheet: open");
 });

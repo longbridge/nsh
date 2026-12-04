@@ -16,6 +16,7 @@ function App() {
   const shown = signal(false);
   const large = signal(false);
   const initialOffset = signal(0);
+  const releaseOffset = signal<number | null>(null);
   cleanup(host.on("test:hide-overlay", () => overlay.set(false)));
   cleanup(host.on("test:close-sheet", () => open.set(false)));
   cleanup(host.on("test:compact-detent", () => {
@@ -41,6 +42,9 @@ function App() {
       <If when={detented()}>
         <Text>{large() ? "detent: expanded" : "detent: compact"}</Text>
         <Text>{`list offset: ${Math.round(offset())}`}</Text>
+        <If when={releaseOffset() !== null}>
+          <Text>{`list offset at release: ${Math.round(releaseOffset() ?? 0)}`}</Text>
+        </If>
       </If>
       <Sheet
         open={open()}
@@ -57,6 +61,7 @@ function App() {
             testID="rows"
             contentOffset={detented() ? { x: 0, y: initialOffset() } : undefined}
             onScroll={(e) => offset.set(e.offset.y)}
+            onScrollDragEnd={detented() ? (e) => releaseOffset.set(e.offset.y) : undefined}
             style={{ flexShrink: 1 }}
           >
             {Array.from({ length: 40 }, (_, i) => (
