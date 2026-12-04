@@ -1381,9 +1381,23 @@ the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GP
 they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
 tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
-on `main` run every check on GitHub's runners. The release (its builds, `Plan`, `Release` and `Nightly`), the crates'
-publication, the Homebrew formula's update and the website's deployment run only on GitHub's runners: the jobs that
-hold write tokens or decide and build what users download run on fresh machines.
+on `main` run every check on GitHub's runners.
+
+The release's x86_64 Linux and Windows builds (`release.yml` `dist`) and the crates' publication (`release-crate.yml`)
+run on the self-hosted runners first, so a release does not wait behind the organization's other jobs for GitHub's.
+Only the `public` runners serve this public repository, and they are x86_64 Linux and Windows machines: the macOS
+and ARM builds stay on GitHub's runners. GitHub's runners take over in two ways:
+
+- `Plan` (and `release-crate.yml` `pick`, `.github/actions/runners`) picks GitHub's runners when a run asks for them
+  (the dispatch input *github-runners*, or the repository variable `RELEASE_RUNNERS=github`), or when the secret
+  `RUNNERS_TOKEN` (a token with the organization permission "Self-hosted runners: Read") shows no online runner of
+  that system. Without that secret the self-hosted runners are taken to be there.
+- A build that fails on a self-hosted runner is built again on GitHub's (`dist-github`, which builds only the
+  archives still missing; `publish-github`, which skips the crates already on crates.io). A Linux build checks that
+  the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
+
+`Release` and `Nightly` collect the archives once every platform built, either way, and check none is missing. They,
+`Plan`, the Homebrew formula's update and the website's deployment run on GitHub's runners.
 
 The checks (Core, Linux, Windows, TUI, Rust application, Examples, Compat) run on pull requests, and on `main` every
 three hours (skipped when `main` has not moved since the last scheduled run, `changed.yml`) and on manual runs, never on every push: a push to `main` is a pull request that already passed
