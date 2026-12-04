@@ -5267,6 +5267,8 @@
 						rt.bindProp(view, "style", () => props.backdropStyle);
 						rt.bindProp(view, "testID", () => props.backdropTestID);
 						rt.prop(view, "onPress", () => close("backdropPress"));
+						rt.prop(view, "focusable", false);
+						rt.prop(view, "accessibilityElementsHidden", true);
 						return view;
 					});
 					const popup = rt.element("view");
