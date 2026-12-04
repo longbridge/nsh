@@ -880,6 +880,8 @@ struct Node {
     left_behind: bool,
     /// `android={{ elevation }}`.
     elevation: Points,
+    /// Its corners follow its parent's ([`Prop::ParentCorners`]).
+    parent_corners: bool,
     /// `ios={{ backdropMaterial }}`.
     backdrop_material: crate::BackdropMaterial,
     /// `macos={{ backdrop }}`.
@@ -1154,6 +1156,7 @@ impl Node {
             overlay_watched: 0,
             ranked_children: false,
             elevation: Points::ZERO,
+            parent_corners: false,
             backdrop_material: crate::BackdropMaterial::default(),
             macos_backdrop: None,
             windows_backdrop: None,
@@ -1618,6 +1621,8 @@ pub struct Core<M: TextEngine> {
     restructured: Vec<Key>,
     /// The nodes whose padding or margin uses `env()` (`Node::env`).
     env_styled: rustc_hash::FxHashSet<NodeId>,
+    /// The nodes whose corners follow their parent's (`Node::parent_corners`).
+    parent_cornered: rustc_hash::FxHashSet<NodeId>,
     /// Scratch of [`Core::sync_env`].
     env_scratch: Vec<NodeId>,
     /// The keyboard's height changed since the last commit: what that
@@ -1979,6 +1984,7 @@ impl<M: TextEngine> Core<M> {
             resized: Vec::new(),
             restructured: Vec::new(),
             env_styled: Default::default(),
+            parent_cornered: Default::default(),
             env_scratch: Vec::new(),
             keyboard_moved: false,
             status_bar_nodes: Vec::new(),
@@ -3156,7 +3162,16 @@ impl<M: TextEngine> Core<M> {
                 parent,
                 child,
                 before,
-            } => self.insert(parent, child, before),
+            } => {
+                self.insert(parent, child, before)?;
+                // Its corners follow its new parent's.
+                if let Ok(key) = self.key(child)
+                    && self.nodes[key as usize].parent_corners
+                {
+                    self.mark(key, dirty::VIEW);
+                }
+                Ok(())
+            }
             Op::Remove { parent, child } => {
                 let parent = self.key(parent)?;
                 if let Some(run) = self.runs.get(&child) {
@@ -5052,6 +5067,27 @@ impl<M: TextEngine> Core<M> {
         self.set_style(id, *style)
     }
 
+    /// Marks `key`'s children whose corners follow it
+    /// ([`Prop::ParentCorners`]), and theirs, for their styles again.
+    fn mark_parent_corners(&mut self, key: Key) {
+        if self.parent_cornered.is_empty() {
+            return;
+        }
+        let children: Vec<Key> = self
+            .parent_cornered
+            .iter()
+            .filter_map(|&id| self.slots.get(id as usize).copied())
+            .filter(|&c| {
+                let n = &self.nodes[c as usize];
+                n.parent_corners && n.parent == key
+            })
+            .collect();
+        for c in children {
+            self.mark(c, dirty::VIEW);
+            self.mark_parent_corners(c);
+        }
+    }
+
     fn set_style(&mut self, id: NodeId, style: Style) -> Result<(), ApplyError> {
         let key = self.key(id)?;
         let Style {
@@ -5352,6 +5388,9 @@ impl<M: TextEngine> Core<M> {
         if hid_before != hid_after {
             self.dirty_overlays();
         }
+        // Children taking its corners (inside its borders and padding)
+        // take the new ones.
+        self.mark_parent_corners(key);
         let mut flags = 0;
         if view_changed {
             flags |= dirty::VIEW;
@@ -7003,6 +7042,24 @@ impl<M: TextEngine> Core<M> {
                     flags |= dirty::VIEW;
                 }
             }
+            Prop::ParentCorners(value) => {
+                if node.parent_corners != value {
+                    node.parent_corners = value;
+                    flags |= dirty::VIEW;
+                    if value {
+                        self.parent_cornered.insert(id);
+                    } else {
+                        self.parent_cornered.remove(&id);
+                    }
+                }
+            }
+            Prop::OwnBox(value) => {
+                if let Some(layout) = node.layout
+                    && self.layout.set_boxed(layout, value)
+                {
+                    self.needs_layout = true;
+                }
+            }
             Prop::BackdropMaterial(value) => {
                 if node.backdrop_material != value {
                     node.backdrop_material = value;
@@ -8223,6 +8280,9 @@ impl<M: TextEngine> Core<M> {
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
+        if node.parent_corners {
+            self.parent_cornered.remove(&id);
+        }
         if node.class_props.as_ref().and_then(|c| c.pointer_events)
             == Some(crate::props::PointerEvents::None)
         {
