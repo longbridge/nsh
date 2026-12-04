@@ -183,6 +183,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      # A self-hosted runner has no Android SDK of its own: one is installed
+      # into the runner's tool cache, which later releases reuse.
+      - name: Install the Android SDK (self-hosted)
+        if: inputs.shared && runner.environment == 'self-hosted' && runner.os == 'Linux'
+        uses: ./.github/actions/android-sdk
+
       - name: Install the Android platform
         if: ${{ inputs.shared }}
         run: |
