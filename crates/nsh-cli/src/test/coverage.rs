@@ -85,6 +85,7 @@ impl Coverage {
         };
         let mut report = String::new();
         let (mut lines_found, mut lines_hit) = (0, 0);
+        let mut gaps = Vec::new();
         for (path, module) in modules {
             let Some(module) = module else { continue };
             let mut lines = BTreeMap::<u32, u64>::new();
@@ -119,6 +120,19 @@ impl Coverage {
             writeln!(report, "LF:{}\nLH:{hit}\nend_of_record", lines.len()).unwrap();
             lines_found += lines.len();
             lines_hit += hit;
+            let missed: Vec<u32> = lines
+                .iter()
+                .filter(|(_, hits)| **hits == 0)
+                .map(|(line, _)| *line)
+                .collect();
+            let uncalled: Vec<&str> = functions
+                .iter()
+                .filter(|(_, _, hits)| *hits == 0)
+                .map(|(_, name, _)| name.as_str())
+                .collect();
+            if !missed.is_empty() || !uncalled.is_empty() {
+                gaps.push(gap_line(path, hit, lines.len(), &missed, &uncalled));
+            }
         }
         let dir = self.root.join(".nsh/coverage");
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", ui::path(&dir)))?;
@@ -133,8 +147,54 @@ impl Coverage {
             format!("line coverage {percent:.1}%")
         };
         ui::done(format!("{summary} ({})", ui::path(&path)));
+        let shown = gaps.len().min(MAX_GAPS);
+        for gap in &gaps[..shown] {
+            ui::plain(gap);
+        }
+        if gaps.len() > shown {
+            ui::plain(format!(
+                "  … {} more files, see the report",
+                gaps.len() - shown
+            ));
+        }
         Ok(())
     }
+}
+
+/// Files listed under the summary; the report holds the rest.
+const MAX_GAPS: usize = 20;
+
+/// One line per file that is not fully covered, for a person or an agent to act on without
+/// reading the LCOV file: `path  hit/found lines  missed <ranges>  uncalled <names>`.
+fn gap_line(path: &str, hit: usize, found: usize, missed: &[u32], uncalled: &[&str]) -> String {
+    let mut line = format!("  {path}  {hit}/{found} lines");
+    if !missed.is_empty() {
+        line.push_str("  missed ");
+        let mut first = true;
+        let mut i = 0;
+        while i < missed.len() {
+            let start = missed[i];
+            let mut end = start;
+            while i + 1 < missed.len() && missed[i + 1] == end + 1 {
+                i += 1;
+                end = missed[i];
+            }
+            if !first {
+                line.push(',');
+            }
+            first = false;
+            if start == end {
+                write!(line, "{start}").unwrap();
+            } else {
+                write!(line, "{start}-{end}").unwrap();
+            }
+            i += 1;
+        }
+    }
+    if !uncalled.is_empty() {
+        write!(line, "  uncalled {}", uncalled.join(",")).unwrap();
+    }
+    line
 }
 
 #[cfg(test)]
@@ -185,6 +245,18 @@ mod tests {
         }
         cov.write().unwrap();
         std::fs::read_to_string(root.join(".nsh/coverage/lcov.info")).unwrap()
+    }
+
+    #[test]
+    fn gap_line_folds_consecutive_lines_into_ranges() {
+        assert_eq!(
+            super::gap_line("src/a.tsx", 3, 9, &[2, 3, 4, 7, 9, 10], &["load", "save"]),
+            "  src/a.tsx  3/9 lines  missed 2-4,7,9-10  uncalled load,save"
+        );
+        assert_eq!(
+            super::gap_line("b.ts", 1, 1, &[], &["f"]),
+            "  b.ts  1/1 lines  uncalled f"
+        );
     }
 
     #[test]

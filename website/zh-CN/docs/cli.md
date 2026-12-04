@@ -165,7 +165,11 @@ NSH 生成的文件都放在 `.nsh/` 下：类型声明、runner 源码，以及
 
 ### 覆盖率
 
-运行 `nsh test --coverage` 后，应用目录中会生成 `.nsh/coverage/lcov.info`。终端会显示报告路径。有可统计的行时，终端也会显示行覆盖率百分比。
+运行 `nsh test --coverage` 后，应用目录中会生成 `.nsh/coverage/lcov.info`。终端会显示报告路径。有可统计的行时，终端也会显示行覆盖率百分比。随后每个未完全覆盖的文件占一行（最多 20 行），列出未执行的行区间和未调用的函数：
+
+```
+  src/cart.tsx  18/24 lines  missed 31-35,48  uncalled clearCart
+```
 
 报告统计测试和测试打开的应用所加载的本地 `.tsx`、`.ts`、`.jsx` 和 `.js` 模块。报告不统计测试文件、`.nsh` 下的生成文件、`node_modules` 和 Native Shell 内置模块。`nsh.json` 中 `web.host` 指定的页面宿主模块也不计入。报告中的源码路径相对于应用目录。`--coverage` 支持 `--jobs`，仅限无界面运行，不能与 `--release`、`--target` 或 `--attach` 同用。
 

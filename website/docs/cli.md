@@ -164,7 +164,11 @@ Runs the app's tests headless ([Testing](./testing-and-trace.md)): the test file
 
 ### Coverage
 
-Run `nsh test --coverage` to write `.nsh/coverage/lcov.info` in the app directory. The terminal prints the report path and the line coverage percentage when it has lines to count.
+Run `nsh test --coverage` to write `.nsh/coverage/lcov.info` in the app directory. The terminal prints the report path and the line coverage percentage when it has lines to count, then one line for each file that is not fully covered (at most 20), with its missed line ranges and uncalled functions:
+
+```
+  src/cart.tsx  18/24 lines  missed 31-35,48  uncalled clearCart
+```
 
 The report includes local `.tsx`, `.ts`, `.jsx` and `.js` modules loaded by the tests or the apps they open. It omits test files, generated files under `.nsh`, `node_modules` and Native Shell modules. The page host module set by `web.host` in `nsh.json` also does not count. Source paths in the report are relative to the app directory. `--coverage` supports `--jobs` and requires a headless run without `--release`, `--target` or `--attach`.
 
