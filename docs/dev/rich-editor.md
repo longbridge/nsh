@@ -190,7 +190,11 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. The platform's text stays while it still ends with that text: setting it
+character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
+followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
+keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
 again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
 caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
 `shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather

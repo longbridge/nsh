@@ -651,6 +651,98 @@ fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
     see(&mut app, "Sel 9-9");
 }
 
+/// On macOS the 8-byte sink context trims a three-character CJK line ("一二三",
+/// 9 UTF-8 bytes) to "二三" when the caret moves there. A Backspace then sets
+/// the sink to "一二", but if the next character arrives before that update
+/// applies, the platform reports "二三四" extending the intermediate "二三"
+/// context rather than the initial empty sink.
+#[test]
+fn on_macos_backspace_then_text_after_caret_move_preserves_cjk_text() {
+    let mut app = start_on(paragraphs(&["一二三"]), Os::MacOs, true);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("二三"));
+
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &doc("一二"));
+    sink_text(&mut app, "二三四");
+    see(&mut app, &doc("一二四"));
+}
+
+/// Same repeated `empty_sink` race when the sink held non-empty text before
+/// the caret moved onto "一二三": falling back to `set = "一二"` against
+/// "二三四" would delete "一二" and leave "二三四" instead of "一二四".
+#[test]
+fn on_macos_backspace_then_text_after_prior_edit_preserves_cjk_text() {
+    let mut app = start_on(paragraphs(&["你好", "一二三"]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "！");
+    see(&mut app, &doc("！你好|一二三"));
+    keys(&mut app, &["down", "end"]);
+    assert_eq!(sink(&app).as_deref(), Some("二三"));
+
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &doc("！你好|一二"));
+    sink_text(&mut app, "二三四");
+    see(&mut app, &doc("！你好|一二四"));
+}
+
+/// On macOS, CGEvent-based input methods and text expanders (such as OpenKey,
+/// EVKey, GoTiengViet, Espanso, and Raycast Snippets) post synthetic
+/// Backspaces (consumed by the keymap) followed immediately by replacement
+/// Unicode text. When a prior edit triggered an 8-byte context refill
+/// ("ake sủ") that the platform already applied before the next Backspace
+/// reset the sink to "make s", the replacement extends "ake sủ" ("ake sủuẻ")
+/// and must not diff against "make s" (which would delete "make s" and
+/// resurrect the deleted character).
+#[test]
+fn on_macos_cgevent_ime_backspace_then_text_across_context_refill_preserves_prefix() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "make su");
+    see(&mut app, &doc("make su"));
+
+    // Typing 'r': Backspace consumed by keymap, then 'ủ' arrives before empty_sink applies.
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủ");
+    see(&mut app, &doc("make sủ"));
+    // "make sủ" is 9 UTF-8 bytes; macOS context refill trims the sink to its last 8 bytes.
+    assert_eq!(sink(&app).as_deref(), Some("ake sủ"));
+
+    // Typing 'e': Backspace deletes 'ủ' (doc -> "make s", 6 bytes), then 'uẻ' lands
+    // in the platform sink that already applied the "ake sủ" refill.
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "ake sủuẻ");
+    see(&mut app, &doc("make suẻ"));
+    assert_eq!(sink(&app).as_deref(), Some("ke suẻ"));
+
+    // Typing ' ': 3 Backspaces restore "sure " while the platform still holds "ke suẻ".
+    keys(&mut app, &["backspace", "backspace", "backspace"]);
+    sink_text(&mut app, "ke suẻsure");
+    see(&mut app, &doc("make sure"));
+    sink_text(&mut app, "ke suẻsure ");
+    see(&mut app, &doc("make sure "));
+}
+
+/// Companion to the CGEvent IME test above: if the second Backspace +
+/// replacement arrives before the platform even applied the "ake sủ" refill,
+/// the sink still extends "make suủ" and must also produce "make suẻ".
+#[test]
+fn on_macos_cgevent_ime_when_platform_drops_intermediate_refill() {
+    let mut app = start_on(paragraphs(&[""]), Os::MacOs, true);
+    focus(&mut app);
+    sink_text(&mut app, "make su");
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủ");
+    see(&mut app, &doc("make sủ"));
+
+    // Platform never applied "ake sủ" refill; 'uẻ' appends to "make suủ".
+    keys(&mut app, &["backspace"]);
+    sink_text(&mut app, "make suủuẻ");
+    see(&mut app, &doc("make suẻ"));
+}
+
 // Placeholder and read-only.
 
 #[test]

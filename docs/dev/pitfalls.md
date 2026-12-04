@@ -1021,6 +1021,16 @@ Things that were found the hard way. Read the section of the area you change bef
   `lifecycle()` reads `background` until the next environment change), and that `WKWebView` takes a press handed to
   `mouseDown:` directly in an inactive app outside `sendInput` (`agent::mouse`).
 
+- **Repeated `empty_sink` updates can be partially applied by AppKit before the next `ChangeText`**: on macOS the
+  `RichEditor`'s sink holds up to 8 UTF-8 bytes before the caret, so a three-character CJK line (`"一二三"`, 9 bytes) or
+  an accented phrase triggers a sliding-window refill (`"二三"`, `"ake sủ"`). Once AppKit applies that refill, a
+  subsequent `Backspace` queues a second `InputValue` (`"一二"`, `"make s"`) which AppKit drops as stale if the next
+  character (fast typing, a CJK commit, or a `CGEvent`-based IME / text expander posting `kVK_Delete` + Unicode text)
+  increments the sink's edit count first. Keeping only the first `emptied` value discarded that intermediate context,
+  causing `sink_edited` to duplicate or wipe preceding text (`"一二二三四"`, `"二三四"`, `"ake sủuẻ"`). `Sink::emptied`
+  retains both the last reported text and intermediate context values (bounded) until the next report and matches the
+  longest extended prefix.
+
 ## Windows, Win32
 
 - **Git checks files out with CRLF** (`core.autocrlf=true`, Git for Windows' default), and `.rustfmt.toml`'s
