@@ -1340,41 +1340,16 @@ impl Cx {
         column = column.children(self.list_rows(shape, items, &key, false, 0..1));
         for from in (1..count - 1).step_by(RUN) {
             let end = (from + RUN).min(count - 1);
-            let mut copy = String::new();
-            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+            let plain = items[from..end].iter().all(|item| {
                 let [Block::Paragraph { content, .. }] = &item.children[..] else {
                     return false;
                 };
-                if item.checked.is_some() || !copyable_inlines(content) {
-                    return false;
-                }
-                if i != 0 {
-                    copy.push('\n');
-                }
-                let line_start = copy.len();
-                let marker = if *ordered {
-                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
-                } else {
-                    std::borrow::Cow::Borrowed(bullet(0))
-                };
-                // Match `nsh_core::selection::marker_of`: copies prepend markers up to 4 chars.
-                if marker.chars().count() <= 4 {
-                    copy.push_str(&marker);
-                    copy.push(' ');
-                }
-                let text_start = copy.len();
-                super::document::inline_text(content, &mut copy);
-                if copy.len() == text_start {
-                    // Empty items have no selected characters, so `SelectionModel` omits their marker.
-                    copy.truncate(line_start);
-                }
-                true
+                item.checked.is_none() && copyable_inlines(content)
             });
             if !plain {
                 column = column.children(self.list_rows(shape, items, &key, false, from..end));
                 continue;
             }
-            let copy: SharedString = copy.into();
             let revealed = shown.run(from);
             let block = row.block.clone();
             let cx = context.clone();
@@ -1418,22 +1393,31 @@ impl Cx {
                 let Block::List { items, .. } = &*block else {
                     unreachable!()
                 };
-                let rows = items[from..end]
-                    .iter()
-                    .zip(copy.split('\n'))
-                    .enumerate()
-                    .map(|(i, (item, line))| {
-                        let [Block::Paragraph { content, .. }] = &item.children[..] else {
-                            unreachable!()
-                        };
-                        let mut plain = String::new();
-                        super::document::inline_text(content, &mut plain);
-                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
-                        text("")
-                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
-                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
-                            .when(cx.selectable, |t| t.select_text())
-                    });
+                let (ordered, start, _) = shape;
+                let rows = items[from..end].iter().enumerate().map(|(i, item)| {
+                    let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                        unreachable!()
+                    };
+                    let mut plain = String::new();
+                    super::document::inline_text(content, &mut plain);
+                    let marker = if ordered {
+                        std::borrow::Cow::Owned(format!("{}.", start as usize + from + i))
+                    } else {
+                        std::borrow::Cow::Borrowed(bullet(0))
+                    };
+                    // Match `nsh_core::selection::marker_of` and `SelectionModel`:
+                    // copies prepend markers up to 4 chars, and an empty item has no
+                    // selected characters to take one.
+                    let marker = if !plain.is_empty() && marker.chars().count() <= 4 {
+                        format!("{marker} ")
+                    } else {
+                        String::new()
+                    };
+                    text("")
+                        .when(!marker.is_empty(), |t| t.child(text(marker)))
+                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                        .when(cx.selectable, |t| t.select_text())
+                });
                 vec![
                     view()
                         .flex_col()
