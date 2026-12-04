@@ -6450,8 +6450,13 @@ class Player {
       // A key a shortcut takes (`keyDown`, after this) is the shortcut's
       // alone, as on the native platforms, where the field never sees it: a
       // RichEditor would delete twice on Backspace, and a Return an
-      // autocomplete list binds would submit the field as well.
-      const taken = consumedShortcut(this.shortcut(e, true));
+      // autocomplete list binds would submit the field as well. The match
+      // is made once, here, before the field acts on the key: `keyDown`
+      // reuses it, so that a table the field's own events change (a submit
+      // that rebinds Return) does not match the same key again.
+      const found = this.shortcut(e, true);
+      this.fieldKey = { event: e, found };
+      const taken = consumedShortcut(found);
       if (el._events.has("onKeyPress") && !taken) {
         const key = e.key === "Backspace" || e.key === "Enter" || e.key === "Escape" || e.key?.length === 1 ? e.key : null;
         if (key) this.event(el._id, "onKeyPress", { key });
@@ -10146,6 +10151,9 @@ class Player {
   }
 
   keyDown(e) {
+    // The match a field's own handler made of this key (`wireInput`).
+    const fieldKey = this.fieldKey?.event === e ? this.fieldKey : null;
+    this.fieldKey = null;
     // A key ends a tap's mouse events (`awaitFieldFocus`).
     this.dropFieldPress();
     if (this.wasm) this.modifiersChanged(e);
@@ -10167,7 +10175,9 @@ class Player {
     const control = inRoot && !editing && (!!focus._pressable || !!link) && !this.dialogs?.length;
     // The app's shortcuts first, where the focus is (`nsh/keymap`), then
     // reported. On a control, Return and Space fire only the focus' own.
-    const found = this.shortcut(e, editing, control);
+    // A key a field heard first keeps the match made before the field
+    // acted on it, as the native targets match shortcuts before the field.
+    const found = fieldKey ? fieldKey.found : this.shortcut(e, editing, control);
     if (found <= -3) {
       const id = -3 - found;
       this.call((w) => w.nsh_key_command(id));
