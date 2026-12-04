@@ -8,6 +8,8 @@ group: tools
 # Performance report
 
 What NSH apps cost, measured. How NSH keeps them fast and how to measure your own app is in [Performance](./performance.md).
+How NSH compares with other GUI frameworks (Slint, Qt, Flutter, Tauri and the Rust GUI frameworks) on the same app,
+under real input, is in [GUI Bench](https://huacnlee.github.io/gui-bench/).
 
 ## Baselines
 
