@@ -548,14 +548,14 @@ unsafe fn owned(ptr: *mut u8, len: usize) -> Vec<u8> {
 unsafe fn owned_files(table: *const u8, count: usize) -> Vec<Vec<u8>> {
     // SAFETY: guaranteed by the caller.
     let table = unsafe { bytes(table, count * 8) };
-    table
-        .chunks_exact(8)
-        .map(|pair| {
-            let word = |at: usize| {
-                u32::from_le_bytes([pair[at], pair[at + 1], pair[at + 2], pair[at + 3]]) as usize
-            };
+    let (pairs, _) = table.as_chunks::<8>();
+    pairs
+        .iter()
+        .map(|&[p0, p1, p2, p3, l0, l1, l2, l3]| {
+            let ptr = u32::from_le_bytes([p0, p1, p2, p3]) as usize as *mut u8;
+            let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
             // SAFETY: guaranteed by the caller.
-            unsafe { owned(word(0) as *mut u8, word(4)) }
+            unsafe { owned(ptr, len) }
         })
         .collect()
 }
