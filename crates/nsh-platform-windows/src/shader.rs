@@ -548,12 +548,13 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
             .is_some_and(|(new, old)| plain(new) && plain(old) && new.overflow == old.overflow);
         shader.view.set_layer(layer);
         let reads = shader.reads(ShaderInput::Backdrop);
-        (reads.then_some(state.id), unseen)
+        (reads, unseen)
     };
-    if let Some(id) = backdrop {
+    if backdrop {
         let mut readers = surface.backdrop_readers.borrow_mut();
-        if !readers.contains(&id) {
-            readers.push(id);
+        readers.retain(crate::view::WeakView::is_alive);
+        if !readers.iter().any(|r| r.ptr_eq(&target)) {
+            readers.push(target.downgrade());
         }
     }
     if !unseen {
@@ -756,7 +757,8 @@ fn offscreen_children(
     let target = crate::render::target_bitmap(&gfx.dc, px, scale).ok()?;
     let image: ID2D1Image = target.cast().ok()?;
     let base = Mat4::new().translate(o, o);
-    let drawn = crate::render::draw_offscreen(surface, &image, scale, |cx| {
+    let owner = crate::app_window::hwnd_showing(surface, view);
+    let drawn = crate::render::draw_offscreen(surface, owner, &image, scale, |cx| {
         draw_children(cx, view, base);
     });
     if !drawn {
@@ -1203,40 +1205,76 @@ fn give(view: &NshView, input: ShaderInput, pixels: &Pixels) {
     tick(view);
 }
 
-/// Where the views whose shader reads what is behind them read it
-/// ([`take_backdrop`]), in the window's DIPs. A partial frame that meets
-/// one draws all of it ([`crate::render::frame`]): what it reads is then
-/// this frame's, never its own output of an earlier frame that the rest
-/// of the back buffer still holds. Views that no longer read it leave
-/// the surface's list.
-/// Where every view in `surface` whose shader reads what is behind it draws,
-/// in DIPs. Views that no longer read it leave the surface's list.
+/// Re-registers shader backdrop readers in `view`'s subtree when `view` is
+/// inserted into an attached tree so a scan run while detached cannot
+/// permanently drop a live shader-only reader.
+pub(crate) fn attached(view: &NshView) {
+    let surface = view.try_state().and_then(|s| {
+        s.shader
+            .as_ref()
+            .filter(|shader| shader.reads(ShaderInput::Backdrop))
+            .and_then(|shader| shader.surface.upgrade())
+    });
+    if let Some(surface) = surface
+        && let Ok(mut readers) = surface.backdrop_readers.try_borrow_mut()
+    {
+        readers.retain(crate::view::WeakView::is_alive);
+        if !readers.iter().any(|r| r.ptr_eq(view)) {
+            readers.push(view.downgrade());
+        }
+    }
+    view.with_children(|children| {
+        for child in children {
+            attached(child);
+        }
+    });
+}
+
+/// Where the views in `surface`'s main window whose shader or `backdropFilter`
+/// reads what is behind them draw, in DIPs. A partial frame that meets one
+/// draws all of it ([`crate::render::frame`]): what it reads is then this
+/// frame's, never its own output of an earlier frame that the rest of the back
+/// buffer still holds. Views that no longer read it leave the surface's list.
+#[cfg(test)]
 pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
+    backdrop_areas_in(surface, &surface.root)
+}
+
+/// Where every view under `root` whose shader or `backdropFilter` reads what is
+/// behind it draws, in DIPs. Views that are detached or no longer read it leave
+/// the surface's list. Foreign-window readers are retained without borrowing
+/// their state.
+pub(crate) fn backdrop_areas_in(surface: &Surface, root: &NshView) -> Vec<D2D_RECT_F> {
     let mut areas = Vec::new();
-    surface.backdrop_readers.borrow_mut().retain(|&id| {
-        let Some(view) = surface.view(id) else {
+    surface.backdrop_readers.borrow_mut().retain(|weak| {
+        let Some(view) = weak.upgrade() else {
             return false;
         };
-        let (shader, filter) = {
-            let s = view.state();
-            let shader = s
-                .shader
-                .as_ref()
-                .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
-            // A `backdropFilter` reads what is behind the view and the
-            // blur's reach around it: drawn again only in part, it would
-            // read its own earlier output there and draw over it twice.
-            let filter = s.style.effects.as_deref().map_or(0.0, |e| {
-                if crate::decor::layer::filters_visible(&e.backdrop_filters) {
-                    crate::decor::layer::filters_outset(&e.backdrop_filters).max(f32::MIN_POSITIVE)
-                } else {
-                    0.0
-                }
-            });
-            (shader, filter)
+        if !crate::input::holds(root, &view) {
+            // Retain live readers belonging to other roots without borrowing
+            // their `ViewState` (avoiding cross-root borrow panics during
+            // re-entrant partial paints); drop once truly detached.
+            return view.attached() || view.parent_view().is_some();
+        }
+        let Some(s) = view.try_state() else {
+            return true;
         };
-        let reads = shader || filter > 0.0;
-        if reads && let Some(area) = backdrop_area(&view, filter) {
+        let shader = s
+            .shader
+            .as_ref()
+            .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
+        let shader_overflow = shader.then(|| overflow(&s));
+        // A `backdropFilter` reads what is behind the view and the
+        // blur's reach around it: drawn again only in part, it would
+        // read its own earlier output there and draw over it twice.
+        let filter = s.style.effects.as_deref().and_then(|e| {
+            crate::decor::layer::filters_visible(&e.backdrop_filters)
+                .then(|| crate::decor::layer::filters_outset(&e.backdrop_filters))
+        });
+        let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
+        drop(s);
+        let reads = shader_overflow.is_some() || filter.is_some();
+        if reads && let Some(area) = backdrop_area_for(&view, (w, h), shader_overflow, filter) {
             areas.push(area);
         }
         reads
@@ -1244,11 +1282,15 @@ pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
     areas
 }
 
-/// Where `view` reads what is behind it: its box and overflow (and `reach`
-/// points more for a backdrop filter) in the window's DIPs, a point out for
-/// the pixels the read rounds to. `None` when it reads nothing (out of
-/// sight, or drawn offscreen under a projective transform).
-fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
+/// Where `view` reads what is behind it in the window's DIPs, a point out for
+/// the pixels the read rounds to. `None` when it reads nothing (out of sight,
+/// or drawn offscreen under a projective transform).
+fn backdrop_area_for(
+    view: &NshView,
+    (w, h): (f32, f32),
+    shader_overflow: Option<f32>,
+    filter_outset: Option<f32>,
+) -> Option<D2D_RECT_F> {
     if !in_sight(view) {
         return None;
     }
@@ -1256,13 +1298,47 @@ fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     if !world.is_affine() {
         return None;
     }
+    let mut area: Option<D2D_RECT_F> = None;
+    if let Some(o) = shader_overflow {
+        let pad = o + 1.0;
+        let drawn = crate::compose::map_bounds(
+            &world.to_3x2(),
+            &rect_f(-pad, -pad, w + 2.0 * pad, h + 2.0 * pad),
+        );
+        // `take_backdrop` captures the untransformed `(w + 2*o, h + 2*o)` strip
+        // starting at the transformed origin of `(-o, -o, w + 2*o, h + 2*o)`;
+        // union both so scaled shaders (e.g. `scaleX(0.25)`) expand damage
+        // whenever either their rendered output or their read strip is touched.
+        let origin =
+            crate::compose::map_bounds(&world.to_3x2(), &rect_f(-o, -o, w + 2.0 * o, h + 2.0 * o));
+        let read = rect_f(
+            origin.left - 1.0,
+            origin.top - 1.0,
+            w + 2.0 * o + 2.0,
+            h + 2.0 * o + 2.0,
+        );
+        area = Some(crate::view::union(&drawn, &read));
+    }
+    if let Some(outset) = filter_outset
+        && let Some((rx, ry, rw, rh)) = crate::decor::backdrop_filter_bounds(&world, w, h, outset)
+    {
+        let rect = rect_f(rx - 1.0, ry - 1.0, rw + 2.0, rh + 2.0);
+        area = Some(match area {
+            Some(prev) => crate::view::union(&prev, &rect),
+            None => rect,
+        });
+    }
+    area
+}
+
+#[cfg(test)]
+fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     let s = view.state();
-    let o = overflow(&s).max(reach) + 1.0;
     let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
-    Some(crate::compose::map_bounds(
-        &world.to_3x2(),
-        &rect_f(-o, -o, w + 2.0 * o, h + 2.0 * o),
-    ))
+    let shader_overflow = Some(overflow(&s));
+    let filter_outset = (reach > 0.0).then_some(reach);
+    drop(s);
+    backdrop_area_for(view, (w, h), shader_overflow, filter_outset)
 }
 
 /// Reads what the pass drew so far under `view`'s box and overflow (what is
@@ -1753,7 +1829,13 @@ mod tests {
         let panel = mount(&surface, 2, ShaderRole::Fill);
         panel.state_mut().frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
         set(&surface, &panel, Some(Arc::new(layer)));
-        assert!(surface.backdrop_readers.borrow().contains(&2));
+        assert!(
+            surface
+                .backdrop_readers
+                .borrow()
+                .iter()
+                .any(|r| r.ptr_eq(&panel))
+        );
         let a = backdrop_area(&panel, 0.0).expect("in sight");
         assert_eq!((a.left, a.top, a.right, a.bottom), (5.0, 15.0, 45.0, 65.0));
         panel.state_mut().style.hidden = true;
@@ -1781,7 +1863,10 @@ mod tests {
                 ..Default::default()
             }));
         }
-        surface.backdrop_readers.borrow_mut().push(2);
+        surface
+            .backdrop_readers
+            .borrow_mut()
+            .push(panel.downgrade());
         let areas = backdrop_areas(&surface);
         // 3 x the blur radius, and a point for rounding.
         let a = areas.first().expect("read");
@@ -1821,7 +1906,7 @@ mod tests {
         let paints = |layer: Option<Arc<ShaderLayer>>| {
             let _ = surface.take_damage();
             apply(&surface, &[MountItem::Shader { id: 2, layer }]);
-            view.is_queued()
+            view.is_queued_in(surface.root.id())
         };
         assert!(!paints(fill(0.5, 0.0)), "new uniforms");
         let other = Shader::compile(
@@ -2137,5 +2222,145 @@ mod tests {
             assert!(!shader.view.is_collapsed());
             assert!(shader.view.wants_frame());
         }
+    }
+
+    /// `backdrop_areas_in` scopes both shader and `backdropFilter` readers to
+    /// the root being drawn so a reader in a secondary window never widens a
+    /// partial frame in the main window (or vice versa).
+    #[test]
+    fn backdrop_areas_in_scopes_readers_to_their_own_root() {
+        let surface = surface();
+        let main_panel = mount(&surface, 2, ShaderRole::Fill);
+        let secondary_root = NshView::new(100, ViewKind::Modal);
+        secondary_root.set_invalidate(Rc::new(|_| {}));
+        apply(
+            &surface,
+            &[MountItem::Create {
+                id: 3,
+                kind: ViewKind::View,
+            }],
+        );
+        let secondary_panel = surface.view(3).expect("secondary panel");
+        secondary_panel.insert_before(&secondary_root, None);
+        {
+            let mut s = main_panel.state_mut();
+            s.frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
+            s.style.effects = Some(Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(2.0))],
+                ..Default::default()
+            }));
+        }
+        {
+            let mut s = secondary_panel.state_mut();
+            s.frame = crate::geom::rect(50.0, 60.0, 40.0, 20.0);
+            s.style.effects = Some(Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(3.0))],
+                ..Default::default()
+            }));
+        }
+        {
+            let mut readers = surface.backdrop_readers.borrow_mut();
+            readers.push(main_panel.downgrade());
+            readers.push(secondary_panel.downgrade());
+        }
+
+        // Painting main root must NOT borrow secondary_panel's state even when
+        // secondary_panel is mutably borrowed (re-entrant partial paint safety).
+        {
+            let _foreign_borrow = secondary_panel.state_mut();
+            let main_areas = backdrop_areas_in(&surface, &surface.root);
+            assert_eq!(main_areas.len(), 1);
+            assert_eq!(
+                (
+                    main_areas[0].left,
+                    main_areas[0].top,
+                    main_areas[0].right,
+                    main_areas[0].bottom
+                ),
+                (3.0, 13.0, 47.0, 67.0)
+            );
+        }
+
+        let secondary_areas = backdrop_areas_in(&surface, &secondary_root);
+        assert_eq!(secondary_areas.len(), 1);
+        assert_eq!(
+            (
+                secondary_areas[0].left,
+                secondary_areas[0].top,
+                secondary_areas[0].right,
+                secondary_areas[0].bottom
+            ),
+            (40.0, 50.0, 100.0, 90.0)
+        );
+
+        // Exiting animated reader removed from `mounter.views` stays tracked
+        // via weak view identity until actually unparented from its root.
+        surface.mounter.borrow().views.remove(2);
+        assert_eq!(backdrop_areas_in(&surface, &surface.root).len(), 1);
+        main_panel.unparent();
+        assert!(backdrop_areas_in(&surface, &surface.root).is_empty());
+    }
+
+    /// Under a non-uniform scale (e.g. `scaleX(0.25)` + `blur(10)`), backdrop
+    /// reader tracking expands in window space by `outset * length_scale(lin)`
+    /// matching `decor::backdrop_filter_bounds`, rather than scaling the blur
+    /// radius down in local space.
+    #[test]
+    fn backdrop_filter_tracks_window_space_blur_reach_under_non_uniform_scale() {
+        let surface = surface();
+        let panel = mount(&surface, 2, ShaderRole::Fill);
+        {
+            let mut s = panel.state_mut();
+            s.frame = crate::geom::rect(100.0, 100.0, 40.0, 40.0);
+            let mut transform = nsh_core::Transform::IDENTITY;
+            transform.push(nsh_core::TransformKind::ScaleX, 0.25);
+            s.style.transform = transform;
+            s.style.effects = Some(Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(10.0))],
+                ..Default::default()
+            }));
+        }
+        surface
+            .backdrop_readers
+            .borrow_mut()
+            .push(panel.downgrade());
+        let world = panel.to_root().expect("world");
+        let (rx, ry, rw, rh) =
+            crate::decor::backdrop_filter_bounds(&world, 40.0, 40.0, 30.0).expect("bounds");
+        let areas = backdrop_areas(&surface);
+        assert_eq!(areas.len(), 1);
+        let a = areas[0];
+        assert!((a.left - (rx - 1.0)).abs() < 1e-3);
+        assert!((a.top - (ry - 1.0)).abs() < 1e-3);
+        assert!((a.right - (rx + rw + 1.0)).abs() < 1e-3);
+        assert!((a.bottom - (ry + rh + 1.0)).abs() < 1e-3);
+        // Horizontal expansion must exceed the broken local-space `30 * 0.25 + 1 = 8.5` DIPs.
+        let (bx, _, bw, _) = world.bounds(0.0, 0.0, 40.0, 40.0).expect("box");
+        assert!(
+            (bx - a.left) > 15.0 && (a.right - (bx + bw)) > 15.0,
+            "horizontal blur reach must match window-space length_scale"
+        );
+    }
+
+    #[test]
+    fn scaled_shader_backdrop_reader_covers_untransformed_read_strip() {
+        let surface = surface();
+        let panel = mount(&surface, 3, ShaderRole::Fill);
+        {
+            let mut s = panel.state_mut();
+            s.frame = crate::geom::rect(10.0, 20.0, 100.0, 40.0);
+            let mut transform = nsh_core::Transform::IDENTITY;
+            transform.push(nsh_core::TransformKind::ScaleX, 0.25);
+            s.style.transform = transform;
+        }
+        let world = panel.to_root().expect("world");
+        let origin = crate::compose::map_bounds(&world.to_3x2(), &rect_f(0.0, 0.0, 100.0, 40.0));
+        let area = backdrop_area(&panel, 0.0).expect("area");
+        // `scaleX(0.25)` renders a 25pt strip, while `take_backdrop` captures
+        // the untransformed 100pt width starting at `origin.left`.
+        assert!(
+            area.left <= origin.left - 0.5 && area.right >= origin.left + 100.0,
+            "backdrop area must cover full untransformed read width: {area:?} vs origin {origin:?}"
+        );
     }
 }
