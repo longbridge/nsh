@@ -144,8 +144,8 @@ pub fn Popover(props: PopoverProps, cx: Scope<PopoverEvent>) -> impl IntoElement
         crate::popup::note_focus_origin(move || open.get(), anchor);
         presence.focus_back_on_close(
             move || open.get(),
-            move || {
-                if open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
+            move |inside| {
+                if inside && open.take_closed_by() != Some(OpenChangeReason::PressOutside) {
                     anchor.focus_back(presence.popup());
                 }
             },

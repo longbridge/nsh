@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
@@ -646,12 +653,14 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (canvas `measureText`
-through imports, cached), and runs are drawn at the positions computed here so the baseline lands where layout put
-it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
-font's advances depend on the ratio; the caches are cleared when the ratio changes. Text with numeric variants (`tabular-nums`, ...) and color emoji are measured against what the DOM draws, since
-canvas measures them differently. The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with
-CJK punctuation's line start and end rules) depend on nothing of the browser and are tested on the host
+Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (through imports,
+cached), and runs are drawn at the positions computed here so the baseline lands where layout put it. Widths are
+measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas
+`measureText` measures some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical
+sizes). Figures (digits and the signs numbers are written with) are measured by their characters and pairs, so a
+live value does not lay the hidden run out on every update; the caches are cleared when the pixel ratio changes.
+The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and
+end rules) depend on nothing of the browser and are tested on the host
 (`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
@@ -865,7 +874,9 @@ browsers' touches into what phones report:
   it lays the dialog out at the size `nsh_root_size` reports): only the app's popup and backdrop show, which the
   runtime renders in it. `slide` moves the dialog up from below the root's bottom edge (a fade with reduced motion),
   `fade` fades it; `onOpen` follows the transition. A dialog the app removes leaves the same way, then reports
-  `onClose`. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
+  `onClose`. The focus leaves the views under a dialog as it comes in and goes back to what had it as it leaves, a
+  control in the dialog under it when one dialog opened another, unless a dialog still over it keeps that out of
+  reach. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
   it, when it is removed, without `onClose`, and comes back when it is inserted again (`hideHosted` /
   `showHosted`): the browser's graph deletes a removed component's views only once they are collected.
 - **Dialogs over the window** (`createPlayer`'s `dialogs: "viewport"`, `viewportDialogs`): dialogs, sheets and alerts cover
@@ -1016,8 +1027,8 @@ browsers' touches into what phones report:
 
 ## Fonts
 
-`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, `measureText` measures
-with a fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
+`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, text is measured with a
+fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
@@ -1036,7 +1047,8 @@ backends); zoom changes go to `nsh_zoom` (`EngineControl::zoom`) before the offs
   (`refreshIndicator`) there is no spinner, and its height is where a pull refreshes and the room kept. Each change of
   the pull goes to `nsh_pull` (`pullValue`). Only touches pull (mouse
   drags never scroll), through non-passive touch events on the view, since the browser scrolls touches itself: a move past the top is prevented while it can be, and a gesture the browser
-  already scrolls stays the browser's.
+  already scrolls stays the browser's. As on the native backends, a touch takes an axis past the pan slop: one more
+  sideways than vertical never pulls, so a horizontal scroll view inside keeps it.
 - **Zooming**: a zoomable view is `touch-action: none` and pans touches (both axes, with a glide; the mouse does not
   drag it) and pinches itself; what a pan cannot take (an image not zoomed in, or at its edge) moves the nearest scroll
   view around that can go that way, and turning back moves that view back first (`chainDrag`, as UIKit's nesting and

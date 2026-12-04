@@ -144,6 +144,16 @@ impl ScrollHost for Host<'_> {
         });
     }
 
+    fn wake_after(&self, ms: u64) -> bool {
+        let weak = Rc::downgrade(self.surface);
+        let view = self.view.clone();
+        crate::input::after_ms(ms, move || {
+            if let Some(surface) = weak.upgrade() {
+                shared::hold_ended(&Host::new(&surface, &view));
+            }
+        })
+    }
+
     fn settled(&self) {
         let id = self.view.id();
         if self.surface.anim.borrow_mut().scroll_ended(id) {
@@ -377,6 +387,13 @@ pub(crate) fn drag_move(surface: &Rc<Surface>, view: &NshView, dx: f32, dy: f32)
 /// The drag ended with a velocity (points per second): a glide follows.
 pub(crate) fn drag_end(surface: &Rc<Surface>, view: &NshView, vx: f32, vy: f32) {
     shared::drag_end(&Host::new(surface, view), vx, vy);
+}
+
+/// The scroll view left the tree: cancel any active drag, thumb, wheel, or
+/// zoom gesture without firing release actions or duplicating frame callbacks,
+/// clamping rubber-banded zoom and offset back to rest limits.
+pub(crate) fn cancel_input(surface: &Rc<Surface>, view: &NshView) {
+    shared::cancel_input(&Host::new(surface, view));
 }
 
 /// True when [`draw_indicator`] may draw something for `state` (its

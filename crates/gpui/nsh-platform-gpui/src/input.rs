@@ -490,7 +490,7 @@ impl Wheel {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds.
 fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
-    crate::rt::after_ms(ms, f);
+    let _ = crate::rt::after_ms(ms, f);
 }
 
 // --- The views' hooks ---------------------------------------------------------------
@@ -1599,7 +1599,8 @@ pub(crate) fn component_key(
 /// its text selected, as in Windows' dialogs. Past the last field (the
 /// first with Shift) the key is not taken: the window's focus moves on to
 /// the embedding app's next tab stop, or wraps around when there is none
-/// ([`crate::app`], [`tab_to_edge`]).
+/// ([`crate::app`], [`tab_to_edge`]). In a modal it wraps around: nothing
+/// behind the modal takes the focus.
 fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let m = event.modifiers;
     if event.vk != VK_TAB || m.ctrl || m.alt || m.meta {
@@ -1618,8 +1619,10 @@ fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         .or_else(|| crate::native::focused_component(surface).and_then(|id| surface.view(id)))
         .or_else(|| crate::key_focus::focused(surface));
     let current = focused.and_then(|f| stops.iter().position(|v| *v == f));
-    // Past the ends the window's focus moves on ([`tab_to_edge`]).
-    let Some(next) = input::tab_stop(current, stops.len(), m.shift, false) else {
+    // Past the ends the window's focus moves on ([`tab_to_edge`]), except
+    // in a modal, which keeps it.
+    let wrap = crate::navigation::focus_in_modal(surface);
+    let Some(next) = input::tab_stop(current, stops.len(), m.shift, wrap) else {
         return false;
     };
     focus_stop(surface, &stops[next]);

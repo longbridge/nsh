@@ -1860,6 +1860,7 @@ impl<M: TextEngine> Core<M> {
             self.components.runtime.set_environment(environment);
         }
         if language_changed {
+            self.dirty_overlay_listeners();
             self.localize_platform();
         }
         // A main window that keeps its placement saves it as it changes.
@@ -3160,9 +3161,11 @@ impl<M: TextEngine> Core<M> {
             .is_some_and(|i| matches!(&i.inner, Inner::Component(inner) if inner.owner().is_none()))
     }
 
-    /// The owner of the nearest component above `host` in the tree (its
-    /// view's, or a list cell's row), else none.
-    fn owner_above(&self, host: NodeId) -> crate::element::Owner {
+    /// The owner of the nearest component above `host` in the tree (where
+    /// its view places its children, its view's, or a list cell's row),
+    /// else none; with that component's view's owner, which what JS made
+    /// there goes with (none for a row).
+    fn owner_above(&self, host: NodeId) -> (crate::element::Owner, crate::element::Owner) {
         let mut key = self.key(host).ok();
         while let Some(k) = key {
             let parent = self.nodes[k as usize].parent;
@@ -3175,22 +3178,30 @@ impl<M: TextEngine> Core<M> {
             let id = self.base_of(self.nodes[parent as usize].id);
             // What JS made is under a component through its JS children:
             // under where it places them.
-            let owner = self
+            let owners = self
                 .components
                 .instances
                 .get(&id)
                 .and_then(|inst| match &inst.inner {
-                    Inner::Component(inner) => inst
-                        .children_owner
-                        .filter(|o| o.is_live())
-                        .or_else(|| inner.owner().filter(|o| o.is_live())),
-                    _ => inst.cell_owner,
+                    Inner::Component(inner) => {
+                        let view = inner.owner().filter(|o| o.is_live());
+                        inst.children_owner
+                            .filter(|o| o.is_live())
+                            .or(view)
+                            .map(|owner| (owner, view.unwrap_or(owner)))
+                    }
+                    // A cell's row is made again in place (a recycled
+                    // cell) while JS keeps what it shows: no keeper.
+                    _ => inst
+                        .cell_owner
+                        .map(|owner| (owner, crate::element::Owner::detached())),
                 });
-            if let Some(owner) = owner {
-                return owner;
+            if let Some(owners) = owners {
+                return owners;
             }
         }
-        crate::element::Owner::detached()
+        let detached = crate::element::Owner::detached();
+        (detached, detached)
     }
 
     /// The owner a component JS made in a window JS opened renders under
@@ -3285,13 +3296,14 @@ impl<M: TextEngine> Core<M> {
                     self.restyle_view(host, inst);
                     return None;
                 }
-                let owner = self.owner_above(host);
-                let owner = if owner.is_live() {
-                    owner
+                let (owner, keeper) = self.owner_above(host);
+                let (owner, keeper) = if owner.is_live() {
+                    (owner, keeper)
                 } else {
-                    self.js_window_owner(host).unwrap_or(owner)
+                    let window = self.js_window_owner(host).unwrap_or(owner);
+                    (window, window)
                 };
-                inner.adopt(owner);
+                inner.adopt(owner, keeper);
                 // A view that fails shows nothing.
                 caught(|| inner.view()).unwrap_or_else(|message| {
                     failure = Some(message);
@@ -4520,7 +4532,11 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    out.push(Expanded::js(id, Part::JsChild));
+                    let mut e = Expanded::js(id, Part::JsChild);
+                    // An `Each` row returning its JS child unwrapped keeps the
+                    // row's key so a later update finds it (`NewChild::Kept`).
+                    e.key = el.key;
+                    out.push(e);
                 }
             }
             // Expanded above.
@@ -7001,7 +7017,7 @@ impl<M: TextEngine> Core<M> {
                     command,
                 });
             }
-            Action::FocusBack { to, from } => self.focus_back = Some((to, from)),
+            Action::FocusBack { to, from, past } => self.focus_back = Some((to, from, past)),
             Action::FocusOrigin { to } => self.note_focus_origin(to),
             Action::Dialog(mut dialog, answer) => {
                 dialog.id = self.components.next_dialog;

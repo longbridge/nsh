@@ -473,7 +473,7 @@ fn svg_drawing(
                 uri: src.uri.as_str().into(),
                 size: None,
                 scales: crate::ImageScales::NONE,
-                data: None,
+                data: src.data,
             }
             .inline();
             let Some(location) = context.locate(&source) else {

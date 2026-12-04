@@ -1263,15 +1263,16 @@ impl<P> TextContext<P> {
             return None;
         }
         let laid = self.laid_out.as_mut().filter(|l| l.content == content)?;
-        let text = if laid.text.spans == self.text.spans {
-            self.text.clone()
-        } else {
-            // A fitted text draws its scaled spans: the new metadata goes
-            // on them.
-            let mut text = (*laid.text).clone();
-            text.set_metadata(&self.text);
-            Arc::new(text)
-        };
+        let text =
+            if laid.text.spans == self.text.spans && laid.text.max_lines == self.text.max_lines {
+                self.text.clone()
+            } else {
+                // A fitted text draws its scaled spans: the new metadata goes
+                // on them.
+                let mut text = (*laid.text).clone();
+                text.set_metadata(&self.text);
+                Arc::new(text)
+            };
         laid.text = text.clone();
         self.metadata_changed = false;
         Some((text, laid.layout.clone()))
@@ -1574,8 +1575,10 @@ pub struct Core<M: TextEngine> {
     commands: Vec<(NodeId, Command)>,
     /// Where the keyboard focus goes back to in this commit, and the popup
     /// it comes back from, unless a `focus()` moves it out of that popup
-    /// ([`crate::element::ElementRef::focus_back`]).
-    focus_back: Option<(NodeId, Option<NodeId>)>,
+    /// ([`crate::element::ElementRef::focus_back`]); with the direction
+    /// it moves on past it in the Tab order
+    /// ([`crate::element::ElementRef::focus_past`]).
+    focus_back: Option<(NodeId, Option<NodeId>, Option<bool>)>,
     /// The focus the popups that give it back to these nodes opened
     /// with, when a pointer opened them
     /// ([`crate::element::ElementRef::focus_back_origin`]): one per
@@ -3052,7 +3055,12 @@ impl<M: TextEngine> Core<M> {
                 let key_events = matches!(event, EventKind::KeyDown | EventKind::KeyUp);
                 if node.events != before {
                     let relink = node.inline && (pressable(before) || pressable(node.events));
+                    let overlay_listeners = node.is_overlay()
+                        && matches!(event, EventKind::PressOutside | EventKind::Cancel);
                     self.mark(key, dirty::EVENTS);
+                    if overlay_listeners {
+                        self.dirty_overlay_listeners();
+                    }
                     if key_events {
                         self.key_ancestry_dirty = true;
                     }
@@ -3979,7 +3987,7 @@ impl<M: TextEngine> Core<M> {
         // whichever came first: the app's choice outranks a popup's
         // closing. A move inside the popup (its items' keys typed ahead of
         // the choice) or to a view that is gone does not.
-        if let Some((id, from)) = self.focus_back.take() {
+        if let Some((id, from, past)) = self.focus_back.take() {
             let origin = self
                 .focus_origins
                 .iter()
@@ -4003,7 +4011,15 @@ impl<M: TextEngine> Core<M> {
                         } if moved_out(*to)
                     )
                 });
-            if !moved {
+            // A Tab that closed the popup moves on from its trigger,
+            // however the popup opened: the key says where the focus goes.
+            let past = past.filter(|_| !moved).and_then(|forward| {
+                let key = self.key(id).ok()?;
+                Some(self.tab_neighbor(key, forward, from).unwrap_or(id))
+            });
+            if let Some(to) = past {
+                self.commands.push((to, Command::Focus));
+            } else if !moved {
                 match origin {
                     // Opened by the keyboard (or the app after a key): back
                     // to the trigger the keyboard opened it from.
@@ -4306,6 +4322,8 @@ impl<M: TextEngine> Core<M> {
         }
         let key = self.nodes.insert(Node::new(id, kind)) as Key;
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this id for the first time.
+        self.dirty_overlay_listeners();
         Ok(key)
     }
 
@@ -4321,6 +4339,8 @@ impl<M: TextEngine> Core<M> {
             return Err(ApplyError::DuplicateNode(alias));
         }
         self.insert_key(idx, key);
+        // An overlay's explicit anchor may name this alias for the first time.
+        self.dirty_overlay_listeners();
         Ok(())
     }
 
@@ -4333,6 +4353,7 @@ impl<M: TextEngine> Core<M> {
     pub(super) fn unalias(&mut self, id: NodeId) {
         if self.is_alias(id) {
             self.slots.remove(id as usize);
+            self.dirty_overlay_listeners();
         }
     }
 
@@ -4705,6 +4726,7 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
         // A native component made in its place reads its style's accent.
@@ -5064,6 +5086,9 @@ impl<M: TextEngine> Core<M> {
             has_logical,
             rtl,
         } = record;
+        let hid_before = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
         let node = &mut self.nodes[key as usize];
         node.has_logical = has_logical;
         if node.sticky.as_deref() != sticky.as_ref() {
@@ -5178,6 +5203,11 @@ impl<M: TextEngine> Core<M> {
             && node.kind == Kind::Text
             && (span_background(&node.view_style, node.id) != span_background(new_view, node.id)
                 || node.view_style.hidden != new_view.hidden);
+        // Clipping decides whether a nowrap line takes its ellipsis.
+        let clip_changed = !view_same
+            && !node.inline
+            && node.kind == Kind::Text
+            && node.view_style.overflow_hidden != new_view.overflow_hidden;
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
@@ -5203,6 +5233,9 @@ impl<M: TextEngine> Core<M> {
         node.vertical_align = vertical_align;
         // Its fill, border and corners (`terminal_layout::Role`).
         self.sync_grid_role(key);
+        if clip_changed {
+            self.mark(key, dirty::TEXT_BUILD);
+        }
         if align_changed {
             self.mark_text_block(key);
         } else if content_align_changed && let Some(place) = self.placed_in_text(key) {
@@ -5236,6 +5269,12 @@ impl<M: TextEngine> Core<M> {
             if padded && node.inline {
                 self.mark_text_block(key);
             }
+        }
+        let hid_after = self.nodes[key as usize]
+            .layout
+            .is_some_and(|l| self.layout.displays_none(l));
+        if hid_before != hid_after {
+            self.dirty_overlays();
         }
         let mut flags = 0;
         if view_changed {
@@ -7698,6 +7737,7 @@ impl<M: TextEngine> Core<M> {
             self.key_ancestry_dirty = true;
         }
         self.nodes[parent as usize].children.insert(pos, child);
+        self.dirty_overlays();
         self.raise_heights(child);
         self.key_content_changed(parent);
         self.rank_noted(child);
@@ -7860,6 +7900,7 @@ impl<M: TextEngine> Core<M> {
             self.queue_positions(parent);
         }
         self.nodes[key as usize].parent = NO_KEY;
+        self.dirty_overlays();
         if self.nodes[key as usize].states & crate::tailwind::state::FOCUS_WITHIN != 0 {
             // The focus left the views around it with it.
             self.focus_moved = true;
@@ -8015,6 +8056,10 @@ impl<M: TextEngine> Core<M> {
             self.forget_outer(key);
             self.parent_lists.retain(|&k| k != key);
         }
+        if self.nodes[key as usize].is_overlay() {
+            self.dirty_overlays();
+        }
+        self.dirty_overlay_listeners();
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -8056,7 +8101,7 @@ impl<M: TextEngine> Core<M> {
             self.roots.retain(|&k| k != key);
         }
         if let Some(state) = node.root.as_ref().and_then(|r| r.overlay.as_ref()) {
-            self.overlay_released(key, state.wrapper);
+            self.overlay_released(key, state.wrapper, state.host.is_some());
         }
         if let Some(root) = node.root.as_ref()
             && root.status_bar.is_some()
@@ -8370,6 +8415,64 @@ impl<M: TextEngine> Core<M> {
         Ok(found)
     }
 
+    /// The stop after `key` in the Tab order (`forward`) or before it, as
+    /// the keyboard focus would move from it: of the dialog `key` is in, or
+    /// else its window's root view, depth first in the app's tree (an
+    /// overlay where the app put it), wrapping around at the ends. The
+    /// stops are those of [`Self::first_control`]; not under `skip` (the
+    /// popup closing), another modal, an overlay not shown or a hidden
+    /// subtree. `None` when no other view is a stop.
+    fn tab_neighbor(&self, key: Key, forward: bool, skip: Option<Key>) -> Option<NodeId> {
+        let mut scope = key;
+        while self.nodes[scope as usize].parent != NO_KEY
+            && self.nodes[scope as usize].kind != Kind::Modal
+        {
+            scope = self.nodes[scope as usize].parent;
+        }
+        let mut stops = Vec::new();
+        let mut at = None;
+        let mut stack = vec![scope];
+        while let Some(k) = stack.pop() {
+            let node = &self.nodes[k as usize];
+            let hidden = (k != scope && node.kind == Kind::Modal)
+                || Some(k) == skip
+                || (node.kind == Kind::Overlay && self.overlay(k).is_none_or(|s| s.host.is_none()))
+                || node.layout.is_some_and(|l| self.layout.displays_none(l));
+            if hidden {
+                continue;
+            }
+            let disabled = node.states & crate::tailwind::state::DISABLED != 0;
+            let focusable = node.props.as_ref().and_then(|p| p.focusable);
+            let stop = !disabled
+                && match node.input {
+                    Some(_) => focusable != Some(false),
+                    None => {
+                        focusable == Some(true)
+                            || (focusable.is_none()
+                                && node.mounted_events().contains(EventKind::Press))
+                    }
+                };
+            if k == key {
+                at = Some(stops.len());
+                stops.push(node.id);
+            } else if stop {
+                stops.push(node.id);
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+        let at = at?;
+        let n = stops.len();
+        if n < 2 {
+            return None;
+        }
+        let next = if forward {
+            (at + 1) % n
+        } else {
+            (at + n - 1) % n
+        };
+        Some(stops[next])
+    }
+
     fn is_ancestor(&self, ancestor: Key, mut key: Key) -> bool {
         while key != NO_KEY {
             if key == ancestor {
@@ -8547,38 +8650,40 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         node.inline = inline;
-        if node.kind != Kind::Text {
-            // Other elements inside text are not supported; they are ignored.
-            return;
-        }
-        if inline {
-            // Block -> span: spans have no layout node or native view; the
-            // span keeps the style for when it is a block again.
-            if let Some(l) = node.layout.take() {
-                if node.base_layout.is_none() {
-                    node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+        if node.kind == Kind::Text {
+            if inline {
+                // Block -> span: spans have no layout node or native view; the
+                // span keeps the style for when it is a block again.
+                if let Some(l) = node.layout.take() {
+                    if node.base_layout.is_none() {
+                        node.base_layout = Some(Box::new(self.layout.style(l).clone()));
+                    }
+                    self.layout.remove(l);
                 }
-                self.layout.remove(l);
-            }
-            if node.created {
-                node.created = false;
-                self.mount.push(MountItem::Delete { id: node.id });
-            }
-        } else {
-            // A fixed text keeps its style: the layout node takes it with
-            // the position it is fixed at ([`Self::sync_layout_style`]).
-            let style = if node.fixed_view {
-                node.base_layout.as_deref().cloned()
+                if node.created {
+                    node.created = false;
+                    self.mount.push(MountItem::Delete { id: node.id });
+                }
             } else {
-                node.base_layout.take().map(|b| *b)
+                // A fixed text keeps its style: the layout node takes it with
+                // the position it is fixed at ([`Self::sync_layout_style`]).
+                let style = if node.fixed_view {
+                    node.base_layout.as_deref().cloned()
+                } else {
+                    node.base_layout.take().map(|b| *b)
+                }
+                .unwrap_or_default();
+                let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
+                let layout = self.layout.new_leaf_with_context(style, cx);
+                self.layout.set_tag(layout, key);
+                node.layout = Some(layout);
+                self.mark(key, dirty::TEXT_BUILD);
             }
-            .unwrap_or_default();
-            let cx = LeafContext::Text(Box::new(TextContext::new(Arc::default())));
-            let layout = self.layout.new_leaf_with_context(style, cx);
-            self.layout.set_tag(layout, key);
-            node.layout = Some(layout);
-            self.mark(key, dirty::TEXT_BUILD);
         }
+        // Other elements inside text are not supported; they are ignored. A
+        // watched span changing its inline context can change the block that
+        // listens for its hint.
+        self.dirty_overlay_listeners();
     }
 
     /// Creates the native views of `key`'s subtree if needed, wiring up the
@@ -8703,6 +8808,7 @@ impl<M: TextEngine> Core<M> {
             });
         }
         self.mark(key, flags);
+        self.dirty_overlays();
         if !kind.is_container() {
             return;
         }
@@ -9497,10 +9603,20 @@ impl<M: TextEngine> Core<M> {
         let node = &self.nodes[key as usize];
         // Its own style's and classes' (`numberOfLines`, `textOverflow`).
         let class = node.class_props.as_deref();
-        let max_lines = class.and_then(|c| c.number_of_lines).unwrap_or(0);
-        let ellipsize = class.and_then(|c| c.ellipsize).unwrap_or_default();
+        let explicit_ellipsize = class.and_then(|c| c.ellipsize);
+        let ellipsize = explicit_ellipsize.unwrap_or_default();
         let inherited = self.inherited_text_style(key);
         let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
+        // As in CSS, a nowrap line that clips and sets an ellipsis is cut
+        // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
+        let clamps_nowrap = no_wrap == Some(true)
+            && node.view_style.overflow_hidden
+            && explicit_ellipsize.is_some_and(|mode| mode != crate::EllipsizeMode::Clip);
+        let max_lines = match class.and_then(|c| c.number_of_lines) {
+            Some(lines) if lines > 0 => lines,
+            _ if clamps_nowrap => 1,
+            _ => 0,
+        };
         let (align, physical) = node
             .text_style
             .text_align
@@ -10120,6 +10236,7 @@ impl<M: TextEngine> Core<M> {
             self.fonts_changed();
         }
         if self.layout.set_grid(grid) {
+            self.dirty_overlays();
             self.needs_layout = true;
         }
     }
@@ -10968,6 +11085,54 @@ impl<M: TextEngine> Core<M> {
                 });
                 continue;
             }
+            if let Some(lines) = lines_in_box(engine, cache, cx, typeset(size.width), size.height) {
+                // A box shorter than its lines (a fixed height, no or a
+                // larger `numberOfLines`): the lines that fit, the last one
+                // cut as the text says (an ellipsis by default, `text-clip`
+                // none), as CoreText does in a frame. Laid out on its own,
+                // as a fitted text.
+                if matches!(&cx.laid_out, Some(l) if l.content == content && l.text.max_lines == lines)
+                {
+                    continue;
+                }
+                let mut clamped = (*cx.text).clone();
+                clamped.max_lines = lines;
+                let text = Arc::new(clamped);
+                let prepared = engine.prepare_with(&text, &cx.alignments, &cx.options);
+                let text_layout =
+                    engine.layout(&prepared, Size::new(typeset(size.width), size.height));
+                cx.laid_out = Some(LaidText {
+                    content,
+                    layout: text_layout.clone(),
+                    text: text.clone(),
+                });
+                cx.metadata_changed = false;
+                if report_lines {
+                    self.events.push(crate::element::JsEvent::Event(
+                        id,
+                        EventKind::TextLayout,
+                        text_lines(engine, &text, &text_layout),
+                    ));
+                    keep_geometry(
+                        &self.geometry_engine,
+                        &mut self.geometries,
+                        id,
+                        &text_layout,
+                        &text,
+                        &cx.spacers,
+                    );
+                }
+                if !text.attachments.is_empty() {
+                    placements.push((key, text_layout.clone(), content));
+                }
+                self.mount.push(MountItem::Text {
+                    id,
+                    text,
+                    layout: text_layout,
+                    content,
+                });
+                continue;
+            }
             let text_layout = match &cx.laid_out {
                 Some(l) if l.content == content => continue,
                 // Only moved (padding, vertical alignment): the same layout.
@@ -11630,6 +11795,23 @@ impl<M: TextEngine> Core<M> {
             .expect("list")
             .loads_at_start = events.contains(EventKind::LoadMoreAtStart);
         let mut anchor = 0.0;
+        // Extras first: a footer that shrank moves the content's end, and
+        // rows measured after it are judged against the offset the
+        // shrunk content allows (#3925).
+        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
+            .into_iter()
+            .zip(extras)
+        {
+            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
+                continue;
+            }
+            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
+                let size = main_of(self.rounded_layout(cell_layout).size);
+                let list = self.nodes[key as usize].list.as_mut().expect("list");
+                anchor += list.measured_extra(kind, size);
+            }
+        }
+
         for &(index, cell) in &ready {
             // Waiting for JS's render: it keeps its estimate (or the size
             // measured last) until the holder arrives and lays it out
@@ -11642,19 +11824,6 @@ impl<M: TextEngine> Core<M> {
                 let size = main_of(self.rounded_layout(cell_layout).size);
                 let list = self.nodes[key as usize].list.as_mut().expect("list");
                 anchor += list.measured(index, size);
-            }
-        }
-        for (kind, extra) in [ExtraKind::Header, ExtraKind::Footer, ExtraKind::Empty]
-            .into_iter()
-            .zip(extras)
-        {
-            if self.awaiting_renders.binary_search(&extra.cell).is_ok() {
-                continue;
-            }
-            if let Some(cell_layout) = self.nodes.get(extra.cell as usize).and_then(|c| c.layout) {
-                let size = main_of(self.rounded_layout(cell_layout).size);
-                let list = self.nodes[key as usize].list.as_mut().expect("list");
-                anchor += list.measured_extra(kind, size);
             }
         }
 
@@ -12524,6 +12693,52 @@ fn keep_geometry(
 }
 
 /// The lines of `layout` with their characters.
+/// How many lines of a wrapping text fit a box `height` tall when its
+/// lines are taller: `None` when they all fit, the text does not wrap, or
+/// its `numberOfLines` already keeps fewer. At least one line shows (cut).
+fn lines_in_box<M: TextEngine>(
+    engine: &M,
+    cache: &mut MeasureCache,
+    cx: &mut TextContext<M::Prepared>,
+    width: Points,
+    height: Points,
+) -> Option<u32> {
+    // Half a point of slack: rounding of the box to device pixels.
+    const SLACK: f32 = 0.5;
+    if cx.text.no_wrap || cx.text.text.is_empty() {
+        return None;
+    }
+    let measured = measure_text(engine, cache, cx, Some(width.0));
+    if measured.height.0 <= height.0 + SLACK {
+        return None;
+    }
+    let prepared = cx
+        .prepared
+        .get_or_insert_with(|| engine.prepare_with(&cx.text, &cx.alignments, &cx.options));
+    let layout = engine.layout(prepared, Size::new(width, measured.height));
+    let lines = engine.lines(&layout);
+    let (fit, total) = match lines.as_slice() {
+        [] => return None,
+        // An engine reporting the block as one line (the estimating
+        // one): lines as tall as it says, one under the other.
+        [line] if line.height > Points::ZERO => (
+            ((height.0 + SLACK) / line.height.0).floor() as u32,
+            (measured.height.0 / line.height.0).round() as u32,
+        ),
+        [_] => return None,
+        lines => (
+            lines
+                .iter()
+                .take_while(|l| (l.y + l.height).0 <= height.0 + SLACK)
+                .count() as u32,
+            lines.len() as u32,
+        ),
+    };
+    let fit = fit.max(1);
+    let limit = cx.text.max_lines;
+    (fit < total && (limit == 0 || fit < limit)).then_some(fit)
+}
+
 fn text_lines<M: TextEngine>(
     engine: &M,
     text: &AttributedText,

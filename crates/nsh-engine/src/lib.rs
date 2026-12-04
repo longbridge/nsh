@@ -111,9 +111,16 @@ const ENGINE_STACK_SIZE: usize = 8 * 1024 * 1024;
 /// How often the performance monitor is read for `perfStats()` while it
 /// measures.
 const PERF_STATS_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the performance monitor reads what the app holds (a walk of
+/// the JS heap) when no idle collection read it: an app that only changes
+/// what its nodes show collects nothing.
+const PERF_MEMORY_INTERVAL: Duration = IDLE_GC_LONGEST;
 /// Minimum time between idle cycle collections. QuickJS frees acyclic
 /// garbage immediately; only cycles (such as detached node subtrees, whose
-/// parent/child links reference each other) wait for the collector.
+/// parent/child links reference each other) wait for the collector. The
+/// engine collects only after commits that made or detached nodes
+/// ([`State::nodes_changed_since_gc`]): other garbage holds no native view
+/// and is left to QuickJS's own collections, which run as the heap grows.
 const IDLE_GC_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long the engine has had nothing to do (no message, no timer due)
@@ -2492,6 +2499,9 @@ struct Driver<M: TextEngine + 'static> {
     /// once; its views stay as they were and no JS runs any more.
     stopped: bool,
     last_gc: Instant,
+    /// When the performance monitor last read what the app holds
+    /// ([`PERF_MEMORY_INTERVAL`]).
+    last_memory: Instant,
     /// When a message or a due timer last gave the engine work
     /// ([`IDLE_GC_QUIET`]).
     last_active: Instant,
@@ -2737,7 +2747,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             perf: None,
             perf_stats_at: None,
             perf_commit: perf::CommitTiming::default(),
-            committed_since_gc: false,
+            nodes_changed_since_gc: false,
             hot: Vec::new(),
             scroll_events: FxHashMap::default(),
             touch_move: None,
@@ -2786,6 +2796,7 @@ impl<M: TextEngine + 'static> Driver<M> {
             assets: config.assets.clone(),
             stopped: false,
             last_gc: Instant::now(),
+            last_memory: Instant::now(),
             last_active: Instant::now(),
             last_display_frame: None,
             posts: posts.clone(),
@@ -2925,7 +2936,7 @@ impl<M: TextEngine + 'static> Driver<M> {
     /// idle collection (the system's time, whatever the clock).
     fn deadline(&self) -> Option<Instant> {
         let gc_deadline =
-            (self.script.is_some() && self.state.committed_since_gc).then(|| self.next_gc());
+            (self.script.is_some() && self.state.nodes_changed_since_gc).then(|| self.next_gc());
         let due = if self.clock.is_manual() {
             None
         } else {
@@ -2938,7 +2949,8 @@ impl<M: TextEngine + 'static> Driver<M> {
     }
 
     /// Reads the performance monitor for `perfStats()` when a reading is
-    /// due, once a second while it measures.
+    /// due, once a second while it measures, and what the app holds when
+    /// no idle collection read it for [`PERF_MEMORY_INTERVAL`].
     fn read_perf_stats(&mut self) {
         let Some(at) = self.state.perf_stats_at else {
             return;
@@ -2948,6 +2960,9 @@ impl<M: TextEngine + 'static> Driver<M> {
             return;
         }
         self.state.perf_stats_at = Some(now + PERF_STATS_INTERVAL);
+        if now >= self.last_memory + PERF_MEMORY_INTERVAL {
+            self.read_memory();
+        }
         let Some(stats) = self.state.perf.as_ref().map(|m| m.snapshot().stats()) else {
             return;
         };
@@ -3287,41 +3302,49 @@ impl<M: TextEngine + 'static> Driver<M> {
         (self.last_gc + IDLE_GC_INTERVAL).max(quiet)
     }
 
-    /// Collects cycles when the engine has been idle long enough, so
-    /// released nodes free their views.
+    /// Collects cycles when the engine has been idle long enough after
+    /// nodes were made or detached, so released nodes free their views.
     fn collect_if_idle(&mut self) {
-        if let Some(script) = &self.script
-            && self.state.committed_since_gc
-            && Instant::now() >= self.next_gc()
-        {
-            let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
-            script.collect_garbage();
-            if let Some(start) = start {
-                let pause = start.elapsed();
-                if self.state.trace {
-                    log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
-                }
-                if let Some(monitor) = &self.state.perf {
-                    monitor.record_gc(pause);
-                }
-            }
-            // What the app holds, for the performance monitor: read here,
-            // when the heap was just walked and nothing waits.
-            if let Some(monitor) = &self.state.perf {
-                let (js_heap, js_objects) = script.heap_usage();
-                monitor.set_memory(perf::MemorySample {
-                    js_heap,
-                    js_objects,
-                    nodes: self.state.core.node_count() as u64,
-                    node_ids: self.state.core.node_id_room() as u64,
-                });
-            }
-            self.last_gc = Instant::now();
-            self.state.committed_since_gc = false;
-            let batch = self.state.commit(Some(script));
-            self.state.submit_mount(&*self.sink, batch);
-            self.state.run_on_main_thread(&*self.sink);
+        let Some(script) = &self.script else {
+            return;
+        };
+        if !self.state.nodes_changed_since_gc || Instant::now() < self.next_gc() {
+            return;
         }
+        let start = (self.state.trace || self.state.perf.is_some()).then(Instant::now);
+        script.collect_garbage();
+        if let Some(start) = start {
+            let pause = start.elapsed();
+            if self.state.trace {
+                log::info!(target: "nsh::perf", "gc: {}µs", pause.as_micros());
+            }
+            if let Some(monitor) = &self.state.perf {
+                monitor.record_gc(pause);
+            }
+        }
+        // Read here, when the heap was just walked and nothing waits.
+        self.read_memory();
+        self.last_gc = Instant::now();
+        self.state.nodes_changed_since_gc = false;
+        let batch = self.state.commit(self.script.as_ref());
+        self.state.submit_mount(&*self.sink, batch);
+        self.state.run_on_main_thread(&*self.sink);
+    }
+
+    /// What the app holds, for the performance monitor (a walk of the JS
+    /// heap); nothing without one.
+    fn read_memory(&mut self) {
+        let (Some(script), Some(monitor)) = (&self.script, &self.state.perf) else {
+            return;
+        };
+        let (js_heap, js_objects) = script.heap_usage();
+        monitor.set_memory(perf::MemorySample {
+            js_heap,
+            js_objects,
+            nodes: self.state.core.node_count() as u64,
+            node_ids: self.state.core.node_id_room() as u64,
+        });
+        self.last_memory = Instant::now();
     }
 
     fn check_stopped(&mut self) {
@@ -3387,7 +3410,10 @@ struct State<M: TextEngine> {
     /// The core's share of the wake-up being measured (`layout`, `ops`,
     /// `items`; `js` is the rest of the wake-up).
     perf_commit: perf::CommitTiming,
-    committed_since_gc: bool,
+    /// Whether a commit since the last idle collection made or detached
+    /// nodes ([`changes_nodes`]): only then can JS hold node cycles that
+    /// wait for the collector to free their views.
+    nodes_changed_since_gc: bool,
     /// The embedding app's channel: its URL handler sees the app's URLs
     /// first.
     host: HostChannel,
@@ -3817,6 +3843,65 @@ impl Net {
 }
 
 impl<M: TextEngine> State<M> {
+    /// Hands the events taken from the core (`self.events`) out, in order:
+    /// those on a Rust component's nodes to the component, the rest to JS.
+    fn deliver_events(&mut self, script: Option<&Script>) {
+        let mut events = std::mem::take(&mut self.events);
+        for event in events.drain(..) {
+            match event {
+                JsEvent::Event(id, event, payload) => {
+                    if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
+                        dispatch_key(
+                            script,
+                            &mut self.core,
+                            &mut self.key_path,
+                            id,
+                            event,
+                            &payload,
+                        );
+                    } else if !self.core.component_event(id, event, &payload)
+                        && let Some(script) = script
+                    {
+                        script.dispatch_event(id, event, &payload);
+                    }
+                }
+                JsEvent::LayoutListener {
+                    host,
+                    id,
+                    listener,
+                    frame,
+                } => {
+                    self.core.component_layout(host, id, &listener, frame);
+                }
+                // Without JS nothing waits for them.
+                other => {
+                    if let Some(script) = script {
+                        script.deliver(other);
+                    }
+                }
+            }
+        }
+        // Keep the buffer's capacity; what delivering queued stays queued.
+        events.append(&mut self.events);
+        self.events = events;
+    }
+
+    /// What earlier input in this batch made the core queue for JS (a Rust
+    /// component's `onPress` from a key, ...) reaches JS before the next
+    /// input's handlers run, so JS hears events in the order they happened
+    /// (#4256). Without this, a plain view's event, handed to JS at once,
+    /// would overtake them: they wait for the commit.
+    fn deliver_queued_events(&mut self, script: Option<&Script>) {
+        if !self.core.has_events() {
+            return;
+        }
+        // A task's posts come before its result, as in `commit`.
+        if let Some(script) = script {
+            script.run_posted();
+        }
+        self.core.take_events(&mut self.events);
+        self.deliver_events(script);
+    }
     /// Ends the measured wake-up that began at `started`
     /// ([`EngineControl::set_perf_monitor`]).
     fn record_perf(&mut self, started: Option<Instant>) {
@@ -4099,40 +4184,7 @@ impl<M: TextEngine> State<M> {
             // The core's events (layouts, ends reached, ...) on a Rust
             // component's nodes are the component's; the rest are JS's, in
             // order with Rust components' events and calls' results.
-            for event in self.events.drain(..) {
-                match event {
-                    JsEvent::Event(id, event, payload) => {
-                        if matches!(event, EventKind::KeyDown | EventKind::KeyUp) {
-                            dispatch_key(
-                                script,
-                                &mut self.core,
-                                &mut self.key_path,
-                                id,
-                                event,
-                                &payload,
-                            );
-                        } else if !self.core.component_event(id, event, &payload)
-                            && let Some(script) = script
-                        {
-                            script.dispatch_event(id, event, &payload);
-                        }
-                    }
-                    JsEvent::LayoutListener {
-                        host,
-                        id,
-                        listener,
-                        frame,
-                    } => {
-                        self.core.component_layout(host, id, &listener, frame);
-                    }
-                    // Without JS nothing waits for them.
-                    other => {
-                        if let Some(script) = script {
-                            script.deliver(other);
-                        }
-                    }
-                }
-            }
+            self.deliver_events(script);
             if let Some(script) = script {
                 script.take_ops(&mut self.ops);
             }
@@ -4142,6 +4194,7 @@ impl<M: TextEngine> State<M> {
             // for Rust classes.
             let mut ops = self.ops.drain(..);
             while let Some(op) = ops.next() {
+                self.nodes_changed_since_gc |= changes_nodes(&op);
                 match self.core.apply(op) {
                     Ok(()) => {}
                     Err(err) if err.is_fatal() => {
@@ -4224,7 +4277,6 @@ impl<M: TextEngine> State<M> {
         {
             keep_last_sets(&mut batch.items, &mut self.sets_seen);
         }
-        self.committed_since_gc |= op_count > 0;
         if self.perf.is_some() && (op_count > 0 || merged.is_some()) {
             let c = &mut self.perf_commit;
             c.layout += start.elapsed().saturating_sub(js);
@@ -4495,6 +4547,8 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
                 }
                 return true;
             }
+            // Events earlier input queued for JS go before this one's.
+            state.deliver_queued_events(script);
             if !matches!(&payload, EventPayload::Touch(t) if t.phase == nsh_core::TouchPhase::Move)
             {
                 state.dispatch_mouse_moves(script);
@@ -4864,6 +4918,17 @@ fn sets_whole(item: &nsh_core::MountItem, run: u32) -> Option<(u8, nsh_core::Nod
 
 /// The most ops an emptied op buffer keeps room for.
 const RETAINED_OPS: usize = 16 * 1024;
+
+/// Whether `op` may leave JS node objects that only the cycle collector
+/// frees: a node made (perhaps never inserted) or detached. `Insert` moves
+/// a node that stays reachable, a `Placeholder` follows its own `Create`,
+/// and the rest change what live nodes show.
+fn changes_nodes(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Create { .. } | Op::CreateText { .. } | Op::Remove { .. }
+    )
+}
 
 /// Gives back what a large commit (a screen made at once, a long list
 /// bound) grew the emptied op buffer to: it and the runtime's take turns

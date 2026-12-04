@@ -102,7 +102,7 @@ use objc2_app_kit::{
     NSDocumentTypeDocumentAttribute, NSEvent, NSEventModifierFlags, NSEventType,
     NSExcludedElementsDocumentAttribute, NSHTMLTextDocumentType, NSModalPanelRunLoopMode,
     NSModalResponse, NSModalResponseAbort, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF,
-    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSWorkspace,
+    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSScreen, NSTextField, NSView, NSWorkspace,
     NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
@@ -125,6 +125,19 @@ struct Shown {
     order: Vec<usize>,
     /// Where it shows.
     shows: Shows,
+    /// Where the keyboard focus was in the surface's window when it
+    /// showed: the view (an input or another key stop), or `None` for no
+    /// view (the root or the window). It goes back there when the alert
+    /// closes, as on Linux and in AppKit's own panels; else AppKit's key
+    /// window change can hand it to the window's first key view (the
+    /// first text field, a settings page's search).
+    focus_before: Option<FocusBefore>,
+}
+
+/// The focus to restore when an alert closes ([`Shown::focus_before`]).
+struct FocusBefore {
+    window: objc2::rc::Weak<objc2_app_kit::NSWindow>,
+    view: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Where an alert shows ([`show_dialog`]).
@@ -1085,6 +1098,7 @@ fn show_dialog(surface: &Rc<Surface>, dialog: &AlertDialogRequest) {
             alert: alert.clone(),
             answer,
             order,
+            focus_before: focus_before(surface),
             shows: if window.is_some() {
                 Shows::Sheet
             } else {
@@ -1117,7 +1131,74 @@ fn closed(alert: &NSAlert, response: NSModalResponse) {
         Some(s.dialogs.remove(at))
     });
     if let Some(shown) = shown {
+        // Before the answer: a focus the app moves in answer to it wins.
+        if let (Some(surface), Some(before)) = (shown.surface.upgrade(), &shown.focus_before) {
+            restore_focus(&surface, before);
+        }
         shown.answer.answer(answered_index(&shown.order, response));
+    }
+}
+
+/// The NSH view holding the keyboard focus in `window`: the first
+/// responder's view or, for a field's field editor, its nearest NSH
+/// ancestor (the input). `None` when the window or no view holds it.
+fn focused_view(window: &objc2_app_kit::NSWindow) -> Option<Retained<NSView>> {
+    let responder = window.firstResponder()?;
+    let mut view = responder.downcast::<NSView>().ok()?;
+    loop {
+        if crate::view::NshView::from_ns(&view).is_some() {
+            return Some(view);
+        }
+        view = crate::view::superview(&view)?;
+    }
+}
+
+/// Where the focus is in `surface`'s window as an alert shows
+/// ([`Shown::focus_before`]); `None` for a surface in no window.
+fn focus_before(surface: &Surface) -> Option<FocusBefore> {
+    let window = surface.root.ns().window()?;
+    let root = crate::input::root_in(surface, &window);
+    let view = focused_view(&window).filter(|v| !std::ptr::eq(&**v, root.ns()));
+    Some(FocusBefore {
+        window: objc2::rc::Weak::from_retained(&window),
+        view: view.map(|v| objc2::rc::Weak::from_retained(&v)),
+    })
+}
+
+/// Puts the focus back where it was when the alert showed: in the view
+/// that had it, the caret of an input at the end (as `focus()` puts it,
+/// AppKit would select its whole text), or on the root when no view had it
+/// or that view is gone, hidden or no longer focusable.
+fn restore_focus(surface: &Surface, before: &FocusBefore) {
+    let Some(window) = before.window.load() else {
+        return;
+    };
+    let root = crate::input::root_in(surface, &window);
+    let previous = before
+        .view
+        .as_ref()
+        .and_then(|w| w.load())
+        .filter(|v| {
+            v.window().is_some_and(|w| std::ptr::eq(&*w, &*window))
+                && !v.isHiddenOrHasHiddenAncestor()
+        })
+        .and_then(|v| crate::view::NshView::from_ns(&v));
+    let now = focused_view(&window);
+    if let Some(view) = previous {
+        if now.as_deref().is_some_and(|n| std::ptr::eq(n, view.ns())) {
+            return;
+        }
+        if view.kind() == nsh_core::ViewKind::Input {
+            if view.seen_by_keys() {
+                crate::text_input::focus(&view);
+                return;
+            }
+        } else if crate::input::is_key_stop(&view) && window.makeFirstResponder(Some(view.ns())) {
+            return;
+        }
+    }
+    if now.is_some_and(|v| !std::ptr::eq(&*v, root.ns())) {
+        window.makeFirstResponder(Some(root.ns()));
     }
 }
 

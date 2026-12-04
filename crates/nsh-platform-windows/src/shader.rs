@@ -461,6 +461,10 @@ thread_local! {
     static PENDING: RefCell<Vec<NshView>> = RefCell::default();
 }
 
+pub(crate) fn clear_thread_cache() {
+    let _ = SIGNALS.try_with(|s| s.borrow_mut().clear());
+}
+
 fn is_screen(role: Option<ShaderRole>) -> bool {
     matches!(
         role,
@@ -1154,12 +1158,26 @@ pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
         let Some(view) = surface.view(id) else {
             return false;
         };
-        let reads = view
-            .state()
-            .shader
-            .as_ref()
-            .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
-        if reads && let Some(area) = backdrop_area(&view) {
+        let (shader, filter) = {
+            let s = view.state();
+            let shader = s
+                .shader
+                .as_ref()
+                .is_some_and(|s| s.renderer.is_some() && s.reads(ShaderInput::Backdrop));
+            // A `backdropFilter` reads what is behind the view and the
+            // blur's reach around it: drawn again only in part, it would
+            // read its own earlier output there and draw over it twice.
+            let filter = s.style.effects.as_deref().map_or(0.0, |e| {
+                if crate::decor::layer::filters_visible(&e.backdrop_filters) {
+                    crate::decor::layer::filters_outset(&e.backdrop_filters).max(f32::MIN_POSITIVE)
+                } else {
+                    0.0
+                }
+            });
+            (shader, filter)
+        };
+        let reads = shader || filter > 0.0;
+        if reads && let Some(area) = backdrop_area(&view, filter) {
             areas.push(area);
         }
         reads
@@ -1167,11 +1185,11 @@ pub(crate) fn backdrop_areas(surface: &Surface) -> Vec<D2D_RECT_F> {
     areas
 }
 
-/// Where `view` reads what is behind it: its box and overflow in the
-/// window's DIPs, a point out for the pixels the read rounds to. `None`
-/// when it reads nothing (out of sight, or drawn offscreen under a
-/// projective transform).
-fn backdrop_area(view: &NshView) -> Option<D2D_RECT_F> {
+/// Where `view` reads what is behind it: its box and overflow (and `reach`
+/// points more for a backdrop filter) in the window's DIPs, a point out for
+/// the pixels the read rounds to. `None` when it reads nothing (out of
+/// sight, or drawn offscreen under a projective transform).
+fn backdrop_area(view: &NshView, reach: f32) -> Option<D2D_RECT_F> {
     if !in_sight(view) {
         return None;
     }
@@ -1180,7 +1198,7 @@ fn backdrop_area(view: &NshView) -> Option<D2D_RECT_F> {
         return None;
     }
     let s = view.state();
-    let o = overflow(&s) + 1.0;
+    let o = overflow(&s).max(reach) + 1.0;
     let (w, h) = (s.frame.size.width.0, s.frame.size.height.0);
     Some(crate::compose::map_bounds(
         &world.to_3x2(),
@@ -1640,11 +1658,40 @@ mod tests {
         panel.state_mut().frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
         set(&surface, &panel, Some(Arc::new(layer)));
         assert!(surface.backdrop_readers.borrow().contains(&2));
-        let a = backdrop_area(&panel).expect("in sight");
+        let a = backdrop_area(&panel, 0.0).expect("in sight");
         assert_eq!((a.left, a.top, a.right, a.bottom), (5.0, 15.0, 45.0, 65.0));
         panel.state_mut().style.hidden = true;
-        assert!(backdrop_area(&panel).is_none(), "hidden: it reads nothing");
+        assert!(
+            backdrop_area(&panel, 0.0).is_none(),
+            "hidden: it reads nothing"
+        );
         // Without a GPU device nothing is read: it leaves the list.
+        assert!(backdrop_areas(&surface).is_empty());
+        assert!(surface.backdrop_readers.borrow().is_empty());
+    }
+
+    /// A view with a backdrop filter reads what is behind it and the blur's
+    /// reach: a partial frame that meets it draws all of that again, or
+    /// the filter reads its own earlier output and draws over it twice.
+    #[test]
+    fn a_backdrop_filter_reads_its_box_and_the_blur_reach() {
+        let surface = surface();
+        let panel = mount(&surface, 2, ShaderRole::Fill);
+        {
+            let mut s = panel.state_mut();
+            s.frame = crate::geom::rect(10.0, 20.0, 30.0, 40.0);
+            s.style.effects = Some(Arc::new(nsh_core::Effects {
+                backdrop_filters: vec![nsh_core::Filter::Blur(Points(2.0))],
+                ..Default::default()
+            }));
+        }
+        surface.backdrop_readers.borrow_mut().push(2);
+        let areas = backdrop_areas(&surface);
+        // 3 x the blur radius, and a point for rounding.
+        let a = areas.first().expect("read");
+        assert_eq!((a.left, a.top, a.right, a.bottom), (3.0, 13.0, 47.0, 67.0));
+        // Without the filter it reads nothing and leaves the list.
+        panel.state_mut().style.effects = None;
         assert!(backdrop_areas(&surface).is_empty());
         assert!(surface.backdrop_readers.borrow().is_empty());
     }

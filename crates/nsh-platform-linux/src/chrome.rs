@@ -973,6 +973,7 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
         _ => {}
     }
     if id != 0 {
+        crate::text_input::flush_in(crate::window::key_root(surface).upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::Menu,

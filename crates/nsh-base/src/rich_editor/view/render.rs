@@ -389,17 +389,7 @@ struct Window {
 /// (estimated from the measured ones where never mounted): the window of
 /// those within [`OVERSCAN`] viewports of the visible part, and the
 /// selection's blocks, so the caret's geometry is always there.
-fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
-    let n = items.len();
-    if n <= WINDOWED_BLOCKS {
-        return Window {
-            start: 0,
-            end: n,
-            above: 0.0,
-            below: 0.0,
-        };
-    }
-    let geo = rv.geo.borrow();
+fn block_pitches(geo: &super::geometry::Geometry, items: &[BlockItem]) -> Vec<f32> {
     // Each block's frame, looked up once.
     let frames: Vec<Option<&Bounds<Points>>> = items
         .iter()
@@ -432,12 +422,43 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     } else {
         0.0
     };
-    let pitches: Vec<f32> = frames
+    frames
         .iter()
         .map(|frame| frame.map_or(average, |b| b.size.height.0) + gap)
-        .collect();
-    drop(frames);
-    drop(geo);
+        .collect()
+}
+
+fn block_index_at(
+    tree: &super::controller::Tree,
+    items: &[BlockItem],
+    pos: usize,
+) -> Option<usize> {
+    let holds = |i: usize| {
+        let it: &BlockItem = &items[i];
+        tree.pos(it.id)
+            .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
+    };
+    let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
+    next.checked_sub(1)
+        .filter(|&i| holds(i))
+        .or_else(|| (next < items.len() && holds(next)).then_some(next))
+}
+
+fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
+    let n = items.len();
+    if n <= WINDOWED_BLOCKS {
+        rv.mounted_window.set((0, n));
+        return Window {
+            start: 0,
+            end: n,
+            above: 0.0,
+            below: 0.0,
+        };
+    }
+    let pitches = {
+        let geo = rv.geo.borrow();
+        block_pitches(&geo, items)
+    };
     let viewport = rv.viewport.get().height.0;
     let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
     let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
@@ -462,19 +483,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     let selection = rv.st.borrow().selection().clone();
     let tree = rv.tree.borrow();
     for pos in [selection.from(), selection.to()] {
-        // The blocks are in document order: the first holding `pos`, the
-        // last starting before it or the one starting at it.
-        let holds = |i: usize| {
-            let it: &BlockItem = &items[i];
-            tree.pos(it.id)
-                .is_some_and(|p| p <= pos && pos <= p + it.node.node_size())
-        };
-        let next = items.partition_point(|it| tree.pos(it.id).is_some_and(|p| p < pos));
-        let at = next
-            .checked_sub(1)
-            .filter(|&i| holds(i))
-            .or_else(|| (next < n && holds(next)).then_some(next));
-        if let Some(i) = at
+        if let Some(i) = block_index_at(&tree, items, pos)
             && i + WINDOW_STEP * 4 >= start
             && i <= end + WINDOW_STEP * 4
         {
@@ -483,6 +492,7 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         }
     }
     let end = end.min(n);
+    rv.mounted_window.set((start, end));
     let above = pitches[..start].iter().sum();
     let below = pitches[end..].iter().sum();
     Window {
@@ -493,13 +503,33 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
     }
 }
 
+/// Estimated `(y, height)` of the top-level block containing `pos` when a
+/// windowed document has not mounted that block yet. Checks the renderer's
+/// cached window range in O(log N) and only computes pitches when outside it.
+pub(super) fn unmounted_block_span(rv: &Rv, pos: usize) -> Option<(Points, Points)> {
+    let tree = rv.tree.borrow();
+    let items = tree.children.get(&DOC)?;
+    if items.len() <= WINDOWED_BLOCKS {
+        return None;
+    }
+    let idx = block_index_at(&tree, items, pos)?;
+    let (start, end) = rv.mounted_window.get();
+    if idx >= start && idx < end {
+        return None;
+    }
+    let geo = rv.geo.borrow();
+    let pitches = block_pitches(&geo, items);
+    let y: f32 = pitches[..idx].iter().sum();
+    Some((px(y), px(pitches[idx])))
+}
+
 /// The document's blocks: every one, or, in a long document, those near
 /// the viewport between two spacers ([`doc_window`]).
 fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
     let window_rv = rv.clone();
     let window = computed(move || {
         window_rv.doc_rev.get();
-        window_rv.layout_rev.get();
+        window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
         let tree = window_rv.tree.borrow();
         let items = tree
@@ -1124,6 +1154,7 @@ fn node_decoration_classes(rv: &Rv, it: &BlockItem) -> Vec<String> {
     rv.decorations
         .borrow()
         .iter()
+        .flat_map(|set| set.find(Some(pos), Some(pos)))
         .filter(|d| d.from == pos && d.to == end)
         .filter_map(|d| match &d.kind {
             DecorationKind::Node { attrs } => class_of(attrs),
@@ -2013,9 +2044,11 @@ fn slot(
             if pending.replace(true) {
                 return;
             }
+            let guard = rv.begin_slot_measure();
             let (rv, pending) = (rv.clone(), pending.clone());
             owner.run(|| {
                 spawn(async move {
+                    let _guard = guard;
                     pending.set(false);
                     // Both asked before either is awaited: one commit's layout.
                     let (slot, block) = (r.measure(), block.measure());
@@ -2243,6 +2276,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     let moved = rv.clone();
     let text = rv.clone();
     let value = rv.sink_value;
+    let doc_text = Rc::new(RefCell::new(DocText::default()));
     input()
         .element_ref(&rv.input)
         .absolute()
@@ -2273,8 +2307,9 @@ fn sink(rv: Rv) -> impl IntoElement {
         .role(AccessibilityRole::Textbox)
         .accessibility_value(move || {
             text.doc_rev.get();
+            let doc = text.session.state().doc().clone();
             Some(AccessibilityValue {
-                text: Some(text.session.state().doc().text_content().into()),
+                text: Some(doc_text.borrow_mut().of(&doc)),
                 ..Default::default()
             })
         })
@@ -2332,8 +2367,11 @@ impl Rv {
         if geo.frames.get(&id) == Some(&(parent, frame)) {
             return;
         }
-        geo.frames.insert(id, (parent, frame));
+        let was = geo.frames.insert(id, (parent, frame));
         drop(geo);
+        if parent == Some(DOC) || was.is_some_and(|(p, _)| p == Some(DOC)) {
+            self.doc_frames_rev.update(|r| *r += 1);
+        }
         self.table_moved(id, parent);
         self.layout_rev.update(|r| *r += 1);
     }
@@ -2424,6 +2462,23 @@ mod tests {
 
     use super::*;
     use crate::rich_editor::extensions::starter;
+
+    #[test]
+    fn the_documents_text_is_made_again_from_the_changed_blocks() {
+        use crate::rich_editor::tables::test_util::{doc, p};
+        let mut cache = DocText::default();
+        let blocks: Vec<Node> = (0..50).map(|i| p(&format!("block {i} "))).collect();
+        let first = doc(blocks.clone());
+        assert_eq!(&*cache.of(&first), first.text_content());
+        let mut edited = blocks.clone();
+        edited[10] = p("typed");
+        edited.splice(20..22, [p("one"), p("two"), p("three")]);
+        edited.remove(0);
+        edited.push(p("last"));
+        for d in [doc(edited.clone()), doc(blocks), doc(vec![]), doc(edited)] {
+            assert_eq!(&*cache.of(&d), d.text_content());
+        }
+    }
 
     #[test]
     fn an_image_takes_the_sides_it_leaves_out_from_its_natural_size() {
@@ -2540,5 +2595,58 @@ mod marker_tests {
         assert_eq!(alpha(28), "ab");
         assert_eq!(roman(4), "iv");
         assert_eq!(roman(14), "xiv");
+    }
+}
+
+/// The document's text (its `text_content`), the editor's accessibility
+/// value: kept for the last document, and made again from the text of
+/// its top-level blocks, of which only the changed ones are read again.
+/// The value is read on every edit, and the whole document's text of a
+/// long one takes milliseconds (#3950).
+#[derive(Default)]
+struct DocText {
+    doc: Option<Node>,
+    text: Option<Arc<str>>,
+    blocks: Vec<(Node, String)>,
+}
+
+impl DocText {
+    fn of(&mut self, doc: &Node) -> Arc<str> {
+        if let (Some(last), Some(text)) = (&self.doc, &self.text)
+            && last.ptr_eq(doc)
+        {
+            return text.clone();
+        }
+        let content = doc.content();
+        let (old, new_len) = (std::mem::take(&mut self.blocks), content.child_count());
+        let old_len = old.len();
+        let mut head = 0;
+        while head < old_len.min(new_len) && old[head].0.ptr_eq(content.child(head)) {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < (old_len - head).min(new_len - head)
+            && old[old_len - 1 - tail]
+                .0
+                .ptr_eq(content.child(new_len - 1 - tail))
+        {
+            tail += 1;
+        }
+        let mut old = old.into_iter();
+        let mut blocks: Vec<(Node, String)> = old.by_ref().take(head).collect();
+        for i in head..new_len - tail {
+            let child = content.child(i);
+            blocks.push((child.clone(), child.text_content()));
+        }
+        blocks.extend(old.skip(old_len - tail - head));
+        let mut text = String::with_capacity(blocks.iter().map(|(_, t)| t.len()).sum());
+        for (_, t) in &blocks {
+            text.push_str(t);
+        }
+        let text: Arc<str> = text.into();
+        self.blocks = blocks;
+        self.doc = Some(doc.clone());
+        self.text = Some(text.clone());
+        text
     }
 }

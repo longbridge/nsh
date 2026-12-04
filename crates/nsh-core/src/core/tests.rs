@@ -7525,6 +7525,88 @@ fn a_layout_animation_on_the_root_still_animates_every_frame() {
 }
 
 #[test]
+fn a_scoped_layout_animation_closes_before_the_batch_ends() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(2, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(10.0))]),
+            Op::Insert {
+                parent: 1,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit().unwrap();
+    let spring = crate::LayoutTransition::new(
+        crate::LayoutCurve::FittedSpring {
+            damping_ratio: 0.85,
+        },
+        280.0,
+    );
+    apply(
+        &mut c,
+        vec![
+            style_op(2, &[("height", StyleValue::Number(24.0))]),
+            Op::Command {
+                id: 2,
+                command: Command::LayoutAnimation(crate::LayoutAnimation {
+                    update: Some(spring),
+                    ..Default::default()
+                }),
+            },
+        ],
+    );
+    let batch1 = c.commit().unwrap();
+    // Simulate a second commit in the same engine mount turn (e.g. recycled
+    // list cells placed after a Tabs indicator's follow_transition commit).
+    apply(
+        &mut c,
+        vec![style_op(4, &[("height", StyleValue::Number(36.0))])],
+    );
+    let batch2 = c.commit().unwrap();
+    let mut current = None;
+    let mut frames = Vec::new();
+    for item in batch1.items.iter().chain(&batch2.items) {
+        match item {
+            MountItem::LayoutAnimation(a) => current = a.update,
+            MountItem::Frame { id, .. } => frames.push((*id, current)),
+            _ => {}
+        }
+    }
+    assert!(
+        frames
+            .iter()
+            .any(|&(id, anim)| id == 2 && anim == Some(spring)),
+        "scoped node animates in commit 1: {frames:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .rev()
+            .find(|&&(id, _)| id == 4)
+            .map(|&(_, anim)| anim),
+        Some(None),
+        "commit 2 frames must not inherit commit 1's scoped layout animation: {frames:?}"
+    );
+}
+
+#[test]
 fn view_props_and_gestures_reach_the_platform() {
     let mut c = core();
     apply(
@@ -10622,6 +10704,152 @@ fn host_foreground_is_inherited_without_resizing_the_viewport() {
         assert_eq!(colors, [Some(inherited), Some(Color(0x0000_ffff))]);
         assert_eq!(c.measure(2).unwrap().frame, rect(0.0, 0.0, 320.0, 480.0));
     }
+}
+
+/// `overflow-hidden text-ellipsis whitespace-nowrap` is cut as `truncate`;
+/// without clipping or an ellipsis set, the line overflows.
+#[test]
+fn a_clipped_nowrap_text_with_an_ellipsis_is_cut_at_its_box() {
+    // `(max_lines, no_wrap, width)` of a long text in an 80pt view.
+    fn laid(view: &str, text: Op) -> (u32, bool, f32) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::View,
+                },
+                class_op(2, view),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                text,
+                Op::CreateText {
+                    id: 4,
+                    text: "hello world this is a long title".into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        mounted_text(&batch).unwrap()
+    }
+    fn mounted_text(batch: &MountBatch) -> Option<(u32, bool, f32)> {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Text {
+                id: 3,
+                text,
+                content,
+                ..
+            } => Some((text.max_lines, text.no_wrap, content.size.width.0)),
+            _ => None,
+        })
+    }
+    let cut = (1, false, 80.0);
+    let truncate = laid("w-20", class_op(3, "truncate"));
+    assert_eq!(truncate, cut);
+    for classes in [
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+        "overflow-hidden text-ellipsis whitespace-nowrap line-clamp-none",
+    ] {
+        assert_eq!(laid("w-20", class_op(3, classes)), cut, "{classes}");
+    }
+    // `white-space` inherits; `overflow` and `text-overflow` are the text's.
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            class_op(3, "overflow-hidden text-ellipsis")
+        ),
+        cut
+    );
+    assert_eq!(
+        laid(
+            "w-20 whitespace-nowrap",
+            style_op(
+                3,
+                &[
+                    ("overflow", StyleValue::Str("hidden")),
+                    ("textOverflow", StyleValue::Str("ellipsis")),
+                ],
+            ),
+        ),
+        cut
+    );
+    for classes in [
+        "overflow-hidden text-clip whitespace-nowrap",
+        "text-ellipsis whitespace-nowrap",
+        "overflow-hidden whitespace-nowrap",
+    ] {
+        let (max_lines, no_wrap, width) = laid("w-20", class_op(3, classes));
+        assert_eq!((max_lines, no_wrap), (0, true), "{classes}");
+        assert!(width > 80.0, "{classes}: one line past the box, {width}");
+    }
+
+    // Toggling the clipping updates the line.
+    let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+    c.set_tokens(crate::element::tokens::sample());
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            class_op(2, "w-20"),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Text,
+            },
+            class_op(3, "overflow-hidden text-ellipsis whitespace-nowrap"),
+            Op::CreateText {
+                id: 4,
+                text: "hello world this is a long title".into(),
+            },
+            Op::Insert {
+                parent: 3,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
+    c.apply(class_op(3, "text-ellipsis whitespace-nowrap"))
+        .unwrap();
+    let (max_lines, no_wrap, _) = mounted_text(&c.commit().unwrap()).unwrap();
+    assert_eq!((max_lines, no_wrap), (0, true));
+    c.apply(class_op(
+        3,
+        "overflow-hidden text-ellipsis whitespace-nowrap",
+    ))
+    .unwrap();
+    assert_eq!(mounted_text(&c.commit().unwrap()), Some(cut));
 }
 
 #[test]
@@ -18573,6 +18801,48 @@ mod components {
         let batch = c.commit().unwrap();
         assert_eq!(TOLD.with(|t| t.take()), [false, true]);
         assert_eq!(parent_of(&batch, 12), Some(2));
+        // The earlier unwrapped view stays placed rather than being dropped
+        // when siblings change around it.
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id } if *id == 10)),
+            "kept unwrapped child must not be detached"
+        );
+        let k2 = c.key(2).unwrap() as usize;
+        assert!(
+            c.nodes[k2]
+                .children
+                .iter()
+                .any(|&k| c.nodes[k as usize].id == 10),
+            "kept unwrapped child stays attached to the component's view"
+        );
+
+        // Removing the inserted sibling keeps the original unwrapped child too.
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: 2,
+                child: 12,
+            }],
+        );
+        let batch = c.commit().unwrap();
+        assert!(
+            !batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id } if *id == 10)),
+            "kept unwrapped child must not be detached when a sibling leaves"
+        );
+        let k2 = c.key(2).unwrap() as usize;
+        assert!(
+            c.nodes[k2]
+                .children
+                .iter()
+                .any(|&k| c.nodes[k as usize].id == 10),
+            "kept unwrapped child stays attached after a sibling leaves"
+        );
     }
 
     /// Ticks every 20ms from `start` until 3, then reports it; shows
@@ -19224,6 +19494,154 @@ mod components {
         let mut shown = texts(&c.commit().unwrap());
         shown.sort();
         assert_eq!(shown, ["accent 0 clicks 1", "accent 1 clicks 1"]);
+    }
+
+    thread_local! {
+        /// What [`OrphanSwatch`]'s bindings found once its provider was
+        /// gone.
+        static ORPHAN_READS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// [`AccentSwatch`], noting a run that finds the accent above it gone
+    /// (where [`AccentSwatch`] would panic reading it).
+    #[component]
+    fn OrphanSwatch(_props: FormProps) -> impl IntoElement {
+        let accent = use_context::<Signal<Accent>>();
+        let clicks = global::<Clicks>();
+        view()
+            .on_press(move |_: &()| clicks.update(|c| c.0 += 1))
+            .child(text(move || {
+                let clicks = clicks.with(|c| c.0);
+                let accent = match accent.map(|a| a.try_get().map(|a| a.0)) {
+                    Some(Some(accent)) => accent,
+                    Some(None) => {
+                        ORPHAN_READS.with(|r| r.borrow_mut().push(format!("clicks {clicks}")));
+                        return "gone".to_string();
+                    }
+                    None => 0,
+                };
+                format!("accent {accent} clicks {clicks}")
+            }))
+    }
+
+    /// Places its children (a base component another one's view is made
+    /// of).
+    #[component]
+    fn ChildrenPlacer(props: WithChildren) -> impl IntoElement {
+        view().child(props.children)
+    }
+
+    /// [`Theming`] whose view's root is another component, which places
+    /// the children. As it goes, after its accent (made after), it writes
+    /// a global (as a registration undone in a cleanup does).
+    #[component]
+    fn RootedTheming(props: WithChildren) -> impl IntoElement {
+        let clicks = global::<Clicks>();
+        crate::element::effect(move || {
+            crate::element::cleanup(move || clicks.update(|c| c.0 += 10));
+        });
+        let accent = signal(Accent(0));
+        provide_context(accent);
+        children_placer().child(props.children)
+    }
+
+    /// The JS nodes of a subtree are released one by one in no set order
+    /// (on the web, as the browser's garbage collector finalizes them):
+    /// a provider's may go before those of the components JS placed in
+    /// it. Those go with it then, before what it made: none of their
+    /// bindings runs again and reads its state, which is gone.
+    #[test]
+    fn components_js_placed_in_a_released_one_go_with_it() {
+        released_provider_first::<Theming>();
+    }
+
+    /// [`components_js_placed_in_a_released_one_go_with_it`] where the
+    /// component placing them is the one the provider's view is made of.
+    #[test]
+    fn components_js_placed_in_a_released_ones_root_go_with_it() {
+        released_provider_first::<RootedTheming>();
+    }
+
+    /// Clicks a released provider adds as it goes ([`RootedTheming`]).
+    fn added_as_it_goes<P: 'static>() -> u32 {
+        if std::any::TypeId::of::<P>() == std::any::TypeId::of::<RootedTheming>() {
+            10
+        } else {
+            0
+        }
+    }
+
+    fn released_provider_first<P: Component>() {
+        let mut c = core();
+        let mut registry = Registry::new();
+        registry.register::<P>().register::<OrphanSwatch>();
+        c.set_components(registry);
+        ORPHAN_READS.with(|r| r.borrow_mut().clear());
+        // <Provider><view><Swatch/></view></Provider> and a second Swatch
+        // outside it.
+        let host = |id, name: &str| {
+            vec![
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: Prop::Component(name.into()),
+                },
+            ]
+        };
+        let mut ops = host(2, std::any::type_name::<P>());
+        ops.push(Op::Create {
+            id: 4,
+            tag: Tag::View,
+        });
+        ops.extend(host(6, std::any::type_name::<OrphanSwatch>()));
+        ops.extend(host(8, std::any::type_name::<OrphanSwatch>()));
+        for (parent, child) in [(4, 6), (2, 4), (ROOT_ID, 2), (ROOT_ID, 8)] {
+            ops.push(Op::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let mut shown = texts(&c.commit().unwrap());
+        shown.sort();
+        assert_eq!(shown, ["accent 0 clicks 0", "accent 0 clicks 0"]);
+
+        // JS takes the provider out; its node is released before those
+        // inside it.
+        apply(
+            &mut c,
+            vec![
+                Op::Remove {
+                    parent: ROOT_ID,
+                    child: 2,
+                },
+                Op::Release { id: 2 },
+            ],
+        );
+        c.commit().unwrap();
+
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
+
+        // A global the swatches read changes: only the one still shown
+        // runs.
+        let added = added_as_it_goes::<P>();
+        assert!(c.component_event(8, EventKind::Press, &EventPayload::None));
+        assert_eq!(
+            texts(&c.commit().unwrap()),
+            [format!("accent 0 clicks {}", added + 1)]
+        );
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
+
+        // The rest of the subtree is released later.
+        apply(&mut c, vec![Op::Release { id: 4 }, Op::Release { id: 6 }]);
+        c.commit().unwrap();
+        assert!(c.component_event(8, EventKind::Press, &EventPayload::None));
+        assert_eq!(
+            texts(&c.commit().unwrap()),
+            [format!("accent 0 clicks {}", added + 2)]
+        );
+        assert_eq!(ORPHAN_READS.with(|r| r.take()), Vec::<String>::new());
     }
 
     /// A sheet that follows drags natively and springs back when let go.
@@ -24399,6 +24817,78 @@ mod painter {
         };
         assert_eq!(id, quarter);
         assert_eq!(scale(drawing), (4.0, 4.0));
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_renders_inline_image_src_bytes() {
+        #[component]
+        fn BlobSvg() -> impl IntoElement {
+            let first = crate::ImageSource::default()
+                .with_bytes("image/svg+xml", ICON.as_bytes().to_vec().into());
+            let second = crate::ImageSource::default().with_bytes(
+                "image/svg+xml",
+                ICON.replace(r#"fill="none""#, r#"fill="red""#)
+                    .into_bytes()
+                    .into(),
+            );
+            let first = crate::element::ImageSrc {
+                uri: first.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: first.data,
+            };
+            let second = crate::element::ImageSrc {
+                uri: second.uri.into(),
+                size: None,
+                scales: crate::ImageScales::NONE,
+                data: second.data,
+            };
+            let current = signal(first);
+            view()
+                .items_start()
+                .on_press(move || current.set(second.clone()))
+                .child(svg(move || current.get()))
+        }
+
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<BlobSvg>(|| ()));
+        let batch = c.commit().unwrap();
+        let (canvas_id, drawing) = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { id, drawing } if !drawing.ops.is_empty() => {
+                    Some((*id, drawing.clone()))
+                }
+                _ => None,
+            })
+            .expect("svg(ImageSrc) with inline bytes should parse and emit drawing ops");
+        assert_eq!(
+            frame_of(&batch, canvas_id).unwrap().size,
+            size(px(24.0), px(24.0))
+        );
+        assert!(!drawing.ops.is_empty());
+
+        let trigger = batch
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Events { id, events } if events.contains(EventKind::Press) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(c.component_event(trigger, EventKind::Press, &EventPayload::None));
+        let next = c.commit().unwrap();
+        let updated = next
+            .items
+            .iter()
+            .find_map(|i| match i {
+                MountItem::Canvas { drawing, .. } if !drawing.ops.is_empty() => Some(drawing),
+                _ => None,
+            })
+            .expect("replacing svg(ImageSrc) inline bytes should emit updated drawing ops");
+        assert_ne!(updated.ops, drawing.ops);
     }
 
     /// An app that sets its own design tokens while it runs.
@@ -36480,6 +36970,695 @@ fn overlay_prop(id: NodeId, prop: crate::OverlayProp) -> Op {
 }
 
 #[test]
+fn hint_open_changes_sync_the_overlay_once() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(c.overlay_state.shown, 0);
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::Open(Some(true)))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(inserts(&batch).contains(&(ROOT_ID, 4, None)));
+    assert_eq!(c.overlay_state.shown, 1);
+
+    // A commit changing nothing does not take the shown hint out and put it
+    // back, nor work out its host again.
+    assert!(!c.overlay_state.hosts_dirty);
+    assert!(!c.overlay_state.listeners_dirty);
+    assert!(c.commit().is_none(), "no overlay work and no mount batch");
+
+    apply(
+        &mut c,
+        vec![overlay_prop(4, crate::OverlayProp::Open(Some(false)))],
+    );
+    let batch = c.commit().unwrap();
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id: 4 }))
+    );
+    assert_eq!(c.overlay_state.shown, 0);
+}
+
+#[test]
+fn an_overlay_released_before_sync_leaves_no_dirty_flags() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+            Op::Release { id: 4 },
+        ],
+    );
+    c.commit();
+    assert!(!c.overlay_state.hosts_dirty);
+    assert!(!c.overlay_state.listeners_dirty);
+}
+
+#[test]
+fn nested_overlays_follow_their_overlay_ancestors_host() {
+    let mut c = core();
+    add(&mut c, 4, Tag::Overlay, ROOT_ID, &[]);
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let batch = c.commit().unwrap();
+    assert!(inserts(&batch).contains(&(ROOT_ID, 4, None)));
+    assert!(inserts(&batch).contains(&(ROOT_ID, 6, None)));
+    assert_eq!(c.overlay_state.shown, 2);
+
+    // Out of the tree, both leave their native host; back in, the outer
+    // one is in before the inner one that follows its host.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    for id in [4, 6] {
+        assert!(
+            batch
+                .items
+                .iter()
+                .any(|i| matches!(i, MountItem::Remove { id: at } if *at == id)),
+            "missing Remove for {id}"
+        );
+    }
+    assert_eq!(c.overlay_state.shown, 0);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 4,
+            before: None,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let at = batch.items.iter().filter_map(|i| match i {
+        MountItem::Insert { child, .. } => Some(*child),
+        _ => None,
+    });
+    let position = |id| at.clone().position(|child| child == id);
+    assert!(position(4).is_some());
+    assert!(position(6).is_some());
+    assert!(position(4) < position(6));
+    assert_eq!(c.overlay_state.shown, 2);
+}
+
+#[test]
+fn depth_ordered_overlay_sync_covers_independent_overlays() {
+    let mut c = core();
+    // A depth-two hint inside two shown overlays.
+    add(&mut c, 2, Tag::Overlay, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 14,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                14,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            Op::Insert {
+                parent: 4,
+                child: 14,
+                before: None,
+            },
+            // A detached chain, its inner overlay created first: the sync's
+            // depth order, not creation order, opens the outer one first.
+            Op::Create {
+                id: 22,
+                tag: Tag::Overlay,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            Op::Insert {
+                parent: 20,
+                child: 22,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    apply(
+        &mut c,
+        vec![
+            overlay_prop(14, crate::OverlayProp::Open(Some(true))),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let inserts: Vec<NodeId> = batch
+        .items
+        .iter()
+        .filter_map(|i| match i {
+            MountItem::Insert { child, .. } if matches!(child, 14 | 20 | 22) => Some(*child),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(inserts, [20, 22, 14]);
+}
+
+#[test]
+fn a_late_created_explicit_hint_anchor_starts_listening() {
+    let mut c = toolbar_core(&[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(20)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(hint_watched(&c, &[20]).is_empty());
+
+    add(
+        &mut c,
+        20,
+        Tag::View,
+        ROOT_ID,
+        &[("height", StyleValue::Number(40.0))],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[20]), [20]);
+}
+
+#[test]
+fn creating_an_explicit_hint_anchor_marks_overlay_listeners_dirty() {
+    let mut c = toolbar_core(&[]);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 4,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                4,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                4,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(20)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(!c.overlay_state.listeners_dirty);
+
+    apply(
+        &mut c,
+        vec![Op::Create {
+            id: 20,
+            tag: Tag::View,
+        }],
+    );
+    assert!(c.overlay_state.listeners_dirty);
+    assert!(!c.overlay_state.hosts_dirty);
+
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 20,
+            before: None,
+        }],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[20]), [20]);
+}
+
+#[test]
+fn an_off_tree_hint_sharing_an_anchor_takes_no_hover() {
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = toolbar_core(&[10]);
+    for id in [20, 30] {
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    id,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    id,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Listen {
+                    id,
+                    event: EventKind::Dismiss,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    }
+    c.commit();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 30,
+        }],
+    );
+    c.commit();
+    assert!(c.overlay(c.key(20).unwrap()).is_some_and(|s| s.in_view));
+    assert!(c.overlay(c.key(30).unwrap()).is_some_and(|s| !s.in_view));
+    js_events(&mut c);
+
+    let mouse = EventPayload::Mouse(crate::MouseEvent::default());
+    c.component_event(10, EventKind::MouseEnter, &mouse);
+    clock.advance_to(crate::time::now() + std::time::Duration::from_millis(500));
+    c.run_component_tasks();
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+        "the hint in the view shows: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 30 && matches!(kind, EventKind::Show | EventKind::Dismiss)),
+        "the off-tree hint takes no hover: {events:?}"
+    );
+
+    c.component_event(10, EventKind::MouseLeave, &mouse);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Dismiss),
+        "the hint in the view hides: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|(id, kind, _)| *id == 30 && matches!(kind, EventKind::Show | EventKind::Dismiss)),
+        "the off-tree hint reports nothing: {events:?}"
+    );
+}
+
+#[test]
+fn an_off_tree_hint_sharing_an_anchor_takes_no_keyboard_focus() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        let mut c = core_on(os);
+        add(&mut c, 8, Tag::View, ROOT_ID, &[]);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        for id in [20, 30] {
+            apply(
+                &mut c,
+                vec![
+                    Op::Create {
+                        id,
+                        tag: Tag::Overlay,
+                    },
+                    overlay_prop(
+                        id,
+                        crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                    ),
+                    overlay_prop(
+                        id,
+                        crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                    ),
+                    Op::Listen {
+                        id,
+                        event: EventKind::Show,
+                        enabled: true,
+                    },
+                    Op::Listen {
+                        id,
+                        event: EventKind::Dismiss,
+                        enabled: true,
+                    },
+                    Op::Insert {
+                        parent: ROOT_ID,
+                        child: id,
+                        before: None,
+                    },
+                ],
+            );
+        }
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 30,
+            }],
+        );
+        c.commit();
+        js_events(&mut c);
+
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+            "{os:?}: the hint in the view shows: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 30),
+            "{os:?}: the off-tree hint takes no focus: {events:?}"
+        );
+
+        c.set_states(8, FOCUSED);
+        c.set_states(10, 0);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Dismiss),
+            "{os:?}: the hint in the view hides: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 30),
+            "{os:?}: the off-tree hint reports nothing: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn focus_and_tree_changes_in_one_commit_use_the_current_in_view_state() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+
+    fn core_with_hint(os: crate::platform::Os) -> Core<FakeEngine> {
+        let mut c = core_on(os);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 20,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    20,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    20,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id: 20,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c
+    }
+
+    for os in [crate::platform::Os::Windows, crate::platform::Os::Linux] {
+        // Out in the last commit, back in and focused in this one: Show.
+        let mut c = core_with_hint(os);
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 20,
+            }],
+        );
+        c.commit();
+        js_events(&mut c);
+        apply(
+            &mut c,
+            vec![Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            }],
+        );
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            events
+                .iter()
+                .any(|(id, kind, _)| *id == 20 && *kind == EventKind::Show),
+            "{os:?}: reinserted and focused in one commit: {events:?}"
+        );
+
+        // In during the last commit, out and focused in this one: no Show.
+        let mut c = core_with_hint(os);
+        js_events(&mut c);
+        apply(
+            &mut c,
+            vec![Op::Remove {
+                parent: ROOT_ID,
+                child: 20,
+            }],
+        );
+        c.set_input_modality(InputModality::Keyboard);
+        c.set_states(10, FOCUSED);
+        c.commit();
+        let events = js_events(&mut c);
+        assert!(
+            !events.iter().any(|(id, ..)| *id == 20),
+            "{os:?}: removed and focused in one commit: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_focus_and_tree_changes_in_one_commit_use_live_in_view_state() {
+    use crate::{platform::InputModality, tailwind::state::FOCUSED};
+
+    fn core_with_nested_hint() -> Core<FakeEngine> {
+        let mut c = core_on(crate::platform::Os::Windows);
+        add(&mut c, 10, Tag::View, ROOT_ID, &[]);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 40,
+                    tag: Tag::Overlay,
+                },
+                Op::Create {
+                    id: 50,
+                    tag: Tag::Overlay,
+                },
+                overlay_prop(
+                    50,
+                    crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(500))),
+                ),
+                overlay_prop(
+                    50,
+                    crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(10)),
+                ),
+                Op::Listen {
+                    id: 50,
+                    event: EventKind::Show,
+                    enabled: true,
+                },
+                Op::Insert {
+                    parent: 40,
+                    child: 50,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 40,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c
+    }
+
+    // Out in the last commit, back in and focused in this one: Show.
+    let mut c = core_with_nested_hint();
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 40,
+        }],
+    );
+    c.commit();
+    js_events(&mut c);
+    apply(
+        &mut c,
+        vec![Op::Insert {
+            parent: ROOT_ID,
+            child: 40,
+            before: None,
+        }],
+    );
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(10, FOCUSED);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events
+            .iter()
+            .any(|(id, kind, _)| *id == 50 && *kind == EventKind::Show),
+        "nested overlay reinserted and focused in one commit: {events:?}"
+    );
+
+    // In during the last commit, out and focused in this one: no Show.
+    let mut c = core_with_nested_hint();
+    js_events(&mut c);
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 40,
+        }],
+    );
+    c.set_input_modality(InputModality::Keyboard);
+    c.set_states(10, FOCUSED);
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        !events.iter().any(|(id, ..)| *id == 50),
+        "nested overlay removed and focused in one commit: {events:?}"
+    );
+}
+
+#[test]
+fn hiding_the_last_anchored_overlay_clears_its_native_anchor() {
+    use StyleValue::Number;
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[("height", Number(40.0))]);
+    add(
+        &mut c,
+        4,
+        Tag::Overlay,
+        ROOT_ID,
+        &[("width", Number(20.0)), ("height", Number(20.0))],
+    );
+    apply(
+        &mut c,
+        vec![overlay_prop(
+            4,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )],
+    );
+    c.commit();
+    let key = c.key(4).unwrap();
+    assert!(c.overlay(key).is_some_and(|s| s.native_anchor.is_some()));
+    assert_eq!(c.overlay_state.shown, 1);
+
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 4,
+        }],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(c.overlay_state.shown, 0);
+    assert!(c.overlay(key).is_some_and(|s| s.native_anchor.is_none()));
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == 4 && props.overlay_anchor.is_none()
+        )),
+        "the clearing props go out before the overlay is removed"
+    );
+    assert!(
+        batch
+            .items
+            .iter()
+            .any(|i| matches!(i, MountItem::Remove { id } if *id == 4)),
+        "the hidden overlay leaves its host"
+    );
+}
+
+#[test]
 fn fixed_views_are_laid_out_in_their_root_view() {
     let mut c = core();
     // A padded box below another; a `fixed` bar inside it.
@@ -38948,6 +40127,175 @@ fn hint_anchors_listen_while_their_hints_are_in_the_view() {
     );
 }
 
+/// A hint anchored explicitly to a span listens through the text block the
+/// span is in now, after the span moves to another block.
+#[test]
+fn moving_a_hint_watched_span_rewatches_its_new_text_block() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                20,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(14)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14]), [10, 14]);
+
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 10,
+                child: 14,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 14,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14]), [12, 14]);
+}
+
+/// Moving a span that only contains a hint's anchor still moves the
+/// anchor's watch to the text block it is in now.
+#[test]
+fn moving_a_parent_span_rewatches_its_nested_hint_anchor_block() {
+    let mut c = core();
+    c.set_environment(crate::element::Environment {
+        os: crate::platform::Os::MacOs,
+        idiom: crate::platform::Idiom::Desktop,
+        ..crate::element::Environment::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 12,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 12,
+                before: None,
+            },
+            Op::Create {
+                id: 16,
+                tag: Tag::Text,
+            },
+            Op::Create {
+                id: 14,
+                tag: Tag::Text,
+            },
+            Op::Insert {
+                parent: 10,
+                child: 16,
+                before: None,
+            },
+            Op::Insert {
+                parent: 16,
+                child: 14,
+                before: None,
+            },
+            Op::Create {
+                id: 20,
+                tag: Tag::Overlay,
+            },
+            overlay_prop(
+                20,
+                crate::OverlayProp::Hint(Some(std::time::Duration::from_millis(300))),
+            ),
+            overlay_prop(
+                20,
+                crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(14)),
+            ),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14, 16]), [10, 14]);
+
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 10,
+                child: 16,
+            },
+            Op::Insert {
+                parent: 12,
+                child: 16,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert_eq!(hint_watched(&c, &[10, 12, 14, 16]), [12, 14]);
+}
+
 /// What telling the anchors of `n` tooltips in the view which listen
 /// looked at over two commits, one changing none of them and one hiding
 /// one ([`Components::watch_work`]).
@@ -39035,6 +40383,87 @@ fn bench_hint_overlays_per_commit() {
                 c.overlay_state.hinting.len(),
             );
         }
+    }
+}
+
+/// The ops attaching `rows` chains of `depth` views below `parent`, deepest
+/// first as a reconciler builds a subtree and attaches it upward.
+fn deep_rows_ops(rows: u32, depth: u32, parent: NodeId, first: NodeId) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for row in 0..rows {
+        let base = first + row * depth;
+        for level in 0..depth {
+            ops.push(Op::Create {
+                id: base + level,
+                tag: Tag::View,
+            });
+        }
+        for level in (1..depth).rev() {
+            ops.push(Op::Insert {
+                parent: base + level - 1,
+                child: base + level,
+                before: None,
+            });
+        }
+        ops.push(Op::Insert {
+            parent,
+            child: base,
+            before: None,
+        });
+    }
+    ops
+}
+
+/// One unrelated tooltip beside a large tree: the tree's mount and moves
+/// must not scan its subtrees once per node only because the tooltip exists.
+/// `cargo test --release -p nsh-core --lib bench_overlay_tree_mount_and_move
+/// -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_overlay_tree_mount_and_move() {
+    const DEPTH: u32 = 6;
+    const CONTAINER: NodeId = 900_000;
+    const MOVED_TO: NodeId = 900_002;
+    const FIRST: NodeId = 100_000;
+    for rows in [2_000u32, 4_000] {
+        let mut mounts = Vec::new();
+        let mut moves = Vec::new();
+        for _ in 0..5 {
+            let mut c = toolbar_core(&[2]);
+            give_tooltip(&mut c, 2, 4, "Unrelated");
+            add(&mut c, CONTAINER, Tag::View, ROOT_ID, &[]);
+            add(&mut c, MOVED_TO, Tag::View, ROOT_ID, &[]);
+            c.commit();
+
+            let ops = deep_rows_ops(rows, DEPTH, CONTAINER, FIRST);
+            let start = std::time::Instant::now();
+            apply(&mut c, ops);
+            c.commit().unwrap();
+            mounts.push(start.elapsed());
+
+            let mut moving = Vec::new();
+            for row in 0..rows {
+                let id = FIRST + row * DEPTH;
+                moving.push(Op::Remove {
+                    parent: CONTAINER,
+                    child: id,
+                });
+                moving.push(Op::Insert {
+                    parent: MOVED_TO,
+                    child: id,
+                    before: None,
+                });
+            }
+            let start = std::time::Instant::now();
+            apply(&mut c, moving);
+            c.commit().unwrap();
+            moves.push(start.elapsed());
+        }
+        eprintln!(
+            "{rows} rows x depth {DEPTH}, one tooltip: mount {:?}, move {:?}",
+            mounts.iter().min().unwrap(),
+            moves.iter().min().unwrap()
+        );
     }
 }
 
@@ -44785,6 +46214,105 @@ fn a_relayout_boundary_that_overflows_more_lays_its_parent_out_again() {
         _ => None,
     });
     assert_eq!(content, Some(500.0));
+}
+
+/// A view in `parent` styled `props`.
+fn styled_view(id: NodeId, parent: NodeId, props: &[(&str, StyleValue<'_>)]) -> Vec<Op> {
+    vec![
+        Op::Create { id, tag: Tag::View },
+        style_op(id, props),
+        Op::Insert {
+            parent,
+            child: id,
+            before: None,
+        },
+    ]
+}
+
+/// Layouts are cached without the sides of their parent's size they do not
+/// read (`layout_tree::reads_parent`), and follow those they do: a box at
+/// most, and one at least, half the height of its block parent as only that
+/// height changes (a block gives its children no height of their own), and
+/// a box padded by a tenth of its parent's width, at a width of its own, as
+/// only that width does.
+#[test]
+fn layouts_follow_the_parent_sizes_their_percentages_read() {
+    use StyleValue::{Number, Str};
+    let mut c = core();
+    let block = |height: f32| style_op(2, &[("display", Str("block")), ("height", Number(height))]);
+    let column = |width: f32| {
+        style_op(
+            6,
+            &[("width", Number(width)), ("alignItems", Str("flex-start"))],
+        )
+    };
+    let mut ops = styled_view(2, ROOT_ID, &[]);
+    ops.push(block(100.0));
+    ops.extend(styled_view(3, 2, &[("maxHeight", Str("50%"))]));
+    ops.extend(styled_view(4, 3, &[("height", Number(150.0))]));
+    ops.extend(styled_view(5, 2, &[("minHeight", Str("50%"))]));
+    ops.extend(styled_view(6, ROOT_ID, &[]));
+    ops.push(column(300.0));
+    ops.extend(styled_view(
+        7,
+        6,
+        &[
+            ("width", Number(100.0)),
+            ("height", Number(20.0)),
+            ("paddingLeft", Str("10%")),
+        ],
+    ));
+    ops.extend(styled_view(8, 7, &[("height", Number(10.0))]));
+    apply(&mut c, ops);
+    c.commit();
+    let frame = |c: &Core<FakeEngine>, id: NodeId| c.nodes[c.key(id).unwrap() as usize].frame;
+    assert_eq!(frame(&c, 3).size.height, px(50.0));
+    assert_eq!(frame(&c, 5).size.height, px(50.0));
+    assert_eq!(frame(&c, 8).origin.x, px(30.0));
+    apply(&mut c, vec![block(200.0), column(400.0)]);
+    c.commit();
+    assert_eq!(frame(&c, 3).size.height, px(100.0));
+    assert_eq!(frame(&c, 5).size.height, px(100.0));
+    assert_eq!(frame(&c, 8).origin.x, px(40.0));
+}
+
+/// A column whose height changes as a row in it grows (a text a scroll view
+/// makes, measured for real) lays that row out again, not the others: their
+/// layouts are cached without their parent's height, which they do not
+/// read. Four times the rows, the same work.
+#[test]
+fn rows_keep_their_layouts_as_their_column_grows() {
+    let work = |rows: u32| {
+        let mut c = core();
+        let mut ops = styled_view(2, ROOT_ID, &[]);
+        for i in 0..rows {
+            let (row, inner) = (10 + 2 * i, 11 + 2 * i);
+            ops.extend(styled_view(row, 2, &[]));
+            ops.extend(styled_view(
+                inner,
+                row,
+                &[("height", StyleValue::Number(20.0))],
+            ));
+        }
+        apply(&mut c, ops);
+        c.commit();
+        c.layout.computed = 0;
+        apply(
+            &mut c,
+            vec![style_op(11, &[("height", StyleValue::Number(30.0))])],
+        );
+        c.commit();
+        assert_eq!(
+            c.nodes[c.key(12).unwrap() as usize].frame.origin.y,
+            px(30.0)
+        );
+        c.layout.computed
+    };
+    let (few, many) = (work(100), work(400));
+    assert!(
+        many <= few + 4,
+        "{few} layouts computed for 100 rows, {many} for 400"
+    );
 }
 
 #[test]
@@ -60633,4 +62161,242 @@ fn a_focus_ring_in_a_scroll_view_fits_its_content_not_its_viewport() {
     );
     let style = view_style_of(&c.commit().unwrap(), 4).unwrap();
     assert_eq!(style.outline.offset, px(-2.0));
+}
+
+/// A bubble sized by its content in a 200pt column, holding wrapping text
+/// above a horizontal scroll (or a plain view) of `wide` points: the frames
+/// of the bubble and of the text (#4182).
+fn widened_bubble(scroll: bool, wide: f32) -> (Bounds<Points>, Bounds<Points>) {
+    let mut c = core();
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("maxWidth", StyleValue::Number(200.0)),
+                ("alignItems", StyleValue::Str("flex-start")),
+            ],
+        ),
+        Op::Create {
+            id: 3,
+            tag: Tag::View,
+        },
+        style_op(3, &[("padding", StyleValue::Number(10.0))]),
+        Op::Create {
+            id: 4,
+            tag: Tag::Text,
+        },
+        Op::CreateText {
+            id: 5,
+            text: "x".repeat(50),
+        },
+        Op::Create {
+            id: 6,
+            tag: if scroll { Tag::Scroll } else { Tag::View },
+        },
+        Op::Create {
+            id: 7,
+            tag: Tag::View,
+        },
+        style_op(
+            7,
+            &[
+                ("width", StyleValue::Number(wide)),
+                ("height", StyleValue::Number(20.0)),
+            ],
+        ),
+    ];
+    if scroll {
+        ops.push(Op::SetProp {
+            id: 6,
+            prop: Prop::Horizontal(true),
+        });
+    }
+    for (parent, child) in [(4, 5), (6, 7), (3, 4), (3, 6), (2, 3), (ROOT_ID, 2)] {
+        ops.push(Op::Insert {
+            parent,
+            child,
+            before: None,
+        });
+    }
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    (frame_of(&batch, 3).unwrap(), frame_of(&batch, 4).unwrap())
+}
+
+#[test]
+fn a_bubble_widened_by_its_content_is_as_tall_as_its_text_there() {
+    for scroll in [false, true] {
+        let (bubble, text) = widened_bubble(scroll, 300.0);
+
+        assert_eq!(
+            bubble.size.height.0,
+            text.size.height.0 + 20.0 + 20.0,
+            "scroll={scroll}"
+        );
+    }
+}
+
+/// A box shorter than its lines (#4205) keeps the lines that fit, the last
+/// one cut as the text says, on every engine: the mounted text carries the
+/// line limit the box makes.
+#[test]
+fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
+    // `(max_lines, ellipsize)` of a long wrapping text with `classes`.
+    fn laid(classes: &str) -> (u32, crate::EllipsizeMode) {
+        let mut c = Core::new(crate::ApproxTextEngine, size_pt(320.0, 480.0));
+        c.set_tokens(crate::element::tokens::sample());
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Text,
+                },
+                class_op(3, classes),
+                Op::CreateText {
+                    id: 4,
+                    text: "The quick brown fox jumps over the lazy dog and keeps running far away"
+                        .into(),
+                },
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 3,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        batch
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                MountItem::Text { id: 3, text, .. } => Some((text.max_lines, text.ellipsize)),
+                _ => None,
+            })
+            .unwrap()
+    }
+    use crate::EllipsizeMode::{Clip, Tail};
+    // `h-10` holds one 24pt line of `text-base`.
+    assert_eq!(laid("self-start w-40 h-10 text-base"), (1, Tail));
+    assert_eq!(laid("self-start w-40 h-10 text-base text-clip"), (1, Clip));
+    assert_eq!(laid("self-start w-40 h-14 text-base"), (2, Tail));
+    // A smaller `numberOfLines` stays; a larger one is cut to the box.
+    assert_eq!(
+        laid("self-start w-40 h-14 text-base line-clamp-1"),
+        (1, Tail)
+    );
+    assert_eq!(
+        laid("self-start w-40 h-10 text-base line-clamp-3"),
+        (1, Tail)
+    );
+    // Room for every line, or lines that never wrap: no limit.
+    assert_eq!(laid("self-start w-40 text-base").0, 0);
+    assert_eq!(
+        laid("self-start w-40 h-10 text-base whitespace-nowrap").0,
+        0
+    );
+}
+
+/// Without a native header (desktop), a screen's drawn `header` is a view
+/// in its screen: a view in it is measured from the window, with the
+/// offset of whatever is beside the stack, so an overlay anchored to it
+/// opens at the view (#4227).
+#[test]
+fn a_view_in_a_drawn_header_is_measured_from_the_window() {
+    let mut c = core();
+    c.set_header_heights(crate::NO_NATIVE_HEADER.0, crate::NO_NATIVE_HEADER.1);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            style_op(
+                30,
+                &[
+                    ("flex", StyleValue::Number(1.0)),
+                    ("flexDirection", StyleValue::Str("row")),
+                ],
+            ),
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            style_op(20, &[("width", StyleValue::Number(224.0))]),
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::HeaderSlot(crate::HeaderSlot::Header),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(
+                6,
+                &[
+                    ("flexDirection", StyleValue::Str("row")),
+                    ("justifyContent", StyleValue::Str("flex-end")),
+                    ("height", StyleValue::Number(44.0)),
+                ],
+            ),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(
+                8,
+                &[
+                    ("width", StyleValue::Number(28.0)),
+                    ("height", StyleValue::Number(28.0)),
+                ],
+            ),
+            Op::Create {
+                id: 16,
+                tag: Tag::View,
+            },
+            style_op(16, &[("flex", StyleValue::Number(1.0))]),
+            insert(6, 8),
+            insert(4, 6),
+            insert(3, 4),
+            insert(3, 16),
+            insert(2, 3),
+            insert(30, 20),
+            insert(30, 2),
+            insert(ROOT_ID, 30),
+        ],
+    );
+    c.set_viewport(size_pt(1024.0, 480.0));
+    c.commit().unwrap();
+    let m = c.measure(8).expect("laid out");
+    assert_eq!(m.page.x.0, 1024.0 - 28.0);
+    assert_eq!(m.page.y.0, 0.0);
 }

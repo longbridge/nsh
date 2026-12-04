@@ -622,6 +622,10 @@ struct Slot {
     image: Option<ImageSource>,
     /// The load in flight for this view.
     image_key: Option<String>,
+    /// Long edge in pixels of the latest requested image decode (0: natural).
+    image_pixels: u32,
+    /// Whether re-decoding at a larger pixel size can produce sharper pixels.
+    image_can_sharpen: bool,
     /// Placeholder, blur and fade of the image.
     image_options: nsh_core::ImageOptions,
     /// The placeholder's load in flight.
@@ -691,6 +695,8 @@ impl Slot {
             horizontal: false,
             image: None,
             image_key: None,
+            image_pixels: 0,
+            image_can_sharpen: false,
             image_options: nsh_core::ImageOptions::default(),
             placeholder_key: None,
             poster_key: None,
@@ -3345,6 +3351,8 @@ impl Mounter {
             .unwrap_or_default();
         if matches!(s.native, Native::Image(_)) && old_filters != new_filters && s.image.is_some() {
             s.image_shown = false;
+            s.image_pixels = 0;
+            s.image_can_sharpen = false;
             if let Some(key) = s.image_key.take() {
                 self.images.cancel(id, &key);
             }
@@ -3618,6 +3626,8 @@ impl Mounter {
         }
         s.decor.set_image(None, 0.0);
         s.image_shown = false;
+        s.image_pixels = 0;
+        s.image_can_sharpen = false;
         let old = [s.image_key.take(), s.placeholder_key.take()];
         s.image = source;
         let wants = s.image.is_some() || s.image_options.placeholder.is_some();
@@ -3682,6 +3692,45 @@ impl Mounter {
         self.start_image_loads();
     }
 
+    /// Sharpen inline images from their existing encoded bytes. Don't refetch
+    /// a remote URI on pinch, or replace a larger image when zooming back out.
+    fn queue_sharper_image(&mut self, id: NodeId) -> bool {
+        let Some(s) = self.slot(id) else { return false };
+        if !s.image_shown || !s.image_can_sharpen || s.image_key.is_some() || s.image_pixels == 0 {
+            return false;
+        }
+        let Some(zoom) = s
+            .image
+            .as_ref()
+            .and_then(|source| source.data.as_ref())
+            .and_then(|_| crate::zoom::image_zoom(s.native.view()))
+        else {
+            return false;
+        };
+        if zoom <= 1.0 {
+            return false;
+        }
+        let bounds = s.native.view().bounds().size;
+        let wanted =
+            crate::image::display_pixels(bounds.width.max(bounds.height), self.image_scale, zoom);
+        if wanted <= s.image_pixels || self.pending_images.contains(&id) {
+            return false;
+        }
+        self.pending_images.push(id);
+        true
+    }
+
+    pub(crate) fn zoom_ended(&mut self, id: NodeId, scale: CGFloat) {
+        if let Some(zoom) = self.slot(id).and_then(Slot::zoom_view) {
+            crate::zoom::sharpen(&zoom, scale, |child| {
+                if child.tag() > 0 {
+                    self.queue_sharper_image(child.tag() as NodeId);
+                }
+            });
+            self.start_image_loads();
+        }
+    }
+
     /// Starts loads queued during the batch, now that frames are known so
     /// images can be decoded at their display size.
     fn start_image_loads(&mut self) {
@@ -3697,8 +3746,14 @@ impl Mounter {
             let max_pixels = if s.decor.resize_mode() == ResizeMode::Center {
                 0
             } else {
-                (size.width.max(size.height) * scale).ceil() as u32
+                let zoom = if s.image.as_ref().is_some_and(|source| source.data.is_some()) {
+                    crate::zoom::image_zoom(view).unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
+            let first_load = !s.image_shown;
             let filters = s
                 .style
                 .effects
@@ -3717,6 +3772,9 @@ impl Mounter {
                     .map(|s| (s.uri.clone(), s.data.clone())),
             );
             if let Some((uri, data)) = source {
+                if let Some(s) = self.slot_mut(id) {
+                    s.image_pixels = max_pixels;
+                }
                 match self
                     .images
                     .request(id, &uri, data.as_ref(), max_pixels, scale, look)
@@ -3725,13 +3783,16 @@ impl Mounter {
                         if let Some(s) = self.slot_mut(id) {
                             s.decor.set_image(Some(&decoded.image), 0.0);
                             s.image_shown = true;
+                            s.image_can_sharpen = decoded.can_sharpen;
                         }
-                        self.image_event(id, Ok(&decoded));
+                        if first_load {
+                            self.image_event(id, Ok(&decoded));
+                        }
                     }
                     Request::Pending => {
                         if let Some(s) = self.slot_mut(id) {
                             s.image_key = Some(ImageLoader::key(&uri, max_pixels, look));
-                            if s.events.contains(EventKind::LoadStart) {
+                            if first_load && s.events.contains(EventKind::LoadStart) {
                                 self.control.dispatch_event(
                                     id,
                                     EventKind::LoadStart,
@@ -3811,11 +3872,18 @@ impl Mounter {
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
         use crate::image::LoadEvent;
         match event {
-            LoadEvent::Decoded { key, result } => self.image_loaded(&key, result),
-            LoadEvent::Bytes { uri, result } => self.images.bytes_ready(&uri, result),
-            LoadEvent::Download { uri, headers } => self.images.download(&uri, &headers),
-            LoadEvent::Progress { uri, loaded, total } => {
-                for id in self.images.waiting(&uri) {
+            LoadEvent::Decoded { id, key, result } => self.image_loaded(id, &key, result),
+            LoadEvent::Bytes { id, uri, result } => self.images.bytes_ready(id, &uri, result),
+            LoadEvent::Download { id, uri, headers } => {
+                self.images.download(id, &uri, &headers);
+            }
+            LoadEvent::Progress {
+                id: download_id,
+                uri,
+                loaded,
+                total,
+            } => {
+                for id in self.images.waiting(download_id, &uri) {
                     let Some(s) = self.slot(id) else { continue };
                     if s.image.as_ref().is_some_and(|i| *i.uri == *uri)
                         && s.events.contains(EventKind::Progress)
@@ -3849,9 +3917,17 @@ impl Mounter {
         }
     }
 
-    pub(crate) fn image_loaded(&mut self, key: &str, result: Result<DecodedImage, String>) {
+    pub(crate) fn image_loaded(
+        &mut self,
+        request: u64,
+        key: &str,
+        result: Result<DecodedImage, String>,
+    ) {
+        let Some(ids) = self.images.finish(request, key, &result) else {
+            return;
+        };
         self.offscreen.image_loaded(key, &result, &self.control);
-        for id in self.images.finish(key, &result) {
+        for id in ids {
             if let Some(Slot {
                 native: Native::Canvas(view),
                 ..
@@ -3906,18 +3982,32 @@ impl Mounter {
                 continue;
             }
             s.image_key = None;
+            let first_load = !s.image_shown;
             match &result {
                 Ok(decoded) => {
-                    // React Native fades images in on Android only.
-                    let fade = s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0;
+                    // A refinement keeps the displayed image until its sharper
+                    // replacement is ready, without another JS load cycle.
+                    let fade = if first_load {
+                        s.image_options.fade_ms.unwrap_or(0.0) as f64 / 1000.0
+                    } else {
+                        0.0
+                    };
                     s.decor.set_image(Some(&decoded.image), fade);
                     s.image_shown = true;
-                    self.image_event(id, Ok(decoded));
+                    s.image_can_sharpen = decoded.can_sharpen;
+                    if first_load {
+                        self.image_event(id, Ok(decoded));
+                    }
+                    if self.queue_sharper_image(id) {
+                        self.start_image_loads();
+                    }
                 }
                 Err(message) => {
                     log::warn!("image failed: {message}");
-                    // The placeholder (if any) stays.
-                    self.image_event(id, Err(message));
+                    // The placeholder or already displayed image stays.
+                    if first_load {
+                        self.image_event(id, Err(message));
+                    }
                 }
             }
         }

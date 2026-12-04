@@ -37,6 +37,13 @@ pub(crate) fn clear_caches() {
     layer::clear();
 }
 
+/// Drops every thread-local Direct2D resource cached by decoration drawing.
+pub(crate) fn clear_thread_cache() {
+    clear_caches();
+    gradient::clear_thread_cache();
+    let _ = STROKES.try_with(|s| s.borrow_mut().take());
+}
+
 use std::{cell::RefCell, hash::Hasher};
 
 use nsh_core::{BorderStyle, Borders, Bounds, Color, Outline, Points};
@@ -230,6 +237,9 @@ pub(crate) fn draw_backdrop(cx: &mut DrawCx<'_>, state: &ViewState) {
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
     if w <= 0.0 || h <= 0.0 {
         return;
+    }
+    if cx.records && !cx.filter_readers.contains(&state.id) {
+        cx.filter_readers.push(state.id);
     }
     let world = cx.transform;
     let lin = layer::linear(&world);

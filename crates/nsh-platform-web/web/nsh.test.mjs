@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -2617,6 +2617,73 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
   });
 });
 
+test("closing a modal opened from another gives the focus back to what opened it in that one", () => {
+  const { player } = fakePlayer();
+  const children = [];
+  const root = {
+    children,
+    append: (el) => (children.includes(el) || children.push(el), el.parentNode = root),
+    // The page's controls and the modals' are all in the player's root.
+    contains: () => true,
+  };
+  Object.assign(player, {
+    root,
+    size: [320, 240],
+    scopeFocus() {},
+    syncHistorySoon() {},
+    releaseFrame() {},
+    dropLeftWith() {},
+    placeModal() {},
+  });
+  const saved = [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout];
+  const body = {};
+  globalThis.document = { activeElement: body, body };
+  globalThis.requestAnimationFrame = () => {};
+  globalThis.setTimeout = () => 0;
+  const control = (name) => ({
+    name,
+    isConnected: true,
+    focus() { document.activeElement = this; },
+    blur() { if (document.activeElement === this) document.activeElement = body; },
+  });
+  const modal = (id, ...inside) => ({
+    _id: id,
+    _kind: "modal",
+    _modal: { animation: "none" },
+    style: {},
+    setAttribute() {},
+    remove() {},
+    contains: (el) => inside.includes(el),
+  });
+  try {
+    const page = control("page");
+    const open = control("open confirm");
+    const outer = modal(6, open);
+    const inner = modal(7);
+    page.focus();
+    player.present(outer);
+    open.focus();
+    player.present(inner);
+    assert.equal(document.activeElement, body, "the focus left the outer modal");
+    player.dismiss(inner, true);
+    assert.equal(document.activeElement, open, "back on the button that opened it");
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, page);
+
+    // A modal under another that closes first leaves the focus in the top one.
+    open.focus();
+    player.present(outer);
+    const kept = control("in the top modal");
+    const top = modal(8, kept);
+    player.present(top);
+    kept.focus();
+    player.dismiss(outer, true);
+    assert.equal(document.activeElement, kept);
+  } finally {
+    [globalThis.document, globalThis.requestAnimationFrame, globalThis.setTimeout] = saved;
+  }
+});
+
 test("a picture of an unchanged size draws into its canvas again without reallocating it", () => {
   const { player } = fakePlayer();
   const sizes = [];
@@ -4045,6 +4112,20 @@ test("drawImage without a size draws the source's pixels over the file name's de
     [6, 3, 30, 15, 1, 2, 10, 5],
     [0, 0, 60, 30, 1, 2, 7, 8],
   ]);
+});
+
+test("imageDensity ignores query and fragment on remote URLs only", () => {
+  assert.equal(imageDensity("https://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png?from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png?src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png#src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png#a?b=1.2"), 2);
+  // Local paths and asset URIs may contain `?` or `#` in file names.
+  assert.equal(imageDensity("/a/b#1@2x.png"), 2);
+  assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {

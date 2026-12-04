@@ -2408,3 +2408,53 @@ fn no_items_leave_a_links_right_click_to_the_platform() {
     app.right_click("the guide").unwrap();
     assert!(app.menu().is_none());
 }
+
+#[component]
+fn DeferredMixedList() -> impl IntoElement {
+    let markdown = (0..350)
+        .map(|i| {
+            if i % 7 == 3 {
+                format!(
+                    "{}. A long entry {i} that wraps past the width of the view, with *emphasis*, **strong** text and `inline code` along the way to a second line",
+                    i + 1
+                )
+            } else {
+                format!("{}. Entry **{i}** with *style* and `code`", i + 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll().size_full().test_id("history").child(
+        view()
+            .flex_col()
+            .child(view().h(px(1.0)).test_id("start"))
+            .child(text_view().markdown(markdown).selectable(true))
+            .child(view().h(px(1.0)).test_id("end")),
+    )
+}
+
+#[test]
+fn a_deferred_run_is_as_tall_as_its_rows() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredMixedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1 with style and code").unwrap();
+    // The distance from above the view to below it, before and after
+    // a scroll to the end shows every run.
+    let height = |app: &Headless| {
+        let screen = app.screen();
+        let start = screen.layout("id:start").unwrap().unwrap().bounds;
+        let end = screen.layout("id:end").unwrap().unwrap().bounds;
+        f32::from(end.origin.y - start.origin.y)
+    };
+    let deferred = height(&app);
+    app.scroll("id:history", px(20000.)).unwrap();
+    app.settle();
+    assert!(app.shows("340."), "every run is shown");
+    let shown = height(&app);
+    assert!(
+        (deferred - shown).abs() <= 1.0,
+        "deferred {deferred}pt, shown {shown}pt"
+    );
+}

@@ -113,6 +113,12 @@ final class ImageBox extends View implements Node {
     int placeholderPx;
     /** The image (not its placeholder) is shown. */
     boolean imageShown;
+    /** The current source load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean imageSettled;
+    /** The current placeholder load settled (either succeeded or failed): unrelated frames do not retry it. */
+    boolean placeholderSettled;
+    /** Unique pixel-buffer sources (`ImageSrc::rgba`): skip decoded LRU caching. */
+    boolean transientSource, transientPlaceholder;
     final Images.Callback placeholderCallback;
 
     private int tint;
@@ -196,7 +202,11 @@ final class ImageBox extends View implements Node {
         if (fading > 0) {
             alpha = Math.min(1, (android.os.SystemClock.uptimeMillis() - fadeStart) / (float) fading);
             if (alpha < 1) postInvalidateOnAnimation();
-            else previous = null;
+            else {
+                // The fade is over: its shader would keep the old bitmap.
+                previous = null;
+                previousPaint.setShader(null);
+            }
         }
         if (previous != null) draw(canvas, previous, previousWidth, previousHeight, previousPaint, 255);
         if (content != null) draw(canvas, content, contentWidth, contentHeight, paint, Math.round(alpha * 255));
