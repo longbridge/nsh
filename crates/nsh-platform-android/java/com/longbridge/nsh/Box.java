@@ -363,7 +363,61 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
     public void onDescendantInvalidated(View child, View target) {
         super.onDescendantInvalidated(child, target);
         stale = true;
-        if (culledCorners) invalidate();
+        // The children it draws stay inside its shape, which clips them.
+        if (culledCorners) invalidateInside();
+        // Each invalidation reaches the outermost box once: the backdrops it may show in record anew.
+        if (BACKDROPS && !(getParent() instanceof Box)) Backdrop.changed(this, target);
+    }
+
+    /** Whether boxes can blur their backdrop ({@link Backdrop}, API 31). */
+    private static final boolean BACKDROPS = android.os.Build.VERSION.SDK_INT >= 31;
+
+    /**
+     * Invalidates this box for a change of what it draws itself, which stays
+     * inside its bounds (a canvas's drawing, children clipped to its shape):
+     * only backdrops over its bounds record anew ({@link Backdrop#changed}).
+     */
+    void invalidateInside() {
+        if (!BACKDROPS) {
+            invalidate();
+            return;
+        }
+        // A box clipping its children invalidates inside while a child's report is on its way.
+        View reporting = Backdrop.inside;
+        Backdrop.inside = this;
+        try {
+            invalidate();
+        } finally {
+            Backdrop.inside = reporting;
+        }
+        insideOnly = true;
+    }
+
+    /**
+     * Whether its invalidation since it last drew was reported as inside its
+     * bounds ({@link #invalidateInside}). Android reports a view's first
+     * invalidation before it draws and drops the next ones, so one of
+     * another kind is reported here.
+     */
+    private boolean insideOnly;
+
+    @Override
+    public void invalidate() {
+        if (insideOnly && Backdrop.inside != this) changedAnywhere();
+        super.invalidate();
+    }
+
+    @Override
+    public void invalidateDrawable(android.graphics.drawable.Drawable drawable) {
+        if (insideOnly) changedAnywhere();
+        super.invalidateDrawable(drawable);
+    }
+
+    private void changedAnywhere() {
+        insideOnly = false;
+        View outer = this;
+        while (outer.getParent() instanceof Box) outer = (View) outer.getParent();
+        Backdrop.changed(outer, this);
     }
 
     /** Whether a transition started here still runs. */
@@ -603,6 +657,7 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
 
     @Override
     public void draw(Canvas canvas) {
+        insideOnly = false;
         // `clipPath` clips everything, its shadows and children included.
         decor.drawClipped(canvas, this, () -> {
             if (decor.masks.length == 0) super.draw(canvas);

@@ -1102,6 +1102,15 @@ sends 2631 mount items instead of 2885 (no `ViewProps` set and set back in one c
   backdrop at the nearest group whose opaque background covers it (`Backdrop.coveredFrom`): `prepareTree` 4–7 ms, the
   slowest frame of the open 300–357 → 88–116 ms, p90 150–250 → 53–69 ms. What remains is drawing the five blurs during
   the push (`Drawing` ~12 ms a frame). The blurred card's pixels are unchanged.
+- Android, backdrops over animations (vivo V2454A, Android 17, packaged release; rows under two-layer edge blurs at the
+  top and bottom, two round glass buttons and a blurred dock, a canvas of 504 dots drawn again at 30 fps, `gfxinfo
+  framestats` medians over three interleaved runs of 10 s each): backdrops referring to the window's render nodes were
+  replayed and blurred again whenever the canvas drew, wherever it was. Recording into pictures, and again only after
+  something behind changed (`Backdrop.changed`): canvas outside the blurs 20.8 → 16.9 ms a frame (RenderThread 13.0 →
+  9.1 ms), a blur over another blur 25.3 → 18.0 ms (17.6 → 10.3 ms), rows scrolling under the blurs 17.4 → 9.6 ms (13.8
+  → 7.4 ms; the UI thread 0.55 → 1.8 ms drawing the pictures again; janky frames 3.5–9 % → 0.2–1.5 %), the canvas under
+  the blurs 23.2 → 20.4 ms (back on render nodes: a picture of it took ~3 ms), a WebView behind the dock 20.2 → 19.8 ms
+  (render nodes, unchanged).
 - Android emulator (arm64, release): rebinding one gallery row while scrolling ~0.3–0.4ms (JS ~60µs); text costs per new
   text: `PrecomputedText` ~120µs, measure ~50µs, final layout reused. First gallery frame 20–50ms (noisy on the emulator).
 

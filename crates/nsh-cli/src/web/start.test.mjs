@@ -34,12 +34,23 @@ function element(tag) {
 
 let runs = 0;
 
+/** A response to `fetch`: its `bytes` when `ok`, else its HTTP `status`. */
+function response(url, { status = 200, bytes = [] } = {}) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    arrayBuffer: async () => new Uint8Array(bytes).buffer,
+  };
+}
+
 /**
  * Runs `start.js` on a page that starts `app` with a runtime whose
  * `createPlayer` is `createPlayer`, and resolves with what it did: the
- * player's options, the files it requested and the status element.
+ * player's options, the files it requested and the status element. `app`
+ * replaces the page's fields of it, and `fetch` answers its requests.
  */
-async function start({ prefetched, createPlayer }) {
+async function start({ prefetched, createPlayer, app: fields = {}, fetch: answer = (url) => Promise.resolve(response(url)) }) {
   const app = {
     id: "app",
     // A data URL is absolute: the page's base leaves it as it is.
@@ -52,6 +63,7 @@ async function start({ prefetched, createPlayer }) {
     chunkFonts: {},
     sides: {},
     fonts: [],
+    ...fields,
   };
   const status = element("div");
   const elements = {
@@ -70,7 +82,7 @@ async function start({ prefetched, createPlayer }) {
   globalThis.location = { reload: () => reloads++ };
   globalThis.fetch = (url) => {
     requested.push(url);
-    return Promise.resolve({ ok: true, url });
+    return answer(url);
   };
   if (prefetched) globalThis.fetches = prefetched;
   else delete globalThis.fetches;
@@ -136,4 +148,60 @@ test("a page that could not load the app offers to load it again", async () => {
   assert.equal(detail.textContent, "nsh-bindgen.0123456789.js: Failed to fetch");
   button.listeners.click();
   assert.equal(reloads(), 1);
+});
+
+test("a font whose first download was answered with HTTP 503 is downloaded again by the next prepare", async () => {
+  const font = "nsh.font.woff2";
+  const fontUrl = `${base}${font}`;
+  let downloads = 0;
+  const { options } = await start({
+    createPlayer: startingPlayer,
+    app: { assets: { [font]: font }, chunkFonts: { lazy: [font] } },
+    fetch: (url) => {
+      if (url !== fontUrl) return Promise.resolve(response(url));
+      downloads += 1;
+      return Promise.resolve(downloads === 1 ? response(url, { status: 503 }) : response(url, { bytes: [1, 2, 3] }));
+    },
+  });
+  await assert.rejects(options.prepareChunk("lazy"), /HTTP 503/);
+  await options.prepareChunk("lazy");
+  assert.equal(downloads, 2);
+  assert.deepEqual([...options.readAsset(`asset:/${font}`)], [1, 2, 3]);
+});
+
+test("a font whose first download failed to connect is downloaded again by the next prepare", async () => {
+  const font = "nsh.font.woff2";
+  const fontUrl = `${base}${font}`;
+  let downloads = 0;
+  const { options } = await start({
+    createPlayer: startingPlayer,
+    app: { assets: { [font]: font }, chunkFonts: { lazy: [font] } },
+    fetch: (url) => {
+      if (url !== fontUrl) return Promise.resolve(response(url));
+      downloads += 1;
+      if (downloads === 1) return Promise.reject(new TypeError("Failed to fetch"));
+      return Promise.resolve(response(url, { bytes: [1, 2, 3] }));
+    },
+  });
+  await assert.rejects(options.prepareChunk("lazy"), /Failed to fetch/);
+  await options.prepareChunk("lazy");
+  assert.equal(downloads, 2);
+  assert.deepEqual([...options.readAsset(`asset:/${font}`)], [1, 2, 3]);
+});
+
+test("a font that loaded is requested once, also when two chunks that need it are prepared at the same time", async () => {
+  const font = "nsh.font.woff2";
+  const fontUrl = `${base}${font}`;
+  let downloads = 0;
+  const { options } = await start({
+    createPlayer: startingPlayer,
+    app: { assets: { [font]: font }, chunkFonts: { first: [font], second: [font] } },
+    fetch: (url) => {
+      if (url === fontUrl) downloads += 1;
+      return Promise.resolve(response(url, { bytes: [1, 2, 3] }));
+    },
+  });
+  await Promise.all([options.prepareChunk("first"), options.prepareChunk("second")]);
+  assert.equal(downloads, 1);
+  assert.deepEqual([...options.readAsset(`asset:/${font}`)], [1, 2, 3]);
 });

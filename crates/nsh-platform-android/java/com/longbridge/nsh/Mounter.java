@@ -1859,7 +1859,7 @@ final class Mounter {
                 return android.graphics.PixelFormat.TRANSLUCENT;
             }
         };
-        android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
+        android.graphics.drawable.RippleDrawable ripple = new Ripple(
                 android.content.res.ColorStateList.valueOf(c), null, mask);
         if (radius >= 0) ripple.setRadius(Math.round(radius * density));
         f.ripple = ripple;

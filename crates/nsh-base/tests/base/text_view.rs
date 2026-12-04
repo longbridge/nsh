@@ -2496,3 +2496,66 @@ fn images_line_up_as_their_block_aligns() {
         "{end:?}"
     );
 }
+
+#[component]
+fn TextViewDragging() -> impl IntoElement {
+    let log = signal(String::new());
+    view()
+        .flex_1()
+        .items_start()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown("Hello dragging world")
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!("{}:{}", e.text, e.dragging));
+                    });
+                }),
+        )
+        .child(text(move || format!("Log {}", log.get())))
+}
+
+#[test]
+fn text_view_selection_change_forwards_dragging_state() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TextViewDragging>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Hello dragging world").unwrap();
+    app.drag(
+        "Hello dragging world",
+        point(px(50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .expect("log text")
+        .trim_start_matches("Log ")
+        .to_string();
+    let events: Vec<(&str, bool)> = line
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (t, d) = item.rsplit_once(':').unwrap();
+            (t, d == "true")
+        })
+        .collect();
+    assert!(
+        events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected TextView dragging=true mid-drag, got {events:?}"
+    );
+    let &(final_text, final_dragging) = events.last().expect("final event");
+    assert!(!final_text.is_empty(), "got {events:?}");
+    assert!(
+        !final_dragging,
+        "expected dragging=false after release, got {events:?}"
+    );
+}

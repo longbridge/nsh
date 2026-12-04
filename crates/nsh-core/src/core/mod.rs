@@ -18,6 +18,7 @@ mod resize_anchor;
 mod scrollbars;
 mod selection_ends;
 mod services;
+mod shared;
 mod slots;
 mod sticky;
 mod terminal_layout;
@@ -154,6 +155,9 @@ struct RootState {
     laid_out: Option<(Size<Points>, f32)>,
     /// Screen options (screens).
     screen: ScreenConfig,
+    /// `ios={{ zoomTransition }}` (screens): the shared element key the
+    /// page zooms from; [`ScreenConfig::zoom_source`] is resolved from it.
+    zoom_transition: Option<std::sync::Arc<str>>,
     /// Modal options (modals).
     modal: ModalConfig,
     /// `autoFocus={false}` (modals): opening it focuses no control in it
@@ -1537,6 +1541,8 @@ pub struct Core<M: TextEngine> {
     sticky_changed: bool,
     /// Views whose frame follows an element's ([`Core::place_followers`]).
     followers: Vec<Key>,
+    /// The shared elements released and keyed in this commit (`shared.rs`).
+    shared: shared::SharedElements,
     /// Views naming other elements for assistive technologies
     /// ([`Core::sync_relations`]).
     relators: Vec<relations::Relator>,
@@ -1982,6 +1988,7 @@ impl<M: TextEngine> Core<M> {
             decorated: Vec::new(),
             sticky_changed: false,
             followers: Vec::new(),
+            shared: shared::SharedElements::default(),
             relators: Vec::new(),
             follow_changed: false,
             sticky_warned: false,
@@ -3865,6 +3872,10 @@ impl<M: TextEngine> Core<M> {
         if self.sync_quit_requests() {
             self.commit_round();
         }
+        self.pair_shared_elements();
+        if !self.shared.zoom_changed.is_empty() {
+            self.send_zoom_sources();
+        }
         self.split_scoped_frames();
         self.mark_shader_inputs();
         if !self.transition_starts.is_empty() {
@@ -4381,13 +4392,15 @@ impl<M: TextEngine> Core<M> {
                 // placement, opening one) are checked where they are applied,
                 // so that nsh.json's launch attributes reach the main window
                 // while the app's own sets need `application`. Fitting a
-                // window's content is the core's own follow-up.
+                // window's content and the standard menus' labels in the
+                // app's language are the core's own follow-ups.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
                         && !desktop.is_core_handled()
                         && !matches!(
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
+                                | crate::desktop::DesktopCommand::SetMenuLabels(_)
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )
@@ -5010,6 +5023,7 @@ impl<M: TextEngine> Core<M> {
         let multiline = node.input.as_ref().is_some_and(|i| i.config.multiline);
         let mut text = AttributedText {
             max_lines: if multiline { 0 } else { 1 },
+            locale: Some(self.components.shaping_locale),
             ..AttributedText::default()
         };
         let style = scaled(
@@ -6525,6 +6539,18 @@ impl<M: TextEngine> Core<M> {
                 self.set_follow_transition(key, transition);
                 return Ok(());
             }
+            Prop::SharedElement(shared) => {
+                self.set_shared_element(key, shared, false);
+                return Ok(());
+            }
+            Prop::SharedBounds(shared) => {
+                self.set_shared_element(key, shared, true);
+                return Ok(());
+            }
+            Prop::SharedTransition(transition) => {
+                self.set_shared_transition(key, transition);
+                return Ok(());
+            }
             Prop::Accessibility(AccessibilityProp::ActiveDescendant(target)) => {
                 self.set_relation(key, relations::Relation::ActiveDescendant, target);
                 return Ok(());
@@ -7402,6 +7428,15 @@ impl<M: TextEngine> Core<M> {
                         ScreenProp::PopOnSwipe(v) => c.gesture_enabled = v,
                         ScreenProp::PopOnBack(v) => c.prevent_back = !v,
                         ScreenProp::Animation(v) => c.animation = v,
+                        ScreenProp::ZoomTransition(v) => {
+                            let on = v.is_some();
+                            root.zoom_transition = v;
+                            let zooming = &mut self.shared.zooming;
+                            zooming.retain(|&k| k != key);
+                            if on {
+                                zooming.push(key);
+                            }
+                        }
                         // Taken by `set_prop`.
                         ScreenProp::StatusBar(_) | ScreenProp::Orientations(_) => {}
                     }
@@ -8161,6 +8196,10 @@ impl<M: TextEngine> Core<M> {
     /// Unlinks `key` from its parent's children, layout and (optionally)
     /// native hierarchy.
     fn unlink(&mut self, key: Key, emit_remove: bool) {
+        // Where the shared elements it takes away show, while it does.
+        if !self.shared.views.is_empty() {
+            self.shared_leaving(key);
+        }
         if self.nodes[key as usize].kind == Kind::Modal && self.nodes[key as usize].created {
             self.restoring_modal_focus = true;
         }
@@ -8329,6 +8368,14 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[key as usize].parent != NO_KEY {
             // Deleting the view also detaches it natively.
             self.unlink(key, false);
+        }
+        // A view a shared element's move lifts can be released without a
+        // key of its own (the row the moving view is in).
+        if !self.shared.views.is_empty()
+            || !self.shared.zooming.is_empty()
+            || !self.shared.lifted.is_empty()
+        {
+            self.shared_released(key);
         }
         // Out of the view it was virtualized against, before its key is
         // free for another node.
@@ -9619,6 +9666,7 @@ impl<M: TextEngine> Core<M> {
                         node.rtl && !node.text_style.text_align_physical,
                     );
                     config.rtl = node.text_style.writing_direction.unwrap_or(node.rtl);
+                    config.locale = Some(self.components.shaping_locale);
                     // A built-in bar takes the indicator's place.
                     config.scrollbar_visible =
                         input.scrollbar != crate::ScrollbarSetting::Hidden && input.bar.is_none();
@@ -9932,6 +9980,7 @@ impl<M: TextEngine> Core<M> {
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
+            locale: Some(self.components.shaping_locale),
             max_lines,
             ellipsize,
             // A line clamp already keeps lines from wrapping past it, and
@@ -11030,6 +11079,10 @@ impl<M: TextEngine> Core<M> {
         let root = node.root.as_ref().filter(|_| node.kind == Kind::Screen)?;
         let mut config = root.screen.clone();
         config.header_height = Points(root.laid_out.map_or(0.0, |(_, h)| h));
+        config.zoom_source = root
+            .zoom_transition
+            .as_deref()
+            .and_then(|name| self.shared_source(name, key));
         for &c in &node.children {
             let child = &self.nodes[c as usize];
             if child.kind != Kind::HeaderItem || !child.created {
@@ -13288,6 +13341,7 @@ fn min_content_width<M: TextEngine>(
             let mut part = AttributedText {
                 no_wrap: true,
                 rtl: text.rtl,
+                locale: text.locale,
                 writing_direction: text.writing_direction,
                 ..Default::default()
             };

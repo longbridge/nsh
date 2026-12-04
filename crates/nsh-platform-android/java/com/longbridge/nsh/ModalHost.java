@@ -47,6 +47,8 @@ final class ModalHost {
         this.id = id;
         root = new Box(context, mounter, id);
         container = new Container(context);
+        // Its dialog takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        AppFocus.watch(container);
         keys = new KeyDispatch(mounter, container, id);
         container.content.addView(root);
         mirror(mounter.rtl);

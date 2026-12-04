@@ -16,11 +16,12 @@
 //! offsets of the commit). The core also routes what dismissing
 //! takes: presses outside (`onPressOutside`: the overlays watching them,
 //! their anchors and root views listen to touches while they are shown)
-//! and Escape / the back button (`onCancel`, to the top overlay listening:
-//! a binding of the root's table and the root's back listener while one
-//! is shown). Closing is the app's (`nsh-base`'s components). A shown
-//! overlay's content goes in the Tab order where the app put it, after the
-//! view before it there ([`Core::order_overlays_for_tab`],
+//! and Escape / the back button (`onCancel`, to the top overlay listening
+//! that no dialog is shown above: a binding of the root's table and the
+//! root's back listener while one is shown; a dialog above takes them).
+//! Closing is the app's (`nsh-base`'s components). A shown overlay's
+//! content goes in the Tab order where the app put it, after the view
+//! before it there ([`Core::order_overlays_for_tab`],
 //! [`crate::ViewProps::tab_after`]), not after its root view's children.
 //!
 //! A hint overlay ([`OverlayConfig::hint`]) is shown by the core: its
@@ -229,7 +230,8 @@ pub(super) struct Overlays {
     pub(super) watched: Vec<(Key, NodeId)>,
     /// The root views overlays watching presses are shown in.
     pub(super) hosts: Vec<(Key, NodeId)>,
-    /// A shown overlay listens to `onCancel`: Escape is bound and the back
+    /// A shown overlay listens to `onCancel` and no dialog is shown above
+    /// its root view ([`Core::under_dialog`]): Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
     /// The keyboard focus is inside the top overlay listening to
@@ -889,6 +891,7 @@ impl<M: TextEngine> Core<M> {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
         let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
+        let dialogs = self.shown_dialogs();
         let watching = self.overlay_state.near.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
                 && self.nodes[k as usize]
@@ -901,7 +904,7 @@ impl<M: TextEngine> Core<M> {
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |= node.events.contains(EventKind::Cancel);
+            cancel |= node.events.contains(EventKind::Cancel) && !self.under_dialog(&dialogs, host);
             if !watching {
                 continue;
             }
@@ -1627,11 +1630,7 @@ impl<M: TextEngine> Core<M> {
         {
             return false;
         }
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(top) = top else {
+        let Some(top) = self.top_cancel_overlay() else {
             return false;
         };
         let Ok(escape) = Keystroke::parse_with("escape", false) else {
@@ -1662,14 +1661,53 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// The top shown overlay listening to `onCancel` that no dialog is
+    /// shown above ([`Self::under_dialog`]).
+    fn top_cancel_overlay(&self) -> Option<Key> {
+        let dialogs = self.shown_dialogs();
+        self.overlays.iter().rev().copied().find(|&k| {
+            self.nodes[k as usize].events.contains(EventKind::Cancel)
+                && self
+                    .overlay(k)
+                    .and_then(|s| s.host)
+                    .is_some_and(|host| !self.under_dialog(&dialogs, host))
+        })
+    }
+
+    /// The dialogs shown: made, displayed modals that are not windows of
+    /// the app's own.
+    fn shown_dialogs(&self) -> Vec<Key> {
+        self.roots
+            .iter()
+            .copied()
+            .filter(|&k| {
+                let node = &self.nodes[k as usize];
+                node.kind == Kind::Modal
+                    && node.created
+                    && !self.window_ids.values().any(|(root, _)| *root == node.id)
+                    && self.displayed_in_tree(k)
+            })
+            .collect()
+    }
+
+    /// Whether one of `dialogs` is shown above root view `host`: opened
+    /// inside it, so it takes Escape and back itself (`onRequestClose`)
+    /// before the overlays `host` shows, as a modal `<dialog>` does on the
+    /// Web above an open popover. A modal around `host` (the window it is
+    /// in) is under it, not above.
+    fn under_dialog(&self, dialogs: &[Key], host: NodeId) -> bool {
+        let Ok(host) = self.key(host) else {
+            return false;
+        };
+        dialogs
+            .iter()
+            .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
+    }
+
     /// Escape or back: `onCancel` of the top overlay listening to it;
     /// whether one took it.
     pub(super) fn overlay_cancel(&mut self) -> bool {
-        let top = self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| s.host.is_some())
-                && self.nodes[k as usize].events.contains(EventKind::Cancel)
-        });
-        let Some(key) = top else {
+        let Some(key) = self.top_cancel_overlay() else {
             return false;
         };
         let id = self.nodes[key as usize].id;

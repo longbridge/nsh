@@ -33,7 +33,7 @@ use crate::{
     animation::UiAnimation,
     mount::Mounter,
     text::DWriteTextEngine,
-    view::{Hosted, NshView},
+    view::{Hosted, InvalidateTarget, NshView, WeakView},
 };
 
 /// What the engine thread sends the main thread.
@@ -262,9 +262,11 @@ pub(crate) struct Surface {
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted (`None` inside: there is none).
     shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
-    /// The views whose shader reads what is behind them (`sample_backdrop`),
-    /// or did ([`crate::shader::backdrop_areas`] leaves those out).
-    pub(crate) backdrop_readers: RefCell<Vec<NodeId>>,
+    /// The views whose shader or backdrop filter reads what is behind them
+    /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
+    /// per-root queries prune dead readers without depending on `NodeId` reuse
+    /// ([`crate::shader::backdrop_areas_in`]).
+    pub(crate) backdrop_readers: RefCell<Vec<WeakView>>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     /// The engine's sounds and players ([`crate::audio`]).
@@ -357,7 +359,7 @@ impl Surface {
             pending_release: Cell::new(false),
             repaint: Cell::new(false),
             // The first frame draws everything.
-            damage: Damage::default(),
+            damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
             environment: Cell::new(environment),
             appearance: Cell::default(),
@@ -401,11 +403,15 @@ impl Surface {
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
-        root.set_invalidate(Rc::new(move |view, rect| {
+        root.set_invalidate(Rc::new(move |target| {
             if let Some(surface) = weak.upgrade() {
-                match rect {
-                    Some(rect) => surface.invalidate_view_rect(view, rect),
-                    None => surface.invalidate_view(view),
+                match target {
+                    InvalidateTarget::All => surface.invalidate_self(),
+                    InvalidateTarget::View(view) => surface.invalidate_view(view),
+                    InvalidateTarget::ViewRect(view, rect) => {
+                        surface.invalidate_view_rect(view, rect)
+                    }
+                    InvalidateTarget::DetachedRect(rect) => surface.invalidate_detached_rect(rect),
                 }
             }
         }));
@@ -823,12 +829,18 @@ impl Surface {
         }
     }
 
-    /// Asks for the whole window to be drawn again (once, however often
-    /// asked before it is).
-    pub(crate) fn invalidate(&self) {
+    /// Asks for the main window alone to be drawn whole (used when a cross-root
+    /// view move or detached native subtree invalidates only the main root).
+    fn invalidate_self(&self) {
         self.damage.whole();
         self.whole_change.set(crate::view::next_change_stamp());
         self.request_paint();
+    }
+
+    /// Asks for the whole window to be drawn again (once, however often
+    /// asked before it is).
+    pub(crate) fn invalidate(&self) {
+        self.invalidate_self();
         crate::app_window::invalidate_all(self);
     }
 
@@ -859,6 +871,13 @@ impl Surface {
     /// drawn there besides the views (the caption buttons).
     pub(crate) fn invalidate_area(&self, area: crate::view::WindowRect) {
         self.damage.area(area);
+        self.request_paint();
+    }
+
+    /// Records the previously painted rectangle of a detached subtree in the
+    /// main window and schedules a repaint.
+    fn invalidate_detached_rect(&self, rect: crate::view::WindowRect) {
+        self.damage.invalidate_detached_rect(rect);
         self.request_paint();
     }
 
@@ -977,7 +996,7 @@ impl Surface {
     /// changed views were painted and where they draw now. `None`: the
     /// whole window (asked for, or a change whose area is not known).
     pub(crate) fn take_damage(&self) -> Option<Vec<crate::view::WindowRect>> {
-        self.damage.take()
+        self.damage.take_for(&self.root)
     }
 
     /// Draws the window (`WM_PAINT`).
@@ -1041,7 +1060,7 @@ impl Surface {
         drawn: Vec<(Rc<dyn Hosted>, RECT)>,
         redrawn: Option<&[RECT]>,
     ) {
-        items_placed(&self.placed, drawn, redrawn);
+        items_placed(self.hwnd(), &self.placed, drawn, redrawn);
     }
 
     /// The window is see-through where the app draws nothing: it is shown
@@ -1094,7 +1113,7 @@ impl Surface {
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
     ) {
-        composed_placed(&self.composed, composition, composed, layers);
+        composed_placed(self.hwnd(), &self.composed, composition, composed, layers);
     }
 
     /// Applies what the engine sent (`WM_NSH_WAKE`).
@@ -1538,34 +1557,45 @@ impl Drop for Surface {
 /// drawn ([`Surface::items_placed`]; each window of the app's own keeps
 /// its own list).
 pub(crate) fn items_placed(
+    owner: HWND,
     placed: &RefCell<Vec<(Rc<dyn Hosted>, RECT)>>,
     drawn: Vec<(Rc<dyn Hosted>, RECT)>,
     redrawn: Option<&[RECT]>,
 ) {
-    let mut placed = placed.borrow_mut();
-    let mut next: Vec<(Rc<dyn Hosted>, RECT)> = Vec::with_capacity(drawn.len());
-    for (item, rect) in drawn {
-        // A partial frame draws its areas one by one.
-        if !next.iter().any(|(i, _)| Rc::ptr_eq(i, &item)) {
-            next.push((item, rect));
+    let (removed, fresh) = {
+        let mut placed = placed.borrow_mut();
+        let mut fresh: Vec<(Rc<dyn Hosted>, RECT)> = Vec::with_capacity(drawn.len());
+        for (item, rect) in drawn {
+            // A partial frame draws its areas one by one.
+            if !fresh.iter().any(|(i, _)| Rc::ptr_eq(i, &item)) {
+                fresh.push((item, rect));
+            }
         }
-    }
-    for (old, rect) in placed.iter() {
-        if next.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
-            continue;
+        let mut next = fresh.clone();
+        let mut removed: Vec<Rc<dyn Hosted>> = Vec::new();
+        for (old, rect) in placed.iter() {
+            if fresh.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
+                continue;
+            }
+            let untouched =
+                redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
+            if untouched {
+                next.push((old.clone(), *rect));
+            } else {
+                removed.push(old.clone());
+            }
         }
-        let untouched =
-            redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
-        if untouched {
-            next.push((old.clone(), *rect));
-        } else {
-            old.placed(None);
-        }
+        *placed = next;
+        (removed, fresh)
+    };
+    // Untouched retained entries are not replayed so stale rectangles cannot
+    // affect items moved to another window.
+    for old in &removed {
+        old.placed_in(owner, None);
     }
-    for (item, rect) in &next {
-        item.placed(Some(*rect));
+    for (item, rect) in &fresh {
+        item.placed_in(owner, Some(*rect));
     }
-    *placed = next;
 }
 
 /// The composed items a window's frame drew (`last`: what its last frame
@@ -1573,6 +1603,7 @@ pub(crate) fn items_placed(
 /// longer drawn, and stacks them in `composition`
 /// ([`Surface::composed_placed`]).
 pub(crate) fn composed_placed(
+    owner: HWND,
     last: &RefCell<Vec<Rc<dyn Hosted>>>,
     composition: Option<&crate::compose::Composition>,
     composed: Vec<crate::render::Composed>,
@@ -1587,15 +1618,13 @@ pub(crate) fn composed_placed(
     }
     for item in &old {
         if !composed.iter().any(|c| Rc::ptr_eq(&c.item, item)) {
-            item.compose_at(None);
+            item.compose_at_in(owner, None);
         }
     }
     let mut visuals = Vec::with_capacity(composed.len());
     for c in &composed {
-        c.item.compose_at(Some(&c.at));
-        if let Some(v) = c.item.visual() {
-            visuals.push(v);
-        }
+        let accepted = c.item.compose_at_in(owner, Some(&c.at));
+        visuals.push(accepted.then(|| c.item.visual()).flatten());
     }
     if let Some(composition) = composition {
         composition.arrange(&visuals, layers);
@@ -1606,10 +1635,16 @@ pub(crate) fn composed_placed(
 /// ([`Surface::take_damage`]) or a window of the app's own's
 /// ([`crate::app_window`]).
 pub(crate) struct Damage {
+    /// Owning window root id, used to scope `NshView::queued_in` per root so
+    /// cross-window moves never suppress destination repaints.
+    root_id: NodeId,
     /// The next frame draws the whole window.
     full: Cell<bool>,
     /// Views that changed ([`Damage::view`]).
     dirty: RefCell<Vec<NshView>>,
+    /// Node pointer identities already in `dirty` for O(1) deduplication across
+    /// same-root remove+reinsert before a paint.
+    dirty_ptrs: RefCell<rustc_hash::FxHashSet<usize>>,
     /// Parts of views that changed, in the view's own coordinates
     /// ([`Damage::view_rect`]): a canvas's animated values, drawn again
     /// only there.
@@ -1619,40 +1654,56 @@ pub(crate) struct Damage {
     areas: RefCell<Vec<crate::view::WindowRect>>,
 }
 
-impl Default for Damage {
-    /// The first frame is whole.
-    fn default() -> Self {
+impl Damage {
+    /// Starts dirty whole (for the window's first frame).
+    pub(crate) fn new_full(root_id: NodeId) -> Self {
         Self {
+            root_id,
             full: Cell::new(true),
             dirty: RefCell::default(),
+            dirty_ptrs: RefCell::default(),
             partial: RefCell::default(),
             areas: RefCell::default(),
         }
     }
-}
 
-impl Damage {
     /// The whole window changed.
     pub(crate) fn whole(&self) {
         self.full.set(true);
+        let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
+        self.dirty_ptrs.borrow_mut().clear();
+        for view in &dirty {
+            if view.queued_in() == Some(self.root_id) {
+                view.set_queued_in(None);
+            }
+        }
+        self.partial.borrow_mut().clear();
+        self.areas.borrow_mut().clear();
     }
 
     /// `view` and its subtree changed: where it was drawn and where it
-    /// draws now.
+    /// draws now. Deduplicated per root in O(1) so repeated invalidations
+    /// (including same-root remove+reinsert) before a paint never grow the
+    /// queue unboundedly.
     pub(crate) fn view(&self, view: &NshView) {
         // An overlay shown beyond its root view is its popup's to draw
         // ([`crate::popup`]): the window it is in has nothing there to draw
         // again, unless it drew it before it went there (its area clears).
-        if !self.full.get() && !(view.in_popup() && view.painted_subtree().is_none()) {
-            view.set_queued(true);
-            self.dirty.borrow_mut().push(view.clone());
+        if !self.full.get()
+            && !view.is_queued_in(self.root_id)
+            && !(view.in_popup() && view.painted_subtree().is_none())
+        {
+            view.set_queued_in(Some(self.root_id));
+            if self.dirty_ptrs.borrow_mut().insert(view.ptr_id()) {
+                self.dirty.borrow_mut().push(view.clone());
+            }
         }
     }
 
     /// `rect` of `view` (in its own coordinates) changed.
     pub(crate) fn view_rect(&self, view: &NshView, rect: Bounds<Points>) {
         // A whole redraw of the view already on its way covers it.
-        if !self.full.get() && !view.is_queued() && !view.in_popup() {
+        if !self.full.get() && !view.is_queued_in(self.root_id) && !view.in_popup() {
             self.partial.borrow_mut().push((view.clone(), rect));
         }
     }
@@ -1664,22 +1715,51 @@ impl Damage {
         }
     }
 
+    /// Records the previously painted rectangle (in window DIPs) of a detached
+    /// subtree so a subsequent insert and paint in another window cannot
+    /// overwrite it before this window redraws.
+    pub(crate) fn invalidate_detached_rect(&self, rect: crate::view::WindowRect) {
+        self.area(rect);
+    }
+
     /// What changed, in the window's DIPs: where the changed views were
     /// painted and where they draw now. `None`: the whole window (asked
-    /// for, or a change whose area is not known).
-    pub(crate) fn take(&self) -> Option<Vec<crate::view::WindowRect>> {
+    /// for, or a change whose area is not known). Falls back to a full redraw
+    /// when `root` itself has a non-identity transform or non-zero origin/shift
+    /// because `to_root()` maps into root-local coordinates.
+    pub(crate) fn take_for(&self, root: &NshView) -> Option<Vec<crate::view::WindowRect>> {
         let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
+        self.dirty_ptrs.borrow_mut().clear();
         let partial = std::mem::take(&mut *self.partial.borrow_mut());
         let areas = std::mem::take(&mut *self.areas.borrow_mut());
         for view in &dirty {
-            view.set_queued(false);
+            if view.queued_in() == Some(self.root_id) {
+                view.set_queued_in(None);
+            }
         }
         if self.full.replace(false) {
             return None;
         }
+        {
+            let rs = root.state();
+            if rs.frame.origin != Default::default()
+                || rs.shift != (0.0, 0.0)
+                || rs.transform().is_some()
+            {
+                return None;
+            }
+        }
         let mut rects = areas;
         rects.reserve(dirty.len() * 2 + partial.len());
         for view in &dirty {
+            // If `view` left this root (e.g., moved to another window root B
+            // which may already have painted and overwritten `view.painted`),
+            // its old bounds in this window were already snapshotted at detach
+            // time; check ancestry by `Rc::ptr_eq` without borrowing B's root
+            // state so draining A never panics if B's root state is borrowed.
+            if !view.is_under(root) {
+                continue;
+            }
             if let Some(old) = view.painted_subtree() {
                 rects.push(old);
             }
@@ -1699,6 +1779,9 @@ impl Damage {
         // What changed in part of a view: where that part is now (a view
         // that moved is in `dirty` whole, which covers it).
         for (view, rect) in &partial {
+            if !view.is_under(root) {
+                continue;
+            }
             let Some(world) = view.to_root() else {
                 continue;
             };
@@ -1732,50 +1815,61 @@ mod damage_tests {
         }
     }
 
+    fn root() -> NshView {
+        NshView::new(ROOT_ID, nsh_core::ViewKind::View)
+    }
+
     #[test]
     fn the_first_frame_is_whole() {
-        let damage = Damage::default();
-        assert!(damage.take().is_none());
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        assert!(damage.take_for(&root).is_none());
     }
 
     #[test]
     fn an_area_alone_is_drawn() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         let area = rect(300.0, 0.0, 438.0, 32.0);
         damage.area(area);
-        let rects = damage.take().expect("the area");
+        let rects = damage.take_for(&root).expect("the area");
         assert_eq!(rects.len(), 1);
         assert_eq!(
             (rects[0].left, rects[0].top, rects[0].right, rects[0].bottom),
             (300.0, 0.0, 438.0, 32.0)
         );
         // Taken: nothing changed since.
-        assert!(damage.take().is_none(), "asked with nothing changed: whole");
+        assert!(
+            damage.take_for(&root).is_none(),
+            "asked with nothing changed: whole"
+        );
     }
 
     #[test]
     fn a_whole_redraw_covers_the_areas() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         damage.area(rect(0.0, 0.0, 10.0, 10.0));
         damage.whole();
         damage.area(rect(20.0, 0.0, 30.0, 10.0));
-        assert!(damage.take().is_none());
+        assert!(damage.take_for(&root).is_none());
         damage.area(rect(0.0, 0.0, 10.0, 10.0));
-        assert_eq!(damage.take().map(|r| r.len()), Some(1));
+        assert_eq!(damage.take_for(&root).map(|r| r.len()), Some(1));
     }
 
     #[test]
     fn a_view_out_of_any_tree_adds_nothing() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         let view = NshView::new(42, nsh_core::ViewKind::View);
         damage.view(&view);
-        assert!(view.is_queued());
+        assert!(view.is_queued_in(ROOT_ID));
         damage.area(rect(0.0, 0.0, 5.0, 5.0));
-        assert_eq!(damage.take().map(|r| r.len()), Some(1));
-        assert!(!view.is_queued(), "taken off the list");
+        assert_eq!(damage.take_for(&root).map(|r| r.len()), Some(1));
+        assert!(!view.is_queued_in(ROOT_ID), "taken off the list");
     }
 }
 
@@ -3078,6 +3172,564 @@ mod tests {
         })
         .join()
         .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn damage_tracks_single_dirty_view_and_resets_to_full() {
+        let surface = Surface::new(Environment::default());
+        let damage = Damage::new_full(ROOT_ID);
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "initial damage is full"
+        );
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "clean damage with no dirtied views falls back to full WM_PAINT"
+        );
+
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&surface.root, None);
+        child.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(12.0), Points(24.0)),
+            Size::new(Points(80.0), Points(30.0)),
+        );
+        damage.view(&child);
+        let dirty = damage
+            .take_for(&surface.root)
+            .expect("single view dirty rect");
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].left, 11.0);
+        assert_eq!(dirty[0].top, 23.0);
+        assert_eq!(dirty[0].right, 93.0);
+        assert_eq!(dirty[0].bottom, 55.0);
+
+        // A root carrying its own transform falls back to full redraw so
+        // partial damage never clips against root-local coordinates.
+        surface
+            .root
+            .state_mut()
+            .style
+            .transform
+            .push(nsh_core::TransformKind::TranslateX, 100.0);
+        damage.view(&child);
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "transformed root must fall back to full damage"
+        );
+        surface.root.state_mut().style.transform = Default::default();
+
+        damage.whole();
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "whole() sets full damage"
+        );
+    }
+
+    #[test]
+    fn cross_root_reparent_invalidates_both_source_and_destination_roots() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(100, nsh_core::ViewKind::View);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(100));
+        {
+            let da = damage_a.clone();
+            root_a.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => da.whole(),
+                InvalidateTarget::View(v) => da.view(v),
+                InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+            }));
+        }
+        {
+            let db = damage_b.clone();
+            root_b.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => db.whole(),
+                InvalidateTarget::View(v) => db.view(v),
+                InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+            }));
+        }
+        let parent_a = NshView::new(10, nsh_core::ViewKind::View);
+        parent_a.insert_before(&root_a, None);
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&parent_a, None);
+        // Settle both roots as after a completed frame.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        let parent_stamp_before = parent_a.changes();
+        assert!(!damage_a.full.get());
+        assert!(!damage_b.full.get());
+
+        // Direct cross-root move: BOTH roots invalidate and former ancestor
+        // stamp advances so shader effects in root_a re-capture children.
+        child.insert_before(&root_b, None);
+        assert!(parent_a.changes() > parent_stamp_before);
+        assert!(
+            damage_a.full.get(),
+            "source root must be invalidated on cross-root reparent"
+        );
+        assert!(
+            damage_b.full.get(),
+            "destination root must be invalidated on cross-root reparent"
+        );
+        assert_eq!(child.queued_in(), None);
+
+        // Separate `Remove(B)` -> `Insert(A)` sequence (overlay move):
+        // removing snapshots `child`'s painted rect into B's detached damage;
+        // inserting into A still invalidates A and B's drain keeps B's old rect.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        child.set_painted(Some(crate::render::rect_f(5.0, 5.0, 20.0, 20.0)));
+        child.unparent();
+        child.insert_before(&root_a, None);
+        assert!(
+            damage_a.full.get(),
+            "destination root must invalidate after Remove(B) -> Insert(A)"
+        );
+        let b_dirty = damage_b
+            .take_for(&root_b)
+            .expect("source root retains old painted area of removed view");
+        assert_eq!(b_dirty.len(), 1);
+        assert_eq!(b_dirty[0].left, 5.0);
+        assert_eq!(b_dirty[0].right, 25.0);
+    }
+
+    /// `Remove(A) -> Insert(B)` where destination B paints first and overwrites
+    /// `child.painted` with B's disjoint rect must still leave A's damage
+    /// covering A's old rect (and never B's rect).
+    #[test]
+    fn cross_root_remove_then_insert_destination_paints_first_preserves_source_damage() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(100, nsh_core::ViewKind::View);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(100));
+        {
+            let da = damage_a.clone();
+            root_a.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => da.whole(),
+                InvalidateTarget::View(v) => da.view(v),
+                InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+            }));
+        }
+        let b_invalidated = Rc::new(Cell::new(false));
+        {
+            let db = damage_b.clone();
+            let b_inv = b_invalidated.clone();
+            root_b.set_invalidate(Rc::new(move |target| {
+                b_inv.set(true);
+                match target {
+                    InvalidateTarget::All => db.whole(),
+                    InvalidateTarget::View(v) => db.view(v),
+                    InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+                    InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+                }
+            }));
+        }
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&root_a, None);
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        b_invalidated.set(false);
+
+        // Child was painted in A at (10, 15, 50, 45), then also marked dirty in
+        // A before being detached (`queued_in == Some(ROOT_ID)`).
+        child.set_painted(Some(crate::render::rect_f(10.0, 15.0, 40.0, 30.0)));
+        child.changed();
+        child.unparent();
+
+        // Insert into B at a disjoint rect and paint B FIRST, overwriting
+        // `child.painted` with B's coordinates.
+        child.insert_before(&root_b, None);
+        assert!(
+            b_invalidated.get(),
+            "destination B must actually be scheduled for a repaint on cross-root insert"
+        );
+        assert!(
+            damage_b.full.get(),
+            "destination B must mark full damage after cross-root insert"
+        );
+        assert!(
+            damage_b.take_for(&root_b).is_none(),
+            "destination B must redraw whole after cross-root insert"
+        );
+        child.set_painted(Some(crate::render::rect_f(200.0, 220.0, 60.0, 30.0)));
+
+        // Now A drains its damage: A must still clear its old (10..50, 15..45)
+        // area and never read B's (200..260, 220..250) rect.
+        let a_dirty = damage_a
+            .take_for(&root_a)
+            .expect("source A must retain snapshotted old painted rect");
+        assert_eq!(a_dirty.len(), 1);
+        assert_eq!(a_dirty[0].left, 10.0);
+        assert_eq!(a_dirty[0].top, 15.0);
+        assert_eq!(a_dirty[0].right, 50.0);
+        assert_eq!(a_dirty[0].bottom, 45.0);
+    }
+
+    /// `items_placed` releases its `RefMut` before callbacks, never replays
+    /// untouched stale rectangles, and real `ComponentItem` child HWNDs move
+    /// cleanly between main window A and AppWindow B in both paint orders
+    /// (including partial source repaints and clipping against B's client rect).
+    #[test]
+    fn items_placed_qualifies_hides_by_owner_hwnd() {
+        use windows::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
+            WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+        };
+        use windows::core::w;
+
+        // 1. Verify `items_placed` drops `placed.borrow_mut()` before calling
+        //    `placed_in` so re-entrant teardown clearing `placed` never panics,
+        //    and untouched retained entries are NOT replayed with stale rects.
+        type PlacedList = RefCell<Vec<(Rc<dyn Hosted>, RECT)>>;
+        struct NoopHosted;
+        impl Hosted for NoopHosted {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+        }
+        let sibling: Rc<dyn Hosted> = Rc::new(NoopHosted);
+        let sentinel: Rc<dyn Hosted> = Rc::new(NoopHosted);
+        let shared_placed: Rc<PlacedList> = Rc::new(RefCell::new(Vec::new()));
+        let probe_calls = Rc::new(Cell::new(0));
+        let sentinel_for_probe = sentinel.clone();
+        struct ReentrantProbeWithSentinel {
+            placed: Rc<PlacedList>,
+            calls: Rc<Cell<usize>>,
+            sentinel: Rc<dyn Hosted>,
+        }
+        impl Hosted for ReentrantProbeWithSentinel {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn placed_in(&self, _owner: HWND, _rect: Option<RECT>) {
+                self.calls.set(self.calls.get() + 1);
+                // Must not panic with BorrowMutError and must not be
+                // overwritten when `items_placed` returns.
+                let mut list = self.placed.borrow_mut();
+                list.clear();
+                list.push((
+                    self.sentinel.clone(),
+                    RECT {
+                        left: 1,
+                        top: 2,
+                        right: 3,
+                        bottom: 4,
+                    },
+                ));
+            }
+        }
+        let probe: Rc<dyn Hosted> = Rc::new(ReentrantProbeWithSentinel {
+            placed: shared_placed.clone(),
+            calls: probe_calls.clone(),
+            sentinel: sentinel_for_probe,
+        });
+        let owner_fake = HWND(0x1001 as *mut _);
+        let r0 = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 40,
+        };
+        let r1 = RECT {
+            left: 60,
+            top: 0,
+            right: 90,
+            bottom: 40,
+        };
+        shared_placed.borrow_mut().push((probe.clone(), r0));
+        shared_placed.borrow_mut().push((sibling.clone(), r1));
+        // Partial repaint disjoint from r0 and r1: untouched items stay retained
+        // WITHOUT calling `placed_in`.
+        let disjoint = [RECT {
+            left: 100,
+            top: 100,
+            right: 120,
+            bottom: 120,
+        }];
+        items_placed(owner_fake, &shared_placed, Vec::new(), Some(&disjoint));
+        assert_eq!(
+            probe_calls.get(),
+            0,
+            "untouched retained entry must not replay stale positive placement"
+        );
+        assert_eq!(shared_placed.borrow().len(), 2);
+        // Full repaint removing `probe` while retaining `sibling`: callback
+        // replaces `shared_placed` with `sentinel` re-entrantly; `items_placed`
+        // must NOT overwrite it with `[sibling]` on return.
+        items_placed(owner_fake, &shared_placed, vec![(sibling, r1)], None);
+        assert_eq!(probe_calls.get(), 1);
+        assert_eq!(shared_placed.borrow().len(), 1);
+        assert!(
+            Rc::ptr_eq(&shared_placed.borrow()[0].0, &sentinel),
+            "re-entrant mutation of `placed` inside `placed_in` must not be overwritten"
+        );
+
+        // 2. Real Win32 child HWND hosted by `ComponentItem` moved between
+        //    narrow main window A (200px) and wide AppWindow B (600px), testing
+        //    both `B then A` (with partial source repaint + full source hide)
+        //    and `A then B` paint orders.
+        struct ChildHwndComponent {
+            hwnd: HWND,
+        }
+        impl crate::native::NativeComponent for ChildHwndComponent {
+            fn set_prop(&mut self, _name: &str, _value: Option<&nsh_core::JsonValue>) {}
+
+            fn window(&self) -> Option<HWND> {
+                Some(self.hwnd)
+            }
+        }
+        impl Drop for ChildHwndComponent {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own child window.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+
+        let surface = Surface::new(Environment::default());
+        let main_win = TestWindow(
+            crate::window::create(&surface, "NSH owner A", (200, 180), None, false).unwrap(),
+        );
+        pump();
+        let hwnd_a = main_win.0;
+        let child_hwnd = {
+            // SAFETY: creates a plain static child window owned by this thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    40,
+                    Some(hwnd_a),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("child hwnd")
+        };
+        surface.native.components().register(
+            "test/hwnd-move",
+            Rc::new(move |_| Box::new(ChildHwndComponent { hwnd: child_hwnd })),
+        );
+        surface.start(EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<Still>(|| ()),
+        )));
+        let mut open_opts = nsh_core::desktop::OpenWindow::default();
+        open_opts.options = nsh_core::desktop::WindowOptions::new("window-602");
+        open_opts.options.kind = nsh_core::desktop::WindowKind::Normal;
+        open_opts.options.attributes =
+            nsh_core::desktop::WindowAttributes::for_kind(open_opts.options.kind);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 601,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 601,
+                    before: None,
+                },
+                MountItem::Component {
+                    id: 601,
+                    name: "test/hwnd-move".into(),
+                },
+                MountItem::Create {
+                    id: 602,
+                    kind: nsh_core::ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 602,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 602,
+                    command: Command::Desktop(Box::new(
+                        nsh_core::desktop::DesktopCommand::OpenWindow(Box::new(open_opts)),
+                    )),
+                },
+            ],
+        });
+        let hwnd_b = crate::app_window::hwnd_of(&surface, 602).expect("app window B");
+        crate::window::fit_content(hwnd_a, (200, 180));
+        crate::window::fit_content(hwnd_b, (600, 300));
+        // SAFETY: show test windows without stealing focus so Win32
+        // `IsWindowVisible(child_hwnd)` reflects the child's own visibility.
+        unsafe {
+            let _ = ShowWindow(hwnd_a, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd_b, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        let root_b = crate::app_window::root_view(&surface, 602).expect("root B");
+        let comp_view = surface.views.get(601).expect("component view");
+        let hosted = comp_view.state().natives[0].item.clone();
+
+        // Initially drawn in A at (10, 10, 60, 50).
+        let rect_a = RECT {
+            left: 10,
+            top: 10,
+            right: 60,
+            bottom: 50,
+        };
+        let placed_a = RefCell::new(Vec::new());
+        let placed_b = RefCell::new(Vec::new());
+        items_placed(hwnd_a, &placed_a, vec![(hosted.clone(), rect_a)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_a));
+            assert!(IsWindowVisible(child_hwnd).as_bool());
+        }
+
+        // Move view 601 from A -> B, place at x=350 (OUTSIDE A's 200px width,
+        // INSIDE B's 600px width!) and paint B FIRST.
+        comp_view.unparent();
+        comp_view.insert_before(&root_b, None);
+        let rect_b = RECT {
+            left: 350,
+            top: 20,
+            right: 430,
+            bottom: 70,
+        };
+        items_placed(hwnd_b, &placed_b, vec![(hosted.clone(), rect_b)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(
+                GetParent(child_hwnd).ok(),
+                Some(hwnd_b),
+                "B must adopt child HWND"
+            );
+            assert!(
+                IsWindowVisible(child_hwnd).as_bool(),
+                "child at x=350 must remain visible using B's 600px client bounds (not A's 200px)"
+            );
+            let mut wr = RECT::default();
+            GetWindowRect(child_hwnd, &mut wr).unwrap();
+            let mut pts = [
+                windows::Win32::Foundation::POINT {
+                    x: wr.left,
+                    y: wr.top,
+                },
+                windows::Win32::Foundation::POINT {
+                    x: wr.right,
+                    y: wr.bottom,
+                },
+            ];
+            MapWindowPoints(None, Some(hwnd_b), &mut pts);
+            assert_eq!((pts[0].x, pts[0].y, pts[1].x, pts[1].y), (350, 20, 430, 70));
+        }
+
+        // Now source A performs a partial repaint disjoint from rect_a (must
+        // neither hide nor move B's child), followed by a full repaint (emits
+        // `placed_in(hwnd_a, None)`, which MUST NOT hide B's child).
+        let a_partial = [RECT {
+            left: 120,
+            top: 120,
+            right: 160,
+            bottom: 160,
+        }];
+        items_placed(hwnd_a, &placed_a, Vec::new(), Some(&a_partial));
+        items_placed(hwnd_a, &placed_a, Vec::new(), None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_b));
+            assert!(
+                IsWindowVisible(child_hwnd).as_bool(),
+                "late partial or full paint on old owner A must not hide child adopted by B"
+            );
+            let mut wr = RECT::default();
+            GetWindowRect(child_hwnd, &mut wr).unwrap();
+            let mut pts = [
+                windows::Win32::Foundation::POINT {
+                    x: wr.left,
+                    y: wr.top,
+                },
+                windows::Win32::Foundation::POINT {
+                    x: wr.right,
+                    y: wr.bottom,
+                },
+            ];
+            MapWindowPoints(None, Some(hwnd_b), &mut pts);
+            assert_eq!(
+                (pts[0].x, pts[0].y, pts[1].x, pts[1].y),
+                (350, 20, 430, 70),
+                "late partial or full paint on old owner A must not move child adopted by B"
+            );
+        }
+
+        // Now move view 601 back B -> A into a hidden state (A does NOT draw
+        // it), and verify B's `None` hides it instead of stranding it visible.
+        comp_view.unparent();
+        comp_view.insert_before(&surface.root, None);
+        items_placed(hwnd_b, &placed_b, Vec::new(), None);
+        // SAFETY: plain query on the test's own child window.
+        unsafe {
+            assert!(
+                !IsWindowVisible(child_hwnd).as_bool(),
+                "moving a child into another window that has not painted it yet must still let the old owner hide it"
+            );
+        }
+        // Then new owner A paints and re-adopts + shows it.
+        items_placed(hwnd_a, &placed_a, vec![(hosted, rect_a)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_a));
+            assert!(IsWindowVisible(child_hwnd).as_bool());
+        }
+        surface.stop();
+    }
+
+    #[test]
+    fn draining_old_root_damage_does_not_borrow_destination_root_state() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(700, nsh_core::ViewKind::Modal);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(700));
+        let da = damage_a.clone();
+        root_a.set_invalidate(Rc::new(move |target| match target {
+            crate::view::InvalidateTarget::All => da.whole(),
+            crate::view::InvalidateTarget::View(v) => da.view(v),
+            crate::view::InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+            crate::view::InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+        }));
+        let db = damage_b.clone();
+        root_b.set_invalidate(Rc::new(move |target| match target {
+            crate::view::InvalidateTarget::All => db.whole(),
+            crate::view::InvalidateTarget::View(v) => db.view(v),
+            crate::view::InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+            crate::view::InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+        }));
+        // Drain initial full frames so both queues track per-view damage.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+
+        let child = NshView::new(701, nsh_core::ViewKind::View);
+        child.insert_before(&root_a, None);
+        // Repeatedly remove and reinsert in the same root before a paint:
+        // must not push duplicate entries into `dirty`.
+        child.unparent();
+        child.insert_before(&root_a, None);
+        child.unparent();
+        child.insert_before(&root_a, None);
+        assert_eq!(
+            damage_a.dirty.borrow().len(),
+            1,
+            "same-root remove+reinsert before paint must not duplicate dirty entries"
+        );
+
+        // Move child to root B, hold `root_b.state_mut()`, and drain A's
+        // damage queue — must reject the stale entry by Rc::ptr_eq without
+        // borrowing `root_b`'s state.
+        child.unparent();
+        child.insert_before(&root_b, None);
+        let _b_state_lock = root_b.state_mut();
+        let _ = damage_a.take_for(&root_a);
     }
 
     #[test]
