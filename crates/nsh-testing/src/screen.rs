@@ -1245,10 +1245,18 @@ impl Screen {
         &self,
         selector: Option<&str>,
     ) -> Result<Option<AccessibilityNode>, String> {
+        let nodes = self.layout_nodes();
         let target = match selector {
             Some(selector) => {
                 let parsed = Selector::parse(selector)?;
-                match self.resolve(&parsed)[..] {
+                let visible: Vec<NodeId> = self
+                    .resolve(&parsed)
+                    .into_iter()
+                    .filter(|&id| {
+                        nodes.iter().any(|n| n.id == id) && !self.is_accessibility_hidden(id)
+                    })
+                    .collect();
+                match visible[..] {
                     [id] => Some(id),
                     [] => return Ok(None),
                     ref all => return Err(format!("`{selector}` matches {} views", all.len())),
@@ -1256,12 +1264,6 @@ impl Screen {
             }
             None => None,
         };
-        let nodes = self.layout_nodes();
-        if target
-            .is_some_and(|id| !nodes.iter().any(|n| n.id == id) || self.is_accessibility_hidden(id))
-        {
-            return Ok(None);
-        }
         let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for n in &nodes {
             children.entry(n.parent).or_default().push(n.id);
@@ -4660,5 +4662,14 @@ mod tests {
         ]));
         let shown = screen.accessibility(Some("id:shown-btn")).unwrap().unwrap();
         assert_eq!(shown.name, "Shown");
+
+        // One visible and one accessibility_hidden button with the same name must resolve
+        // to the visible button instead of erroring as ambiguous.
+        screen.apply(&batch(vec![label_text(5, "Shown")]));
+        let by_role = screen
+            .accessibility(Some("role:button[Shown]"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_role.name, "Shown");
     }
 }
