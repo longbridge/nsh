@@ -217,7 +217,14 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
     if ((event.target as HTMLElement).closest('a')) setOpen(false);
   });
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && links?.classList.contains('is-open')) {
+    if (event.key !== 'Escape') return;
+    for (const menu of menus) {
+      if (!menu.open) continue;
+      const hadFocus = menu.contains(document.activeElement);
+      menu.open = false;
+      if (hadFocus) menu.querySelector<HTMLElement>('summary')?.focus();
+    }
+    if (links?.classList.contains('is-open')) {
       setOpen(false);
       burger?.focus();
     }
