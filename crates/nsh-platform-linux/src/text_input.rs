@@ -1133,6 +1133,9 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
         gtk::TextDirection::Ltr
     };
     let xalign = xalign(config.align, config.rtl);
+    let pango_lang = config
+        .locale
+        .map(|locale| gtk::pango::Language::from_string(locale.as_str()));
     let (purpose, hints) = purpose(config);
     match &editor {
         Editor::Line(t) => {
@@ -1144,6 +1147,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             t.set_input_purpose(purpose);
             t.set_input_hints(hints);
             t.set_direction(direction);
+            t.pango_context().set_language(pango_lang.as_ref());
         }
         Editor::Area { scroller, view } => {
             // A built-in bar of the app's takes the indicator's place.
@@ -1164,6 +1168,10 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
+            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
+            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
+            // language property to Pango for committed body runs, so only
+            // single-line GtkText and the placeholder GtkLabel shape by locale.
         }
     }
     if let Editor::Area { view, .. } = &editor {
@@ -1173,6 +1181,7 @@ pub(crate) fn config(_surface: &Rc<Surface>, view: &NshView, config: &InputConfi
     label.set_label(&config.placeholder);
     label.set_xalign(xalign);
     label.set_direction(direction);
+    label.pango_context().set_language(pango_lang.as_ref());
     if config.multiline {
         label.set_yalign(0.0);
         label.set_wrap(true);
@@ -1386,8 +1395,9 @@ impl LineBoxes {
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
+        let table = view.buffer().tag_table();
         for (_, tag) in self.tags.drain(..) {
-            view.buffer().tag_table().remove(&tag);
+            table.remove(&tag);
         }
         self.main = font_line(view, &measured.1, "Ag");
         let main = paragraph_box(height, self.main, self.main);
@@ -2251,6 +2261,97 @@ mod tests {
                 );
                 window.destroy();
             }
+        });
+    }
+
+    #[test]
+    fn single_line_input_and_placeholder_follow_pango_language() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+            let mut cfg = InputConfig {
+                multiline: false,
+                placeholder: "直骨海".into(),
+                locale: Some(zh),
+                ..Default::default()
+            };
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 32.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(cfg.clone()),
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            let input = field.state().input.clone().expect("input state");
+            let Editor::Line(text) = input.editor.borrow().clone() else {
+                panic!("expected single-line GtkText");
+            };
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+
+            cfg.locale = Some(ja);
+            config(&surface, &field, &cfg);
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+
+            cfg.locale = None;
+            config(&surface, &field, &cfg);
+            assert_ne!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
         });
     }
 }
