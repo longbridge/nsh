@@ -83,7 +83,7 @@ final class TabBarComponent implements NshComponent {
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
-    /** The theme's {@code background} (null: none, the system's surface color): the bar's. */
+    /** The theme's {@code background}, opaque (null: none, the system's surface color): the bar's. */
     private Integer background;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
@@ -221,8 +221,13 @@ final class TabBarComponent implements NshComponent {
         paint();
     }
 
-    /** The theme's {@code background} (null: none, the system's surface color). */
+    /**
+     * The theme's {@code background} (null: none, the system's surface color), at full opacity: the bar is opaque, as
+     * Material's is, and with the navigation bar's scrim turned off ({@link Bar#holdContrast}) a see-through bar
+     * would leave the navigation bar's buttons over whatever lies behind the window.
+     */
     private void setBackground(Integer color) {
+        if (color != null) color |= 0xff000000;
         if (java.util.Objects.equals(color, background)) return;
         background = color;
         paint();

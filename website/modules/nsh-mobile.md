@@ -189,8 +189,9 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
   system's badge with no text, as large as a one-digit one.
 - **Android**: Material 3 Expressive's short navigation bar (64 dp, taller when a larger text size needs it), made
   of the platform's views: an icon in its active indicator over each label, a ripple on press, light or dark as the
-  app's appearance. The bar takes the theme's `background`, the color of the app's pages; without one, the system's
-  dynamic colors on Android 12 and later and Material's baseline colors before. At the bottom of the window it reaches
+  app's appearance. The bar takes the theme's `background`, the color of the app's pages, always opaque (a translucent
+  one shows at full opacity); without one, the system's dynamic colors on Android 12 and later and Material's
+  baseline colors before. At the bottom of the window it reaches
   under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
   with three-button navigation as with gestures. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
   take the theme's `primary`, over an active indicator of it at 12% opacity; the other tabs keep the system's. A badge
