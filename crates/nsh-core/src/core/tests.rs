@@ -65027,3 +65027,279 @@ fn open_tile_card(
     play_native(tree, &batch);
     batch
 }
+
+/// Plays `batch` onto `tree` as a platform shows it: a view removed under
+/// a layout animation with a delete phase stays where it is, drawn, until
+/// it is deleted (its fade). Returns each item with the layout animation
+/// in effect for it.
+fn play_fading(
+    tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>,
+    batch: &MountBatch,
+) -> Vec<(MountItem, crate::LayoutAnimation)> {
+    let detach = |tree: &mut rustc_hash::FxHashMap<NodeId, Vec<NodeId>>, id: NodeId| {
+        for kids in tree.values_mut() {
+            kids.retain(|&k| k != id);
+        }
+    };
+    let mut current = crate::LayoutAnimation::default();
+    let mut out = Vec::new();
+    for item in &batch.items {
+        match *item {
+            MountItem::LayoutAnimation(a) => current = a,
+            MountItem::Insert {
+                parent,
+                child,
+                before,
+            } => {
+                detach(tree, child);
+                let kids = tree.entry(parent).or_default();
+                let at = before
+                    .and_then(|b| kids.iter().position(|&k| k == b))
+                    .unwrap_or(kids.len());
+                kids.insert(at, child);
+            }
+            MountItem::Remove { id } if current.delete.is_none() => detach(tree, id),
+            MountItem::Delete { id } => detach(tree, id),
+            _ => {}
+        }
+        out.push((item.clone(), current));
+    }
+    out
+}
+
+/// The gallery's shared bounds card: a 232 tall box (2) holding two rows
+/// (4, 6) of album cards (10, 12 / 14, 16, each with a label), keyed
+/// `card-N`. Opening card 3 renders its detail (20, with a label) in the
+/// box instead of the rows; closing renders the rows again. At no frame
+/// may neither end show (NSH #4247): the old view shows at its frame first
+/// and fades while the bounds move, even when it leaves with its row, and
+/// it is kept natively until the move settles.
+#[test]
+fn a_shared_bounds_old_view_shows_until_the_move_settles() {
+    use StyleValue::{Number, Str};
+    let clock = crate::time::Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+    let _clock = clock.enter();
+    let mut c = core();
+    let mut tree = rustc_hash::FxHashMap::default();
+    let row = |id: NodeId, cards: [(NodeId, u32); 2]| {
+        let mut ops = vec![
+            Op::Create { id, tag: Tag::View },
+            style_op(id, &[("flexDirection", Str("row")), ("gap", Number(8.0))]),
+        ];
+        for (card, n) in cards {
+            ops.extend([
+                Op::Create {
+                    id: card,
+                    tag: Tag::View,
+                },
+                style_op(
+                    card,
+                    &[
+                        ("height", Number(72.0)),
+                        ("flexGrow", Number(1.0)),
+                        ("flexBasis", Number(0.0)),
+                        ("borderRadius", Number(18.0)),
+                    ],
+                ),
+                Op::SetProp {
+                    id: card,
+                    prop: Prop::SharedBounds(Some(format!("card-{n}").into())),
+                },
+                Op::Create {
+                    id: card + 1,
+                    tag: Tag::View,
+                },
+                style_op(card + 1, &[("height", Number(16.0))]),
+                Op::Insert {
+                    parent: card,
+                    child: card + 1,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: id,
+                    child: card,
+                    before: None,
+                },
+            ]);
+        }
+        ops.push(Op::Insert {
+            parent: 2,
+            child: id,
+            before: None,
+        });
+        ops
+    };
+    let mut ops = vec![
+        Op::Create {
+            id: 2,
+            tag: Tag::View,
+        },
+        style_op(
+            2,
+            &[
+                ("width", Number(324.0)),
+                ("height", Number(232.0)),
+                ("gap", Number(8.0)),
+            ],
+        ),
+        Op::Insert {
+            parent: 1,
+            child: 2,
+            before: None,
+        },
+    ];
+    ops.extend(row(4, [(10, 1), (12, 2)]));
+    ops.extend(row(6, [(14, 3), (16, 4)]));
+    apply(&mut c, ops);
+    play_fading(&mut tree, &c.commit().unwrap());
+    let deletes = |items: &[(MountItem, crate::LayoutAnimation)]| -> Vec<NodeId> {
+        items
+            .iter()
+            .filter_map(|(m, _)| match m {
+                MountItem::Delete { id } => Some(*id),
+                _ => None,
+            })
+            .collect()
+    };
+    let frames_of = |items: &[(MountItem, crate::LayoutAnimation)], of: NodeId| {
+        items
+            .iter()
+            .filter_map(|(m, a)| match m {
+                MountItem::Frame { id, frame } if *id == of => Some((*frame, a.update.is_some())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let fades = |items: &[(MountItem, crate::LayoutAnimation)], of: NodeId| {
+        items.iter().any(|(m, a)| {
+            matches!(m, MountItem::Remove { id } if *id == of)
+                && a.delete
+                    .is_some_and(|t| t.property == crate::LayoutProperty::Opacity)
+        })
+    };
+
+    // Open card 3: both rows go (with card 3 in the second) and are
+    // released, and the detail comes in the box.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Remove {
+                parent: 2,
+                child: 6,
+            },
+            Op::Release { id: 4 },
+            Op::Release { id: 10 },
+            Op::Release { id: 11 },
+            Op::Release { id: 12 },
+            Op::Release { id: 13 },
+            Op::Release { id: 6 },
+            Op::Release { id: 14 },
+            Op::Release { id: 15 },
+            Op::Release { id: 16 },
+            Op::Release { id: 17 },
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            style_op(20, &[("flex", Number(1.0)), ("borderRadius", Number(6.0))]),
+            Op::SetProp {
+                id: 20,
+                prop: Prop::SharedBounds(Some("card-3".into())),
+            },
+            Op::Create {
+                id: 21,
+                tag: Tag::View,
+            },
+            style_op(21, &[("height", Number(27.0))]),
+            Op::Insert {
+                parent: 20,
+                child: 21,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 20,
+                before: None,
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let items = play_fading(&mut tree, &batch);
+    // Card 3 and its label stay natively for the fade; the rest goes.
+    let gone = deletes(&items);
+    assert!(
+        !gone.contains(&14) && !gone.contains(&15),
+        "card 3 is kept for its fade: {:?}",
+        batch.items
+    );
+    assert!(gone.contains(&6) && gone.contains(&16), "{gone:?}");
+    // It shows in the box, over the detail, where it showed (the second
+    // row's place), and fades out while its frame moves onto the detail's.
+    assert_eq!(tree[&2], vec![20, 14], "{:?}", batch.items);
+    assert_eq!(tree[&14], vec![15]);
+    assert_eq!(
+        frames_of(&items, 14),
+        vec![
+            (rect(0.0, 80.0, 158.0, 72.0), false),
+            (rect(0.0, 0.0, 324.0, 232.0), true)
+        ],
+        "{:?}",
+        batch.items
+    );
+    assert!(fades(&items, 14), "{:?}", batch.items);
+    // The batch's layout animation is back after it.
+    assert_eq!(items.last().unwrap().1, crate::LayoutAnimation::default());
+
+    // Once the move settles, card 3 is deleted with its label.
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    let batch = c.commit().expect("the old card's deletion");
+    let items = play_fading(&mut tree, &batch);
+    assert_eq!(deletes(&items), vec![14, 15], "{:?}", batch.items);
+
+    // Close: the detail is removed and released, the rows come back.
+    let mut ops = vec![
+        Op::Remove {
+            parent: 2,
+            child: 20,
+        },
+        Op::Release { id: 20 },
+        Op::Release { id: 21 },
+    ];
+    ops.extend(row(30, [(32, 1), (34, 2)]));
+    ops.extend(row(36, [(38, 3), (40, 4)]));
+    apply(&mut c, ops);
+    let batch = c.commit().unwrap();
+    let items = play_fading(&mut tree, &batch);
+    let gone = deletes(&items);
+    assert!(
+        !gone.contains(&20) && !gone.contains(&21),
+        "the detail is kept for its fade: {:?}",
+        batch.items
+    );
+    // It shows over the rows, at its frame, and fades out while it moves
+    // onto card 3's bounds.
+    assert_eq!(tree[&2], vec![30, 36, 20], "{:?}", batch.items);
+    assert_eq!(
+        frames_of(&items, 20),
+        vec![
+            (rect(0.0, 0.0, 324.0, 232.0), false),
+            (rect(0.0, 80.0, 158.0, 72.0), true)
+        ],
+        "{:?}",
+        batch.items
+    );
+    assert!(fades(&items, 20), "{:?}", batch.items);
+    c.run_component_tasks();
+    clock.advance_to(crate::time::now() + std::time::Duration::from_secs(2));
+    c.run_component_tasks();
+    let batch = c.commit().expect("the detail's deletion");
+    let items = play_fading(&mut tree, &batch);
+    assert_eq!(deletes(&items), vec![20, 21], "{:?}", batch.items);
+    assert_eq!(c.next_task_timer(), None);
+}
