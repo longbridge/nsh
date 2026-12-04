@@ -76,7 +76,17 @@ pub(super) enum Patch {
         binding: Owner,
         count: u32,
         keys: Option<Rc<[u64]>>,
+        /// The binding's diff from the keys it read before (`None`: the
+        /// same rows), so the list does not compute it again.
+        diff: Option<RowsDiff>,
     },
+}
+
+/// A diff a list's binding already made: from keys `from` to the keys of
+/// its [`Patch::Rows`].
+pub(super) struct RowsDiff {
+    pub from: Rc<[u64]>,
+    pub diff: Option<Rc<crate::list_diff::ListDiff>>,
 }
 
 /// The queue the bindings of views push to.
@@ -525,10 +535,11 @@ impl<M: TextEngine> Core<M> {
                 binding,
                 count,
                 keys,
+                diff,
             } => {
                 // The list node can outlive the binding that queued these rows.
                 if binding.is_live() {
-                    self.set_list_rows(list, count, keys);
+                    self.set_list_rows(list, count, keys, diff);
                 }
             }
             Patch::NestedAttrs { host, attrs } => {

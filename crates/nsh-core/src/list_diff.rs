@@ -282,6 +282,31 @@ impl ListDiff {
         }
         None
     }
+
+    /// [`Self::new_index`] of each of `olds`, without whether it moved:
+    /// one pass over the runs for them all, O(runs × log olds).
+    pub(crate) fn new_indices_of(&self, olds: &[u32]) -> Vec<Option<u32>> {
+        let mut out = vec![None; olds.len()];
+        if olds.is_empty() {
+            return out;
+        }
+        let mut sorted: Vec<(u32, usize)> = olds.iter().copied().zip(0..).collect();
+        sorted.sort_unstable();
+        let mut at = 0;
+        for run in &self.runs {
+            if let Some(from) = run.from() {
+                let start = sorted.partition_point(|&(old, _)| old < from);
+                for &(old, n) in &sorted[start..] {
+                    if old >= from + run.len() {
+                        break;
+                    }
+                    out[n] = Some(at + old - from);
+                }
+            }
+            at += run.len();
+        }
+        out
+    }
 }
 
 /// For each of `new`'s rows, the index in `old` of the row with its key
@@ -321,20 +346,25 @@ fn match_keys<T, K: Copy + Eq + Hash>(
 fn longest_increasing(sources: &[u32]) -> Vec<bool> {
     // `tails[k]`: the position of the smallest last value of an increasing
     // run of length k + 1; `prev`: each position's predecessor in its run.
+    // `values[k]`: that last value, kept beside `tails` so the search reads
+    // one array.
     let mut tails: Vec<u32> = Vec::new();
+    let mut values: Vec<u32> = Vec::new();
     let mut prev = vec![NONE; sources.len()];
     for (j, &value) in sources.iter().enumerate() {
         if value == NONE {
             continue;
         }
-        let k = tails.partition_point(|&t| sources[t as usize] < value);
+        let k = values.partition_point(|&v| v < value);
         if k > 0 {
             prev[j] = tails[k - 1];
         }
         if k == tails.len() {
             tails.push(j as u32);
+            values.push(value);
         } else {
             tails[k] = j as u32;
+            values[k] = value;
         }
     }
     let mut kept = vec![false; sources.len()];
@@ -352,6 +382,20 @@ mod tests {
 
     fn diff(old: &[u32], new: &[u32]) -> Option<ListDiff> {
         ListDiff::new(old, new)
+    }
+
+    #[test]
+    fn new_indices_of_matches_new_index() {
+        let old = [1, 2, 3, 4, 5, 6, 7, 8];
+        let new = [8, 3, 9, 1, 2, 6, 5];
+        let d = diff(&old, &new).unwrap();
+        let olds = [7, 0, 3, 2, 5, 4, 1, 6, 2, 100];
+        let expected: Vec<_> = olds
+            .iter()
+            .map(|&i| d.new_index(i).map(|(to, _)| to))
+            .collect();
+        assert_eq!(d.new_indices_of(&olds), expected);
+        assert!(d.new_indices_of(&[]).is_empty());
     }
 
     /// The new rows the diff makes of `old`, new rows taken from `new`.
