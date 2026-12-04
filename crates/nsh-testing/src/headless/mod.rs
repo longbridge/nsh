@@ -38,6 +38,7 @@
 mod animation;
 mod audio;
 mod browser;
+mod engine_panic;
 mod keyboard;
 #[cfg(feature = "live")]
 mod live;
@@ -123,6 +124,21 @@ struct ChannelSink {
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames asked for and not yet given.
     frames: Arc<AtomicUsize>,
+    /// Why the engine stopped, once its thread panicked ([`Drop`]).
+    stopped: Arc<OnceLock<String>>,
+}
+
+impl Drop for ChannelSink {
+    /// The engine owns its sink on its thread: dropped while that thread
+    /// unwinds, the engine is gone. Recorded before the channels close, so
+    /// a driver that finds them closed finds why too.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = self
+                .stopped
+                .set(engine_panic::failure(engine_panic::take()));
+        }
+    }
 }
 
 impl MountSink for ChannelSink {
@@ -170,6 +186,8 @@ struct Launched {
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames asked for and not yet given.
     frames: Arc<AtomicUsize>,
+    /// Why the engine stopped, once it did (`ChannelSink::stopped`).
+    stopped: Arc<OnceLock<String>>,
 }
 
 /// Reports `url` as a link the system handed the app.
@@ -220,12 +238,19 @@ where
     let control = Arc::new(OnceLock::new());
     let wanted = config.clock.is_manual().then(Arc::default);
     let frames = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(OnceLock::new());
     let sink = ChannelSink {
         batches,
         errors,
         control: control.clone(),
         wanted: wanted.clone(),
         frames: frames.clone(),
+        stopped: stopped.clone(),
+    };
+    // Made on the engine's thread: its panics are kept for the sink.
+    let text_engine = move || {
+        engine_panic::watch_this_thread();
+        text_engine()
     };
     let engine = Engine::start_with(config, text_engine, sink, |control| {
         // Steps reach every view of a page, below its fold too.
@@ -244,6 +269,7 @@ where
         errors: errors_rx,
         wanted,
         frames,
+        stopped,
     })
 }
 
@@ -430,6 +456,11 @@ pub struct Headless {
     /// neither in [`MAX_IDLE`] (it was busy, or stalled), so it was
     /// withdrawn and the clock stayed. The step fails with it (`check`).
     clock_stalled: Option<String>,
+    /// Why the engine stopped: its thread panicked. Every step fails with
+    /// it from then on (`check`), and no wait waits for the engine.
+    stopped: Arc<OnceLock<String>>,
+    /// A step failed with `stopped`.
+    stop_reported: bool,
     /// The test paused the manual clock ([`Headless::pause_clock`]): only
     /// its explicit steps move it.
     clock_paused: bool,
@@ -641,6 +672,7 @@ impl Headless {
             errors,
             wanted,
             frames,
+            stopped,
         } = launch(config, displays, text_engine, link)?;
         let mut screen = Screen::default();
         screen.set_viewport(viewport);
@@ -681,6 +713,8 @@ impl Headless {
             exited: false,
             clock_lost: None,
             clock_stalled: None,
+            stopped,
+            stop_reported: false,
             clock_paused: false,
             clock_wait: MAX_IDLE,
             clock_grace: MAX_IDLE,
@@ -829,9 +863,14 @@ impl Headless {
         match waited {
             Ok(()) => true,
             // A gone engine never moves the clock: the steps that wait for
-            // it to move would wait for good.
+            // it to move would wait for good. Its thread panicked (the sink
+            // said why), or it stopped some other way.
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                panic!("the engine stopped (its thread panicked?): the manual clock cannot move")
+                self.await_stop();
+                let _ = self
+                    .stopped
+                    .set("the app's engine stopped: the manual clock cannot move".to_owned());
+                false
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
                 self.clock_lost = Some(format!(
@@ -849,13 +888,13 @@ impl Headless {
     /// Has the engine run everything sent to it and due now, its batches
     /// sent ([`EngineControl::flush`]): whether it is idle, nothing left to
     /// run and no request in flight. False if it took until `deadline`.
-    fn flush(&self, deadline: Instant) -> bool {
+    fn flush(&mut self, deadline: Instant) -> bool {
         self.flush_until_due(deadline).0
     }
 
     /// [`Headless::flush`], also with when the engine's next timer is due
     /// ([`EngineControl::flush_until_due`]).
-    fn flush_until_due(&self, deadline: Instant) -> (bool, Option<Instant>) {
+    fn flush_until_due(&mut self, deadline: Instant) -> (bool, Option<Instant>) {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.engine.control().flush_until_due(move |idle, due| {
             let _ = tx.send((idle, due));
@@ -864,13 +903,43 @@ impl Headless {
             Ok(answer) => answer,
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => (false, None),
             // A gone engine sends nothing more.
-            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => (true, None),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                self.await_stop();
+                (true, None)
+            }
         }
     }
 
-    /// A move of the manual clock failed in this step, or for good.
+    /// The engine dropped a reply it owed: its thread is ending. Its
+    /// unwinding may drop the reply before the sink, which records why it
+    /// stopped (`ChannelSink`'s drop) before its channels close: waits for
+    /// them to close, so the step this happened in fails with the panic.
+    fn await_stop(&mut self) {
+        let deadline = Instant::now() + SETTLE;
+        while let Ok(error) = self.errors.recv_deadline(deadline) {
+            self.seen.push(error);
+        }
+    }
+
+    /// A move of the manual clock failed in this step, or for good (the
+    /// engine is gone: no move can succeed).
     fn clock_failed(&self) -> bool {
-        self.clock_lost.is_some() || self.clock_stalled.is_some()
+        self.clock_lost.is_some() || self.clock_stalled.is_some() || self.engine_stopped()
+    }
+
+    /// The engine's thread is gone (`stopped`): no batch comes
+    /// any more, and every step fails.
+    fn engine_stopped(&self) -> bool {
+        self.stopped.get().is_some()
+    }
+
+    /// Why the engine stopped (its thread panicked), when no step failed
+    /// with it yet (`check`); given once.
+    #[cfg(feature = "js")]
+    pub(crate) fn unreported_stop(&mut self) -> Option<String> {
+        let stopped = self.stopped.get().filter(|_| !self.stop_reported)?;
+        self.stop_reported = true;
+        Some(stopped.clone())
     }
 
     /// One display frame on the manual clock, `by` after the last: the
@@ -1627,6 +1696,11 @@ impl Headless {
             if self.exited {
                 return Pumped::Exited;
             }
+            // Its closed channels would wake the wait at once until the
+            // deadline: the caller's check fails with why.
+            if self.engine_stopped() {
+                return Pumped::Error;
+            }
             // On a manual clock a wanted frame comes at once; with no
             // batch from it, the caller looks again (and bounds the frames).
             let framed = self.wants_frames();
@@ -1819,7 +1893,7 @@ impl Headless {
         let mut last = Instant::now();
         let host_calls = self.host_calls_sent;
         loop {
-            if self.exited || !self.errors.is_empty() {
+            if self.exited || !self.errors.is_empty() || self.engine_stopped() {
                 return true;
             }
             if Instant::now() >= end {
@@ -1894,6 +1968,10 @@ impl Headless {
     /// failure is the log's only), or with what it asked that only a real
     /// platform answers.
     fn check(&mut self) -> Result<(), String> {
+        if let Some(stopped) = self.stopped.get() {
+            self.stop_reported = true;
+            return Err(stopped.clone());
+        }
         if let Some(lost) = &self.clock_lost {
             return Err(lost.clone());
         }
@@ -2138,7 +2216,7 @@ impl Headless {
     /// Applies batches as they come for `time` of real time.
     fn pass_real_time(&mut self, time: Duration) {
         let end = Instant::now() + time;
-        while Instant::now() < end {
+        while Instant::now() < end && !self.engine_stopped() {
             if let Pumped::Exited = self.pump(end) {
                 return;
             }
@@ -2296,6 +2374,9 @@ impl Headless {
     fn wait_frame(&mut self, by: Duration) -> Pumped {
         if self.exited {
             return Pumped::Exited;
+        }
+        if self.engine_stopped() {
+            return Pumped::Error;
         }
         if !self.frame(by) {
             // The clock did not move: the wait would never see it reach

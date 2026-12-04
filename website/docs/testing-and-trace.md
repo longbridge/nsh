@@ -937,7 +937,8 @@ timings.
 
 Headless tests need no device or display, so they run on Linux runners: `cargo test` for a Rust app's tests, and
 `nsh test`, which needs nothing but the CLI. Any failing test makes either exit with a non-zero code: a test that
-fails, an app that does not build or renders nothing, an exception the app throws during a step.
+fails, an app that does not build or renders nothing, an exception the app throws during a step, an app's engine that
+stops on a panic (the failure names the panic and where it was, and the app's later steps fail at once).
 
 ```yaml
 # .github/workflows/test.yml
