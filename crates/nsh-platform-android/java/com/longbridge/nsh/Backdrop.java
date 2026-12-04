@@ -59,8 +59,8 @@ import android.view.ViewTreeObserver;
  */
 @TargetApi(31)
 final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
-    /** Recording a backdrop (nested backdrops do not record meanwhile). */
-    private static boolean recording;
+    /** Recording a backdrop (nested backdrops do not record meanwhile, nor ripples into a picture: {@link Ripple}). */
+    static boolean recording;
     /** The backdrops in windows, which invalidations in the same window mark ({@link #changed}). */
     private static final java.util.ArrayList<Backdrop> attached = new java.util.ArrayList<>();
     /** The box invalidating for a change inside its bounds ({@link Box#invalidateInside}), or null. */
@@ -314,7 +314,8 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
      * Whether drawing `v` in software (into a picture) would leave out what it
      * shows: a WebView or a video (drawn by the RenderThread or a surface), a
      * render effect or a layer of its own (filters, blend modes, transitions),
-     * or the blur of another backdrop over this one's recorded area.
+     * the blur of another backdrop over this one's recorded area, or a press
+     * ripple animating there ({@link Ripple}).
      */
     private boolean softwareCannotDraw(View v) {
         if (v instanceof WebBox || v instanceof VideoBox || v instanceof android.view.TextureView
@@ -322,9 +323,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
             return true;
         }
         if (v != view && v.getBackground() instanceof Decor && ((Decor) v.getBackground()).backdrop != null
-                && v.getGlobalVisibleRect(nestedRect) && android.graphics.Rect.intersects(nestedRect, recorded)) {
+                && overlapsRecorded(v)) {
             return true;
         }
+        // A picture leaves out ripples (`Ripple.draw`): one animating here must show in the blur.
+        if (Ripple.animatingIn(v) && overlapsRecorded(v)) return true;
         if (v instanceof ViewGroup) {
             ViewGroup group = (ViewGroup) v;
             for (int i = 0; i < group.getChildCount(); i++) {
@@ -336,6 +339,11 @@ final class Backdrop implements ViewTreeObserver.OnPreDrawListener, View.OnAttac
     }
 
     private final android.graphics.Rect nestedRect = new android.graphics.Rect();
+
+    /** Whether `v` shows on screen where this backdrop records. */
+    private boolean overlapsRecorded(View v) {
+        return v.getGlobalVisibleRect(nestedRect) && android.graphics.Rect.intersects(nestedRect, recorded);
+    }
 
     /** A WebView's functor must draw once, at its own size, before a filtered layer samples it. */
     private void sampleWebViews(View source) {
