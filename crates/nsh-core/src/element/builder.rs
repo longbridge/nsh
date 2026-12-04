@@ -2062,7 +2062,12 @@ pub trait Interactive: Element {
     /// decision for this transition. It bubbles as [`Self::on_key_down`]
     /// does. A real release the source reports reaches the focused view
     /// even when its press went elsewhere; a window that loses the focus
-    /// invents no releases.
+    /// invents no releases. So not every key down gets its up: when
+    /// [`lifecycle`](crate::element::lifecycle) leaves
+    /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
+    /// loses the focus, or the app opens a menu or an alert while a key is
+    /// held, treat the keys held as released (a hold's timer ends there
+    /// too).
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -2096,9 +2101,10 @@ pub trait Interactive: Element {
     /// ([`Self::selectable`]) changed: the selected text, as a copy gives
     /// it, empty once nothing is selected, where it starts in the view's
     /// whole text, the box around it in the view and in its root view, and
-    /// the list items its ends are in (TSX `onSelectionChange` of a
-    /// `<View selectable>`, `{ text, start, bounds, pageBounds, anchor,
-    /// focus }`). Only the outermost selectable view of an area
+    /// the list items its ends are in, and whether a drag is still active
+    /// (TSX `onSelectionChange` of a `<View selectable>`, `{ text, start,
+    /// bounds, pageBounds, anchor, focus, dragging }`). Only the outermost
+    /// selectable view of an area
     /// reports it; an [`Input`](super::Input)'s own selection is its
     /// `on_selection_change`.
     fn on_text_selection_change<M>(

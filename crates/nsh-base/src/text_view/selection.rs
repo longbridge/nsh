@@ -1521,4 +1521,17 @@ mod tests {
             "<p>&lt;x&gt;</p>"
         );
     }
+
+    #[test]
+    fn preserved_line_breaks_copy_across_formats() {
+        let doc = Parser::new()
+            .options(crate::text_view::MarkdownOptions {
+                preserve_line_breaks: true,
+                ..Default::default()
+            })
+            .markdown("one\ntwo");
+        assert_eq!(doc.plain_text(), "one\ntwo");
+        assert_eq!(to_html(&doc), "<p>one<br>two</p>");
+        assert_eq!(to_markdown(&doc), "one\\\ntwo");
+    }
 }

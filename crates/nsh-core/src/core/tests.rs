@@ -63639,6 +63639,176 @@ fn a_view_in_a_drawn_header_is_measured_from_the_window() {
     assert_eq!(m.page.y.0, 0.0);
 }
 
+#[test]
+fn locale_change_rebuilds_and_remeasures_existing_text_and_inputs() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use crate::element::Environment;
+    use crate::platform::{Languages, Locale, LocaleSettings};
+
+    type PreparedLog = Rc<RefCell<Vec<(String, Option<Locale>)>>>;
+
+    #[derive(Clone, Default)]
+    struct LocaleSpyEngine {
+        prepared: PreparedLog,
+    }
+
+    impl TextEngine for LocaleSpyEngine {
+        type Prepared = (usize, Option<Locale>);
+
+        fn prepare(&self, text: &AttributedText) -> Self::Prepared {
+            self.prepared
+                .borrow_mut()
+                .push((text.text.clone(), text.locale));
+            (text.text.chars().count(), text.locale)
+        }
+
+        fn measure(&self, prepared: &Self::Prepared, _: Option<Points>) -> Size<Points> {
+            // Different height per locale so input layout visibly depends on locale.
+            let height = match prepared.1.as_ref().map(Locale::as_str) {
+                Some("ja") => 26.0,
+                Some("zh-HK") => 32.0,
+                _ => 20.0,
+            };
+            size_pt(prepared.0 as f32 * 8.0, height)
+        }
+
+        fn layout(&self, _: &Self::Prepared, _: Size<Points>) -> TextLayout {
+            TextLayout(std::sync::Arc::new(()))
+        }
+    }
+
+    let en = Locale::parse("en-US").unwrap();
+    let ja = Locale::parse("ja").unwrap();
+    let zh_cn = Locale::parse("zh-CN").unwrap();
+    let zh_hk = Locale::parse("zh-HK").unwrap();
+
+    let spy = LocaleSpyEngine::default();
+    let mut c = Core::new(spy.clone(), Size::new(Points(400.0), Points(300.0)));
+    c.set_environment(Environment {
+        locale: en,
+        ..Default::default()
+    });
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 4,
+                text: "直骨海刃".into(),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::Input,
+            },
+            Op::SetProp {
+                id: 3,
+                prop: Prop::Value("直骨".into()),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().expect("initial batch");
+    let text_locale = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::Text { id: 2, text, .. } => text.locale,
+            _ => None,
+        })
+    };
+    let input_locale = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|item| match item {
+            MountItem::Input { id: 3, config } => config.locale,
+            _ => None,
+        })
+    };
+    assert_eq!(text_locale(&initial), Some(en));
+    assert_eq!(input_locale(&initial), Some(en));
+    assert_eq!(
+        frame_of(&initial, 3).expect("input frame").size.height,
+        Points(20.0)
+    );
+
+    // Switching locale at runtime must invalidate layout_eq and re-measure
+    // both the existing <Text> and the existing <Input>.
+    spy.prepared.borrow_mut().clear();
+    c.set_environment(Environment {
+        locale: ja,
+        ..Default::default()
+    });
+    let after_ja = c.commit().expect("ja locale batch");
+    assert_eq!(text_locale(&after_ja), Some(ja));
+    assert_eq!(input_locale(&after_ja), Some(ja));
+    let prepared = spy.prepared.borrow();
+    assert!(
+        prepared
+            .iter()
+            .any(|(t, l)| t == "直骨海刃" && *l == Some(ja)),
+        "expected existing Text to re-prepare with ja, got {prepared:?}"
+    );
+    assert!(
+        prepared.iter().any(|(t, l)| t == "直骨" && *l == Some(ja)),
+        "expected existing Input to re-prepare with ja, got {prepared:?}"
+    );
+    drop(prepared);
+    assert_eq!(
+        frame_of(&after_ja, 3).expect("ja input frame").size.height,
+        Points(26.0)
+    );
+
+    // When translations exist, shaping follows the app's displayed language
+    // (i18n::text_locale) rather than a mismatched regional format locale.
+    let mut map = std::collections::HashMap::new();
+    map.insert(
+        "en".to_owned(),
+        std::collections::HashMap::from([("k".to_owned(), "v".to_owned())]),
+    );
+    map.insert(
+        "ja".to_owned(),
+        std::collections::HashMap::from([("k".to_owned(), "値".to_owned())]),
+    );
+    map.insert(
+        "zh-HK".to_owned(),
+        std::collections::HashMap::from([("k".to_owned(), "值".to_owned())]),
+    );
+    c.set_translations(crate::i18n::Translations::from_map(map));
+    c.set_environment(Environment {
+        locale: zh_cn,
+        locale_settings: LocaleSettings {
+            languages: Languages::parse(["zh-HK", "zh-CN"]).unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let after_hk = c.commit().expect("zh-HK displayed language batch");
+    assert_eq!(text_locale(&after_hk), Some(zh_hk));
+    assert_eq!(input_locale(&after_hk), Some(zh_hk));
+    assert_eq!(
+        frame_of(&after_hk, 3)
+            .expect("zh-HK input frame")
+            .size
+            .height,
+        Points(32.0)
+    );
+}
+
 /// A row of two cells (50 wide each) with an image-like box (20×20) in the
 /// first, keyed `photo`.
 fn shared_scene(c: &mut Core<FakeEngine>) {
