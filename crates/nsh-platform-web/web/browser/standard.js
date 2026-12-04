@@ -30,9 +30,16 @@ export function createStandard(invoke, live) {
     return target;
   };
   const callback = (fn, cb) => { if (typeof cb !== "function") throw new TypeError("callback is not a function"); queueMicrotask(() => { if (!live()) return; let result; try { result = fn(); } catch (error) { cb(error); return; } cb(null, result); }); };
+  const randomUUID = () => {
+    const value = nativeCrypto.getRandomValues(new Uint8Array(16));
+    value[6] = (value[6] & 0x0f) | 0x40;
+    value[8] = (value[8] & 0x3f) | 0x80;
+    const hex = Array.from(value, byte => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  };
   const crypto = {
     createHash: name => hash(name), createHmac: (name, key) => hash(name, bytes(key)),
-    randomUUID: () => nativeCrypto.randomUUID(),
+    randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
     getRandomValues: target => nativeCrypto.getRandomValues(target),
     randomBytes(n, cb) { const result = () => randomFillSync(Buffer.alloc(size(n))); if (cb !== undefined) return callback(result, cb); return result(); },
     randomFillSync,
