@@ -1495,6 +1495,13 @@ fn screen_config(e: &mut Encoded, c: &ScreenConfig) {
         HeaderTitleAlign::Center => 1,
     });
     e.bool(c.hides_bottom_bar_when_pushed);
+    // The page's shared elements, flying with its push and pop
+    // (`SharedFlight.java`): the view on the page below, then the page's own.
+    e.int(c.shared_elements.len() as i32);
+    for p in &c.shared_elements {
+        e.int(p.from as i32);
+        e.int(p.to as i32);
+    }
 }
 
 fn view_props(e: &mut Encoded, p: &ViewProps) {

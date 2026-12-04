@@ -134,6 +134,8 @@ final class Mounter {
         /** `headerTitleAlign` "center". */
         boolean centerTitle;
         boolean hidesBottomBar;
+        /** Shared element pairs: the view on the page below, then the page's own, for each. */
+        int[] shared = new int[0];
     }
 
     /** Properties that animations can override, as last set by a style. */
@@ -2324,6 +2326,9 @@ final class Mounter {
         o.backTitle = string(objects, b.getInt());
         o.centerTitle = b.getInt() == 1;
         o.hidesBottomBar = b.getInt() != 0;
+        int pairs = b.getInt();
+        o.shared = new int[pairs * 2];
+        for (int i = 0; i < o.shared.length; i++) o.shared[i] = b.getInt();
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
@@ -2352,6 +2357,7 @@ final class Mounter {
                     if (sv instanceof StackBox.ScreenBox && so != null) {
                         ((StackBox.ScreenBox) sv).animation = so.animation;
                         ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                        ((StackBox.ScreenBox) sv).shared = so.shared;
                     }
                 }
                 stack.reconcile();
@@ -2368,6 +2374,7 @@ final class Mounter {
             boolean canGoBack = index > 0;
             // The up arrow is named after the screen it leads back to.
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
+            ((StackBox.ScreenBox) v).shared = o.shared;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.tint, o.background,
                     o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation, o.left, o.right, o.titleView,
                     o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack, below != null ? below.backTitle : null);

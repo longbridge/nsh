@@ -140,6 +140,7 @@ final class StackBox extends FrameLayout implements Node {
         shown.clear();
         shown.addAll(desired);
         if (transition != null) transition.cancel();
+        endFlight();
         if (oldTop == newTop || oldTop == null || newTop == null) {
             settle(leaving);
             syncBottomBar(false);
@@ -235,6 +236,7 @@ final class StackBox extends FrameLayout implements Node {
      * below are at alpha 0 for {@link #dispatchDraw}.
      */
     private void settle(List<ScreenBox> leaving) {
+        endFlight();
         for (ScreenBox s : leaving) {
             s.setLayerType(LAYER_TYPE_NONE, null);
             removeView(s);
@@ -270,7 +272,13 @@ final class StackBox extends FrameLayout implements Node {
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(push ? 1 : progress, push ? 0 : 1);
         a.setDuration(push ? 300 : Math.round(300 * (1 - progress)));
         a.setInterpolator(new DecelerateInterpolator(1.5f));
-        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), w, fade));
+        if (flight == null) flight = SharedFlight.start(this, lower, upper, push ? 1 : progress);
+        SharedFlight f = flight;
+        a.addUpdateListener(x -> {
+            float t = (float) x.getAnimatedValue();
+            place(lower, upper, t, w, fade);
+            if (f != null) f.place(t);
+        });
         a.addListener(new AnimatorListenerAdapter() {
             private boolean cancelled;
 
@@ -285,6 +293,7 @@ final class StackBox extends FrameLayout implements Node {
             }
         });
         place(lower, upper, push ? 1 : progress, w, fade);
+        if (f != null) f.place(push ? 1 : progress);
         transition = a;
         a.start();
     }
@@ -397,6 +406,16 @@ final class StackBox extends FrameLayout implements Node {
 
     private float backProgress = -1;
 
+    /** The shared elements flying with the page change or the back gesture under way, if any. */
+    private SharedFlight flight;
+
+    /** The shared elements land: their views show again, the pictures go. */
+    private void endFlight() {
+        SharedFlight f = flight;
+        flight = null;
+        if (f != null) f.end();
+    }
+
     /** Predictive back: the gesture started. */
     void backStarted() {
         if (!canSwipe() || transition != null || navTransition != null || navPending != null) return;
@@ -408,6 +427,9 @@ final class StackBox extends FrameLayout implements Node {
         lower.setLayerType(LAYER_TYPE_HARDWARE, null);
         top().setLayerType(LAYER_TYPE_HARDWARE, null);
         place(lower, top(), 0, getWidth(), false);
+        endFlight();
+        flight = SharedFlight.start(this, lower, top(), 0);
+        if (flight != null) flight.place(0);
     }
 
     /** Predictive back: the finger moved (`progress` 0..1). */
@@ -416,6 +438,7 @@ final class StackBox extends FrameLayout implements Node {
         backProgress = progress;
         // Follow the finger part of the way, like the system animation.
         place(shown.get(shown.size() - 2), top(), progress * 0.4f, getWidth(), false);
+        if (flight != null) flight.place(progress * 0.4f);
     }
 
     /** Predictive back: the gesture was abandoned. */
@@ -426,15 +449,33 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox lower = shown.get(shown.size() - 2), upper = top();
         android.animation.ValueAnimator a = android.animation.ValueAnimator.ofFloat(upper.getTranslationX() / Math.max(1, getWidth()), 0);
         a.setDuration(200);
-        a.addUpdateListener(x -> place(lower, upper, (float) x.getAnimatedValue(), getWidth(), false));
+        SharedFlight f = flight;
+        a.addUpdateListener(x -> {
+            float t = (float) x.getAnimatedValue();
+            place(lower, upper, t, getWidth(), false);
+            if (f != null) f.place(t);
+        });
         a.addListener(new AnimatorListenerAdapter() {
+            private boolean cancelled;
+
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                // A pop or a push that started meanwhile owns the screens now.
+                cancelled = true;
+            }
+
             @Override
             public void onAnimationEnd(Animator animation) {
-                settle(none);
+                if (!cancelled) settle(none);
             }
         });
+        transition = a;
+        backReturn = a;
         a.start();
     }
+
+    /** The animation taking the page back after a cancelled back gesture, while it runs. */
+    private android.animation.Animator backReturn;
 
     /** The back button (or a completed back gesture): pops the top screen. */
     void pop() {
@@ -444,12 +485,20 @@ final class StackBox extends FrameLayout implements Node {
         ScreenBox upper = top();
         ScreenBox lower = shown.get(shown.size() - 2);
         mounter.hideKeyboardIn(upper);
-        float progress = backProgress >= 0 ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
+        // A cancelled back gesture still going back stops where it is: the
+        // pop goes on from there.
+        boolean sliding = transition != null && transition == backReturn;
+        if (sliding) transition.cancel();
+        if (sliding) transition = null;
+        backReturn = null;
+        float progress = backProgress >= 0 || sliding ? upper.getTranslationX() / Math.max(1, getWidth()) : 0;
         backProgress = -1;
         shown.remove(shown.size() - 1);
         popped.add(upper.id);
         List<ScreenBox> leaving = new ArrayList<>();
         leaving.add(upper);
+        // The shader takes pictures of the pages: their shared views show in them.
+        if (progress == 0 && NavTransition.wanted(mounter, upper.id)) endFlight();
         if (progress == 0 && shaderAnimate(lower, upper, false, leaving)) {
             syncBottomBar(true);
         } else if (upper.animation == 2) {
@@ -472,6 +521,8 @@ final class StackBox extends FrameLayout implements Node {
         final Toolbar toolbar;
         int animation;
         boolean hidesBottomBar;
+        /** Its shared element pairs (`ScreenConfig.shared_elements`), see {@link SharedFlight}. */
+        int[] shared = new int[0];
         boolean gestureEnabled = true;
         /** `popOnBack` false: the back buttons only send `onBackPress`. */
         boolean preventBack;
