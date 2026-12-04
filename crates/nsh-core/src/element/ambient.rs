@@ -895,33 +895,6 @@ pub fn clipboard_has_text() -> Answer<bool> {
     answer
 }
 
-/// Renamed [`set_clipboard_text`], after TS's `Clipboard.writeText`.
-#[deprecated(
-    since = "0.9.0",
-    note = "renamed `set_clipboard_text`, after TS's `Clipboard.writeText`"
-)]
-pub fn set_clipboard(text: impl Into<String>) -> Answer<ClipboardWrite> {
-    set_clipboard_text(text)
-}
-
-/// Renamed [`clipboard_text`], after TS's `Clipboard.readText`.
-#[deprecated(
-    since = "0.9.0",
-    note = "renamed `clipboard_text`, after TS's `Clipboard.readText`"
-)]
-pub fn clipboard_string() -> Answer<String> {
-    clipboard_text()
-}
-
-/// Renamed [`clipboard_has_text`], after TS's `Clipboard.hasText`.
-#[deprecated(
-    since = "0.9.0",
-    note = "renamed `clipboard_has_text`, after TS's `Clipboard.hasText`"
-)]
-pub fn clipboard_has_string() -> Answer<bool> {
-    clipboard_has_text()
-}
-
 /// Puts the image of a base64 `data:` URI, or of the URL
 /// [`clipboard_image`] gave, on the system clipboard (TS:
 /// `Clipboard.writeImage`). Where the platform puts no images on the

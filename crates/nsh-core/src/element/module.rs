@@ -385,18 +385,6 @@ impl ModuleCx {
         answer
     }
 
-    /// Renamed [`Self::set_clipboard_text`], after TS's `Clipboard.writeText`.
-    #[deprecated(
-        since = "0.9.0",
-        note = "renamed `set_clipboard_text`, after TS's `Clipboard.writeText`"
-    )]
-    pub fn set_clipboard(
-        &mut self,
-        text: impl Into<String>,
-    ) -> super::Answer<super::ClipboardWrite> {
-        self.set_clipboard_text(text)
-    }
-
     /// Puts `item`, its text and its HTML, on the system clipboard (TS:
     /// `Clipboard.write`).
     /// The answer says whether the system clipboard took it.
