@@ -131,12 +131,12 @@ Neither opening the device nor compiling a pipeline happens on the main thread, 
 milliseconds (opening the device about 60 ms on a Mac, a pipeline 7–16 ms):
 
 - **Opening.** `Renderer::open(format, done)` runs `Renderer::new` on a thread of its own and calls `done` there; the
-  backend sends the renderer back to its main thread. macOS and iOS open this way, from the first shader (macOS: or
-  the first page's or dialog's `transitionShader`) mounted. While the device opens, a shader view shows its
-  background and children as they are, a transition starts no run and a page or a dialog comes and goes with its own
-  `animation`, as without a device, but the app is not told there is none: `shaders_unavailable` is reported only
-  once `done` says so. Once it is open, every shader view mounted meanwhile renders, and effects and transitions hide
-  their children as their frames show. Windows, Linux, Android and GPUI still open it with `Renderer::new` when the
+  backend sends the renderer back to its main thread. macOS, iOS and Windows open this way when the first shader
+  mounts (on macOS and Windows, also the first page or dialog with a `transitionShader`). While the device opens,
+  a shader view shows its background and children as they are, a transition starts no run and a page or a dialog
+  comes and goes with its own `animation`, as without a device. Only when `done` returns `None` is the app told that
+  shaders are unavailable. Once the device is open, every shader view mounted meanwhile renders, and effects and transitions hide
+  their children as their frames show. Linux, Android and GPUI still open it with `Renderer::new` when the
   first shader is mounted.
 - **Pipelines.** A pipeline the cache does not hold is compiled on the renderer's worker thread (one per renderer,
   started with the first pipeline asked for, ended when the renderer drops); the cache marks it compiling, so it is

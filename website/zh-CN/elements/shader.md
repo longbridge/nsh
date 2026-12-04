@@ -318,6 +318,8 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 在 iOS、Android、macOS、Windows、Linux 以及 GPUI 应用中，NSH 用 wgpu 在 GPU 上以屏幕缩放渲染 shader（Apple 平台上是 Metal，其他平台上是 Vulkan、Direct3D 12 或 OpenGL），并把每一帧显示在视图的子元素之下。渲染与 UI 并行：一帧在绘制后一到两个显示帧内出现，GPU 工作时 UI 保持流畅。在 web 上，NSH 把 shader 转换为 GLSL，用 WebGL 2 绘制。
 
+在 Windows 上，第一个 shader 会在后台打开 GPU 设备。设备就绪前，shader 视图显示自己的背景和子元素，页面或对话框使用常规过渡动画，无需等待 shader。
+
 shader 每个显示帧最多绘制一次，并且只在显示的内容变化时绘制：uniform 固定的 shader 只绘制一次，读取 `nsh.time` 的 shader 每帧绘制，带动画 uniform 的 shader 在动画进行时绘制。
 
 ### shader 能否绘制

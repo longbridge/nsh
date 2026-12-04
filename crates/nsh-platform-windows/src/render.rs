@@ -3671,7 +3671,7 @@ mod tests {
         let size = (280, 150);
         let surface = Surface::new(Default::default());
         // Without a GPU the shader reads nothing; the fixture cannot run.
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);
@@ -3717,7 +3717,7 @@ mod tests {
 
         // A deeper reader below an off-damage parent: both must be read.
         let surface = Surface::new(Default::default());
-        if surface.shader_renderer().is_none() {
+        if !surface.wait_for_shader_renderer() {
             return;
         }
         surface.resized(size, 1.0);

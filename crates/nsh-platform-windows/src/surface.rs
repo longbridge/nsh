@@ -25,8 +25,11 @@ use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
     Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size,
 };
-use nsh_engine::{Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink};
-use rustc_hash::FxHashMap;
+use nsh_engine::{
+    Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
+    shader::{PixelFormat, Renderer},
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use windows::Win32::Foundation::{HWND, RECT};
 
 use crate::{
@@ -48,6 +51,17 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+}
+
+#[derive(Default)]
+enum ShaderDevice {
+    #[default]
+    Unopened,
+    Opening {
+        result: Receiver<Option<Renderer>>,
+        views: FxHashSet<NodeId>,
+    },
+    Open(Option<Rc<Renderer>>),
 }
 
 /// How long the main thread waits for the layout at a new window size
@@ -260,8 +274,8 @@ pub(crate) struct Surface {
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
     /// The GPU device shader views render with, opened when the first
-    /// shader is mounted (`None` inside: there is none).
-    shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
+    /// shader is mounted. Only the current request's receiver can deliver.
+    shader_device: RefCell<ShaderDevice>,
     /// The views whose shader or backdrop filter reads what is behind them
     /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
     /// per-root queries prune dead readers without depending on `NodeId` reuse
@@ -377,7 +391,7 @@ impl Surface {
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
-            shader_renderer: std::cell::OnceCell::new(),
+            shader_device: RefCell::default(),
             backdrop_readers: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
@@ -418,27 +432,86 @@ impl Surface {
         surface
     }
 
-    /// The GPU device shader views render with ([`crate::shader`]), opened
-    /// the first time one asks; without one the app hears that shader views
-    /// draw nothing (`shadersAvailable()`).
-    pub(crate) fn shader_renderer(&self) -> Option<Rc<nsh_engine::shader::Renderer>> {
-        self.shader_renderer
-            .get_or_init(|| {
-                let renderer =
-                    nsh_engine::shader::Renderer::new(nsh_engine::shader::PixelFormat::Bgra);
-                if renderer.is_none() {
-                    self.control(EngineControl::shaders_unavailable);
+    /// The device, or `None` while it opens or if none opened. A mounted
+    /// shader's current layer is started when the device arrives; navigation
+    /// passes no view and never replays a transition.
+    pub(crate) fn shader_renderer(&self, view: Option<NodeId>) -> Option<Rc<Renderer>> {
+        let mut device = self.shader_device.borrow_mut();
+        if matches!(*device, ShaderDevice::Unopened) {
+            let (tx, result) = crossbeam_channel::bounded(1);
+            *device = ShaderDevice::Opening {
+                result,
+                views: FxHashSet::default(),
+            };
+            let hwnd = self.hwnd.clone();
+            let pending = self.pending.borrow().clone();
+            Renderer::open(PixelFormat::Bgra, move |renderer| {
+                if tx.send(renderer).is_ok() && !pending.swap(true, Ordering::AcqRel) {
+                    crate::window::wake(hwnd.load(Ordering::Acquire));
                 }
-                renderer.map(Rc::new)
-            })
-            .clone()
+            });
+        }
+        match &mut *device {
+            ShaderDevice::Opening { views, .. } => {
+                views.extend(view);
+                None
+            }
+            ShaderDevice::Open(renderer) => renderer.clone(),
+            ShaderDevice::Unopened => unreachable!(),
+        }
+    }
+
+    fn collect_shader_renderer(&self) {
+        let mut device = self.shader_device.borrow_mut();
+        let ShaderDevice::Opening { result, views } = &mut *device else {
+            return;
+        };
+        let renderer = match result.try_recv() {
+            Ok(renderer) => renderer.map(Rc::new),
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => None,
+        };
+        let views = std::mem::take(views);
+        *device = ShaderDevice::Open(renderer.clone());
+        drop(device);
+        if let Some(renderer) = renderer {
+            for id in views {
+                if let Some(view) = self.view(id) {
+                    crate::shader::renderer_opened(self, &view, &renderer);
+                }
+            }
+        } else {
+            self.control(EngineControl::shaders_unavailable);
+        }
     }
 
     /// Settles [`Surface::shader_renderer`] as opened without a device, as
     /// on a machine with none (tests open no GPU device).
     #[cfg(test)]
     pub(crate) fn without_shader_renderer(&self) {
-        let _ = self.shader_renderer.set(None);
+        *self.shader_device.borrow_mut() = ShaderDevice::Open(None);
+    }
+
+    /// A drawing fixture without a running message loop needs the settled
+    /// device, not the fallback used during startup.
+    #[cfg(test)]
+    pub(crate) fn wait_for_shader_renderer(self: &Rc<Self>) -> bool {
+        let _ = self.shader_renderer(None);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            match &*self.shader_device.borrow() {
+                ShaderDevice::Open(renderer) => return renderer.is_some(),
+                ShaderDevice::Opening { result, .. } => {
+                    let mut select = crossbeam_channel::Select::new();
+                    select.recv(result);
+                    select
+                        .ready_deadline(deadline)
+                        .expect("device open completed");
+                }
+                ShaderDevice::Unopened => panic!("device open did not start"),
+            }
+            self.drain();
+        }
     }
 
     /// The surface with `key`, if it is alive.
@@ -606,6 +679,9 @@ impl Surface {
             return;
         }
         self.stop_deferred.set(false);
+        if matches!(*self.shader_device.borrow(), ShaderDevice::Opening { .. }) {
+            *self.shader_device.borrow_mut() = ShaderDevice::Unopened;
+        }
         crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
@@ -1131,7 +1207,10 @@ impl Surface {
             self.pending.borrow().store(false, Ordering::Release);
             return;
         }
-        self.as_the_drain(|| self.drain_queued());
+        self.as_the_drain(|| {
+            self.drain_queued();
+            self.collect_shader_renderer();
+        });
     }
 
     /// Runs `f`, which applies what the engine sent, as the queue's one
@@ -1918,6 +1997,65 @@ mod tests {
             // SAFETY: the test's own window.
             let _ = unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn mounting_a_navigation_shader_opens_the_device_and_wakes_an_idle_window() {
+        let surface = Surface::new(Environment::default());
+        let _window = TestWindow(
+            crate::window::create(&surface, "NSH shader device", (160, 120), None, false).unwrap(),
+        );
+        pump();
+        let shader = nsh_core::shader::Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return sample_to(uv); }",
+        )
+        .unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(shader, &[], &mut Vec::new());
+        let transition = nsh_core::NavShader::new(Arc::new(layer), Duration::from_secs(1));
+        crate::navigation::nav_shader(&surface, 2, Some(transition));
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Opening { .. }
+        ));
+        assert!(!surface.wants_frames(), "opening alone needs no ticker");
+        assert!(pump_until(Duration::from_secs(30), || {
+            matches!(*surface.shader_device.borrow(), ShaderDevice::Open(_))
+        }));
+        assert!(!surface.wants_frames());
+    }
+
+    #[test]
+    fn stopping_or_dropping_a_surface_discards_its_outstanding_open() {
+        let opening = |surface: &Surface| {
+            let (tx, result) = crossbeam_channel::bounded(1);
+            *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+                result,
+                views: FxHashSet::default(),
+            };
+            tx
+        };
+        let surface = Surface::new(Environment::default());
+        let stale = opening(&surface);
+        surface.stop();
+        assert!(stale.send(None).is_err());
+        let current = opening(&surface);
+        surface.drain();
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Opening { .. }
+        ));
+        current.send(None).unwrap();
+        surface.drain();
+        assert!(surface.shader_renderer(None).is_none());
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Open(None)
+        ));
+
+        let surface = Surface::new(Environment::default());
+        let stale = opening(&surface);
+        drop(surface);
+        assert!(stale.send(None).is_err());
     }
 
     /// A call a batch makes may pump the thread's messages: opening a link
