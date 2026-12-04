@@ -5608,7 +5608,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {
