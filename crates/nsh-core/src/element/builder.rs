@@ -2062,7 +2062,12 @@ pub trait Interactive: Element {
     /// decision for this transition. It bubbles as [`Self::on_key_down`]
     /// does. A real release the source reports reaches the focused view
     /// even when its press went elsewhere; a window that loses the focus
-    /// invents no releases.
+    /// invents no releases. So not every key down gets its up: when
+    /// [`lifecycle`](crate::element::lifecycle) leaves
+    /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
+    /// loses the focus, or the app opens a menu or an alert while a key is
+    /// held, treat the keys held as released (a hold's timer ends there
+    /// too).
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,

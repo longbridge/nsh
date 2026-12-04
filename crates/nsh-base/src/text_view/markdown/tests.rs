@@ -435,8 +435,85 @@ fn soft_and_hard_breaks() {
             t("four"),
         ])]
     );
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("one\ntwo\n*three\nfour*")
+            .blocks,
+        vec![p(vec![
+            t("one"),
+            Inline::Break,
+            t("two"),
+            Inline::Break,
+            em(vec![t("three"), Inline::Break, t("four")]),
+        ])]
+    );
+    // Unresolved references and non-tag HTML preserve line breaks too.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                html: false,
+                ..options()
+            })
+            .markdown("[missing\nref] <raw\ntag>")
+            .blocks,
+        vec![p(vec![
+            t("[missing"),
+            Inline::Break,
+            t("ref] <raw"),
+            Inline::Break,
+            t("tag>"),
+        ])]
+    );
     // CRLF reads as LF.
     assert_eq!(blocks("a\r\nb\r\n\r\nc"), blocks("a\nb\n\nc"));
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("a\r\nb")
+            .blocks,
+        vec![p(vec![t("a"), Inline::Break, t("b")])]
+    );
+    // Multiline Setext headings (soft or hard break) keep their default content and anchor.
+    assert_eq!(
+        Parser::new()
+            .options(MarkdownOptions {
+                preserve_line_breaks: true,
+                ..options()
+            })
+            .markdown("Getting\nstarted\n-------")
+            .blocks,
+        vec![Block::Heading {
+            level: 2,
+            content: vec![t("Getting started")],
+            anchor: Some("getting-started".into()),
+            align: ColumnAlign::None,
+        }]
+    );
+    for preserve in [false, true] {
+        assert_eq!(
+            Parser::new()
+                .options(MarkdownOptions {
+                    preserve_line_breaks: preserve,
+                    ..options()
+                })
+                .markdown("Getting  \nstarted\n-------")
+                .blocks,
+            vec![Block::Heading {
+                level: 2,
+                content: vec![t("Getting"), Inline::Break, t("started")],
+                anchor: Some("gettingstarted".into()),
+                align: ColumnAlign::None,
+            }]
+        );
+    }
 }
 
 #[test]

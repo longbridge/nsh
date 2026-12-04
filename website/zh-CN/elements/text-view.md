@@ -622,6 +622,7 @@ fn message() -> impl IntoElement {
 | `images` | `boolean` | `true` | 图片：`![alt](src)` 和 `<img>`；`false` 时显示其 `alt` 文字。 |
 | `frontmatter` | `boolean` | `false` | 开头的 YAML front matter（`---` … `---`）成为名为 `frontmatter` 的自定义节点，其 `text` 是 YAML。 |
 | `mdx` | `boolean` | `false` | MDX：JSX 元素成为以标签命名的自定义节点，`{expressions}` 成为名为 `expression` 的自定义节点；此时原始 HTML 按文本读取。 |
+| `preserveLineBreaks` | `boolean` | `false` | 保留段落中（以及未解析引用、`html: false` 时的原始标签等字面量回退中）的单个换行作为换行符，而不是合并为空格；标题仍保持默认折叠。 |
 | `streaming` | `boolean` | `false` | 文本仍在到达：末尾未闭合的语法显示成闭合后的样子。 |
 
 <a id="the-document-model"></a>

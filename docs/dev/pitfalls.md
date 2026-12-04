@@ -563,6 +563,13 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
+  leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
+  app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
+  (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
+  (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
+  `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
+  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).

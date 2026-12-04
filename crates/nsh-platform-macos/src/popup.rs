@@ -402,6 +402,27 @@ pub(crate) fn overlays_of(root: &NshView) -> Vec<NshView> {
     })
 }
 
+/// The host holding `overlay`, one of `root`'s overlays, in its panel: a
+/// view raised directly above the overlay (a lifted input's pad) goes
+/// there, in the root view's coordinates, not into the root view's window.
+pub(crate) fn host_of(root: &NshView, overlay: &NSView) -> Option<Retained<NSView>> {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .find(|p| {
+                &p.root == root && std::ptr::eq(p.view.ns(), overlay) && holds(&p.host, &p.view)
+            })
+            .map(|p| Retained::into_super(p.host.clone()))
+    })
+}
+
+/// Whether `view` is the host of the panel of one of `root`'s overlays.
+pub(crate) fn is_host_of(root: &NshView, view: &NSView) -> bool {
+    OPEN.with_borrow(|o| {
+        o.iter()
+            .any(|p| &p.root == root && std::ptr::eq::<NSView>(&**p.host, view))
+    })
+}
+
 /// The window an overlay's panel `window` belongs to, else `window`
 /// itself: the window whose group of panels holds its keyboard focus.
 pub(crate) fn key_window(window: Retained<NSWindow>) -> Retained<NSWindow> {
