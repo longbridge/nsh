@@ -6377,7 +6377,7 @@ impl Mounter {
 
     /// The shaders' display link fired.
     pub(crate) fn shader_frame(&mut self) {
-        self.shaders.frame();
+        self.shaders.frame(&self.control);
     }
 
     /// The GPU views' display link fired.

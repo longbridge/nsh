@@ -67,6 +67,7 @@ use crate::{
 /// What a shader view shows.
 #[derive(Default)]
 pub(crate) struct ShaderState {
+    surface: u64,
     renderer: Option<Rc<Renderer>>,
     view: ShaderView,
     texture: Option<gdk::MemoryTexture>,
@@ -226,6 +227,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, layer: Option<Arc<Shade
             return;
         }
         let shader = state.shader.get_or_insert_with(Default::default);
+        shader.surface = surface.key();
         if layer.is_some() && shader.renderer.is_none() {
             shader.renderer = surface.shader_renderer();
         }
@@ -444,6 +446,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
     let scale = scale_of(view);
     let draw = {
         let mut state = view.state_mut();
+        let id = state.id;
         let frame_size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return false;
@@ -460,7 +463,14 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
             nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        let new = shader.view.render(&renderer, now);
+        let key = shader.surface;
+        let new = shader
+            .view
+            .render_with_refusal(&renderer, now, &mut |revision| {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.control(|control| control.shader_pipeline_refused(id, revision));
+                }
+            });
         let ended = had_transition && !shader.view.has_transition();
         if collapsed {
             shader.texture = None;

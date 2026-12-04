@@ -2518,6 +2518,53 @@ test("an effect whose program the driver refuses shows its children, without the
   assert.equal(el._shaderCanvas.width, 0);
 });
 
+test("Shader reports a GL compile or link refusal once for the current mount", async (t) => {
+  const { gl } = sizedGl();
+  let compiled = false, linked = true;
+  Object.assign(gl, {
+    createShader: () => ({}), getShaderParameter: () => compiled,
+    createProgram: () => ({}), getProgramParameter: () => linked,
+  });
+  const { player, el } = shaderPlayer({ gl });
+  delete player.shaderProgram;
+  player._shaderPrograms = new Map();
+  el._id = 2;
+  el._events = new Set();
+  const notices = [];
+  player.wasm.nsh_shader_pipeline_refused = (id, rev) => { notices.push([id, rev]); return -1; };
+  t.mock.method(console, "warn", () => {});
+  const mount = (key, revision, words = []) => withCanvases(() =>
+    player.op_sh(["sh", 2, { ...shaderLayer(0, key), sourceRevision: String(revision), words }]));
+  const first = 9007199254740993n;
+  mount(1, first);
+  el.isConnected = false;
+  mount(1, first, [1]);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first]], "the core receives the refusal even while the view is detached");
+  el.isConnected = true;
+  el._events.add("onError");
+  mount(1, first, [2]);
+  compiled = true;
+  linked = false;
+  mount(2, first + 1n);
+  mount(1, first + 2n);
+  mount(2, first + 3n);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first], [2, first + 3n]], "only the current mount of the refused link");
+  compiled = null;
+  mount(3, first + 4n);
+  await Promise.resolve();
+  compiled = linked = true;
+  mount(4, first + 5n);
+  await Promise.resolve();
+  let lost = false;
+  gl.isContextLost = () => lost;
+  gl.getProgramParameter = () => { lost = true; return false; };
+  mount(5, first + 6n);
+  await Promise.resolve();
+  assert.deepEqual(notices, [[2, first], [2, first + 3n]]);
+});
+
 test("a screen effect that cannot draw leaves the surface showing", () => {
   const { player } = shaderPlayer({ program: () => null });
   withCanvases(() => player.op_sh(["sh", 2, shaderLayer(3)]));

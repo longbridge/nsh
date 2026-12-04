@@ -193,7 +193,7 @@ events! {
     LoadMore = "onLoadMore": "A list was scrolled close to its end.",
     ScrollEnd = "onScrollEnd": "Scrolling came to rest (payload: [`EventPayload::Scroll`]).",
     Load = "onLoad": "An image loaded (payload: [`EventPayload::Image`]).",
-    Error = "onError": "An image failed to load (payload: [`EventPayload::Error`]).",
+    Error = "onError": "A source failed to load or a shader fill's pipeline was refused.",
     ChangeText = "onChangeText" as "onChange": "The user edited an input (payload: [`EventPayload::Text`]).",
     SubmitEditing = "onSubmitEditing" as "onSubmit": "The return key was pressed in an input (payload: [`EventPayload::Text`]).",
     Focus = "onFocus": "An input, or a view that takes presses, took the keyboard focus.",

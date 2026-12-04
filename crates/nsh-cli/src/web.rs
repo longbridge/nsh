@@ -430,6 +430,9 @@ fn app_split<'a>(
             lazy.retain(used);
         }
     }
+    if !keep.contains(&SHADER_GATE) && !lazy.contains(&SHADER_GATE) {
+        keep.retain(|name| *name != "nsh_shader_pipeline_refused");
+    }
     Ok((keep, lazy))
 }
 
@@ -2458,6 +2461,33 @@ mod tests {
         let plan = GatePlan::of(&tsx);
         let (keep, lazy) = app_split(&tsx, &plan, &wasm, &exports).unwrap();
         assert_eq!(keep, ["nsh_part_plot", "a"]);
+        assert!(lazy.is_empty());
+    }
+
+    #[test]
+    fn only_an_app_that_links_shaders_keeps_the_refusal_callback() {
+        let callback = "nsh_shader_pipeline_refused";
+        let mut built = crate::build::rust_root();
+        let wasm = prune::tests::module_exporting(SHADER_GATE, callback, "no_shader_view");
+        let exports = prune::exports(&wasm).unwrap();
+        let split =
+            |built: &Built| app_split(built, &GatePlan::of(built), &wasm, &exports).unwrap();
+        let (keep, lazy) = split(&built);
+        assert!(keep.is_empty() && lazy.is_empty(), "an unused Rust gate");
+
+        built.rust_root = false;
+        built.entry_native_use = Some(uses(&[("nsh", Some(&["View"]))]));
+        let (keep, lazy) = split(&built);
+        assert!(keep.is_empty() && lazy.is_empty(), "no shader imports");
+        let mut later = chunk("Later.js", "");
+        later.native_use = Some(uses(&[("nsh", Some(&["Shader"]))]));
+        built.chunks.push(later);
+        let (keep, lazy) = split(&built);
+        assert_eq!(keep, [callback]);
+        assert_eq!(lazy, [SHADER_GATE]);
+        built.entry_imports.push("Later.js".into());
+        let (keep, lazy) = split(&built);
+        assert_eq!(keep, [SHADER_GATE, callback]);
         assert!(lazy.is_empty());
     }
 

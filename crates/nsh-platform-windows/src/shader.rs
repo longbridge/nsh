@@ -906,6 +906,7 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
     let scale = surface.scale();
     let draw = {
         let mut state = view.state_mut();
+        let id = state.id;
         let frame_size = state.frame.size;
         let Some(shader) = state.shader.as_mut() else {
             return Next::Done;
@@ -922,7 +923,11 @@ fn frame(surface: &Rc<Surface>, view: &NshView) -> crate::surface::Next {
             nsh_engine::shader::SizeChange::Collapsed
         );
         let now = Instant::now();
-        let new = shader.view.render(&renderer, now);
+        let new = shader
+            .view
+            .render_with_refusal(&renderer, now, &mut |revision| {
+                surface.control(|control| control.shader_pipeline_refused(id, revision));
+            });
         let ended = had_transition && !shader.view.has_transition();
         if collapsed {
             *shader.drawn.get_mut() = None;

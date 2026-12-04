@@ -12,7 +12,7 @@ use super::{
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -589,6 +589,17 @@ crate::static_reactive!(
 );
 
 impl ShaderView {
+    /// The device refused this fill's pipeline. Called once for the current
+    /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
+    /// transitions do not report this event.
+    pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).

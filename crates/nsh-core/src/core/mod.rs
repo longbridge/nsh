@@ -539,6 +539,8 @@ struct ShaderNode {
     fallback: crate::TransitionFallback,
     /// What the platform shows (`None`: nothing, as a view).
     layer: Option<Arc<crate::shader::ShaderLayer>>,
+    /// The fill source revision whose pipeline refusal was already reported.
+    refused_revision: u64,
 }
 
 /// How long a shader transition runs by default.
@@ -1561,6 +1563,9 @@ pub struct Core<M: TextEngine> {
     /// Compiled shaders by the hash of their source, with their errors
     /// (an app setting the same source again compiles it once).
     shaders: rustc_hash::FxHashMap<u64, Result<crate::shader::Shader, crate::shader::ShaderError>>,
+    /// Confirmed refusals whose fills (or ancestors) are detached. Renderers
+    /// report a revision once, so reinsertion must not rely on another report.
+    detached_shader_refusals: Vec<(NodeId, u64)>,
     /// Web views whose URL `webview.hosts` does not grant, set while the
     /// app may add an origin at run time (`webview.runtimeOrigin`): their
     /// `allowOrigin` may come later in the same render, so they are
@@ -1995,6 +2000,7 @@ impl<M: TextEngine> Core<M> {
             inset_warned: false,
             text_outside_warned: Default::default(),
             shaders: Default::default(),
+            detached_shader_refusals: Vec::new(),
             web_unchecked: Default::default(),
             transition_starts: Vec::new(),
             pictured: Default::default(),
@@ -6372,6 +6378,55 @@ impl<M: TextEngine> Core<M> {
         rank(a) < rank(b)
     }
 
+    /// Takes the error of the mounted fill that the device refused. The
+    /// revision belongs to one assignment, even when a view goes A → B → A.
+    #[doc(hidden)]
+    pub fn shader_pipeline_refused(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
+        let key = self.key(id).ok()?;
+        let node = &self.nodes[key as usize];
+        let state = node.shader.as_ref()?;
+        if state.refused_revision == revision || state.layer.as_ref()?.source_revision != revision {
+            return None;
+        }
+        if !node.created || !self.in_tree(key) {
+            if !self.detached_shader_refusals.contains(&(id, revision)) {
+                self.detached_shader_refusals.push((id, revision));
+            }
+            return None;
+        }
+        if !node.mounted_events().contains(EventKind::Error) {
+            return None;
+        }
+        self.nodes[key as usize].shader.as_mut()?.refused_revision = revision;
+        Some(EventPayload::Error {
+            message: "Shader pipeline refused".into(),
+        })
+    }
+
+    /// Resubmits retained fills' results after a commit reattaches them.
+    /// Delivery rechecks the revision and tree after earlier queued input.
+    #[doc(hidden)]
+    pub fn reattach_shader_refusals(&mut self, mut report: impl FnMut(NodeId, u64)) {
+        if self.detached_shader_refusals.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.detached_shader_refusals);
+        pending.retain(|&(id, revision)| {
+            let Ok(key) = self.key(id) else { return false };
+            let node = &self.nodes[key as usize];
+            let layer = node.shader.as_ref().and_then(|state| state.layer.as_ref());
+            if layer.is_none_or(|layer| layer.source_revision != revision) {
+                return false;
+            }
+            if node.created && self.in_tree(key) {
+                report(id, revision);
+                return false;
+            }
+            true
+        });
+        self.detached_shader_refusals = pending;
+    }
+
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
     /// or transition's props: the layer is made again, and sent when it
     /// changed; a transition whose `value` changed starts.
@@ -6432,11 +6487,23 @@ impl<M: TextEngine> Core<M> {
                 crate::shader::ShaderProgress::Number(n) => (n, None),
                 crate::shader::ShaderProgress::Animated(node) => (Percentage(0.0), Some(node)),
             };
-            let layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
-                .with_paused(state.paused)
-                .with_role(state.role)
-                .with_overflow(state.overflow)
-                .with_progress(progress, animated);
+            let mut layer =
+                crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
+                    .with_paused(state.paused)
+                    .with_role(state.role)
+                    .with_overflow(state.overflow)
+                    .with_progress(progress, animated);
+            if state.role == R::Fill {
+                layer.source_revision = match &state.layer {
+                    Some(old) if old.shader == layer.shader => old.source_revision,
+                    _ => {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        // A host can replace its entire engine while a refusal is in flight.
+                        static NEXT: AtomicU64 = AtomicU64::new(1);
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    }
+                };
+            }
             // Effects and transitions picture their children at full
             // resolution: only a fill renders at a lower one.
             let layer = match state.render_scale {
@@ -6471,8 +6538,14 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.pictured.remove(&id);
         }
-        if layer == state.layer {
-            return;
+        match (&layer, &state.layer) {
+            (None, None) => return,
+            (Some(next), Some(old))
+                if next.source_revision == old.source_revision && next == old =>
+            {
+                return;
+            }
+            _ => {}
         }
         let nodes_of = |l: &Option<Arc<crate::shader::ShaderLayer>>| {
             l.as_ref().map_or(&[][..], |l| &l.nodes[..]).to_vec()
