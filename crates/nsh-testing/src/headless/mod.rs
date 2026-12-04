@@ -562,6 +562,7 @@ impl Headless {
     /// viewport's size (`width` and `height`): on a desktop, the app's
     /// first window of kind `Normal` opens at that size, not at its
     /// `defaultSize`. `link` as [`Headless::start_with_link`]'s.
+    #[cfg(any(feature = "js", test))]
     pub(crate) fn start_sized(
         config: EngineConfig,
         link: Option<&str>,
