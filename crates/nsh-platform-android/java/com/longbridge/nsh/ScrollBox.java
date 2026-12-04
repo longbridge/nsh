@@ -1056,7 +1056,8 @@ final class ScrollBox extends FrameLayout implements Node {
             int velocity = Math.round(curve.getCurrVelocity()) * dir;
             stop();
             dir = 0;
-            // Content that grew or shifted under it: the view isn't at its end, there is nothing to absorb into
+            // Content shifted under it (anchoring): the view is not where the curve is, so not at its end. Content
+            // that grew at the end lets the platform fling carry on into it, as a platform fling would
             if (actual != pos + shift) return 0;
             return velocity;
         }
