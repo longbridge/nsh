@@ -3958,6 +3958,11 @@ pub(crate) fn sync(surface: &Rc<Surface>) {
     let roots = std::iter::once(surface.root.clone()).chain(crate::window::roots(surface));
     for root in roots {
         sync_view(&root);
+        // Overlays shown in panels of their own are not among the root
+        // view's subviews any more, but their inputs are still its.
+        for overlay in crate::popup::overlays_of(&root) {
+            sync_view(&overlay);
+        }
     }
 }
 
@@ -4446,7 +4451,14 @@ fn place_pad(
         if let Some(lifted) = &target {
             let mut current = input.lift.borrow_mut();
             if let Some(current) = current.as_mut() {
-                if current.rect != rect {
+                // Its anchor can move without the pad: an overlay goes into
+                // a panel of its own after the batch that raised the pad
+                // above it (`crate::popup`), or out of it again.
+                let beside = crate::view::superview(&input.pad).is_some_and(|s| {
+                    crate::view::superview(lifted.anchor.ns())
+                        .is_some_and(|a| std::ptr::eq::<NSView>(&*a, &*s))
+                });
+                if current.rect != rect || !beside {
                     host.set_raised(&input.pad, rect, lifted.anchor.ns());
                     current.rect = rect;
                 }
