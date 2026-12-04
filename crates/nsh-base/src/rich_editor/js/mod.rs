@@ -1042,6 +1042,19 @@ impl RichEditorSession {
         self.session.blur();
     }
 
+    /// Does what the editor does with `key` when no plugin takes it (moves
+    /// the caret, deletes, the base keymap's commands), in the view that
+    /// has the keyboard focus: a key a plugin's `captureKeys` consumed,
+    /// handed back once the app decided not to handle it. `key` is named
+    /// as in `captureKeys` (`"ArrowUp"`, `"Shift-ArrowLeft"`,
+    /// `"Mod-Backspace"`).
+    pub(crate) fn default_key(&self, key: String) -> Result<(), JsError> {
+        let event = super::extensions::keymap::key_event(&key, super::commands::base::apple())
+            .map_err(|e| JsError::Type(format!("defaultKey: {e}")))?;
+        self.session.default_key(event);
+        Ok(())
+    }
+
     /// The state of the `suggestion` plugin keyed `key` (`suggestion` by
     /// default), `null` without one. Read it on `update` /
     /// `selectionUpdate` / `transaction` to show the app's list.

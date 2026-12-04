@@ -232,6 +232,21 @@ function App() {
         caught(() => doc.can(setBlockType("noSuchNode"))),
       ].join(" ");
     });
+    // A key handed back with no view showing the editor changes nothing;
+    // a name with a modifier no platform has is a TypeError.
+    step("DefaultKey", () => {
+      const doc = createRichEditor({ content: "ab" });
+      doc.run(setTextSelection(3));
+      doc.defaultKey("Backspace");
+      doc.defaultKey("Shift-ArrowLeft");
+      let thrown = "none";
+      try {
+        doc.defaultKey("Hyper-x");
+      } catch (e) {
+        thrown = (e as Error).name;
+      }
+      return `${doc.getText()} ${doc.selection.anchor} ${thrown}`;
+    });
     step("Error", () => {
       try {
         createRichEditor({ schema: tiny, plugins: [keymap({ "Mod-b": toggleMark("bold") })] });

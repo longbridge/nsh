@@ -24,7 +24,7 @@ use crate::rich_editor::{
     commands::{BoxCommand, helpers, tiptap::FOCUS_META},
     formats::{DomParser, slice_from_text},
     model::{Attrs, Slice},
-    state::{EditorState, StateError, Transaction, TransactionOrigin},
+    state::{EditorState, KeyEvent, StateError, Transaction, TransactionOrigin},
     transform::Mapping,
 };
 
@@ -249,7 +249,7 @@ impl fmt::Debug for NodeViews {
 }
 
 /// What a session asks of the views showing it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ViewRequest {
     /// Take the keyboard focus.
@@ -274,6 +274,11 @@ pub enum ViewRequest {
     /// Measure where the content is on the page again, for the page
     /// queries (`page_coords_at_pos`): what is around it may have moved.
     Place,
+    /// Do what the view does with this key when no plugin handles it (the
+    /// base keymap, the clipboard keys, deleting and moving the caret), in
+    /// the view that has the keyboard focus: a key a plugin captured, to
+    /// be handled as if it had not been.
+    KeyDefault(KeyEvent),
 }
 
 /// A view's handler of [`ViewRequest`]s.
@@ -711,6 +716,14 @@ impl EditorSession {
         self.request(ViewRequest::Blur);
     }
 
+    /// Asks the view that has the keyboard focus to do what it does with
+    /// `event` when no plugin handles it: a plugin that captured the key
+    /// (its `handle_key_down` returned `true`) hands it back, as a web
+    /// page leaves a key it did not `preventDefault` to the browser.
+    pub fn default_key(&self, event: KeyEvent) {
+        self.request(ViewRequest::KeyDefault(event));
+    }
+
     /// Whether an input method is composing in a view of the session (its
     /// text is not in the document until it commits).
     pub fn composing(&self) -> bool {
@@ -731,7 +744,7 @@ impl EditorSession {
     fn request(&self, request: ViewRequest) {
         let views: Vec<ViewHook> = self.lock().views.iter().map(|(_, h)| h.clone()).collect();
         for view in views {
-            view(request);
+            view(request.clone());
         }
     }
 

@@ -336,6 +336,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | Applies a transaction given as JSON (its steps against the current document) |
 | `on(event, listener)` | Calls `listener` with the payload of every `event`, in JS's next turn: `revision` (`{ revision }`, after every change, from any source), `update`, `selectionUpdate`, `transaction`, `focus`, `blur`, `delete`. Returns a function that stops it; a listener added while a component renders stops with the component |
 | `focus()`, `blur()` | Moves the keyboard focus to or from the views showing the editor |
+| `defaultKey(key)` | Does what the editor does with `key` when no plugin takes it (moves the caret, deletes, runs the base bindings), in the view with the keyboard focus. `key` is named as in `captureKeys`: `"ArrowUp"`, `"Shift-ArrowLeft"`, `"Mod-Backspace"` |
 
 When `insertContent` receives text, Markdown or JSON, the content opens at its edges and fits where it goes: at a
 caret in text, one paragraph joins the text around it, while lists, tables and other blocks that cannot fit inline
@@ -549,7 +550,17 @@ editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: {
 ```
 
 - `captureKeys(keys, handler)`: while `capturing` is true the editor consumes these keys and tells `handler` which
-  one was pressed, right after; the keyboard stays as quick as with no plugin.
+  one was pressed, right after; the keyboard stays as quick as with no plugin. A handler that decides not to handle
+  a key hands it back with `editor.defaultKey(key)`, and the editor moves the caret or deletes as if the key had
+  not been captured, as a web page leaves the browser a key it did not `preventDefault`:
+
+  ```tsx
+  const keys = new RichEditorPlugin("keys").captureKeys(["ArrowUp", "ArrowDown", "Backspace"], (key) => {
+    if (!listOpen() || !moveSuggestion(key)) editor.defaultKey(key);
+  });
+  const editor = createRichEditor({ plugins: [starterKit(), keys] });
+  keys.capturing = true;
+  ```
 - `editor.setDecorations(key, decorations)`: inline attributes, node attributes and widgets the view draws over the
   document without changing it. They follow every change until set again.
 - `filterTransaction(hook)` and `appendTransaction(hook)` see the transactions the app's own calls make (`run`,

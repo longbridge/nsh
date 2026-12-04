@@ -260,7 +260,11 @@ first and the next press moves past it (`inline_node_beside`, prosemirror-view's
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's). The keyboard's trackpad on iOS 17 and later (the space bar held, two
+stays bound for the plugins' own, a suggestion's). What follows the plugins is `key_default`, which
+`EditorSession::default_key` (`ViewRequest::KeyDefault`, the JS `defaultKey(key)`, its name read by the keymap's
+rules) runs again in the focused view, outside a composition: a key a plugin captured (`captureKeys`), handed back
+once JS decided not to handle it, as a page leaves the browser a key it did not `preventDefault`.
+The keyboard's trackpad on iOS 17 and later (the space bar held, two
 fingers on an iPad's keyboard) moves the editor's caret, not the sink's: the sink listens to the internal
 `onFloatingCursor` (`EventKind::FloatingCursor`: `phase` `start`, `move` or `end`, and `position`, the trackpad's point
 in the sink), so UIKit's floating cursor, which walks the caret through the text the sink holds, does not run

@@ -243,6 +243,7 @@ const canIndent = editor.can(sinkListItem("listItem"));
 | `dispatch(tr)` | 应用以 JSON 给出的事务（其步骤基于当前文档） |
 | `on(event, listener)` | 每次发生 `event` 后，在 JS 的下一轮以它的数据调用 `listener`：`revision`（`{ revision }`，每次修改之后，无论来自何处）、`update`、`selectionUpdate`、`transaction`、`focus`、`blur`、`delete`。返回一个停止监听的函数；在组件渲染期间添加的监听器随组件一起停止 |
 | `focus()`、`blur()` | 把键盘焦点移到显示编辑器的视图，或从中移开 |
+| `defaultKey(key)` | 在拥有键盘焦点的视图中，对 `key` 执行没有插件处理时编辑器的默认处理（移动光标、删除、执行基础绑定）。`key` 的写法与 `captureKeys` 相同：`"ArrowUp"`、`"Shift-ArrowLeft"`、`"Mod-Backspace"` |
 
 `insertContent` 收到文本、Markdown 或 JSON 时，内容会在边缘打开并适配插入位置：光标位于文本中时，一个段落会拼接进光标前后的文本；列表、表格等无法内联放入的结构仍作为块插入。HTML 字符串遵循 Tiptap 的 `insertContent`：裸文本或内联标记拼进文本，显式的块元素作为块插入。
 
@@ -390,7 +391,15 @@ suggestions.capturing = true;
 editor.setDecorations("suggestions", [{ from: 5, to: 9, kind: "inline", attrs: { class: "bg-accent" } }]);
 ```
 
-- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。
+- `captureKeys(keys, handler)`：`capturing` 为 true 时，编辑器消费这些按键，并随即告诉 `handler` 按下的是哪一个；键盘响应与没有插件时一样快。`handler` 决定不处理某个键时，用 `editor.defaultKey(key)` 交还，编辑器随即像这个键未被拦下一样移动光标或删除，与网页未对按键调用 `preventDefault` 时交给浏览器处理相同：
+
+  ```tsx
+  const keys = new RichEditorPlugin("keys").captureKeys(["ArrowUp", "ArrowDown", "Backspace"], (key) => {
+    if (!listOpen() || !moveSuggestion(key)) editor.defaultKey(key);
+  });
+  const editor = createRichEditor({ plugins: [starterKit(), keys] });
+  keys.capturing = true;
+  ```
 - `editor.setDecorations(key, decorations)`：视图绘制在文档之上、不改变文档的行内属性、节点属性和小部件。它们随每次修改移动，直到再次设置。
 - `filterTransaction(hook)` 和 `appendTransaction(hook)` 在应用自己的调用（`run`、`dispatch`、`setContent`……）中看到这些调用产生的事务：`filterTransaction` 可以丢弃一个事务，`appendTransaction` 可以返回一个与之一起应用的事务。`on("revision", …)` 收到每次修改，包括输入。
 

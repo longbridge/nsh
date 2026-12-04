@@ -112,6 +112,35 @@ pub fn normalize_key_name(name: &str, mac: bool) -> Result<String, KeymapError> 
     Ok(key)
 }
 
+/// The press a binding's name names, as the view reports it: `Mod-` is
+/// Meta with `mac`, Control without, and the command modifier either
+/// way; a letter with Shift held is its capital (`"Shift-a"` and `"A"`
+/// both name Shift with A held).
+pub(crate) fn key_event(name: &str, mac: bool) -> Result<KeyEvent, KeymapError> {
+    let normal = normalize_key_name(name, mac)?;
+    let mut rest = normal.as_str();
+    let mut held = |modifier: &str| match rest.strip_prefix(modifier) {
+        Some(after) => {
+            rest = after;
+            true
+        }
+        None => false,
+    };
+    // The order `normalize_key_name` writes them in.
+    let (shift, meta, ctrl, alt) = (held("Shift-"), held("Meta-"), held("Ctrl-"), held("Alt-"));
+    let letter = rest.len() == 1 && rest.as_bytes()[0].is_ascii_alphabetic();
+    let mut event = KeyEvent::new(rest);
+    if letter && shift {
+        event.key = rest.to_ascii_uppercase();
+    }
+    event.shift = shift || (letter && rest.as_bytes()[0].is_ascii_uppercase());
+    event.meta = meta;
+    event.ctrl = ctrl;
+    event.alt = alt;
+    event.mod_key = if mac { meta } else { ctrl };
+    Ok(event)
+}
+
 // The event's key with its modifiers, Shift only when `shift`.
 fn modifiers(name: &str, event: &KeyEvent, shift: bool) -> String {
     let mut name = name.to_owned();
@@ -317,6 +346,48 @@ mod tests {
         assert_eq!(normalize_key_name("Mod--", false).unwrap(), "Ctrl--");
         assert_eq!(normalize_key_name("-", false).unwrap(), "-");
         assert!(normalize_key_name("Hyper-x", false).is_err());
+    }
+
+    #[test]
+    fn names_make_the_presses_the_view_reports() {
+        let event = |key: &str, f: fn(&mut KeyEvent)| {
+            let mut e = KeyEvent::new(key);
+            f(&mut e);
+            e
+        };
+        assert_eq!(
+            key_event("ArrowUp", false).unwrap(),
+            KeyEvent::new("ArrowUp")
+        );
+        assert_eq!(
+            key_event("Shift-ArrowLeft", false).unwrap(),
+            event("ArrowLeft", |e| e.shift = true)
+        );
+        assert_eq!(
+            key_event("Mod-Backspace", false).unwrap(),
+            event("Backspace", |e| (e.ctrl, e.mod_key) = (true, true))
+        );
+        assert_eq!(
+            key_event("Mod-Backspace", true).unwrap(),
+            event("Backspace", |e| (e.meta, e.mod_key) = (true, true))
+        );
+        assert_eq!(
+            key_event("Ctrl-Backspace", true).unwrap(),
+            event("Backspace", |e| e.ctrl = true)
+        );
+        assert_eq!(
+            key_event("Shift-Mod-z", false).unwrap(),
+            event("Z", |e| (e.shift, e.ctrl, e.mod_key) = (true, true, true))
+        );
+        assert_eq!(
+            key_event("A", false).unwrap(),
+            event("A", |e| e.shift = true)
+        );
+        assert_eq!(
+            key_event("Mod--", false).unwrap(),
+            event("-", |e| (e.ctrl, e.mod_key) = (true, true))
+        );
+        assert!(key_event("Hyper-x", false).is_err());
     }
 
     #[test]

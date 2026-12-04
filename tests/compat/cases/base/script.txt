@@ -5204,6 +5204,7 @@ expect Takeover: true 1 ba
 expect Empty: true
 expect Page: null null ab
 expect Positions: paragraph true RangeError RangeError RangeError RangeError TypeError TypeError
+expect DefaultKey: ab 3 TypeError
 expect Error: thrown
 expect Keys: none
 # The `revision` listener hears the changes in JS's next turn.

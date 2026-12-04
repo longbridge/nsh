@@ -340,3 +340,80 @@ fn a_press_selects_with_the_pointer_meta_and_a_key_without() {
     see(&mut app, "Sel 6-6");
     assert_eq!(noted.lock().unwrap().last(), Some(&false));
 }
+
+/// Takes ArrowLeft and Backspace, as a JS plugin's `captureKeys` does,
+/// and with `hand_back` gives each back to the view, as its handler's
+/// `editor.defaultKey(key)` does.
+struct CaptureKeys {
+    session: Arc<Mutex<Option<EditorSession>>>,
+    hand_back: bool,
+}
+
+impl nsh_base::rich_editor::state::PluginSpec for CaptureKeys {
+    fn handle_key_down(
+        &self,
+        _state: &EditorState,
+        event: &nsh_base::rich_editor::state::KeyEvent,
+        _dispatch: &mut dyn FnMut(Transaction),
+    ) -> bool {
+        if !matches!(event.key.as_str(), "ArrowLeft" | "Backspace") {
+            return false;
+        }
+        if self.hand_back
+            && let Some(session) = &*self.session.lock().unwrap()
+        {
+            session.default_key(event.clone());
+        }
+        true
+    }
+}
+
+/// An editor of `abc` whose first plugin is [`CaptureKeys`], with the
+/// caret at the end (4).
+fn start_capturing(hand_back: bool) -> Headless {
+    let schema = schema();
+    let slot = Arc::new(Mutex::new(None));
+    let mut plugins: Vec<nsh_base::rich_editor::state::Plugin> = vec![Arc::new(CaptureKeys {
+        session: slot.clone(),
+        hand_back,
+    })];
+    plugins.extend(starter::plugins(&schema));
+    let doc = schema.node_from_json(&paragraphs(&["abc"])).unwrap();
+    let state =
+        EditorState::create(EditorStateConfig::new(schema).doc(doc).plugins(plugins)).unwrap();
+    let session = EditorSession::new(state, NodeViews::new());
+    *slot.lock().unwrap() = Some(session.clone());
+    let mut app = start_session(move || session.clone(), Os::Linux, false, Idiom::Desktop);
+    focus_start(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    app
+}
+
+#[test]
+fn a_captured_arrow_handed_back_moves_the_caret() {
+    let mut app = start_capturing(true);
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 3-3");
+    keys(&mut app, &["left", "left"]);
+    see(&mut app, "Sel 1-1");
+}
+
+#[test]
+fn a_captured_backspace_handed_back_deletes_the_character_before() {
+    let mut app = start_capturing(true);
+    keys(&mut app, &["backspace"]);
+    see(&mut app, &doc("ab"));
+    see(&mut app, "Sel 3-3");
+}
+
+#[test]
+fn a_captured_key_not_handed_back_changes_nothing() {
+    let mut app = start_capturing(false);
+    keys(&mut app, &["left", "backspace"]);
+    // A key the plugin leaves alone still reaches the view: Shift+Home
+    // selects from the caret, which is where it was, in the text that was.
+    keys(&mut app, &["shift+home"]);
+    see(&mut app, "Sel 1-4");
+    see(&mut app, &doc("abc"));
+}
