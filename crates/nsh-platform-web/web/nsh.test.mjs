@@ -5504,6 +5504,89 @@ test("op_s applies style transform inline and coordinates with op_a animations",
   assert.equal(el.style.transform, "");
 });
 
+test("navigation and modal cleanup restore a view's cached style transform", () => {
+  const { player } = fakePlayer();
+  const makeEl = (id, kind) => {
+    const classes = new Set();
+    return {
+      _id: id,
+      _kind: kind,
+      _animation: {},
+      _transform: "",
+      isConnected: true,
+      style: { transform: "", opacity: "", transition: "", pointerEvents: "" },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: () => {},
+      animate: () => ({ addEventListener: () => {}, onfinish: null }),
+    };
+  };
+
+  // Navigation: stackChanged (push/pop) and goBack restore cached _transform on screens.
+  const first = makeEl(1, "screen");
+  const second = makeEl(2, "screen");
+  const stack = { _frame: null, children: [first, second] };
+  first.parentNode = stack;
+  second.parentNode = stack;
+  first._transform = "translateY(8px)";
+  first.style.transform = "translateX(-25%)";
+  second._transform = "scale(0.95)";
+  second.style.transform = "translateX(100%)";
+  player.placeHeader = () => {};
+  player.moveScreens = () => {};
+  player.syncHistorySoon = () => {};
+  const savedDoc = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  try {
+    player.stackChanged(stack, second);
+    assert.equal(second.style.transform, "scale(0.95)");
+
+    player.goBack(second);
+    assert.equal(first.style.transform, "translateY(8px)");
+
+    // Modal: present() restores cached _transform when entrance completes.
+    const dialog = makeEl(3, "modal");
+    dialog._transform = "scale(0.9)";
+    dialog.style.transform = "scale(0.9)";
+    const rafs = [];
+    const savedRaf = globalThis.requestAnimationFrame;
+    const savedSetTimeout = globalThis.setTimeout;
+    const timers = [];
+    globalThis.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+    globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+    try {
+      player.root = { contains: () => false, append: () => {} };
+      player.size = [800, 600];
+      player.placeModal = () => {};
+      player.endNavShader = () => {};
+      player.dropLeftWith = () => {};
+      player.scopeFocus = () => {};
+      player.views = new Map([[3, dialog]]);
+
+      player.present(dialog);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      // Switching animation to "none" while entering restores _transform rather than clearing it.
+      player.op_mc(["mc", 3, "none", true]);
+      assert.equal(dialog.style.transform, "scale(0.9)");
+      // Switch back to slide, then run the two entrance rAFs.
+      player.op_mc(["mc", 3, "slide", true]);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(dialog.style.transform, "scale(0.9)");
+    } finally {
+      globalThis.requestAnimationFrame = savedRaf;
+      globalThis.setTimeout = savedSetTimeout;
+    }
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});
+
 test("the runtime's rules are sheets the document adopts, which a strict style-src allows", () => {
   const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
   const appended = [];

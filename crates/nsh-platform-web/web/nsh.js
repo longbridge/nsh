@@ -820,6 +820,12 @@ function cssClass(text, weight = 2) {
   return name;
 }
 
+/** Restores a view's inline transform to its active animation or static style transform. */
+function restoreTransform(el) {
+  const base = el._animation?.transform || el._transform || "";
+  if (el.style.transform !== base) el.style.transform = base;
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -3190,7 +3196,7 @@ class Player {
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
       el._transform = nextTransform;
-      if (!el._animation.transform) el.style.transform = nextTransform;
+      if (!el._animation.transform && !el._entering) el.style.transform = nextTransform;
     }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
@@ -3299,8 +3305,7 @@ class Player {
     // motions write a view's transform and opacity too.
     if (prop === "transform" && value === "") {
       el._animation[prop] = "";
-      const base = el._transform || "";
-      if (el.style.transform !== base) el.style.transform = base;
+      restoreTransform(el);
       return;
     }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
@@ -6799,7 +6804,7 @@ class Player {
     if (below) {
       clearTimeout(stack._hideTimer);
       below.classList.remove("nsh-hidden");
-      below.style.transform = "";
+      restoreTransform(below);
     }
     stack._top = below ?? null;
     screen._popping = true;
@@ -7474,7 +7479,7 @@ class Player {
         if (focus && focus !== document.body && this.root.contains(focus) && !added.contains(focus)) added._restoreFocus = focus;
       }
       // A slide leaves the one under it shifted (`moveScreens`).
-      if (top) screen.style.transform = "";
+      if (top) restoreTransform(screen);
       this.placeHeader(screen);
     });
     if (added && stack._frame) this.reportRoot(added, stack._frame[2], stack._frame[3], this.screenInsets(added));
@@ -7496,7 +7501,7 @@ class Player {
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
     if (el._entering) {
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       this.hideModal(el, this.modalMotion(el));
     }
@@ -7584,7 +7589,7 @@ class Player {
       el._entering = false;
       if (el._navShader && !this.viewportDialogs) {
         // Through its `transitionShader` over the root: it shows at once under it.
-        el.style.transform = "";
+        restoreTransform(el);
         el.style.opacity = "";
         if (this.shaderNav(this.root, el, el._navShader, false, () => this.event(el._id, "onShow"))) {
           requestAnimationFrame(() => { el.style.transition = ""; });
@@ -7592,7 +7597,7 @@ class Player {
         }
       }
       el.style.transition = "";
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       el._showTimer = setTimeout(() => {
         el._showTimer = 0;
