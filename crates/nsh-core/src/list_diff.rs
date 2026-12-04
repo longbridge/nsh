@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn split_matching_pairs_rows_as_one_table_does() {
         // Repeated keys, keys only on one side and rows without a key.
-        let key = |i: u32| (i % 7 != 0).then_some(u64::from(i % 1500));
+        let key = |i: u32| (!i.is_multiple_of(7)).then_some(u64::from(i % 1500));
         let old: Vec<_> = (0..5000).map(key).collect();
         let new: Vec<_> = (0..6000).rev().map(|i| key(i * 3 + 1)).collect();
         assert_eq!(
