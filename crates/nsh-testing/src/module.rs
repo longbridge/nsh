@@ -1048,6 +1048,35 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
     }
 }
 
+/// The work the app's core did since it started (`app.workCounts()`):
+/// counts the app and the test's steps alone decide, the same on every
+/// machine and run. Each only grows; a test compares two readings.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct WorkCounts {
+    /// Ops the app's code sent the core.
+    pub ops: f64,
+    /// Commits that changed what the platform shows.
+    pub commits: f64,
+    /// Mount items those commits sent the platform.
+    pub mount_items: f64,
+    /// Views laid out anew: layouts not taken from a cache.
+    pub layouts: f64,
+    /// Texts measured anew: measurements not taken from a cache.
+    pub text_measures: f64,
+}
+
+impl From<nsh_core::WorkCounts> for WorkCounts {
+    fn from(counts: nsh_core::WorkCounts) -> Self {
+        WorkCounts {
+            ops: counts.ops as f64,
+            commits: counts.commits as f64,
+            mount_items: counts.mount_items as f64,
+            layouts: counts.layouts as f64,
+            text_measures: counts.text_measures as f64,
+        }
+    }
+}
+
 /// What the app asked of the speaker (`Sound`, `AudioPlayer`), as a test
 /// reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
@@ -2650,6 +2679,18 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The work the app's core did since the app opened, every step
+    /// taken so far included: ops applied, commits and their mount items,
+    /// views laid out and texts measured anew. They depend on the app and
+    /// the steps alone, so a test holds a change to them, where a timing
+    /// would vary with the machine:
+    /// `const before = app.workCounts(); await app.press("id:more");`
+    /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
+    /// Headless runs only.
+    pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
+        self.with(|app| Ok(app.work_counts()?.into()))
     }
 
     /// What the app asked of the speaker (`Sound`, `AudioPlayer`), in
