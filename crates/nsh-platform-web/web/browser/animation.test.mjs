@@ -10,10 +10,11 @@ function browserAnimation() {
     calls.push([op, args]);
     if (op === 501) return { curves: [], motions: {}, types: [], properties: [], presets: {} };
     if (op === 506) return args[1];
+    if (op === 507) return args[0][1];
   };
-  const { api: { Animated } } = createAnimation(invoke, () => true, () => {}, { api: { reduceMotion: () => false } });
-  const startedSpecs = () => calls.filter(([op]) => op === 500).map(([, args]) => args[0][3]);
-  return { Animated, startedSpecs };
+  const { api: { Animated, createMotion } } = createAnimation(invoke, () => true, () => {}, { api: { reduceMotion: () => false } });
+  const startedSpecs = () => calls.filter(([op, args]) => op === 500 && args[0][0] === 8).map(([, args]) => args[0][3]);
+  return { Animated, createMotion, startedSpecs };
 }
 
 test("stagger taken out of Animated gives the same spec as Animated.stagger for the same animations", () => {
@@ -22,6 +23,15 @@ test("stagger taken out of Animated gives the same spec as Animated.stagger for 
   Animated.stagger(60, animations).start();
   const { stagger } = Animated;
   stagger(60, animations).start();
+  assert.deepEqual(startedSpecs()[1], startedSpecs()[0]);
+});
+
+test("play taken out of a motion starts the same spec as motion.play for the same motion object", () => {
+  const { createMotion, startedSpecs } = browserAnimation();
+  const motion = createMotion();
+  motion.play({ duration: 100 });
+  const { play } = motion;
+  play({ duration: 100 }).catch(() => {});
   assert.deepEqual(startedSpecs()[1], startedSpecs()[0]);
 });
 
