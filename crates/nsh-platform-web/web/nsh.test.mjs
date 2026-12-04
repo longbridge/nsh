@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -4112,6 +4112,20 @@ test("drawImage without a size draws the source's pixels over the file name's de
     [6, 3, 30, 15, 1, 2, 10, 5],
     [0, 0, 60, 30, 1, 2, 7, 8],
   ]);
+});
+
+test("imageDensity ignores query and fragment on remote URLs only", () => {
+  assert.equal(imageDensity("https://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png?from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png?src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png?v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#v=1.2"), 2);
+  assert.equal(imageDensity("https://example.com/logo@2x.png#from=/a/b.png"), 2);
+  assert.equal(imageDensity("https://example.com/logo.png#src=x@3x.png"), 1);
+  assert.equal(imageDensity("http://example.com/logo@2x.png#a?b=1.2"), 2);
+  // Local paths and asset URIs may contain `?` or `#` in file names.
+  assert.equal(imageDensity("/a/b#1@2x.png"), 2);
+  assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
