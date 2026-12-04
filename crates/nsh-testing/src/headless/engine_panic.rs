@@ -262,8 +262,19 @@ mod tests {
         let mut app = started(Clock::system());
         app.press("Later").unwrap();
         assert_eq!(app.unreported_stop(), None);
-        std::thread::sleep(Duration::from_millis(600));
-        assert_names_the_panic(&app.unreported_stop().unwrap());
+        // The timer panics 300 ms after the step; wait for it, up to 5 s.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stopped = loop {
+            if let Some(stopped) = app.unreported_stop() {
+                break stopped;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the timer's panic never stopped the engine"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_names_the_panic(&stopped);
         assert_eq!(app.unreported_stop(), None);
         // Steps still fail with it.
         assert_names_the_panic(&app.press("Add").unwrap_err());
