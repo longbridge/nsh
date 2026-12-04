@@ -72,7 +72,7 @@ const t = zh
       </Input>
       <ul class="directory-list" data-list>
         {entries.map((e) => (
-          <li class="directory-item" data-search={[e.name, e.author, e.description, e.category, ...e.platforms].join(' ').toLowerCase()}>
+          <li class="directory-item" data-search={[e.name, e.author, e.description, e.category, categoryLabel[e.category], ...e.platforms].join(' ').toLowerCase()}>
             <span class="directory-item__mark" aria-hidden="true" style={`--mark-hue: ${hue(e.name)}`}>{e.name.trim().charAt(0).toUpperCase()}</span>
             <div class="directory-item__body">
               <div class="directory-item__head">
