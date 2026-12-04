@@ -112,6 +112,8 @@ pub use nsh_macros::{
 pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[cfg(test)]
+pub(crate) use self::system::{listener_task, started_task};
 #[allow(deprecated)]
 pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
@@ -120,6 +122,7 @@ pub(crate) use self::{
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
+    system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
         NotificationAction,

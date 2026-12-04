@@ -2697,8 +2697,13 @@ impl<M: TextEngine> Core<M> {
             RustCall::Task(start) => match caught(start) {
                 Ok(future) => {
                     let executor = Rc::downgrade(&self.components.executor);
-                    let pending =
-                        crate::element::quit::Pending::new(&self.components.executor.calls);
+                    // A listener's task (`CallCx::listen`) waits for events
+                    // for the VM's life: it never counts as work in
+                    // progress, or the app would never be idle. Other tasks
+                    // count until they end.
+                    let pending = (!crate::element::take_listens()).then(|| {
+                        crate::element::quit::Pending::new(&self.components.executor.calls)
+                    });
                     // A task of the root: it never goes away.
                     crate::element::task::spawn_raw(
                         &self.components.executor,
