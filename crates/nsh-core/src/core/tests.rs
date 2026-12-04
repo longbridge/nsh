@@ -39908,6 +39908,88 @@ fn overlays_hear_presses_outside_and_cancel_from_the_top() {
 }
 
 #[test]
+fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    let listen = |id| Op::Listen {
+        id,
+        event: EventKind::Cancel,
+        enabled: true,
+    };
+    apply(&mut c, vec![listen(4)]);
+    let escape_bound = |c: &mut Core<FakeEngine>| -> Option<bool> {
+        let batch = c.commit()?;
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Keymap(k) => {
+                Some(k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING))
+            }
+            _ => None,
+        })
+    };
+    assert_eq!(escape_bound(&mut c), Some(true));
+
+    // A dialog opens: Escape and back are its own, the overlay under it
+    // hears neither.
+    add(&mut c, 10, Tag::Modal, ROOT_ID, &[]);
+    add(&mut c, 12, Tag::View, 10, &[]);
+    assert_eq!(escape_bound(&mut c), Some(false));
+    js_events(&mut c);
+    assert!(!c.overlay_cancel());
+    assert!(js_events(&mut c).is_empty());
+
+    // An overlay of the dialog's takes them.
+    add(&mut c, 14, Tag::Overlay, 12, &[]);
+    apply(&mut c, vec![listen(14)]);
+    assert_eq!(escape_bound(&mut c), Some(true));
+    assert!(c.component_event(ROOT_ID, EventKind::BackPress, &EventPayload::None));
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(14, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|(id, ..)| *id == 4), "{events:?}");
+
+    // A dialog opened inside that one is on top of it.
+    add(&mut c, 16, Tag::Modal, 12, &[]);
+    assert_eq!(escape_bound(&mut c), Some(false));
+    // Its own overlay takes them: the dialogs around it are under it.
+    add(&mut c, 18, Tag::Overlay, 16, &[]);
+    apply(&mut c, vec![listen(18)]);
+    assert_eq!(escape_bound(&mut c), Some(true));
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(18, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
+
+    // Both closed: the overlay under them hears Escape again.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: ROOT_ID,
+            child: 10,
+        }],
+    );
+    // Bound all along: no new table.
+    assert_ne!(escape_bound(&mut c), Some(false));
+    c.component_event(
+        ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(PayloadValue::Number(overlay::ESCAPE_BINDING as f64)),
+    );
+    c.commit();
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(4, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
+}
+
+#[test]
 fn the_root_view_of_an_overlay_watching_presses_tells_its_platform_view() {
     use StyleValue::Number;
     let root_events = |batch: &crate::mount::MountBatch| {
