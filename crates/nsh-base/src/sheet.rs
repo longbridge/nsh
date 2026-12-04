@@ -272,7 +272,11 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
             let backdrop = overlay()
                 .inset_0()
                 .bind_opacity(&fade)
+                // The pointer's alone: no stop of Tab, and nothing for
+                // assistive technologies (an unnamed button), which close
+                // the sheet with Escape, a swipe or its own controls.
                 .focusable(false)
+                .accessibility_elements_hidden(true)
                 .app_class(props.backdrop_class)
                 .inline_style(props.backdrop_style)
                 .on_press(move || {

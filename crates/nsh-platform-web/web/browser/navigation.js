@@ -113,6 +113,11 @@ export function createNavigation(reactive, dom, environment, animation) {
           rt.bindProp(view, "style", () => props.backdropStyle);
           rt.bindProp(view, "testID", () => props.backdropTestID);
           rt.prop(view, "onPress", () => close("backdropPress"));
+          // The pointer's alone, as nsh-js's `backdrop_part`: no stop of Tab
+          // and nothing for assistive technologies, which close the dialog
+          // with Escape or its own controls.
+          rt.prop(view, "focusable", false);
+          rt.prop(view, "accessibilityElementsHidden", true);
           return view;
         });
         const popup = rt.element("view");

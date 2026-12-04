@@ -1844,3 +1844,68 @@ fn the_keyboard_raises_the_sheet_to_its_largest_detent_and_back() {
     assert_rests(&replica, 422.0);
     assert_footer_at(&app, &replica, 844.0);
 }
+
+#[component]
+fn ScrimScreen() -> impl IntoElement {
+    view().child(
+        sheet()
+            .open(|| Some(true))
+            .child(view().h(px(200.0)).child(text("Sheet body"))),
+    )
+}
+
+/// The backdrop takes the pointer's presses but is nothing for assistive
+/// technologies: every view that takes presses on screen has a name or a
+/// role, or is hidden from them, so none is an unnamed button.
+#[test]
+fn a_sheets_backdrop_is_hidden_from_assistive_technologies() {
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    use nsh_core::{AccessibilityRole, EventKind, MountItem};
+
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ScrimScreen>())
+    })
+    .unwrap();
+    type Seen = (HashMap<u32, bool>, HashMap<u32, (bool, bool)>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let record = seen.clone();
+    app.observe(move |_, batch| {
+        let mut seen = record.lock().unwrap();
+        for item in &batch.items {
+            match item {
+                MountItem::Events { id, events } => {
+                    seen.0.insert(*id, events.contains(EventKind::Press));
+                }
+                MountItem::ViewProps { id, props } => {
+                    let a = &props.accessibility;
+                    let named = a.label.is_some() || a.role != AccessibilityRole::None;
+                    seen.1.insert(*id, (named, a.hidden));
+                }
+                _ => {}
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait(std::time::Duration::from_millis(400)).unwrap();
+    let (presses, props) = &*seen.lock().unwrap();
+    let unnamed: Vec<_> = presses
+        .iter()
+        .filter(|&(_, &press)| press)
+        .filter(|(id, _)| {
+            !props
+                .get(id)
+                .is_some_and(|&(named, hidden)| named || hidden)
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    assert!(presses.values().any(|&p| p), "the backdrop takes presses");
+    assert!(
+        unnamed.is_empty(),
+        "unnamed views that take presses: {unnamed:?}"
+    );
+}
