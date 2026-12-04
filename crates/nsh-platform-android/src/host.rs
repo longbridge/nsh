@@ -1989,6 +1989,74 @@ fn audio_payload(fields: &[(&'static str, PayloadValue)]) -> Option<EventPayload
 
 /// An event with an object payload: `keys` and `values` (`Double`,
 /// `Boolean` or `String`), or with a single `value` when `keys` is null.
+/// Interns a Java event-map key to its static payload field name.
+fn intern_event_key(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "url" => "url",
+        "title" => "title",
+        "loading" => "loading",
+        "canGoBack" => "canGoBack",
+        "canGoForward" => "canGoForward",
+        "data" => "data",
+        "generation" => "generation",
+        "message" => "message",
+        "code" => "code",
+        "duration" => "duration",
+        "width" => "width",
+        "height" => "height",
+        "currentTime" => "currentTime",
+        "isBuffering" => "isBuffering",
+        "id" => "id",
+        "state" => "state",
+        "filename" => "filename",
+        "path" => "path",
+        "bytes" => "bytes",
+        "index" => "index",
+        "start" => "start",
+        "end" => "end",
+        "key" => "key",
+        "loaded" => "loaded",
+        "total" => "total",
+        "error" => "error",
+        "text" => "text",
+        "dragging" => "dragging",
+        "has" => "has",
+        // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
+        "phase" => "phase",
+        "progress" => "progress",
+        "edge" => "edge",
+        // `Mounter.java`'s clipboard image and files answers
+        // (`ClipboardAnswer::from_payload`).
+        "uri" => "uri",
+        "files" => "files",
+        "tooLarge" => "tooLarge",
+        "opened" => "opened",
+        "permission" => "permission",
+        "shown" => "shown",
+        "pressed" => "pressed",
+        "reason" => "reason",
+        "composing" => "composing",
+        "caretX" => "caretX",
+        "caretY" => "caretY",
+        "caretWidth" => "caretWidth",
+        "caretHeight" => "caretHeight",
+        "kind" => "kind",
+        "durationMs" => "durationMs",
+        "positionMs" => "positionMs",
+        "truncated" => "truncated",
+        "buffering" => "buffering",
+        "action" => "action",
+        "target" => "target",
+        "value" => "value",
+        // `SelectableView.report`'s ends, under the keys the core
+        // reads them by.
+        other => nsh_core::selection::END_FIELDS
+            .iter()
+            .flat_map(|&(node, offset)| [node, offset])
+            .find(|&field| field == other)?,
+    })
+}
+
 #[unsafe(no_mangle)]
 extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
     mut env: JNIEnv<'_>,
@@ -2079,72 +2147,8 @@ extern "system" fn Java_com_longbridge_nsh_Native_eventMap(
                 continue;
             };
             // Payload keys are static: intern the known ones.
-            let key: &'static str = match key.as_str() {
-                "url" => "url",
-                "title" => "title",
-                "loading" => "loading",
-                "canGoBack" => "canGoBack",
-                "canGoForward" => "canGoForward",
-                "data" => "data",
-                "generation" => "generation",
-                "message" => "message",
-                "code" => "code",
-                "duration" => "duration",
-                "width" => "width",
-                "height" => "height",
-                "currentTime" => "currentTime",
-                "isBuffering" => "isBuffering",
-                "id" => "id",
-                "state" => "state",
-                "filename" => "filename",
-                "path" => "path",
-                "bytes" => "bytes",
-                "index" => "index",
-                "start" => "start",
-                "end" => "end",
-                "key" => "key",
-                "loaded" => "loaded",
-                "total" => "total",
-                "error" => "error",
-                "text" => "text",
-                "has" => "has",
-                // `Mounter.backProgress`'s steps (`BackProgressEvent::from_payload`).
-                "phase" => "phase",
-                "progress" => "progress",
-                "edge" => "edge",
-                // `Mounter.java`'s clipboard image and files answers
-                // (`ClipboardAnswer::from_payload`).
-                "uri" => "uri",
-                "files" => "files",
-                "tooLarge" => "tooLarge",
-                "opened" => "opened",
-                "permission" => "permission",
-                "shown" => "shown",
-                "pressed" => "pressed",
-                "reason" => "reason",
-                "composing" => "composing",
-                "caretX" => "caretX",
-                "caretY" => "caretY",
-                "caretWidth" => "caretWidth",
-                "caretHeight" => "caretHeight",
-                "kind" => "kind",
-                "durationMs" => "durationMs",
-                "positionMs" => "positionMs",
-                "truncated" => "truncated",
-                "buffering" => "buffering",
-                "action" => "action",
-                "target" => "target",
-                "value" => "value",
-                // `SelectableView.report`'s ends, under the keys the core
-                // reads them by.
-                other => match nsh_core::selection::END_FIELDS
-                    .iter()
-                    .flat_map(|&(node, offset)| [node, offset])
-                    .find(|&field| field == other)
-                {
-                    Some(field) => field,
-                    None => continue,
-                },
+            let Some(key) = intern_event_key(&key) else {
+                continue;
             };
             if let Some(v) = read(&mut env, i) {
                 fields.push((key, v));
@@ -3269,5 +3273,13 @@ mod app_json_tests {
         let bundle = with_app_json(Bundle::source(String::new()), r#"{"id":"dev.example"}"#);
         assert_eq!(bundle.app_id.as_deref(), Some("dev.example"));
         assert!(bundle.links.is_empty());
+    }
+
+    #[test]
+    fn event_map_interns_selection_dragging_key() {
+        assert_eq!(intern_event_key("text"), Some("text"));
+        assert_eq!(intern_event_key("dragging"), Some("dragging"));
+        assert_eq!(intern_event_key("anchorNode"), Some("anchorNode"));
+        assert_eq!(intern_event_key("unknownKey"), None);
     }
 }

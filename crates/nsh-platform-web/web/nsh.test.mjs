@@ -4531,7 +4531,7 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   // In the view's own points, from its top left corner.
   assert.deepEqual(reports(), [
-    { text: "beta\nDel", start: 6, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
+    { text: "beta\nDel", start: 6, dragging: false, bounds: { origin: { x: 0, y: 0 }, size: { width: 100, height: 48 } } },
   ]);
   // The same selection where it was: nothing to report.
   player.areaSelectionChanged();
@@ -4541,10 +4541,102 @@ test("a selectable view's selection carries the box around it", (t) => {
   player.areaSelectionChanged();
   assert.equal(reports().length, 2);
   assert.deepEqual(reports()[1].bounds, { origin: { x: 0, y: 0 }, size: { width: 150, height: 48 } });
-  // Nothing selected: no box.
+  assert.equal(reports()[1].dragging, false);
+  // Active drag via real pointerDown/areaSelects/editable/textAt/areaGap/areaOf:
+  // selectable text and area gaps start a drag, while fields, noselect, press
+  // targets' non-text padding, and non-primary pointers do not.
+  const domNode = (classes, parent = null) => {
+    const set = new Set(classes);
+    const matches = (sel) =>
+      sel.split(",").some((part) => {
+        const token = part.trim();
+        return token.startsWith(".") ? set.has(token.slice(1)) : set.has(token);
+      });
+    const node = {
+      parentElement: parent,
+      closest(sel) {
+        for (let cur = this; cur; cur = cur.parentElement) {
+          if (cur._matches(sel)) return cur;
+        }
+        return null;
+      },
+      contains(other) {
+        for (let cur = other; cur; cur = cur.parentElement) {
+          if (cur === this) return true;
+        }
+        return false;
+      },
+      _matches: matches,
+    };
+    return node;
+  };
+  const domArea = domNode(["nsh-area"]);
+  const domAutoText = domNode(["nsh-autoselect"], domArea);
+  const domSelectableText = domNode(["nsh-selectable"], domArea);
+  const domTextChild = { parentElement: domAutoText };
+  const domNoSelect = domNode(["nsh-noselect"], domArea);
+  const domField = domNode(["nsh-field"], domArea);
+  const domPress = domNode(["nsh-press"], domArea);
+  const domOutside = domNode(["nsh-autoselect"]);
+  const savedAreaOf = player.areaOf;
+  delete player.areaOf;
+  Object.assign(player, {
+    dropFieldPress: () => {},
+    viewOf: () => null,
+    pointers: new Map(),
+  });
+  // Targets that must NOT start an area selection drag.
+  for (const [id, target, extra] of [
+    [5, domAutoText, { isPrimary: false }],
+    [6, domField, {}],
+    [7, domNoSelect, {}],
+    [8, domPress, {}],
+    [9, domOutside, {}],
+  ]) {
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target, ...extra });
+    assert.equal(player._selectionDrag ?? null, null, `pointer ${id} should not start selection drag`);
+  }
+  // Targets inside .nsh-area that MUST start an area selection drag.
+  for (const [id, target] of [
+    [10, domAutoText],
+    [11, domSelectableText],
+    [12, domTextChild],
+    [13, domArea],
+  ]) {
+    player._selectionDrag = null;
+    player.pointerDown({ pointerId: id, pointerType: "touch", button: 0, isPrimary: true, target });
+    assert.deepEqual(player._selectionDrag, { id, area: domArea }, `pointer ${id} should start selection drag`);
+  }
+  // A second primary pointer of another device type (e.g. touch while mouse is
+  // dragging) must not steal ownership or flip dragging to false when it lifts.
+  player._selectionDrag = null;
+  player.pointerDown({ pointerId: 20, pointerType: "mouse", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  player.pointerDown({ pointerId: 21, pointerType: "touch", button: 0, isPrimary: true, target: domAutoText });
+  assert.deepEqual(player._selectionDrag, { id: 20, area: domArea });
+  // Bind active drag to `area` (used by areaSelectionChanged) and verify dragging lifecycle.
+  player._selectionDrag = { id: 20, area };
+  player.areaOf = savedAreaOf;
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 3);
+  assert.equal(reports()[2].dragging, true);
+  // The concurrent touch ending does not end the active mouse selection drag.
+  player.pointerUp({ pointerId: 21, pointerType: "touch", buttons: 0 }, false);
+  assert.deepEqual(player._selectionDrag, { id: 20, area });
+  assert.equal(reports().length, 3);
+  player.pointerUp({ pointerId: 20, pointerType: "mouse", buttons: 0 }, false);
+  assert.equal(player._selectionDrag, null);
+  assert.equal(reports().length, 4);
+  assert.equal(reports()[3].dragging, false);
+  // A drag in another area does not mark this area as dragging.
+  player._selectionDrag = { id: 22, area: domArea };
+  player.areaSelectionChanged();
+  assert.equal(reports().length, 4);
+  // Nothing selected: no box and dragging stays false even while a pointer is down.
+  player._selectionDrag = { id: 23, area };
   player.selectedText = () => "";
   player.areaSelectionChanged();
-  assert.deepEqual(reports().slice(2), [{ text: "", start: 0 }]);
+  assert.deepEqual(reports().slice(4), [{ text: "", start: 0, dragging: false }]);
 });
 
 test("text with its HTML goes on the clipboard as one item of both types", async (t) => {

@@ -1868,6 +1868,13 @@ impl Headless {
     /// caller answers them), and fails if the app threw.
     fn done(&mut self) -> Result<(), String> {
         self.settle();
+        if (!self.errors.is_empty() || !self.seen.is_empty()) && !self.exited {
+            // `settle()` stops as soon as an error arrives; do a single flush of
+            // events already queued by this step (such as a drag's release) so
+            // their errors are drained here rather than leaking into the next step.
+            let _ = self.flush(Instant::now() + SETTLE);
+            self.drain();
+        }
         self.check()?;
         loop {
             match (&mut self.dialogs, self.screen.pending_dialog()) {
@@ -7533,5 +7540,99 @@ mod tests {
         assert!(app.fast_forward(Duration::from_secs(1)).is_err());
         assert!(app.set_system_time(std::time::SystemTime::now()).is_err());
         assert_eq!(app.clock().now(), now);
+    }
+
+    #[component]
+    fn DraggingSelection() -> impl IntoElement {
+        let state = signal(String::from("none"));
+        let nested_input = element_ref();
+        view()
+            .flex_1()
+            .items_start()
+            .child(
+                view()
+                    .selectable(true)
+                    .on_text_selection_change(move |e: &nsh_core::element::TextSelectionEvent| {
+                        state.set(format!("{}:{}", e.text, e.dragging));
+                    })
+                    .child(text("alpha beta gamma"))
+                    .child(
+                        input()
+                            .element_ref(&nested_input)
+                            .test_id("nested-input")
+                            .value("inside field"),
+                    ),
+            )
+            .child(
+                view()
+                    .test_id("select-from-input")
+                    .on_press(move || nested_input.select_all())
+                    .child(text("Select from input")),
+            )
+            .child(text("outside"))
+            .child(text(move || format!("State {}", state.get())))
+    }
+
+    #[test]
+    fn selection_drag_reports_dragging_until_release() {
+        let mut config = EngineConfig::new(crate::windowed_root::<DraggingSelection>());
+        config.environment.os = Os::MacOs;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        let read_state = |app: &Headless| -> String {
+            app.screen()
+                .texts()
+                .into_iter()
+                .find(|t| t.starts_with("State "))
+                .expect("state text")
+                .trim_start_matches("State ")
+                .to_string()
+        };
+
+        // Dragging inside a nested Input must not claim the outer selectable view.
+        app.drag_and_hold(
+            "id:nested-input",
+            point(px(30.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(read_state(&app), "none");
+        app.drop_held().unwrap();
+        assert_eq!(read_state(&app), "none");
+
+        // While the mouse is held mid-drag, dragging is true; releasing flips it to false
+        // while keeping the exact same selected text.
+        app.drag_and_hold(
+            "alpha beta gamma",
+            point(px(40.0), px(0.0)),
+            DragOptions::default(),
+        )
+        .unwrap();
+        let held = read_state(&app);
+        let (held_text, held_dragging) = held.rsplit_once(':').unwrap();
+        assert!(
+            !held_text.is_empty(),
+            "expected non-empty selection, got {held:?}"
+        );
+        assert_eq!(
+            held_dragging, "true",
+            "expected dragging=true while held, got {held:?}"
+        );
+
+        app.drop_held().unwrap();
+        assert_eq!(
+            read_state(&app),
+            format!("{held_text}:false"),
+            "expected dragging=false with same text after release"
+        );
+
+        app.drag("outside", point(px(20.0), px(0.0)), DragOptions::default())
+            .unwrap();
+        assert_eq!(read_state(&app), ":false");
+
+        // Programmatic ref.selectAll() on the nested Input still selects the enclosing area.
+        app.press("id:select-from-input").unwrap();
+        assert_eq!(read_state(&app), "alpha beta gamma:false");
     }
 }
