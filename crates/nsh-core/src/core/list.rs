@@ -717,6 +717,8 @@ impl ListState {
         }
         self.items_changed = true;
         self.pin = None;
+        // Where each row went, once: the anchor and the cells read it.
+        let indices = diff.new_indices();
         let anchor = self.visible_anchor().and_then(|(cut, _)| {
             let (first, _) = self.reading_anchor()?;
             let top = self.natural_offset();
@@ -724,26 +726,22 @@ impl ListState {
             (first..self.count)
                 .take_while(|&i| self.item_at(i) < bottom)
                 .chain(cut..first)
-                .find_map(|i| match diff.new_index(i) {
-                    Some((to, false)) => Some((to, self.item_at(i) - top)),
-                    _ => None,
-                })
+                .find_map(|i| Some((diff.stayed(&indices, i)?, self.item_at(i) - top)))
         });
         let natural_before = self.natural_offset();
         let mut sizes = Vec::with_capacity(diff.new_len as usize);
-        for run in &diff.runs {
-            let len = run.len() as usize;
-            match run.from().and_then(|from| {
+        diff.for_each_source(|from, len| {
+            let len = len as usize;
+            match from.and_then(|from| {
                 let from = from as usize;
                 self.sizes.get(from..from + len)
             }) {
                 Some(measured) => sizes.extend_from_slice(measured),
                 None => sizes.resize(sizes.len() + len, f32::NAN),
             }
-        }
+        });
         self.sizes = sizes;
         self.count = diff.new_len;
-        let indices = diff.new_indices();
         self.follow_items(|i| indices.get(i as usize).copied().flatten());
         self.kept.sort_unstable();
         self.rebuild_offsets();
