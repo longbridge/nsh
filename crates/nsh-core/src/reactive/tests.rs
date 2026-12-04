@@ -365,6 +365,163 @@ fn an_effect_that_keeps_writing_what_it_reads_runs_away() {
 }
 
 #[test]
+fn an_effect_left_dirty_by_a_runaway_can_be_scheduled_again() {
+    let a = signal(0);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(a);
+        r.set(r.get() + 1);
+    });
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    assert_ne!(graph().nodes[effect as usize].state, CLEAN);
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "a dirty effect left unqueued by the runaway runs when its source changes"
+    );
+}
+
+#[test]
+fn a_memo_left_dirty_by_a_runaway_can_be_scheduled_again() {
+    let a = signal(0);
+    let doubled = computed(move || get(a) * 2);
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    let effect = user_effect(move || {
+        get(doubled);
+        r.set(r.get() + 1);
+    });
+    graph().runs = MAX_RUNS;
+    set(a, 1);
+    assert!(graph().data.runaway);
+    for id in [doubled, effect] {
+        assert_ne!(graph().nodes[id as usize].state, CLEAN);
+    }
+    let before = runs.get();
+    set(a, 2);
+    assert_eq!(
+        runs.get(),
+        before + 1,
+        "a dirty memo left unqueued by the runaway tells its readers when its source changes"
+    );
+}
+
+#[test]
+fn a_runaway_keeps_recovered_user_effects_after_render_effects() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let x = signal(0);
+    let z = signal(0);
+    let trigger = signal(0);
+    let v = signal(0);
+    let w = signal(0);
+
+    let a = computed(move || get(x));
+    let a2 = computed(move || get(x));
+    let arm_runaway = Rc::new(Cell::new(false));
+    let arm = arm_runaway.clone();
+    let b = computed(move || {
+        let av = get(a);
+        let zv = get(z);
+        if av != 0 {
+            if !arm.get() {
+                arm.set(true);
+                graph().runs = MAX_RUNS;
+            }
+            set(z, zv + 1);
+        }
+        av
+    });
+    let q = computed(move || get(a2));
+
+    let order = Rc::new(RefCell::new(Vec::new()));
+    let nested_runaway = Rc::new(Cell::new(false));
+    let hit_runaway = nested_runaway.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // `b` arms the runaway count when it runs in its nested memo round;
+        // its next write of `z` then trips the protection while this effect
+        // is suspended in the read.
+        get(b);
+        hit_runaway.set(graph().data.runaway);
+        get(q);
+        set(v, 1);
+        set(w, 1);
+    });
+    let log = order.clone();
+    render_effect(move || {
+        if get(v) != 0 {
+            log.borrow_mut().push("render");
+        }
+    });
+    let log = order.clone();
+    user_effect(move || {
+        get(trigger);
+        if get(w) != 0 {
+            log.borrow_mut().push("user");
+        }
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert!(
+        nested_runaway.get(),
+        "the runaway happens inside the effect's nested memo read"
+    );
+    assert!(
+        order.borrow().is_empty(),
+        "the aborted round must not resume queued computations: {:?}",
+        order.borrow()
+    );
+
+    batch(Test, || {
+        set(v, 2);
+        set(w, 2);
+    });
+    assert_eq!(*order.borrow(), ["render", "user"]);
+}
+
+#[test]
+fn a_user_effect_made_after_a_runaway_still_runs() {
+    graph().data.runaway = false;
+    graph().runs = 0;
+    let trigger = signal(0);
+    let x = signal(0);
+    let a = computed(move || get(x));
+    let b = computed(move || get(a));
+    let runs = Rc::new(Cell::new(0));
+    let r = runs.clone();
+    render_effect(move || {
+        if get(trigger) == 0 {
+            return;
+        }
+        set(x, 1);
+        // Updating `b` for the read queues it again in the nested memo
+        // round, whose next run trips the protection.
+        graph().runs = MAX_RUNS;
+        get(b);
+        let r = r.clone();
+        user_effect(move || r.set(r.get() + 1));
+    });
+
+    set(trigger, 1);
+    assert!(graph().data.runaway);
+    assert_eq!(
+        runs.get(),
+        1,
+        "a user effect made after the runaway has nothing to be queued again from"
+    );
+}
+
+#[test]
 fn rounds_do_not_add_up_to_a_runaway() {
     let a = signal(0);
     render_effect(move || {
