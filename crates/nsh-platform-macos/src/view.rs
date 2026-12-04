@@ -4047,6 +4047,8 @@ impl NshView {
     /// at `rect` (the node's coordinates) for picking. A lifted input's pad
     /// lives here rather than among the node's subviews, so siblings stacked
     /// over the transformed subtree that holds the input stay over it.
+    /// Above an overlay shown in a panel of its own, it goes into that
+    /// panel ([`NshView::raised_container`]).
     pub(crate) fn set_raised(&self, view: &NSView, rect: Bounds<Points>, anchor: &NSView) {
         {
             let mut s = self.state_mut();
@@ -4062,9 +4064,18 @@ impl NshView {
                 }),
             }
         }
-        let container = self.container();
+        let container = self.raised_container(anchor);
         container.addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Above, Some(anchor));
         view.setFrame(container_frame(self, rect));
+    }
+
+    /// Where a native raised directly above `anchor`, one of its children,
+    /// lives: the node's container, or for an overlay of this root view
+    /// moved into a panel of its own (`crate::popup`), the panel's host,
+    /// which has the container's coordinates. In the container, behind the
+    /// panel and in another window, the native would not show.
+    fn raised_container(&self, anchor: &NSView) -> Retained<NSView> {
+        crate::popup::host_of(self, anchor).unwrap_or_else(|| self.container())
     }
 
     /// Whether `view` is one of this view's natives raised into its
@@ -4094,8 +4105,8 @@ impl NshView {
         if raised.is_empty() {
             return;
         }
-        let container = self.container();
         for (view, anchor, rect) in raised {
+            let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();
                 continue;
@@ -4150,7 +4161,7 @@ impl NshView {
     }
 
     /// Whether `view` is hosted by this view: a subview of it or of its
-    /// container (a raised native).
+    /// container, or of the panel of one of its overlays (a raised native).
     fn hosts(&self, view: &NSView) -> bool {
         let Some(superview) = superview(view) else {
             return false;
@@ -4159,6 +4170,7 @@ impl NshView {
             || self
                 .container_view()
                 .is_some_and(|c| std::ptr::eq(&*superview, &*c))
+            || crate::popup::is_host_of(self, &superview)
     }
 
     /// Whether the pointer may target it (`pointerEvents` and visibility).

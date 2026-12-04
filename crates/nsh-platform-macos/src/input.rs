@@ -1804,12 +1804,38 @@ pub(crate) fn takes_pointer(root: &NshView, x: f32, y: f32) -> bool {
 fn pick(root: &NshView, x: f32, y: f32) -> Option<Hit> {
     if crate::popup::any_open() {
         for overlay in crate::popup::overlays_of(root).iter().rev() {
+            // A pad raised directly above the overlay, in its panel
+            // (`NshView::set_raised`), is over it.
+            if let Some(hit) = raised_above(root, overlay, (x, y)) {
+                return Some(hit);
+            }
             if let Some(hit) = into_child(overlay, (x, y)).and_then(|cp| pick_in(overlay, cp)) {
                 return Some(hit);
             }
         }
     }
     pick_in(root, (x, y))
+}
+
+/// A native of `root` raised directly above `overlay` at `p` (root
+/// coordinates), as its picking finds it.
+fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit> {
+    let sub = root
+        .state()
+        .natives
+        .iter()
+        .rev()
+        .find(|n| {
+            n.above
+                .as_deref()
+                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                && native_contains(n, p)
+        })
+        .map(|n| n.view.clone())?;
+    Some(Hit {
+        view: crate::text_input::pad_owner(&sub).unwrap_or_else(|| root.clone()),
+        native: Some(sub),
+    })
 }
 
 fn pick_in(view: &NshView, p: (f32, f32)) -> Option<Hit> {

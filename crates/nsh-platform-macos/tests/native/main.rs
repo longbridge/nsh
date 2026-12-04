@@ -101,6 +101,8 @@ mod nested_bounce;
 #[cfg(target_os = "macos")]
 mod nested_run_loop;
 #[cfg(target_os = "macos")]
+mod popover_input;
+#[cfg(target_os = "macos")]
 mod presenting;
 #[cfg(target_os = "macos")]
 mod press_momentum;
@@ -262,6 +264,8 @@ fn main() {
                 fps_collapse::run();
             } else if std::env::var_os("NSH_SCALED_INPUT_CHECK_ONLY").is_some() {
                 scaled_input::run();
+            } else if std::env::var_os("NSH_POPOVER_INPUT_CHECK_ONLY").is_some() {
+                popover_input::run();
             } else if std::env::var_os("NSH_ZOOM_CHECK_ONLY").is_some()
                 || std::env::var_os("NSH_ZOOM_PINCH_CHECK_ONLY").is_some()
             {
@@ -385,6 +389,7 @@ fn main() {
                 text_view_selection::run();
                 fps_collapse::run();
                 scaled_input::run();
+                popover_input::run();
                 zoom::run();
                 deleted_scroll::run();
                 #[cfg(feature = "dev")]
