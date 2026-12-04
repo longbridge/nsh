@@ -220,6 +220,7 @@ export function initDemos(root: ParentNode = document) {
         show(tab.dataset.demoView!);
       });
       tab.addEventListener('keydown', (event) => {
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
         event.preventDefault();
         const at = tabs.indexOf(tab);
