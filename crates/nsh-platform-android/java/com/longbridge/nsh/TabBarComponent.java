@@ -10,7 +10,6 @@ import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -559,7 +558,7 @@ final class TabBarComponent implements NshComponent {
             }
             // The press ripple, bounded by the indicator's pill.
             int ripple = (iconColor & 0x00ffffff) | 0x1f000000;
-            indicator.setForeground(new RippleDrawable(ColorStateList.valueOf(ripple), null, pill.getConstantState().newDrawable()));
+            indicator.setForeground(new Ripple(ColorStateList.valueOf(ripple), null, pill.getConstantState().newDrawable()));
         }
 
         @Override
