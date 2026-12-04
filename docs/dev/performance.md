@@ -31,6 +31,17 @@ runs), ms for the first frame, with the JS evaluation in it:
 `examples/counter` and `examples/bench/RowsTs.tsx` keep their counts (56 ops and 50 mount items; 1,040 ops and 915 mount
 items).
 
+Work counts a test holds to numbers (`WorkCounts`, `core/mod.rs`, `core/layout_tree.rs`, `text.rs`, 2026-12-03, macOS
+arm64, against `7d33c400b`): the core counts the ops it applies, its commits and their mount items, the layouts it
+computes rather than takes from a cache and the texts the text engine measures, an add each, always on, for
+`app.workCounts()`. Release `nsh-core` benches, five alternating runs of the two test binaries: `bench_row_relayout`
+1.14–1.52 → 1.17–1.31 µs a commit, `bench_measure_list_row` 8 / 8–19 → 8–9 / 8–10 ns (settled / in flight, medians),
+`bench_each_mount` within its run-to-run spread (50,000 rows mounted: 508–577 → 507–595 ms). `nsh test
+examples/counter/App.tsx --trace` (debug, seven alternating runs): 56 ops, 50 mount items and 15 nodes both, the commit
+410–673 µs (median 466) before and 382–725 µs (median 415) after; `examples/bench/RowsTs.tsx` scrolled 3,000 pt down
+and back: 1,040 ops and 915 mount items both, its commits 5,298–6,112 µs (median 5,877) before and 5,266–6,180 µs
+(median 5,858) after.
+
 The home of an app's declared windows appears at once (`nsh-js` `window.rs`, 2026-12-04, macOS arm64, release, against
 `a935597e0`): a TSX app root that declares `<Window>` scenes keeps the implicit first window's
 node, unopened, in the app root as their home. It is a `modal` node with a dialog's default `animation` (`slide`), so

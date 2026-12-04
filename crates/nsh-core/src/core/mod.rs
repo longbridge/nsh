@@ -1345,6 +1345,26 @@ fn take_queued_binds(binds: &mut Vec<ListBind>, list: NodeId) -> Vec<u32> {
 /// in a debug build.
 pub const MAX_TREE_DEPTH: usize = 1024;
 
+/// The work a [`Core`] did since it was created ([`Core::work_counts`]):
+/// counts that depend on the app and its input alone, not on the machine's
+/// speed, so a test can hold them to a number (`nsh/test`'s
+/// `App.workCounts()`). Each only grows; a test compares two readings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkCounts {
+    /// Ops applied ([`Core::apply`]).
+    pub ops: u64,
+    /// Commits that changed something ([`Core::commit`] returning a batch).
+    pub commits: u64,
+    /// Mount items in those commits' batches.
+    pub mount_items: u64,
+    /// Layouts of a node computed rather than taken from its cache.
+    pub layouts: u64,
+    /// Texts the text engine measured: a measurement neither the node nor
+    /// the measure cache held.
+    pub text_measures: u64,
+}
+
 /// An op referenced a node in an impossible way. This is a renderer bug;
 /// the op is skipped and the tree stays consistent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1426,6 +1446,8 @@ pub struct Core<M: TextEngine> {
     /// waited through a burst of resizes: scroll views keep their place
     /// through it (`resize_anchor`).
     resize_settling: bool,
+    /// Ops applied, commits and their mount items ([`Core::work_counts`]).
+    work: WorkCounts,
     /// Text blocks whose final layout must be (re)made after layout.
     pending_text: Vec<Key>,
     /// Text blocks with attachments (checked for attachments laid out
@@ -1885,6 +1907,7 @@ impl<M: TextEngine> Core<M> {
             measure_cache: MeasureCache::default(),
             resizing_commit: 0,
             resize_settling: false,
+            work: WorkCounts::default(),
             pending_text: Vec::new(),
             attachment_blocks: Vec::new(),
             max_nodes: usize::MAX,
@@ -2984,6 +3007,7 @@ impl<M: TextEngine> Core<M> {
 
     /// Applies one op from JS.
     pub fn apply(&mut self, op: Op) -> Result<(), ApplyError> {
+        self.work.ops += 1;
         let _entered = self.components.runtime.enter();
         // Ops on a component's host go to its component, calls of a UI
         // set's modules to the module; the components learn whether JS
@@ -3756,6 +3780,25 @@ impl<M: TextEngine> Core<M> {
     /// Finishes a turn: rebuilds text, runs layout, updates lists and
     /// returns the mount items, or `None` when nothing changed.
     pub fn commit(&mut self) -> Option<MountBatch> {
+        let batch = self.commit_items();
+        if let Some(batch) = &batch {
+            self.work.commits += 1;
+            self.work.mount_items += batch.items.len() as u64;
+        }
+        batch
+    }
+
+    /// The work done since the core was created ([`WorkCounts`]).
+    pub fn work_counts(&self) -> WorkCounts {
+        WorkCounts {
+            layouts: self.layout.computed,
+            text_measures: self.measure_cache.measures,
+            ..self.work
+        }
+    }
+
+    /// [`Core::commit`] without counting it.
+    fn commit_items(&mut self) -> Option<MountBatch> {
         // The last round's events were dispatched: a geometry no one took
         // is stale (its node went).
         self.geometries.clear();
@@ -13522,19 +13565,25 @@ fn measure_text<M: TextEngine>(
             let ahead = max_width.filter(|width| {
                 greedy && !cx.no_ahead && cx.same_lines.is_some_and(|same| *width > same.widest)
             });
+            let mut measures = 0;
             let ahead = ahead.and_then(|width| {
                 let wider = Points(width + SAME_LINES_AHEAD);
+                measures += 1;
                 let size = on_pixels(engine.measure(prepared, Some(wider)));
                 cx.no_ahead = size.width.0 > width;
                 (size.width.0 <= width).then_some((wider.0, size))
             });
             let (measured, size) = match ahead {
                 Some(found) => found,
-                None => (
-                    max_width.unwrap_or(f32::INFINITY),
-                    on_pixels(engine.measure(prepared, typed)),
-                ),
+                None => {
+                    measures += 1;
+                    (
+                        max_width.unwrap_or(f32::INFINITY),
+                        on_pixels(engine.measure(prepared, typed)),
+                    )
+                }
             };
+            cache.measures += measures;
             cache.insert(cx.layout_hash, typed, size);
             if greedy && size.width.0 <= measured {
                 cx.same_lines = Some(SameLines {
