@@ -124,16 +124,30 @@ final class Decor extends Drawable {
     }
 
     /**
+     * The view {@link Backdrop} draws with `View.draw` itself, outside its
+     * render node, or null.
+     */
+    static View drawnWithoutNode;
+
+    private final Path outlineShape = new Path();
+
+    /**
      * Runs {@code draw} (a view's whole `draw`: its background, shadows,
-     * content and children) clipped to the view's clip path, if any.
+     * content and children) clipped to the view's clip path, if any, and to
+     * its rounded shape where its outline does not clip it.
      */
     void drawClipped(Canvas canvas, View v, Runnable draw) {
-        if (clipPath == null) {
+        // The outline clips (`clip`) only as a property of the view's render node. A backdrop
+        // draws the views behind it without that node: on a software canvas (its picture),
+        // where every view draws without one, or with `View.draw` for the views it draws itself.
+        boolean outline = v.getClipToOutline() && (!canvas.isHardwareAccelerated() || v == drawnWithoutNode);
+        if (clipPath == null && !outline) {
             draw.run();
             return;
         }
         int save = canvas.save();
-        canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (clipPath != null) canvas.clipPath(clipShape(v.getWidth(), v.getHeight()));
+        if (outline) canvas.clipPath(shape(new Rect(0, 0, v.getWidth(), v.getHeight()), 0, outlineShape));
         draw.run();
         canvas.restoreToCount(save);
     }
