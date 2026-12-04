@@ -1395,16 +1395,36 @@ fn inline_of(
         offset += len;
     }
     emit_widgets(&mut out, &mut text_at, size, true);
-    if text_at == 0 {
+    // An empty textblock, and one whose text ends in a line break (a hard
+    // break, a code block's last newline): the text engine gives the line
+    // after a trailing newline no line box with a glyph, so the caret there
+    // would be drawn on the line before or too short. A zero-width space
+    // gives it one; it maps to the content's end, before which the caret
+    // stands. Widgets at the end (a collaborator's cursor) draw no line
+    // break of their own and are looked past.
+    let last = out
+        .pieces
+        .iter()
+        .rev()
+        .find(|p| !matches!(p, Piece::Widget { .. }));
+    let ends_in_break = match last {
+        Some(Piece::Text { text, .. }) => text.ends_with('\n'),
+        Some(Piece::Leaf { node, text, .. }) => text
+            .as_deref()
+            .or(node.ty().spec().leaf_text.as_deref())
+            .is_some_and(|t| t.ends_with('\n')),
+        _ => false,
+    };
+    if text_at == 0 || ends_in_break {
         out.pieces.push(Piece::Filler);
         out.map.runs.push(Run {
-            doc: 0,
+            doc: size,
             doc_len: 0,
-            text: 0,
+            text: text_at,
             text_len: 1,
             side: -1,
         });
-        text_at = 1;
+        text_at += 1;
     }
     out.map.size = size;
     out.map.len = text_at;
@@ -2617,6 +2637,77 @@ mod tests {
         let inline = inline_of(&p, 1, &[], None, &[], |_| None);
         assert_eq!(inline.pieces, [Piece::Filler]);
         assert_eq!(inline.map.to_text(0), 1);
+    }
+
+    #[test]
+    fn a_textblock_ending_in_a_line_break_has_a_filler_after_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"}
+                ]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        // "ab", the break, then the filler: the content's end is after the
+        // filler, on the empty line, and the filler maps back to it.
+        assert_eq!(inline.map.len, 4);
+        assert_eq!(inline.map.to_text(2), 2);
+        assert_eq!(inline.map.to_text(3), 4);
+        assert_eq!(inline.map.to_doc(3), 3);
+        assert_eq!(inline.map.to_doc(4), 3);
+    }
+
+    #[test]
+    fn a_widget_after_a_trailing_line_break_keeps_the_filler() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"}
+                ]}
+            ]}))
+            .unwrap();
+        let widget = Decoration::widget(4, "cursor", 1);
+        let inline = inline_of(&doc.child(0).clone(), 1, &[widget], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        assert_eq!(inline.map.len, 5);
+    }
+
+    #[test]
+    fn a_line_break_inside_a_textblock_has_no_filler() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [
+                    {"type": "text", "text": "ab"},
+                    {"type": "hardBreak"},
+                    {"type": "text", "text": "c"}
+                ]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(!inline.pieces.contains(&Piece::Filler));
+        assert_eq!(inline.map.len, 4);
+        assert_eq!(inline.map.to_text(4), 4);
+    }
+
+    #[test]
+    fn a_code_block_ending_in_a_newline_has_a_filler_after_it() {
+        let schema = starter::schema();
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "codeBlock", "content": [{"type": "text", "text": "a\n"}]}
+            ]}))
+            .unwrap();
+        let inline = inline_of(&doc.child(0).clone(), 1, &[], None, &[], |_| None);
+        assert!(matches!(inline.pieces.last(), Some(Piece::Filler)));
+        assert_eq!(inline.map.to_text(2), 3);
+        assert_eq!(inline.map.to_doc(3), 2);
     }
 }
 
