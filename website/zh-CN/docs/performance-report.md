@@ -58,7 +58,8 @@ NSH 与其他 GUI 框架（Slint、Qt、Flutter、Tauri 及各 Rust GUI 框架�
 `examples/bench` 里的同一组基准，在两台机器上用 release 构建运行：
 
 - **macOS**：Mac mini（Apple silicon），2026-12-01 的 nightly。测量时屏幕锁定，显示刷新约 41 Hz。`MarkdownDefinitions` 的替换和 `data-table` 真实窗口两项，在提速改动合入后，用 `main`（`c1e362b`）的 release 构建在同一台机器上重测；三个 `RichEditor` 基准用 `main`（`2cbd555`）的 release 构建重测。
-- **Linux**：台式机（x86_64，24 线程，Hyprland、Wayland），4K 显示器，60 Hz。
+- **Linux**：台式机（Intel Core Ultra 7 270K Plus，24 线程，Hyprland、Wayland），4K 显示器，60 Hz。无界面一列用 NSH 0.8.1
+  重测（发布版 `nsh` 和 `v0.8.1` 的示例），每项跑三次。
 
 ### 无界面
 
@@ -68,29 +69,29 @@ NSH 与其他 GUI 框架（Slint、Qt、Flutter、Tauri 及各 Rust GUI 框架�
 
 | 基准 | 测什么 | macOS | Linux |
 |---|---|---|---|
-| 计数器（`examples/counter`） | 首次 commit | 0.23 ms（50 个 mount item） | 0.13 ms |
-| | 点击一次 | 0.10–0.16 ms | 0.01–0.07 ms |
-| `RichEditor`，1,000 段 | 首次 commit | 2.5–3.9 ms（1,658 个 mount item） | 10.4 ms |
-| | 编辑一次，整轮 | 0.39–0.65 ms | 0.29–0.64 ms |
-| `RichEditorNodeViews`，300 个行内节点视图 | 编辑一次，整轮 | 1.3–2.4 ms（305 个 mount item） | 2.4–5.3 ms |
-| `RichEditorLongDocument`，5,000 行 | 首次 commit | 11.8–12.0 ms | 27.3 ms |
-| `MarkdownDefinitions`，40 KB 文档 | 首次 commit | 26.7 ms | 41.9 ms |
-| | 替换一次 | 0.55–1.4 ms | 9.0–11.3 ms |
-| `TextViewStream` | 首次 commit | 8.4 ms | 18.0 ms |
-| | 流入一段 | 0.16–0.29 ms | 0.18–0.94 ms |
-| `link-hints`，2,000 个链接（21,008 个节点） | 首次 commit | 40.0 ms | 82.1 ms |
-| | 更新一次 | 0.43–0.52 ms | 0.49–0.54 ms |
-| `Inputs`，10,000 项的 `Select` | 在搜索框输入一个字符 | 0.31–0.69 ms | 0.56–0.87 ms |
-| `data-table`，100,000 行 × 20 列 | 首次 commit | 4.2 ms | 8.5 ms |
-| | 滚动一步 | 0.02–0.15 ms | 0.03–0.34 ms |
+| 计数器（`examples/counter`） | 首次 commit | 0.23 ms（50 个 mount item） | 0.12–0.13 ms |
+| | 点击一次 | 0.10–0.16 ms | 0.02–0.07 ms |
+| `RichEditor`，1,000 段 | 首次 commit | 2.5–3.9 ms（1,658 个 mount item） | 4.2–5.6 ms |
+| | 编辑一次，整轮 | 0.39–0.65 ms | 0.09–0.13 ms |
+| `RichEditorNodeViews`，300 个行内节点视图 | 编辑一次，整轮 | 1.3–2.4 ms（305 个 mount item） | 1.2–1.4 ms |
+| `RichEditorLongDocument`，5,000 行 | 首次 commit | 11.8–12.0 ms | 19.1–21.4 ms |
+| `MarkdownDefinitions`，40 KB 文档 | 首次 commit | 26.7 ms | 53.8–57.9 ms |
+| | 替换一次 | 0.55–1.4 ms | 0.40–0.67 ms |
+| `TextViewStream` | 首次 commit | 8.4 ms | 17.1–17.6 ms |
+| | 流入一段 | 0.16–0.29 ms | 0.19–0.29 ms |
+| `link-hints`，2,000 个链接（21,008 个节点） | 首次 commit | 40.0 ms | 84.9–86.2 ms |
+| | 更新一次 | 0.43–0.52 ms | 0.05–0.11 ms |
+| `Inputs`，10,000 项的 `Select` | 在搜索框输入一个字符 | 0.31–0.69 ms | 0.54–0.94 ms |
+| `data-table`，100,000 行 × 20 列 | 首次 commit | 4.2 ms | 8.8–9.1 ms |
+| | 滚动一步 | 0.02–0.15 ms | 0.13–0.21 ms |
 
 </div>
 
-`MarkdownDefinitions` 的替换现在只读改动附近的块和文档里的定义（[#3833](https://github.com/longbridge/nsh/pull/3833)）。macOS 上从 6.7–8.5 ms 降到 0.55–1.4 ms；连续六次替换里第一次是 5.0–5.8 ms（之前 26–32 ms）。Linux 一列是这项改动之前的数据。
+`MarkdownDefinitions` 的替换现在只读改动附近的块和文档里的定义（[#3833](https://github.com/longbridge/nsh/pull/3833)）。macOS 上从 6.7–8.5 ms 降到 0.55–1.4 ms；连续六次替换里第一次是 5.0–5.8 ms（之前 26–32 ms）。Linux 一列来自 0.8.1，已包含这项改动。
 
-`RichEditor` 编辑一次现在只遍历改动到的顶层块，在行内节点视图前面编辑也会保留这些视图、不再重建（[#3826](https://github.com/longbridge/nsh/pull/3826)）。与 `c1e362b` 在同一台机器上对比，取连续八次编辑的后四次：`RichEditor` 每轮从 0.71–0.92 ms 降到 0.39–0.65 ms；`RichEditorNodeViews` 从 2,105 个 mount item、每轮 1.8–2.5 ms 降到 305 个、1.3–2.4 ms（单看 commit 从 1.3–1.9 ms 降到 0.69–1.1 ms）。首次 commit 方面，`RichEditor` 从 4.6–4.7 ms 降到 2.5–3.9 ms，`RichEditorLongDocument` 从 17.1–17.6 ms 降到 11.8–12.0 ms。这几行的 Linux 数据是这项改动之前的。
+`RichEditor` 编辑一次现在只遍历改动到的顶层块，在行内节点视图前面编辑也会保留这些视图、不再重建（[#3826](https://github.com/longbridge/nsh/pull/3826)）。与 `c1e362b` 在同一台机器上对比，取连续八次编辑的后四次：`RichEditor` 每轮从 0.71–0.92 ms 降到 0.39–0.65 ms；`RichEditorNodeViews` 从 2,105 个 mount item、每轮 1.8–2.5 ms 降到 305 个、1.3–2.4 ms（单看 commit 从 1.3–1.9 ms 降到 0.69–1.1 ms）。首次 commit 方面，`RichEditor` 从 4.6–4.7 ms 降到 2.5–3.9 ms，`RichEditorLongDocument` 从 17.1–17.6 ms 降到 11.8–12.0 ms。Linux 一列来自 0.8.1，已包含这项改动。
 
-Linux 机器上的首次 commit 慢 50–110%。两边跑的是同一份代码，差别来自这台 x86_64 的单核速度低于 Apple silicon。点击、编辑这类单步操作，Linux 持平或更快。
+Linux 机器上的首次 commit 慢 50–120%。两边跑的是同一份代码，差别来自这台 x86_64 的单核速度低于 Apple silicon。点击、编辑、更新这类单步操作，Linux 持平或更快。macOS 一列来自 2026-12-01 的 nightly 和同一周的 `main` 构建，还没有用 0.8.1 重测。
 
 ### 真实窗口
 
