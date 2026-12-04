@@ -885,9 +885,12 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     app
 }
 
-/// iOS deletes in the sink as UIKit says it does: the key press first,
-/// with the range of the sink's text the deletion takes (UTF-16), then the
-/// sink's text without it. Sent to every node, as [`compose`] is.
+/// iOS deletes in the sink as UIKit reports it, in its order: the key
+/// press with the range of the sink's text the deletion takes (UTF-16,
+/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
+/// (`textViewDidChangeSelection:`), then the sink's text without the range
+/// (`textViewDidChange:`). The engine can run a turn between the caret and
+/// the text, and does here. Sent to every node, as [`compose`] is.
 fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
@@ -900,6 +903,9 @@ fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
             ]),
         );
     }
+    // The caret, then a turn: `sink_caret` waits until the timers it
+    // started without a delay have run.
+    sink_caret(app, start);
     sink_text(app, text);
 }
 
@@ -988,6 +994,61 @@ fn on_ios_a_held_delete_with_its_ranges() {
     see(&mut app, &doc("hi "));
     see(&mut app, "Sel 4-4");
     assert_eq!(sink(&app).as_deref(), Some("hi you"));
+}
+
+/// UIKit reports the caret a deletion leaves, at its start, before the
+/// deletion's text, and the engine can run a turn between them (as
+/// [`sink_delete`] does): that caret is the deletion's own, not a move to
+/// follow. Each Delete takes the character before the caret, "abcd|" to
+/// "abc|" to "ab|", and the sink is not set again (followed, the caret
+/// stepped back over the "d" first, and the Delete took the "c": "ab|d").
+#[test]
+fn on_ios_a_delete_takes_the_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["abcd"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 4]);
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some("abcd"));
+    sink_delete(&mut app, 3, 4, "abc");
+    see(&mut app, &doc("abc"));
+    see(&mut app, "Sel 4-4");
+    sink_delete(&mut app, 2, 3, "ab");
+    see(&mut app, &doc("ab"));
+    see(&mut app, "Sel 3-3");
+    assert_eq!(sink(&app).as_deref(), Some("abcd"));
+}
+
+/// The same in Chinese text: "你好呀|" to "你好|" (it was "你|呀").
+#[test]
+fn on_ios_a_delete_takes_the_chinese_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["你好呀"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 3]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("你好呀"));
+    sink_delete(&mut app, 2, 3, "你好");
+    see(&mut app, &doc("你好"));
+    see(&mut app, "Sel 3-3");
+}
+
+/// A held Delete, each deletion UIKit repeats reported as one Delete's is:
+/// it deletes back from the caret, one character after another, and the
+/// sink is left as the platform holds it (setting it would end the
+/// repeat). "bxcdefgh|" ends as "bx|" (a held Delete left "|xdfh").
+#[test]
+fn on_ios_a_held_delete_deletes_back_from_the_caret() {
+    let line = "bxcdefgh";
+    let mut app = start_on(paragraphs(&[line]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 8]);
+    see(&mut app, "Sel 9-9");
+    for end in (3..=8).rev() {
+        let rest = &line[..end as usize - 1];
+        sink_delete(&mut app, end - 1, end, rest);
+        see(&mut app, &doc(rest));
+        see(&mut app, &format!("Sel {end}-{end}"));
+    }
+    assert_eq!(sink(&app).as_deref(), Some(line));
 }
 
 /// An editor whose ref's `setDocJson` a press on `replace` runs with an

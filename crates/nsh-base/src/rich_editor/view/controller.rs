@@ -221,7 +221,9 @@ struct Sink {
     /// The range of its text (UTF-16) the platform said it is about to
     /// delete, read with the text it reports next (`sink_edited`): iOS
     /// says where each deletion is, which the text after it cannot (a
-    /// deletion in "hello" reads "helo" whichever "l" went).
+    /// deletion in "hello" reads "helo" whichever "l" went). The caret
+    /// it reports at the range's start before that text is the
+    /// deletion's own, not a move to follow (`sink_selection`).
     deletion: Option<(usize, usize)>,
 }
 
@@ -1163,12 +1165,28 @@ impl Rv {
     /// goes in where the caret is drawn. While an input method composes
     /// its caret is the composition's; a selection in the sink, a move past
     /// what the sink is known to hold (its text is reported after it) or
-    /// across text the document does not show the same way is left alone.
+    /// across text the document does not show the same way is left alone,
+    /// and so is the caret at the start of a deletion the platform
+    /// announced ([`Sink::deletion`]): the deletion's text, which may come
+    /// a turn later, puts it there.
     pub(crate) fn sink_selection(&self, selection: &nsh_core::element::Selection) {
         let forward = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
             if sink.composing || selection.start != selection.end {
+                return;
+            }
+            // The caret a deletion leaves, at the start of the range the
+            // platform announced (`sink_key`): UIKit reports it before the
+            // deletion's text, which the engine may take a turn later.
+            // Followed, the editor's caret would step back over the text
+            // about to go, and the deletion, made at the editor's caret
+            // (`sink_edited`), would take the text before it ("abcd|" to
+            // "ab|d").
+            if sink
+                .deletion
+                .is_some_and(|(start, _)| start == selection.end as usize)
+            {
                 return;
             }
             // Where the editor's caret already stands for (typing at it), or
