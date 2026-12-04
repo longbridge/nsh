@@ -197,6 +197,14 @@ public final class TouchRoutingRegression extends Instrumentation {
                 f.bottom = (290 + 80 * i) * dp;
                 dialog.addView(covers[i]);
             }
+            // Under targetSdk 35 the window is edge to edge: keep the dialog clear of the status bar and cutout so
+            // a tap near its top-left reaches it, not the system UI.
+            if (android.os.Build.VERSION.SDK_INT >= 30) root.setOnApplyWindowInsetsListener((v, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(
+                        android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+                return insets;
+            });
             setContentView(root);
         }
 
