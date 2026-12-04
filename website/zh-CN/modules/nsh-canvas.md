@@ -202,10 +202,10 @@ clearRect(x, y, w, h): void;
 ```ts
 fillText(text: string, x: CanvasNumber, y: CanvasNumber, maxWidth?: number): void;
 strokeText(text: string, x: CanvasNumber, y: CanvasNumber, maxWidth?: number): void;
-measureText(text: string): TextMetrics; // { width: number }
+measureText(text: string): TextMetrics; // { width: number, fontBoundingBoxAscent: number, fontBoundingBoxDescent: number }
 ```
 
-`measureText` 是同步的：它用平台的文本引擎和当前 `font` 测量。只返回 `width`。
+`measureText` 是同步的：它用平台的文本引擎和当前 `font` 测量。它返回 `width`，以及这一行字体在基线上方、下方的高度（单位为点）`fontBoundingBoxAscent`、`fontBoundingBoxDescent`。在浏览器中只返回 `width`。
 
 ```ts
 cx.font = "11px system-ui";
