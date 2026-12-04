@@ -789,7 +789,8 @@ dialog around it (`Modal`). It is the one mechanism popups are built on (`nsh/ba
   anchor and the overlays inside it: while an overlay listens, the shown overlays, its anchor and root view listen to
   touches, and the core reads each touch's path, `overlay_touches`); `onCancel` (Escape, the Android back button or
   VoiceOver's escape gesture on iOS (`RootView`'s `accessibilityPerformEscape`, as the back button), to the top
-  overlay listening only: the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
+  overlay listening only, and only while no dialog is shown above its root view, whose own close takes the key first
+  (`Core::cancel_host`): the core binds Escape in the root's table, `overlay::ESCAPE_BINDING`, and takes
   the back button before the views' and JS's listeners). Whether to close is the app's or `nsh/base`'s.
 - **Shown beyond the root view**: a platform that shows a root view's anchored overlays outside it gives the core
   the area they may take, in that root view's coordinates (`Core::set_overlay_area` for the surface's root view,
