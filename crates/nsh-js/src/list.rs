@@ -595,7 +595,7 @@ unsafe extern "C" fn items_run(
 
 /// The new index of each of `olds` (old row indices) under `diff`, `None`
 /// for a row removed or no row: [`ListDiff::new_index`] for them all in one
-/// pass over the runs, O(runs + olds × log olds) instead of O(runs × olds).
+/// pass over the runs, O(runs × log olds) instead of O(runs × olds).
 fn new_indices_of(diff: &ListDiff, olds: &[Option<u32>]) -> Vec<Option<u32>> {
     let mut out = vec![None; olds.len()];
     let mut sorted: Vec<(u32, usize)> = olds
