@@ -548,14 +548,25 @@ impl Drop for FakesTurn {
 impl Headless {
     /// Starts `config`'s app ([`start`]).
     pub fn start(config: EngineConfig) -> std::io::Result<Headless> {
-        Self::launched_with(config, || ApproxTextEngine, None)
+        Self::launched_with(config, || ApproxTextEngine, None, false)
     }
 
     /// Starts `config`'s app as the link `url` launches it: the app's
     /// first `UrlScheme.url()` reads it, and its first `open` listener
     /// gets it.
     pub fn start_with_link(config: EngineConfig, url: &str) -> std::io::Result<Headless> {
-        Self::launched_with(config, || ApproxTextEngine, Some(link_payload(url)))
+        Self::launched_with(config, || ApproxTextEngine, Some(link_payload(url)), false)
+    }
+
+    /// Starts `config`'s app as `open()` does when the test gave the
+    /// viewport's size (`width` and `height`): on a desktop, the app's
+    /// first window of kind `Normal` opens at that size, not at its
+    /// `defaultSize`. `link` as [`Headless::start_with_link`]'s.
+    pub(crate) fn start_sized(
+        config: EngineConfig,
+        link: Option<&str>,
+    ) -> std::io::Result<Headless> {
+        Self::launched_with(config, || ApproxTextEngine, link.map(link_payload), true)
     }
 
     /// Starts `config`'s app laying text out with the engine
@@ -569,13 +580,14 @@ impl Headless {
         M: TextEngine + 'static,
         F: FnOnce() -> M + Send + 'static,
     {
-        Self::launched_with(config, text_engine, None)
+        Self::launched_with(config, text_engine, None, false)
     }
 
     fn launched_with<M, F>(
         mut config: EngineConfig,
         text_engine: F,
         link: Option<EventPayload>,
+        window_at_viewport: bool,
     ) -> std::io::Result<Headless>
     where
         M: TextEngine + 'static,
@@ -618,6 +630,9 @@ impl Headless {
             .then(|| {
                 let mut windows = windows::Windows::new(config.viewport);
                 windows.start_hidden();
+                if window_at_viewport {
+                    windows.open_first_at_viewport();
+                }
                 windows
             });
         if let Some(windows) = &windows
@@ -6133,6 +6148,61 @@ mod tests {
             .unwrap();
             app.wait_for("narrow 390 light").unwrap();
         }
+    }
+
+    /// A desktop app whose main window says its own size, as apps do
+    /// (`<Window id="main" defaultSize>`).
+    #[component]
+    fn SizedWindow() -> impl IntoElement {
+        nsh_core::element::desktop::window()
+            .id("main")
+            .default_size(Size::new(px(1280.0), px(820.0)))
+            .content(|| view().flex_1().test_id("root"))
+    }
+
+    /// Waits for view `selector` to be laid out at `want`, and fails with
+    /// the size it has.
+    fn laid_out_at(app: &mut Headless, selector: &str, want: Size<Points>) {
+        let size =
+            |s: &crate::screen::Screen| s.layout(selector).ok().flatten().map(|l| l.bounds.size);
+        let waited = app.wait_until(selector, Duration::from_secs(2), |s| size(s) == Some(want));
+        assert!(
+            waited.is_ok(),
+            "{selector} is {:?}, not {want:?}",
+            size(app.screen())
+        );
+    }
+
+    #[test]
+    fn a_desktop_window_opens_at_the_size_the_test_gave() {
+        let start = |sized: bool| {
+            let mut config = EngineConfig::new(Root::of::<SizedWindow>());
+            config.environment.os = Os::MacOs;
+            config.viewport = Size::new(px(1440.0), px(1200.0));
+            let mut app = if sized {
+                Headless::start_sized(config, None).unwrap()
+            } else {
+                Headless::start(config).unwrap()
+            };
+            app.first_render().unwrap();
+            app
+        };
+        // No size given: the window's own default size.
+        let mut app = start(false);
+        laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+
+        // A size given: the window is that size, as laid out and as the
+        // platform reports it.
+        let mut app = start(true);
+        let viewport = Size::new(px(1440.0), px(1200.0));
+        laid_out_at(&mut app, "id:root", viewport);
+        let state = app.window_state("main").unwrap().unwrap();
+        assert_eq!(state.content_bounds.size, viewport);
+
+        // `setViewport` resizes it as before.
+        let short = Size::new(px(1440.0), px(700.0));
+        app.set_viewport(short).unwrap();
+        laid_out_at(&mut app, "id:root", short);
     }
 
     /// `root` on Linux, the platform whose views get the keyboard focus

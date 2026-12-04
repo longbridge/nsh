@@ -622,6 +622,20 @@ fn headless_desktops_play_the_platform_s_windows() {
 }
 
 #[test]
+fn a_desktop_window_opens_at_the_size_the_test_gives() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/window-viewport");
+    let results = run_file(&run, &dir.join("App.test.tsx"), &mut |_| {}).unwrap();
+    let failed: Vec<_> = results.iter().filter(|r| r.failure.is_some()).collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert_eq!(results.len(), 3);
+}
+
+#[test]
 fn a_desktop_app_root_renders_in_the_implicit_first_window() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/app-root");
     let results = run_file(&test_run(None), &dir.join("App.test.tsx"), &mut |_| {}).unwrap();

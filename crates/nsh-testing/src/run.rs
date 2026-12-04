@@ -826,10 +826,16 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
-        // The link that launched it, there before the app's code runs.
-        let started = match &launch.url_scheme {
-            Some(url) => Headless::start_with_link(config, url),
-            None => Headless::start(config),
+        // The link that launched it, there before the app's code runs. A
+        // size the test gave (both sides) is the size of a desktop app's
+        // window.
+        let started = if launch.width.is_some() && launch.height.is_some() {
+            Headless::start_sized(config, launch.url_scheme.as_deref())
+        } else {
+            match &launch.url_scheme {
+                Some(url) => Headless::start_with_link(config, url),
+                None => Headless::start(config),
+            }
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
