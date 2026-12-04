@@ -462,6 +462,7 @@ one: a selector matching several fails the step, and the error says how to narro
 | `await app.fake(name, method, args?)` | Calls the fake a native module gives headless runs in place of a device, by its name, with `args` (an array), and resolves with its JSON answer once the app is quiet. The module documents its fake's methods: `nsh-extra`'s speech recognizer is `"nsh-extra/speech"` ([`Speech`](./nshm.md#speech): `app.fake("nsh-extra/speech", "hear", ["hello"])` speaks for the user), its share sheet `"nsh-extra/share"` ([`Share`](./nshm.md#share): `app.fake("nsh-extra/share", "answer", [{ action: "shared" }])` answers for the user). Headless runs. |
 | `app.audio()` | What the app asked of the speaker (`Sound`, `AudioPlayer`), in order: `command` (`"load"`, `"play"`, `"stop"`, `"unload"`, `"open"`, `"preload"`, `"resume"`, `"pause"`, `"seek"`, `"set"`, `"close"`), `src`, and `volume`, `rate`, `position` where they apply. Headless runs. |
 | `app.endAudio()` | The players playing reach their end (`end`; those that loop start again). Headless runs. |
+| `app.workCounts()` | The work the app did since it opened: `ops` (operations the app's code sent), `commits` and their `mountItems`, `layouts` (views laid out anew) and `textMeasures` (texts measured anew). Each only grows, and the app and the steps alone decide them; see [Holding the work to numbers](#holding-the-work-to-numbers). Headless runs only. |
 | `app.clipboard()` | The text on the clipboard now, `null` when it holds none. |
 | `app.clipboardItem()` | The item on the clipboard now, `{ text, html? }` (`Clipboard.write`; text alone has no `html`), `null` when it holds none. Headless tests only. |
 | `app.requests()` | The requests the app made, in order: `method`, `url`, `headers`, `body`. |
@@ -885,6 +886,24 @@ event mask; unchanged frames are not sent. A frame of scrolling that reveals no 
 
 Single-run timings depend a lot on the CPU's clock state (a machine that just woke from idle is slow). Compare runs on
 the same machine, look at the minimum of several runs, and trust the op and item counts more than the microseconds.
+
+### Holding the work to numbers
+
+`app.workCounts()` reads the counts `--trace` is about while a test runs, so a test keeps a step's work where it is.
+They are the same on every machine and every run, where a timing is not. A step's work is the difference of two
+readings:
+
+```tsx
+const before = app.workCounts();
+await app.press("id:recolor");
+const after = app.workCounts();
+// A new color lays nothing out and measures no text.
+expect(after.layouts - before.layouts).toBe(0);
+expect(after.textMeasures - before.textMeasures).toBe(0);
+expect(after.mountItems - before.mountItems).toBe(1);
+```
+
+In Rust, `Headless::work_counts` returns the same counts (`nsh_core::WorkCounts`).
 
 ### Scrolling
 

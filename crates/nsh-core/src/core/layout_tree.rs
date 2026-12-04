@@ -179,10 +179,9 @@ pub(crate) struct LayoutTree<C> {
     /// The style of an unstyled view (`crate::style::unstyled_layout()`),
     /// shared directly on node creation and by text-only nodes.
     default_style: Rc<Style>,
-    /// How many layouts were computed rather than taken from a cache: what
-    /// tests count.
-    #[cfg(test)]
-    pub(super) computed: usize,
+    /// How many layouts were computed rather than taken from a cache
+    /// ([`crate::WorkCounts::layouts`]).
+    pub(super) computed: u64,
 }
 
 /// How many recent styles [`LayoutTree::share`] looks among.
@@ -201,7 +200,6 @@ impl<C> LayoutTree<C> {
             plain: Style::DEFAULT,
             shared: Vec::with_capacity(SHARED),
             default_style: Rc::new(crate::style::unstyled_layout()),
-            #[cfg(test)]
             computed: 0,
         }
     }
@@ -1094,10 +1092,7 @@ where
             }
         }
         let output = compute_cached_layout(self, node, keyed, |view, node, _| {
-            #[cfg(test)]
-            {
-                view.tree.computed += 1;
-            }
+            view.tree.computed += 1;
             if let Some(grid) = view.tree.grid {
                 return if view.tree.displays_none(node) {
                     compute_hidden_layout(view, node)

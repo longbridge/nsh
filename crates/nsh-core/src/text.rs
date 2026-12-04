@@ -2209,6 +2209,9 @@ pub(crate) struct MeasureCache {
     /// text far from the screen was estimated in, measured on one
     /// character ([`MeasureCache::line`]): a few styles make most texts.
     lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// How many times the text engine measured a text, which no clearing
+    /// resets ([`crate::WorkCounts::text_measures`]).
+    pub(crate) measures: u64,
 }
 
 impl Default for MeasureCache {
@@ -2220,6 +2223,7 @@ impl Default for MeasureCache {
             cell: None,
             resizing: None,
             lines: Vec::new(),
+            measures: 0,
         }
     }
 }
