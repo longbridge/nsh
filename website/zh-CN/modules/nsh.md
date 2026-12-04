@@ -1601,7 +1601,7 @@ import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard、clipboard_text、clipboard_image……
+use nsh_core::prelude::*; // set_clipboard_text、clipboard_text、clipboard_image……
 use nsh_core::element::ClipboardImage;
 ```
 
