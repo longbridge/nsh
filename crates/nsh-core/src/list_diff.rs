@@ -317,6 +317,9 @@ fn match_keys<T, K: Copy + Eq + Hash>(
     new: &[T],
     key: impl Fn(&T) -> Option<K>,
 ) -> Vec<u32> {
+    if old.len().max(new.len()) >= BUCKETED_FROM {
+        return match_keys_bucketed(old, new, key);
+    }
     // The first unmatched old row of each key, and the next of the same
     // key after each row.
     let mut head: FxHashMap<K, u32> = FxHashMap::default();
@@ -339,6 +342,85 @@ fn match_keys<T, K: Copy + Eq + Hash>(
             i
         })
         .collect()
+}
+
+/// From how many rows [`match_keys`] splits the keys into buckets first.
+const BUCKETED_FROM: usize = 1 << 15;
+
+/// [`match_keys`] for many rows: one hash table over all the old keys
+/// misses the cache on nearly every row. The rows are first split by
+/// their key's hash into buckets of some 64 rows (all the rows of a
+/// key, in order, land in one bucket), each matched with a table that
+/// stays in cache. About a quarter faster for a million rows.
+fn match_keys_bucketed<T, K: Copy + Eq + Hash>(
+    old: &[T],
+    new: &[T],
+    key: impl Fn(&T) -> Option<K>,
+) -> Vec<u32> {
+    use std::hash::BuildHasher;
+    let hasher = rustc_hash::FxBuildHasher;
+    let bits = (old.len().max(new.len()) / 64)
+        .next_power_of_two()
+        .trailing_zeros()
+        .clamp(1, 16);
+    let bucket = |k: &K| (hasher.hash_one(k) >> (64 - bits)) as usize;
+    let buckets = 1usize << bits;
+    // The keyed rows of `rows` grouped by bucket, in order within each:
+    // `(key, index)`, and where each bucket starts.
+    let split = |rows: &[T]| {
+        let mut starts = vec![0u32; buckets + 1];
+        for row in rows {
+            if let Some(k) = key(row) {
+                starts[bucket(&k) + 1] += 1;
+            }
+        }
+        for b in 0..buckets {
+            starts[b + 1] += starts[b];
+        }
+        let total = starts[buckets] as usize;
+        let mut at = starts.clone();
+        let mut grouped = match rows.iter().find_map(&key) {
+            Some(k) => vec![(k, 0u32); total],
+            None => Vec::new(),
+        };
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(k) = key(row) {
+                let b = bucket(&k);
+                grouped[at[b] as usize] = (k, i as u32);
+                at[b] += 1;
+            }
+        }
+        (grouped, starts)
+    };
+    let (old_rows, old_starts) = split(old);
+    let (new_rows, new_starts) = split(new);
+    let mut out = vec![NONE; new.len()];
+    let mut head: FxHashMap<K, u32> = FxHashMap::default();
+    let mut next: Vec<u32> = Vec::new();
+    for b in 0..buckets {
+        let olds = &old_rows[old_starts[b] as usize..old_starts[b + 1] as usize];
+        let news = &new_rows[new_starts[b] as usize..new_starts[b + 1] as usize];
+        if olds.is_empty() || news.is_empty() {
+            continue;
+        }
+        // As in `match_keys`, with positions in the bucket.
+        head.clear();
+        next.clear();
+        next.resize(olds.len(), NONE);
+        for (p, &(k, _)) in olds.iter().enumerate().rev() {
+            next[p] = head.insert(k, p as u32).unwrap_or(NONE);
+        }
+        for &(k, j) in news {
+            if let Some(first) = head.get_mut(&k)
+                && *first != NONE
+            {
+                let p = *first as usize;
+                *first = next[p];
+                out[j as usize] = olds[p].1;
+            }
+        }
+    }
+    out
 }
 
 /// Which of `sources` (old indices, [`NONE`] skipped) form a longest
@@ -382,6 +464,56 @@ mod tests {
 
     fn diff(old: &[u32], new: &[u32]) -> Option<ListDiff> {
         ListDiff::new(old, new)
+    }
+
+    #[test]
+    fn bucketed_matching_matches_the_plain_one() {
+        // Repeated keys, rows without keys, and keys in one list only.
+        let mut x = 12345u64;
+        let mut rand = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let n = super::BUCKETED_FROM + 1000;
+        let old: Vec<Option<u64>> = (0..n)
+            .map(|_| (rand() % 10 != 0).then(|| rand() % (n as u64)))
+            .collect();
+        let new: Vec<Option<u64>> = (0..n - 7)
+            .map(|_| (rand() % 10 != 0).then(|| rand() % (n as u64)))
+            .collect();
+        assert_eq!(
+            super::match_keys_bucketed(&old, &new, |k| *k),
+            reference_match(&old, &new)
+        );
+    }
+
+    /// Pairs each new key with the first unpaired old row of that key.
+    fn reference_match(old: &[Option<u64>], new: &[Option<u64>]) -> Vec<u32> {
+        let mut by_key: std::collections::HashMap<u64, Vec<usize>> = Default::default();
+        for (i, k) in old.iter().enumerate() {
+            if let Some(k) = k {
+                by_key.entry(*k).or_default().push(i);
+            }
+        }
+        let mut taken: std::collections::HashMap<u64, usize> = Default::default();
+        new.iter()
+            .map(|k| {
+                let Some(k) = k else { return super::NONE };
+                let Some(list) = by_key.get(k) else {
+                    return super::NONE;
+                };
+                let n = taken.entry(*k).or_default();
+                match list.get(*n) {
+                    Some(&i) => {
+                        *n += 1;
+                        i as u32
+                    }
+                    None => super::NONE,
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -525,5 +657,28 @@ mod tests {
         let d = diff(&old, &new).unwrap();
         assert_eq!(apply(&old, &new, &d), new);
         assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    #[ignore = "timing, run with --release --ignored --nocapture"]
+    fn time_a_million_row_sort() {
+        let mut x = 99u64;
+        let old: Vec<u64> = (0..1_000_000u64)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x
+            })
+            .collect();
+        let mut new = old.clone();
+        new.sort_unstable_by_key(|k| k.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let s = super::match_keys(&old, &new, |k| Some(*k));
+            let m = t.elapsed();
+            let _ = super::longest_increasing(&s);
+            eprintln!("match {m:?} total {:?}", t.elapsed());
+        }
     }
 }
