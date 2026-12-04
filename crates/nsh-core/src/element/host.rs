@@ -619,19 +619,22 @@ impl ShaderView {
             }
         };
         self.0.bind_attr(value, move |attrs, value| {
-            let mut uniforms = attrs
-                .props
-                .iter()
-                .find_map(|p| match p {
-                    Prop::Uniforms(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let Some(uniforms) = attrs.props.iter_mut().find_map(|p| match p {
+                Prop::Uniforms(u) => Some(u),
+                _ => None,
+            }) else {
+                attrs
+                    .props
+                    .push(Prop::Uniforms(crate::shader::ShaderUniforms(vec![(
+                        name.clone(),
+                        value,
+                    )])));
+                return;
+            };
             match uniforms.0.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = value,
                 None => uniforms.0.push((name.clone(), value)),
             }
-            set_in(&mut attrs.props, Prop::Uniforms(uniforms));
         });
         self
     }
@@ -3128,6 +3131,20 @@ mod tests {
         assert_eq!(released(&executor), 0, "the view keeps the animated node");
         drop(node);
         assert_eq!(released(&executor), 1, "and lets it go with the view");
+    }
+
+    #[test]
+    fn setting_another_uniform_keeps_a_list_in_place() {
+        let list = vec![UniformValue::Number(2.0); 4];
+        let at = list.as_ptr();
+        let node = shader().uniform("tint", list).uniform("speed", 1.0_f32).0;
+        let [Prop::Uniforms(values)] = node.attrs.props.as_slice() else {
+            panic!("the uniform prop")
+        };
+        let UniformValue::List(list) = &values.0[0].1 else {
+            panic!("the tint vector")
+        };
+        assert_eq!(list.as_ptr(), at);
     }
 
     #[test]

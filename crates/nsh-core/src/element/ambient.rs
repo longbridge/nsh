@@ -1697,9 +1697,7 @@ impl Future for Delay {
 /// `requestAnimationFrame` waits for). Awaited in a loop, it runs once per
 /// frame.
 pub fn next_frame() -> Answer<Instant> {
-    let (answer, action) = super::services::frame();
-    act(action);
-    answer
+    executor().next_frame()
 }
 
 /// Runs `f` once the app has handled every event emitted so far
