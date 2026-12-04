@@ -1350,6 +1350,10 @@ How users get it (`website/docs/installation.md`):
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
+  Release and component downloads share their timeouts with the TypeScript compiler download
+  (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
+  and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
+  budget for each manual redirect in the release client.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
