@@ -3234,6 +3234,79 @@ fn horizontal_scroll_content_below_the_viewport_is_the_content() {
     assert_eq!(content, Some(size_pt(50.0, 100.0)));
 }
 
+/// A zoomable scroll view with `centerContent` reports its content's own
+/// extent on both axes: an image narrower than the viewport is what it
+/// centers, where a viewport-wide extent left it at the leading edge on
+/// every platform. Without either prop the cross axis spans the viewport.
+#[test]
+fn zoomable_centered_scroll_content_is_its_own_extent_on_both_axes() {
+    let mut c = core();
+    let zoom = |id, prop| Op::SetProp {
+        id,
+        prop: Prop::Scroll(prop),
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(
+                2,
+                &[
+                    ("width", StyleValue::Number(300.0)),
+                    ("height", StyleValue::Number(240.0)),
+                ],
+            ),
+            zoom(2, ScrollProp::MinZoom(1.0)),
+            zoom(2, ScrollProp::MaxZoom(8.0)),
+            zoom(2, ScrollProp::CenterContent(true)),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(
+                3,
+                &[
+                    ("width", StyleValue::Number(100.0)),
+                    ("height", StyleValue::Number(80.0)),
+                ],
+            ),
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+        ],
+    );
+    let content = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::ScrollContent { id: 2, size } => Some(*size),
+            _ => None,
+        })
+    };
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // No longer centering, it spans the viewport's width again; centering
+    // again, it is its own width, with nothing else changed.
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(false))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+    apply(&mut c, vec![zoom(2, ScrollProp::CenterContent(true))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(100.0, 80.0)));
+    // A view that does not zoom centers nothing.
+    apply(&mut c, vec![zoom(2, ScrollProp::MaxZoom(1.0))]);
+    let batch = c.commit().unwrap();
+    assert_eq!(content(&batch), Some(size_pt(300.0, 80.0)));
+}
+
 /// A scroll view 236 points long on its axis with 8 points of padding
 /// around one child `child` long, and `extra` ops after.
 fn padded_scroll(horizontal: bool, child: f32, extra: Vec<Op>) -> Core<FakeEngine> {
@@ -63305,4 +63378,120 @@ fn a_box_shorter_than_its_lines_keeps_the_lines_that_fit() {
         laid("self-start w-40 h-10 text-base whitespace-nowrap").0,
         0
     );
+}
+
+/// A view taking its parent's corners (`Prop::ParentCorners`) has the
+/// parent's radii less its border and padding, whether a class or the
+/// inline style sets them, and takes new ones when the parent's change;
+/// one inside it taking its corners too passes them on (#4258).
+#[test]
+fn parent_corners_follow_the_parent_inside_its_border_and_padding() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "rounded-3xl border");
+    let child = |c: &mut Core<FakeEngine>, id: NodeId, parent: NodeId| {
+        apply(
+            c,
+            vec![
+                Op::Create { id, tag: Tag::View },
+                Op::SetProp {
+                    id,
+                    prop: Prop::ParentCorners(true),
+                },
+                Op::Insert {
+                    parent,
+                    child: id,
+                    before: None,
+                },
+            ],
+        );
+    };
+    child(&mut c, 3, 2);
+    child(&mut c, 4, 3);
+    let radii = |s: &ViewStyle| {
+        let r = s.corner_radius;
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left].map(|r| r.unwrap().0)
+    };
+    let batch = c.commit().unwrap();
+    // `rounded-3xl` is 24 points, `border` 1.
+    assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [23.0; 4]);
+    assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [23.0; 4]);
+    // Padding moves the inner edge in further.
+    c.apply(class_op(2, "rounded-3xl border p-2")).unwrap();
+    let batch = c.commit().unwrap();
+    assert_eq!(radii(&view_style_of(&batch, 3).unwrap()), [15.0; 4]);
+    assert_eq!(radii(&view_style_of(&batch, 4).unwrap()), [15.0; 4]);
+    // The inline style's corners, one of them its own.
+    apply(
+        &mut c,
+        vec![
+            class_op(2, ""),
+            style_op(
+                2,
+                &[
+                    ("borderRadius", StyleValue::Number(10.0)),
+                    ("borderTopLeftRadius", StyleValue::Number(30.0)),
+                ],
+            ),
+        ],
+    );
+    let batch = c.commit().unwrap();
+    assert_eq!(
+        radii(&view_style_of(&batch, 4).unwrap()),
+        [30.0, 10.0, 10.0, 10.0]
+    );
+}
+
+/// A holder that nothing styles and holds one node is laid out through,
+/// that node an item of the holder's parent, unless it is a box of its own
+/// (`Prop::OwnBox`, a component's root holding a view of its own that
+/// fills it): then a `flex: 1` view in it fills the holder, not the
+/// holder's parent (#4258).
+#[test]
+fn an_own_box_holder_keeps_its_flex_item_inside_it() {
+    let laid = |own: bool| {
+        let mut c = core();
+        let mut ops = vec![
+            Op::Create {
+                id: 7,
+                tag: Tag::View,
+            },
+            style_op(7, &[("height", StyleValue::Number(300.0))]),
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::ComponentSlot("default".into()),
+            },
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            style_op(4, &[("height", StyleValue::Number(20.0))]),
+        ];
+        if own {
+            ops.push(Op::SetProp {
+                id: 2,
+                prop: Prop::OwnBox(true),
+            });
+        }
+        for (parent, child) in [(3, 4), (2, 3), (7, 2), (ROOT_ID, 7)] {
+            ops.push(Op::Insert {
+                parent,
+                child,
+                before: None,
+            });
+        }
+        apply(&mut c, ops);
+        let batch = c.commit().unwrap();
+        frame_of(&batch, 2).map(|f| f.size.height.0)
+    };
+    assert_eq!(laid(false), Some(300.0));
+    assert_eq!(laid(true), Some(20.0));
 }

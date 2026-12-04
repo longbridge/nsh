@@ -413,12 +413,19 @@ impl Model {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            engine.advance_clock(by, move || {
+            let advance = engine.advance_clock_withdrawable(by, move || {
                 let _ = tx.send(());
             });
             rx.recv_timeout(CLOCK_TIMEOUT).map_err(|_| {
+                // Withdrawn, a move the engine has not taken up yet cannot
+                // move the clock later, under the next change.
+                let late = if advance.withdraw() {
+                    ""
+                } else {
+                    " (it may still get there later)"
+                };
                 format!(
-                    "the app's clock did not get there in {} s",
+                    "the app's clock did not get there in {} s{late}",
                     CLOCK_TIMEOUT.as_secs()
                 )
             })

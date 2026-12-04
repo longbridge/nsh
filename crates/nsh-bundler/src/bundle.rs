@@ -2778,6 +2778,19 @@ mod tests {
     }
 
     #[test]
+    fn named_imports_with_swapped_letters_suggest_the_export() {
+        let dir = single(
+            "missing-swapped",
+            "import { mount, Txet } from \"nsh\";\n\
+             mount(() => <Txet>hi</Txet>);\n",
+        );
+        let error = bundling(&dir).unwrap_err().plain;
+        assert!(error.contains("`nsh` has no export `Txet`"), "{error}");
+        assert!(error.contains("did you mean `Text`?"), "{error}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn named_imports_of_what_a_module_exports_and_types_bundle() {
         let dir = single(
             "present",
