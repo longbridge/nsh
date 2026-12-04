@@ -8080,12 +8080,15 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[child as usize].inherited_color != color {
             self.inherit_color_from(child, color);
         }
-        if from != parent {
+        if from != parent && self.in_tree(parent) {
             // Its texts and drawings were built with what the views where it
             // was passed on, or with nothing out of the tree (a component's
             // children waiting for its view, a slot's content for its target,
             // a node removed and put back): made again with what the views
-            // here pass on, as CSS styles an inserted node again.
+            // here pass on when it joins the tree or moves under another
+            // parent in it, as CSS styles a node once it is connected. Out of
+            // the tree nothing is marked, so a subtree built from the inside
+            // out is walked once, where it joins.
             self.mark_texts(vec![child]);
             self.mark_view_painted(child);
         }

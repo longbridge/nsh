@@ -253,10 +253,11 @@
   style key) and `select-*` classes, as CSS's `white-space` and `user-select: auto` (`Core::inherited_text_props`:
   the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). As in CSS,
   a `nowrap` text that clips and sets an ellipsis is clamped to one line like `truncate` (`Core::rebuild_text`).
-  What they inherit follows a node that moves, as CSS's cascade does: an insert under another parent builds the texts
-  and inputs inside again and draws its canvases and `currentColor` SVG images again (`Core::insert`), so texts built
-  elsewhere or out of the tree (a Rust component's children waiting for its view, a `Collapsible`'s content kept while
-  it is closed) take the styles of the view they join.
+  What they inherit follows a node that moves, as CSS's cascade does: a node joining the tree, or moving under another
+  parent in it, has the texts and inputs inside built again and its canvases and `currentColor` SVG images drawn again
+  (`Core::insert`), so texts built elsewhere or out of the tree (a Rust component's children waiting for its view, a
+  `Collapsible`'s content kept while it is closed) take the styles of the view they join. Inserts out of the tree mark
+  nothing: a subtree built from the inside out is walked once, where it joins.
   Inset padding / margin (set by Rust
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
