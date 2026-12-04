@@ -105,6 +105,7 @@ final class Native {
     static final int TEXT_DROP = 93;
     static final int OPEN_APP_SETTINGS = 94;
     static final int BACK_PROGRESS = 95;
+    static final int FLOATING_CURSOR = 96;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

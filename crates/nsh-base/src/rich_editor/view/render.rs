@@ -2347,6 +2347,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     );
     let menu = rv.clone();
     let moved = rv.clone();
+    let trackpad = rv.clone();
     let text = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
@@ -2415,6 +2416,11 @@ fn sink(rv: Rv) -> impl IntoElement {
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
             menu.edit_action(p)
+        })
+        // The keyboard's trackpad moves the editor's caret, not the sink's
+        // (iOS).
+        .on(EventKind::FloatingCursor, move |p: &EventPayload| {
+            trackpad.floating_cursor(p)
         })
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))

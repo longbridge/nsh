@@ -731,6 +731,15 @@ misses the deadline is not waited for again until it catches up (`docs/dev/macos
   the system's Cut, Copy, Paste and Select all. Chosen actions come back as `EventKind::EditAction` (`action`: `cut`,
   `copy`, `selectAll`); Paste is the input's own paste (`onPaste`). Other platforms ignore it. Headless, `app.menu()` lists
   it with the platform's labels and `chooseMenuItem` chooses from it (Paste pastes the test's clipboard).
+- **Keyboard trackpad** (internal, for components that draw their own caret: `RichEditor`'s sink): an input that
+  listens to `EventKind::FloatingCursor` (`onFloatingCursor`) gets the keyboard's trackpad instead of moving its own
+  caret with it. iOS 17 and later (`input.rs`; earlier systems keep UIKit's, `reports_trackpad`): `Field` and `Area`
+  override `beginFloatingCursorAtPoint:` / `updateFloatingCursorAtPoint:` / `endFloatingCursor` and report them
+  (`phase`: `start`, `move`, `end`; `position`: the trackpad's point in the input, none at the end) instead of
+  calling UIKit's, and while the gesture runs and the input has the focus `closestPositionToPoint:` answers its
+  caret, so the keyboard's own selecting at each point moves nothing. Only the moves between points mean anything:
+  the first says nothing of where the caret is. The listening is set with the events (`set_view_events`) and kept
+  across a field and text view swap (`Input::configure`). Other platforms send nothing.
 
 Text, styles, scrolling and lists, animation, canvases and images have their own pages.
 

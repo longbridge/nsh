@@ -20,6 +20,7 @@ mod structure;
 mod tables;
 mod tiptap;
 mod touch;
+mod trackpad;
 mod typing;
 mod typing_cost;
 mod view_features;

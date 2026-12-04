@@ -276,6 +276,16 @@ impl Sink {
     }
 }
 
+/// The keyboard's trackpad moving the caret ([`Rv::floating_cursor`]).
+#[derive(Debug, Clone, Copy)]
+struct Floating {
+    /// The middle of the caret as the trackpad started, in the content box.
+    from: Point<Points>,
+    /// The trackpad's point that stands for `from`: where it started,
+    /// moved on by as far as it went past the content's edges.
+    origin: Point<Points>,
+}
+
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
 /// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
 /// up to words) only over text it sees before the input's caret; in an
@@ -390,6 +400,8 @@ pub(crate) struct Rv {
     pub(crate) drop_at: Signal<Option<usize>>,
     /// The x Up and Down keep to.
     goal_x: Rc<Cell<Option<Points>>>,
+    /// The keyboard's trackpad is moving the caret.
+    floating: Rc<Cell<Option<Floating>>>,
     /// The node a node selection holds, as last told to its view.
     selected: Rc<RefCell<Option<(usize, Node)>>>,
     pub(crate) input: ElementRef,
@@ -470,6 +482,7 @@ impl Rv {
             placing: Rc::default(),
             drop_at: signal(None),
             goal_x: Rc::default(),
+            floating: Rc::default(),
             selected: Rc::default(),
             input: element_ref(),
             scroll: element_ref(),
@@ -1455,6 +1468,12 @@ impl Rv {
     /// edit is being applied; on iOS, sets it to the text before the caret
     /// ([`Self::sink_context`]).
     fn empty_sink(&self) {
+        // The sink keeps the text the keyboard's trackpad started on until
+        // it lets go (`floating_cursor`): UIKit's gesture selects in that
+        // text as it goes, and the caret passes many places on the way.
+        if self.floating.get().is_some() {
+            return;
+        }
         let context = self.sink_context();
         let mut sink = self.sink.borrow_mut();
         if sink.composing || sink.editing || sink.text == context {
@@ -3211,6 +3230,9 @@ impl Rv {
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();
+            // UIKit reports the trackpad's end to the input that has the
+            // focus then, not to the sink.
+            self.end_floating_cursor();
         }
         self.restart_blink();
     }
@@ -3220,7 +3242,8 @@ impl Rv {
             task.cancel();
         }
         self.blink.set(true);
-        if !self.focused.get_untracked() {
+        // Steady while the keyboard's trackpad moves it, as UIKit's.
+        if !self.focused.get_untracked() || self.floating.get().is_some() {
             return;
         }
         let blink = self.blink;
@@ -3228,6 +3251,100 @@ impl Rv {
             blink.update(|b| *b = !*b);
         });
         *self.blink_task.borrow_mut() = Some(task);
+    }
+
+    /// The keyboard's trackpad (iOS: the space bar held, two fingers on an
+    /// iPad's keyboard) started, moved or ended on the sink
+    /// (`onFloatingCursor`: `phase`, and `position`, its point in the
+    /// sink): the caret moves as the finger does, to the text nearest the
+    /// point it comes to anywhere in the document, as in a text view, not
+    /// only through the text the sink holds. It is drawn steady meanwhile,
+    /// and the sink holds the text before it once the trackpad lets go.
+    pub(crate) fn floating_cursor(&self, payload: &EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let Some(PayloadValue::Str(phase)) = field("phase") else {
+            return;
+        };
+        let position = match field("position") {
+            Some(PayloadValue::Point(at)) => Some(*at),
+            _ => None,
+        };
+        match (phase.as_str(), position) {
+            ("start", Some(at)) => self.start_floating_cursor(at),
+            ("move", Some(at)) => self.move_floating_cursor(at),
+            ("end", _) => self.end_floating_cursor(),
+            _ => {}
+        }
+    }
+
+    /// The trackpad started at `at` (in the sink), from the caret.
+    fn start_floating_cursor(&self, at: Point<Points>) {
+        // An input method's caret is its composition's.
+        if self.sink.borrow().composing {
+            return;
+        }
+        let Some(caret) = self.caret_rect().or_else(|| self.selection_box()) else {
+            return;
+        };
+        self.floating.set(Some(Floating {
+            from: caret.center(),
+            origin: at,
+        }));
+        self.goal_x.set(None);
+        self.close_edit_menu();
+        self.restart_blink();
+    }
+
+    /// The trackpad moved to `at`: the caret goes to the text nearest the
+    /// place it started from moved by as much, scrolled into view.
+    fn move_floating_cursor(&self, at: Point<Points>) {
+        let Some(mut floating) = self.floating.get() else {
+            return;
+        };
+        // Within the content box. A move past its edge moves the origin
+        // on, so the caret comes back as soon as the finger turns, as
+        // UIKit's floating cursor does at a text view's edges.
+        let wanted = floating.from + (at - floating.origin);
+        let end = Point::new(
+            self.viewport.get_untracked().width.max(px(0.0)),
+            self.content_height.get_untracked().max(px(0.0)),
+        );
+        let to = wanted.clamp(&Point::default(), &end);
+        floating.origin += wanted - to;
+        self.floating.set(Some(floating));
+        let Some(Hit::Text(pos, side)) = self.hit(to) else {
+            return;
+        };
+        let state = self.session.state();
+        let s = state.selection();
+        if s.empty() && s.head() == pos && s.affinity() == side {
+            return;
+        }
+        let Ok(head) = state.doc().resolve(pos) else {
+            return;
+        };
+        self.set_selection(
+            TextSelection::with_affinity(head.clone(), head, side).into(),
+            true,
+        );
+    }
+
+    /// The trackpad let go, or the editor lost the focus: the caret blinks
+    /// again, and the sink holds the text before it.
+    fn end_floating_cursor(&self) {
+        if self.floating.take().is_none() {
+            return;
+        }
+        self.restart_blink();
+        self.empty_sink();
     }
 
     /// The caret's box in the content box (the selection's head).

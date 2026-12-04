@@ -69,6 +69,12 @@ pub(crate) struct InputIvars {
     paste_inserts: Cell<bool>,
     /// The largest pasted file read (`pasteMaxSize`; `None`: all).
     paste_max_size: Cell<Option<u64>>,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: Cell<bool>,
+    /// The keyboard's trackpad is being reported ([`floating_cursor`]):
+    /// until its end, which UIKit reports to the input that has the focus
+    /// then, so stale once this one lost it.
+    floating: Cell<bool>,
     /// A bar of the app's follows the text area (its built-in bar, or one
     /// that watches it; `InputConfig::report_scroll`): its scrolling is
     /// reported.
@@ -115,6 +121,8 @@ impl Default for InputIvars {
             paste_listens: Cell::new(false),
             paste_inserts: Cell::new(true),
             paste_max_size: Cell::new(None),
+            floating_listens: Cell::new(false),
+            floating: Cell::new(false),
             scroll_reports: Cell::new(false),
             scroll_reported: Cell::new(None),
             target: RefCell::default(),
@@ -185,6 +193,49 @@ define_class!(
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -423,6 +474,49 @@ define_class!(
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), firstRectForRange: range] }
+        }
+
+        /// The keyboard's trackpad (the space bar held, two fingers on an
+        /// iPad's keyboard) is the app's while it listens
+        /// ([`floating_cursor`]): UIKit's floating cursor moves through the
+        /// input's own text, and a sink holds only some of the text before
+        /// the caret, laid out a point wide.
+        #[unsafe(method(beginFloatingCursorAtPoint:))]
+        fn begin_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "start", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), beginFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(updateFloatingCursorAtPoint:))]
+        fn update_floating_cursor(&self, point: CGPoint) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "move", Some(point)) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), updateFloatingCursorAtPoint: point] };
+            }
+        }
+
+        #[unsafe(method(endFloatingCursor))]
+        fn end_floating_cursor(&self) {
+            if !floating_cursor(self.as_ref(), self.ivars(), "end", None) {
+                // SAFETY: calling the superclass implementation.
+                let _: () = unsafe { msg_send![super(self), endFloatingCursor] };
+            }
+        }
+
+        /// While the app has the trackpad, every point is at the caret: the
+        /// keyboard also selects the input's text at each point the
+        /// trackpad moves to, which would walk the caret through it.
+        #[unsafe(method_id(closestPositionToPoint:))]
+        fn closest_position(&self, point: CGPoint) -> Option<Retained<AnyObject>> {
+            let view: &UIView = self.as_ref();
+            if self.ivars().floating.get() && view.isFirstResponder() {
+                caret_position(view)
+            } else {
+                // SAFETY: calling the superclass implementation.
+                unsafe { msg_send![super(self), closestPositionToPoint: point] }
+            }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -864,6 +958,53 @@ fn edit_menu_chose(view: &UIView, ivars: &InputIvars, action: EditAction) -> boo
     true
 }
 
+/// Reports the keyboard's trackpad on input `view` (`onFloatingCursor`):
+/// `phase` and the trackpad's `point` in the input, none at the end, while
+/// the app listens ([`reports_trackpad`]); whether it did. A gesture whose
+/// start was reported is reported to its end.
+fn floating_cursor(
+    view: &UIView,
+    ivars: &InputIvars,
+    phase: &'static str,
+    point: Option<CGPoint>,
+) -> bool {
+    if phase == "start" {
+        let selection_display = AnyClass::get(c"UITextSelectionDisplayInteraction").is_some();
+        let reports = reports_trackpad(ivars.floating_listens.get(), selection_display);
+        ivars.floating.set(reports);
+    }
+    if !ivars.floating.get() {
+        return false;
+    }
+    if phase == "end" {
+        ivars.floating.set(false);
+    }
+    if let Some(target) = target_of(view) {
+        target.floating_cursor(view.tag() as NodeId, phase, point);
+    }
+    true
+}
+
+/// Whether the keyboard's trackpad is reported to an input
+/// ([`floating_cursor`]): while the app listens, where UIKit has
+/// `UITextSelectionDisplayInteraction` (iOS 17 and later). Before it,
+/// UIKit's legacy selection view bounds the trackpad's point to the input
+/// (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`),
+/// a point by 16 for a sink, where it would hardly move: UIKit keeps the
+/// gesture there.
+fn reports_trackpad(listens: bool, selection_display: bool) -> bool {
+    listens && selection_display
+}
+
+/// The position of the caret of input `view`: the end of its selection.
+fn caret_position(view: &UIView) -> Option<Retained<AnyObject>> {
+    // SAFETY: UITextField and UITextView adopt UITextInput.
+    unsafe {
+        let range: Option<Retained<AnyObject>> = msg_send![view, selectedTextRange];
+        msg_send![&range?, end]
+    }
+}
+
 /// Opens the system's edit menu on input `view` over `rect` (in the
 /// input), offering `actions` (`Command::OpenEditMenu`).
 // `UIMenuController` before iOS 16.
@@ -1268,6 +1409,8 @@ pub(crate) struct Input {
     content: Bounds<Points>,
     /// The app listens to pastes (`onPaste`).
     paste_listens: bool,
+    /// The app listens to the keyboard's trackpad (`onFloatingCursor`).
+    floating_listens: bool,
 }
 
 impl Input {
@@ -1289,6 +1432,7 @@ impl Input {
             config: None,
             content: Bounds::default(),
             paste_listens: false,
+            floating_listens: false,
         };
         input.attach(target);
         input
@@ -1379,6 +1523,16 @@ impl Input {
             .as_ref()
             .is_none_or(|c| c.paste_behavior == nsh_core::PasteBehavior::Insert);
         set_paste(self.editor_view(), listens, inserts);
+    }
+
+    /// Whether the app listens to the keyboard's trackpad
+    /// (`onFloatingCursor`): its gestures are reported, and move nothing in
+    /// the input.
+    pub(crate) fn set_floating_listens(&mut self, listens: bool) {
+        self.floating_listens = listens;
+        if let Some(ivars) = ivars_of(self.editor_view()) {
+            ivars.floating_listens.set(listens);
+        }
     }
 
     /// Selects `start..end` of the text.
@@ -1491,6 +1645,7 @@ impl Input {
         if let Some(ivars) = ivars_of(self.editor_view()) {
             ivars.select_on_focus.set(config.select_text_on_focus);
             ivars.paste_max_size.set(config.paste_max_size);
+            ivars.floating_listens.set(self.floating_listens);
         }
         crate::mount::mirror(self.editor_view(), config.rtl);
         set_paste(
@@ -2337,5 +2492,15 @@ mod tests {
             input.container.removeFromSuperview();
         }
         window.setHidden(true);
+    }
+
+    /// The keyboard's trackpad is reported to an input that listens only
+    /// from iOS 17: before it, UIKit bounds the trackpad's point to the
+    /// input, a point wide for a sink.
+    #[test]
+    fn the_trackpad_is_reported_from_ios_17_to_an_input_that_listens() {
+        assert!(reports_trackpad(true, true));
+        assert!(!reports_trackpad(true, false));
+        assert!(!reports_trackpad(false, true));
     }
 }
