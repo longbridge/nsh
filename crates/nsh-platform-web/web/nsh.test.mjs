@@ -672,6 +672,33 @@ for (const multiline of [false, true]) {
   }
 }
 
+test("a text a line limit cut is named by all of it, not by its lines and their ellipsis", () => {
+  const { player } = fakePlayer();
+  const attrs = new Map();
+  const el = {
+    attrs, style: {}, classList: { toggle() {} },
+    getAttribute: (name) => attrs.get(name) ?? null,
+    setAttribute: (name, value) => attrs.set(name, value),
+    removeAttribute: (name) => attrs.delete(name),
+  };
+  player.view = () => el;
+  player.updateRuns = () => true;
+  const sentence = "The quick brown fox jumps over the lazy dog";
+  // Cut to one line: the run is the line left, the label the whole text.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "The quick brown f…", 0, 0]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), sentence);
+  // Cut to nothing but the ellipsis.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), sentence);
+  // Not cut: no label is sent, and the runs name it.
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "The quick ", 0, 0, null, "\n"], [0, 20, "fox", 0, 10]], [], false, null]);
+  assert.equal(attrs.get("aria-label"), "The quick \nfox");
+  // A text with a label of its own keeps it: op_t leaves the name alone.
+  el._props = { label: "Guards" };
+  player.op_t(["t", 2, 0, 0, 0, 0, [[0, 0, "…", 0, null]], [], false, null, null, [], [], [], sentence]);
+  assert.equal(attrs.get("aria-label"), "The quick \nfox");
+});
+
 test("a combo box's field names its highlighted row and its list by DOM id", () => {
   const { player } = fakePlayer();
   player.classPrefix = "nsh-p1-";

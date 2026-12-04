@@ -1268,7 +1268,12 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 .filter_map(|copy| Some((copy, layout.attachment_place(copy.index)?)))
                 .collect();
             let copies_sent = !copies.is_empty();
-            if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent {
+            // A text a line limit cut is named by all of it, as iOS and
+            // macOS name theirs, not by the lines left (`op_t`).
+            let label = layout.spoken_label(text);
+            let label_sent = label.is_some();
+            if !layout.backgrounds.is_empty() || !text.links.is_empty() || copies_sent || label_sent
+            {
                 // Span backgrounds: `[x, y, width, height, radius, color]`.
                 out.s.push_str(",[");
                 for (i, b) in layout.backgrounds.iter().enumerate() {
@@ -1285,7 +1290,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            if !text.links.is_empty() || copies_sent {
+            if !text.links.is_empty() || copies_sent || label_sent {
                 // Links, as runs name them: `[node, events, stop]` (`stop`
                 // 1 for a stop of Tab, `TextLink::focus_stop`), and its
                 // `href` after them when the link goes somewhere (drawn as
@@ -1306,7 +1311,7 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                 }
                 out.s.push(']');
             }
-            if copies_sent {
+            if copies_sent || label_sent {
                 // `[offset, text, run, before]`: the copy text goes after
                 // that run's characters (before its line's break), or
                 // before them (`before` 1).
@@ -1320,6 +1325,10 @@ pub(crate) fn encode(out: &mut Out, item: &MountItem) {
                     let _ = write!(out.s, ",{run},{}]", u8::from(*before));
                 }
                 out.s.push(']');
+            }
+            if let Some(label) = &label {
+                out.s.push(',');
+                push_str(&mut out.s, label);
             }
             out.end();
         }
