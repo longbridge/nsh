@@ -742,6 +742,7 @@ public class NshView extends FrameLayout {
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
+        mounter.closeModals();
         mounter.destroyComponents();
         mounter.cancelAnimations();
         endShaders();
