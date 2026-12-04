@@ -339,9 +339,28 @@ pub(crate) struct WebLayout {
     /// `lines`.
     hit: Vec<HitLine>,
     attachments: Vec<Option<(f32, f32)>>,
+    /// `numberOfLines` cut lines off (the last one shown ends in `…`
+    /// unless the text clips): the runs hold less than the text.
+    cut: bool,
 }
 
 impl WebLayout {
+    /// What `text` is named by when this layout cut it: all of it but its
+    /// hidden runs and attachments (which the runs never hold), as iOS and
+    /// macOS name theirs, not the lines left and the `…`. `None` when
+    /// nothing was cut, where the runs say it all.
+    pub(crate) fn spoken_label(&self, text: &AttributedText) -> Option<String> {
+        self.cut.then(|| {
+            let mut s: String = text
+                .visible_text()
+                .chars()
+                .filter(|&c| c != nsh_core::ATTACHMENT_CHAR)
+                .collect();
+            s.truncate(s.trim_end().len());
+            s
+        })
+    }
+
     /// Where a copy of the text puts the attachment at UTF-16 offset
     /// `index` among the runs, which hold no attachments: after the
     /// characters of run `r` (`false`: before the line's break after them)
@@ -1611,6 +1630,7 @@ impl TextEngine for WebTextEngine {
             lines: text_lines,
             hit: hit_lines,
             attachments,
+            cut: truncated,
         }))
     }
 

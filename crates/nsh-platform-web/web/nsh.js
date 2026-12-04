@@ -3308,7 +3308,7 @@ class Player {
     el.style.setProperty(prop, value);
   }
 
-  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies]) {
+  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
     const el = this.view(id);
     if (!el) return;
     // What its attachments copy as (`copyText`): `[offset, text, run,
@@ -3321,7 +3321,9 @@ class Player {
     el.classList.toggle("nsh-noselect", selectable === false);
     // Its `--nsh-selection`.
     swapClass(el, "_selection", this.styleClass(selection));
-    el._textLabel = runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
+    // Named by all of it (`label`, sent when a line limit cut it), not by
+    // the lines left and their `…`.
+    el._textLabel = label ?? runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
     if (el._props?.label == null) {
       if (el._field) this.fieldAria(el, el._field);
       else el.setAttribute("aria-label", el._textLabel);
