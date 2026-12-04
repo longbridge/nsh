@@ -333,6 +333,8 @@ fn plugins_keep_constructs(parser: &Parser) -> bool {
 fn own_options(parser: &Parser, frontmatter: bool, mdx: bool) -> ParseOptions {
     let opts = &parser.options;
     let mut options = ParseOptions::gfm();
+    // Single tildes occur in estimates and ranges, sometimes in the same paragraph.
+    options.gfm_strikethrough_single_tilde = false;
     let c = &mut options.constructs;
     c.math_text = opts.math;
     c.math_flow = opts.math;

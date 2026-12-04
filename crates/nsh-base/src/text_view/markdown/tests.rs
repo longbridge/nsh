@@ -85,6 +85,23 @@ fn paragraphs_and_emphasis() {
 }
 
 #[test]
+fn single_tildes_are_literal_alongside_double_tilde_strikethrough() {
+    assert_eq!(
+        blocks("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，~~删~~"),
+        vec![p(vec![
+            t("全部、~1.1M 字符，预期省 ~100~200 轮，约 -10~18s，"),
+            Inline::Strikethrough {
+                content: vec![t("删")]
+            },
+        ])]
+    );
+    assert_eq!(
+        blocks("About ~5 and ~10 items, 3~4 days."),
+        vec![p(vec![t("About ~5 and ~10 items, 3~4 days.")])]
+    );
+}
+
+#[test]
 fn emphasis_beside_cjk_text() {
     // Closing after full-width punctuation, before a digit or a letter.
     assert_eq!(
