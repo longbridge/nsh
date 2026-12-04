@@ -14107,6 +14107,191 @@ fn texts_inside_attachments_take_the_color_of_the_text_around() {
 }
 
 #[test]
+fn a_text_built_apart_takes_what_it_inherits_where_it_joins() {
+    // A text and an input built while out of the tree (a component's
+    // children wait for its view to be made, a slot's content for its
+    // target) and placed later under a view styling its text: built again
+    // with what that view passes on, as CSS's cascade follows a node moved;
+    // so are a text and an input moved from one view to another, and ones
+    // removed and put back under a view passing nothing.
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::View,
+            },
+            style_op(
+                2,
+                &[
+                    ("color", StyleValue::Str("#ff0000")),
+                    ("fontSize", StyleValue::Number(20.0)),
+                    ("textAlign", StyleValue::Str("center")),
+                ],
+            ),
+            insert(ROOT_ID, 2),
+            Op::Create {
+                id: 3,
+                tag: Tag::View,
+            },
+            style_op(3, &[("color", StyleValue::Str("#0000ff"))]),
+            insert(ROOT_ID, 3),
+            // A view holding the text, out of the tree.
+            Op::Create {
+                id: 4,
+                tag: Tag::View,
+            },
+            Op::Create {
+                id: 10,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 11,
+                text: "late".into(),
+            },
+            insert(10, 11),
+            insert(4, 10),
+            Op::Create {
+                id: 12,
+                tag: Tag::Input,
+            },
+            insert(4, 12),
+        ],
+    );
+    c.commit();
+    let mounted = |batch: &MountBatch| {
+        batch.items.iter().find_map(|i| match i {
+            MountItem::Text { id: 10, text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    };
+    let input = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Input { id: 12, config } => Some(config.style),
+            _ => None,
+        })
+    };
+    c.apply(insert(2, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted");
+    assert_eq!(text.spans[0].style.color, Color(0xff00_00ff));
+    assert_eq!(text.spans[0].style.font_size, Points(20.0));
+    assert_eq!(text.align, TextAlign::Center);
+    let style = input(&batch).expect("the input mounted");
+    assert_eq!(style.color, Color(0xff00_00ff));
+    assert_eq!(style.font_size, Points(20.0));
+    c.apply(insert(3, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted again");
+    assert_eq!(text.spans[0].style.color, Color(0x0000_ffff));
+    assert_eq!(text.align, TextAlign::Auto);
+    let style = input(&batch).expect("the input mounted again");
+    assert_eq!(style.color, Color(0x0000_ffff));
+    // Out of the tree for a commit, as a closed `Collapsible`'s content.
+    c.apply(Op::Remove {
+        parent: 3,
+        child: 4,
+    })
+    .unwrap();
+    c.commit();
+    c.apply(insert(ROOT_ID, 4)).unwrap();
+    let batch = c.commit().unwrap();
+    let text = mounted(&batch).expect("the text mounted once more");
+    assert_eq!(text.spans[0].style.color, Color(0x0000_00ff));
+    let style = input(&batch).expect("the input mounted once more");
+    assert_eq!(style.color, Color(0x0000_00ff));
+}
+
+#[test]
+fn drawings_moved_under_another_view_paint_with_what_it_passes_on() {
+    // A canvas filling with its view's `fill` and an svg drawn in
+    // `currentColor`, moved from one view to another: drawn again with the
+    // fill and the color the new view passes on.
+    use crate::{
+        SvgPaint,
+        canvas::{CanvasOp, Drawing, Paint, ViewPaint},
+    };
+    let mut c = core();
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    let mut ops = Vec::new();
+    for (id, color) in [(2, "#ff0000"), (3, "#0000ff")] {
+        ops.extend([
+            Op::Create { id, tag: Tag::View },
+            style_op(
+                id,
+                &[
+                    ("color", StyleValue::Str(color)),
+                    ("fill", StyleValue::Str(color)),
+                ],
+            ),
+            insert(ROOT_ID, id),
+        ]);
+    }
+    ops.extend([
+        Op::Create {
+            id: 4,
+            tag: Tag::Canvas,
+        },
+        Op::Draw {
+            id: 4,
+            drawing: Box::new(Drawing {
+                ops: vec![CanvasOp::FillStyle(Paint::Color(Color::TRANSPARENT))],
+                view_paints: vec![(0, ViewPaint::Fill(SvgPaint::None))],
+                ..Default::default()
+            }),
+        },
+        insert(2, 4),
+        Op::Create {
+            id: 5,
+            tag: Tag::Image,
+        },
+        Op::SetProp {
+            id: 5,
+            prop: Prop::Source(Some(ImageSource {
+                uri: "asset:/icon.svg".into(),
+                ..Default::default()
+            })),
+        },
+        Op::SetProp {
+            id: 5,
+            prop: Prop::Image(ImageProp::SvgCurrentColor(true)),
+        },
+        insert(2, 5),
+    ]);
+    apply(&mut c, ops);
+    let fill = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Canvas { id: 4, drawing } => Some(drawing.ops[0].clone()),
+            _ => None,
+        })
+    };
+    let current = |batch: &MountBatch| {
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Image { id: 5, options, .. } => options.current_color,
+            _ => None,
+        })
+    };
+    let (red, blue) = (Color(0xff00_00ff), Color(0x0000_ffff));
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(red))));
+    assert_eq!(current(&batch), Some(red));
+    apply(&mut c, vec![insert(3, 4), insert(3, 5)]);
+    let batch = c.commit().unwrap();
+    assert_eq!(fill(&batch), Some(CanvasOp::FillStyle(Paint::Color(blue))));
+    assert_eq!(current(&batch), Some(blue));
+}
+
+#[test]
 fn views_inside_text_are_attachments() {
     let mut c = core();
     let raw = |id, text: &str| Op::CreateText {

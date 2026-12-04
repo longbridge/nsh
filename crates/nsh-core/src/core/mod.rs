@@ -8080,6 +8080,15 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[child as usize].inherited_color != color {
             self.inherit_color_from(child, color);
         }
+        if from != parent {
+            // Its texts and drawings were built with what the views where it
+            // was passed on, or with nothing out of the tree (a component's
+            // children waiting for its view, a slot's content for its target,
+            // a node removed and put back): made again with what the views
+            // here pass on, as CSS styles an inserted node again.
+            self.mark_texts(vec![child]);
+            self.mark_view_painted(child);
+        }
         self.groups_changed(child, parent);
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -9924,7 +9933,13 @@ impl<M: TextEngine> Core<M> {
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
-        let mut stack: Vec<Key> = self.nodes[key as usize].children.clone();
+        let children = self.nodes[key as usize].children.clone();
+        self.mark_texts(children);
+    }
+
+    /// The text blocks and inputs in `stack` and below them are built and
+    /// measured again: what they inherit changed.
+    fn mark_texts(&mut self, mut stack: Vec<Key>) {
         while let Some(k) = stack.pop() {
             match self.nodes[k as usize].kind {
                 // The texts inside its attachments inherit too.
