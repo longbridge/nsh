@@ -526,7 +526,10 @@ Things that were found the hard way. Read the section of the area you change bef
   where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
   before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
   and a backdrop over one that is pressed or still animating records into its node, where the animation starts
-  on the RenderThread and shows in the blur too.
+  on the RenderThread and shows in the blur too. The outline clip (`setClipToOutline`, a rounded `overflow:
+  hidden`) is a property of a view's render node too: on the picture's software canvas every view draws without
+  its node, and `View.draw` leaves out the node of each view the backdrop draws itself, so their children showed
+  square corners in the blur. `Decor.drawClipped` clips such a view to its shape by path there.
 - **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
   and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
   `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
