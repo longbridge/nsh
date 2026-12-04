@@ -210,6 +210,10 @@ export async function mountPlayground(root: HTMLElement) {
     dark.checked = !dark.checked;
     frame?.contentWindow?.postMessage({ theme: dark.checked ? 'dark' : 'light' }, '*');
   });
+  // A link opened in this tab changes only the hash, and the page does not load again.
+  window.addEventListener('hashchange', () => {
+    if (/^#(code|demo)=/.test(location.hash)) location.reload();
+  });
 
   if (!frame) return;
   window.addEventListener('message', (e) => {
