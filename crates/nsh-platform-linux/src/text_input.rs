@@ -229,6 +229,8 @@ pub(crate) struct InputState {
     pasting: Cell<bool>,
     /// Focus as last reported.
     focused: Cell<bool>,
+    /// The caret's blink while focused ([`blink`]), in place of GTK's.
+    blink: RefCell<Option<glib::SourceId>>,
     /// A button or finger is down on the editor: `Some(true)` when what
     /// it does keeps the selection (Shift held, not the primary button).
     press: Cell<Option<bool>>,
@@ -342,11 +344,16 @@ impl Ctx {
         if input.applying.get() {
             return;
         }
+        // The user's edits show the caret, as GTK's do; the app's do not.
+        blink::restart(&input);
         // Counted now, so JS values based on the text before it are stale.
         input.count.set(input.count.get() + 1);
         if !input.pending.replace(true) {
-            let c = self.clone();
-            glib::idle_add_local_once(move || c.flush_change());
+            // Reported before the frame the key starts paints
+            // ([`flush_pending`]), or after the key's handlers: the edits of
+            // one key are reported together.
+            PENDING.with(|p| p.borrow_mut().push(self.clone()));
+            glib::idle_add_local_once(flush_pending);
         }
     }
 
@@ -567,6 +574,7 @@ impl Ctx {
             self.composition_ended();
         }
         crate::input::set_state(&surface, &view, state::FOCUSED, focused);
+        blink::restart(&input);
         let kind = if focused {
             EventKind::Focus
         } else {
@@ -817,8 +825,24 @@ fn unfocus(widget: &gtk::Widget) {
     }
 }
 
+thread_local! {
+    /// The inputs with edits not reported yet ([`Ctx::changed`]).
+    static PENDING: RefCell<Vec<Ctx>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Reports the edits not reported yet, before a frame after input paints
+/// ([`Surface::answer_before_paint`]): GDK starts that frame as it delivers
+/// the key, ahead of any idle, so the frame waits for the engine's answer to
+/// the new text instead of showing it a frame later.
+pub(crate) fn flush_pending() {
+    for c in PENDING.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+        c.flush_change();
+    }
+}
+
 /// Sets up an input view.
 pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
+    blink::take_over();
     let placeholder = gtk::Label::new(None);
     placeholder.set_can_target(false);
     placeholder.set_visible(false);
@@ -840,6 +864,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         pasting: Cell::new(false),
         pending: Cell::new(false),
         focused: Cell::new(false),
+        blink: RefCell::new(None),
         press: Cell::new(None),
         select_on_release: Cell::new(false),
         selection: Cell::new((0, 0)),
@@ -1037,6 +1062,8 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
         };
         // A paste that inserted nothing (an empty clipboard) ends here.
         input.pasting.set(false);
+        // A key that moves the caret shows it, as typing does.
+        blink::restart(&input);
         if input.key.replace(Some((key, modifiers))).is_none() {
             let weak = c.input.clone();
             glib::idle_add_local_once(move || {
@@ -1628,7 +1655,8 @@ fn css(config: &InputConfig) -> String {
          margin: 0; min-height: 0; min-width: 0; color: {color}; caret-color: {caret}; \
          -gtk-secondary-caret-color: {caret}; {font} }}\n\
          label.nsh-placeholder {{ color: {placeholder}; opacity: 1; }}\n\
-         text.nsh-composing, textview.nsh-composing, textview.nsh-composing > text {{ \
+         text.nsh-composing, textview.nsh-composing, textview.nsh-composing > text, \
+         text.nsh-caret-off, textview.nsh-caret-off, textview.nsh-caret-off > text {{ \
          caret-color: transparent; \
          -gtk-secondary-caret-color: transparent; }}\n"
     );
@@ -2353,5 +2381,110 @@ mod tests {
                 Some("ja")
             );
         });
+    }
+}
+
+/// The caret's blink. GTK fades the caret of a focused field in and out on
+/// the frame clock, which repaints the window every refresh for as long as
+/// it blinks (10 s after the last keystroke): a key then waits for the next
+/// of those frames, which the compositor paces to the refresh, and its
+/// answer reaches the screen a refresh late. Inputs blink their caret here
+/// instead, with GTK's settings, by switching it on and off
+/// (`nsh-caret-off`, the input's style sheet): two repaints a blink, and a
+/// key paints at once.
+mod blink {
+    use super::InputState;
+    use gtk4::prelude::*;
+    use gtk4::{self as gtk, glib};
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    /// The blink GTK's settings ask for: the period, and how long after the
+    /// last edit the caret blinks before it stays on.
+    #[derive(Clone, Copy)]
+    struct Blink {
+        time: Duration,
+        timeout: Duration,
+    }
+
+    thread_local! {
+        /// `None` until taken over, then `Some(None)` when the user turned
+        /// blinking off.
+        static BLINK: Cell<Option<Option<Blink>>> = const { Cell::new(None) };
+    }
+
+    /// Turns GTK's blink off once, keeping what its settings asked for.
+    pub(super) fn take_over() {
+        if BLINK.get().is_some() {
+            return;
+        }
+        let Some(settings) = gtk::Settings::default() else {
+            return;
+        };
+        let blink = settings.is_gtk_cursor_blink().then(|| Blink {
+            time: Duration::from_millis(settings.gtk_cursor_blink_time().max(100) as u64),
+            timeout: Duration::from_secs(settings.gtk_cursor_blink_timeout().max(1) as u64),
+        });
+        BLINK.set(Some(blink));
+        if blink.is_some() {
+            settings.set_gtk_cursor_blink(false);
+        }
+    }
+
+    /// Shows the caret of `input` and, while it is focused, blinks it anew:
+    /// on focus, on edits and on keys, as GTK does.
+    pub(super) fn restart(input: &std::rc::Rc<InputState>) {
+        if let Some(source) = input.blink.take() {
+            source.remove();
+        }
+        let widget = input.editor.borrow().widget();
+        widget.remove_css_class("nsh-caret-off");
+        let Some(Some(blink)) = BLINK.get() else {
+            return;
+        };
+        if !input.focused.get() {
+            return;
+        }
+        let started = Instant::now();
+        let weak = std::rc::Rc::downgrade(input);
+        // On for two thirds of the period, off for one, as GTK does.
+        let on = blink.time * 2 / 3;
+        let off = blink.time / 3;
+        schedule(weak, on, off, started, blink.timeout, true);
+    }
+
+    fn schedule(
+        weak: std::rc::Weak<InputState>,
+        on: Duration,
+        off: Duration,
+        started: Instant,
+        timeout: Duration,
+        visible: bool,
+    ) {
+        let Some(input) = weak.upgrade() else {
+            return;
+        };
+        let delay = if visible { on } else { off };
+        let next = weak.clone();
+        let source = glib::timeout_add_local_once(delay, move || {
+            let Some(input) = next.upgrade() else {
+                return;
+            };
+            input.blink.take();
+            let widget = input.editor.borrow().widget();
+            if !input.focused.get() {
+                widget.remove_css_class("nsh-caret-off");
+                return;
+            }
+            // Past the timeout the caret stays on.
+            if visible && started.elapsed() < timeout {
+                widget.add_css_class("nsh-caret-off");
+                schedule(next, on, off, started, timeout, false);
+            } else if !visible {
+                widget.remove_css_class("nsh-caret-off");
+                schedule(next, on, off, started, timeout, true);
+            }
+        });
+        *input.blink.borrow_mut() = Some(source);
     }
 }
