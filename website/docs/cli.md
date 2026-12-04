@@ -174,6 +174,8 @@ Type checks the app. An app with Rust crates of its own (`nsh.json` `"rust"`) ha
 | `--tsc <TSC>` | Run this `tsc` instead (also `NSH_TSC`), for example one from `node_modules` or a copy for machines without network. |
 | `-- <TSC ARGS>` | Passed on to `tsc`, e.g. `nsh check -- --pretty false`. |
 
+If the compiler download stalls, `nsh check` reports the URL and the timeout.
+
 NSH-generated files stay under `.nsh/`: declarations, runner sources, and default build/package outputs in
 `.nsh/out/`. Cargo keeps its normal `target/` cache and existing `CARGO_TARGET_DIR` behavior; NSH does not
 add Cargo configuration to relocate it. `--out` still overrides the output location. With [huacnlee/cargo](https://github.com/huacnlee/cargo), which we
@@ -267,6 +269,8 @@ does, switches channels ([Installation](./installation.md#updating)).
 nsh upgrade [stable|nightly]
 ```
 
+The command reports a timeout if the release server or proxy stops responding.
+
 ## nsh add
 
 Adds an [nshm](./nshm.md) (NSH module) to the app in the current directory, or the nearest one above it with `nsh.json`: a Rust crate from crates.io, Git or a local directory, or TSX from a Git repository, whose components, modules and classes the app imports (`import { Gauge } from "acme-gauge"`, and `acme_gauge::gauge()` in Rust).
@@ -316,6 +320,8 @@ nsh component list
 nsh component add <NAME>...
 nsh component remove <NAME>...
 ```
+
+If a component download stalls, the command reports the URL and the timeout.
 
 ## Signing commands
 
