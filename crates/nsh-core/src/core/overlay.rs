@@ -231,7 +231,7 @@ pub(super) struct Overlays {
     /// The root views overlays watching presses are shown in.
     pub(super) hosts: Vec<(Key, NodeId)>,
     /// A shown overlay listens to `onCancel` and no dialog is shown above
-    /// its root view ([`Core::cancel_host`]): Escape is bound and the back
+    /// its root view ([`Core::under_dialog`]): Escape is bound and the back
     /// button listened to.
     pub(super) cancel: bool,
     /// The keyboard focus is inside the top overlay listening to
@@ -804,7 +804,7 @@ impl<M: TextEngine> Core<M> {
         let mut watched: Vec<(Key, NodeId)> = Vec::new();
         let mut hosts: Vec<(Key, NodeId)> = Vec::new();
         let mut cancel = false;
-        let cancel_host = self.cancel_host();
+        let dialogs = self.shown_dialogs();
         let watching = self.overlays.iter().any(|&k| {
             self.overlay(k).is_some_and(|s| s.host.is_some())
                 && self.nodes[k as usize]
@@ -817,8 +817,7 @@ impl<M: TextEngine> Core<M> {
             };
             let Some(host) = state.host else { continue };
             let node = &self.nodes[key as usize];
-            cancel |=
-                node.events.contains(EventKind::Cancel) && cancel_host.is_none_or(|h| h == host);
+            cancel |= node.events.contains(EventKind::Cancel) && !self.under_dialog(&dialogs, host);
             if !watching {
                 continue;
             }
@@ -1572,44 +1571,47 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// The top shown overlay listening to `onCancel` that a dialog above
-    /// its root view does not cover ([`Self::cancel_host`]).
+    /// The top shown overlay listening to `onCancel` that no dialog is
+    /// shown above ([`Self::under_dialog`]).
     fn top_cancel_overlay(&self) -> Option<Key> {
-        let cancel_host = self.cancel_host();
+        let dialogs = self.shown_dialogs();
         self.overlays.iter().rev().copied().find(|&k| {
-            self.overlay(k).is_some_and(|s| {
-                s.host
-                    .is_some_and(|h| cancel_host.is_none_or(|top| top == h))
-            }) && self.nodes[k as usize].events.contains(EventKind::Cancel)
+            self.nodes[k as usize].events.contains(EventKind::Cancel)
+                && self
+                    .overlay(k)
+                    .and_then(|s| s.host)
+                    .is_some_and(|host| !self.under_dialog(&dialogs, host))
         })
     }
 
-    /// The root view whose overlays alone take Escape and back while a
-    /// dialog is shown: the top dialog's. A dialog takes these keys itself
-    /// (`onRequestClose`), before the overlays of the views under it, as a
-    /// modal `<dialog>` does on the Web above an open popover. `None` with
-    /// no dialog shown: any root view's overlay may take them.
-    fn cancel_host(&self) -> Option<NodeId> {
-        let shown = |k: Key| {
-            let node = &self.nodes[k as usize];
-            node.kind == Kind::Modal
-                && node.created
-                // A window of the app's own is no dialog.
-                && !self.window_ids.values().any(|(root, _)| *root == node.id)
-                && self.displayed_in_tree(k)
-        };
-        // The one opened last, or a dialog opened inside it.
-        let mut top = self.roots.iter().rev().copied().find(|&k| shown(k))?;
-        while let Some(inner) = self
-            .roots
+    /// The dialogs shown: made, displayed modals that are not windows of
+    /// the app's own.
+    fn shown_dialogs(&self) -> Vec<Key> {
+        self.roots
             .iter()
-            .rev()
             .copied()
-            .find(|&k| k != top && shown(k) && self.is_ancestor(top, k))
-        {
-            top = inner;
-        }
-        Some(self.nodes[top as usize].id)
+            .filter(|&k| {
+                let node = &self.nodes[k as usize];
+                node.kind == Kind::Modal
+                    && node.created
+                    && !self.window_ids.values().any(|(root, _)| *root == node.id)
+                    && self.displayed_in_tree(k)
+            })
+            .collect()
+    }
+
+    /// Whether one of `dialogs` is shown above root view `host`: opened
+    /// inside it, so it takes Escape and back itself (`onRequestClose`)
+    /// before the overlays `host` shows, as a modal `<dialog>` does on the
+    /// Web above an open popover. A modal around `host` (the window it is
+    /// in) is under it, not above.
+    fn under_dialog(&self, dialogs: &[Key], host: NodeId) -> bool {
+        let Ok(host) = self.key(host) else {
+            return false;
+        };
+        dialogs
+            .iter()
+            .any(|&dialog| dialog != host && self.is_ancestor(host, dialog))
     }
 
     /// Escape or back: `onCancel` of the top overlay listening to it;

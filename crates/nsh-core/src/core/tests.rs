@@ -39905,6 +39905,17 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
     // A dialog opened inside that one is on top of it.
     add(&mut c, 16, Tag::Modal, 12, &[]);
     assert_eq!(escape_bound(&mut c), Some(false));
+    // Its own overlay takes them: the dialogs around it are under it.
+    add(&mut c, 18, Tag::Overlay, 16, &[]);
+    apply(&mut c, vec![listen(18)]);
+    assert_eq!(escape_bound(&mut c), Some(true));
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(18, EventKind::Cancel, EventPayload::None)),
+        "{events:?}"
+    );
 
     // Both closed: the overlay under them hears Escape again.
     apply(
@@ -39914,7 +39925,8 @@ fn a_dialog_above_takes_escape_and_back_from_the_overlays_under_it() {
             child: 10,
         }],
     );
-    assert_eq!(escape_bound(&mut c), Some(true));
+    // Bound all along: no new table.
+    assert_ne!(escape_bound(&mut c), Some(false));
     c.component_event(
         ROOT_ID,
         EventKind::KeyCommand,
