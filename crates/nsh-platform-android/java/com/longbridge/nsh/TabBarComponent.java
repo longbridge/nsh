@@ -379,6 +379,14 @@ final class TabBarComponent implements NshComponent {
         }
 
         @Override
+        public void setVisibility(int visibility) {
+            boolean changed = visibility != getVisibility();
+            super.setVisibility(visibility);
+            // Its box draws the element's look only while the bar is there ({@link ComponentBox#draw}).
+            if (changed && getParent() instanceof View) ((View) getParent()).invalidate();
+        }
+
+        @Override
         public WindowInsets onApplyWindowInsets(WindowInsets insets) {
             // The insets it keeps clear of are read as it lays out: one that
             // comes in later (a side navigation bar after a rotation, a

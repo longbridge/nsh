@@ -195,7 +195,8 @@ The bar keeps the drawn SVG icons while the tabs change, so a new badge or title
   color of the page shown: it changes at once when the page does, light and dark. Without one it is the theme's
   `background`, then the system's dynamic colors on Android 12 and later and Material's baseline colors before. The
   bar is always opaque: a translucent color is blended over the one it replaces, and a transparent theme
-  `background` leaves the system's. At the bottom of the window it reaches under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
+  `background` leaves the system's. Out of sight (`hidden`, `hidesBottomBarWhenPushed`) the bar takes the element's
+  look with it once it has slid out, so the strip it leaves shows the page below. At the bottom of the window it reaches under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
   with three-button navigation as with gestures. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
   take the theme's `primary`, over an active indicator of it at 12% opacity; the other tabs keep the system's. A badge
   is Material 3's: `""` the small badge (a dot) at the icon's corner, a text the large badge from the icon's middle,
