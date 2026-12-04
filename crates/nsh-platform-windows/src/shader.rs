@@ -1804,7 +1804,15 @@ mod tests {
                 ],
             );
         }
-        assert!(surface.mounter.borrow().views.shader_views().is_empty());
+        assert!(
+            surface
+                .mounter
+                .borrow()
+                .views
+                .try_shader_views()
+                .unwrap()
+                .is_empty()
+        );
         let current = mount(&surface, 2, ShaderRole::Fill);
         let removed = mount(&surface, 4, ShaderRole::Effect);
         set(&surface, &removed, None);

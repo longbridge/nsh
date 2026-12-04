@@ -276,6 +276,8 @@ pub(crate) struct Surface {
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted. Only the current request's receiver can deliver.
     shader_device: RefCell<ShaderDevice>,
+    /// A one-shot retry of a published open that found a busy view.
+    shader_retry: Cell<bool>,
     /// The views whose shader or backdrop filter reads what is behind them
     /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
     /// per-root queries prune dead readers without depending on `NodeId` reuse
@@ -392,6 +394,7 @@ impl Surface {
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
             shader_device: RefCell::default(),
+            shader_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
@@ -466,20 +469,39 @@ impl Surface {
         if self.stop_deferred.get() {
             return;
         }
-        let renderer = match &*self.shader_device.borrow() {
-            ShaderDevice::Opening { result, published } if published.load(Ordering::Acquire) => {
-                result.try_recv().expect("published renderer result")
-            }
-            _ => return,
+        let device = self.shader_device.borrow();
+        let ShaderDevice::Opening { result, published } = &*device else {
+            return;
         };
-        self.install_shader_renderer(renderer);
+        if !published.load(Ordering::Acquire) || self.shader_retry.get() {
+            return;
+        }
+        let Some(views) = self.views.try_shader_views() else {
+            // A native hit test or drawing callback can pump a nested loop.
+            // Keep the result in its slot until all live views can be visited.
+            drop(device);
+            self.shader_retry.set(true);
+            let key = self.key;
+            if !crate::input::after_ms(16, move || {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.shader_retry.set(false);
+                    surface.shader_ready();
+                }
+            }) {
+                self.shader_retry.set(false);
+            }
+            return;
+        };
+        let renderer = result.try_recv().expect("published renderer result");
+        drop(device);
+        self.install_shader_renderer(renderer, views);
     }
 
-    fn install_shader_renderer(&self, renderer: Option<Renderer>) {
+    fn install_shader_renderer(&self, renderer: Option<Renderer>, views: Vec<NshView>) {
         let renderer = renderer.map(Rc::new);
         *self.shader_device.borrow_mut() = ShaderDevice::Open(renderer.clone());
         if let Some(renderer) = renderer {
-            for view in self.views.shader_views() {
+            for view in views {
                 crate::shader::renderer_opened(self, &view, &renderer);
             }
         } else {
@@ -515,7 +537,10 @@ impl Surface {
             ShaderDevice::Unopened => panic!("device open did not start"),
         };
         let available = renderer.is_some();
-        self.install_shader_renderer(renderer);
+        self.install_shader_renderer(
+            renderer,
+            self.views.try_shader_views().expect("idle fixture"),
+        );
         available
     }
 
@@ -2104,6 +2129,24 @@ mod tests {
         let (stale, _) = opening(&surface);
         drop(surface);
         assert!(stale.send(None).is_err());
+
+        let surface = Surface::new(Environment::default());
+        let (busy, published) = opening(&surface);
+        busy.send(None).unwrap();
+        published.store(true, Ordering::Release);
+        {
+            let _borrowed = surface.root.state();
+            surface.shader_ready();
+            assert!(surface.shader_retry.get());
+        }
+        surface.stop();
+        assert!(pump_until(Duration::from_secs(2), || !surface
+            .shader_retry
+            .get()));
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Unopened
+        ));
     }
 
     #[test]
@@ -2129,6 +2172,124 @@ mod tests {
             *surface.shader_device.borrow(),
             ShaderDevice::Unopened
         ));
+    }
+
+    #[test]
+    fn a_published_shader_device_waits_for_a_native_hit_to_unwind() {
+        struct PumpHit {
+            surface: Weak<Surface>,
+            published: Arc<AtomicBool>,
+            pending_in_hit: Rc<Cell<Option<bool>>>,
+        }
+
+        impl crate::NativeComponent for PumpHit {
+            fn set_prop(&mut self, _: &str, _: Option<&nsh_core::JsonValue>) {}
+
+            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
+                let surface = self.surface.upgrade().unwrap();
+                self.published.store(true, Ordering::Release);
+                let hwnd = surface.hwnd();
+                let wake = crate::window::WM_NSH_SHADER_READY;
+                let mut message = MSG::default();
+                // SAFETY: dispatch only the device wake of this test's window.
+                unsafe {
+                    if PostMessageW(Some(hwnd), wake, WPARAM(0), LPARAM(0)).is_ok()
+                        && PeekMessageW(&mut message, Some(hwnd), wake, wake, PM_REMOVE).as_bool()
+                    {
+                        DispatchMessageW(&message);
+                        surface.drain();
+                        self.pending_in_hit.set(Some(matches!(
+                            *surface.shader_device.borrow(),
+                            ShaderDevice::Opening { .. }
+                        )));
+                    }
+                }
+                true
+            }
+
+            fn wheel(&mut self, _: &crate::native::Wheel) -> bool {
+                true
+            }
+        }
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH shader during hit", (160, 120), None, false)
+                .unwrap(),
+        );
+        surface.start(EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<Still>(|| ()),
+        )));
+        let _sink = surface.queue_for_test();
+        let renderer = Renderer::new(PixelFormat::Bgra);
+        let available = renderer.is_some();
+        let (tx, result) = crossbeam_channel::bounded(1);
+        tx.send(renderer).unwrap();
+        let published = Arc::new(AtomicBool::new(false));
+        *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+            result,
+            published: published.clone(),
+        };
+        let observed = Rc::new(Cell::new(None));
+        let pending_in_hit = observed.clone();
+        let weak = Rc::downgrade(&surface);
+        surface.native.components().register(
+            "test/pump-hit",
+            Rc::new(move |_| {
+                Box::new(PumpHit {
+                    surface: weak.clone(),
+                    published: published.clone(),
+                    pending_in_hit: pending_in_hit.clone(),
+                })
+            }),
+        );
+        let source = nsh_core::shader::Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }",
+        )
+        .unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(source, &[], &mut Vec::new())
+            .with_role(nsh_core::shader::ShaderRole::Effect);
+        let frame = crate::geom::rect(0.0, 0.0, 80.0, 60.0);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Shader {
+                    id: ROOT_ID,
+                    layer: Some(Arc::new(layer)),
+                },
+                MountItem::Create {
+                    id: 302,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 302,
+                    before: None,
+                },
+                MountItem::Frame { id: 302, frame },
+                MountItem::Component {
+                    id: 302,
+                    name: "test/pump-hit".into(),
+                },
+            ],
+        });
+        let mut at = POINT { x: 4, y: 4 };
+        // SAFETY: a wheel event addressed only to the hidden test window,
+        // with a point inside its component. No focus or capture changes.
+        unsafe {
+            assert!(ClientToScreen(window.0, &mut at).as_bool());
+            let point = u32::from(at.x as u16) | (u32::from(at.y as u16) << 16);
+            SendMessageW(
+                window.0,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(120 << 16)),
+                Some(LPARAM(point as isize)),
+            );
+        }
+        assert_eq!(observed.get(), Some(true), "not installed inside hit");
+        assert!(pump_until(Duration::from_secs(2), || {
+            matches!(*surface.shader_device.borrow(), ShaderDevice::Open(_))
+        }));
+        assert_eq!(crate::shader::effect(&surface.root.state()), available);
     }
 
     /// A call a batch makes may pump the thread's messages: opening a link
