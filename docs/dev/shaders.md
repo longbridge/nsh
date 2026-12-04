@@ -92,6 +92,13 @@ videos' `paused`). `Core::set_shader_prop` keeps them in the node's `ShaderNode`
   sent; otherwise the node is marked `dirty::SHADER`, and `dirty::ANIMATION` too when the slots' nodes changed.
 - **Mount item.** `MountItem::Shader { id, layer }` (`None`: nothing to draw) carries an `Arc<ShaderLayer>`; the
   platforms keep the `Arc`, nothing is copied per frame.
+- **Pipeline refusal.** Each fill's source assignment gets a process-unique `ShaderLayer::source_revision`.
+  Uniform, scale and pause updates keep it. Only a confirmed backend pipeline refusal reports the node id and
+  revision through `EngineControl::shader_pipeline_refused`. Before delivering `onError` the engine applies pending
+  source changes, and the core checks the current revision and drops duplicates. This rejects late results even
+  if the view returns to the original source or its id is reused. The app receives an event with a single
+  `message` field (`ShaderErrorEvent` in Rust), not a revision or driver diagnostic. Other shader roles and the surface's
+  shader availability do not change.
 
 ### Uniform packing and animated slots
 

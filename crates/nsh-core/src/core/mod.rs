@@ -539,6 +539,8 @@ struct ShaderNode {
     fallback: crate::TransitionFallback,
     /// What the platform shows (`None`: nothing, as a view).
     layer: Option<Arc<crate::shader::ShaderLayer>>,
+    /// The fill source revision whose pipeline refusal was already reported.
+    refused_revision: u64,
 }
 
 /// How long a shader transition runs by default.
@@ -6372,6 +6374,25 @@ impl<M: TextEngine> Core<M> {
         rank(a) < rank(b)
     }
 
+    /// Takes the error of the mounted fill that the device refused. The
+    /// revision belongs to one assignment, even when a view goes A → B → A.
+    #[doc(hidden)]
+    pub fn shader_pipeline_refused(&mut self, id: NodeId, revision: u64) -> Option<EventPayload> {
+        let key = self.key(id).ok()?;
+        let node = &mut self.nodes[key as usize];
+        if !node.created || !node.mounted_events().contains(EventKind::Error) {
+            return None;
+        }
+        let state = node.shader.as_mut()?;
+        if state.refused_revision == revision || state.layer.as_ref()?.source_revision != revision {
+            return None;
+        }
+        state.refused_revision = revision;
+        Some(EventPayload::Error {
+            message: "Shader pipeline refused".into(),
+        })
+    }
+
     /// A shader's `source`, program, `uniforms` or `paused`, or an effect's
     /// or transition's props: the layer is made again, and sent when it
     /// changed; a transition whose `value` changed starts.
@@ -6432,11 +6453,22 @@ impl<M: TextEngine> Core<M> {
                 crate::shader::ShaderProgress::Number(n) => (n, None),
                 crate::shader::ShaderProgress::Animated(node) => (Percentage(0.0), Some(node)),
             };
-            let layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
+            let mut layer = crate::shader::ShaderLayer::new(shader, &state.uniforms.0, &mut warnings)
                 .with_paused(state.paused)
                 .with_role(state.role)
                 .with_overflow(state.overflow)
                 .with_progress(progress, animated);
+            if state.role == R::Fill {
+                layer.source_revision = match &state.layer {
+                    Some(old) if old.shader == layer.shader => old.source_revision,
+                    _ => {
+                        use std::sync::atomic::{AtomicU64, Ordering};
+                        // A host can replace its entire engine while a refusal is in flight.
+                        static NEXT: AtomicU64 = AtomicU64::new(1);
+                        NEXT.fetch_add(1, Ordering::Relaxed)
+                    }
+                };
+            }
             // Effects and transitions picture their children at full
             // resolution: only a fill renders at a lower one.
             let layer = match state.render_scale {

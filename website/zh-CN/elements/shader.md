@@ -305,6 +305,12 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 
 每份源码只编译一次：共享同一源码的视图，以及再次设置的同一源码，都使用已编译的 shader。
 
+即使源码有效，设备仍可能在创建渲染管线时拒绝它。此时，`<Shader>` 的 `onError={({ message }) => …}`
+（Rust：`.on_error(|e: &ShaderErrorEvent| …)`）针对当前源码触发一次，应用可以只将这个视图替换为画布或图片。
+事件的 `message` 字段为 `"Shader pipeline refused"`，不含驱动程序的诊断信息。更新 uniform 不会重复触发事件；
+替换源码后，旧源码迟到的拒绝结果会被忽略。等待首帧、源码校验失败或设备不支持 shader 都不会触发此事件，
+它也不会改变 `shadersAvailable()` 的值。
+
 ## 规则与限制
 
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。

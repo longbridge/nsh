@@ -4206,7 +4206,7 @@ class Player {
     el._shader.reads = layer.pictures.reduce((bits, [, input]) => bits | (1 << input), 0);
     const role = layer.role;
     const host = role >= 3 ? this.root : el;
-    const draws = this.shaderDraws(layer);
+    const draws = this.shaderDraws(layer, el);
     if (role === 3 && draws) this.screenShader = el;
     else if (this.screenShader === el) this.screenShader = null;
     if (!el._shaderCanvas) {
@@ -4769,7 +4769,7 @@ class Player {
       if (!el._shaderVisible || !(s.dirty || runs || s.stale)) continue;
       s.dirty = false;
       // One that cannot draw paints no pictures and takes no frames.
-      if (s.failed || !this.shaderDraws(s.layer)) continue;
+      if (s.failed || !this.shaderDraws(s.layer, el)) continue;
       if (s.stale) this.paintInputs(el);
       if (!this.renderShader(el, now)) {
         this.shaderFailed(el);
@@ -4915,9 +4915,21 @@ class Player {
    * lost, and the driver takes its program. Effects and transitions hide
    * their children under their canvas only then.
    */
-  shaderDraws(layer) {
+  shaderDraws(layer, el) {
     const gl = this.shaderGl();
-    return Boolean(gl && !gl.isContextLost() && this.shaderProgram(gl, layer));
+    if (!gl || gl.isContextLost()) return false;
+    const program = this.shaderProgram(gl, layer);
+    if (program === false && layer.role === 0 && el && el._refusedRevision !== layer.sourceRevision) {
+      const revision = layer.sourceRevision;
+      el._refusedRevision = revision;
+      // Its event mask may come later in the batch, or a new source may replace it.
+      queueMicrotask(() => {
+        if (this.view(el._id) === el && el._shader?.layer.sourceRevision === revision && el._events.has("onError")) {
+          this.call((w) => w.nsh_shader_pipeline_refused(el._id, BigInt(revision)));
+        }
+      });
+    }
+    return Boolean(program);
   }
 
   /**
@@ -4966,33 +4978,36 @@ class Player {
     }
   }
 
+  /** The cached program, false for a driver refusal, or null when no program could be obtained. */
   shaderProgram(gl, layer) {
     const cached = this._shaderPrograms.get(layer.key);
     if (cached !== undefined) return cached;
     const compile = (type, source) => {
       const shader = gl.createShader(type);
+      if (!shader) return null;
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
-      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const compiled = gl.getShaderParameter(shader, gl.COMPILE_STATUS);
+      if (!compiled) {
         console.warn("[nsh] shader:", gl.getShaderInfoLog(shader));
-        return null;
+        return compiled;
       }
       return shader;
     };
-    let program = null;
     const vs = compile(gl.VERTEX_SHADER, layer.vs);
     const fs = vs && compile(gl.FRAGMENT_SHADER, layer.fs);
-    if (fs) {
-      program = gl.createProgram();
+    let program = fs && gl.createProgram();
+    if (program) {
       gl.attachShader(program, vs);
       gl.attachShader(program, fs);
       gl.linkProgram(program);
-      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const linked = gl.getProgramParameter(program, gl.LINK_STATUS);
+      if (!linked) {
         console.warn("[nsh] shader:", gl.getProgramInfoLog(program));
-        program = null;
+        program = linked;
       }
     }
-    let entry = null;
+    let entry = program;
     if (program) {
       const block = (name, binding) => {
         if (!name) return null;
@@ -5004,6 +5019,8 @@ class Player {
       const samplers = (layer.pictures ?? []).map(([name, input]) => [gl.getUniformLocation(program, name), input]);
       entry = { program, builtins: block(layer.nsh, 0), uniforms: block(layer.u, 1), samplers, vao: gl.createVertexArray() };
     }
+    // GL can return false for a status query as the context is lost.
+    if (entry === false && gl.isContextLost()) return null;
     this._shaderPrograms.set(layer.key, entry);
     return entry;
   }

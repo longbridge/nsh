@@ -828,6 +828,8 @@ pub struct ShaderView {
     dirty: bool,
     /// The last [`Self::render`] found its pipeline compiling.
     compiling: bool,
+    /// Last fill source installation whose refusal the backend was told of.
+    refused_revision: u64,
     bindings: Option<Bindings>,
     /// Where its frames go, and the last one read back.
     frames: FrameTarget,
@@ -1271,6 +1273,17 @@ impl ShaderView {
     /// `true` when [`Self::frame`] is new or cleared. `now` is the frame
     /// clock's time.
     pub fn render(&mut self, renderer: &Renderer, now: Instant) -> bool {
+        self.render_with_refusal(renderer, now, &mut |_| {})
+    }
+
+    /// Renders as [`Self::render`] does. The first time the device refuses a
+    /// mounted fill's pipeline, reports that source installation to the backend.
+    pub fn render_with_refusal(
+        &mut self,
+        renderer: &Renderer,
+        now: Instant,
+        refused: &mut dyn FnMut(u64),
+    ) -> bool {
         let Some(layer) = self.layer.clone() else {
             return false;
         };
@@ -1303,21 +1316,8 @@ impl ShaderView {
         else {
             return collected;
         };
-        let pipeline = match renderer.pipeline(&layer, format) {
-            Pipeline::Ready(pipeline) => {
-                self.compiling = false;
-                pipeline
-            }
-            Pipeline::Refused => {
-                self.compiling = false;
-                self.dirty = false;
-                return collected;
-            }
-            // Still due: rendered once the worker has it.
-            Pipeline::Compiling => {
-                self.compiling = true;
-                return collected;
-            }
+        let Some(pipeline) = self.ready_pipeline(renderer.pipeline(&layer, format), refused) else {
+            return collected;
         };
         // None free: the GPU is behind, skip this frame.
         let Some(destination) =
@@ -1389,6 +1389,30 @@ impl ShaderView {
         self.dirty = false;
         let _ = renderer.device.poll(wgpu::PollType::Poll);
         self.frames.collect() || collected
+    }
+
+    fn ready_pipeline(
+        &mut self,
+        pipeline: Pipeline,
+        refused: &mut dyn FnMut(u64),
+    ) -> Option<Arc<wgpu::RenderPipeline>> {
+        self.compiling = matches!(pipeline, Pipeline::Compiling);
+        match pipeline {
+            Pipeline::Ready(pipeline) => Some(pipeline),
+            Pipeline::Compiling => None,
+            Pipeline::Refused => {
+                self.dirty = false;
+                if let Some(layer) = &self.layer
+                    && layer.role == ShaderRole::Fill
+                    && layer.source_revision != 0
+                    && self.refused_revision != layer.source_revision
+                {
+                    self.refused_revision = layer.source_revision;
+                    refused(layer.source_revision);
+                }
+                None
+            }
+        }
     }
 
     /// The frame's size in pixels: the box and the overflow around it, at
@@ -1533,6 +1557,43 @@ mod tests {
         let layer = ShaderLayer::new(Shader::compile(source).unwrap(), &values, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
         Arc::new(layer)
+    }
+
+    #[test]
+    fn a_refused_pipeline_reports_once_per_mounted_fill_source() {
+        fn lookup(view: &mut ShaderView, pipeline: Pipeline) -> Option<u64> {
+            let mut revision = None;
+            assert!(
+                view.ready_pipeline(pipeline, &mut |r| revision = Some(r))
+                    .is_none()
+            );
+            revision
+        }
+
+        let source = "struct Uniforms { x: f32 }\nfn shade(uv: vec2f) -> vec4f { return vec4f(uniforms.x); }";
+        let fill = |revision, x| {
+            let mut layer = layer(source, &[("x", UniformValue::Number(x))]);
+            Arc::make_mut(&mut layer).source_revision = revision;
+            Some(layer)
+        };
+        let mut view = ShaderView::default();
+        view.set_layer(fill(1, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Compiling), None);
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(1));
+        view.set_layer(fill(1, 1.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
+
+        let mut other = ShaderView::default();
+        other.set_layer(fill(2, 0.0));
+        assert_eq!(lookup(&mut other, Pipeline::Refused), Some(2));
+        view.set_layer(None);
+        view.set_layer(fill(3, 0.0));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), Some(3));
+
+        let mut effect = layer(source, &[]);
+        Arc::make_mut(&mut effect).role = ShaderRole::Effect;
+        view.set_layer(Some(effect));
+        assert_eq!(lookup(&mut view, Pipeline::Refused), None);
     }
 
     /// Renders until a frame comes back (the GPU answers within a second).

@@ -23436,6 +23436,28 @@ mod components {
             .child(when(shaders_available, || text("shader")).otherwise(|| text("canvas")))
     }
 
+    #[component]
+    fn RefusedFill() -> impl IntoElement {
+        let message = signal(String::new());
+        shader()
+            .source(crate::shader::Shader::compile("fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0., 1.); }").unwrap())
+            .on_error(move |event: &ShaderErrorEvent| message.set(event.message.clone()))
+            .child(text(move || message.get()))
+    }
+
+    #[test]
+    fn a_rust_shader_listener_receives_the_refusal_message() {
+        let mut c = core();
+        c.mount_root(&crate::element::Root::new::<RefusedFill>(|| ()));
+        let (id, revision) = c.commit().unwrap().items.into_iter().find_map(|item| match item {
+            MountItem::Shader { id, layer: Some(layer) } => Some((id, layer.source_revision)),
+            _ => None,
+        }).unwrap();
+        let payload = c.shader_pipeline_refused(id, revision).unwrap();
+        assert!(c.component_event(id, EventKind::Error, &payload));
+        assert_eq!(texts(&c.commit().unwrap()), ["Shader pipeline refused"]);
+    }
+
     #[test]
     fn shaders_available_follows_what_the_platform_reports() {
         let mut c = core();
@@ -55078,6 +55100,40 @@ mod terminal_layout {
         let batch = c.commit().unwrap();
         assert_eq!(frame_of(&batch, 2), Some(rect(0.0, 0.0, 32.0, 16.0)));
     }
+}
+
+#[test]
+fn a_pipeline_refusal_does_not_follow_a_source_to_another_node_or_lifetime() {
+    let mut c = core();
+    let mount = |c: &mut Core<FakeEngine>, id| {
+        apply(c, vec![
+            Op::Create { id, tag: Tag::Shader },
+            Op::Listen { id, event: EventKind::Error, enabled: true },
+            Op::SetProp { id, prop: Prop::ShaderSource(Some(
+                "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }".into(),
+            )) },
+            Op::Insert { parent: ROOT_ID, child: id, before: None },
+        ]);
+        c.commit().unwrap().items.into_iter().find_map(|item| match item {
+            MountItem::Shader { id: view, layer: Some(layer) } if id == view => Some(layer.source_revision),
+            _ => None,
+        }).unwrap()
+    };
+    let old = mount(&mut c, 2);
+    let other = mount(&mut c, 4);
+    assert_eq!(c.shader_pipeline_refused(4, old), None);
+    apply(&mut c, vec![Op::Remove { parent: ROOT_ID, child: 2 }, Op::Release { id: 2 }]);
+    c.commit();
+    assert_eq!(c.shader_pipeline_refused(2, old), None);
+    let new = mount(&mut c, 2);
+    assert_eq!(c.shader_pipeline_refused(2, old), None);
+    let error = Some(EventPayload::Error { message: "Shader pipeline refused".into() });
+    assert_eq!(c.shader_pipeline_refused(2, new), error);
+    assert_eq!(c.shader_pipeline_refused(4, other), error);
+    let mut replacement = core();
+    let current = mount(&mut replacement, 2);
+    assert_eq!(replacement.shader_pipeline_refused(2, old), None);
+    assert_eq!(replacement.shader_pipeline_refused(2, current), error);
 }
 
 #[test]

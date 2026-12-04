@@ -85,6 +85,59 @@ fn uniforms_are_packed_and_animated_ones_bound() {
     let second = layers[1].as_ref().expect("a layer");
     assert_eq!(f(second.uniforms[0]), 0.75);
     assert_eq!(second.shader.hash(), first.shader.hash());
+    assert_eq!(second.source_revision, first.source_revision);
+}
+
+#[test]
+fn a_fill_reports_only_the_current_source_even_when_replaced_in_the_same_turn() {
+    use nsh_core::{ApproxTextEngine, EventKind, EventPayload};
+    use nsh_engine::LocalEngine;
+
+    let app = r#"import { mount, Shader, Text, signal } from "nsh";
+const step = signal(0), errors = signal("");
+const a = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 0.0, 1.0); }";
+const b = "fn shade(uv: vec2f) -> vec4f { return vec4f(uv, 1.0, 1.0); }";
+mount(() => <Shader source={step() % 2 === 0 ? a : b}
+  onPress={() => step.update(n => n + 1)}
+  onError={e => errors.update(s => s + JSON.stringify(e))}>
+  <Text>{step() + ":" + errors()}</Text>
+</Shader>);"#;
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let config = crate::components::app_config(app, Default::default(), None, None);
+    let mut engine = LocalEngine::start(config, ApproxTextEngine, crate::ChannelSink(tx)).unwrap();
+    let control = engine.control();
+    let pump = |engine: &mut LocalEngine<ApproxTextEngine>| {
+        engine.pump();
+        rx.try_iter().flat_map(|b| b.items).collect::<Vec<_>>()
+    };
+    let fill = |items: &[MountItem]| {
+        items.iter().find_map(|item| match item {
+            MountItem::Shader { id, layer: Some(layer) } => Some((*id, layer.source_revision)),
+            _ => None,
+        }).unwrap()
+    };
+    let texts = |items: &[MountItem]| {
+        items.iter().filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(text.text.clone()),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let (id, a) = fill(&pump(&mut engine));
+    control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    control.shader_pipeline_refused(id, a);
+    let replacement = pump(&mut engine);
+    let (_, b) = fill(&replacement);
+    assert_eq!(texts(&replacement), ["1:"]);
+
+    control.dispatch_event(id, EventKind::Press, EventPayload::None);
+    let same_source_again = pump(&mut engine);
+    let (_, current) = fill(&same_source_again);
+    control.shader_pipeline_refused(id, a);
+    control.shader_pipeline_refused(id, b);
+    assert!(texts(&pump(&mut engine)).is_empty());
+    control.shader_pipeline_refused(id, current);
+    control.shader_pipeline_refused(id, current);
+    assert_eq!(texts(&pump(&mut engine)), [r#"2:{"message":"Shader pipeline refused"}"#]);
 }
 
 #[test]

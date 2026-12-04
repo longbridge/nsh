@@ -1181,6 +1181,10 @@ pub struct UniformSlot {
 pub struct ShaderLayer {
     /// The program.
     pub shader: Shader,
+    /// Identifies this assignment of the source to a mounted fill. Uniform
+    /// updates keep it; the renderer returns it with a pipeline refusal.
+    /// Zero for layers not assigned to a fill by the core.
+    pub source_revision: u64,
     /// The uniform buffer, `shader.uniform_size() / 4` words (bit patterns
     /// of `f32`, `i32` and `u32`).
     pub uniforms: Arc<[u32]>,
@@ -1241,6 +1245,7 @@ impl ShaderLayer {
         }
         ShaderLayer {
             shader,
+            source_revision: 0,
             uniforms: words.into(),
             slots,
             nodes,

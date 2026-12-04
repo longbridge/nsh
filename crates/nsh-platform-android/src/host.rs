@@ -2311,6 +2311,7 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
     // SAFETY: Java passes its live handle.
     let host = unsafe { host(handle) };
     let mut anim_updates = Vec::new();
+    let mut refusals = Vec::new();
     let out = {
         let mut ui = host.ui.lock().expect("ui");
         let now = host.epoch.elapsed().as_secs_f64();
@@ -2338,11 +2339,18 @@ extern "system" fn Java_com_longbridge_nsh_Native_tick(
             } else {
                 vec![0.0]
             };
-            let shading = ui.shaders.render(host.view.as_obj());
+            let shading = ui.shaders.render(host.view.as_obj(), &mut refusals);
             out[0] = if ui.animating() || shading { 1.0 } else { 0.0 };
             out
         }
     };
+    if !refusals.is_empty()
+        && let Some(control) = host.control()
+    {
+        for (id, revision) in refusals {
+            control.shader_pipeline_refused(id, revision);
+        }
+    }
     crate::component::apply_animated_slots(&mut env, host, &anim_updates);
     floats(&env, &out)
 }

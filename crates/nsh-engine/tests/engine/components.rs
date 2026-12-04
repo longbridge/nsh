@@ -45,7 +45,7 @@ pub(crate) fn start_with(
 }
 
 /// The engine's configuration of [`start_with`]'s app.
-fn app_config(
+pub(crate) fn app_config(
     app: &str,
     environment: Environment,
     capabilities: Option<&str>,

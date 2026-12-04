@@ -182,6 +182,7 @@ pub use crate::element::{
     ScrollEvent,
     Scrollable,
     Selection,
+    ShaderErrorEvent,
     ShaderView,
     SharedString,
     SheetDetent,

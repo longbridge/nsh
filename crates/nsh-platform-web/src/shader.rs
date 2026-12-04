@@ -30,6 +30,12 @@ pub(crate) extern "C" fn nsh_feature_shader() {
     ENCODE.with(|e| e.set(Some(std::hint::black_box(encode as Encode))));
 }
 
+/// Reports a fill's WebGL program refusal for the source that was mounted.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_shader_pipeline_refused(id: u32, source_revision: u64) -> f64 {
+    super::send(|app| app.control.shader_pipeline_refused(id, source_revision))
+}
+
 /// [`encode`] when the runtime has shaders; `null` (no layer) otherwise,
 /// which is all a runtime without a compiler can have.
 pub(crate) fn encode_layer(layer: Option<&ShaderLayer>) -> String {
@@ -130,6 +136,7 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
         .collect();
     json!({
         "key": format!("{:016x}", shader.hash()),
+        "sourceRevision": layer.source_revision.to_string(),
         "vs": program.vertex,
         "fs": program.fragment,
         "nsh": program.builtins_block,
