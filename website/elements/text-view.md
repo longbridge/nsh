@@ -715,6 +715,7 @@ same fields (`MarkdownOptions { streaming: true, ..Default::default() }`):
 | `images` | `boolean` | `true` | Images: `![alt](src)` and `<img>`; `false` shows their `alt` text. |
 | `frontmatter` | `boolean` | `false` | YAML front matter (`---` … `---` first) becomes a custom node `frontmatter` whose `text` is the YAML. |
 | `mdx` | `boolean` | `false` | MDX: JSX elements are custom nodes named by their tag, `{expressions}` custom nodes `expression`; raw HTML is then read as text. |
+| `preserveLineBreaks` | `boolean` | `false` | Keep single line breaks in paragraphs (and literal inline fallbacks such as unresolved references or raw HTML when `html` is `false`) as line breaks instead of flowing them as spaces; headings keep default folding. |
 | `streaming` | `boolean` | `false` | The text is still arriving: syntax its end leaves open shows as if it were closed. |
 
 ## The document model

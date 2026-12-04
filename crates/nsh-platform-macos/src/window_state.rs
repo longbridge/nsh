@@ -581,6 +581,8 @@ pub(crate) fn report(surface: &Surface, target: Target) {
         Target::Main => changed(surface),
         Target::Own(id) => crate::window::state_changed(surface, id),
     }
+    // Its overlays' area (its screen's) and their panels follow it.
+    crate::popup::window_moved(surface);
 }
 
 /// The main window changed: the environment gets its state. Its title

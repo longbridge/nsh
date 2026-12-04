@@ -346,13 +346,22 @@ repaired source through the last complete row is compared and only the mutable s
 inline code, links, missing and extra cells and alignment remain markdown-rs's decisions. Lazy rows, indentation,
 a blank line or block after the table, nesting, definitions, plugins, `$` and any edit before the suffix use the
 general path. Regular grids keep the mounted cells of preceding rows and their column width floors. Editing the
-widest row can shrink the grid. Lists and code blocks still use the outer boundary after the last paragraph.
+widest row can shrink the grid.
+
+A strict top-level fenced code block has a checkpoint at its last complete line. Its opening line is still parsed
+by markdown-rs once, so info and meta strings, character references, the `math` conversion and language
+extensions remain its decisions; completed content lines are literal and need only their opening indentation
+stripped. A closing fence and blank lines after it can enter the checkpoint, but any other block after the closer,
+tab-expanded indentation, a byte-order mark or private preprocessing character, plugins and edits before the
+suffix use the general path. Lists and fenced code outside this strict shape (nested in a container, for example)
+still use the outer boundary after the last paragraph.
 
 A long text given at once (a file opened, a reply shown whole) is read the same way, a part at a time
 (`parse_long`), because one parse of a whole text grows faster than the text does. The document is the one a single
-parse makes, and the module's tests hold the two to each other. A strict table's row fragments keep a long table
-near linear too; a text the boundary cannot cross (one long list or code block) is read about as fast as by one
-parse, and a text with definitions is read whole.
+parse makes, and the module's tests hold the two to each other. A strict table's row fragments and a strict fenced
+block's completed lines keep those long blocks near linear too; a text the boundary cannot cross (one long list or
+a non-strict or plugin-read code block) is read about as fast as by one parse, and a text with definitions is read
+whole.
 
 ## HTML
 

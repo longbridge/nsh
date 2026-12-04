@@ -93,6 +93,8 @@ impl Mounter {
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {

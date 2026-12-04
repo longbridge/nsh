@@ -48,6 +48,8 @@ final class TextBox extends android.view.ViewGroup implements Node {
     A11y a11y;
     private Layout layout;
     private float contentX, contentY, contentWidth, contentHeight;
+    /** How far down the text draws: the content box, or the last line a line limit shows if that is higher. */
+    private float shownHeight;
 
     /** Press handling, once the view has press listeners. */
     Pressable press;
@@ -596,6 +598,10 @@ final class TextBox extends android.view.ViewGroup implements Node {
         this.contentY = y;
         this.contentWidth = width;
         this.contentHeight = height;
+        int shown = TextLayouts.shownLines(layout);
+        this.shownHeight = shown < layout.getLineCount()
+                ? Math.min(height, shown > 0 ? layout.getLineBottom(shown - 1) : 0)
+                : height;
         invalidate();
     }
 
@@ -604,7 +610,7 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (layout == null) return false;
         float x0 = contentX, y0 = contentY;
         float x1 = x0 + Math.max(contentWidth, layout.getWidth());
-        float y1 = y0 + contentHeight;
+        float y1 = y0 + shownHeight;
         return x1 > rx0 && x0 < rx1 && y1 > ry0 && y0 < ry1;
     }
 
@@ -613,8 +619,9 @@ final class TextBox extends android.view.ViewGroup implements Node {
         if (layout == null) return;
         canvas.save();
         canvas.translate(contentX, contentY);
-        // Lines past `numberOfLines` (clip mode) stay outside the box.
-        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), contentHeight);
+        // Lines past the box, and past `numberOfLines` (`text-clip`, which
+        // StaticLayout lays out), do not draw.
+        canvas.clipRect(0, 0, Math.max(contentWidth, layout.getWidth()), shownHeight);
         drawBackgrounds(canvas);
         if (selStart >= 0) highlight(canvas, selStart, selEnd);
         else if (areaStart >= 0) highlight(canvas, Math.min(areaStart, layout.getText().length()),

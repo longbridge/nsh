@@ -2062,7 +2062,12 @@ pub trait Interactive: Element {
     /// decision for this transition. It bubbles as [`Self::on_key_down`]
     /// does. A real release the source reports reaches the focused view
     /// even when its press went elsewhere; a window that loses the focus
-    /// invents no releases.
+    /// invents no releases. So not every key down gets its up: when
+    /// [`lifecycle`](crate::element::lifecycle) leaves
+    /// [`Lifecycle::Active`](crate::platform::Lifecycle::Active), the view
+    /// loses the focus, or the app opens a menu or an alert while a key is
+    /// held, treat the keys held as released (a hold's timer ends there
+    /// too).
     fn on_key_up<M>(self, listener: impl IntoListener<KeyEvent, M>) -> Self {
         self.on(
             EventKind::KeyUp,
@@ -2433,6 +2438,25 @@ pub trait Interactive: Element {
     /// The press ripple (Android).
     fn ripple(mut self, ripple: crate::props::Ripple) -> Self {
         super::host::set(self.node(), Prop::Ripple(Some(ripple)));
+        self
+    }
+
+    /// The view's corners are its parent's, inside the parent's borders:
+    /// a box clipping inside a parent whose style the app sets (a
+    /// component's root) clips to the parent's rounded corners.
+    #[doc(hidden)]
+    fn parent_corners(mut self) -> Self {
+        super::host::set(self.node(), Prop::ParentCorners(true));
+        self
+    }
+
+    /// The view is a box of its own even when nothing styles its layout:
+    /// a component's root holding one view of its own that fills it, which
+    /// would otherwise be laid out in the root's place and fill the root's
+    /// parent.
+    #[doc(hidden)]
+    fn own_box(mut self) -> Self {
+        super::host::set(self.node(), Prop::OwnBox(true));
         self
     }
 

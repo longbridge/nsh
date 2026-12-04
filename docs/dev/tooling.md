@@ -521,6 +521,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
   `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+- `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
+  before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
+  layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
+  (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
+  without turning anything on; a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
@@ -878,7 +883,7 @@ app; the screen keeps its device's size. Android (`nsh-platform-android`, featur
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
 first one `adb devices` lists (`android::device`), and starts it per
 `open` with the dev server's port forwarded (`adb reverse`) and a data directory of its own in the host's cache
-(`dataDir`, emptied as it starts). As `nsh run --target android` does for a TSX app, it passes the variables of its
+(`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
 environment that the app's `capabilities.process.env` declares as `nsh.env.<name>` string extras
 (`run::android_app_env`; values quoted for the device's shell, which `adb shell` hands the command line), and
 `DevActivity` sets them in its process's environment before the engine starts, so `process.env` reads them as on the
@@ -1345,6 +1350,10 @@ How users get it (`website/docs/installation.md`):
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
+  Release and component downloads share their timeouts with the TypeScript compiler download
+  (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
+  and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
+  budget for each manual redirect in the release client.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.

@@ -1132,6 +1132,9 @@ pub(super) struct Components {
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
+    /// The resolved language the app's text is shaped in
+    /// ([`crate::i18n::text_locale`]).
+    pub(super) shaping_locale: crate::platform::Locale,
     /// The app listened to quit requests at the last commit: the platform
     /// was told its quit requests go to the app
     /// ([`crate::desktop::DesktopCommand::SetQuitOnRequest`]).
@@ -1292,6 +1295,7 @@ impl Default for Components {
             url_requests: Vec::new(),
             locale_request: None,
             text_locale: None,
+            shaping_locale: Environment::default().locale,
             asks_quit: false,
             main_thread: Vec::new(),
             next_url_open: 0,
@@ -1602,6 +1606,7 @@ impl<M: TextEngine> Core<M> {
             != before
         {
             self.localize_platform();
+            self.update_shaping_locale();
         }
     }
 
@@ -1633,6 +1638,21 @@ impl<M: TextEngine> Core<M> {
             != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages)
         {
             self.localize_platform();
+            self.update_shaping_locale();
+        }
+    }
+
+    /// Updates the resolved shaping locale and relayouts existing text and
+    /// inputs when the language the app displays in changes.
+    fn update_shaping_locale(&mut self) {
+        let _entered = self.components.runtime.enter();
+        let translations = crate::element::global::<crate::i18n::Translations>().get_untracked();
+        let env = self.components.environment;
+        let locale =
+            crate::i18n::text_locale(&translations, env.locale, env.locale_settings.languages);
+        if self.components.shaping_locale != locale {
+            self.components.shaping_locale = locale;
+            self.relayout_text();
         }
     }
 
@@ -1884,6 +1904,7 @@ impl<M: TextEngine> Core<M> {
         if language_changed {
             self.dirty_overlay_listeners();
             self.localize_platform();
+            self.update_shaping_locale();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
