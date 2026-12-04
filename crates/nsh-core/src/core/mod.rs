@@ -4368,13 +4368,15 @@ impl<M: TextEngine> Core<M> {
                 // placement, opening one) are checked where they are applied,
                 // so that nsh.json's launch attributes reach the main window
                 // while the app's own sets need `application`. Fitting a
-                // window's content is the core's own follow-up.
+                // window's content and the standard menus' labels in the
+                // app's language are the core's own follow-ups.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
                         && !desktop.is_core_handled()
                         && !matches!(
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
+                                | crate::desktop::DesktopCommand::SetMenuLabels(_)
                                 | crate::desktop::DesktopCommand::Request(
                                     crate::desktop::WindowRequest::SetContentSize { .. }
                                 )

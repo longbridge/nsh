@@ -35193,6 +35193,55 @@ mod rust_menus {
         assert!(first.commit().as_ref().and_then(labels_in).is_none());
     }
 
+    /// The menu labels are the core's own translation of the platform's
+    /// standard menus, not the app setting its application menu: an app
+    /// without `application` gets them, in its language, and no denial.
+    #[test]
+    fn menu_labels_reach_an_app_without_the_application_capability() {
+        use crate::platform::{Languages, Locale};
+        let mut c = core();
+        c.set_access(std::sync::Arc::new(crate::access::Access {
+            declared: crate::access::Capabilities::from_json(&serde_json::json!({
+                "network": { "hosts": ["*"] },
+            }))
+            .unwrap(),
+            granted: None,
+        }));
+        let mut env = crate::element::Environment {
+            os: Os::MacOs,
+            locale: Locale::parse("ja-JP").unwrap(),
+            ..Default::default()
+        };
+        env.locale_settings.languages = Languages::one(env.locale);
+        c.set_environment(env);
+        let batch = c.commit().unwrap();
+        let labels = batch.items.iter().filter_map(desktop).find_map(|command| {
+            if let DesktopCommand::SetMenuLabels(labels) = command {
+                Some((**labels).clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(labels.unwrap().label(MenuRole::Copy), "コピー");
+        assert!(c.denied.is_empty(), "{:?}", c.denied);
+        // The application menu itself is still what `application` grants.
+        let _ = c.apply_op(Op::Command {
+            id: ROOT_ID,
+            command: Command::Desktop(Box::new(DesktopCommand::SetMenu(None))),
+        });
+        let batch = c.commit();
+        assert!(
+            batch
+                .iter()
+                .flat_map(|b| &b.items)
+                .filter_map(desktop)
+                .next()
+                .is_none(),
+            "{batch:?}"
+        );
+        assert_eq!(c.denied.len(), 1, "{:?}", c.denied);
+    }
+
     #[test]
     fn mobile_platforms_hear_the_language_the_app_shows() {
         use crate::platform::{Languages, Locale};
@@ -63494,6 +63543,100 @@ fn an_own_box_holder_keeps_its_flex_item_inside_it() {
     };
     assert_eq!(laid(false), Some(300.0));
     assert_eq!(laid(true), Some(20.0));
+}
+
+/// Without a native header (desktop), a screen's drawn `header` is a view
+/// in its screen: a view in it is measured from the window, with the
+/// offset of whatever is beside the stack, so an overlay anchored to it
+/// opens at the view (#4227).
+#[test]
+fn a_view_in_a_drawn_header_is_measured_from_the_window() {
+    let mut c = core();
+    c.set_header_heights(crate::NO_NATIVE_HEADER.0, crate::NO_NATIVE_HEADER.1);
+    let insert = |parent, child| Op::Insert {
+        parent,
+        child,
+        before: None,
+    };
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 30,
+                tag: Tag::View,
+            },
+            style_op(
+                30,
+                &[
+                    ("flex", StyleValue::Number(1.0)),
+                    ("flexDirection", StyleValue::Str("row")),
+                ],
+            ),
+            Op::Create {
+                id: 20,
+                tag: Tag::View,
+            },
+            style_op(20, &[("width", StyleValue::Number(224.0))]),
+            Op::Create {
+                id: 2,
+                tag: Tag::Stack,
+            },
+            style_op(2, &[("flex", StyleValue::Number(1.0))]),
+            Op::Create {
+                id: 3,
+                tag: Tag::Screen,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::HeaderItem,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::HeaderSlot(crate::HeaderSlot::Header),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::View,
+            },
+            style_op(
+                6,
+                &[
+                    ("flexDirection", StyleValue::Str("row")),
+                    ("justifyContent", StyleValue::Str("flex-end")),
+                    ("height", StyleValue::Number(44.0)),
+                ],
+            ),
+            Op::Create {
+                id: 8,
+                tag: Tag::View,
+            },
+            style_op(
+                8,
+                &[
+                    ("width", StyleValue::Number(28.0)),
+                    ("height", StyleValue::Number(28.0)),
+                ],
+            ),
+            Op::Create {
+                id: 16,
+                tag: Tag::View,
+            },
+            style_op(16, &[("flex", StyleValue::Number(1.0))]),
+            insert(6, 8),
+            insert(4, 6),
+            insert(3, 4),
+            insert(3, 16),
+            insert(2, 3),
+            insert(30, 20),
+            insert(30, 2),
+            insert(ROOT_ID, 30),
+        ],
+    );
+    c.set_viewport(size_pt(1024.0, 480.0));
+    c.commit().unwrap();
+    let m = c.measure(8).expect("laid out");
+    assert_eq!(m.page.x.0, 1024.0 - 28.0);
+    assert_eq!(m.page.y.0, 0.0);
 }
 
 /// A row of two cells (50 wide each) with an image-like box (20×20) in the
