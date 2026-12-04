@@ -11,7 +11,7 @@
 //! row without a key pairs with none); of the rows paired, those that kept
 //! their order are [`DiffRun::Kept`] and the others [`DiffRun::Moved`].
 
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 
 use rustc_hash::FxHashMap;
 
@@ -317,6 +317,95 @@ fn match_keys<T, K: Copy + Eq + Hash>(
     new: &[T],
     key: impl Fn(&T) -> Option<K>,
 ) -> Vec<u32> {
+    if old.len().min(new.len()) < PARTITION_MIN {
+        return match_keys_in(old, new, |i| i as u32, key);
+    }
+    match_keys_split(old, new, key)
+}
+
+/// [`match_keys`] for long lists.
+fn match_keys_split<T, K: Copy + Eq + Hash>(
+    old: &[T],
+    new: &[T],
+    key: impl Fn(&T) -> Option<K>,
+) -> Vec<u32> {
+    // One table of every old key is far bigger than the caches, and each
+    // insert and lookup a miss. Rows split first by their key's hash into
+    // groups whose tables fit, keeping each group's rows in order (so the
+    // n-th occurrence of a key still meets its n-th).
+    let hasher = rustc_hash::FxBuildHasher;
+    // Middle bits: a table finds its slot by the low ones and tags it with
+    // the top ones, which a group's keys would otherwise all share.
+    // (A 32-bit target's hash is 32 bits.)
+    let shift = usize::BITS / 2;
+    let group = |k: &K| ((hasher.hash_one(k) >> shift) as usize) & ((1 << PARTITION_BITS) - 1);
+    let split = |rows: &[T]| {
+        let mut counts = vec![0u32; 1 << PARTITION_BITS];
+        let groups: Vec<u32> = rows
+            .iter()
+            .map(|row| match key(row) {
+                Some(k) => {
+                    let g = group(&k);
+                    counts[g] += 1;
+                    g as u32
+                }
+                None => NONE,
+            })
+            .collect();
+        let mut starts = Vec::with_capacity(counts.len() + 1);
+        let mut at = 0u32;
+        for &c in &counts {
+            starts.push(at);
+            at += c;
+        }
+        starts.push(at);
+        let mut fill = starts.clone();
+        let mut order = vec![0u32; at as usize];
+        for (i, &g) in groups.iter().enumerate() {
+            if g != NONE {
+                let slot = &mut fill[g as usize];
+                order[*slot as usize] = i as u32;
+                *slot += 1;
+            }
+        }
+        (starts, order)
+    };
+    let (old_starts, old_order) = split(old);
+    let (new_starts, new_order) = split(new);
+    let mut out = vec![NONE; new.len()];
+    let mut old_rows = Vec::new();
+    let mut new_rows = Vec::new();
+    for g in 0..1 << PARTITION_BITS {
+        let olds = &old_order[old_starts[g] as usize..old_starts[g + 1] as usize];
+        let news = &new_order[new_starts[g] as usize..new_starts[g + 1] as usize];
+        if olds.is_empty() || news.is_empty() {
+            continue;
+        }
+        old_rows.clear();
+        old_rows.extend(olds.iter().map(|&i| &old[i as usize]));
+        new_rows.clear();
+        new_rows.extend(news.iter().map(|&i| &new[i as usize]));
+        let found = match_keys_in(&old_rows, &new_rows, |i| olds[i], |row: &&T| key(row));
+        for (&j, i) in news.iter().zip(found) {
+            out[j as usize] = i;
+        }
+    }
+    out
+}
+
+/// Lists shorter than this match in one table.
+const PARTITION_MIN: usize = 1 << 16;
+/// Rows split into `1 << PARTITION_BITS` groups by key.
+const PARTITION_BITS: u32 = 8;
+
+/// [`match_keys`] in one table; `index` maps a position in `old` to the
+/// index it reports.
+fn match_keys_in<T, K: Copy + Eq + Hash>(
+    old: &[T],
+    new: &[T],
+    index: impl Fn(usize) -> u32,
+    key: impl Fn(&T) -> Option<K>,
+) -> Vec<u32> {
     // The first unmatched old row of each key, and the next of the same
     // key after each row.
     let mut head: FxHashMap<K, u32> = FxHashMap::default();
@@ -333,10 +422,11 @@ fn match_keys<T, K: Copy + Eq + Hash>(
                 return NONE;
             };
             let i = *first;
-            if i != NONE {
-                *first = next[i as usize];
+            if i == NONE {
+                return NONE;
             }
-            i
+            *first = next[i as usize];
+            index(i as usize)
         })
         .collect()
 }
@@ -382,6 +472,18 @@ mod tests {
 
     fn diff(old: &[u32], new: &[u32]) -> Option<ListDiff> {
         ListDiff::new(old, new)
+    }
+
+    #[test]
+    fn split_matching_pairs_rows_as_one_table_does() {
+        // Repeated keys, keys only on one side and rows without a key.
+        let key = |i: u32| (i % 7 != 0).then_some(u64::from(i % 1500));
+        let old: Vec<_> = (0..5000).map(key).collect();
+        let new: Vec<_> = (0..6000).rev().map(|i| key(i * 3 + 1)).collect();
+        assert_eq!(
+            super::match_keys_split(&old, &new, |k| *k),
+            super::match_keys_in(&old, &new, |i| i as u32, |k| *k),
+        );
     }
 
     #[test]
