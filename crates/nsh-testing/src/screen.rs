@@ -2370,6 +2370,18 @@ impl Screen {
         found
     }
 
+    /// True if view `id` is an `Input` or sits inside one.
+    pub(crate) fn in_input(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.kind == Some(ViewKind::Input) {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
+    }
+
     /// The texts of selectable view `area` that take part in its selection,
     /// in document order, as the backends list them
     /// (`selection::list_texts`): each text view, its text, its content box

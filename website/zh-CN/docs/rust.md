@@ -363,7 +363,7 @@ TypeScript 只显示文档注释中第一个标题之前的部分。写给 Rust 
 /// 接收 `cx` 让它成为一个 op，与 TS 在它之前做的 UI 改动按顺序执行。
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```

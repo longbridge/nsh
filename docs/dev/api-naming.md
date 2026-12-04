@@ -287,7 +287,7 @@ release (item 3 of the API review); where code differs from one, the rule wins a
     not granted. `null` stays an answer to a query with nothing there (`groupOf`, `posAtCoords` over nothing,
     `Storage.getItem` of an absent key, `ViewRef.measure()` of a view not in the tree), and a cancel resolves empty.
     `host.post` is fire-and-forget, as an event is: with no embedding app it is dropped.
-  - It is the rule of what JS calls: Rust's own API (`clipboard_string`, `pick_images`, `open_url`) answers a
+  - It is the rule of what JS calls: Rust's own API (`clipboard_text`, `pick_images`, `open_url`) answers a
     refusal as it answers a cancel, as GPUI's do.
   - A command that runs at the commit (a component's or ref's method with no result: `DockArea.selectTab`,
     `Diff.goToHunk`) cannot throw: given an unknown id or an index out of range it does nothing and logs a warning;
@@ -1025,6 +1025,14 @@ options object leaves `DragBy` as a displacement and allows both `drag` and `dra
 `nsh_testing::DragOptions` mirrors it as the last parameter of `Headless::drag` / `drag_and_hold` and the agents'
 `Native::drag` / `drag_and_hold`, with `hold: Option<Duration>`, so each gesture keeps one entry point in both
 languages. This is a test-driver extension without a corresponding GPUI control API.
+
+## Test clock pause
+
+`app.clock.pause()` / `resume()` follow Playwright's Clock API, which `runFor`, `fastForward` and `setSystemTime`
+already follow: Playwright's `pauseAt(time)` jumps to `time` and pauses there; NSH's `pause()` takes no time and
+pauses where the clock stands (a test that wants a jump first calls `fastForward` or `runFor`). As there, a frame the
+app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. Native
+agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
 ## Test multi-touch
 

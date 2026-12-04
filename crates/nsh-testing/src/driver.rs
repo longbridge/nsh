@@ -144,6 +144,16 @@ pub(crate) trait Driver: Send {
     fn run_for(&mut self, time: Duration) -> Result<(), String>;
     fn fast_forward(&mut self, time: Duration) -> Result<(), String>;
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String>;
+    /// Only the test's explicit steps move the manual clock from now on
+    /// (`clock.pause`).
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.pause"))
+    }
+    /// Steps move the manual clock again while the app animates
+    /// (`clock.resume`).
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Err(headless_only("clock.resume"))
+    }
     /// The oldest dialog not answered yet.
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest>;
     fn answer_dialog(&mut self, answer: DialogAnswer) -> Result<(), String>;
@@ -376,6 +386,12 @@ impl Driver for Headless {
     }
     fn set_system_time(&mut self, at: std::time::SystemTime) -> Result<(), String> {
         Headless::set_system_time(self, at)
+    }
+    fn pause_clock(&mut self) -> Result<(), String> {
+        Headless::pause_clock(self)
+    }
+    fn resume_clock(&mut self) -> Result<(), String> {
+        Headless::resume_clock(self)
     }
     fn pending_dialog(&mut self) -> Option<AlertDialogRequest> {
         Headless::pending_dialog(self).cloned()

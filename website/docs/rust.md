@@ -395,7 +395,7 @@ Rust docs:
 /// Taking `cx` makes it an op, run in order with the UI changes TS made before it.
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```

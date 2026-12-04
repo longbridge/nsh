@@ -508,14 +508,25 @@ Things that were found the hard way. Read the section of the area you change bef
   back by its own scale, a property the RenderThread applies (a scale in the view's display list would stay stale
   when an older backdrop's pre-draw records the view first, #2101); a view with nothing on screen
   (`getGlobalVisibleRect`) records nothing. Four glass views of about the screen's size, without shadows, slid at
-  34 ms a frame on an emulator, 12 ms after. Every blurred view still records and blurs its backdrop again on
-  every frame, also when nothing behind it changed: a drawer sliding over blurred panes makes each of them blur
-  again (31 ms a frame on the emulator, 17 ms with the panes not blurred). A blurred view's display list holds its
+  34 ms a frame on an emulator, 12 ms after. A backdrop records again only after something that may show in it
+  changed (`Backdrop.changed`, reported by the outermost `Box` for every invalidation under it), and it records into
+  a `Picture` that is drawn into its node, so the node refers to no render node of the window: hwui's
+  `RenderNode::prepareTreeImpl` takes a node reached twice in a frame as wholly damaged, so a node that referred to
+  the siblings made every backdrop replay and blur again whenever anything in them animated, even far outside the
+  blur (#4229). Software drawing cannot draw a WebView, a video, a view with a `RenderEffect` or on its own layer,
+  nor the blur of a backdrop over this one; a backdrop holding any of those still records into the node directly
+  (`Backdrop.needsRenderNodes`), and so does one whose content changes on frame after frame and takes over a
+  millisecond to draw in software (`Backdrop.COSTLY`). A blurred view's display list holds its
   backdrop node, so a backdrop that records it holds everything behind it a second time, and hwui's `prepareTree`
   walks a node once for every display list that draws it: the five stacked layers of a progressive blur (the
   gallery's Styles page) walked the window 31 times a frame, 37 ms of a Pixel 10 Pro's RenderThread while scrolling
   and 808 ms in the first frame. A view that draws nothing but its blurred backdrop (`Backdrop.onlyBlurs`) is left
   out of the backdrops behind it, which then blur what lies behind the whole stack: about 3 ms a frame.
+  A press ripple drawn into the picture first would start its press or release animation there, in software,
+  where Android 12+ skips it, and then draw on the RenderThread with animations that never started: a view drawn
+  before any backdrop showed no ripple (#4281). NSH's ripples (`Ripple`) draw nothing into a backdrop's picture,
+  and a backdrop over one that is pressed or still animating records into its node, where the animation starts
+  on the RenderThread and shows in the blur too.
 - **Android, hidden views lose their display lists**: HWUI drops the display list of a RenderNode no longer drawn,
   and `setVisibility` tells every view under the one that changes, whose background `Drawable.setVisible` calls
   `invalidateSelf`. A whole screen hidden and shown again therefore records all of its views again (22–36 ms for the
@@ -563,6 +574,13 @@ Things that were found the hard way. Read the section of the area you change bef
   with none, box-none away from its children, or alpha 0 (UIKit's hit test skips it) still passes it on. Views of
   other kinds under it (web views) do not check it. `tests/touch-routing/run.py` checks the routing on a device or
   emulator; `tests/covered-press.test.tsx` checks a Sheet with `nsh test --target android`.
+- **Android, `lifecycle()` and window focus**: the notification shade and system dialogs take the window's focus but
+  leave the activity resumed, so `lifecycle()` also follows the focus (`WindowFocus`): inactive while no window of the
+  app has it. NSH's own windows take it from the activity's too (a modal, an alert, a menu): each reports its focus
+  (`NshView`, `AppFocus.watch`), and a loss is decided once the reports of a hand-off have settled
+  (`WindowFocus.SETTLE_MS`; a gain at once), so they never make the app inactive. A new focus-taking window of NSH's needs
+  `AppFocus.watch`; windows NSH does not make (an embedding app's dialog, a WebView's native picker) count as other
+  windows. `tests/lifecycle-focus/run.py` checks the shade, an alert and a menu on a device or emulator.
 - **Android, an alert's first key**: Android focuses an `AlertDialog`'s positive button (NSH's last action) whatever
   its role, so a remote's first OK confirmed a destructive last action. It does so as the alert's window takes focus
   with keys, and on the first key after touches (in touch mode no button has focus until then).

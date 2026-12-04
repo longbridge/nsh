@@ -871,7 +871,7 @@ pub enum ListItemKey {
     /// The item's key, as the list names its items (a TSX `List`'s
     /// `keyExtractor`, else the item's `key` or `id`, else its index).
     Named(String),
-    /// The list is not the runtime's (a Rust component's `virtual_list`):
+    /// The list is not the runtime's (a Rust component's `list`):
     /// a list around it may name the item, else the row goes by its index.
     NotMine,
     /// The list is the runtime's but has no key for the row: its

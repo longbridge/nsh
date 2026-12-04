@@ -1825,10 +1825,11 @@ impl AppView {
                 if let Some(nodes) = kept {
                     control.keep_rendered(nodes);
                 }
-                for (id, text, start, ends) in changes {
+                for (id, text, start, ends, dragging) in changes {
                     let mut fields = vec![
                         ("text", nsh_core::PayloadValue::Str(text)),
                         ("start", nsh_core::PayloadValue::Number(f64::from(start))),
+                        ("dragging", nsh_core::PayloadValue::Bool(dragging)),
                     ];
                     // The core places them in list items.
                     if let Some(ends) = ends {

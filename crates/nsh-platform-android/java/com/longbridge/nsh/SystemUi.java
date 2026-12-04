@@ -155,6 +155,8 @@ final class SystemUi {
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
+        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);

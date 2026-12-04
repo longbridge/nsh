@@ -1386,10 +1386,17 @@ fn text_selection<'js>(
 ) -> rquickjs::Result<Value<'js>> {
     let ends = nsh_core::selection::ITEM_FIELDS;
     let obj = rquickjs::Object::new(cx.clone())?;
+    let mut has_dragging = false;
     for (key, value) in fields {
         if !ends.iter().any(|(k, o)| key == k || key == o) {
+            if *key == "dragging" {
+                has_dragging = true;
+            }
             obj.set(*key, payload_value(cx, value)?)?;
         }
+    }
+    if !has_dragging {
+        obj.set("dragging", false)?;
     }
     let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
     for ((key, offset), name) in ends.into_iter().zip(["anchor", "focus"]) {
