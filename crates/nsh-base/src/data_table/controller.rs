@@ -2228,7 +2228,7 @@ impl Dt {
 
     pub(crate) fn copy_selection(&self) {
         if let Some(text) = self.selection_text() {
-            drop(set_clipboard(text));
+            drop(set_clipboard_text(text));
         }
     }
 }

@@ -2180,7 +2180,7 @@ fn module_cx(ty: &Type) -> bool {
 /// `undefined` (`void`) when it returns nothing (JS calls it and moves on,
 /// and a wrong argument throws);
 /// an `async fn` runs as a task of the core with the free functions views
-/// use (`dialog(..)`, `clipboard_string()`, ...), a `Promise` (of `void`
+/// use (`dialog(..)`, `clipboard_text()`, ...), a `Promise` (of `void`
 /// too). Parameters
 /// are [`JsValue`] types (a trailing `Option` is optional), instances
 /// (`Instance<T>`) and JS functions (`Callback<A, R>`; `#[args(name,

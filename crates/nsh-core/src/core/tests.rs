@@ -21666,7 +21666,7 @@ mod components {
         view()
             .child(text(move || format!("pasted {}", pasted.get())))
             .child(view().h(px(10.0)).on_press(move |_: &()| {
-                let (has, text) = (clipboard_has_string(), clipboard_string());
+                let (has, text) = (clipboard_has_text(), clipboard_text());
                 spawn(async move {
                     let value = if has.await { text.await } else { "-".into() };
                     pasted.set(value);
@@ -21760,7 +21760,7 @@ mod components {
             .child(text(move || format!("copied {}", results.get())))
             .child(view().h(px(10.0)).on_press(move |_: &()| {
                 let (first, second) = (
-                    set_clipboard("a"),
+                    set_clipboard_text("a"),
                     set_clipboard_item(ClipboardItem {
                         text: "b".into(),
                         html: Some("<b>b</b>".into()),

@@ -1821,7 +1821,7 @@ impl Cx {
             .label(label)
             .on_press(move || {
                 if copy {
-                    drop(set_clipboard(event.code.code.clone()));
+                    drop(set_clipboard_text(event.code.code.clone()));
                     let _ = done.spring(
                         1.0,
                         Spring {
@@ -2635,7 +2635,7 @@ fn context_menu(
                             press_link(scope, links, url, Modifiers::default())
                         }
                         (TextViewMenuItem::COPY_LINK, Some(url)) => {
-                            drop(set_clipboard(url.to_string()))
+                            drop(set_clipboard_text(url.to_string()))
                         }
                         _ => {}
                     }
