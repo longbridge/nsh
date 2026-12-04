@@ -74,8 +74,8 @@ final class SharedFlight extends Drawable {
 
     /**
      * Moves the views to progress `t` (0: on the page, 1: on the page below).
-     * A pair whose views are not laid out yet (a page just pushed lays out
-     * in the frame after) starts flying the first time they are.
+     * A pair whose views have no frame yet starts flying the first time
+     * both do.
      */
     void place(float t) {
         if (ended) return;
@@ -125,8 +125,9 @@ final class SharedFlight extends Drawable {
         return a + (b - a) * t;
     }
 
+    /** Whether `v` has its frame: the core places NSH's views itself, so `isLaidOut` does not tell. */
     private static boolean laidOut(View v) {
-        return v.isLaidOut() && !v.isLayoutRequested() && v.getWidth() > 0 && v.getHeight() > 0;
+        return v.getWidth() > 0 && v.getHeight() > 0;
     }
 
     private static boolean inside(View v, View screen) {
