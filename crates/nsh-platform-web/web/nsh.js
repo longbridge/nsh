@@ -8151,7 +8151,12 @@ class Player {
         video.load();
       }
     }
-    el._progressInterval = progressInterval > 0 ? progressInterval : 250;
+    const nextProgressInterval = progressInterval > 0 ? progressInterval : 250;
+    if (nextProgressInterval !== el._progressInterval && el._progressTimer) {
+      clearInterval(el._progressTimer);
+      el._progressTimer = setInterval(el._progress, nextProgressInterval);
+    }
+    el._progressInterval = nextProgressInterval;
     video.muted = muted;
     video.volume = Math.min(1, Math.max(0, volume));
     try {
@@ -8195,6 +8200,7 @@ class Player {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
     };
+    el._progress = progress;
     let buffering = false;
     const buffer = (on) => {
       if (buffering === on) return;
