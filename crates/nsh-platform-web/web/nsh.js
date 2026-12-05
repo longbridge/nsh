@@ -8792,6 +8792,8 @@ class Player {
     }, (err) => {
       // A `pause()` or a new load interrupts a pending `play()`: not a failure.
       if (err?.name === "AbortError") return;
+      // A failed load sets the element's `error`: its `error` event reports it.
+      if (el.error) return;
       this.playerFail(
         player,
         err?.name === "NotAllowedError" ? "not-allowed" : err?.name === "NotSupportedError" ? "not-supported" : "failed",
