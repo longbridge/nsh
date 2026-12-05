@@ -6145,6 +6145,13 @@ class Player {
     const el = this.view(id);
     if (!el) return;
     el._ops = ops;
+    // An image whose download failed is asked for again when the app draws
+    // it again, not on every frame an animated value redraws the canvas.
+    for (const [name, uri] of ops) {
+      if (name !== "drawImage") continue;
+      const src = this.asset(uri);
+      if (this.images.get(src)?.failed) this.images.delete(src);
+    }
     this.drawSoon(el);
   }
 
@@ -6404,11 +6411,20 @@ class Player {
         entry.ready = true;
         for (const w of entry.waiting) this.drawSoon(w);
       };
+      // A failed download is not tried again by the draws that follow (an
+      // animated canvas draws every frame): it stays failed until a new
+      // drawing (`op_cv`) forgets it, and the next draw asks again.
+      img.onerror = () => {
+        entry.failed = true;
+        entry.waiting.clear();
+      };
       this.setImageSource(img, uri, src);
       this.images.set(src, entry);
     }
-    if (!entry.ready) entry.waiting.add(el);
-    return entry.ready ? entry.img : null;
+    if (entry.ready) return entry.img;
+    if (entry.failed) return null;
+    entry.waiting.add(el);
+    return null;
   }
 
   // Gestures

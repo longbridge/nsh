@@ -3904,6 +3904,139 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
   assert.deepEqual(drawn, ["clean"]);
 });
 
+test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "the first drawing asks for it");
+    assert.deepEqual(drawn, [], "it draws nothing before it loads");
+    made[0].onerror();
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+    made[1].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[1]], "and it draws once that one loads");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image whose download failed is not requested again by a redraw an animated value causes", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => new Proxy({}, { get: () => () => {} }) },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onerror();
+    player.op_a(["a", view._id, "canvas:0", "0.5"]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "an animated redraw does not ask again");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image that loaded is not requested again by a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[0]], "the drawing draws it");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "a loaded image is not asked for again");
+    assert.deepEqual(drawn, [made[0], made[0]], "and the new drawing draws it");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
 test("a frame the browser refuses shows the view's children, and the frame goes on with the others", () => {
   const refuse = () => {
     throw new Error("SecurityError: the canvas has been tainted by cross-origin data");
