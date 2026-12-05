@@ -88,7 +88,7 @@ const copy = isZh
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key !== '/' || modal?.open) return;
+    if (event.key !== '/' || event.metaKey || event.ctrlKey || modal?.open) return;
     const target = event.target as HTMLElement | null;
     if (target && (/^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) || target.isContentEditable)) return;
     event.preventDefault();

@@ -255,6 +255,7 @@ impl Headless {
                 return Ok(false);
             }
             let mut event = view_key_event(&stroke);
+            event.timestamp = self.event_time(self.clock.now());
             let captured = self.screen.captures_key(view, &stroke);
             event.default_prevented = captured;
             // The platform sends the key whatever the view reports itself:
@@ -408,6 +409,7 @@ impl Headless {
             && !self.screen.hosts_native(view)
         {
             let mut up = view_key_event(&stroke);
+            up.timestamp = self.event_time(self.clock.now());
             up.default_prevented = self.screen.captures_key(view, &stroke);
             self.engine
                 .control()

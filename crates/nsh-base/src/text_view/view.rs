@@ -673,6 +673,9 @@ struct Cx {
     /// How many lists the blocks being made are in (a copy keeps the depth
     /// it was made at, for content made later).
     list_depth: std::cell::Cell<u8>,
+    /// Inside a checked task item's content: its muted, struck-through
+    /// style is inherited, so the items nested in it reset it.
+    in_done: std::cell::Cell<bool>,
     /// Which task item of the document the next one made is (a copy keeps
     /// its place, for content made later).
     task: std::cell::Cell<u32>,
@@ -716,6 +719,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
+            in_done: std::cell::Cell::new(false),
             task: std::cell::Cell::new(0),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
@@ -1274,15 +1278,22 @@ impl Cx {
                         .line_through()
                         .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
                 });
-            let row = view().flex_row().map(|v| {
-                if terminal {
-                    v
-                } else if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
-                }
-            });
+            // A checked item's style is its own: an item nested in one,
+            // its marker included, takes the document's again.
+            let row = view()
+                .flex_row()
+                .when(self.in_done.get(), |v| {
+                    v.text_color(move || theme().foreground).no_underline()
+                })
+                .map(|v| {
+                    if terminal {
+                        v
+                    } else if task {
+                        v.gap(px(8.0)).ps(px(1.5))
+                    } else {
+                        v.ps(px(LIST_INDENT))
+                    }
+                });
             // Before the content when a box, inside it (placed over the
             // indent) when a bullet or a number.
             // In a terminal the marker is text before the content, always.
@@ -1295,7 +1306,9 @@ impl Cx {
             // the texts in tree order, and a marker comes before the
             // item's text and its nested lists, as it reads.
             let content = content.child(inside);
+            let in_done = self.in_done.replace(done);
             let content = self.blocks(content, &item.children, &key, tail && i + 1 == n);
+            self.in_done.set(in_done);
             self.part(row, Part::ListItem)
                 .child(before)
                 .child(self.part(content, Part::ListItemContent))
@@ -1340,41 +1353,16 @@ impl Cx {
         column = column.children(self.list_rows(shape, items, &key, false, 0..1));
         for from in (1..count - 1).step_by(RUN) {
             let end = (from + RUN).min(count - 1);
-            let mut copy = String::new();
-            let plain = items[from..end].iter().enumerate().all(|(i, item)| {
+            let plain = items[from..end].iter().all(|item| {
                 let [Block::Paragraph { content, .. }] = &item.children[..] else {
                     return false;
                 };
-                if item.checked.is_some() || !copyable_inlines(content) {
-                    return false;
-                }
-                if i != 0 {
-                    copy.push('\n');
-                }
-                let line_start = copy.len();
-                let marker = if *ordered {
-                    std::borrow::Cow::Owned(format!("{}.", *start as usize + from + i))
-                } else {
-                    std::borrow::Cow::Borrowed(bullet(0))
-                };
-                // Match `nsh_core::selection::marker_of`: copies prepend markers up to 4 chars.
-                if marker.chars().count() <= 4 {
-                    copy.push_str(&marker);
-                    copy.push(' ');
-                }
-                let text_start = copy.len();
-                super::document::inline_text(content, &mut copy);
-                if copy.len() == text_start {
-                    // Empty items have no selected characters, so `SelectionModel` omits their marker.
-                    copy.truncate(line_start);
-                }
-                true
+                item.checked.is_none() && copyable_inlines(content)
             });
             if !plain {
                 column = column.children(self.list_rows(shape, items, &key, false, from..end));
                 continue;
             }
-            let copy: SharedString = copy.into();
             let revealed = shown.run(from);
             let block = row.block.clone();
             let cx = context.clone();
@@ -1418,22 +1406,31 @@ impl Cx {
                 let Block::List { items, .. } = &*block else {
                     unreachable!()
                 };
-                let rows = items[from..end]
-                    .iter()
-                    .zip(copy.split('\n'))
-                    .enumerate()
-                    .map(|(i, (item, line))| {
-                        let [Block::Paragraph { content, .. }] = &item.children[..] else {
-                            unreachable!()
-                        };
-                        let mut plain = String::new();
-                        super::document::inline_text(content, &mut plain);
-                        let marker = line.strip_suffix(plain.as_str()).unwrap_or_default();
-                        text("")
-                            .when(!marker.is_empty(), |t| t.child(text(marker.to_owned())))
-                            .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
-                            .when(cx.selectable, |t| t.select_text())
-                    });
+                let (ordered, start, _) = shape;
+                let rows = items[from..end].iter().enumerate().map(|(i, item)| {
+                    let [Block::Paragraph { content, .. }] = &item.children[..] else {
+                        unreachable!()
+                    };
+                    let mut plain = String::new();
+                    super::document::inline_text(content, &mut plain);
+                    let marker = if ordered {
+                        std::borrow::Cow::Owned(format!("{}.", start as usize + from + i))
+                    } else {
+                        std::borrow::Cow::Borrowed(bullet(0))
+                    };
+                    // Match `nsh_core::selection::marker_of` and `SelectionModel`:
+                    // copies prepend markers up to 4 chars, and an empty item has no
+                    // selected characters to take one.
+                    let marker = if !plain.is_empty() && marker.chars().count() <= 4 {
+                        format!("{marker} ")
+                    } else {
+                        String::new()
+                    };
+                    text("")
+                        .when(!marker.is_empty(), |t| t.child(text(marker)))
+                        .children(cx.inlines(content, &format!("{key}.{}.0", from + i)))
+                        .when(cx.selectable, |t| t.select_text())
+                });
                 vec![
                     view()
                         .flex_col()

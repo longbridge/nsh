@@ -1145,3 +1145,71 @@ fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
         );
     }
 }
+
+/// The labels of the paragraphs a long document has mounted.
+fn mounted_rows(app: &Headless) -> usize {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| {
+            n.text
+                .as_ref()
+                .is_some_and(|t| t.text.text.starts_with("row"))
+        })
+        .count()
+}
+
+/// While a long document's viewport is being resized (a zoom, a live
+/// resize), its window mounts no more blocks: each step re-wraps those
+/// already mounted. Once the size stays put, the window takes the new
+/// viewport's (#4353).
+#[test]
+fn long_document_window_grows_only_after_resize_settles() {
+    let labels: Vec<String> = (0..400).map(|i| format!("row{i:03}")).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(300.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || ResizableEditorProps {
+                session: Some(session(doc.clone())),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.wait(Duration::from_millis(300)).unwrap();
+    let before = mounted_rows(&app);
+    assert!(before > 0 && before < 400, "a window of rows, got {before}");
+
+    // A little taller (the height alone, so the blocks keep their
+    // heights): the blocks mounted for 300pt still cover 400pt.
+    app.set_viewport(Size::new(px(400.0), px(400.0))).unwrap();
+    let resizing = mounted_rows(&app);
+    assert!(
+        resizing <= before,
+        "the window grew during the resize: {before} -> {resizing}"
+    );
+    // The visible part stays mounted all the same.
+    assert!(app.shows("row000"));
+
+    app.wait_until(
+        "the window grows once settled",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes()
+                .into_iter()
+                .filter(|n| {
+                    n.text
+                        .as_ref()
+                        .is_some_and(|t| t.text.text.starts_with("row"))
+                })
+                .count()
+                > before
+        },
+    )
+    .expect("the window should take the taller viewport's blocks after the resize");
+}

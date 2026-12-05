@@ -2694,33 +2694,43 @@ impl<M: TextEngine> Core<M> {
                 self.apply_actions();
                 self.settle(call, result);
             }
-            RustCall::Task(start) => match caught(start) {
-                Ok(future) => {
-                    let executor = Rc::downgrade(&self.components.executor);
-                    let pending =
-                        crate::element::quit::Pending::new(&self.components.executor.calls);
-                    // A task of the root: it never goes away.
-                    crate::element::task::spawn_raw(
-                        &self.components.executor,
-                        ROOT_ID,
-                        Box::pin(async move {
-                            let result = crate::element::module::catching(future).await;
-                            drop(pending);
-                            match executor.upgrade() {
-                                Some(executor) if call != 0 => {
-                                    executor.act(Action::Return(call, result));
-                                }
-                                _ => {
-                                    if let Err(e) = &result {
-                                        log::warn!(target: "js", "an async call into Rust failed: {e}");
+            RustCall::Task(start) => {
+                // A listener's mark another path left behind is not this
+                // start's.
+                crate::element::take_listens();
+                match caught(start) {
+                    Ok(future) => {
+                        let executor = Rc::downgrade(&self.components.executor);
+                        // A listener's task (`CallCx::listen`) waits for events
+                        // for the VM's life: it never counts as work in
+                        // progress, or the app would never be idle. Other tasks
+                        // count until they end.
+                        let pending = (!crate::element::take_listens()).then(|| {
+                            crate::element::quit::Pending::new(&self.components.executor.calls)
+                        });
+                        // A task of the root: it never goes away.
+                        crate::element::task::spawn_raw(
+                            &self.components.executor,
+                            ROOT_ID,
+                            Box::pin(async move {
+                                let result = crate::element::module::catching(future).await;
+                                drop(pending);
+                                match executor.upgrade() {
+                                    Some(executor) if call != 0 => {
+                                        executor.act(Action::Return(call, result));
+                                    }
+                                    _ => {
+                                        if let Err(e) = &result {
+                                            log::warn!(target: "js", "an async call into Rust failed: {e}");
+                                        }
                                     }
                                 }
-                            }
-                        }),
-                    );
+                            }),
+                        );
+                    }
+                    Err(message) => self.settle(call, Err(message.into())),
                 }
-                Err(message) => self.settle(call, Err(message.into())),
-            },
+            }
             RustCall::Method(host, method) if self.view_pending(host) => {
                 // Called from its ref, which the app gets as the component
                 // is made, before its view is (`render_components`).

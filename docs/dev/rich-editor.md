@@ -181,7 +181,12 @@ Rust uses `RichEditor::on_content_size_change`, whose listener receives
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
 (`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
-`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
+Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
+while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
+(`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
+drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
+the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
@@ -190,8 +195,15 @@ when the caret moves and once it holds 256 bytes; on iOS it is set to the text o
 instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held Delete (and speeds up to words) only
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
-character it holds is a line of it, and the candidates open where its text ends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
+character it holds is a line of it, and the candidates open where its text ends. Because `empty_sink` can run more than
+once before the platform's next text report (for example a caret move or 8-byte context refill applied by AppKit,
+followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
+keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
+the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
+again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+`Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
+50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
+the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
 caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
 `shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
 than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
@@ -199,7 +211,20 @@ too, and the sink set again. UIKit reports the caret a deletion leaves, at the r
 text, which the engine can take a turn later: the editor does not follow that caret (`sink_selection`), or its own
 would step back over the text about to go and the deletion, made there, take the character before it ("abcd|" to
 "ab|d"). Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
-marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
+marks (origin `Input`). A change that deletes and types at once (autocorrect, a picked suggestion) is one replacement
+of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
+text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
+(`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
+take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
+`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
+at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
+platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
+for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
+before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
+next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
+move there from being followed.
+While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust
@@ -224,7 +249,20 @@ first and the next press moves past it (`inline_node_beside`, prosemirror-view's
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's).
+stays bound for the plugins' own, a suggestion's). The keyboard's trackpad on iOS 17 and later (the space bar held, two
+fingers on an iPad's keyboard) moves the editor's caret, not the sink's: the sink listens to the internal
+`onFloatingCursor` (`EventKind::FloatingCursor`: `phase` `start`, `move` or `end`, and `position`, the trackpad's point
+in the sink), so UIKit's floating cursor, which walks the caret through the text the sink holds, does not run
+(`Rv::floating_cursor`). Only the point's moves count: each puts the caret at the text nearest the caret's middle at the
+start moved by as much (`hit`, anywhere in the document, scrolled into view), as a text view's floating cursor. The
+point goes as far as the content box's edges or, along a table's rows, as the table's first and last columns
+(`table_reach`), which the table scrolls to show; a move past them moves the start on, so turning back moves the caret
+at once. When the caret's table scrolls sideways to show it, the start moves with what the table shows
+(`Floating::table`), or the caret would run a column ahead at each move. The caret is drawn steady meanwhile, the sink
+keeps the text it held at the start, and the end (or the sink's blur, as UIKit reports the end to the input that has the
+focus then) sets the sink to the text before the caret. During a composition the trackpad leaves the caret alone. iOS 15
+and 16 bound the trackpad's point to the sink, a point wide, so there the input does not report it and UIKit's floating
+cursor runs (`reports_trackpad`).
 Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_on` per ancestor, then
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection (a press inside an inline node view's box
 selects its node without Shift or Mod: `inline_view_at`, after prosemirror-view's `selectClickedLeaf`; an inline

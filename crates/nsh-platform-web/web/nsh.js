@@ -690,6 +690,12 @@ function clipChars(text, max) {
   return text.slice(0, end);
 }
 
+/** Selects `field`'s text. An email field has no ranges, and throws on one: all of it, or nothing. */
+function setFieldSelection(field, start, end) {
+  if (field.type !== "email") field.setSelectionRange(start, end);
+  else if (start === 0 && end === field.value.length) field.select();
+}
+
 /**
  * The key of a key event as `nsh_key` takes it (-1: none): the character
  * it types without modifiers, or, when Shift or Option change it or the
@@ -708,6 +714,15 @@ function keyCode(e) {
   if (/^Key[A-Z]$/.test(c)) return c.charCodeAt(3) + 32;
   if (/^(Digit|Numpad)[0-9]$/.test(c)) return c.charCodeAt(c.length - 1);
   return CODE_CHARS[c]?.charCodeAt(0) ?? -1;
+}
+
+/**
+ * Whether an input method takes key event `e`. Safari clears `isComposing`
+ * before the Return or Escape that ends a composition; only its 229 tells.
+ * Android's keyboards send 229 for other keys too, outside a composition.
+ */
+function composes(e) {
+  return e.isComposing || (e.keyCode === 229 && (e.key === "Enter" || e.key === "Escape"));
 }
 
 /**
@@ -818,6 +833,19 @@ function cssClass(text, weight = 2) {
   const name = `nsh-${(h >>> 0).toString(16).padStart(8, "0")}`;
   defineClass(name, text, false, weight);
   return name;
+}
+
+/** Marks `el`'s inline transform as transiently owned by navigation/modal motion. */
+function setTransientTransform(el, value) {
+  el._transientTransform = true;
+  el.style.transform = value;
+}
+
+/** Releases transient transform ownership and restores `el`'s active animation or static style transform. */
+function restoreTransform(el) {
+  el._transientTransform = false;
+  const base = el._animation?.transform || el._transform || "";
+  if (el.style.transform !== base) el.style.transform = base;
 }
 
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
@@ -1456,11 +1484,11 @@ class Player {
         measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
-          const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
+          const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
           const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
           // DOM layout cannot grow wasm memory, so this view stays valid.
-          const output = new Float32Array(this.wasm.memory.buffer, op, count * 2);
+          const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
         },
         font_ascent: (fp, fl) => this.metrics(this.str(fp, fl))[0],
@@ -1899,11 +1927,11 @@ class Player {
   // Memory --------------------------------------------------------------
 
   str(ptr, len) {
-    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr, len));
+    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
   bytes(ptr, len) {
-    return new Uint8Array(this.wasm.memory.buffer, ptr, len);
+    return new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0);
   }
 
   /**
@@ -1971,7 +1999,7 @@ class Player {
     const passed = strings.map((s) => {
       const data = typeof s === "string" ? encoder.encode(s) : s;
       const ptr = this.wasm.nsh_alloc(data.length);
-      new Uint8Array(this.wasm.memory.buffer, ptr, data.length).set(data);
+      new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, data.length).set(data);
       return [ptr, data.length];
     });
     try {
@@ -1986,7 +2014,7 @@ class Player {
    * this way, as the one copy in WebAssembly. */
   give(bytes) {
     const ptr = this.wasm.nsh_alloc(bytes.length);
-    new Uint8Array(this.wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, bytes.length).set(bytes);
     return ptr;
   }
 
@@ -2004,8 +2032,8 @@ class Player {
         files[i] = null;
         const ptr = this.give(bytes);
         // After `give`: growing the memory detaches the views made before.
-        const view = new DataView(this.wasm.memory.buffer, table, size);
-        view.setUint32(i * 8, ptr, true);
+        const view = new DataView(this.wasm.memory.buffer, table >>> 0, size);
+        view.setUint32(i * 8, ptr >>> 0, true);
         view.setUint32(i * 8 + 4, bytes.length, true);
       }
       return f(table, files.length);
@@ -2763,6 +2791,11 @@ class Player {
     if (this.readingHosts?.size) this.orderReading();
     if (this.relating?.size) this.linkRelations();
     if (this.viewportOverlays) this.syncFloats();
+    if (this.focusing?.size) {
+      const focusing = this.focusing;
+      this.focusing = null;
+      for (const el of focusing) if (this.view(el._id) === el) this.focusPressable(el);
+    }
     if (this.autoFocusing?.size) this.focusAppeared();
   }
 
@@ -3181,12 +3214,17 @@ class Player {
     defineClass(own ? this.classPrefix + name : name, text, own);
   }
 
-  /** Visual style: its class replaces the previous one; the frame and
-   * animated properties are inline. */
-  op_s([, id, css, border, tint, ...corners]) {
+  /** Visual style: its class replaces the previous one; the frame,
+   * style transform, and animated properties are inline. */
+  op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    const nextTransform = transform || "";
+    if (nextTransform !== (el._transform || "")) {
+      el._transform = nextTransform;
+      if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
+    }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
@@ -3292,6 +3330,14 @@ class Player {
     // The animator sends every bound value with each batch. Compared with
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
+    if (prop === "transform" && value === "") {
+      el._animation[prop] = "";
+      if (!el._transientTransform) {
+        const base = el._transform || "";
+        if (el.style.transform !== base) el.style.transform = base;
+      }
+      return;
+    }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
@@ -3308,7 +3354,7 @@ class Player {
     el.style.setProperty(prop, value);
   }
 
-  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies]) {
+  op_t([, id, cx, cy, , , runs, styles, selectable, selection, color, backgrounds, links, copies, label]) {
     const el = this.view(id);
     if (!el) return;
     // What its attachments copy as (`copyText`): `[offset, text, run,
@@ -3321,7 +3367,9 @@ class Player {
     el.classList.toggle("nsh-noselect", selectable === false);
     // Its `--nsh-selection`.
     swapClass(el, "_selection", this.styleClass(selection));
-    el._textLabel = runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
+    // Named by all of it (`label`, sent when a line limit cut it), not by
+    // the lines left and their `…`.
+    el._textLabel = label ?? runs.map((r) => r[2] + (r[6] ?? "")).join("").trimEnd();
     if (el._props?.label == null) {
       if (el._field) this.fieldAria(el, el._field);
       else el.setAttribute("aria-label", el._textLabel);
@@ -3908,6 +3956,13 @@ class Player {
    * click; one a click focused becomes keyboard focused. */
   focusPressable(el) {
     if (el.tabIndex !== 0) return;
+    if (el.isConnected === false || el._leftWith) {
+      // A reused popup item may still be detached or leaving with its old
+      // popup when its focus command runs. Focus it after the batch puts it
+      // back and finishes removals; the browser ignores or undoes it now.
+      (this.focusing ??= new Set()).add(el);
+      return;
+    }
     if (document.activeElement === el) {
       if (!el._keyFocus) this.keyFocus(el);
       return;
@@ -4119,12 +4174,19 @@ class Player {
     } else {
       el._srcKey = null;
     }
-    if (el._src === src) return;
+    if (el._src === src) {
+      this.applyTint(el);
+      return;
+    }
     el._src = src;
     el._failed = false;
-    if (el._ph) el._ph.classList.remove("nsh-hidden");
+    if (el._ph) {
+      clearTimeout(el._phTimer);
+      el._ph.classList.remove("nsh-hidden");
+    }
     if (!src) {
       img.removeAttribute("src");
+      this.applyTint(el);
       return;
     }
     // After the batch: its events may come after its props.
@@ -4147,7 +4209,12 @@ class Player {
     if (done) return done;
     let text = this.svgTexts.get(src);
     if (text === undefined) {
-      text = fetch(src).then((r) => (r.ok ? r.text() : "")).catch(() => "");
+      // A failed download is no text and is not kept; forget it after this
+      // task, though, or `op_img`'s ask as it settles would fetch again.
+      const forget = () => setTimeout(() => this.forgetColoredSvgs(src));
+      text = fetch(src)
+        .then((r) => (r.ok ? r.text() : (forget(), "")))
+        .catch(() => (forget(), ""));
       this.svgTexts.set(src, text);
     }
     const make = (text) => {
@@ -6361,20 +6428,37 @@ class Player {
     if (!el) return;
     let field = el._field;
     const tag = config.multiline ? "TEXTAREA" : "INPUT";
+    // The field the new kind replaces, if any: the text and the edit count
+    // are the user's (the core sends a value only when it changes), and the
+    // selection and the focus move with them, as on iOS and macOS.
+    let restoreFocus = false;
+    let restoreSelection = null;
     if (!field || field.tagName !== tag) {
-      field?.remove();
+      const old = field;
+      const value = old ? old.value : "";
+      const known = old ? old._known : "";
+      const count = old ? old._count : 0;
+      // An email field has no selection range (`selectionStart` is null).
+      const range = old && old.type !== "email" ? [old.selectionStart, old.selectionEnd] : null;
+      const focused = !!old && document.activeElement === old;
+      old?.remove();
       field = document.createElement(tag);
       field.className = "nsh-field";
-      field._count = 0;
+      field.value = value;
+      field._count = count;
       // The text last reported or set: an `input` event that leaves it
       // (a composition's end in Safari, after the text it committed was
       // reported) reports nothing.
-      field._known = "";
+      field._known = known;
       this.wireInput(el, field);
       el._field = field;
       el.append(field);
       if (el._content) this.placeContent(el);
       else this.fieldStop(el);
+      if (focused) {
+        restoreFocus = true;
+        restoreSelection = range;
+      }
     }
     swapClass(field, "_class", this.styleClass(css));
     this.fieldAria(el, field);
@@ -6417,6 +6501,17 @@ class Player {
       // Focused once the batch has put it in the page (`focusAppeared`).
       (this.autoFocusing ??= new Set()).add(el);
     }
+    // Focused and placed after its type and `_config` are set: its focus
+    // listener selects all for `selectTextOnFocus`, and the user's selection
+    // goes back after that. `_selectOnUp` is cleared so a later mouseup does
+    // not select all again.
+    if (restoreFocus) {
+      field.focus();
+      if (restoreSelection?.[0] != null && field.type !== "email") {
+        setFieldSelection(field, restoreSelection[0], restoreSelection[1]);
+      }
+      field._selectOnUp = false;
+    }
   }
 
   wireInput(el, field) {
@@ -6450,8 +6545,13 @@ class Player {
       // A key a shortcut takes (`keyDown`, after this) is the shortcut's
       // alone, as on the native platforms, where the field never sees it: a
       // RichEditor would delete twice on Backspace, and a Return an
-      // autocomplete list binds would submit the field as well.
-      const taken = consumedShortcut(this.shortcut(e, true));
+      // autocomplete list binds would submit the field as well. The match
+      // is made once, here, before the field acts on the key: `keyDown`
+      // reuses it, so that a table the field's own events change (a submit
+      // that rebinds Return) does not match the same key again.
+      const found = this.shortcut(e, true);
+      this.fieldKey = { event: e, found };
+      const taken = consumedShortcut(found);
       if (el._events.has("onKeyPress") && !taken) {
         const key = e.key === "Backspace" || e.key === "Enter" || e.key === "Escape" || e.key?.length === 1 ? e.key : null;
         if (key) this.event(el._id, "onKeyPress", { key });
@@ -6485,14 +6585,14 @@ class Player {
       field._selectOnUp = false;
       if (field.selectionStart !== field.selectionEnd) return;
       e.preventDefault();
-      field.setSelectionRange(0, field.value.length);
+      setFieldSelection(field, 0, field.value.length);
       this.selectionChanged(el, field);
     });
     field.addEventListener("focus", () => {
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
-        field.setSelectionRange(0, field.value.length);
+        setFieldSelection(field, 0, field.value.length);
         field._selectOnUp = true;
         this.selectionChanged(el, field);
       }
@@ -6637,20 +6737,20 @@ class Player {
     // A file manager's files are local paths the page cannot read: their
     // `file:` URLs, when the browser lists them.
     const uris = (data?.getData("text/uri-list") ?? "").split(/\r?\n/).filter((u) => u.startsWith("file:"));
-    Promise.all(read.map((f) => f.arrayBuffer())).then((buffers) => {
+    Promise.all(read.map((f) => f.arrayBuffer().catch(() => null))).then((buffers) => {
       const json = JSON.stringify({
         text,
         html,
-        files: files.map((f) => {
+        files: files.flatMap((f) => {
           const i = read.indexOf(f);
           const name = f.name || "image.png";
-          return i < 0
-            ? { name, type: f.type, size: f.size, read: false }
-            : { name, type: f.type, size: buffers[i].byteLength };
+          if (i < 0) return { name, type: f.type, size: f.size, read: false };
+          // Unreadable (a folder): left out, as from a drop.
+          return buffers[i] ? { name, type: f.type, size: buffers[i].byteLength } : [];
         }),
         uris,
       });
-      const bytes = buffers.map((b) => new Uint8Array(b));
+      const bytes = buffers.filter(Boolean).map((b) => new Uint8Array(b));
       buffers.length = 0;
       this.call(() => this.withStrings([json], (jp, jl) => this.withFiles(bytes, (fp, fl) => this.wasm.nsh_paste(el._id, jp, jl, fp, fl))));
     });
@@ -6707,7 +6807,8 @@ class Player {
   }
 
   op_iv([, id, text, count]) {
-    const field = this.view(id)?._field;
+    const el = this.view(id);
+    const field = el?._field;
     if (!field) return;
     if (count < field._count) {
       (this.staleValues ??= new Set()).add(id);
@@ -6719,9 +6820,20 @@ class Player {
     }
     field._known = text;
     if (field.value !== text) {
+      const end = field.selectionEnd;
+      const atEnd = end === field.value.length;
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      // Keep the caret as core and the native platforms do, at the end if it was there.
+      if (document.activeElement === field && field.selectionStart != null) {
+        let caret = atEnd ? text.length : Math.min(end, text.length);
+        if (caret > 0 && caret < text.length &&
+            text.charCodeAt(caret - 1) >= 0xd800 && text.charCodeAt(caret - 1) <= 0xdbff &&
+            text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
+        field.setSelectionRange(caret, caret);
+        this.selectionChanged(el, field);
+      }
       this.fieldLimit(field);
     }
   }
@@ -6788,7 +6900,7 @@ class Player {
     if (below) {
       clearTimeout(stack._hideTimer);
       below.classList.remove("nsh-hidden");
-      below.style.transform = "";
+      restoreTransform(below);
     }
     stack._top = below ?? null;
     screen._popping = true;
@@ -6846,7 +6958,7 @@ class Player {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
       if (!motion.fade && old) {
         old.animate(shift(0, parallax), options);
-        old.style.transform = `translateX(${parallax}%)`;
+        setTransientTransform(old, `translateX(${parallax}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
@@ -7463,7 +7575,7 @@ class Player {
         if (focus && focus !== document.body && this.root.contains(focus) && !added.contains(focus)) added._restoreFocus = focus;
       }
       // A slide leaves the one under it shifted (`moveScreens`).
-      if (top) screen.style.transform = "";
+      if (top) restoreTransform(screen);
       this.placeHeader(screen);
     });
     if (added && stack._frame) this.reportRoot(added, stack._frame[2], stack._frame[3], this.screenInsets(added));
@@ -7485,7 +7597,7 @@ class Player {
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
     if (el._entering) {
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       this.hideModal(el, this.modalMotion(el));
     }
@@ -7528,7 +7640,7 @@ class Player {
   hideModal(el, motion) {
     const frame = el._frame ?? [0, 0, ...this.size];
     const below = (this.viewportDialogs ? frame[3] : this.size[1]) - frame[1];
-    if (motion === "slide") el.style.transform = `translateY(${below}px)`;
+    if (motion === "slide") setTransientTransform(el, `translateY(${below}px)`);
     if (motion === "fade") el.style.opacity = "0";
   }
 
@@ -7573,7 +7685,7 @@ class Player {
       el._entering = false;
       if (el._navShader && !this.viewportDialogs) {
         // Through its `transitionShader` over the root: it shows at once under it.
-        el.style.transform = "";
+        restoreTransform(el);
         el.style.opacity = "";
         if (this.shaderNav(this.root, el, el._navShader, false, () => this.event(el._id, "onShow"))) {
           requestAnimationFrame(() => { el.style.transition = ""; });
@@ -7581,7 +7693,7 @@ class Player {
         }
       }
       el.style.transition = "";
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       el._showTimer = setTimeout(() => {
         el._showTimer = 0;
@@ -8034,12 +8146,31 @@ class Player {
     if (url !== el._src) {
       el._src = url;
       if (url) video.src = url;
-      else video.removeAttribute("src");
+      else {
+        // Removing `src` leaves the old video playing: `load()` without one
+        // unloads it, and fires no `pause` to stop the progress events.
+        clearInterval(el._progressTimer);
+        el._progressTimer = 0;
+        video.removeAttribute("src");
+        video.load();
+      }
     }
-    el._progressInterval = progressInterval > 0 ? progressInterval : 250;
+    const nextProgressInterval = progressInterval > 0 ? progressInterval : 250;
+    if (nextProgressInterval !== el._progressInterval && el._progressTimer) {
+      clearInterval(el._progressTimer);
+      el._progressTimer = setInterval(el._progress, nextProgressInterval);
+    }
+    el._progressInterval = nextProgressInterval;
     video.muted = muted;
     video.volume = Math.min(1, Math.max(0, volume));
-    video.playbackRate = rate;
+    try {
+      video.playbackRate = rate;
+    } catch {
+      if (!el._rateWarned) {
+        el._rateWarned = true;
+        console.warn(`[nsh] the browser refused the video's playback rate of ${rate}`);
+      }
+    }
     video.loop = repeat;
     video.controls = controls;
     video.className = `nsh-fill nsh-fit-${fit}`;
@@ -8066,11 +8197,14 @@ class Player {
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
     const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
-    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: video.duration || 0 });
+    // JSON has no Infinity: a live stream's duration is one.
+    const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
+    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
     const stopProgress = () => {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
     };
+    el._progress = progress;
     let buffering = false;
     const buffer = (on) => {
       if (buffering === on) return;
@@ -8081,7 +8215,7 @@ class Player {
       if (video.getAttribute("src")) emit("onLoadStart");
     });
     video.addEventListener("loadedmetadata", () =>
-      emit("onLoad", { duration: video.duration || 0, width: video.videoWidth, height: video.videoHeight }));
+      emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
     video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
     video.addEventListener("playing", () => {
       buffer(false);
@@ -8148,7 +8282,7 @@ class Player {
         break;
       }
       case "setSelection":
-        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
         break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
@@ -8158,6 +8292,10 @@ class Player {
         if (field._composing) {
           // The input method's text would be committed around it (as on Linux).
           console.warn("insertText: an input method is composing; nothing inserted");
+          break;
+        }
+        if (field.readOnly) {
+          console.warn("insertText: the input is read-only; nothing inserted");
           break;
         }
         if (document.activeElement !== field) field.focus();
@@ -8392,7 +8530,15 @@ class Player {
   announce(text) {
     // Cleared first: the same text again is announced again.
     this.live.textContent = "";
-    setTimeout(() => { this.live.textContent = text; }, 50);
+    if (this.announcements) {
+      this.announcements.push(text);
+      return;
+    }
+    this.announcements = [text];
+    setTimeout(() => {
+      this.live.textContent = this.announcements.join("\n");
+      this.announcements = null;
+    }, 50);
   }
 
   /** Whether the keyboard focus is in a text field, other than `el`, that
@@ -8510,7 +8656,7 @@ class Player {
     return (this.audio ??= { ctx: null, sounds: new Map(), voices: [], players: new Map(), unlock: null });
   }
 
-  /** The context, made on first use; resumed by the page's first gesture. */
+  /** The context, made on first use; resumed by the page's gestures. */
   audioContext() {
     const audio = this.audioState();
     if (audio.ctx) return audio.ctx;
@@ -8524,11 +8670,19 @@ class Player {
       }, () => {});
     };
     const release = () => {
-      for (const type of types) window.removeEventListener(type, unlock, true);
+      for (const type of types) window.removeEventListener(type, unlock, { capture: true });
       audio.unlock = null;
     };
-    for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
-    audio.unlock = release;
+    const listen = () => {
+      for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
+      audio.unlock = release;
+    };
+    listen();
+    // Safari interrupts a running context for a call, Siri or a locked screen,
+    // and does not always resume it: the next gesture does.
+    ctx.addEventListener("statechange", () => {
+      if (ctx.state !== "running" && ctx.state !== "closed" && this.audio === audio) listen();
+    });
     return ctx;
   }
 
@@ -8650,7 +8804,7 @@ class Player {
   playerOpen(id, src, settings) {
     const audio = this.audioState();
     audio.players.get(id) && this.playerClose(id);
-    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, timer: 0, closed: false });
+    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, stopped: false, timer: 0, closed: false });
   }
 
   playerEmit(player, event, fields) {
@@ -8695,11 +8849,15 @@ class Player {
       buffer(false);
       this.playerStopTimer(player);
       player.timer = setInterval(() => this.playerProgress(player), 250);
+      // Media keys, headsets and lock screens can resume the element too.
+      if (player.stopped) this.playerEmit(player, "playing");
+      player.stopped = false;
     });
     el.addEventListener("waiting", () => buffer(true));
     el.addEventListener("canplay", () => buffer(false));
     el.addEventListener("pause", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       // The end pauses the element too: `ended` is what that reports.
       if (el.ended) return;
       this.playerProgress(player);
@@ -8707,6 +8865,7 @@ class Player {
     });
     el.addEventListener("ended", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       this.playerProgress(player);
       this.playerEmit(player, "ended");
     });
@@ -8747,11 +8906,14 @@ class Player {
     player.failed = false;
     const el = this.playerElement(player);
     if (el.ended) el.currentTime = 0;
+    player.stopped = false;
     el.play().then(() => {
       this.playerEmit(player, "playing");
     }, (err) => {
       // A `pause()` or a new load interrupts a pending `play()`: not a failure.
       if (err?.name === "AbortError") return;
+      // A failed load sets the element's `error`: its `error` event reports it.
+      if (el.error) return;
       this.playerFail(
         player,
         err?.name === "NotAllowedError" ? "not-allowed" : err?.name === "NotSupportedError" ? "not-supported" : "failed",
@@ -9547,7 +9709,15 @@ class Player {
           b.textContent = title;
           head.append(b);
         }
-        if (message) head.append(message);
+        if (message) {
+          const span = document.createElement("span");
+          span.textContent = message;
+          if (title) {
+            span.setAttribute("id", `${this.classPrefix}dialog-${dialogId}`);
+            box.setAttribute("aria-describedby", span.getAttribute("id"));
+          }
+          head.append(span);
+        }
         options.append(head);
       }
       list.forEach((_, i) => {
@@ -9574,6 +9744,10 @@ class Player {
       if (message) {
         const p = document.createElement("p");
         p.textContent = message;
+        if (title) {
+          p.setAttribute("id", `${this.classPrefix}dialog-${dialogId}`);
+          box.setAttribute("aria-describedby", p.getAttribute("id"));
+        }
         box.append(p);
       }
       if (input !== null) {
@@ -9612,7 +9786,7 @@ class Player {
         enable();
         field.addEventListener("input", enable);
         field.addEventListener("keydown", (e) => {
-          if (e.key !== "Enter" || e.isComposing) return;
+          if (e.key !== "Enter" || composes(e)) return;
           e.preventDefault();
           const b = all[preferred];
           if (b && !b.disabled) close(preferred);
@@ -9758,6 +9932,12 @@ class Player {
     return el && el._id !== undefined ? el : null;
   }
 
+  /** Whether `target` is an element inside a registered native component. */
+  inComponent(target) {
+    const view = this.viewOf(target);
+    return view !== target && !!view?._component;
+  }
+
   ancestors(el) {
     const out = [];
     for (let e = el; e && e !== this.root.parentNode; e = e.parentNode) if (e._id !== undefined) out.push(e);
@@ -9881,6 +10061,7 @@ class Player {
         this._selectionDrag = null;
         this.areaSelectionChanged();
       }
+      if (this.keyPress) this.keyPressEnd(false);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
@@ -9979,7 +10160,8 @@ class Player {
   /** Whether the browser handles presses at `target` itself: fields,
    * selectable text, hosted pages and videos. */
   editable(target) {
-    return !!target?.closest?.(".nsh-field, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
+    if (this.inComponent(target)) return true;
+    return !!target?.closest?.(".nsh-field, .nsh-dialog-input, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
   }
 
   /** Whether `target` is in a selectable view outside its texts, where a
@@ -10082,13 +10264,16 @@ class Player {
     const key = typeof e.key === "string" && e.key !== "" ? e.key : "Unidentified";
     const code = typeof e.code === "string" ? e.code : "";
     const modifiers = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    // When the browser saw the key, on `performance.now()`'s clock, as the
+    // touches' time.
+    const time = typeof e.timeStamp === "number" ? e.timeStamp : performance.now();
     let captured = false;
     // The event's entry into the engine returns the pump delay, as every
     // entry does; the capture answer of that transition comes separately.
     this.call(() => {
       const delay = this.withStrings([key, code], (kp, kl, cp, cl) =>
         this.wasm.nsh_key_event(view._id, down ? 1 : 0, stroke, kp, kl, cp, cl,
-          modifiers, e.repeat ? 1 : 0));
+          modifiers, e.repeat ? 1 : 0, time));
       captured = this.wasm.nsh_key_captured?.() > 0;
       return delay;
     });
@@ -10120,7 +10305,7 @@ class Player {
    * focus' own bindings (`Keymap::find_at`).
    */
   shortcut(e, editing, control = false) {
-    const code = e.isComposing ? -1 : keyCode(e);
+    const code = composes(e) ? -1 : keyCode(e);
     if (code < 0) return -1;
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
@@ -10146,6 +10331,9 @@ class Player {
   }
 
   keyDown(e) {
+    // The match a field's own handler made of this key (`wireInput`).
+    const fieldKey = this.fieldKey?.event === e ? this.fieldKey : null;
+    this.fieldKey = null;
     // A key ends a tap's mouse events (`awaitFieldFocus`).
     this.dropFieldPress();
     if (this.wasm) this.modifiersChanged(e);
@@ -10157,7 +10345,8 @@ class Player {
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, [contenteditable], iframe"));
+    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe")
+      || (this.inComponent(focus) && focus.matches("input, textarea, select")));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the
@@ -10167,7 +10356,9 @@ class Player {
     const control = inRoot && !editing && (!!focus._pressable || !!link) && !this.dialogs?.length;
     // The app's shortcuts first, where the focus is (`nsh/keymap`), then
     // reported. On a control, Return and Space fire only the focus' own.
-    const found = this.shortcut(e, editing, control);
+    // A key a field heard first keeps the match made before the field
+    // acted on it, as the native targets match shortcuts before the field.
+    const found = fieldKey ? fieldKey.found : this.shortcut(e, editing, control);
     if (found <= -3) {
       const id = -3 - found;
       this.call((w) => w.nsh_key_command(id));
@@ -10184,7 +10375,7 @@ class Player {
       e.stopPropagation();
       return;
     }
-    if (e.defaultPrevented || e.isComposing) return;
+    if (e.defaultPrevented || composes(e)) return;
     // A key the focus hears as a raw transition goes to the core with the
     // browser's own logical key and DOM code, and its canonical
     // shortcut stroke for `captureKeys`; a mounted capture rule takes it

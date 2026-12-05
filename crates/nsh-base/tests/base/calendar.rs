@@ -22,7 +22,9 @@ use std::{
 };
 
 use chrono::{Datelike, Days, Months, NaiveDate};
-use nsh_base::{CalendarEntry, CalendarItemKind, Date, Matcher, YearRange, calendar};
+use nsh_base::{
+    CalendarEntry, CalendarItemKind, CalendarMonth, Date, Matcher, YearRange, calendar,
+};
 use nsh_core::{
     AccessibilityRole, MountItem, NodeId, Size, ViewStyle, element::Root, platform::Os, prelude::*,
     time::Clock,
@@ -42,6 +44,8 @@ struct HarnessProps {
     holds_start: bool,
     /// The years the year view pages through, else the default.
     years: Option<YearRange>,
+    /// The month to show at first without a value, else today's.
+    month: Option<CalendarMonth>,
 }
 
 fn props() -> HarnessProps {
@@ -54,6 +58,7 @@ fn props() -> HarnessProps {
         weekends_disabled: false,
         holds_start: false,
         years: None,
+        month: None,
     }
 }
 
@@ -133,6 +138,9 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     }
     if let Some(years) = props.years {
         el = el.year_range(years);
+    }
+    if let Some(month) = props.month {
+        el = el.default_month(month);
     }
     if props.controlled {
         el = el.value(move || value.get());
@@ -400,6 +408,39 @@ fn a_value_the_app_sets_shows_its_month() {
     see(&mut app, "M3/2027");
     see(&mut app, "3-9*");
     assert_eq!(log(&app), "", "the app's value is not reported");
+}
+
+#[test]
+fn a_calendar_without_a_value_starts_on_its_default_month() {
+    // An event some months away: its month shows, not today's (2026-10).
+    let mut app = start(HarnessProps {
+        month: Some(d(2027, 3, 20).into()),
+        ..props()
+    });
+    see(&mut app, "M3/2027");
+    // It is where the calendar starts, not a value: no day is selected,
+    // nothing is reported, and the header turns from there.
+    see(&mut app, "3-20");
+    assert_eq!(log(&app), "");
+    app.press("label:Next month").unwrap();
+    see(&mut app, "M4/2027");
+    app.press("label:2027-04-02").unwrap();
+    see(&mut app, "4-2*");
+    assert_eq!(log(&app), "2027-04-02");
+}
+
+#[test]
+fn a_value_comes_before_the_default_month() {
+    for controlled in [false, true] {
+        let mut app = start(HarnessProps {
+            value: d(2026, 12, 17).into(),
+            controlled,
+            month: Some(d(2027, 3, 1).into()),
+            ..props()
+        });
+        see(&mut app, "M12/2026");
+        see(&mut app, "12-17*");
+    }
 }
 
 #[test]

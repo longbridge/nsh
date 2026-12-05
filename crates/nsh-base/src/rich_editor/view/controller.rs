@@ -48,7 +48,10 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
     },
-    sink_text::{common_prefix, exact_deletion, sink_edit, utf16_to_byte},
+    sink_text::{
+        SinkEdit, common_prefix, deleted_text, exact_deletion, is_replacement, sink_edit,
+        utf16_to_byte,
+    },
 };
 
 /// The sink is emptied once it holds this many bytes (and no composition
@@ -58,6 +61,10 @@ const SINK_LIMIT: usize = 256;
 /// How much of the text before the caret the sink holds on iOS, at most
 /// (bytes, [`Rv::sink_context`]).
 const SINK_CONTEXT: usize = 128;
+
+/// Maximum number of superseded sink texts retained until the platform's
+/// next report (`Sink::emptied`).
+const SINK_STALE_LIMIT: usize = 16;
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -196,6 +203,18 @@ struct Moving {
     source: Option<(usize, usize)>,
 }
 
+/// How long the viewport keeps its size before a resize is over
+/// ([`Rv::window_resizing`]).
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+/// The viewport size `doc_window` last saw, and whether it is changing.
+#[derive(Default)]
+struct WindowResize {
+    viewport: Size<Points>,
+    resizing: bool,
+    settle: Option<Spawned<()>>,
+}
+
 /// What the native input that takes typed text holds.
 #[derive(Debug, Default)]
 struct Sink {
@@ -207,8 +226,15 @@ struct Sink {
     /// The sink's own caret as the platform last reported it (UTF-16), to
     /// be read against the text it belongs to (`follow_sink_caret`).
     reported: Option<u32>,
-    /// The text the platform last reported, once the sink was set since.
-    emptied: Option<String>,
+    /// Texts the sink may still hold on the platform after `empty_sink`
+    /// changed it since the platform's last report: index 0 is the text the
+    /// platform last reported, followed by any intermediate context values
+    /// committed before a later `empty_sink` replaced them. Kept until the
+    /// platform shows which text it holds: with the text it reports next, or
+    /// a caret the editor follows, read in the value set
+    /// (`follow_sink_caret`). Meanwhile a move of the sink's caret waits for
+    /// an edit's text (`sink_selection`).
+    emptied: Vec<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
     composition: Option<i64>,
@@ -223,8 +249,28 @@ struct Sink {
     /// says where each deletion is, which the text after it cannot (a
     /// deletion in "hello" reads "helo" whichever "l" went). The caret
     /// it reports at the range's start before that text is the
-    /// deletion's own, not a move to follow (`sink_selection`).
+    /// deletion's own, not a move to follow (`sink_selection`). Kept until
+    /// that text, the next key (`sink_key`) or a caret the editor follows
+    /// (`follow_sink_caret`).
     deletion: Option<(usize, usize)>,
+    /// The lengths (UTF-16) of the values the pointer's selections set the
+    /// sink to, while the platform may still report where its caret landed
+    /// after them (Android does after each value): a report at the end of
+    /// one the sink no longer holds is that value's, come late, not a move
+    /// (`sink_selection`). Cleared once a report reads at the end of the
+    /// text the sink holds, or the sink's text is reported.
+    pointer_ends: Vec<usize>,
+    /// The range of its text (UTF-16) the platform said it is about to
+    /// replace with text, and that text, read with the text it reports next
+    /// (`sink_edited`): iOS says so for a correction (autocorrect, a picked
+    /// suggestion), which can share nothing with the text it replaces ("i"
+    /// to "I"). Borne out, it was made in the text the sink was set to; read
+    /// from the texts alone, a correction at that text's start would be
+    /// typed after the word, as into the text the platform last reported
+    /// before the sink was set (`emptied`): "iI". The caret it reports after
+    /// the new text before that text is the replacement's own, not a move
+    /// to follow (`sink_selection`). Kept as `deletion` is.
+    replacement: Option<((usize, usize), String)>,
 }
 
 impl Sink {
@@ -234,6 +280,33 @@ impl Sink {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
         before.ends_with(context) && (before.is_empty() || !context.is_empty())
     }
+
+    /// Records a prior sink text that may still be live on the platform until
+    /// the next change report arrives, keeping index 0 (the text the platform
+    /// last reported) and the most recent intermediate values.
+    fn record_emptied(&mut self, held: String) {
+        if self.emptied.last().is_some_and(|last| last == &held) {
+            return;
+        }
+        if self.emptied.len() >= SINK_STALE_LIMIT {
+            self.emptied.remove(1);
+        }
+        self.emptied.push(held);
+    }
+}
+
+/// The keyboard's trackpad moving the caret ([`Rv::floating_cursor`]).
+#[derive(Debug, Clone, Copy)]
+struct Floating {
+    /// The middle of the caret as the trackpad started, in the content box.
+    from: Point<Points>,
+    /// The trackpad's point that stands for `from`: where it started,
+    /// moved on by as far as it went past the content's edges.
+    origin: Point<Points>,
+    /// The innermost table holding the caret the trackpad last moved, and
+    /// how far it was scrolled sideways then. Scrolled since, to show the
+    /// caret, it took what the point was over along with it.
+    table: Option<(u64, Points)>,
 }
 
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
@@ -350,6 +423,8 @@ pub(crate) struct Rv {
     pub(crate) drop_at: Signal<Option<usize>>,
     /// The x Up and Down keep to.
     goal_x: Rc<Cell<Option<Points>>>,
+    /// The keyboard's trackpad is moving the caret.
+    floating: Rc<Cell<Option<Floating>>>,
     /// The node a node selection holds, as last told to its view.
     selected: Rc<RefCell<Option<(usize, Node)>>>,
     pub(crate) input: ElementRef,
@@ -372,6 +447,10 @@ pub(crate) struct Rv {
     scroll_owner: Owner,
     /// The top-level block index range currently mounted by `doc_window`.
     pub(super) mounted_window: Rc<Cell<(usize, usize)>>,
+    /// A resize `doc_window` is in (see [`Rv::window_resizing`]).
+    window_resize: Rc<RefCell<WindowResize>>,
+    /// A resize ended: `doc_window` takes the new viewport's window.
+    pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
     /// A press on a table's handle or grip being dragged.
@@ -430,6 +509,7 @@ impl Rv {
             placing: Rc::default(),
             drop_at: signal(None),
             goal_x: Rc::default(),
+            floating: Rc::default(),
             selected: Rc::default(),
             input: element_ref(),
             scroll: element_ref(),
@@ -443,6 +523,8 @@ impl Rv {
             scroll_wait: Rc::default(),
             scroll_owner: Owner::current(),
             mounted_window: Rc::default(),
+            window_resize: Rc::default(),
+            window_settled: signal(0),
             blink_task: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
@@ -1047,10 +1129,16 @@ impl Rv {
 
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
+        self.sink.borrow_mut().pointer_ends.clear();
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
-        // while it lasts; the document takes only the commit.
+        // while it lasts; the document takes only the commit. Any prior sink
+        // text that is no longer a prefix of what the platform now reports is
+        // gone from the platform and must not match the later commit.
         if self.sink.borrow().composing {
-            self.sink.borrow_mut().held = Some(text.to_owned());
+            let mut sink = self.sink.borrow_mut();
+            sink.emptied.retain(|old| text.starts_with(old.as_str()));
+            sink.held = Some(text.to_owned());
+            drop(sink);
             self.sink_value.set(text.to_owned());
             return;
         }
@@ -1061,7 +1149,7 @@ impl Rv {
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
         let holds_context = sink_holds_context();
-        let (edit, composed, astray) = {
+        let (edit, replaced, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
             // What the sink was set to when emptied: nothing, or on iOS the
             // text before the caret.
@@ -1070,50 +1158,74 @@ impl Rv {
             // unless the platform moved the sink's own caret since
             // (`follow_sink_caret`, the keyboard's trackpad).
             let set_caret = sink.caret.take().unwrap_or(set.len());
-            let emptied = sink.emptied.take();
+            let emptied = std::mem::take(&mut sink.emptied);
             // A deletion the platform said it makes, where it makes it: read
             // against the text it held, the value set or, when it dropped
-            // that, the text it last reported.
+            // that, one of the texts it may still hold.
             let exact = sink.deletion.take().and_then(|range| {
                 exact_deletion(&set, set_caret, range, text).or_else(|| {
-                    let old = emptied.as_deref()?;
-                    exact_deletion(old, old.len(), range, text)
+                    emptied
+                        .iter()
+                        .rev()
+                        .find_map(|old| exact_deletion(old, old.len(), range, text))
                 })
             });
+            // A replacement the platform said it makes (a correction), which
+            // the text bears out: made in the value set, which it held.
+            let set_replaced = sink
+                .replacement
+                .take()
+                .is_some_and(|(range, with)| is_replacement(&set, range, &with, text));
             if let Some((edit, aligned)) = exact {
                 sink.reported = None;
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, sink.composition.is_some(), !aligned)
+                (edit, None, sink.composition.is_some(), !aligned)
             } else {
-                let (base, caret) = match emptied {
-                    // The platform dropped the value set: the text still extends
-                    // what it last reported, at least as far as it extends the
-                    // value set (read against the value set, the edit would have
-                    // typed again the text the platform held). A text equal to
-                    // what it held was typed again into the emptied sink:
-                    // platforms report each edit, so an edit to the text the
-                    // platform kept would show. Linux reports the edits made
-                    // before it is idle as one: there, the text deleted and typed
-                    // again before the empty value arrives reads the same, and is
-                    // inserted a second time.
-                    Some(old)
-                        if text != old
+                let set_prefix = common_prefix(&set, text);
+                // The platform dropped the latest value set: the text still
+                // extends a prior text it held (either what it last reported or
+                // an intermediate context value it already applied before a
+                // subsequent `empty_sink`), at least as far as it extends the
+                // latest value set. A text equal to what it held was typed
+                // again into the emptied sink: platforms report each edit, so
+                // an edit to the text the platform kept would show. Linux
+                // reports the edits made before it is idle as one: there, the
+                // text deleted and typed again before the empty value arrives
+                // reads the same, and is inserted a second time. Not a
+                // replacement the platform said it made in the value set: a
+                // correction at its start ("i" to "I") extends an empty text
+                // too.
+                let matched = emptied
+                    .into_iter()
+                    .filter(|old| {
+                        !set_replaced
+                            && text != old
                             && text.starts_with(old.as_str())
-                            && old.len() >= common_prefix(&set, text) =>
-                    {
+                            && (old.len() > set_prefix || (set_prefix == 0 && old.is_empty()))
+                    })
+                    .max_by_key(String::len);
+                let (base, caret) = match matched {
+                    Some(old) => {
                         let len = old.len();
                         (old, len)
                     }
-                    Some(_) | None => (set, set_caret),
+                    None => (set, set_caret),
                 };
                 let edit = sink_edit(&base, caret, text);
+                // What a replacement replaces (autocorrect, a picked
+                // suggestion), to find in the document.
+                let replaced = (edit.backspaces + edit.deletes > 0 && !edit.inserted.is_empty())
+                    .then(|| {
+                        let (before, after) = deleted_text(&base, caret, text, &edit);
+                        (before.to_owned(), after.to_owned())
+                    });
                 sink.reported = None;
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, sink.composition.is_some(), false)
+                (edit, replaced, sink.composition.is_some(), false)
             }
         };
         self.sink_value.set(text.to_owned());
@@ -1123,6 +1235,20 @@ impl Rv {
         if !edit.inserted.is_empty() && !self.editable() {
             self.cx.emit(RichEditorEvent::ReadonlyInput);
         }
+        let edit = match replaced {
+            Some((before, after))
+                if self.sink_replace(&before, &after, &edit.inserted, composed) =>
+            {
+                // Replaced as one: nothing is left to replay.
+                SinkEdit {
+                    backspaces: 0,
+                    deletes: 0,
+                    inserted: String::new(),
+                    ..edit
+                }
+            }
+            _ => edit,
+        };
         for _ in 0..edit.backspaces {
             self.key(&KeyEvent::new("Backspace"));
         }
@@ -1158,6 +1284,67 @@ impl Rv {
         }
     }
 
+    /// A change of the sink that replaces its text `before` the caret and
+    /// `after` it with `text` (autocorrect, a picked suggestion, an input
+    /// method that rewrites the text it reads) goes in as one replacement of
+    /// that text in the document, as ProseMirror applies a DOM text change
+    /// (`readDOMChange`): the plugins' `handle_text_input` with its range
+    /// (input rules), else `insert_text` over it, which keeps the marks of
+    /// the text it replaces (`marks_across`). Replayed as Backspaces and
+    /// typing, a bold word replaced whole would take the marks of the text
+    /// before it. False when the caret's textblock does not read the text
+    /// the sink replaced there, or the new text breaks the line: the change
+    /// is replayed then.
+    fn sink_replace(&self, before: &str, after: &str, text: &str, composed: bool) -> bool {
+        if text.contains('\n') || !self.editable() {
+            return false;
+        }
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return false;
+        }
+        let head = selection.head();
+        let Ok(at) = state.doc().resolve(head) else {
+            return false;
+        };
+        if !at.parent().inline_content() {
+            return false;
+        }
+        let line = inline_text(at.parent());
+        let offset = head - at.start(at.depth);
+        let (back, ahead) = (utf16_len(before), utf16_len(after));
+        if back > offset
+            || utf16_slice(&line, offset - back, offset) != before
+            || utf16_slice(&line, offset, offset + ahead) != after
+        {
+            return false;
+        }
+        let (from, to) = (head - back, head + ahead);
+        if self.some_hook(&state, |p, d| {
+            p.handle_text_input(&state, from, to, text, d)
+        }) {
+            return true;
+        }
+        let mut tr = state.tr();
+        tr.insert_text(text, Some(from), Some(to));
+        // The caret ends after the text, where the sink's own caret stands
+        // for it ([`SinkEdit::caret`]), also when the text replaced started
+        // at the caret (which maps the caret before the new text).
+        let end = from + utf16_len(text);
+        if tr.selection().head() != end {
+            let caret = TextSelection::create(tr.doc(), end, None);
+            tr.set_selection(caret);
+        }
+        tr.set_origin(TransactionOrigin::Input);
+        tr.scroll_into_view();
+        if composed && let Some(id) = self.sink.borrow().composition {
+            tr.set_meta("composition", Value::from(id));
+        }
+        self.dispatch(tr);
+        true
+    }
+
     /// The sink's own caret moved to `selection` (UTF-16 offsets in its
     /// text): one the platform placed itself, without a key the editor
     /// hears (an input method that types "（）" and puts its caret between
@@ -1166,11 +1353,12 @@ impl Rv {
     /// its caret is the composition's; a selection in the sink, a move past
     /// what the sink is known to hold (its text is reported after it) or
     /// across text the document does not show the same way is left alone,
-    /// and so is the caret at the start of a deletion the platform
-    /// announced ([`Sink::deletion`]): the deletion's text, which may come
-    /// a turn later, puts it there.
+    /// and so are the caret at the start of a deletion the platform
+    /// announced ([`Sink::deletion`]) and the caret after a replacement it
+    /// announced ([`Sink::replacement`]): the deletion's or replacement's
+    /// text, which may come a turn later, puts it there.
     pub(crate) fn sink_selection(&self, selection: &nsh_core::element::Selection) {
-        let forward = {
+        let wait = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
             if sink.composing || selection.start != selection.end {
@@ -1189,28 +1377,51 @@ impl Rv {
             {
                 return;
             }
+            // The caret a replacement leaves, after its text, comes before
+            // that text in the same way. For a correction that shortens the
+            // word it falls inside the old word: followed, the editor's caret
+            // would step back into it, and the change, read at the editor's
+            // caret, would leave it there ("helllo|" to "hell|o").
+            if let Some(((start, _), text)) = &sink.replacement
+                && start + utf16_len(text) == selection.end as usize
+            {
+                return;
+            }
             // Where the editor's caret already stands for (typing at it), or
             // past what the sink holds: nothing to follow.
             let Some(to) = utf16_to_byte(&sink.text, selection.end as usize) else {
                 return;
             };
+            let end = selection.end as usize;
+            let held = sink.text.encode_utf16().count();
+            if end == held {
+                sink.pointer_ends.clear();
+            } else if sink.pointer_ends.contains(&end) {
+                // Where the caret landed after a value a pointer's selection
+                // set and a newer one replaced (a dragged insertion handle
+                // sets one per step): read against the newer text it would
+                // be a move back, and the editor's caret would step back.
+                return;
+            }
             let from = sink.caret.unwrap_or(sink.text.len());
             if to == from {
                 return;
             }
             sink.reported = Some(selection.end);
-            to > from
+            to > from || !sink.emptied.is_empty()
         };
         // AppKit reports the caret an insertion leaves before the insertion's
         // text, which may come a turn later: a change of the text drops the
         // report (it puts the caret there itself), and a move forward, as an
-        // insertion's report reads, waits for one. A move back (an input
-        // method stepping into the pair it typed) is read next turn.
-        let delay = if forward {
-            SINK_TEXT_WAIT
-        } else {
-            Duration::ZERO
-        };
+        // insertion's report reads, waits for one. So does any move while the
+        // platform may still hold a text it held before the value set
+        // (`Sink::emptied`): an edit made there drops the value, and its caret,
+        // read in the value set, can read as a move either way. Followed at
+        // once, it would drop the texts kept, and the edit's text, read
+        // against the value set, would delete the text before the caret.
+        // Otherwise a move back (an input method stepping into the pair it
+        // typed) is read next turn.
+        let delay = if wait { SINK_TEXT_WAIT } else { Duration::ZERO };
         let rv = self.clone();
         drop(set_timeout(delay, move || rv.follow_sink_caret()));
     }
@@ -1280,24 +1491,45 @@ impl Rv {
         self.dispatch(tr);
         let mut sink = self.sink.borrow_mut();
         sink.caret = (to < sink.text.len()).then_some(to);
+        // The caret was read in the value set and no edit came with it
+        // (`sink_selection` waited for one): the platform holds that value,
+        // and what it reports next is read against it. Read against the text
+        // it held before, a letter typed at the value's start would type all
+        // of the value again: UIKit's floating cursor (the keyboard's
+        // trackpad) starts by putting the sink's caret there.
+        sink.emptied.clear();
+        // The platform's caret moved on from any edit it announced
+        // (`sink_key`) whose text has not come: kept, a later report of the
+        // caret that edit leaves would not be followed (`sink_selection`).
+        sink.deletion = None;
+        sink.replacement = None;
     }
 
     /// Empties the sink, unless an input method is composing there or its
     /// edit is being applied; on iOS, sets it to the text before the caret
     /// ([`Self::sink_context`]).
     fn empty_sink(&self) {
+        // The sink keeps the text the keyboard's trackpad started on until
+        // it lets go (`floating_cursor`): UIKit's gesture selects in that
+        // text as it goes, and the caret passes many places on the way.
+        if self.floating.get().is_some() {
+            return;
+        }
         let context = self.sink_context();
         let mut sink = self.sink.borrow_mut();
+        // The editor's caret moved otherwise (`select` keeps them for the
+        // pointer's moves).
+        sink.pointer_ends.clear();
         if sink.composing || sink.editing || sink.text == context {
             return;
         }
         sink.caret = None;
         sink.reported = None;
         let held = std::mem::replace(&mut sink.text, context.clone());
-        // Kept until the platform's next report: the text it last reported,
-        // which it still holds if it drops the values set since (an edit
-        // made before they arrived), not a value set and replaced since.
-        sink.emptied.get_or_insert(held);
+        // Kept until the platform shows which text it holds (`Sink::emptied`):
+        // both the text it last reported and any intermediate context value it
+        // may already have applied before this replacement arrives.
+        sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);
     }
@@ -1359,8 +1591,9 @@ impl Rv {
     }
 
     /// A key the sink reports itself (soft keyboards: Backspace in an
-    /// empty sink), and on iOS where a deletion it is about to make goes
-    /// (`range`, UTF-16 in its text).
+    /// empty sink), and on iOS the range of its text (UTF-16) the edit it
+    /// is about to make replaces (`range`): a deletion's, or a
+    /// correction's, whose key is the text it puts there.
     pub(crate) fn sink_key(&self, key: &str, range: Option<(usize, usize)>) {
         if key == "Backspace" && self.sink.borrow().text.is_empty() {
             self.key(&KeyEvent::new("Backspace"));
@@ -1372,6 +1605,13 @@ impl Rv {
         sink.deletion = match (key, range) {
             ("Backspace", Some((start, end))) if start < end && !sink.composing => {
                 Some((start, end))
+            }
+            _ => None,
+        };
+        // What it is about to replace, and with what (a correction).
+        sink.replacement = match range {
+            Some((start, end)) if key != "Backspace" && start < end && !sink.composing => {
+                Some(((start, end), key.to_owned()))
             }
             _ => None,
         };
@@ -1945,8 +2185,20 @@ impl Rv {
         if pointer {
             tr.set_meta(POINTER_META, Value::Bool(true));
         }
+        let mut ends = std::mem::take(&mut self.sink.borrow_mut().pointer_ends);
         self.dispatch(tr);
         self.empty_sink();
+        if pointer {
+            let mut sink = self.sink.borrow_mut();
+            let end = sink.text.encode_utf16().count();
+            if ends.last() != Some(&end) {
+                if ends.len() >= SINK_STALE_LIMIT {
+                    ends.remove(0);
+                }
+                ends.push(end);
+            }
+            sink.pointer_ends = ends;
+        }
     }
 
     /// Selects `anchor..head` (the ref's `setSelection`).
@@ -3045,8 +3297,38 @@ impl Rv {
             self.drag.borrow_mut().take();
             self.drop_at.set(None);
             self.close_edit_menu();
+            // UIKit reports the trackpad's end to the input that has the
+            // focus then, not to the sink.
+            self.end_floating_cursor();
         }
         self.restart_blink();
+    }
+
+    /// Whether the viewport is being resized: it changed size less than
+    /// [`RESIZE_SETTLE`] ago. A long document's window does not grow while
+    /// it is (`render::doc_window`), so each step of a live resize or a
+    /// zoom re-wraps the blocks already mounted and mounts none; once the
+    /// size stays put, [`Rv::window_settled`] has it take the new size's.
+    pub(super) fn window_resizing(&self, viewport: Size<Points>) -> bool {
+        let mut resize = self.window_resize.borrow_mut();
+        if resize.viewport != viewport {
+            // The first size the viewport has is no resize.
+            let first = resize.viewport == Size::default();
+            resize.viewport = viewport;
+            if !first {
+                resize.resizing = true;
+                let rv = self.clone();
+                // Replacing the task cancels the last one: the resize ends
+                // a settle time after its last step.
+                resize.settle = Some(self.scroll_owner.run(|| {
+                    set_timeout(RESIZE_SETTLE, move || {
+                        rv.window_resize.borrow_mut().resizing = false;
+                        rv.window_settled.update(|n| *n += 1);
+                    })
+                }));
+            }
+        }
+        resize.resizing
     }
 
     fn restart_blink(&self) {
@@ -3054,7 +3336,8 @@ impl Rv {
             task.cancel();
         }
         self.blink.set(true);
-        if !self.focused.get_untracked() {
+        // Steady while the keyboard's trackpad moves it, as UIKit's.
+        if !self.focused.get_untracked() || self.floating.get().is_some() {
             return;
         }
         let blink = self.blink;
@@ -3062,6 +3345,135 @@ impl Rv {
             blink.update(|b| *b = !*b);
         });
         *self.blink_task.borrow_mut() = Some(task);
+    }
+
+    /// The keyboard's trackpad (iOS: the space bar held, two fingers on an
+    /// iPad's keyboard) started, moved or ended on the sink
+    /// (`onFloatingCursor`: `phase`, and `position`, its point in the
+    /// sink): the caret moves as the finger does, to the text nearest the
+    /// point it comes to anywhere in the document, as in a text view, not
+    /// only through the text the sink holds. It is drawn steady meanwhile,
+    /// and the sink holds the text before it once the trackpad lets go.
+    pub(crate) fn floating_cursor(&self, payload: &EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let Some(PayloadValue::Str(phase)) = field("phase") else {
+            return;
+        };
+        let position = match field("position") {
+            Some(PayloadValue::Point(at)) => Some(*at),
+            _ => None,
+        };
+        match (phase.as_str(), position) {
+            ("start", Some(at)) => self.start_floating_cursor(at),
+            ("move", Some(at)) => self.move_floating_cursor(at),
+            ("end", _) => self.end_floating_cursor(),
+            _ => {}
+        }
+    }
+
+    /// The trackpad started at `at` (in the sink), from the caret.
+    fn start_floating_cursor(&self, at: Point<Points>) {
+        // An input method's caret is its composition's.
+        if self.sink.borrow().composing {
+            return;
+        }
+        let Some(caret) = self.caret_rect().or_else(|| self.selection_box()) else {
+            return;
+        };
+        let head = self.st.borrow().selection().head();
+        self.floating.set(Some(Floating {
+            from: caret.center(),
+            origin: at,
+            table: self.scrolled_table_at(head),
+        }));
+        self.goal_x.set(None);
+        self.close_edit_menu();
+        self.restart_blink();
+    }
+
+    /// The trackpad moved to `at`: the caret goes to the text nearest the
+    /// place it started from moved by as much, scrolled into view.
+    fn move_floating_cursor(&self, at: Point<Points>) {
+        let Some(mut floating) = self.floating.get() else {
+            return;
+        };
+        // The point moves with what it is over when the caret's table
+        // scrolls to show it, or it would run on a column ahead at each
+        // move.
+        if let Some((table, was)) = floating.table
+            && let Some(now) = self.geo.borrow().table_scroll.get(&table).map(|s| s.0)
+        {
+            floating.from.x -= now - was;
+            floating.table = Some((table, now));
+        }
+        // Within the content: the content box, and along a table's rows
+        // its columns past the box's edges, which the table scrolls to
+        // show. A move past an edge moves the origin on, so the caret
+        // comes back as soon as the finger turns, as UIKit's floating
+        // cursor does at a text view's edges.
+        let wanted = floating.from + (at - floating.origin);
+        let width = self.viewport.get_untracked().width.max(px(0.0));
+        let y = wanted
+            .y
+            .clamp(px(0.0), self.content_height.get_untracked().max(px(0.0)));
+        let (left, right) = self
+            .table_reach(y)
+            .map_or((px(0.0), width), |(left, right)| {
+                (left.min(px(0.0)), right.max(width))
+            });
+        let to = Point::new(wanted.x.clamp(left, right), y);
+        floating.origin += wanted - to;
+        let hit = self.hit(to);
+        if let Some(Hit::Text(pos, _)) = hit {
+            floating.table = self.scrolled_table_at(pos);
+        }
+        self.floating.set(Some(floating));
+        let Some(Hit::Text(pos, side)) = hit else {
+            return;
+        };
+        let state = self.session.state();
+        let s = state.selection();
+        if s.empty() && s.head() == pos && s.affinity() == side {
+            return;
+        }
+        let Ok(head) = state.doc().resolve(pos) else {
+            return;
+        };
+        self.set_selection(
+            TextSelection::with_affinity(head.clone(), head, side).into(),
+            true,
+        );
+    }
+
+    /// The innermost table holding `pos`, and how far it is scrolled
+    /// sideways: [`Self::scroll_selected_cell`] scrolls it to show a caret
+    /// there.
+    fn scrolled_table_at(&self, pos: usize) -> Option<(u64, Points)> {
+        let cell = {
+            let state = self.st.borrow();
+            cell_around(&state.doc().resolve(pos).ok()?)?
+        };
+        let table = self.tree.borrow().id_at(cell.before(cell.depth - 1))?;
+        let offset = self.geo.borrow().table_scroll.get(&table)?.0;
+        Some((table, offset))
+    }
+
+    /// The trackpad let go, or the editor lost the focus: the caret blinks
+    /// again, and the sink holds the text before it.
+    fn end_floating_cursor(&self) {
+        if self.floating.take().is_none() {
+            return;
+        }
+        self.restart_blink();
+        self.empty_sink();
     }
 
     /// The caret's box in the content box (the selection's head).

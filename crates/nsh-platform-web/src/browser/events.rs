@@ -139,6 +139,7 @@ pub(super) fn payload(host: &Bindings, payload: &EventPayload) -> Result<Value, 
             ("modifiers", modifiers(&event.modifiers)?),
             ("repeat", boolean(event.repeat)),
             ("defaultPrevented", boolean(event.default_prevented)),
+            ("timestamp", number(event.timestamp)),
         ])?,
         EventPayload::Wheel(w) => {
             let (dx, dy) = w.delta.xy();

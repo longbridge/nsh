@@ -157,9 +157,29 @@ Things that were found the hard way. Read the section of the area you change bef
   become the first responder and take typed text. Without it a hidden input (the `Editor`'s sink at its caret) takes
   the touches of whatever lies under it. A JS responder that blocks also cancels the `PressRecognizer`s of the views
   around it (`set_js_responder`): they keep tracking a finger a descendant took, and its lift was a press on them.
+- **The keyboard's trackpad moves the first responder's own caret through its own text** (UIKit's floating cursor: the
+  space bar held, two fingers on an iPad's keyboard): the keyboard calls the input's `beginFloatingCursorAtPoint:` /
+  `updateFloatingCursorAtPoint:` / `endFloatingCursor`, at every point also selects the input's text there
+  (`closestPositionToPoint:`, then `setSelectedTextRange:`), and after a flick moves the caret on by a line or a
+  paragraph of that text. In a sink, a point wide and holding only some of the text before the caret, the caret
+  moved only within that text, never past where it started. An input that listens to `onFloatingCursor` (the
+  `RichEditor`'s sink; `input.rs`) reports the three calls instead of calling UIKit's, and answers
+  `closestPositionToPoint:` with its caret until the end while it has the focus (the keyboard sends the end to
+  whichever input has it then); a flick still moves its caret through its text. Without UIKit's session
+  (`_UITextFloatingCursorSession`) iOS 17 and later do not bound the point
+  (`boundedDeltaForTranslation:cursorLocationBase:` is zero); the legacy selection view, all iOS 15 and 16 have,
+  bounds it to the input's selection clip rect or its `textInputView`'s bounds
+  (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`), which for a sink is a point by 16 (read
+  from UIKit's code, not tried on those versions). So an input reports the trackpad only where
+  `UITextSelectionDisplayInteraction` exists (iOS 17 and later, `reports_trackpad`); iOS 15 and 16 keep UIKit's.
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A correction can share nothing with the text it replaces**: "i" to "I" at the start of the text a `RichEditor` set
+  its sink to reads, from the texts alone, as typed into the text the platform reported before that (nothing: the sink
+  before the caret moved there), and would go in after the word ("iI"). The iOS input says what each edit replaces and
+  with what (`onKeyPress`'s `start`, `end` and `key`), and a replacement the text bears out is read against the text
+  set (`is_replacement`).
 - **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
   whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
   sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
@@ -172,6 +192,14 @@ Things that were found the hard way. Read the section of the area you change bef
   text came, and the deletion, made at the editor's caret, took the one before it: "abcd|" to "ab|d", a held Delete on
   "bxcdefgh|" to "|xdfh". The `RichEditor` does not follow a caret at the start of the deletion just announced
   (`sink_selection`).
+- **A value set on an input is not known to be the text it holds**: iOS drops a value that arrives after the user
+  typed (`Input::set_value`) without telling the engine, and UIKit reports an edit's caret before its text. The
+  `RichEditor` keeps the texts the sink may still hold (`Sink::emptied`) until the platform shows which it holds, and a
+  caret it reports meanwhile waits for an edit's text. Kept past a value the platform took, they misread the keyboard's
+  trackpad: UIKit's floating cursor starts by putting the sink's caret at its start, and the next letter, read as typed
+  into the earlier, empty text, typed the sink's text again ("aSecond line hereSecond line here"). Dropped at once at
+  a caret UIKit reported before a dropped edit's text, they let that text be read against the value set, which deleted
+  the text before the caret ("hello", then "a" typed before the value arrived, to "a").
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
@@ -272,6 +300,16 @@ Things that were found the hard way. Read the section of the area you change bef
   since a `&T` is a null reference then and objc2's debug-build nil check on messaging it aborts the app.
 - **UIKit implements the `UITextInputTraits` setters of `UITextField` by message forwarding**: objc2's debug-build signature
   check cannot find them on the class and panics, so `input.rs` sends them with a raw `objc_msgSend`.
+- **UIKit reads an input's `UITextInputTraits` when it becomes first responder**: a trait set on a focused input (a
+  RichEditor's sink entering a code block turns its corrections off) shows once its keyboard is reloaded
+  (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
+  A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
+  the editor's text.
+- **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
+  the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
+  sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
+  gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
+  candidates are placed by its marked text's rect (`sink_text_rect`).
 - **objc2 crates are used with `default-features = false`** and an explicit feature list in the root `Cargo.toml` (one feature per
   header): the defaults link CloudKit, CoreData, CoreImage, CoreLocation, Metal, ... into every app (each one costs dyld time at
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check
@@ -659,7 +697,11 @@ Things that were found the hard way. Read the section of the area you change bef
   and the visible rows jumped by it, while a slow drag over the same rows kept them still. `VScroll` and `HScroll` run
   their flings themselves (`ScrollBox.Glide`: the platform's `OverScroller.fling` arguments, plus the shifts
   `scrollByPx` applied). Starting a new fling from the moved position instead goes farther than the rest of the curve:
-  repeated over a run of measured rows it sped the fling up and ran it far past its end.
+  repeated over a run of measured rows it sped the fling up and ran it far past its end. Animated scroll commands
+  (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
+  that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
+  once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
+  `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set
@@ -1020,6 +1062,16 @@ Things that were found the hard way. Read the section of the area you change bef
   `NSApplicationDidChangeOcclusionStateNotification` only after the session dictionary says locked (else a test's
   `lifecycle()` reads `background` until the next environment change), and that `WKWebView` takes a press handed to
   `mouseDown:` directly in an inactive app outside `sendInput` (`agent::mouse`).
+
+- **Repeated `empty_sink` updates can be partially applied by AppKit before the next `ChangeText`**: on macOS the
+  `RichEditor`'s sink holds up to 8 UTF-8 bytes before the caret, so a three-character CJK line (`"一二三"`, 9 bytes) or
+  an accented phrase triggers a sliding-window refill (`"二三"`, `"ake sủ"`). Once AppKit applies that refill, a
+  subsequent `Backspace` queues a second `InputValue` (`"一二"`, `"make s"`) which AppKit drops as stale if the next
+  character (fast typing, a CJK commit, or a `CGEvent`-based IME / text expander posting `kVK_Delete` + Unicode text)
+  increments the sink's edit count first. Keeping only the first `emptied` value discarded that intermediate context,
+  causing `sink_edited` to duplicate or wipe preceding text (`"一二二三四"`, `"二三四"`, `"ake sủuẻ"`). `Sink::emptied`
+  retains both the last reported text and intermediate context values (bounded) until the next report and matches the
+  longest extended prefix.
 
 ## Windows, Win32
 

@@ -1117,6 +1117,7 @@ impl AppView {
                 stroke.as_ref(),
                 Phase::Up,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             return if captured {
@@ -1177,6 +1178,7 @@ impl AppView {
                 stroke.as_ref(),
                 phase,
                 captured,
+                self.pointer.epoch.now(),
                 &control,
             );
             if captured {
@@ -1239,7 +1241,9 @@ impl AppView {
 
     /// Reports a key transition to `id`, which the engine bubbles to its
     /// ancestors within its window, carrying the capture decision made for
-    /// this transition.
+    /// this transition and its `timestamp` (when it arrived, on the
+    /// touches' clock: [`crate::input::Epoch`]).
+    #[allow(clippy::too_many_arguments)]
     fn notify_key(
         id: nsh_core::NodeId,
         key: &str,
@@ -1247,10 +1251,12 @@ impl AppView {
         stroke: Option<&nsh_core::keymap::Keystroke>,
         phase: Phase,
         captured: bool,
+        timestamp: f64,
         control: &nsh_engine::EngineControl,
     ) {
         let mut event = key_event::event(key, modifiers, stroke, phase);
         event.default_prevented = captured;
+        event.timestamp = timestamp;
         control.dispatch_event(id, phase.kind(), nsh_core::EventPayload::Key(event));
     }
 

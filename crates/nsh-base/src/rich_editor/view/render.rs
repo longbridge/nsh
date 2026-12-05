@@ -36,7 +36,7 @@ use crate::{
     input,
     link_hint::{HintAt, link_hint},
     rich_editor::{
-        model::{DomOutputSpec, Mark, Node, utf16_len, utf16_slice},
+        model::{DomOutputSpec, Mark, Node, utf16_len},
         state::{Decoration, DecorationKind},
         tables::{TableRole, table_role},
     },
@@ -561,10 +561,16 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         let geo = rv.geo.borrow();
         block_pitches(&geo, items)
     };
-    let viewport = rv.viewport.get().height.0;
-    let viewport = if viewport > 0.0 { viewport } else { 1000.0 };
-    let top = rv.scroll_y.get().0 - viewport * OVERSCAN;
-    let bottom = rv.scroll_y.get().0 + viewport * (1.0 + OVERSCAN);
+    let size = rv.viewport.get();
+    let resizing = rv.window_resizing(size);
+    let viewport = if size.height.0 > 0.0 {
+        size.height.0
+    } else {
+        1000.0
+    };
+    let scroll_y = rv.scroll_y.get().0;
+    let top = scroll_y - viewport * OVERSCAN;
+    let bottom = scroll_y + viewport * (1.0 + OVERSCAN);
     let (mut y, mut start, mut end) = (0.0f32, n, n);
     for (i, &h) in pitches.iter().enumerate() {
         if start == n && y + h >= top {
@@ -577,7 +583,25 @@ fn doc_window(rv: &Rv, items: &[BlockItem]) -> Window {
         y += h;
     }
     let mut start = start.min(n.saturating_sub(1)) / WINDOW_STEP * WINDOW_STEP;
-    let mut end = end.div_ceil(WINDOW_STEP) * WINDOW_STEP;
+    let mut end = (end.div_ceil(WINDOW_STEP) * WINDOW_STEP).min(n);
+    // While the viewport is being resized, the window does not grow: a
+    // zoom to full screen would otherwise mount twice the blocks in its
+    // first steps and re-wrap them all at every step after. It keeps the
+    // blocks mounted that the new one also wants, as long as they still
+    // cover the visible part; the resize's end takes the new one.
+    if resizing {
+        let (was_start, was_end) = rv.mounted_window.get();
+        let (kept_start, kept_end) = (start.max(was_start), end.min(was_end));
+        if kept_start < kept_end {
+            let kept_top: f32 = pitches[..kept_start].iter().sum();
+            let kept_bottom: f32 = kept_top + pitches[kept_start..kept_end].iter().sum::<f32>();
+            if (kept_start == 0 || kept_top <= scroll_y)
+                && (kept_end == n || kept_bottom >= scroll_y + viewport)
+            {
+                (start, end) = (kept_start, kept_end);
+            }
+        }
+    }
     // The selection's blocks stay mounted: the caret, the keys and the
     // input method need their text. A selection far from the viewport
     // widens the window to it only when it is near; otherwise scrolling to
@@ -633,6 +657,7 @@ fn doc_blocks(rv: Rv) -> Vec<AnyElement> {
         window_rv.doc_rev.get();
         window_rv.doc_frames_rev.get();
         window_rv.sel_rev.get();
+        window_rv.window_settled.get();
         let tree = window_rv.tree.borrow();
         let items = tree
             .children
@@ -1326,6 +1351,8 @@ fn inline_of(
         cuts.extend([*a, *b]);
     }
     let mut inline: Vec<(usize, usize, Option<String>)> = Vec::new();
+    let mut raw_conceals: Vec<(usize, usize)> = Vec::new();
+    let mut raw_glyphs: Vec<(usize, char)> = Vec::new();
     // A widget's class, or the composition's text.
     let mut widgets: Vec<(usize, i32, Result<Option<String>, String>)> = Vec::new();
     for d in decorations {
@@ -1336,6 +1363,15 @@ fn inline_of(
                 let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
                 cuts.extend([a, b]);
                 inline.push((a, b, class_of(attrs)));
+            }
+            DecorationKind::Replacement(None) if d.from < end && d.to > start && d.from < d.to => {
+                let (a, b) = (d.from.max(start) - start, d.to.min(end) - start);
+                raw_conceals.push((a, b));
+            }
+            DecorationKind::Replacement(Some(glyph))
+                if d.from >= start && d.to <= end && d.to.checked_sub(d.from) == Some(1) =>
+            {
+                raw_glyphs.push((d.from - start, *glyph));
             }
             DecorationKind::Widget { side, .. } if d.from >= start && d.from <= end => {
                 let at = d.from - start;
@@ -1391,26 +1427,124 @@ fn inline_of(
             emitted += 1;
         }
     };
+    let mut conceals: Vec<(usize, usize)> = Vec::new();
+    let mut glyphs: Vec<(usize, char)> = Vec::new();
+    if !raw_conceals.is_empty() || !raw_glyphs.is_empty() {
+        // Collect mid-surrogate UTF-16 offsets across the entire textblock once
+        // so validity depends only on document positions (never on mark splits).
+        let mut mid_surrogates: Vec<usize> = Vec::new();
+        let mut node_off = 0usize;
+        for child in node.content().iter() {
+            let child_len = child.node_size();
+            if let Some(text) = child.text()
+                && text.len() != child_len
+            {
+                let mut acc = node_off;
+                for ch in text.chars() {
+                    if ch.len_utf16() == 2 {
+                        mid_surrogates.push(acc + 1);
+                    }
+                    acc += ch.len_utf16();
+                }
+            }
+            node_off += child_len;
+        }
+        let is_boundary =
+            |u: usize| mid_surrogates.is_empty() || mid_surrogates.binary_search(&u).is_err();
+        for &(a, b) in &raw_conceals {
+            if is_boundary(a) && is_boundary(b) {
+                conceals.push((a, b));
+                cuts.extend([a, b]);
+            }
+        }
+        for &(pos, ch) in &raw_glyphs {
+            if is_boundary(pos) && is_boundary(pos + 1) {
+                glyphs.push((pos, ch));
+                cuts.extend([pos, pos + 1]);
+            }
+        }
+        conceals.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(conceals.len());
+        for (a, b) in conceals {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+        conceals = merged;
+        glyphs.sort_by_key(|&(pos, _)| pos);
+        glyphs.dedup_by_key(|g| g.0);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut cut_idx = 0usize;
+    let mut conceal_idx = 0usize;
+    let mut glyph_idx = 0usize;
     let mut offset = 0usize;
     for child in node.content().iter() {
         let len = child.node_size();
+        let child_end = offset + len;
+        while cut_idx < cuts.len() && cuts[cut_idx] <= offset {
+            cut_idx += 1;
+        }
         match child.text() {
             Some(text) => {
-                // Split at the cuts inside it.
-                let mut points: Vec<usize> = cuts
-                    .iter()
-                    .copied()
-                    .filter(|c| *c > offset && *c < offset + len)
-                    .collect();
-                points.sort_unstable();
-                points.dedup();
+                let first_cut = cut_idx;
+                while cut_idx < cuts.len() && cuts[cut_idx] < child_end {
+                    cut_idx += 1;
+                }
+                let child_cuts = &cuts[first_cut..cut_idx];
+                let ascii = text.len() == len;
+                let mut cur_u16 = 0usize;
+                let mut cur_byte = 0usize;
+                let mut advance_to = |target_u16: usize| -> usize {
+                    if ascii {
+                        let b = target_u16.min(text.len());
+                        cur_u16 = target_u16;
+                        cur_byte = b;
+                        return b;
+                    }
+                    while cur_u16 < target_u16 && cur_byte < text.len() {
+                        let ch = text[cur_byte..].chars().next().unwrap();
+                        let w = ch.len_utf16();
+                        if cur_u16 + w > target_u16 {
+                            break;
+                        }
+                        cur_u16 += w;
+                        cur_byte += ch.len_utf8();
+                    }
+                    cur_byte
+                };
                 let mut from = offset;
-                for to in points.into_iter().chain([offset + len]) {
+                for to in child_cuts.iter().copied().chain([child_end]) {
                     emit_widgets(&mut out, &mut text_at, from, true);
-                    let piece = if from == offset && to == offset + len {
-                        text.to_owned()
+                    while conceal_idx < conceals.len() && conceals[conceal_idx].1 <= from {
+                        conceal_idx += 1;
+                    }
+                    while glyph_idx < glyphs.len() && glyphs[glyph_idx].0 < from {
+                        glyph_idx += 1;
+                    }
+                    let concealed = conceal_idx < conceals.len()
+                        && conceals[conceal_idx].0 <= from
+                        && conceals[conceal_idx].1 >= to;
+                    let glyph = (!concealed
+                        && glyph_idx < glyphs.len()
+                        && glyphs[glyph_idx].0 == from
+                        && to == from + 1)
+                        .then(|| glyphs[glyph_idx].1);
+                    let (piece, rendered_len) = if concealed {
+                        (None, 0)
+                    } else if let Some(ch) = glyph {
+                        (Some(ch.to_string()), ch.len_utf16() as u32)
+                    } else if from == offset && to == child_end {
+                        (Some(text.to_owned()), len as u32)
                     } else {
-                        utf16_slice(text, from - offset, to - offset).to_owned()
+                        let b0 = advance_to(from - offset);
+                        let b1 = advance_to(to - offset);
+                        (Some(text[b0..b1].to_owned()), (to - from) as u32)
                     };
                     let classes = inline
                         .iter()
@@ -1421,21 +1555,22 @@ fn inline_of(
                         .iter()
                         .find(|(a, b, _)| *a <= from && *b >= to)
                         .map(|(_, _, t)| *t);
-                    let n = (to - from) as u32;
                     out.map.runs.push(Run {
                         doc: from,
                         doc_len: to - from,
                         text: text_at,
-                        text_len: n,
+                        text_len: rendered_len,
                         side: 0,
                     });
-                    text_at += n;
-                    out.pieces.push(Piece::Text {
-                        text: piece,
-                        marks: child.marks().to_vec(),
-                        classes,
-                        token,
-                    });
+                    text_at += rendered_len;
+                    if let Some(piece) = piece {
+                        out.pieces.push(Piece::Text {
+                            text: piece,
+                            marks: child.marks().to_vec(),
+                            classes,
+                            token,
+                        });
+                    }
                     from = to;
                 }
             }
@@ -1484,7 +1619,10 @@ fn inline_of(
     if text_at == 0 || ends_in_break {
         out.pieces.push(Piece::Filler);
         out.map.runs.push(Run {
-            doc: size,
+            // An empty (or wholly concealed) textblock's filler anchors the
+            // start of the block; a filler after a trailing line break anchors
+            // the content's end.
+            doc: if text_at == 0 { 0 } else { size },
             doc_len: 0,
             text: text_at,
             text_len: 1,
@@ -2386,6 +2524,23 @@ fn sink(rv: Rv) -> impl IntoElement {
         })
     };
     let props = rv.props;
+    // The app's corrections and capitals, but not in a code block, whose
+    // text they would rewrite. A memo, so the input's other props are not
+    // computed again at every selection; the selection is watched only for
+    // an app that asks for either.
+    let in_code = {
+        let rv = rv.clone();
+        computed(move || {
+            let asked =
+                props.auto_correct.get() || props.auto_capitalize.get() != AutoCapitalize::None;
+            if !asked {
+                return false;
+            }
+            rv.sel_rev.get();
+            let state = rv.st.borrow();
+            state.selection().resolved_from().parent().ty().is_code()
+        })
+    };
     let (change, composition, key, paste, focus, blur) = (
         rv.clone(),
         rv.clone(),
@@ -2396,6 +2551,7 @@ fn sink(rv: Rv) -> impl IntoElement {
     );
     let menu = rv.clone();
     let moved = rv.clone();
+    let trackpad = rv.clone();
     let text = rv.clone();
     let value = rv.sink_value;
     let doc_text = Rc::new(RefCell::new(DocText::default()));
@@ -2418,8 +2574,14 @@ fn sink(rv: Rv) -> impl IntoElement {
         // holds overflows.
         .scrollbar(false)
         .auto_focus(props.auto_focus)
-        .auto_correct(false)
-        .auto_capitalize(AutoCapitalize::None)
+        // The keyboard is the sink's, so what it corrects and capitalizes
+        // is the sink's to say: off unless the app turns it on, as before
+        // the props, and off in a code block.
+        .auto_correct(move || props.auto_correct.get() && !in_code.get())
+        .auto_capitalize(move || match props.auto_capitalize.get() {
+            mode if !in_code.get() => mode,
+            _ => AutoCapitalize::None,
+        })
         .paste_behavior(PasteBehavior::Report)
         .paste_max_size(props.paste_max_size)
         .value(move || value.get())
@@ -2458,6 +2620,11 @@ fn sink(rv: Rv) -> impl IntoElement {
         // The touch selection's edit menu, which the sink opens.
         .on(EventKind::EditAction, move |p: &EventPayload| {
             menu.edit_action(p)
+        })
+        // The keyboard's trackpad moves the editor's caret, not the sink's
+        // (iOS).
+        .on(EventKind::FloatingCursor, move |p: &EventPayload| {
+            trackpad.floating_cursor(p)
         })
         .on_focus(move || focus.focus_changed(true))
         .on_blur(move || blur.focus_changed(false))
@@ -2644,6 +2811,241 @@ mod tests {
         // Position 4 (offset 3) is after the widget that sticks before it.
         assert_eq!(inline.map.to_text(3), 4);
         assert_eq!(inline.map.len, 6);
+    }
+
+    #[test]
+    fn replaced_syntax_keeps_the_click_position_in_source_units() {
+        let schema = starter::schema();
+        let block = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "- 👋 **字**啊"}
+            ]}))
+            .unwrap();
+        let inline = inline_of(
+            &block,
+            1,
+            &[
+                Decoration::replace_char(1, '•'),
+                Decoration::conceal(6, 8),
+                Decoration::conceal(9, 11),
+            ],
+            None,
+            &[],
+            |_| None,
+        );
+        let rendered: String = inline
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, "• 👋 字啊");
+        assert_eq!(inline.map.len, 7);
+        assert_eq!(inline.map.to_doc(1), 1);
+        assert_eq!(inline.map.to_text(9), 6);
+        assert_eq!(inline.map.to_doc(6), 10);
+    }
+
+    #[test]
+    fn concealing_all_text_falls_back_to_filler_and_conceal_wins_overlap() {
+        let schema = starter::schema();
+        let block = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "abc"}
+            ]}))
+            .unwrap();
+        // Overlap between replace_char and conceal at position 1: conceal wins.
+        let inline = inline_of(
+            &block,
+            1,
+            &[Decoration::replace_char(1, '•'), Decoration::conceal(1, 4)],
+            None,
+            &[],
+            |_| None,
+        );
+        assert_eq!(inline.pieces, [Piece::Filler]);
+        assert_eq!(inline.map.len, 1);
+        assert_eq!(inline.map.to_doc(0), 0);
+        assert_eq!(inline.map.to_doc(1), 3);
+
+        // Replacing a single BMP char with a 2-unit emoji keeps map length synced.
+        let emoji = inline_of(
+            &block,
+            1,
+            &[Decoration::replace_char(1, '🔹')],
+            None,
+            &[],
+            |_| None,
+        );
+        let rendered: String = emoji
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, "🔹bc");
+        assert_eq!(emoji.map.len, 4);
+        assert_eq!(emoji.map.to_text(0), 0);
+        assert_eq!(emoji.map.to_text(1), 2);
+        assert_eq!(emoji.map.to_doc(0), 0);
+        assert_eq!(emoji.map.to_doc(1), 1);
+        assert_eq!(emoji.map.to_doc(2), 1);
+        assert_eq!(emoji.map.to_doc(3), 2);
+    }
+
+    #[test]
+    fn replacements_never_split_utf16_surrogate_pairs_and_keep_following_hits() {
+        let schema = starter::schema();
+        // "😀ab": '😀' is 0..2, 'a' is 2..3, 'b' is 3..4 (doc positions 1..5).
+        let block = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "😀ab"}
+            ]}))
+            .unwrap();
+        // replace_char at start of a 2-unit emoji must not split the surrogate pair.
+        let inline = inline_of(
+            &block,
+            1,
+            &[Decoration::replace_char(1, '•')],
+            None,
+            &[],
+            |_| None,
+        );
+        let rendered: String = inline
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, "😀ab");
+        assert_eq!(inline.map.len, 4);
+        assert_eq!(inline.map.to_doc(0), 0);
+        assert_eq!(inline.map.to_doc(2), 2);
+        assert_eq!(inline.map.to_doc(3), 3);
+        assert_eq!(inline.map.to_doc(4), 4);
+
+        // conceal starting inside a surrogate pair (doc 2..4 = rel 1..3) is also ignored.
+        let mid_conceal = inline_of(&block, 1, &[Decoration::conceal(2, 4)], None, &[], |_| None);
+        let rendered: String = mid_conceal
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, "😀ab");
+        assert_eq!(mid_conceal.map.to_doc(2), 2);
+        assert_eq!(mid_conceal.map.to_doc(3), 3);
+
+        // Concealing the full 2-unit emoji (doc 1..3 = rel 0..2) hides it cleanly.
+        let full_conceal = inline_of(&block, 1, &[Decoration::conceal(1, 3)], None, &[], |_| None);
+        let rendered: String = full_conceal
+            .pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered, "ab");
+        assert_eq!(full_conceal.map.len, 2);
+        assert_eq!(full_conceal.map.to_doc(0), 2);
+        assert_eq!(full_conceal.map.to_doc(1), 3);
+        assert_eq!(full_conceal.map.to_doc(2), 4);
+
+        // An invalid conceal starting mid-surrogate must behave identically
+        // whether "a" carries a mark (splitting "😀" and "a" into two nodes) or not.
+        let marked = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "😀"},
+                {"type": "text", "text": "a", "marks": [{"type": "bold"}]}
+            ]}))
+            .unwrap();
+        let plain_pair = schema
+            .node_from_json(&json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "😀a"}
+            ]}))
+            .unwrap();
+        let render_str = |b: &Node| -> String {
+            inline_of(b, 1, &[Decoration::conceal(2, 4)], None, &[], |_| None)
+                .pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(render_str(&plain_pair), "😀a");
+        assert_eq!(render_str(&marked), "😀a");
+
+        // Cross-block conceal clips to each textblock independently (like inline
+        // decorations): a mid-surrogate endpoint in block 1 ignores block 1's
+        // clipped span while block 2 still conceals its valid clipped span.
+        let doc = schema
+            .node_from_json(&json!({"type": "doc", "content": [
+                {"type": "paragraph", "content": [{"type": "text", "text": "😀"}]},
+                {"type": "paragraph", "content": [{"type": "text", "text": "a"}]}
+            ]}))
+            .unwrap();
+        let set =
+            crate::rich_editor::state::DecorationSet::create(&doc, vec![Decoration::conceal(2, 6)]);
+        // Block 1 occupies 0..4 (content 1..3), block 2 occupies 4..7 (content 5..6).
+        let b1 = doc.child(0);
+        let b2 = doc.child(1);
+        let d1: Vec<Decoration> = set.find(Some(1), Some(3)).into_iter().cloned().collect();
+        let d2: Vec<Decoration> = set.find(Some(5), Some(6)).into_iter().cloned().collect();
+        let text_of = |inline: &Inline| -> String {
+            inline
+                .pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(text_of(&inline_of(b1, 1, &d1, None, &[], |_| None)), "😀");
+        assert_eq!(text_of(&inline_of(b2, 5, &d2, None, &[], |_| None)), "");
+    }
+
+    #[test]
+    fn dense_replacements_render_linearly_with_aligned_offsets() {
+        let schema = starter::schema();
+        for count in [256usize, 2048] {
+            let text: String = "-a".repeat(count);
+            let block = schema
+                .node_from_json(&json!({"type": "paragraph", "content": [
+                    {"type": "text", "text": text}
+                ]}))
+                .unwrap();
+            let plain = inline_of(&block, 1, &[], None, &[], |_| None);
+            assert_eq!(plain.pieces.len(), 1);
+            assert_eq!(plain.map.len, (count * 2) as u32);
+
+            let decos: Vec<Decoration> = (0..count)
+                .map(|i| Decoration::replace_char(1 + i * 2, '•'))
+                .collect();
+            let inline = inline_of(&block, 1, &decos, None, &[], |_| None);
+            let rendered: String = inline
+                .pieces
+                .iter()
+                .filter_map(|p| match p {
+                    Piece::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(rendered, "•a".repeat(count));
+            assert_eq!(inline.map.len, (count * 2) as u32);
+            assert_eq!(inline.map.to_doc((count * 2 - 1) as u32), count * 2 - 1);
+        }
     }
 
     #[test]

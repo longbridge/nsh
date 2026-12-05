@@ -633,6 +633,35 @@ impl AppCrate {
         cmd
     }
 
+    /// Whether the crate ships an SVG file under its `assets/` directory,
+    /// which its `assets!()` builds only with nsh-core's `svg` feature.
+    pub(crate) fn ships_svgs(&self) -> bool {
+        fn ships(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.filter_map(Result::ok).any(|entry| {
+                let path = entry.path();
+                path.is_dir() && ships(&path)
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            })
+        }
+        ships(&self.dir.join("assets"))
+    }
+
+    /// Whether the crate's manifest depends on `nsh-core` directly (not as
+    /// a dev-dependency), so `--features nsh-core/svg` names a dependency
+    /// of its.
+    pub(crate) fn declares_nsh_core(&self) -> bool {
+        nsh_dependencies(self).is_ok_and(|deps| {
+            deps.iter()
+                .any(|dep| dep["name"].as_str() == Some("nsh-core"))
+        })
+    }
+
     /// The name the generated code links it by (`app_gallery_native`):
     /// one per crate, so each crate's entry is found in its own.
     fn name(&self) -> String {
@@ -1706,6 +1735,21 @@ fn workspace_stale_nsh_core(workspace: &Path) -> Option<String> {
 fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String> {
     let mut version = semver::Version::parse(version).ok()?;
     version.pre = semver::Prerelease::EMPTY;
+    // A requirement that rejects this nsh but accepts a later release of it
+    // (a patch or a minor up, same major) is one `nsh update` fixes from
+    // here; the rest need the dependencies rolled back.
+    let newer = |parsed: &semver::VersionReq| {
+        let mut candidate = version.clone();
+        candidate.patch += 1;
+        candidate.pre = semver::Prerelease::EMPTY;
+        candidate.build = semver::BuildMetadata::EMPTY;
+        parsed.matches(&candidate) || {
+            candidate.minor += 1;
+            candidate.patch = 0;
+            parsed.matches(&candidate)
+        }
+    };
+    let mut updateable = false;
     let mut stale: Vec<String> = metadata["packages"]
         .as_array()?
         .iter()
@@ -1716,6 +1760,7 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
             })?;
             let parsed = semver::VersionReq::parse(req).ok()?;
             (!parsed.matches(&version)).then(|| {
+                updateable = updateable || newer(&parsed);
                 format!(
                     "  {} {} requires nsh-core {req}",
                     package["name"].as_str().unwrap_or("?"),
@@ -1729,13 +1774,17 @@ fn stale_nsh_core(metadata: &serde_json::Value, version: &str) -> Option<String>
     }
     stale.sort();
     stale.dedup();
-    Some(format!(
+    let mut message = format!(
         "these dependencies are built for another nsh; this is nsh {version}:\n{}\n\
          update them to a release for nsh {}.{} (in nsh.json and Cargo.toml)",
         stale.join("\n"),
         version.major,
         version.minor
-    ))
+    );
+    if updateable {
+        message.push_str("\nor update this nsh to that release (`nsh update`)");
+    }
+    Some(message)
 }
 
 /// The nshm in the dependency graph of the package at `manifest`, as
@@ -2899,13 +2948,14 @@ impl RustApp {
     }
 
     /// The profile the describing program builds with. A command that
-    /// also builds a host, runner or headless runner of this machine with
-    /// `dev` keeps `dev` (`None`): they share one build
-    /// ([`Self::unify_features`]). Every other command (packages for phones
-    /// and the web, `nsh build`, `nsh check`, `nsh publish`, development
-    /// sessions for another target, `nsh dev --server-only`) gains nothing
-    /// from `dev`'s optimized dependencies and debug info: it builds with
-    /// [`DESCRIBE_PROFILE`], smaller, and as fast after an edit.
+    /// also builds a host, debug runner or headless runner of this machine
+    /// with `dev` keeps `dev` (`None`): they share one build
+    /// ([`Self::unify_features`]). Every other command (`nsh package`,
+    /// whose release runners build with [`RUNNER_PROFILE`], `nsh build`,
+    /// `nsh check`, `nsh publish`, development sessions for another target,
+    /// `nsh dev --server-only`) gains nothing from `dev`'s optimized
+    /// dependencies and debug info: it builds with [`DESCRIBE_PROFILE`],
+    /// smaller, and as fast after an edit.
     fn describe_profile(&self) -> Option<&'static str> {
         (!self.unify).then_some(DESCRIBE_PROFILE)
     }
@@ -2973,17 +3023,17 @@ codegen-units = 1
 strip = true
 
 # The program that describes the app's sets, when the command builds no
-# `dev` program for this machine to share its build with (packages for
-# phones and the web, `nsh build`, `nsh check`, `nsh publish`, development
-# sessions for another target, `nsh dev --server-only`): no optimization,
-# debug info or incremental cache. It is a fraction of `dev`'s size and
-# rebuilds after an edit as fast. It inherits `release`, for which nothing
-# here names a package: a profile inheriting `dev` would take `dev`'s
-# package tables (optimized dependencies, the app's crates with full debug
-# info). `lto` and `codegen-units` are pinned; other `release` settings in
-# the app's Cargo config (`panic`, `strip`, package tables) still apply,
-# and the program depends on none of them. Its assertions stay as in `dev`,
-# so it describes the same.
+# `dev` program for this machine to share its build with (`nsh package`,
+# `nsh build`, `nsh check`, `nsh publish`, development sessions for another
+# target, `nsh dev --server-only`): no optimization, debug info or
+# incremental cache. It is a fraction of `dev`'s size and rebuilds after
+# an edit as fast. It inherits `release`, for which nothing here names a
+# package: a profile inheriting `dev` would take `dev`'s package tables
+# (optimized dependencies, the app's crates with full debug info). `lto`
+# and `codegen-units` are pinned; other `release` settings in the app's
+# Cargo config (`panic`, `strip`, package tables) still apply, and the
+# program depends on none of them. Its assertions stay as in `dev`, so it
+# describes the same.
 [profile.{DESCRIBE_PROFILE}]
 inherits = \"release\"
 opt-level = 0
@@ -3335,7 +3385,7 @@ incremental = false
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-testing", ", features = [\"js\"]"),
-                self.nsh.dep("nsh-base", ""),
+                self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -6262,6 +6312,45 @@ mod tests {
     }
 
     #[test]
+    fn a_crate_ships_svgs_when_its_assets_hold_one() {
+        let dir = std::env::temp_dir().join(format!("nsh-ships-svgs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "pub fn x() {}\n", "");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(!app.ships_svgs());
+
+        std::fs::create_dir_all(crate_dir.join("assets/icons")).unwrap();
+        std::fs::write(crate_dir.join("assets/icons/dash.svg"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+
+        // The extension is case-insensitive, and other files don't count.
+        std::fs::remove_file(crate_dir.join("assets/icons/dash.svg")).unwrap();
+        std::fs::write(crate_dir.join("assets/logo.SVG"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+        std::fs::remove_file(crate_dir.join("assets/logo.SVG")).unwrap();
+        std::fs::write(crate_dir.join("assets/icon.png"), "").unwrap();
+        assert!(!app.ships_svgs());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crate_declares_nsh_core_when_its_manifest_depends_on_it() {
+        let dir = std::env::temp_dir().join(format!("nsh-declares-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "", "nsh-core = \"0.8\"\n");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(app.declares_nsh_core());
+
+        let plain_dir = dir.join("plain");
+        write_crate(&plain_dir, "plain", "", "");
+        let plain = AppCrate::new("plain".into(), plain_dir);
+        assert!(!plain.declares_nsh_core());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_crates_assets_are_its_code() {
         let mut app = app(
             Path::new("/app"),
@@ -6989,6 +7078,11 @@ mod tests {
         );
         let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
         assert!(cargo.contains("features = [\"js\"]"), "{cargo}");
+        assert!(
+            cargo.lines().any(|line| line.starts_with("nsh-base = ")
+                && line.contains("features = [\"emoji-picker\"]")),
+            "{cargo}"
+        );
         assert!(super::is_root(Path::new("/app/nsh.json")));
         assert!(!super::is_root(Path::new("/app/App.tsx")));
         let _ = std::fs::remove_dir_all(&dir);
@@ -7702,6 +7796,8 @@ mod tests {
                 "user.name=NSH test",
                 "-c",
                 "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
                 "commit",
                 "-m",
                 "fixture",
@@ -8962,5 +9058,28 @@ mod stale_nsh_core_tests {
             "{older}"
         );
         assert!(!older.contains("nsh-omarchy"), "{older}");
+    }
+
+    #[test]
+    fn an_nsh_behind_the_dependencies_points_at_nsh_update() {
+        let metadata = serde_json::json!({ "packages": [
+            { "name": "app", "version": "0.1.0", "dependencies": [
+                { "name": "nsh-core", "req": "^0.8.1", "kind": null }
+            ]}
+        ]});
+        let message = stale_nsh_core(&metadata, "0.8.0").unwrap();
+        assert!(message.contains("requires nsh-core ^0.8.1"), "{message}");
+        assert!(message.contains("`nsh update`"), "{message}");
+
+        // A requirement this nsh is ahead of needs the dependencies rolled
+        // back, not a CLI update.
+        let behind = serde_json::json!({ "packages": [
+            { "name": "app", "version": "0.1.0", "dependencies": [
+                { "name": "nsh-core", "req": "^0.7", "kind": null }
+            ]}
+        ]});
+        let message = stale_nsh_core(&behind, "0.8.0").unwrap();
+        assert!(message.contains("requires nsh-core ^0.7"), "{message}");
+        assert!(!message.contains("`nsh update`"), "{message}");
     }
 }

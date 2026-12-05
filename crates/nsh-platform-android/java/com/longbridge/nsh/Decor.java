@@ -43,15 +43,26 @@ final class Decor extends Drawable {
     private final RectF clipRect = new RectF();
     private final float[] clipRadii = new float[8];
 
+    /**
+     * The view that draws {@link #of}'s decoration: a screen's root box (the
+     * screen itself draws the theme's background), else the view itself. A
+     * change to the decoration invalidates this view: invalidating a parent
+     * does not record its children's display lists again, so a screen's root
+     * kept drawing its old background.
+     */
+    static View owner(View v) {
+        return v instanceof StackBox.ScreenBox ? ((StackBox.ScreenBox) v).root : v;
+    }
+
     /** The decoration of a view NSH styles, or null. */
     static Decor of(View v) {
-        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).root.decor;
-        if (v instanceof StackBox) return ((StackBox) v).decor;
-        if (v instanceof Box) return ((Box) v).decor;
-        if (v instanceof TextBox) return ((TextBox) v).decor;
-        if (v instanceof ImageBox) return ((ImageBox) v).decor;
-        if (v instanceof ScrollBox) return ((ScrollBox) v).decor;
-        if (v instanceof InputBox) return ((InputBox) v).decor;
+        View o = owner(v);
+        if (o instanceof StackBox) return ((StackBox) o).decor;
+        if (o instanceof Box) return ((Box) o).decor;
+        if (o instanceof TextBox) return ((TextBox) o).decor;
+        if (o instanceof ImageBox) return ((ImageBox) o).decor;
+        if (o instanceof ScrollBox) return ((ScrollBox) o).decor;
+        if (o instanceof InputBox) return ((InputBox) o).decor;
         return null;
     }
 

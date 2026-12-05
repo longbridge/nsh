@@ -408,12 +408,6 @@ pub struct Headless {
     finger: Option<pointer::Finger>,
     /// The fingers `touch` steps put down, in the order they went down.
     touches: Vec<touches::HeldTouch>,
-    /// Milliseconds since the first of [`Headless::touches`] went down.
-    touch_time: f64,
-    /// When [`Headless::touch_time`] last moved, on the app's clock: the
-    /// app's time a later `touch` step finds passed since (a `wait`)
-    /// passed for the fingers down too.
-    touch_at: Option<nsh_core::time::Instant>,
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
@@ -476,6 +470,9 @@ pub struct Headless {
     observer: Option<Observer>,
     /// The app's clock.
     clock: Clock,
+    /// The origin of the input's timestamps ([`Headless::event_time`]):
+    /// the app's time when the driver started.
+    epoch: nsh_core::time::Instant,
     /// On a manual clock: the engine asked for a frame.
     wanted: Option<Arc<AtomicBool>>,
     /// On the system's clock: frames the engine asked for, not yet given.
@@ -579,14 +576,26 @@ impl Drop for FakesTurn {
 impl Headless {
     /// Starts `config`'s app ([`start`]).
     pub fn start(config: EngineConfig) -> std::io::Result<Headless> {
-        Self::launched_with(config, || ApproxTextEngine, None)
+        Self::launched_with(config, || ApproxTextEngine, None, false)
     }
 
     /// Starts `config`'s app as the link `url` launches it: the app's
     /// first `UrlScheme.url()` reads it, and its first `open` listener
     /// gets it.
     pub fn start_with_link(config: EngineConfig, url: &str) -> std::io::Result<Headless> {
-        Self::launched_with(config, || ApproxTextEngine, Some(link_payload(url)))
+        Self::launched_with(config, || ApproxTextEngine, Some(link_payload(url)), false)
+    }
+
+    /// Starts `config`'s app as `open()` does when the test gave the
+    /// viewport's size (`width` and `height`): on a desktop, the app's
+    /// first window of kind `Normal` opens at that size, not at its
+    /// `defaultSize`. `link` as [`Headless::start_with_link`]'s.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn start_sized(
+        config: EngineConfig,
+        link: Option<&str>,
+    ) -> std::io::Result<Headless> {
+        Self::launched_with(config, || ApproxTextEngine, link.map(link_payload), true)
     }
 
     /// Starts `config`'s app laying text out with the engine
@@ -600,13 +609,14 @@ impl Headless {
         M: TextEngine + 'static,
         F: FnOnce() -> M + Send + 'static,
     {
-        Self::launched_with(config, text_engine, None)
+        Self::launched_with(config, text_engine, None, false)
     }
 
     fn launched_with<M, F>(
         mut config: EngineConfig,
         text_engine: F,
         link: Option<EventPayload>,
+        window_at_viewport: bool,
     ) -> std::io::Result<Headless>
     where
         M: TextEngine + 'static,
@@ -649,6 +659,9 @@ impl Headless {
             .then(|| {
                 let mut windows = windows::Windows::new(config.viewport);
                 windows.start_hidden();
+                if window_at_viewport {
+                    windows.open_first_at_viewport();
+                }
                 windows
             });
         if let Some(windows) = &windows
@@ -693,8 +706,7 @@ impl Headless {
             focus_before: Vec::new(),
             finger: None,
             touches: Vec::new(),
-            touch_time: 0.0,
-            touch_at: None,
+            epoch: clock.now(),
             selection: None,
             screen,
             animator: Animator::new(clock.clone()),
@@ -2920,10 +2932,18 @@ impl Headless {
         }
     }
 
+    /// The timestamp of input at `at` on the app's clock: milliseconds
+    /// since the driver started. Key and touch events share it, as a
+    /// platform's do, so a test can compare their times; on a manual clock
+    /// it follows the test's moves.
+    pub(super) fn event_time(&self, at: nsh_core::time::Instant) -> f64 {
+        at.saturating_duration_since(self.epoch).as_secs_f64() * 1000.0
+    }
+
     /// A finger going down on (or lifting from) `target`, reported on the
     /// root with the views around it that listen to touches. Its
-    /// `timestamp` is the milliseconds since it went `down`, on the app's
-    /// clock, as a drag's count from its start: a long press lifts its
+    /// `timestamp` is the input's time ([`Headless::event_time`]) when it
+    /// went `down`, plus the app's time since: a long press lifts its
     /// delay after it went down.
     fn send_touch(
         &self,
@@ -2937,7 +2957,7 @@ impl Headless {
         let since = self.clock.now().saturating_duration_since(down);
         let touch = nsh_core::TouchEvent {
             phase,
-            timestamp: since.as_secs_f64() * 1000.0,
+            timestamp: self.event_time(down) + since.as_secs_f64() * 1000.0,
             points: vec![nsh_core::TouchPoint {
                 id: 0,
                 target,
@@ -3103,7 +3123,9 @@ impl Headless {
     }
 
     /// One display frame of a gesture: a frame that needs nothing produces
-    /// no batch, and a late one is applied with the next.
+    /// no batch, and a late one is applied with the next. On the system's
+    /// clock it ends at the first batch, so a gesture's touches, timed on
+    /// that clock, report the time it really took.
     fn display_frame(&mut self) {
         if self.clock.is_manual() {
             self.frame(FRAME);
@@ -3456,7 +3478,10 @@ mod tests {
         view()
             .on_press(move || {
                 count.update(|c| *c += 1);
-                drop(set_clipboard_text(format!("copied {}", count.get_untracked())));
+                drop(set_clipboard_text(format!(
+                    "copied {}",
+                    count.get_untracked()
+                )));
             })
             .child(text("Copy"))
     }
@@ -6216,6 +6241,61 @@ mod tests {
         }
     }
 
+    /// A desktop app whose main window says its own size, as apps do
+    /// (`<Window id="main" defaultSize>`).
+    #[component]
+    fn SizedWindow() -> impl IntoElement {
+        nsh_core::element::desktop::window()
+            .id("main")
+            .default_size(Size::new(px(1280.0), px(820.0)))
+            .content(|| view().flex_1().test_id("root"))
+    }
+
+    /// Waits for view `selector` to be laid out at `want`, and fails with
+    /// the size it has.
+    fn laid_out_at(app: &mut Headless, selector: &str, want: Size<Points>) {
+        let size =
+            |s: &crate::screen::Screen| s.layout(selector).ok().flatten().map(|l| l.bounds.size);
+        let waited = app.wait_until(selector, Duration::from_secs(2), |s| size(s) == Some(want));
+        assert!(
+            waited.is_ok(),
+            "{selector} is {:?}, not {want:?}",
+            size(app.screen())
+        );
+    }
+
+    #[test]
+    fn a_desktop_window_opens_at_the_size_the_test_gave() {
+        let start = |sized: bool| {
+            let mut config = EngineConfig::new(Root::of::<SizedWindow>());
+            config.environment.os = Os::MacOs;
+            config.viewport = Size::new(px(1440.0), px(1200.0));
+            let mut app = if sized {
+                Headless::start_sized(config, None).unwrap()
+            } else {
+                Headless::start(config).unwrap()
+            };
+            app.first_render().unwrap();
+            app
+        };
+        // No size given: the window's own default size.
+        let mut app = start(false);
+        laid_out_at(&mut app, "id:root", Size::new(px(1280.0), px(820.0)));
+
+        // A size given: the window is that size, as laid out and as the
+        // platform reports it.
+        let mut app = start(true);
+        let viewport = Size::new(px(1440.0), px(1200.0));
+        laid_out_at(&mut app, "id:root", viewport);
+        let state = app.window_state("main").unwrap().unwrap();
+        assert_eq!(state.content_bounds.size, viewport);
+
+        // `setViewport` resizes it as before.
+        let short = Size::new(px(1440.0), px(700.0));
+        app.set_viewport(short).unwrap();
+        laid_out_at(&mut app, "id:root", short);
+    }
+
     /// `root` on Linux, the platform whose views get the keyboard focus
     /// (a ref's `focus()`, Tab) and the wheel.
     fn start_linux(root: Root) -> Headless {
@@ -6353,6 +6433,56 @@ mod tests {
         app.wait_for("down b").unwrap();
         app.wait_for("ancestor b false").unwrap();
         app.wait_for("up b").unwrap();
+    }
+
+    /// A focusable pad that says when its keys and touches happened.
+    #[component]
+    fn TimedPad() -> impl IntoElement {
+        let down = signal(-1.0_f64);
+        let times = signal(String::from("none"));
+        view()
+            .flex_1()
+            .child(
+                view()
+                    .test_id("pad")
+                    .h(px(40.0))
+                    .focusable(true)
+                    .on_press(move |_: &()| {})
+                    .on_key_down(move |e: &KeyEvent| down.set(e.timestamp))
+                    .on_key_up(move |e: &KeyEvent| {
+                        times.set(format!("held {:.0} ms", e.timestamp - down.get()))
+                    })
+                    .on_touch(move |e: &nsh_core::TouchEvent| {
+                        if e.phase == nsh_core::TouchPhase::Start {
+                            times.set(format!("touched {:.0} ms after", e.timestamp - down.get()))
+                        }
+                    }),
+            )
+            .child(text(move || times.get()))
+    }
+
+    #[test]
+    fn key_and_touch_timestamps_share_the_app_clock() {
+        let mut config = EngineConfig::new(crate::windowed_root::<TimedPad>());
+        config.environment.os = nsh_core::platform::Os::Linux;
+        config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+        config.clock = Clock::manual(std::time::SystemTime::UNIX_EPOCH);
+        let mut app = Headless::start(config).unwrap();
+        app.first_render().unwrap();
+        app.pause_clock().unwrap();
+        app.press_key("tab").unwrap();
+        app.run_for(Duration::from_millis(1000)).unwrap();
+        // A press goes down and up at one moment of the app's time.
+        app.press_key("a").unwrap();
+        assert!(app.shows("held 0 ms"), "{:?}", app.screen().texts());
+        // A touch 250 ms later is 250 ms later by its timestamp too.
+        app.run_for(Duration::from_millis(250)).unwrap();
+        app.press("id:pad").unwrap();
+        assert!(
+            app.shows("touched 250 ms after"),
+            "{:?}",
+            app.screen().texts()
+        );
     }
 
     /// Two pads, each telling which view heard a key up.

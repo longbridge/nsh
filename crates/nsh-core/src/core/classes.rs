@@ -1866,7 +1866,7 @@ impl<M: TextEngine> Core<M> {
     fn finish_restyle_metadata(&mut self, key: Key, pos: u8, positional: bool) {
         let node = &mut self.nodes[key as usize];
         node.spaced = false;
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         let cleared_ch = node.reads_ch;
         node.reads_ch = false;
         node.resting_fill = None;
@@ -1924,7 +1924,7 @@ impl<M: TextEngine> Core<M> {
         };
         let node = &self.nodes[key as usize];
         let positional = pos != 0 && node.parent != NO_KEY;
-        let inherited_color = node.inherited_color;
+        let inherited_color = node.inherits.color;
         let rtl = self.resolved_rtl(key);
         let cache_key = ResolvedKey::new(
             &classes,
@@ -2048,7 +2048,7 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         node.spaced = spaced;
         // The color it is styled with (`currentColor`, `sync_colors`).
-        node.color_used = node.inherited_color;
+        node.color_used = node.inherits.color;
         // CSS's `ch` (`max-w-prose`): the `0` of the font it inherits, or of
         // its own once its classes set one.
         let reads_ch = self.nodes[key as usize]
@@ -2159,7 +2159,7 @@ impl<M: TextEngine> Core<M> {
         self.ch_styled.clear();
     }
 
-    /// The nodes queued by [`Self::inherit_color`] are styled again where
+    /// The nodes queued by [`Self::inherit`] are styled again where
     /// the text color they inherit is not the one they were styled with.
     pub(super) fn sync_colors(&mut self) {
         if self.color_changed.is_empty() {
@@ -2173,7 +2173,7 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             node.color_queued = false;
-            if node.inherited_color != node.color_used {
+            if node.inherits.color != node.color_used {
                 self.restyle(key);
             }
         }
@@ -2254,7 +2254,7 @@ impl<M: TextEngine> Core<M> {
             let inline = &node.inline_style;
             let has_inline = !inline.is_empty();
             let current = crate::tailwind::CurrentColor {
-                inherited: node.inherited_color,
+                inherited: node.inherits.color,
                 inline: if has_inline {
                     inline_color(inline)
                 } else {
@@ -2309,56 +2309,13 @@ impl<M: TextEngine> Core<M> {
             self.nodes[key as usize].position_used = 0;
             let node = &self.nodes[key as usize];
             let current = inline_color(&node.inline_style)
-                .or(node.inherited_color)
+                .or(node.inherits.color)
                 .unwrap_or(Color::BLACK);
             node.inline_style.apply_defaults(style, current);
             node.inline_style.apply(style);
             style.apply_current_color(current);
             if let Some(space) = self.space_of(key) {
                 space.apply(style, true, self.resolved_rtl(key));
-            }
-        }
-    }
-
-    /// `key`'s children inherit text color `color` (`None`: React Native's
-    /// black) from it: those whose `currentColor` it changes are styled
-    /// again, and the change goes on below those that set no color of their
-    /// own.
-    pub(super) fn inherit_color(&mut self, key: Key, color: Option<Color>) {
-        let stack = self.nodes[key as usize].children.clone();
-        self.pass_color(stack, color);
-    }
-
-    /// [`Self::inherit_color`] for `key` itself, which joined a parent
-    /// passing `color`.
-    pub(super) fn inherit_color_from(&mut self, key: Key, color: Option<Color>) {
-        self.pass_color(vec![key], color);
-    }
-
-    fn pass_color(&mut self, mut stack: Vec<Key>, color: Option<Color>) {
-        while let Some(k) = stack.pop() {
-            let node = &mut self.nodes[k as usize];
-            if node.inherited_color == color {
-                continue;
-            }
-            node.inherited_color = color;
-            // Styled again as the commit starts, where the color it was
-            // styled with is not the one it inherits then (a subtree built
-            // from the inside out passes through several).
-            if !node.color_queued
-                && (node.inline_style.reads_current_color()
-                    || node
-                        .classes
-                        .as_ref()
-                        .is_some_and(|c| c.deps() & deps::CURRENT_COLOR != 0))
-            {
-                node.color_queued = true;
-                let id = node.id;
-                self.color_changed.push((k, id));
-            }
-            let node = &self.nodes[k as usize];
-            if node.text_style.color.is_none() {
-                stack.extend_from_slice(&node.children);
             }
         }
     }
@@ -2568,13 +2525,13 @@ impl<M: TextEngine> Core<M> {
         if paragraph && kind == Kind::Text {
             self.mark_text_block(key);
         }
-        if (old.no_wrap != props.no_wrap
+        if old.no_wrap != props.no_wrap
             || old.selectable != props.selectable
             || selection
-            || old.pretty != props.pretty)
-            && kind != Kind::Text
+            || old.pretty != props.pretty
         {
-            // The texts inside inherit them.
+            // The texts inside inherit them (a text's, those inside its
+            // attachments).
             self.mark_inheriting_text(key);
         }
         if pointer {
