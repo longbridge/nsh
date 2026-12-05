@@ -1457,6 +1457,32 @@ test("a click outside a field ends its editing, unless in an input or a focusabl
   }
 });
 
+test("an alert's text field counts as a text field for keys and mouse presses", () => {
+  const { player } = keyPlayer();
+  const field = keyFocus(player);
+  field.closest = (selector) => (selector.split(",").some((s) => s.trim() === ".nsh-dialog-input") ? field : null);
+  let focusFlags = null;
+  player.wasm.nsh_key = (_code, _mods, focus) => {
+    focusFlags = focus;
+    return -1;
+  };
+  globalThis.document.hasFocus = () => true;
+  player.lastPointer = "mouse";
+  player.pressFocus = null;
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    let prevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault() { prevented = true; } });
+    assert.notEqual(focusFlags, null, "nsh_key is asked for the pressed key");
+    assert.deepEqual(
+      { editing: Boolean(focusFlags & 1), prevented },
+      { editing: true, prevented: false },
+    );
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
   const { player } = fakePlayer();
   Object.assign(player, {
@@ -1799,6 +1825,33 @@ test("selectTextOnFocus selects the text on focus and keeps a press's own select
       assert.deepEqual(selection(), [2, 2]);
       blur();
     }
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("an email field selects its text on focus and from setSelection", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { setState() {}, caretMoved() {}, event() {} });
+  globalThis.document = { activeElement: null };
+  try {
+    const listeners = {};
+    let selected = 0;
+    const field = {
+      tagName: "INPUT",
+      type: "email",
+      value: "a@b.c",
+      addEventListener: (type, listener) => (listeners[type] = listener),
+      setSelectionRange() { throw new Error("an email field has no ranges"); },
+      select: () => selected++,
+    };
+    const el = { _id: 4, _events: new Set(), _config: { selectTextOnFocus: true }, _field: field };
+    player.views = new Map([[4, el]]);
+    player.wireInput(el, field);
+    listeners.focus();
+    player.op_cmd(["cmd", 4, "setSelection", 0, 5]);
+    player.op_cmd(["cmd", 4, "setSelection", 1, 2]);
+    assert.equal(selected, 2);
   } finally {
     delete globalThis.document;
   }
@@ -6648,6 +6701,26 @@ test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
   assert.equal(player.audioState().players.get(1).el.playbackRate, 1.5);
 });
 
+test("a source that does not load is reported once", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  // A browser does both for one failed load.
+  globalThis.Audio = class extends EventTarget {
+    getAttribute() { return "missing.mp3"; }
+    play() {
+      this.error = { code: 4, message: "" };
+      this.dispatchEvent(new Event("error"));
+      return Promise.reject(Object.assign(new Error(""), { name: "NotSupportedError" }));
+    }
+  };
+  const { player } = fakePlayer();
+  const errors = [];
+  player.audioEvent = (id, event, fields) => event === "failed" && errors.push(fields.error);
+  player.playerOpen(1, "https://example.test/missing.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(errors, ["network"]);
+});
 test("a playing video stops when its source goes away", () => {
   const { player } = fakePlayer();
   const calls = [];
@@ -6657,6 +6730,22 @@ test("a playing video stops when its source goes away", () => {
   player.op_video(["video", 7, null, null, false, false, 1, 1, false, "cover", false, 250]);
   assert.deepEqual(calls.slice(-2), ["src", "load"]);
   assert.equal(el._progressTimer, 0);
+});
+
+test("a live video loads and reports progress with a zero duration", () => {
+  const { player, sent } = fakePlayer();
+  const video = Object.assign(new EventTarget(), {
+    duration: Infinity,
+    currentTime: 12,
+    videoWidth: 640,
+    videoHeight: 360,
+    isConnected: true,
+  });
+  const el = { _id: 7, _video: video, _events: new Set(["onLoad", "onProgress"]) };
+  player.wireVideo(el, video);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  video.dispatchEvent(new Event("pause"));
+  assert.deepEqual(sent.map(([, payload]) => payload.duration), [0, 0]);
 });
 
 test("a Tab that Android sends as 229 still stays in the overlay", () => {

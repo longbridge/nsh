@@ -1170,6 +1170,99 @@ test("what a component's children read runs them alone, never the expression tha
   dispose(); close();
 });
 
+test("nested dynamic arrays isolate sibling memos and prevent effect-driven remount loops", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  let mounts = 0, siblingRuns = 0, dispose;
+  let trigger = null;
+  let cached = null;
+  const UsageWidget = () => {
+    mounts++;
+    const obs = api.signal(null);
+    api.effect(() => {
+      if (cached !== null && mounts < 5) obs.set(cached);
+      trigger = value => { cached = value; obs.set(value); };
+    });
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text("ok:" + obs()));
+  };
+  const slots = api.signal(["other", "usage"]);
+  api.root(stop => {
+    dispose = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, [
+      dom.rt.cond(() => false, () => dom.rt.element("view")),
+      dom.rt.cond(() => true, () => [
+        dom.rt.element("view"),
+        dom.rt.cond(() => true, () =>
+          dom.rt.each(slots, item => item() === "usage"
+            ? dom.rt.cond(() => true, () => () => dom.rt.component(UsageWidget, {}))
+            : dom.rt.element("view"), item => item),
+        ),
+        dom.rt.cond(() => false, () => dom.rt.element("view"), () => () => { siblingRuns++; return dom.rt.element("view"); }),
+      ]),
+    ]);
+  });
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("ready");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("updated");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  slots.set(["usage"]);
+  const mountsAfterResize = mounts;
+  trigger(null);
+  trigger("single-slot");
+  assert.equal(mounts, mountsAfterResize);
+  assert.equal(siblingRuns, 1);
+
+  // Directly nested arrays inside insert() also isolate dynamic siblings.
+  const nestedA = api.signal("a0");
+  let nestedARuns = 0, nestedBRuns = 0;
+  let disposeNested;
+  api.root(stop => {
+    disposeNested = stop;
+    dom.rt.insert(dom.rt.element("view"), [
+      [() => { nestedARuns++; return nestedA(); }, () => { nestedBRuns++; return "b"; }],
+      dom.rt.element("view"),
+    ]);
+  });
+  assert.equal(nestedARuns, 1);
+  assert.equal(nestedBRuns, 1);
+  nestedA.set("a1");
+  assert.equal(nestedARuns, 2);
+  assert.equal(nestedBRuns, 1);
+  disposeNested();
+  dispose(); close();
+});
+
+test("item memo does not swallow in-place array updates notified via equals: false signals", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  const contains = (p, c) => Boolean(invoke(313, [values.nodeIds.get(p), values.nodeIds.get(c)]));
+  for (const withSibling of [false, true]) {
+    let dispose;
+    const parent = dom.rt.element("view");
+    const a = dom.rt.element("view");
+    const b = dom.rt.element("view");
+    const footer = dom.rt.element("view");
+    const items = [a];
+    const children = api.signal(items, { equals: false });
+    api.root(stop => {
+      dispose = stop;
+      dom.rt.insert(parent, withSibling ? [children, footer] : [children]);
+    });
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), false);
+    items.push(b);
+    children.set(items);
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), true);
+    if (withSibling) assert.equal(contains(parent, footer), true);
+    dispose();
+  }
+  close();
+});
+
 test("native video loads nest their size as the native JS host does", { skip: !path }, async () => {
   const f = await fixture();
   try {

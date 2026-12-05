@@ -181,7 +181,7 @@ Rust uses `RichEditor::on_content_size_change`, whose listener receives
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
 (`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
-`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
@@ -195,7 +195,10 @@ once before the platform's next text report (for example a caret move or 8-byte 
 followed by a `Backspace` whose replacement `InputValue` is dropped when the next character lands first), `Sink::emptied`
 keeps both the text the platform last reported and any intermediate context values until the next `sink_edited`, matching
 the longest prefix the platform's text still extends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
+again would stop the held Delete. A platform drops a value that arrives after the user typed (iOS's
+`Input::set_value`) without telling the engine, so while `Sink::emptied` keeps a text, a move of the sink's caret waits
+50 ms for the text of an edit made there, as a forward move waits for an insertion's; a move followed without one shows
+the platform holds the value, and the kept texts are dropped (`follow_sink_caret`). Since the sink holds text, a deletion in it can read the same on either side of the
 caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
 `shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
 than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret

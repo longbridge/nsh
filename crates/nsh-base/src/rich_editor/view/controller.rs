@@ -214,7 +214,11 @@ struct Sink {
     /// Texts the sink may still hold on the platform after `empty_sink`
     /// changed it since the platform's last report: index 0 is the text the
     /// platform last reported, followed by any intermediate context values
-    /// committed before a later `empty_sink` replaced them.
+    /// committed before a later `empty_sink` replaced them. Kept until the
+    /// platform shows which text it holds: with the text it reports next, or
+    /// a caret the editor follows, read in the value set
+    /// (`follow_sink_caret`). Meanwhile a move of the sink's caret waits for
+    /// an edit's text (`sink_selection`).
     emptied: Vec<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
@@ -1202,7 +1206,7 @@ impl Rv {
     /// announced ([`Sink::deletion`]): the deletion's text, which may come
     /// a turn later, puts it there.
     pub(crate) fn sink_selection(&self, selection: &nsh_core::element::Selection) {
-        let forward = {
+        let wait = {
             let mut sink = self.sink.borrow_mut();
             sink.reported = None;
             if sink.composing || selection.start != selection.end {
@@ -1231,18 +1235,20 @@ impl Rv {
                 return;
             }
             sink.reported = Some(selection.end);
-            to > from
+            to > from || !sink.emptied.is_empty()
         };
         // AppKit reports the caret an insertion leaves before the insertion's
         // text, which may come a turn later: a change of the text drops the
         // report (it puts the caret there itself), and a move forward, as an
-        // insertion's report reads, waits for one. A move back (an input
-        // method stepping into the pair it typed) is read next turn.
-        let delay = if forward {
-            SINK_TEXT_WAIT
-        } else {
-            Duration::ZERO
-        };
+        // insertion's report reads, waits for one. So does any move while the
+        // platform may still hold a text it held before the value set
+        // (`Sink::emptied`): an edit made there drops the value, and its caret,
+        // read in the value set, can read as a move either way. Followed at
+        // once, it would drop the texts kept, and the edit's text, read
+        // against the value set, would delete the text before the caret.
+        // Otherwise a move back (an input method stepping into the pair it
+        // typed) is read next turn.
+        let delay = if wait { SINK_TEXT_WAIT } else { Duration::ZERO };
         let rv = self.clone();
         drop(set_timeout(delay, move || rv.follow_sink_caret()));
     }
@@ -1312,6 +1318,12 @@ impl Rv {
         self.dispatch(tr);
         let mut sink = self.sink.borrow_mut();
         sink.caret = (to < sink.text.len()).then_some(to);
+        // The caret was read in the value set and no edit came with it
+        // (`sink_selection` waited for one): the platform holds that value,
+        // and what it reports next is read against it. Read against the text
+        // it held before, a letter typed at the value's start would type all
+        // of the value again: UIKit's floating cursor (the keyboard's
+        // trackpad) starts by putting the sink's caret there.
         sink.emptied.clear();
     }
 
@@ -1327,9 +1339,9 @@ impl Rv {
         sink.caret = None;
         sink.reported = None;
         let held = std::mem::replace(&mut sink.text, context.clone());
-        // Kept until the platform's next report: both the text it last reported
-        // and any intermediate context value it may already have applied before
-        // this replacement arrives.
+        // Kept until the platform shows which text it holds (`Sink::emptied`):
+        // both the text it last reported and any intermediate context value it
+        // may already have applied before this replacement arrives.
         sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);

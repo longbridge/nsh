@@ -690,6 +690,12 @@ function clipChars(text, max) {
   return text.slice(0, end);
 }
 
+/** Selects `field`'s text. An email field has no ranges, and throws on one: all of it, or nothing. */
+function setFieldSelection(field, start, end) {
+  if (field.type !== "email") field.setSelectionRange(start, end);
+  else if (start === 0 && end === field.value.length) field.select();
+}
+
 /**
  * The key of a key event as `nsh_key` takes it (-1: none): the character
  * it types without modifiers, or, when Shift or Option change it or the
@@ -1478,11 +1484,11 @@ class Player {
         measure_numeric_text: (fp, fl, np, nl, tp, tl) =>
           measureWidth(this.measure, this.str(fp, fl), this.str(tp, tl), this.str(np, nl)),
         text_cluster_boxes: (fp, fl, np, nl, spacing, tp, tl, rp, op, count) => {
-          const input = new Uint32Array(this.wasm.memory.buffer, rp, count * 2);
+          const input = new Uint32Array(this.wasm.memory.buffer, rp >>> 0, count * 2);
           const ranges = Array.from({ length: count }, (_, i) => [input[2*i], input[2*i+1]]);
           const boxes = textClusterBoxes(this.str(fp, fl), this.str(np, nl), spacing, this.str(tp, tl), ranges);
           // DOM layout cannot grow wasm memory, so this view stays valid.
-          const output = new Float32Array(this.wasm.memory.buffer, op, count * 2);
+          const output = new Float32Array(this.wasm.memory.buffer, op >>> 0, count * 2);
           boxes.forEach(([left, right], i) => { output[2*i] = left; output[2*i+1] = right; });
         },
         font_ascent: (fp, fl) => this.metrics(this.str(fp, fl))[0],
@@ -1921,11 +1927,11 @@ class Player {
   // Memory --------------------------------------------------------------
 
   str(ptr, len) {
-    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr, len));
+    return decoder.decode(new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0));
   }
 
   bytes(ptr, len) {
-    return new Uint8Array(this.wasm.memory.buffer, ptr, len);
+    return new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, len >>> 0);
   }
 
   /**
@@ -1993,7 +1999,7 @@ class Player {
     const passed = strings.map((s) => {
       const data = typeof s === "string" ? encoder.encode(s) : s;
       const ptr = this.wasm.nsh_alloc(data.length);
-      new Uint8Array(this.wasm.memory.buffer, ptr, data.length).set(data);
+      new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, data.length).set(data);
       return [ptr, data.length];
     });
     try {
@@ -2008,7 +2014,7 @@ class Player {
    * this way, as the one copy in WebAssembly. */
   give(bytes) {
     const ptr = this.wasm.nsh_alloc(bytes.length);
-    new Uint8Array(this.wasm.memory.buffer, ptr, bytes.length).set(bytes);
+    new Uint8Array(this.wasm.memory.buffer, ptr >>> 0, bytes.length).set(bytes);
     return ptr;
   }
 
@@ -2026,8 +2032,8 @@ class Player {
         files[i] = null;
         const ptr = this.give(bytes);
         // After `give`: growing the memory detaches the views made before.
-        const view = new DataView(this.wasm.memory.buffer, table, size);
-        view.setUint32(i * 8, ptr, true);
+        const view = new DataView(this.wasm.memory.buffer, table >>> 0, size);
+        view.setUint32(i * 8, ptr >>> 0, true);
         view.setUint32(i * 8 + 4, bytes.length, true);
       }
       return f(table, files.length);
@@ -6527,14 +6533,14 @@ class Player {
       field._selectOnUp = false;
       if (field.selectionStart !== field.selectionEnd) return;
       e.preventDefault();
-      field.setSelectionRange(0, field.value.length);
+      setFieldSelection(field, 0, field.value.length);
       this.selectionChanged(el, field);
     });
     field.addEventListener("focus", () => {
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
-        field.setSelectionRange(0, field.value.length);
+        setFieldSelection(field, 0, field.value.length);
         field._selectOnUp = true;
         this.selectionChanged(el, field);
       }
@@ -8115,7 +8121,9 @@ class Player {
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
     const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
-    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: video.duration || 0 });
+    // JSON has no Infinity: a live stream's duration is one.
+    const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
+    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
     const stopProgress = () => {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
@@ -8130,7 +8138,7 @@ class Player {
       if (video.getAttribute("src")) emit("onLoadStart");
     });
     video.addEventListener("loadedmetadata", () =>
-      emit("onLoad", { duration: video.duration || 0, width: video.videoWidth, height: video.videoHeight }));
+      emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
     video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
     video.addEventListener("playing", () => {
       buffer(false);
@@ -8197,7 +8205,7 @@ class Player {
         break;
       }
       case "setSelection":
-        if (!this.staleValues?.has(id)) el?._field?.setSelectionRange(args[0], args[1]);
+        if (!this.staleValues?.has(id) && el?._field) setFieldSelection(el._field, args[0], args[1]);
         break;
       case "insertText": {
         // As the user's typing: the browser's undo history keeps it and
@@ -8809,6 +8817,8 @@ class Player {
     }, (err) => {
       // A `pause()` or a new load interrupts a pending `play()`: not a failure.
       if (err?.name === "AbortError") return;
+      // A failed load sets the element's `error`: its `error` event reports it.
+      if (el.error) return;
       this.playerFail(
         player,
         err?.name === "NotAllowedError" ? "not-allowed" : err?.name === "NotSupportedError" ? "not-supported" : "failed",
@@ -10036,7 +10046,7 @@ class Player {
   /** Whether the browser handles presses at `target` itself: fields,
    * selectable text, hosted pages and videos. */
   editable(target) {
-    return !!target?.closest?.(".nsh-field, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
+    return !!target?.closest?.(".nsh-field, .nsh-dialog-input, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
   }
 
   /** Whether `target` is in a selectable view outside its texts, where a
@@ -10217,7 +10227,7 @@ class Player {
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, [contenteditable], iframe"));
+    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe"));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the

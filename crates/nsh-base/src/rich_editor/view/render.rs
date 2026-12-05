@@ -2352,8 +2352,11 @@ fn sink(rv: Rv) -> impl IntoElement {
         // holds overflows.
         .scrollbar(false)
         .auto_focus(props.auto_focus)
-        .auto_correct(false)
-        .auto_capitalize(AutoCapitalize::None)
+        // The keyboard is the sink's, so what it corrects and capitalizes
+        // is the sink's to say: off unless the app turns it on, as before
+        // the props.
+        .auto_correct(props.auto_correct)
+        .auto_capitalize(props.auto_capitalize)
         .paste_behavior(PasteBehavior::Report)
         .paste_max_size(props.paste_max_size)
         .value(move || value.get())
