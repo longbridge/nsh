@@ -21,6 +21,8 @@ mod canvas_bounds;
 #[cfg(target_os = "macos")]
 mod canvas_tiles;
 #[cfg(target_os = "macos")]
+mod caret_report;
+#[cfg(target_os = "macos")]
 mod clamped_scroll;
 #[cfg(target_os = "macos")]
 mod deleted_scroll;
@@ -168,7 +170,9 @@ fn main() {
     } else {
         #[cfg(target_os = "macos")]
         {
-            if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
+            if std::env::var_os("NSH_CARET_REPORT_CHECK_ONLY").is_some() {
+                caret_report::run();
+            } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
