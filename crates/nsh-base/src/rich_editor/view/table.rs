@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::{
     RichEditorEvent, RichEditorTableMenu,
     controller::{BlockItem, Rv, Tree},
-    geometry::{Geometry, Hit},
+    geometry::{DOC, Geometry, Hit},
     parts::Part,
     render::part,
 };
@@ -809,10 +809,16 @@ impl Rv {
                 return;
             }
             let tree = self.tree.borrow();
-            let inner = tree.table_holders.get(&id).map_or(&[][..], Vec::as_slice);
+            let inner = tree.table_holders.get(&id).into_iter().flatten().copied();
+            let document = (id == DOC)
+                .then_some(tree.tables.as_slice())
+                .into_iter()
+                .flatten()
+                .map(|(table, _)| *table);
             [id].into_iter()
                 .chain(parent)
-                .chain(inner.iter().copied())
+                .chain(inner)
+                .chain(document)
                 .filter_map(|table| revs.get(&table).copied())
                 .collect()
         };
