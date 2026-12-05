@@ -3648,7 +3648,14 @@ class Player {
   op_e([, id, events]) {
     const el = this.view(id);
     if (!el) return;
+    const listened = el === this.root && el._events?.has("onBackPress");
     el._events = new Set(events);
+    if (el === this.root && listened !== el._events.has("onBackPress")) {
+      // The app started or stopped hearing the back button: its entry
+      // (`holdsBack`) comes or goes.
+      if (!listened) this.backLetGo = false;
+      this.syncHistorySoon();
+    }
     if (el._events.has("onMouseMove")) this.mouseTracked.add(id);
     else this.mouseTracked.delete(id);
     if (el._events.has("onWheel")) this.wheelTracked.add(id);
@@ -7364,7 +7371,22 @@ class Player {
         depth += Math.max(0, this.screensOf(el).length - 1);
       }
     }
-    return depth;
+    return depth + (this.holdsBack() ? 1 : 0);
+  }
+
+  /**
+   * Whether the app hears the back button itself: the root's `onBackPress`
+   * (a back listener of the app's, or an overlay listening to `onCancel`).
+   * It then has one entry of its own, above those of its pages and dialogs,
+   * so that the browser's back reaches it as Android's back button does
+   * while the app listens, instead of leaving the page or the address under
+   * it. A back none of its listeners took and nothing went back from
+   * (`Command::Back` with nothing to go back) lets the browser go on
+   * (`letBackGo`): the entry is not held again until the app stops
+   * listening and listens again.
+   */
+  holdsBack() {
+    return !this.backLetGo && !!this.root?._events?.has("onBackPress");
   }
 
   /** Writes the turn's entries a task later, once all of it reached the
@@ -7548,7 +7570,25 @@ class Player {
       // does not let go back gets its entry again.
       this.historyDepth = at;
       let popped = 0;
-      while (at + popped < have && this.back()) popped++;
+      // The core answers a back press in the call that reports it: a
+      // `Command::Back` with nothing to go back (`defaultBack`) comes while
+      // it is asked.
+      this.backAsked = true;
+      try {
+        while (at + popped < have && this.back()) popped++;
+      } finally {
+        this.backAsked = false;
+      }
+      if (this.backUntaken) {
+        // None of the app's listeners took the back of its own entry and
+        // nothing went back (Android would leave the app): the browser goes
+        // on from the entry under it, as without the entry.
+        this.backUntaken = false;
+        this.backLetGo = true;
+        this.syncHistorySoon();
+        setTimeout(() => history.back(), 0);
+        return;
+      }
       const kept = at + popped < have;
       // The app kept its page: its entry keeps the address it showed (an
       // app's `onChange` sets the address of a page it went back to part of
@@ -8463,7 +8503,7 @@ class Player {
         break;
       }
       case "imageInfo": this.imageInfo(args[0], args[1]); break;
-      case "back": this.defaultBack(); break;
+      case "back": if (!this.defaultBack() && this.backAsked) this.backUntaken = true; break;
       case "setAppUrl": this.setPageUrl(args[0]); break;
       case "pushAppUrl": this.setPageUrl(args[0], true); break;
       case "quitOnRequest": this.askBeforeLeaving(!args[0]); break;

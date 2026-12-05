@@ -5475,6 +5475,78 @@ test("a push drops the browser's forward entries, and the address shown makes no
   assert.deepEqual(calls.splice(0), [["replace", 0, 1, "https://a.test/inbox?tab=mine"]]);
 });
 
+/** `historyPlayer` whose back depth is the real one (`backDepth`): no
+ * pages or dialogs, and a root that hears the back button while `listen`
+ * says so (the root's `onBackPress`, through `op_e` as the core sends it).
+ * `onBack` is what the app does with a back press. */
+function backListenerPlayer(t, onBack) {
+  const harness = historyPlayer(t);
+  const { player } = harness;
+  const root = { _id: 1, _kind: "root", _events: new Set(), children: [] };
+  player.root = root;
+  player.views = new Map([[1, root]]);
+  Object.assign(player, {
+    mouseTracked: new Set(),
+    wheelTracked: new Set(),
+    updateFocusable() {},
+    updateTouchAction() {},
+  });
+  delete player.backDepth;
+  player.back = () => {
+    harness.calls.push(["back"]);
+    onBack(harness);
+    return true;
+  };
+  player.defaultBack = () => false;
+  harness.listen = (on) => player.op_e([, 1, on ? ["onBackPress"] : []]);
+  globalThis.history.back = () => harness.calls.push(["history.back"]);
+  return harness;
+}
+
+test("while the app hears the back button it has an entry the browser's back reaches before leaving", (t) => {
+  // The app takes the press and stops listening (a drawer that closes).
+  const { player, calls, user, listen } = backListenerPlayer(t, ({ listen }) => listen(false));
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "an entry of the app's, at the address shown");
+  user(-1);
+  assert.deepEqual(
+    calls.splice(0),
+    [["back"], ["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, quiet: true }]],
+    "the browser's back reaches the app, and nothing more goes back",
+  );
+  assert.equal(player.historyDepth, 0);
+  // Listening again holds an entry again; one the app gives up itself (Escape
+  // closed the drawer) is gone back over.
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]]);
+  listen(false);
+  assert.deepEqual(calls.splice(0), [
+    ["go", -1],
+    ["event", "onUrlScheme", { url: "https://a.test/inbox", page: true, quiet: true }],
+  ]);
+  assert.equal(player.historyDepth, 0);
+});
+
+test("a back the app does not take lets the browser go on, and the entry waits until it listens again", (t) => {
+  // No listener takes the press: the core goes back as without them, and
+  // nothing goes back.
+  const { player, calls, user, listen } = backListenerPlayer(t, () => player.op_cmd([, 1, "back"]));
+  listen(true);
+  calls.splice(0);
+  user(-1);
+  assert.deepEqual(calls.splice(0), [["back"]]);
+  t.mock.timers.tick(0);
+  assert.deepEqual(calls.splice(0), [["history.back"]], "the browser goes on from the entry under the app's");
+  assert.equal(player.holdsBack(), false);
+  assert.equal(player.historyDepth, 0);
+  // Still listening: no entry again.
+  player.syncHistory();
+  assert.deepEqual(calls.splice(0), []);
+  listen(false);
+  listen(true);
+  assert.deepEqual(calls.splice(0), [["push", 1, 1]], "listening again holds an entry");
+});
+
 test("a new run drops a push waiting for its turn", (t) => {
   const { player, calls } = historyPlayer(t);
   player.syncHistorySoon = () => {};
