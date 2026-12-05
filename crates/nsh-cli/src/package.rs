@@ -3073,6 +3073,15 @@ fn macho_archs(bytes: &[u8]) -> Option<Vec<String>> {
     }
 }
 
+/// The Cargo target triple for a thin macOS executable's Mach-O header.
+pub(crate) fn macho_target(header: &[u8]) -> Option<&'static str> {
+    match macho_archs(header)?.as_slice() {
+        [arch] if arch == "arm64" || arch == "arm64e" => Some(MACOS_ARM64),
+        [arch] if arch == "x86_64" => Some(MACOS_X86_64),
+        _ => None,
+    }
+}
+
 /// Runs `lipo` with `args`.
 fn lipo(args: &[&std::ffi::OsStr]) -> anyhow::Result<()> {
     let output = Command::new("lipo")
@@ -3173,7 +3182,7 @@ fn macos_icns(icon: &Path, icns: &Path) -> anyhow::Result<()> {
 }
 
 /// The `Info.plist` of a macOS app.
-fn macos_info_plist(
+pub(crate) fn macos_info_plist(
     name: &str,
     id: &str,
     executable: &str,
