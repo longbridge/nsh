@@ -1457,6 +1457,32 @@ test("a click outside a field ends its editing, unless in an input or a focusabl
   }
 });
 
+test("an alert's text field counts as a text field for keys and mouse presses", () => {
+  const { player } = keyPlayer();
+  const field = keyFocus(player);
+  field.closest = (selector) => (selector.split(",").some((s) => s.trim() === ".nsh-dialog-input") ? field : null);
+  let focusFlags = null;
+  player.wasm.nsh_key = (_code, _mods, focus) => {
+    focusFlags = focus;
+    return -1;
+  };
+  globalThis.document.hasFocus = () => true;
+  player.lastPointer = "mouse";
+  player.pressFocus = null;
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    let prevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault() { prevented = true; } });
+    assert.notEqual(focusFlags, null, "nsh_key is asked for the pressed key");
+    assert.deepEqual(
+      { editing: Boolean(focusFlags & 1), prevented },
+      { editing: true, prevented: false },
+    );
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
   const { player } = fakePlayer();
   Object.assign(player, {
