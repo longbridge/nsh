@@ -2066,6 +2066,37 @@ test("native editors keep their keys, and shortcuts come before raw events", () 
     delete globalThis.document;
   }
 });
+
+test("a Return that ends an input method's composition fires no shortcut", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  const fired = [];
+  player.wasm.nsh_key = () => 5;
+  player.wasm.nsh_key_command = (id) => fired.push(id);
+  try {
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 229, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(fired, []);
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 13, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(fired, [5]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("an Escape that ends an input method's composition leaves the open dialog alone", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  let cancelled = 0;
+  player.dialogs = [{ _cancel: () => cancelled++ }];
+  try {
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 229, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 0);
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 27, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
 /**
  * Runs `f` in a page with a window of 1280 × 720 whose system UI covers 44
  * points at the top and 34 at the bottom; `f` gets the `ResizeObserver`s
