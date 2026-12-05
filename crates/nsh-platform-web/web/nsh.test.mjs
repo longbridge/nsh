@@ -539,6 +539,76 @@ test("input autoCorrect sets spellcheck and the autocorrect attribute on both fi
   }
 });
 
+test("an input that turns multiline keeps the user's text, edit count, selection and focus", () => {
+  const savedDocument = globalThis.document;
+  const { player } = fakePlayer();
+  const old = {
+    tagName: "INPUT",
+    type: "text",
+    value: "Half a message",
+    selectionStart: 5,
+    selectionEnd: 9,
+    _known: "Half a message",
+    _count: 4,
+    remove() {
+      this.removed = true;
+    },
+  };
+  const makeField = (tag) => {
+    const attrs = new Map();
+    return {
+      tagName: tag,
+      value: "",
+      selectionStart: 0,
+      selectionEnd: 0,
+      _known: "",
+      _count: 0,
+      focused: false,
+      selection: null,
+      attrs,
+      classList: { add() {}, remove() {}, toggle() {} },
+      remove() {},
+      focus() {
+        this.focused = true;
+        globalThis.document.activeElement = this;
+      },
+      setSelectionRange(start, end) {
+        this.selection = [start, end];
+      },
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+  };
+  let made;
+  globalThis.document = {
+    activeElement: old,
+    createElement: (tag) => (made = makeField(tag)),
+  };
+  try {
+    const attrs = new Map();
+    const el = {
+      _field: old,
+      append() {},
+      getAttribute: (name) => attrs.get(name) ?? null,
+      setAttribute: (name, value) => attrs.set(name, value),
+      removeAttribute: (name) => attrs.delete(name),
+    };
+    player.view = () => el;
+    player.wireInput = () => {};
+    player.fieldStop = () => {};
+    player.op_in(["in", 1, { multiline: true }, null]);
+    assert.equal(made.value, "Half a message");
+    assert.equal(made._known, "Half a message");
+    assert.equal(made._count, 4);
+    assert.equal(made.focused, true);
+    assert.deepEqual(made.selection, [5, 9]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("view and field ARIA write only changed attributes", () => {
   const { player } = fakePlayer();
   const element = () => {
