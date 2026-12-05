@@ -120,6 +120,21 @@ pub enum AppSource {
     DevServer(String),
 }
 
+impl AppSource {
+    /// Whether this source connects to a `nsh run` dev server rather than a
+    /// standalone bundle or Rust root.
+    fn is_dev_server(&self) -> bool {
+        #[cfg(feature = "dev")]
+        {
+            matches!(self, Self::DevServer(_))
+        }
+        #[cfg(not(feature = "dev"))]
+        {
+            false
+        }
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -734,6 +749,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
         return std::process::ExitCode::SUCCESS;
     }
     // The app to run, when it is known now (a dev server's comes later).
+    let dev_host = source.is_dev_server();
     let app = match &source {
         AppSource::Rust(root) => Some(App::Rust(root.clone())),
         AppSource::Bundle(bundle) => Some(App::Js(bundle.clone())),
@@ -812,7 +828,7 @@ fn run_on_this_thread(source: AppSource, options: AppOptions) -> std::process::E
     // restart starts it again.
     nsh_core::restart::run_at_exit();
     if RESTART.take() {
-        if cfg!(feature = "dev") {
+        if dev_host {
             // `nsh run` ends with its host and stops the dev server: a host
             // started again would be cut off from both, so it only quits.
             log::warn!("a development host quits on restart; restarting runs in a packaged app");
@@ -1139,5 +1155,12 @@ mod tests {
         assert!(!unregistering(
             args(&["-ToastActivated", "--nsh-unregister=1"]).into_iter()
         ));
+    }
+
+    #[test]
+    fn only_dev_server_sources_count_as_dev_hosts() {
+        assert!(!AppSource::Bundle(Bundle::source(String::new())).is_dev_server());
+        #[cfg(feature = "dev")]
+        assert!(AppSource::DevServer("ws://127.0.0.1:0/ws".into()).is_dev_server());
     }
 }
