@@ -221,7 +221,8 @@ if (await Location.available()) {
 }
 ```
 
-- `available()` 在打包时开启了该 feature 的 macOS、iOS 应用，以及有 `navigator.geolocation` 的浏览器中为 `true`；在 Android、Windows、Linux、终端、headless 运行，以及以裸二进制运行的 Apple 应用（`nsh run --target macos`，没有 `Info.plist`，系统不会询问）中为 `false`。
+- 在 macOS 和 iOS 上，应用的 `Info.plist` 含有位置用途说明时，`available()` 返回 `true`。提供
+  `navigator.geolocation` 的浏览器也返回 `true`。Android、Windows、Linux、终端和 headless 运行返回 `false`。
 - `authorization()` 不询问用户，直接给出当前允许的范围：`"notDetermined"`、`"whenInUse"`、`"always"`、`"denied"` 或 `"restricted"`。Web 只有 `"whenInUse"`（已允许）、`"denied"` 和 `"notDetermined"`（会询问）。`requestAuthorization()` 询问用户并给出回答；读取时会自动询问，只在想自己决定询问时机时才需要先调用。
 - `current({ accuracy, timeout })` 给出一个 `Position`（`coords.latitude`、`longitude`、以米为单位的 `accuracy`、`altitude`、`altitudeAccuracy`、`heading`、`speed`，设备不知道的为 `null`；以及自 epoch 起的毫秒数 `timestamp`）。`accuracy` 可以是 `"best"`、`"high"`、`"balanced"`（默认）或 `"low"`。
 - `watch(listener, onError?, { accuracy, distanceFilter })` 每有新位置就调用 `listener`，返回一个停止它的函数。`onError` 收到使 watch 结束的错误。
@@ -699,7 +700,7 @@ nshm 兼容的 NSH 版本就是它自己对 `nsh-core` 的版本要求（`nsh-co
 
 ### 打包的应用需要什么
 
-用到系统功能的 nshm 在 `Cargo.toml` 里声明打包的应用需要什么：写在 `[package.metadata.nsh]` 下；只有某个 feature 需要时，写在 `[package.metadata.nsh.features.<feature>]` 下。`nsh` 构建安装包时，会把应用链接的每个 crate 的条目（按 Cargo 实际开启的 feature）加进去；开发宿主拿到其中的 iOS `Info.plist` 键和 Android 条目：
+用到系统功能的 nshm 在 `Cargo.toml` 的 `[package.metadata.nsh]` 下声明应用需要的条目。只有某个 feature 需要时，写在 `[package.metadata.nsh.features.<feature>]` 下。`nsh` 根据 Cargo 实际开启的 feature，把应用链接的各 crate 条目加入安装包。开发宿主也会获得 iOS 和 macOS 的 `Info.plist` 键及翻译，以及 Android 条目。
 
 ```toml
 [package.metadata.nsh.features.scanner.ios.infoPlist]

@@ -66,11 +66,16 @@ the steps click, type and scroll with the system's input at the views their sele
 keyboard stays with the app you type in (`--foreground` lets them become the active app), and clicks reach the app's
 views as they do in the active window, under a hidden title bar too.
 
+When the app or a native crate adds `macos.infoPlist` keys or `macos.infoPlistStrings` translations,
+`nsh dev`, `nsh run` and `nsh test --target macos` launch in a development app bundle under `.nsh/`.
+The app's entries take precedence, as in [packaging](./packaging.md#infoplist-keys-and-entitlements).
+Apps without these entries run from the bare executable.
+
 ### Signing the development host
 
-`nsh run` signs the macOS host ad hoc, as the Rust toolchain leaves it. macOS ties an app's keychain items to its
-signature, and an ad hoc signature changes with every build: after the app's Rust code is rebuilt, macOS asks for the
-keychain password before the app can read an item it saved earlier. Pass your signing identity, the one
+The macOS development bundle is signed ad hoc by default. A bare host uses the Rust toolchain's ad hoc signature.
+macOS ties an app's keychain items to its signature. An ad hoc signature changes with every build, so macOS asks
+for the keychain password before the rebuilt app can read an item it saved earlier. Pass your signing identity, the one
 [`nsh package --sign`](./packaging.md#macos) takes, to sign the host with it:
 
 ```sh
@@ -80,8 +85,9 @@ nsh run --sign "Apple Development: Jane Doe (ABCDE12345)"
 
 The host is then signed under the app's id with your certificate, a signature that stays the same from one build to the
 next, so the app keeps access to its keychain items across rebuilds. A package signed with the same identity carries the
-same signature requirement. `nsh run` signs a copy of the host in the app's `.nsh/` directory, again only when the host
-was rebuilt or the identity changed. The first time `codesign` uses the identity's private key, macOS may ask whether
+same signature requirement. `nsh run` signs the development bundle when the app has plist entries, or a copy of
+the bare host otherwise. It signs again when the host is rebuilt, the identity changes or the bundle metadata changes.
+The first time `codesign` uses the identity's private key, macOS may ask whether
 to allow it; choose **Always Allow** so later rebuilds sign without asking. The host is signed without Hardened Runtime,
 so debuggers can attach to it; `nsh package --sign` adds Hardened Runtime and a secure timestamp for distribution.
 
