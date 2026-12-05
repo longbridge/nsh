@@ -380,6 +380,7 @@ pub(crate) fn flags_changed(surface: &Surface, event: &NSEvent) {
     key.key = SharedString::new_static(name);
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = crate::input::modifiers(event.modifierFlags());
+    key.timestamp = crate::input::event_time(event);
     key.default_prevented = captures(surface, &view, event);
     let kind = if down {
         EventKind::KeyDown
@@ -567,6 +568,7 @@ enum Phase {
 /// the key's physical place on any layout (`"KeyA"` for code 0, whatever
 /// character the layout gives it), and `""` for a code this backend has
 /// no name for. It is never derived from the typed character.
+/// `timestamp` is the event's, in milliseconds, as touches' are.
 fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
     let down = matches!(phase, Phase::Down);
     let modifiers = crate::input::modifiers(event.modifierFlags());
@@ -575,6 +577,7 @@ fn key_event(event: &NSEvent, phase: Phase) -> KeyEvent {
     key.code = SharedString::new_static(dom_code(event.keyCode()));
     key.modifiers = modifiers;
     key.repeat = down && event.isARepeat();
+    key.timestamp = crate::input::event_time(event);
     key
 }
 
@@ -919,6 +922,39 @@ mod tests {
             code,
         )
         .expect("a key event")
+    }
+
+    /// A key's time is its event's, on the clock of the touches the
+    /// mouse's events report.
+    #[test]
+    fn a_key_is_timed_as_a_touch_is() {
+        let key = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            12.5,
+            0,
+            None,
+            &NSString::from_str("a"),
+            &NSString::from_str("a"),
+            false,
+            0,
+        )
+        .expect("a key event");
+        let mouse = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDown,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(),
+            12.5,
+            0,
+            None,
+            0,
+            1,
+            1.0,
+        )
+        .expect("a mouse event");
+        assert_eq!(key_event(&key, Phase::Down).timestamp, 12_500.0);
+        assert_eq!(crate::input::event_time(&mouse), 12_500.0);
     }
 
     /// `captureKeys="text"` (#2933): which keys move into the input.

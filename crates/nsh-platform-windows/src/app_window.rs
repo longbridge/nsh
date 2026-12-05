@@ -2520,6 +2520,7 @@ mod tests {
                 extended: false,
                 sys: false,
                 translated: false,
+                time: None,
             };
             assert!(crate::chrome::shortcut(surface, &ctrl_w));
         }
@@ -2653,6 +2654,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         };
         let scrolled = {
             let _input = enter(surface, 7);

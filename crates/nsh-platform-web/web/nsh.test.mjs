@@ -1819,8 +1819,8 @@ function keyPlayer({ interest = () => true, capture = () => false } = {}) {
     asked++;
     return interest() ? 1 : 0;
   };
-  player.wasm.nsh_key_event = (id, down, stroke, key, keyLen, code, codeLen, modifiers, repeat) => {
-    calls.push({ id, down, stroke, modifiers, key: key.slice(0, keyLen), code: code.slice(0, codeLen), repeat });
+  player.wasm.nsh_key_event = (id, down, stroke, key, keyLen, code, codeLen, modifiers, repeat, time) => {
+    calls.push({ id, down, stroke, modifiers, key: key.slice(0, keyLen), code: code.slice(0, codeLen), repeat, time });
     last = capture(calls[calls.length - 1]);
     return -1;
   };
@@ -1889,6 +1889,19 @@ test("an interested view hears each transition once, an uncaptured key leaving t
     // One transition, not one call per DOM ancestor.
     assert.deepEqual(calls.map((c) => [c.id, c.down]), [[7, 1], [7, 0]]);
     assert.deepEqual(calls.map((c) => [c.key, c.code]), [["End", "Numpad1"], ["End", "Numpad1"]]);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("the raw key event carries the time the browser saw the key", () => {
+  const { player, calls } = keyPlayer();
+  keyFocus(player, []);
+  try {
+    player.keyDown(keyEvent({ key: "a", code: "KeyA", timeStamp: 1000.25, preventDefault() {}, stopPropagation() {} }));
+    player.keyUp(keyEvent({ key: "a", code: "KeyA", timeStamp: 1480.75, preventDefault() {}, stopPropagation() {} }));
+    // `timeStamp` is on `performance.now()`'s clock, as the touches' time.
+    assert.deepEqual(calls.map((c) => c.time), [1000.25, 1480.75]);
   } finally {
     delete globalThis.document;
   }

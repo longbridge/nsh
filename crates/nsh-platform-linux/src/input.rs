@@ -114,6 +114,9 @@ struct WindowPress {
 /// Pointer state of one surface.
 #[derive(Default)]
 pub(crate) struct Input {
+    /// The last GDK event time read ([`event_time`]): later times count
+    /// on from it.
+    event_clock: Cell<Option<GdkTime>>,
     /// A draggable background press waiting to become a click or native drag.
     window_press: RefCell<Option<WindowPress>>,
     /// The root view of the window the event being handled happened in:
@@ -735,7 +738,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
     let Some((x, y)) = point else {
         return glib::Propagation::Proceed;
     };
-    let time = event.time() as f64;
+    let time = event_time(surface, Some(event));
     let button = || event.downcast_ref::<gdk::ButtonEvent>().map(|b| b.button());
     match ty {
         // Touchscreens report touches; pointer events emulated from them
@@ -794,7 +797,7 @@ fn dispatch(surface: &Rc<Surface>, event: &gdk::Event) -> glib::Propagation {
                     Key::Mouse,
                     press.x,
                     press.y,
-                    press.event.time() as f64,
+                    event_time(surface, Some(&press.event)),
                     press.event.modifier_state(),
                 );
                 up(surface, Key::Mouse, x, y, time, false);
@@ -1295,6 +1298,65 @@ pub(crate) fn hold(keys: gdk::ModifierType, down: bool) {
 /// focus it moves does not show (`focus-visible:`).
 fn pointer_input(surface: &Surface) {
     surface.control(|c| c.set_input_modality(nsh_core::platform::InputModality::Pointer));
+}
+
+/// When `event` happened, in milliseconds: the clock of the touches' and
+/// keys' timestamps. GDK's event time is the display's milliseconds in a
+/// `u32`, which wraps after 49.7 days. The first is placed where those low
+/// bits fall nearest GLib's monotonic clock (the clock the display uses
+/// on Linux), and each later one counts on from the last by the difference
+/// of their low bits, so the times keep counting past the wrap and never
+/// jump by one. An event without a time (none, or `GDK_CURRENT_TIME`, a
+/// synthetic one) is timed now on the monotonic clock.
+pub(crate) fn event_time(surface: &Surface, event: Option<&gdk::Event>) -> f64 {
+    let now = glib::monotonic_time() as f64 / 1000.0;
+    let Some(time) = event.map(|event| event.time()).filter(|&time| time != 0) else {
+        return now;
+    };
+    let at = count_on(surface.input.event_clock.get(), now, time);
+    surface.input.event_clock.set(Some(GdkTime {
+        raw: time,
+        at,
+        read: now,
+    }));
+    at
+}
+
+/// The last GDK event time read ([`event_time`]).
+#[derive(Clone, Copy)]
+struct GdkTime {
+    /// GDK's `u32`.
+    raw: u32,
+    /// It unwrapped.
+    at: f64,
+    /// When it was read, on GLib's monotonic clock.
+    read: f64,
+}
+
+/// The unwrapped time of GDK's `time`, read at `now` (GLib's monotonic
+/// clock), after the `last` one: counted on from it by the difference of
+/// their low bits, or placed near `now` when there is none or too long
+/// has passed since for the low bits to tell (12 days and more, read on
+/// the monotonic clock).
+fn count_on(last: Option<GdkTime>, now: f64, time: u32) -> f64 {
+    const TELLS: f64 = (1u32 << 30) as f64;
+    match last {
+        Some(last) if (now - last.read).abs() < TELLS => {
+            let since = time.wrapping_sub(last.raw) as i32;
+            last.at + f64::from(since)
+        }
+        _ => unwrap_event_time(now, time),
+    }
+}
+
+/// `time`, GDK's milliseconds in a `u32`, on the clock `now` reads in
+/// full: the moment with those low 32 bits nearest `now`.
+fn unwrap_event_time(now: f64, time: u32) -> f64 {
+    let whole = now.floor();
+    // The difference in the low bits, as signed: an event is never weeks
+    // away from when it is handled.
+    let ago = (whole as u64 as u32).wrapping_sub(time) as i32;
+    whole - f64::from(ago)
 }
 
 /// Feeds a simulated pointer action through the same path as real input.
@@ -3329,6 +3391,43 @@ pub(crate) fn file_drop_target_in(root: &NshView, x: f32, y: f32) -> Option<NshV
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn later_gdk_times_count_on_from_the_last_across_the_wrap() {
+        use super::{GdkTime, count_on};
+        const WRAP: f64 = 4_294_967_296.0;
+        let last = |raw, at, read| Some(GdkTime { raw, at, read });
+        // The first time is placed near now.
+        assert_eq!(count_on(None, 1000.0, 990), 990.0);
+        // Later ones count on from it, past the wrap.
+        assert_eq!(
+            count_on(last(u32::MAX - 4, WRAP - 5.0, WRAP), WRAP + 12.0, 10),
+            WRAP + 10.0
+        );
+        // One a little older than the last (a key behind a touch).
+        assert_eq!(count_on(last(1000, 5000.0, 5001.0), 5002.0, 990), 4990.0);
+        // 44 days on, the low bits look 5.7 days back: placed near now.
+        let gap = 44.0 * 86_400_000.0;
+        let now = 5000.0 + gap;
+        assert_eq!(
+            count_on(last(5000, 5000.0, 5000.0), now, now as u64 as u32),
+            now
+        );
+    }
+
+    #[test]
+    fn gdk_event_times_keep_counting_past_their_wrap() {
+        use super::unwrap_event_time;
+        const WRAP: f64 = 4_294_967_296.0;
+        // Before the wrap, the event's own milliseconds, a moment ago.
+        assert_eq!(unwrap_event_time(1000.7, 990), 990.0);
+        // A clock tick ahead of now is not weeks back.
+        assert_eq!(unwrap_event_time(1000.0, 1002), 1002.0);
+        // After 49.7 days the `u32` starts over; the time goes on.
+        assert_eq!(unwrap_event_time(WRAP + 100.0, 50), WRAP + 50.0);
+        // An event from just before the wrap, handled just after it.
+        assert_eq!(unwrap_event_time(WRAP + 5.0, u32::MAX - 4), WRAP - 5.0);
+    }
+
     #[test]
     fn release_velocity_ignores_the_stop() {
         use super::*;

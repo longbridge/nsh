@@ -918,7 +918,8 @@ pub(crate) fn press(surface: &std::rc::Rc<Surface>, event: &KeyEvent) -> bool {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, true, captured);
+    let mut key = core_event(event, true, captured);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyDown, EventPayload::Key(key));
     // A captured key was never translated into characters
     // (`suppress_translation`), so no text follows it; no queue is
@@ -1067,7 +1068,8 @@ pub(crate) fn release(surface: &std::rc::Rc<Surface>, event: &KeyEvent) {
     }
     let stroke = capture_keystroke(event);
     let captured = captures(surface, &view, stroke.as_ref());
-    let key = core_event(event, false, captured);
+    let mut key = core_event(event, false, captured);
+    key.timestamp = surface.event_time(event.time);
     surface.event(view.id(), EventKind::KeyUp, EventPayload::Key(key));
 }
 
@@ -1101,6 +1103,7 @@ pub(crate) fn suppress_translation(msg: &mut MSG) -> bool {
         extended: (bits >> 24) & 1 == 1,
         sys,
         translated: false,
+        time: None,
     };
     let window = crate::window::app_window_root(msg.hwnd).unwrap_or(nsh_core::ROOT_ID);
     if !captured_now(&surface, window, &event) {
@@ -1193,6 +1196,7 @@ mod tests {
             extended: false,
             sys: false,
             translated: false,
+            time: None,
         }
     }
 

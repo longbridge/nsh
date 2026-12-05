@@ -528,6 +528,7 @@ The event's values are the source's, never invented:
 | `modifiers` | `modifierFlags`: Control, Option (`alt`), Shift, Command (`cmd`), after the transition |
 | `repeat` | `isARepeat`, on a press |
 | `default_prevented` | the mounted capture rule's decision for this transition (below) |
+| `timestamp` | `NSEvent.timestamp` in milliseconds (`input::event_time`, time since startup), the clock of the mouse's touches; a modifier key's `flagsChanged` event too |
 
 The capture rules are read from the mounted `ViewProps` of the focused view and its ancestors when the key arrives;
 nothing waits for JS and no per-key string is parsed on the platform. `KeyCapture::All` takes every key, modifier keys

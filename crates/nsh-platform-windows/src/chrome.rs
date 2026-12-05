@@ -2512,6 +2512,7 @@ fn choose(
                     extended: false,
                     sys: false,
                     translated: false,
+                    time: None,
                 },
             );
         }
@@ -3128,6 +3129,7 @@ mod tests {
                     extended: false,
                     sys: false,
                     translated: false,
+                    time: None,
                 },
             );
             let popup = surface.chrome.app_popup(Arc::from([]), None);
