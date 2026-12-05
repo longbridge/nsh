@@ -1960,14 +1960,20 @@ mod tests {
                         child: 7,
                         before: None,
                     },
+                    MountItem::Frame {
+                        id: 7,
+                        frame: gtk_test::frame(100.0, 0.0, 100.0, 30.0),
+                    },
                     MountItem::Input {
                         id: 7,
                         config: Box::default(),
                     },
                 ],
             });
-            surface.apply(&pending_button(8, command(7, Command::AccessibilityFocus)));
             let field = gtk_test::view(&surface, 7);
+            let editor = crate::text_input::editor(&field).expect("the input has a native editor");
+            assert!(gtk_test::wait_until(|| editor.is_mapped()));
+            surface.apply(&pending_button(8, command(7, Command::AccessibilityFocus)));
             assert!(
                 GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&field)),
                 "accessibility focus on an editor takes physical focus"
