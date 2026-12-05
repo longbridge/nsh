@@ -6601,6 +6601,26 @@ test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
   assert.equal(player.audioState().players.get(1).el.playbackRate, 1.5);
 });
 
+test("a source that does not load is reported once", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  // A browser does both for one failed load.
+  globalThis.Audio = class extends EventTarget {
+    getAttribute() { return "missing.mp3"; }
+    play() {
+      this.error = { code: 4, message: "" };
+      this.dispatchEvent(new Event("error"));
+      return Promise.reject(Object.assign(new Error(""), { name: "NotSupportedError" }));
+    }
+  };
+  const { player } = fakePlayer();
+  const errors = [];
+  player.audioEvent = (id, event, fields) => event === "failed" && errors.push(fields.error);
+  player.playerOpen(1, "https://example.test/missing.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(errors, ["network"]);
+});
 test("a playing video stops when its source goes away", () => {
   const { player } = fakePlayer();
   const calls = [];
