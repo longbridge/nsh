@@ -543,6 +543,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (y != Integer.MIN_VALUE) {
                 scrollTo(getScrollX(), y);
                 if (glide.consumed(y, getScrollY())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollY());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -630,6 +634,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (x != Integer.MIN_VALUE) {
                 scrollTo(x, getScrollY());
                 if (glide.consumed(x, getScrollX())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollX());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -989,6 +997,8 @@ final class ScrollBox extends FrameLayout implements Node {
         private int shift;
         private int last;
         private boolean bounded;
+        /** The bounded curve's end and direction. */
+        private int max, dir;
 
         Glide(Context context) {
             curve = new OverScroller(context);
@@ -996,6 +1006,8 @@ final class ScrollBox extends FrameLayout implements Node {
 
         void start(int pos, int velocity, int max, boolean bounces) {
             bounded = bounces;
+            this.max = Math.max(0, max);
+            dir = Integer.signum(velocity);
             shift = 0;
             last = 0;
             if (bounded) {
@@ -1045,6 +1057,25 @@ final class ScrollBox extends FrameLayout implements Node {
             int target = current + (pos - last);
             last = pos;
             return target;
+        }
+
+        /**
+         * The velocity (px/s, signed) left when a bounded glide runs into
+         * the end it heads for, at {@code actual}, ending the glide; else 0.
+         * The curve stops dead there (no overfling, see {@link #start}).
+         */
+        int absorb(int actual) {
+            // Called right after a frame of the curve: the frame that reaches the end also finishes it
+            if (!bounded || dir == 0) return 0;
+            int pos = curve.getCurrX();
+            if (dir > 0 ? pos < max : pos > 0) return 0;
+            int velocity = Math.round(curve.getCurrVelocity()) * dir;
+            stop();
+            dir = 0;
+            // Content shifted under it (anchoring): the view is not where the curve is, so not at its end. Content
+            // that grew at the end lets the platform fling carry on into it, as a platform fling would
+            if (actual != pos + shift) return 0;
+            return velocity;
         }
 
         boolean consumed(int target, int actual) {
