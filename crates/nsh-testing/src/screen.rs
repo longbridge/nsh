@@ -977,6 +977,7 @@ impl Screen {
                 nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
                     self.menu = Some(items.clone());
                 }
+                nsh_core::desktop::DesktopCommand::ClosePopupMenu => self.menu = None,
                 nsh_core::desktop::DesktopCommand::SetMenu(items) => {
                     self.app_menu = items.clone();
                 }

@@ -36004,6 +36004,138 @@ mod rust_menus {
         )));
     }
 
+    /// A row whose press shows a context menu, under the row's owner, and
+    /// a press that removes the row or brings it back. The menu's answer is
+    /// awaited under the component's owner, which outlives the row.
+    #[component]
+    fn RowMenu() -> impl IntoElement {
+        let row = signal(true);
+        let log = signal(String::from("ready"));
+        let owner = crate::element::Owner::current();
+        view()
+            .child(text(move || log.get()))
+            .child(text("Toggle row").on_press(move |_: &PressEvent| row.update(|r| *r = !*r)))
+            .child(crate::element::when(row, move || {
+                text("Row").on_press(move |_: &PressEvent| {
+                    let closed = crate::element::desktop::popup_menu(vec![
+                        MenuItem::new("Open").on_select(move || log.set("open".into())),
+                    ]);
+                    owner.run(|| {
+                        spawn(async move {
+                            closed.await;
+                            log.set("closed".into());
+                        })
+                    });
+                })
+            }))
+    }
+
+    fn text_id(batch: &MountBatch, label: &str) -> NodeId {
+        batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Text { id, text, .. } if text.text == label => Some(*id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text {label:?}"))
+    }
+
+    fn closes_popup(batch: &MountBatch) -> bool {
+        batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .any(|c| matches!(c, DesktopCommand::ClosePopupMenu))
+    }
+
+    /// Runs the core's tasks until `label` shows.
+    fn wait_for_text(c: &mut Core<FakeEngine>, label: &str) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut shown = Vec::new();
+        while !shown.iter().any(|t: &String| t == label) {
+            assert!(std::time::Instant::now() < end, "no {label:?}: {shown:?}");
+            c.run_component_tasks();
+            if let Some(batch) = c.commit() {
+                shown.extend(texts_of(&batch));
+            }
+        }
+    }
+
+    /// The owner that showed a context menu goes while it is open: the
+    /// platform is told to close it and its answer settles, and its items
+    /// no longer run (#4484). A menu closed before its owner goes is left
+    /// alone.
+    #[test]
+    fn a_context_menu_closes_when_the_owner_that_showed_it_goes() {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os: Os::MacOs,
+            ..Default::default()
+        });
+        c.mount_root(&Root::of::<RowMenu>());
+        let batch = c.commit().unwrap();
+        let toggle = text_id(&batch, "Toggle row");
+        let row = text_id(&batch, "Row");
+
+        assert!(c.component_event(row, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let open = batch
+            .items
+            .iter()
+            .filter_map(desktop)
+            .find_map(|c| match c {
+                DesktopCommand::PopupMenu { items, .. } => match &items[0] {
+                    Item::Action(a) => Some(a.id),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the context menu");
+        assert!(!closes_popup(&batch));
+
+        // The row goes while its menu is open: the menu closes.
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(closes_popup(&batch), "the menu is closed with its row");
+        wait_for_text(&mut c, "closed");
+        // A choice that was on its way does nothing; the platform's own
+        // report of the close finds the answer settled.
+        assert!(menu_event(
+            &mut c,
+            vec![("id", PayloadValue::Number(f64::from(open)))]
+        ));
+        assert!(!menu_event(
+            &mut c,
+            vec![
+                ("id", PayloadValue::Number(0.0)),
+                ("closed", PayloadValue::Bool(true)),
+            ],
+        ));
+        c.run_component_tasks();
+        if let Some(batch) = c.commit() {
+            assert!(!texts_of(&batch).contains(&"open".to_owned()));
+        }
+
+        // The row comes back and shows its menu, which the user dismisses;
+        // the row going later asks the platform for nothing.
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        let row = text_id(&batch, "Row");
+        assert!(c.component_event(row, EventKind::Press, &EventPayload::None));
+        assert!(c.commit().is_some());
+        assert!(!menu_event(
+            &mut c,
+            vec![
+                ("id", PayloadValue::Number(0.0)),
+                ("closed", PayloadValue::Bool(true)),
+            ],
+        ));
+        assert!(c.component_event(toggle, EventKind::Press, &EventPayload::None));
+        let batch = c.commit().unwrap();
+        assert!(!closes_popup(&batch), "a closed menu is not closed again");
+    }
+
     /// A tray with a menu and a click, and a global shortcut, from Rust.
     #[component]
     fn TrayAndShortcut() -> impl IntoElement {
