@@ -19,6 +19,8 @@ use std::{
 use nsh_core::{
     AccessibilityValue, PropertyValue, StyleDecl, StyleKey,
     element::{EventKind, EventPayload, Style},
+    keymap::Modifiers,
+    platform::Idiom,
     prelude::*,
 };
 use serde_json::Value;
@@ -174,9 +176,32 @@ fn handle_layer(rv: Rv) -> impl IntoElement {
         .child(super::touch::caret_handles(rv))
 }
 
+/// Where a mouse drag on a backend that reports the mouse as a finger
+/// (Mac Catalyst) began, in the root, and the modifiers held.
+type DragFrom = (Point<Points>, Modifiers);
+
 /// The content box: what presses and drags select in.
 fn content(rv: Rv) -> impl IntoElement {
     let desktop = is_desktop();
+    // Mac Catalyst runs the iOS backend, which reports the mouse (or the
+    // trackpad) as a finger: there a drag selects as the mouse's does on
+    // macOS, from where the button went down (#4414). Its presses stay a
+    // finger's taps (a click places the caret, a Shift+click extends).
+    // UIKit's Mac idiom is Catalyst's alone.
+    let mouse_drags = !desktop && (is_catalyst() || idiom() == Idiom::Mac);
+    // Where such a drag began and with which modifiers, from the moment it
+    // is claimed to its grant; and whether the responder is that drag
+    // (rather than a long press's sweep).
+    let drag_from: Rc<Cell<Option<DragFrom>>> = Rc::default();
+    let mouse_drag = Rc::new(Cell::new(false));
+    let (from_down, from_claim, from_grant) = (drag_from.clone(), drag_from.clone(), drag_from);
+    let (grant_mouse, move_mouse, up_mouse, end_mouse) = (
+        mouse_drag.clone(),
+        mouse_drag.clone(),
+        mouse_drag.clone(),
+        mouse_drag,
+    );
+    let move_claim = rv.clone();
     let (down, tap, mov, up, end) = (rv.clone(), rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let (long, lift, armed, sweep) = (rv.clone(), rv.clone(), rv.clone(), rv.clone());
     let over = rv.clone();
@@ -208,7 +233,10 @@ fn content(rv: Rv) -> impl IntoElement {
             (true, EventPayload::Press(e)) if !down.on_checkbox(e.position) => {
                 down.press(e.position, e.page_position, e.modifiers, e.clicks.max(1))
             }
-            (false, _) => down.touch_down(),
+            (false, _) => {
+                from_down.set(None);
+                down.touch_down()
+            }
             _ => {}
         }
     })
@@ -264,31 +292,69 @@ fn content(rv: Rv) -> impl IntoElement {
         }
     }))
     .claim_touches(TouchClaim::on_move().ask(move |request: &ClaimRequest| {
-        if !desktop && armed.sweep_armed() {
+        if desktop {
+            return;
+        }
+        if armed.sweep_armed() {
+            from_claim.set(None);
+            return request.claim();
+        }
+        // Catalyst's mouse, once it moved past a press's slop, as iOS's
+        // press fails then (a click that wobbles stays a click); not from a
+        // task's checkbox (as the desktop's claim on start).
+        let delta = request.event.gesture.delta;
+        if !mouse_drags || delta.x.0.hypot(delta.y.0) <= nsh_core::input::PRESS_SLOP.0 {
+            return;
+        }
+        let origin = request.event.gesture.origin;
+        let on_checkbox = move_claim.page_shift().is_some_and(|shift| {
+            move_claim.on_checkbox(Point::new(origin.x + shift.x, origin.y + shift.y))
+        });
+        if !on_checkbox {
+            from_claim.set(Some((origin, request.event.modifiers)));
             request.claim();
         }
     }))
     .keep_touches(true)
     .on_responder_grant(move |_: &ResponderEvent| {
-        if !desktop {
-            sweep.begin_sweep();
+        if desktop {
+            return;
+        }
+        // A claim refused leaves its origin behind: a long press's sweep
+        // still wins.
+        match from_grant.take().filter(|_| !sweep.sweep_armed()) {
+            // The mouse presses where its button went down, then drags.
+            Some((origin, modifiers)) => {
+                grant_mouse.set(true);
+                sweep.pointer_press(origin, modifiers);
+            }
+            None => {
+                grant_mouse.set(false);
+                sweep.begin_sweep();
+            }
         }
     })
-    .on_responder_move(move |e: &ResponderEvent| match desktop {
-        true => mov.drag_to(e.page),
-        false => mov.sweep_to(e.page),
-    })
-    .on_responder_release(move |_: &ResponderEvent| match desktop {
-        true => up.release(),
-        false => up.end_sweep(),
-    })
-    .on_responder_terminate(move |_: &ResponderEvent| match desktop {
-        true => {
-            end.cancel_table_press();
-            end.release()
-        }
-        false => end.end_sweep(),
-    })
+    .on_responder_move(
+        move |e: &ResponderEvent| match desktop || move_mouse.get() {
+            true => mov.drag_to(e.page),
+            false => mov.sweep_to(e.page),
+        },
+    )
+    .on_responder_release(
+        move |_: &ResponderEvent| match desktop || up_mouse.replace(false) {
+            true => up.release(),
+            false => up.end_sweep(),
+        },
+    )
+    .on_responder_terminate(
+        move |_: &ResponderEvent| match desktop || end_mouse.replace(false) {
+            true => {
+                end.cancel_table_press();
+                end.release()
+            }
+            false => end.end_sweep(),
+        },
+    )
     // Keep the intrinsic extent separate from the content box, whose
     // min-height fills the viewport. In particular, a parent must be able
     // to shrink an overestimated height and discover offscreen blocks
