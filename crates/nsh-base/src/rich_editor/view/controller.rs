@@ -2911,6 +2911,17 @@ impl Rv {
         .then(|| (range.start(), range.end()))
     }
 
+    /// A press at `page` (root) on a backend that reports the mouse as a
+    /// finger (Mac Catalyst): as the desktop's press, once its drag was
+    /// claimed, so the drag selects from there.
+    pub(crate) fn pointer_press(&self, page: Point<Points>, modifiers: Modifiers) {
+        let Some(shift) = self.page_shift() else {
+            return;
+        };
+        let at = Point::new(page.x + shift.x, page.y + shift.y);
+        self.press(at, page, modifiers, 1);
+    }
+
     /// The pointer dragged to `page` (root): the selection extends there.
     pub(crate) fn drag_to(&self, page: Point<Points>) {
         if self.table_dragging() {
