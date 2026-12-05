@@ -8707,7 +8707,7 @@ class Player {
   playerOpen(id, src, settings) {
     const audio = this.audioState();
     audio.players.get(id) && this.playerClose(id);
-    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, timer: 0, closed: false });
+    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, stopped: false, timer: 0, closed: false });
   }
 
   playerEmit(player, event, fields) {
@@ -8752,11 +8752,15 @@ class Player {
       buffer(false);
       this.playerStopTimer(player);
       player.timer = setInterval(() => this.playerProgress(player), 250);
+      // Media keys, headsets and lock screens can resume the element too.
+      if (player.stopped) this.playerEmit(player, "playing");
+      player.stopped = false;
     });
     el.addEventListener("waiting", () => buffer(true));
     el.addEventListener("canplay", () => buffer(false));
     el.addEventListener("pause", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       // The end pauses the element too: `ended` is what that reports.
       if (el.ended) return;
       this.playerProgress(player);
@@ -8764,6 +8768,7 @@ class Player {
     });
     el.addEventListener("ended", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       this.playerProgress(player);
       this.playerEmit(player, "ended");
     });
@@ -8804,6 +8809,7 @@ class Player {
     player.failed = false;
     const el = this.playerElement(player);
     if (el.ended) el.currentTime = 0;
+    player.stopped = false;
     el.play().then(() => {
       this.playerEmit(player, "playing");
     }, (err) => {
@@ -10038,7 +10044,7 @@ class Player {
   /** Whether the browser handles presses at `target` itself: fields,
    * selectable text, hosted pages and videos. */
   editable(target) {
-    return !!target?.closest?.(".nsh-field, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
+    return !!target?.closest?.(".nsh-field, .nsh-dialog-input, .nsh-selectable, iframe, video") || !!this.textAt(target) || this.areaGap(target);
   }
 
   /** Whether `target` is in a selectable view outside its texts, where a
@@ -10219,7 +10225,7 @@ class Player {
     const path = e.composedPath();
     const focus = path.includes(this.root) ? path[0] : document.activeElement;
     const inRoot = path.includes(this.root) || (focus && this.root.contains(focus));
-    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, [contenteditable], iframe"));
+    const editing = inRoot && (!!focus.isContentEditable || !!focus.closest(".nsh-field, .nsh-dialog-input, [contenteditable], iframe"));
     const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     // The control the focus is on, which Return and Space press (a stop
     // that takes no presses, a `focusable` chart, hears them through the

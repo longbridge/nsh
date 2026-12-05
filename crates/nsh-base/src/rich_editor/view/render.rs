@@ -2320,6 +2320,23 @@ fn sink(rv: Rv) -> impl IntoElement {
         })
     };
     let props = rv.props;
+    // The app's corrections and capitals, but not in a code block, whose
+    // text they would rewrite. A memo, so the input's other props are not
+    // computed again at every selection; the selection is watched only for
+    // an app that asks for either.
+    let in_code = {
+        let rv = rv.clone();
+        computed(move || {
+            let asked =
+                props.auto_correct.get() || props.auto_capitalize.get() != AutoCapitalize::None;
+            if !asked {
+                return false;
+            }
+            rv.sel_rev.get();
+            let state = rv.st.borrow();
+            state.selection().resolved_from().parent().ty().is_code()
+        })
+    };
     let (change, composition, key, paste, focus, blur) = (
         rv.clone(),
         rv.clone(),
@@ -2354,9 +2371,12 @@ fn sink(rv: Rv) -> impl IntoElement {
         .auto_focus(props.auto_focus)
         // The keyboard is the sink's, so what it corrects and capitalizes
         // is the sink's to say: off unless the app turns it on, as before
-        // the props.
-        .auto_correct(props.auto_correct)
-        .auto_capitalize(props.auto_capitalize)
+        // the props, and off in a code block.
+        .auto_correct(move || props.auto_correct.get() && !in_code.get())
+        .auto_capitalize(move || match props.auto_capitalize.get() {
+            mode if !in_code.get() => mode,
+            _ => AutoCapitalize::None,
+        })
         .paste_behavior(PasteBehavior::Report)
         .paste_max_size(props.paste_max_size)
         .value(move || value.get())

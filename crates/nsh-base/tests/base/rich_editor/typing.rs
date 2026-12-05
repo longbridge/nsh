@@ -1,8 +1,8 @@
 //! Typing and text, as ProseMirror behaves: insertion at the caret, typing
 //! over selections, stored marks, mark inclusivity at mark boundaries,
 //! deletion by grapheme cluster, UTF-16 positions, input method
-//! composition, the placeholder, read-only editors and typing over a
-//! selected atom.
+//! composition, the keyboard's corrections and capitals, the placeholder,
+//! read-only editors and typing over a selected atom.
 
 use std::time::Duration;
 
@@ -743,6 +743,275 @@ fn on_macos_cgevent_ime_when_platform_drops_intermediate_refill() {
     see(&mut app, &doc("make suẻ"));
 }
 
+// The keyboard's corrections and capitals.
+
+/// The harness's editor with the app's `auto_correct` and
+/// `auto_capitalize`, when it sets them.
+#[derive(Clone, PartialEq, Props)]
+struct CorrectedProps {
+    session: Option<EditorSession>,
+    auto_correct: Option<bool>,
+    auto_capitalize: Option<AutoCapitalize>,
+}
+
+#[component]
+fn Corrected(props: CorrectedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let read = {
+        let session = session.clone();
+        move || {
+            let state = session.state();
+            let s = state.selection();
+            (state.doc().to_string(), format!("{}-{}", s.from(), s.to()))
+        }
+    };
+    let shown = signal(read());
+    let (on_change, on_select) = (read.clone(), read);
+    let mut editor = rich_editor()
+        .editor(session)
+        .size_full()
+        .on_change(move |_: &_| shown.set(on_change()))
+        .on_selection_change(move |_: &_| shown.set(on_select()));
+    if let Some(on) = props.auto_correct {
+        editor = editor.auto_correct(on);
+    }
+    if let Some(mode) = props.auto_capitalize {
+        editor = editor.auto_capitalize(mode);
+    }
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(editor),
+        )
+        .child(text(move || format!("Tree {}", shown.get().0)))
+        .child(text(move || format!("Sel {}", shown.get().1)))
+        .child(text("Ready"))
+}
+
+/// What the sink last asked the keyboard for: corrections, and capitals.
+type Asks = std::sync::Arc<std::sync::Mutex<Option<(bool, AutoCapitalize)>>>;
+
+/// [`Corrected`] of `doc` on `os`, and what its sink asks the keyboard for
+/// as it is configured.
+fn start_corrected(
+    doc: Value,
+    os: Os,
+    auto_correct: Option<bool>,
+    auto_capitalize: Option<AutoCapitalize>,
+) -> (Headless, Asks) {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<Corrected>(move || {
+            CorrectedProps {
+                session: Some(session(doc.clone())),
+                auto_correct,
+                auto_capitalize,
+            }
+        }))
+    };
+    config.environment.os = os;
+    config.environment.apple_keyboard = matches!(os, Os::Ios | Os::MacOs);
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    let asks = Asks::default();
+    let seen = asks.clone();
+    app.observe(move |_, batch| {
+        for item in &batch.items {
+            if let nsh_core::MountItem::Input { config, .. } = item {
+                *seen.lock().unwrap() = Some((config.auto_correct, config.auto_capitalize));
+            }
+        }
+    });
+    app.first_render().unwrap();
+    app.wait_for("text:Ready").unwrap();
+    (app, asks)
+}
+
+/// What the sink asks the keyboard for once the editor has settled.
+fn asks(app: &mut Headless, seen: &Asks) -> (bool, AutoCapitalize) {
+    app.wait(Duration::from_millis(50)).unwrap();
+    seen.lock().unwrap().expect("the sink is configured")
+}
+
+/// UIKit corrects a word in the sink as a replacement: the key press first,
+/// with the replacement as its key and the range of the sink's text it
+/// replaces (UTF-16), then the sink's text with it. Sent to every node, as
+/// [`compose`] is.
+fn sink_correct(app: &mut Headless, start: u32, end: u32, replacement: &str, text: &str) {
+    sink_replacing(app, start, end, replacement);
+    sink_text(app, text);
+}
+
+/// The key press UIKit reports for a replacement it is about to make in the
+/// sink, before the replacement's caret and text: the replacement as its
+/// key, with the range of the sink's text it replaces (UTF-16). Sent to
+/// every node, as [`compose`] is.
+fn sink_replacing(app: &mut Headless, start: u32, end: u32, replacement: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![
+                ("key", PayloadValue::Str(replacement.to_owned())),
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(end))),
+            ]),
+        );
+    }
+}
+
+/// In a code block the keyboard neither corrects nor capitalizes, whatever
+/// the app asks: its text is typed as is. The sink asks again as the caret
+/// leaves it.
+#[test]
+fn a_code_blocks_text_is_typed_as_is() {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "Notes"}]},
+        {"type": "codeBlock", "content": [{"type": "text", "text": "let x"}]},
+    ]});
+    let (mut app, seen) =
+        start_corrected(doc, Os::Ios, Some(true), Some(AutoCapitalize::Sentences));
+    focus(&mut app);
+    see(&mut app, "Sel 1-1");
+    assert_eq!(asks(&mut app, &seen), (true, AutoCapitalize::Sentences));
+    keys(&mut app, &["end", "right"]);
+    see(&mut app, "Sel 8-8");
+    assert_eq!(asks(&mut app, &seen), (false, AutoCapitalize::None));
+    keys(&mut app, &["left"]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(asks(&mut app, &seen), (true, AutoCapitalize::Sentences));
+}
+
+/// A word the keyboard corrects whole keeps its marks: a bold word stays
+/// bold, after other text and at its textblock's start. Replayed as
+/// Backspaces and typing, the correction would take the marks of the text
+/// before it, or none in the emptied textblock. The replacement's key
+/// press, with its range, deletes nothing itself (only a Backspace's
+/// range is a deletion).
+#[test]
+fn a_corrected_word_keeps_its_marks() {
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("hte")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("x hte"));
+    sink_correct(&mut app, 2, 5, "the", "x the");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("the")))"#));
+    see(&mut app, "Sel 6-6");
+
+    let (mut app, _) = start_corrected(text_doc(json!([bold("i")])), Os::Ios, Some(true), None);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 2-2");
+    sink_correct(&mut app, 0, 1, "I", "I");
+    see(&mut app, &tree(r#"doc(paragraph(bold("I")))"#));
+    see(&mut app, "Sel 2-2");
+}
+
+/// A textblock's first word corrected whole ("hte" to "the") is replaced,
+/// bold as it was, though the sink's new text shares nothing with its old
+/// one from the start: UIKit says what it replaces, and the text it
+/// reports bears that out. Read from the texts alone, the new word would
+/// be typed after the old one, into the text the sink held before the
+/// caret came there (nothing).
+#[test]
+fn a_first_word_corrected_whole_keeps_its_marks() {
+    let (mut app, _) = start_corrected(text_doc(json!([bold("hte")])), Os::Ios, Some(true), None);
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("hte"));
+    sink_correct(&mut app, 0, 3, "the", "the");
+    see(&mut app, &tree(r#"doc(paragraph(bold("the")))"#));
+    see(&mut app, "Sel 4-4");
+}
+
+/// A correction of the word after a caret the keyboard's trackpad moved
+/// (the sink's own caret, at the word's start) keeps the word's marks too,
+/// and the caret stands after the new text, where the sink's own caret
+/// stands for it and where typing the change would leave it.
+#[test]
+fn a_word_corrected_after_a_moved_caret_keeps_its_marks() {
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("hte")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 6-6");
+    sink_caret(&mut app, 2);
+    see(&mut app, "Sel 3-3");
+    // The sink reads "ht" deleted after its caret and "th" typed there.
+    sink_correct(&mut app, 2, 5, "the", "x the");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("the")))"#));
+    see(&mut app, "Sel 5-5");
+}
+
+/// UIKit reports a correction's caret, after the new word, before the
+/// word's text, which the engine can take a turn later. For a correction
+/// that shortens the word ("helllo" to "hello") that caret falls inside the
+/// old word: followed as a move back, the change read at the moved caret
+/// would leave the caret before the word's last letter. The word keeps its
+/// marks, the caret stays after it, and the next character goes in there.
+#[test]
+fn a_correction_that_shortens_a_word_leaves_the_caret_after_it() {
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x "), bold("helllo")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 9-9");
+    assert_eq!(sink(&app).as_deref(), Some("x helllo"));
+    // UIKit's order: the replacement, the caret after it (a turn passes),
+    // then the text.
+    sink_replacing(&mut app, 2, 8, "hello");
+    sink_caret(&mut app, 7);
+    sink_text(&mut app, "x hello");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("hello")))"#));
+    see(&mut app, "Sel 8-8");
+    sink_text(&mut app, "x hellos");
+    see(&mut app, &tree(r#"doc(paragraph("x ", bold("hellos")))"#));
+    see(&mut app, "Sel 9-9");
+}
+
+/// A correction iOS announced whose caret and text never came holds its
+/// caret only until the editor follows another: the trackpad then taking
+/// the sink's caret to where the correction's would be, after the new
+/// word, takes the editor's caret there too.
+#[test]
+fn a_followed_caret_ends_an_announced_correction() {
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x helllo")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 9-9");
+    assert_eq!(sink(&app).as_deref(), Some("x helllo"));
+    // "helllo" to "hello", and nothing after it.
+    sink_replacing(&mut app, 2, 8, "hello");
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    // Where the correction's caret would be: after "x hell".
+    sink_caret(&mut app, 7);
+    see(&mut app, "Sel 8-8");
+}
+
 // Placeholder and read-only.
 
 #[test]
@@ -977,13 +1246,11 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     app
 }
 
-/// iOS deletes in the sink as UIKit reports it, in its order: the key
-/// press with the range of the sink's text the deletion takes (UTF-16,
-/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
-/// (`textViewDidChangeSelection:`), then the sink's text without the range
-/// (`textViewDidChange:`). The engine can run a turn between the caret and
-/// the text, and does here. Sent to every node, as [`compose`] is.
-fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+/// The key press UIKit reports for a deletion it is about to make in the
+/// sink, before the deletion's caret and text: `Backspace`, with the range
+/// of the sink's text it takes (UTF-16). Sent to every node, as
+/// [`compose`] is.
+fn sink_deleting(app: &mut Headless, start: u32, end: u32) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
             id,
@@ -995,6 +1262,16 @@ fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
             ]),
         );
     }
+}
+
+/// iOS deletes in the sink as UIKit reports it, in its order: the key
+/// press with the range of the sink's text the deletion takes (UTF-16,
+/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
+/// (`textViewDidChangeSelection:`), then the sink's text without the range
+/// (`textViewDidChange:`). The engine can run a turn between the caret and
+/// the text, and does here. Sent to every node, as [`compose`] is.
+fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+    sink_deleting(app, start, end);
     // The caret, then a turn: `sink_caret` waits until the timers it
     // started without a delay have run.
     sink_caret(app, start);
@@ -1020,6 +1297,26 @@ fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
     sink_delete(&mut app, 1, 2, "hlo");
     see(&mut app, &doc("hlo"));
     see(&mut app, "Sel 2-2");
+}
+
+/// A deletion iOS announced whose caret and text never came holds its
+/// caret only until the editor follows another, as a correction does: the
+/// trackpad then taking the sink's caret to the deletion's start takes the
+/// editor's caret there too.
+#[test]
+fn on_ios_a_followed_caret_ends_an_announced_deletion() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    // The "o", and nothing after it.
+    sink_deleting(&mut app, 4, 5);
+    sink_caret(&mut app, 1);
+    see(&mut app, "Sel 2-2");
+    // Where the deletion's caret would be: before the "o".
+    sink_caret(&mut app, 4);
+    see(&mut app, "Sel 5-5");
 }
 
 /// On Android, Gboard's space-bar cursor control moves the input's caret

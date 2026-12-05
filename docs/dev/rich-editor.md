@@ -181,7 +181,12 @@ Rust uses `RichEditor::on_content_size_change`, whose listener receives
 Input (`controller.rs`): as the code `Editor`, an invisible native input at the caret (the sink) takes typed text
 and input methods. The sink is the editor's one stop of Tab; the content box takes the pointer only
 (`focusable(false)`), and a press in it focuses the sink. The keyboard is the sink's, so the editor's
-`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
+`input_accessory` (`inputAccessoryViewID`) is set on the sink, as an `Input`'s, and so are `auto_correct` and `auto_capitalize` (`autoCorrect`, `autoCapitalize`; both off by default, as the sink was before the props): a word the keyboard corrects is a change that replaces sink text, replayed as below, and the text the sink holds before the caret on iOS, macOS and Android is what the keyboard reads to correct and to capitalize.
+Neither applies in a code block (a textblock whose spec is `code`): a memo over the selection, which it watches only
+while the app asks for either, turns them off there, and the iOS input reloads a focused keyboard whose traits changed
+(`reloadInputViews`, once an IME composition ends). The keyboard's prompt over a word it will correct is not
+drawn: the iOS sink gives no rect for its text, which is not where the editor draws it; the keyboard's bar offers
+the correction. A node selection of a block atom has no caret: the sink is at the node's box, where a platform
 that scrolls a field into view as it focuses it (a browser) finds it, and scrolling the selection into view
 (`scroll_into_view`) brings the node in whole, as ProseMirror scrolls a node selection's DOM node. The sink's changes are replayed at the caret as the code `Editor`'s are (`sink_text.rs`), and a caret the
 platform moves in the sink without a key (an input method that puts its caret between the brackets it typed) moves
@@ -206,7 +211,20 @@ too, and the sink set again. UIKit reports the caret a deletion leaves, at the r
 text, which the engine can take a turn later: the editor does not follow that caret (`sink_selection`), or its own
 would step back over the text about to go and the deletion, made there, take the character before it ("abcd|" to
 "ab|d"). Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
-marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
+marks (origin `Input`). A change that deletes and types at once (autocorrect, a picked suggestion) is one replacement
+of the text it deletes when the caret's textblock reads that text there (`sink_replace`), as ProseMirror applies a DOM
+text change: `handle_text_input` with its range, else `insert_text` over it, which keeps the replaced text's marks
+(`marks_across`), the caret after the new text. Replayed as Backspaces and typing, a bold word corrected whole would
+take the marks before it. iOS says what a correction replaces (`onKeyPress`'s `key`, the new text, with `start` and
+`end`), and a text that bears that out is read against the text the sink was set to (`is_replacement`): a correction
+at its start can share nothing with it ("i" to "I"), and read from the texts alone, as typed into the text the
+platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
+text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
+for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
+before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
+next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
+move there from being followed.
+While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
 meta, which the history groups). `RichEditorEvent::CompositionChange(bool)` (Rust

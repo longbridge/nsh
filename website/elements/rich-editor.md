@@ -170,7 +170,8 @@ since a document may hold code and identifiers. Turn them on for an editor of pr
 
 With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`, and a soft keyboard shows its
 suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
-or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital.
+or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital. A word
+the keyboard corrects keeps its formatting: a bold word stays bold. Text in a code block is always typed as it is.
 
 ### Bubble menu
 

@@ -1457,6 +1457,32 @@ test("a click outside a field ends its editing, unless in an input or a focusabl
   }
 });
 
+test("an alert's text field counts as a text field for keys and mouse presses", () => {
+  const { player } = keyPlayer();
+  const field = keyFocus(player);
+  field.closest = (selector) => (selector.split(",").some((s) => s.trim() === ".nsh-dialog-input") ? field : null);
+  let focusFlags = null;
+  player.wasm.nsh_key = (_code, _mods, focus) => {
+    focusFlags = focus;
+    return -1;
+  };
+  globalThis.document.hasFocus = () => true;
+  player.lastPointer = "mouse";
+  player.pressFocus = null;
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    let prevented = false;
+    player.mouseDown({ target: field, button: 0, preventDefault() { prevented = true; } });
+    assert.notEqual(focusFlags, null, "nsh_key is asked for the pressed key");
+    assert.deepEqual(
+      { editing: Boolean(focusFlags & 1), prevented },
+      { editing: true, prevented: false },
+    );
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("an autoFocus input is focused as the batch that shows it is applied, not after it", () => {
   const { player } = fakePlayer();
   Object.assign(player, {
@@ -2518,6 +2544,35 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
     clearTimeout(player.timer);
     globalThis.WebSocket = saved;
   }
+});
+
+test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  globalThis.Audio = class extends EventTarget {
+    ended = false;
+    play() { return Promise.resolve(); }
+    pause() {}
+    load() {}
+    getAttribute(name) { return name === "src" ? this.src : null; }
+    removeAttribute(name) { if (name === "src") this.src = ""; }
+  };
+  const { player } = fakePlayer();
+  const emitted = [];
+  player.audioEvent = (_id, event) => {
+    if (event === "playing" || event === "paused") emitted.push(event);
+  };
+  player.playerOpen(1, "https://example.test/sound.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  const el = player.audioState().players.get(1).el;
+  el.dispatchEvent(new Event("playing"));
+  await Promise.resolve();
+  assert.deepEqual(emitted, ["playing"]);
+  el.dispatchEvent(new Event("pause"));
+  assert.deepEqual(emitted, ["playing", "paused"]);
+  el.dispatchEvent(new Event("playing"));
+  player.playerClose(1);
+  assert.deepEqual(emitted, ["playing", "paused", "playing"]);
 });
 
 test("another tab's changes to the app's storage reach the engine as this tab now reads them", () => {

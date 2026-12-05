@@ -266,6 +266,8 @@ Autofill (`.auto_fill(AutoFill::Email)`, TSX `autoComplete`) tells the system wh
 
 A password field that is not masked, as after a "show password" toggle, is a password shown as plain text: with `autoComplete` `"current-password"` or `"new-password"` (`AutoFill::Password`, `AutoFill::NewPassword`) and `masked` off, it gets Android's visible password keyboard and iOS's ASCII keyboard, and no platform capitalizes, suggests or corrects it, whatever `autoCapitalize` and `autoCorrect` say. Toggling `masked` is all a reveal button needs.
 
+On iOS a change of `keyboardType`, `returnKeyType`, `autoCapitalize`, `autoCorrect`, `autoComplete` or `keyboardAppearance` shows on the keyboard at once, also while the input has the focus.
+
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
 <Input masked autoComplete="new-password" placeholder="Password" />

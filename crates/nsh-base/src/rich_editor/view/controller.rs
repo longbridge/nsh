@@ -48,7 +48,10 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
     },
-    sink_text::{common_prefix, exact_deletion, sink_edit, utf16_to_byte},
+    sink_text::{
+        SinkEdit, common_prefix, deleted_text, exact_deletion, is_replacement, sink_edit,
+        utf16_to_byte,
+    },
 };
 
 /// The sink is emptied once it holds this many bytes (and no composition
@@ -234,7 +237,9 @@ struct Sink {
     /// says where each deletion is, which the text after it cannot (a
     /// deletion in "hello" reads "helo" whichever "l" went). The caret
     /// it reports at the range's start before that text is the
-    /// deletion's own, not a move to follow (`sink_selection`).
+    /// deletion's own, not a move to follow (`sink_selection`). Kept until
+    /// that text, the next key (`sink_key`) or a caret the editor follows
+    /// (`follow_sink_caret`).
     deletion: Option<(usize, usize)>,
     /// The lengths (UTF-16) of the values the pointer's selections set the
     /// sink to, while the platform may still report where its caret landed
@@ -243,6 +248,17 @@ struct Sink {
     /// (`sink_selection`). Cleared once a report reads at the end of the
     /// text the sink holds, or the sink's text is reported.
     pointer_ends: Vec<usize>,
+    /// The range of its text (UTF-16) the platform said it is about to
+    /// replace with text, and that text, read with the text it reports next
+    /// (`sink_edited`): iOS says so for a correction (autocorrect, a picked
+    /// suggestion), which can share nothing with the text it replaces ("i"
+    /// to "I"). Borne out, it was made in the text the sink was set to; read
+    /// from the texts alone, a correction at that text's start would be
+    /// typed after the word, as into the text the platform last reported
+    /// before the sink was set (`emptied`): "iI". The caret it reports after
+    /// the new text before that text is the replacement's own, not a move
+    /// to follow (`sink_selection`). Kept as `deletion` is.
+    replacement: Option<((usize, usize), String)>,
 }
 
 impl Sink {
@@ -1098,7 +1114,7 @@ impl Rv {
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
         let holds_context = sink_holds_context();
-        let (edit, composed, astray) = {
+        let (edit, replaced, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
             // What the sink was set to when emptied: nothing, or on iOS the
             // text before the caret.
@@ -1119,12 +1135,18 @@ impl Rv {
                         .find_map(|old| exact_deletion(old, old.len(), range, text))
                 })
             });
+            // A replacement the platform said it makes (a correction), which
+            // the text bears out: made in the value set, which it held.
+            let set_replaced = sink
+                .replacement
+                .take()
+                .is_some_and(|(range, with)| is_replacement(&set, range, &with, text));
             if let Some((edit, aligned)) = exact {
                 sink.reported = None;
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, sink.composition.is_some(), !aligned)
+                (edit, None, sink.composition.is_some(), !aligned)
             } else {
                 let set_prefix = common_prefix(&set, text);
                 // The platform dropped the latest value set: the text still
@@ -1136,11 +1158,15 @@ impl Rv {
                 // an edit to the text the platform kept would show. Linux
                 // reports the edits made before it is idle as one: there, the
                 // text deleted and typed again before the empty value arrives
-                // reads the same, and is inserted a second time.
+                // reads the same, and is inserted a second time. Not a
+                // replacement the platform said it made in the value set: a
+                // correction at its start ("i" to "I") extends an empty text
+                // too.
                 let matched = emptied
                     .into_iter()
                     .filter(|old| {
-                        text != old
+                        !set_replaced
+                            && text != old
                             && text.starts_with(old.as_str())
                             && (old.len() > set_prefix || (set_prefix == 0 && old.is_empty()))
                     })
@@ -1153,11 +1179,18 @@ impl Rv {
                     None => (set, set_caret),
                 };
                 let edit = sink_edit(&base, caret, text);
+                // What a replacement replaces (autocorrect, a picked
+                // suggestion), to find in the document.
+                let replaced = (edit.backspaces + edit.deletes > 0 && !edit.inserted.is_empty())
+                    .then(|| {
+                        let (before, after) = deleted_text(&base, caret, text, &edit);
+                        (before.to_owned(), after.to_owned())
+                    });
                 sink.reported = None;
                 sink.text = text.to_owned();
                 sink.caret = (edit.caret < text.len()).then_some(edit.caret);
                 sink.editing = holds_context;
-                (edit, sink.composition.is_some(), false)
+                (edit, replaced, sink.composition.is_some(), false)
             }
         };
         self.sink_value.set(text.to_owned());
@@ -1167,6 +1200,20 @@ impl Rv {
         if !edit.inserted.is_empty() && !self.editable() {
             self.cx.emit(RichEditorEvent::ReadonlyInput);
         }
+        let edit = match replaced {
+            Some((before, after))
+                if self.sink_replace(&before, &after, &edit.inserted, composed) =>
+            {
+                // Replaced as one: nothing is left to replay.
+                SinkEdit {
+                    backspaces: 0,
+                    deletes: 0,
+                    inserted: String::new(),
+                    ..edit
+                }
+            }
+            _ => edit,
+        };
         for _ in 0..edit.backspaces {
             self.key(&KeyEvent::new("Backspace"));
         }
@@ -1202,6 +1249,67 @@ impl Rv {
         }
     }
 
+    /// A change of the sink that replaces its text `before` the caret and
+    /// `after` it with `text` (autocorrect, a picked suggestion, an input
+    /// method that rewrites the text it reads) goes in as one replacement of
+    /// that text in the document, as ProseMirror applies a DOM text change
+    /// (`readDOMChange`): the plugins' `handle_text_input` with its range
+    /// (input rules), else `insert_text` over it, which keeps the marks of
+    /// the text it replaces (`marks_across`). Replayed as Backspaces and
+    /// typing, a bold word replaced whole would take the marks of the text
+    /// before it. False when the caret's textblock does not read the text
+    /// the sink replaced there, or the new text breaks the line: the change
+    /// is replayed then.
+    fn sink_replace(&self, before: &str, after: &str, text: &str, composed: bool) -> bool {
+        if text.contains('\n') || !self.editable() {
+            return false;
+        }
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return false;
+        }
+        let head = selection.head();
+        let Ok(at) = state.doc().resolve(head) else {
+            return false;
+        };
+        if !at.parent().inline_content() {
+            return false;
+        }
+        let line = inline_text(at.parent());
+        let offset = head - at.start(at.depth);
+        let (back, ahead) = (utf16_len(before), utf16_len(after));
+        if back > offset
+            || utf16_slice(&line, offset - back, offset) != before
+            || utf16_slice(&line, offset, offset + ahead) != after
+        {
+            return false;
+        }
+        let (from, to) = (head - back, head + ahead);
+        if self.some_hook(&state, |p, d| {
+            p.handle_text_input(&state, from, to, text, d)
+        }) {
+            return true;
+        }
+        let mut tr = state.tr();
+        tr.insert_text(text, Some(from), Some(to));
+        // The caret ends after the text, where the sink's own caret stands
+        // for it ([`SinkEdit::caret`]), also when the text replaced started
+        // at the caret (which maps the caret before the new text).
+        let end = from + utf16_len(text);
+        if tr.selection().head() != end {
+            let caret = TextSelection::create(tr.doc(), end, None);
+            tr.set_selection(caret);
+        }
+        tr.set_origin(TransactionOrigin::Input);
+        tr.scroll_into_view();
+        if composed && let Some(id) = self.sink.borrow().composition {
+            tr.set_meta("composition", Value::from(id));
+        }
+        self.dispatch(tr);
+        true
+    }
+
     /// The sink's own caret moved to `selection` (UTF-16 offsets in its
     /// text): one the platform placed itself, without a key the editor
     /// hears (an input method that types "（）" and puts its caret between
@@ -1210,9 +1318,10 @@ impl Rv {
     /// its caret is the composition's; a selection in the sink, a move past
     /// what the sink is known to hold (its text is reported after it) or
     /// across text the document does not show the same way is left alone,
-    /// and so is the caret at the start of a deletion the platform
-    /// announced ([`Sink::deletion`]): the deletion's text, which may come
-    /// a turn later, puts it there.
+    /// and so are the caret at the start of a deletion the platform
+    /// announced ([`Sink::deletion`]) and the caret after a replacement it
+    /// announced ([`Sink::replacement`]): the deletion's or replacement's
+    /// text, which may come a turn later, puts it there.
     pub(crate) fn sink_selection(&self, selection: &nsh_core::element::Selection) {
         let wait = {
             let mut sink = self.sink.borrow_mut();
@@ -1230,6 +1339,16 @@ impl Rv {
             if sink
                 .deletion
                 .is_some_and(|(start, _)| start == selection.end as usize)
+            {
+                return;
+            }
+            // The caret a replacement leaves, after its text, comes before
+            // that text in the same way. For a correction that shortens the
+            // word it falls inside the old word: followed, the editor's caret
+            // would step back into it, and the change, read at the editor's
+            // caret, would leave it there ("helllo|" to "hell|o").
+            if let Some(((start, _), text)) = &sink.replacement
+                && start + utf16_len(text) == selection.end as usize
             {
                 return;
             }
@@ -1344,6 +1463,11 @@ impl Rv {
         // of the value again: UIKit's floating cursor (the keyboard's
         // trackpad) starts by putting the sink's caret there.
         sink.emptied.clear();
+        // The platform's caret moved on from any edit it announced
+        // (`sink_key`) whose text has not come: kept, a later report of the
+        // caret that edit leaves would not be followed (`sink_selection`).
+        sink.deletion = None;
+        sink.replacement = None;
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1426,8 +1550,9 @@ impl Rv {
     }
 
     /// A key the sink reports itself (soft keyboards: Backspace in an
-    /// empty sink), and on iOS where a deletion it is about to make goes
-    /// (`range`, UTF-16 in its text).
+    /// empty sink), and on iOS the range of its text (UTF-16) the edit it
+    /// is about to make replaces (`range`): a deletion's, or a
+    /// correction's, whose key is the text it puts there.
     pub(crate) fn sink_key(&self, key: &str, range: Option<(usize, usize)>) {
         if key == "Backspace" && self.sink.borrow().text.is_empty() {
             self.key(&KeyEvent::new("Backspace"));
@@ -1439,6 +1564,13 @@ impl Rv {
         sink.deletion = match (key, range) {
             ("Backspace", Some((start, end))) if start < end && !sink.composing => {
                 Some((start, end))
+            }
+            _ => None,
+        };
+        // What it is about to replace, and with what (a correction).
+        sink.replacement = match range {
+            Some((start, end)) if key != "Backspace" && start < end && !sink.composing => {
+                Some(((start, end), key.to_owned()))
             }
             _ => None,
         };
