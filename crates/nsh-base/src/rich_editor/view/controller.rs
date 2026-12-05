@@ -237,7 +237,9 @@ struct Sink {
     /// says where each deletion is, which the text after it cannot (a
     /// deletion in "hello" reads "helo" whichever "l" went). The caret
     /// it reports at the range's start before that text is the
-    /// deletion's own, not a move to follow (`sink_selection`).
+    /// deletion's own, not a move to follow (`sink_selection`). Kept until
+    /// that text, the next key (`sink_key`) or a caret the editor follows
+    /// (`follow_sink_caret`).
     deletion: Option<(usize, usize)>,
     /// The range of its text (UTF-16) the platform said it is about to
     /// replace with text, and that text, read with the text it reports next
@@ -248,7 +250,7 @@ struct Sink {
     /// typed after the word, as into the text the platform last reported
     /// before the sink was set (`emptied`): "iI". The caret it reports after
     /// the new text before that text is the replacement's own, not a move
-    /// to follow (`sink_selection`).
+    /// to follow (`sink_selection`). Kept as `deletion` is.
     replacement: Option<((usize, usize), String)>,
 }
 
@@ -1442,6 +1444,11 @@ impl Rv {
         // of the value again: UIKit's floating cursor (the keyboard's
         // trackpad) starts by putting the sink's caret there.
         sink.emptied.clear();
+        // The platform's caret moved on from any edit it announced
+        // (`sink_key`) whose text has not come: kept, a later report of the
+        // caret that edit leaves would not be followed (`sink_selection`).
+        sink.deletion = None;
+        sink.replacement = None;
     }
 
     /// Empties the sink, unless an input method is composing there or its

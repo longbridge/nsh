@@ -221,7 +221,9 @@ at its start can share nothing with it ("i" to "I"), and read from the texts alo
 platform reported before the sink was set, would go in after the word ("iI"). UIKit reports the caret after the new
 text before that text, which the engine can take a turn later: the editor does not follow it (`sink_selection`), as
 for a correction that shortens the word it falls inside the old word, and the change read there would leave the caret
-before the word's end ("helllo" to "hell|o").
+before the word's end ("helllo" to "hell|o"). The caret of an announced edit is skipped only until the edit's text, the
+next key or a caret the editor follows (`follow_sink_caret`), so an edit whose text never comes does not keep a later
+move there from being followed.
 While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`

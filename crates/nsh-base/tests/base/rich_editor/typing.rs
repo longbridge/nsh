@@ -987,6 +987,31 @@ fn a_correction_that_shortens_a_word_leaves_the_caret_after_it() {
     see(&mut app, "Sel 9-9");
 }
 
+/// A correction iOS announced whose caret and text never came holds its
+/// caret only until the editor follows another: the trackpad then taking
+/// the sink's caret to where the correction's would be, after the new
+/// word, takes the editor's caret there too.
+#[test]
+fn a_followed_caret_ends_an_announced_correction() {
+    let (mut app, _) = start_corrected(
+        text_doc(json!([plain("x helllo")])),
+        Os::Ios,
+        Some(true),
+        None,
+    );
+    focus(&mut app);
+    keys(&mut app, &["end"]);
+    see(&mut app, "Sel 9-9");
+    assert_eq!(sink(&app).as_deref(), Some("x helllo"));
+    // "helllo" to "hello", and nothing after it.
+    sink_replacing(&mut app, 2, 8, "hello");
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    // Where the correction's caret would be: after "x hell".
+    sink_caret(&mut app, 7);
+    see(&mut app, "Sel 8-8");
+}
+
 // Placeholder and read-only.
 
 #[test]
@@ -1221,13 +1246,11 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     app
 }
 
-/// iOS deletes in the sink as UIKit reports it, in its order: the key
-/// press with the range of the sink's text the deletion takes (UTF-16,
-/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
-/// (`textViewDidChangeSelection:`), then the sink's text without the range
-/// (`textViewDidChange:`). The engine can run a turn between the caret and
-/// the text, and does here. Sent to every node, as [`compose`] is.
-fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+/// The key press UIKit reports for a deletion it is about to make in the
+/// sink, before the deletion's caret and text: `Backspace`, with the range
+/// of the sink's text it takes (UTF-16). Sent to every node, as
+/// [`compose`] is.
+fn sink_deleting(app: &mut Headless, start: u32, end: u32) {
     for id in 1..4096 {
         app.engine().control().dispatch_event(
             id,
@@ -1239,6 +1262,16 @@ fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
             ]),
         );
     }
+}
+
+/// iOS deletes in the sink as UIKit reports it, in its order: the key
+/// press with the range of the sink's text the deletion takes (UTF-16,
+/// `shouldChangeTextInRange:`), the sink's own caret at the range's start
+/// (`textViewDidChangeSelection:`), then the sink's text without the range
+/// (`textViewDidChange:`). The engine can run a turn between the caret and
+/// the text, and does here. Sent to every node, as [`compose`] is.
+fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+    sink_deleting(app, start, end);
     // The caret, then a turn: `sink_caret` waits until the timers it
     // started without a delay have run.
     sink_caret(app, start);
@@ -1264,6 +1297,26 @@ fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
     sink_delete(&mut app, 1, 2, "hlo");
     see(&mut app, &doc("hlo"));
     see(&mut app, "Sel 2-2");
+}
+
+/// A deletion iOS announced whose caret and text never came holds its
+/// caret only until the editor follows another, as a correction does: the
+/// trackpad then taking the sink's caret to the deletion's start takes the
+/// editor's caret there too.
+#[test]
+fn on_ios_a_followed_caret_ends_an_announced_deletion() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    // The "o", and nothing after it.
+    sink_deleting(&mut app, 4, 5);
+    sink_caret(&mut app, 1);
+    see(&mut app, "Sel 2-2");
+    // Where the deletion's caret would be: before the "o".
+    sink_caret(&mut app, 4);
+    see(&mut app, "Sel 5-5");
 }
 
 /// On Android, Gboard's space-bar cursor control moves the input's caret
