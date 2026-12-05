@@ -13,6 +13,7 @@ import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -699,6 +700,68 @@ test("virtualized lists recycle owners and preserve the last item while data shr
   close();
 });
 
+test("virtualized lists make no new cell for a row past the end after data shrinks", () => {
+  const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+  const calls = [];
+  const invoke = (op, args) => calls.push([op, args]);
+  let nextId = 2;
+  const dom = {
+    rt: {
+      element(kind) {
+        const node = { kind };
+        values.nodeIds.set(node, nextId);
+        nextId += 2;
+        return node;
+      },
+      prop() {}, append() {}, insert() {},
+    },
+    listen() {},
+  };
+  const reactive = {
+    getOwner: () => null,
+    cleanup() {},
+    untracked: f => f(),
+    batch: f => f(),
+    runWithOwner: (owner, f) => f(),
+    root: f => f(() => {}),
+    signal(value) {
+      const get = () => value;
+      get.set = next => { value = next; };
+      return get;
+    },
+    computed(fn) {
+      let last;
+      return () => { last = fn(last); return last; };
+    },
+    renderEffect(fn) { fn(); },
+  };
+  const lists = createLists(invoke, values, reactive, dom, () => true, () => {});
+  const all = Array.from({ length: 6 }, (_, i) => ({ id: `r${i}` }));
+  const data = reactive.signal(all), rows = [];
+  const node = lists.render({
+    get each() { return data(); },
+    keyExtractor: item => item.id,
+    children(item) {
+      const row = { id: item().id };
+      rows.push(row);
+      return row.id;
+    },
+  });
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1"]);
+
+  data.set(all.slice(0, 2));
+  assert.doesNotThrow(() => lists.bind(id, [[2, 4]]));
+  assert.equal(rows.length, 2);
+  lists.bind(id, [[1, 1]]);
+  assert.equal(rows.length, 2);
+
+  data.set(all);
+  lists.bind(id, [[2, 4]]);
+  assert.deepEqual(rows.map(row => row.id), ["r0", "r1", "r4"]);
+});
+
 test("list cells keep their items when items are inserted before them", { skip: !path }, async () => {
   const { createLists } = await import("./list.js");
   const { api, invoke, values, dom, close } = await fixture();
@@ -806,6 +869,59 @@ test("list reads props.each once per reactive change across empty, separator and
   assert.equal(reads, 3);
   dispose();
   close();
+});
+
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
 });
 
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
