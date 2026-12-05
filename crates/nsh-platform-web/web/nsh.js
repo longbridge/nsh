@@ -8595,7 +8595,7 @@ class Player {
     return (this.audio ??= { ctx: null, sounds: new Map(), voices: [], players: new Map(), unlock: null });
   }
 
-  /** The context, made on first use; resumed by the page's first gesture. */
+  /** The context, made on first use; resumed by the page's gestures. */
   audioContext() {
     const audio = this.audioState();
     if (audio.ctx) return audio.ctx;
@@ -8609,11 +8609,19 @@ class Player {
       }, () => {});
     };
     const release = () => {
-      for (const type of types) window.removeEventListener(type, unlock, true);
+      for (const type of types) window.removeEventListener(type, unlock, { capture: true });
       audio.unlock = null;
     };
-    for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
-    audio.unlock = release;
+    const listen = () => {
+      for (const type of types) window.addEventListener(type, unlock, { capture: true, passive: true });
+      audio.unlock = release;
+    };
+    listen();
+    // Safari interrupts a running context for a call, Siri or a locked screen,
+    // and does not always resume it: the next gesture does.
+    ctx.addEventListener("statechange", () => {
+      if (ctx.state !== "running" && ctx.state !== "closed" && this.audio === audio) listen();
+    });
     return ctx;
   }
 

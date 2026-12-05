@@ -6734,6 +6734,53 @@ test("a native component the page did not register leaves its view empty, said o
   assert.match(logs[0][1], /lb\.unknown/);
 });
 
+test("a gesture resumes the audio context again after the browser interrupted it", async (t) => {
+  const savedWindow = globalThis.window;
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
+  globalThis.window = new EventTarget();
+  let resumes = 0;
+  globalThis.window.AudioContext = class extends EventTarget {
+    state = "suspended";
+    resume() {
+      resumes++;
+      this.state = "running";
+      this.dispatchEvent(new Event("statechange"));
+      return Promise.resolve();
+    }
+  };
+  const { player } = fakePlayer();
+  const ctx = player.audioContext();
+  const click = () => globalThis.window.dispatchEvent(new Event("click"));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 1);
+
+  // A gesture while the context runs does not resume it again.
+  click();
+  await settle();
+  assert.equal(resumes, 1);
+
+  // Safari interrupts a running context for a call, Siri or a locked screen.
+  ctx.state = "interrupted";
+  ctx.dispatchEvent(new Event("statechange"));
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 2);
+
+  // Disposing leaves no gesture listener of the context on the window.
+  player.audioDispose();
+  click();
+  await settle();
+  assert.equal(resumes, 2);
+});
+
 test("registering replaces a component of that name and refuses NSH's own names", () => {
   const made = [];
   const { player } = fakePlayer();
