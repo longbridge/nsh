@@ -260,6 +260,7 @@ image(ICON).size(px(24.0)).tint_color(AdaptiveColor::rgb(0x0969da, 0x58a6ff))
 | `placeholder` | `.placeholder(..)` | `src` 加载完成前显示的图片，URL 或资源；最好是本地资源 |
 | `fadeDuration` | `.fade_duration(ms)` | 加载完成的图片淡入所用的毫秒数。iOS 默认 0，Android 默认 300 |
 | `blurRadius` | `.blur_radius(px(..))` | 按此半径（点）模糊图片，在解码时一次性应用 |
+| `retainPrevious` | `.retain_previous(on)` | 替换为新的 `src` 加载期间保留上一张已解码的图片，而不是先清空或回退到占位图 |
 
 ```tsx tabs
 <Image

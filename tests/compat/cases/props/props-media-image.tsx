@@ -20,6 +20,7 @@ function App() {
         placeholder="https://example.com/placeholder.png"
         blurRadius={6}
         fadeDuration={150}
+        retainPrevious
         style={{ width: 120, height: 80, objectFit: "contain" }}
       />
       <Image testID="plain" src="https://example.com/plain.png" style={{ width: 40, height: 40 }} />

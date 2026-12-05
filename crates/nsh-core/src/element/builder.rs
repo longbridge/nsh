@@ -3060,6 +3060,18 @@ impl Image {
         self
     }
 
+    /// Keeps the previous decoded image on screen while a replacement `src`
+    /// loads instead of clearing to empty or the placeholder (clearing `src` or
+    /// a load error clears it). Retains decoded pixels only; give the image
+    /// explicit dimensions when replacing an intrinsically sized image with a
+    /// remote URL.
+    pub fn retain_previous(mut self, retain: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(&mut self.0, retain, |retain| {
+            Prop::Image(crate::ImageProp::RetainPrevious(retain))
+        });
+        self
+    }
+
     /// It loaded: its size in pixels.
     pub fn on_load<M>(self, listener: impl IntoListener<Size<DevicePixels>, M>) -> Self {
         self.on(

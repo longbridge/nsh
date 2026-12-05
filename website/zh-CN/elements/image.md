@@ -97,6 +97,7 @@ image(format!("data:image/png;base64,{encoded}")).size(px(64.0))
 | `placeholder` | `.placeholder(src)` | `string \| ImageAsset` | | `src` 加载完成前显示的图片；最好是本地资源。 |
 | `blurRadius` | `.blur_radius(px(..))` | `number` | | 以该半径（点）模糊图片（在解码时于主线程外处理一次）。 |
 | `fadeDuration` | `.fade_duration(ms)` | `number` | iOS `0`，Android `300` | 图片加载完成后淡入的时长，单位毫秒。 |
+| `retainPrevious` | `.retain_previous(on)` | `boolean` | `false` | 在替换为新的 `src` 加载期间保留上一张已解码的图片，而不是先清空或回退到占位图；清空 `src` 或加载失败时会清除旧图。仅保留已解码像素，将带有固有尺寸的图片替换为远程 URL 时请为 `<Image>` 指定明确尺寸。 |
 | `tintColor`（样式） | `.tint_color(..)` | `ColorValue` | | 为模板图片（单色绘制的图标）重新着色。 |
 | `objectFit`（样式） | `.object_fit(ResizeMode::Contain)` | `"cover" \| "contain" \| "fill" \| "none" \| "scale-down"` | `"cover"` | 图片如何适配其盒子，同 CSS 的 `object-fit`（`object-*` 类）：`"cover"` 填满并裁剪，`"contain"` 完整放入其中，`"fill"` 拉伸，`"none"` 以原始尺寸显示，`"scale-down"` 同样以原始尺寸显示，较大时缩小以适应。 |
 | `objectPosition`（样式） | `.object_position(..)`、`.object_top()` 等 | `string` | `"center"` | `objectFit` 确定尺寸后图片在盒子中的位置，同 CSS 的 `object-position`（`"top"`、`"25% 75%"`、`"right 10px bottom 20%"`）；覆盖盒子的图片围绕它裁剪。 |
