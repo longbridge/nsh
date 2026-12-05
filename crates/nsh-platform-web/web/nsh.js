@@ -8115,7 +8115,9 @@ class Player {
   /** `<Video>`'s events from the media element's. */
   wireVideo(el, video) {
     const emit = (name, payload) => el._events.has(name) && this.event(el._id, name, payload);
-    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: video.duration || 0 });
+    // JSON has no Infinity: a live stream's duration is one.
+    const duration = () => (Number.isFinite(video.duration) ? video.duration : 0);
+    const progress = () => emit("onProgress", { currentTime: video.currentTime, duration: duration() });
     const stopProgress = () => {
       clearInterval(el._progressTimer);
       el._progressTimer = 0;
@@ -8130,7 +8132,7 @@ class Player {
       if (video.getAttribute("src")) emit("onLoadStart");
     });
     video.addEventListener("loadedmetadata", () =>
-      emit("onLoad", { duration: video.duration || 0, width: video.videoWidth, height: video.videoHeight }));
+      emit("onLoad", { duration: duration(), width: video.videoWidth, height: video.videoHeight }));
     video.addEventListener("loadeddata", () => video.removeAttribute("poster"));
     video.addEventListener("playing", () => {
       buffer(false);

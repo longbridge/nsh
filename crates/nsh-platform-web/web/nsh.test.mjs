@@ -6612,6 +6612,22 @@ test("a playing video stops when its source goes away", () => {
   assert.equal(el._progressTimer, 0);
 });
 
+test("a live video loads and reports progress with a zero duration", () => {
+  const { player, sent } = fakePlayer();
+  const video = Object.assign(new EventTarget(), {
+    duration: Infinity,
+    currentTime: 12,
+    videoWidth: 640,
+    videoHeight: 360,
+    isConnected: true,
+  });
+  const el = { _id: 7, _video: video, _events: new Set(["onLoad", "onProgress"]) };
+  player.wireVideo(el, video);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  video.dispatchEvent(new Event("pause"));
+  assert.deepEqual(sent.map(([, payload]) => payload.duration), [0, 0]);
+});
+
 test("a Tab that Android sends as 229 still stays in the overlay", () => {
   const { player } = keyPlayer();
   keyFocus(player);
