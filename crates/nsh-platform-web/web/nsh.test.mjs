@@ -391,6 +391,45 @@ test("an app replacing a field's text keeps the caret where the user types", () 
   }
 });
 
+test("insertText leaves a read-only input as it is and still edits a writable one", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const inserted = [];
+  const dispatched = [];
+  const field = {
+    readOnly: true,
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    focus() { focused.push("focus"); },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent(event) { dispatched.push(event.type); },
+  };
+  player.view = () => ({ _field: field });
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: null, execCommand: () => false };
+  try {
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keep");
+    assert.deepEqual(inserted, []);
+    assert.deepEqual(dispatched, []);
+    assert.deepEqual(focused, []);
+
+    field.readOnly = false;
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.deepEqual(inserted, [["x", 4, 4, "end"]]);
+    assert.deepEqual(dispatched, ["input"]);
+    assert.deepEqual(focused, ["focus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 /** The files a `withFiles` table at `table` lists: each one's bytes. */
 function filesAt(memory, table, count) {
   const view = new DataView(memory.buffer, table, count * 8);
