@@ -115,7 +115,6 @@ pub use self::host::{modal, screen, stack};
 #[cfg(test)]
 pub(crate) use self::system::{listener_task, started_task};
 #[allow(deprecated)]
-pub use self::virtual_list::{VirtualList, virtual_list};
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
