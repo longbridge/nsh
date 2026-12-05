@@ -13,6 +13,7 @@ import { createHot } from "./hot.js";
 import { createKeymap } from "./keymap.js";
 import { createEnvironment } from "./environment.js";
 import { createComponents } from "./components.js";
+import { createLists } from "./list.js";
 
 const path = process.env.NSH_BROWSER_WASM;
 
@@ -806,6 +807,59 @@ test("list reads props.each once per reactive change across empty, separator and
   assert.equal(reads, 3);
   dispose();
   close();
+});
+
+test("a list diffs rebuilt rows by keyExtractor keys and treats key errors as changes", () => {
+  const splicesOnRebuild = (keyExtractor, nextIds = ["a", "b", "c", "d"]) => {
+    const values = { nodeIds: new WeakMap(), signals: new Set(), memos: new Set() };
+    const effects = [], setProps = [];
+    let nextNodeId = 0;
+    const reactive = {
+      getOwner: () => null,
+      cleanup() {},
+      untracked: f => f(),
+      batch: f => f(),
+      runWithOwner: (owner, f) => f(),
+      root: f => f(() => {}),
+      signal(value) {
+        const get = () => value;
+        get.set = next => { value = next; };
+        return get;
+      },
+      computed(fn) {
+        let previous;
+        return () => { previous = fn(previous); return previous; };
+      },
+      renderEffect(fn) { effects.push(fn); fn(); },
+    };
+    const dom = {
+      rt: {
+        element(kind) {
+          const node = { kind };
+          nextNodeId += 2;
+          values.nodeIds.set(node, nextNodeId);
+          return node;
+        },
+        prop(node, key, value) { setProps.push([key, value]); },
+        append() {},
+        insert() {},
+      },
+      listen() {},
+    };
+    const lists = createLists(() => {}, values, reactive, dom, () => true, () => {});
+    const data = reactive.signal(["a", "b", "c"].map(id => ({ id })));
+    lists.render({ get each() { return data(); }, keyExtractor, children: () => null });
+    data.set(nextIds.map(id => ({ id })));
+    for (const effect of effects) effect();
+    return setProps.filter(([key]) => key === "splice").map(([, value]) => value);
+  };
+
+  assert.deepEqual(splicesOnRebuild(item => item.id), [[3, 0, 1]]);
+  assert.deepEqual(splicesOnRebuild(), [[0, 3, 4]]);
+  assert.deepEqual(splicesOnRebuild(item => {
+    if (item.id === "b") throw new Error("missing key");
+    return item.id;
+  }, ["a", "b", "c"]), [[1, 1, 1]]);
 });
 
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
