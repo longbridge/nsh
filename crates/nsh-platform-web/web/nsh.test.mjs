@@ -2670,6 +2670,46 @@ test("an Escape that ends an input method's composition leaves the open dialog a
     delete globalThis.document;
   }
 });
+test("on a Mac, Cmd+Left goes back in the app when it keeps no history entries", async () => {
+  // `APPLE` is read from `navigator` as nsh.js imports, so this copy sees a
+  // Mac wherever the test itself runs.
+  const mac = `const navigator = { platform: "MacIntel", userAgentData: undefined };\n`;
+  const { Player: MacPlayer } = await import(
+    `data:text/javascript,${encodeURIComponent(`${mac}${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
+  );
+  const { player } = keyPlayer();
+  // The same player, its methods from the copy that sees a Mac.
+  Object.setPrototypeOf(player, MacPlayer.prototype);
+  player.history = false;
+  const backs = [];
+  player.back = () => {
+    backs.push("back");
+    return true;
+  };
+  keyFocus(player);
+  const press = (fields) => {
+    let prevented = false;
+    player.keyDown(keyEvent({ preventDefault() { prevented = true; }, stopPropagation() {}, ...fields }));
+    return prevented;
+  };
+  try {
+    assert.equal(press({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back"], "Cmd+Left goes back in the app");
+    assert.equal(press({ key: "[", code: "BracketLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back", "back"], "Cmd+[ still goes back");
+    // These stay the browser's: no app back, no default taken.
+    for (const fields of [
+      { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, shiftKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true },
+    ]) {
+      assert.equal(press(fields), false);
+    }
+    assert.deepEqual(backs, ["back", "back"], "the other combinations are the browser's");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /**
  * Runs `f` in a page with a window of 1280 × 720 whose system UI covers 44
  * points at the top and 34 at the bottom; `f` gets the `ResizeObserver`s
