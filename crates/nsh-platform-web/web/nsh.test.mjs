@@ -358,6 +358,24 @@ test("a pasted file larger than pasteMaxSize is not read, only named", async () 
   ]);
 });
 
+test("a pasted file that cannot be read is left out", async () => {
+  const { player } = fakePlayer();
+  const pasted = [];
+  player.wasm.nsh_paste = (_id, jp, jl, fp, fl) => {
+    const { memory } = player.wasm;
+    const { text, files } = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, jp, jl)));
+    pasted.push(text, files.map((f) => f.name), filesAt(memory, fp, fl));
+    return -1;
+  };
+  const folder = { name: "folder", type: "", size: 0, arrayBuffer: () => Promise.reject(new Error("a folder")) };
+  player.pasted({ _id: 7, _events: new Set(["onPaste"]), _config: {} }, {
+    preventDefault() {},
+    clipboardData: { getData: (t) => (t === "text/plain" ? "notes" : ""), files: [folder, new File([new Uint8Array([1, 2])], "a.png")] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(pasted, ["notes", ["a.png"], [[1, 2]]]);
+});
+
 // A file's bytes are one copy in WebAssembly: each file in memory of its
 // own that the engine takes over, never joined with the others first nor
 // copied again there.
