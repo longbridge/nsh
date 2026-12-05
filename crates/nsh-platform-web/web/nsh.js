@@ -10906,8 +10906,10 @@ class Player {
     const [kind, amount] = { ArrowUp: [0, -40], ArrowLeft: [0, -40], ArrowDown: [0, 40], ArrowRight: [0, 40],
       PageUp: [1, -1], PageDown: [1, 1], " ": [1, e.shiftKey ? -1 : 1], Home: [2, 0], End: [3, 0] }[k];
     const d = [amount, amount * page, -pos, max - pos][kind];
-    if (el._snapPoints) this.snapStep(el, Math.sign(d));
-    else this.scrollSmoothly(el, h ? d : 0, h ? 0 : d, true);
+    if (el._snapPoints) {
+      if (kind === 2 || kind === 3) this.snapTo(el, el._snapPoints[kind === 2 ? 0 : el._snapPoints.length - 1]);
+      else this.snapStep(el, Math.sign(d));
+    } else this.scrollSmoothly(el, h ? d : 0, h ? 0 : d, true);
     // A list follows its real end from here on (rows never rendered are
     // only estimated), and the other keys leave it.
     this.call((w) => w.nsh_key_scroll(el._id, kind, amount));
