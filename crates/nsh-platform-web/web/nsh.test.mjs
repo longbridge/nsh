@@ -592,6 +592,56 @@ test("a picked file's bytes are taken over by the engine and let go by the page"
   assert.equal(frees.length, 4);
 });
 
+test("a picked image is encoded to the compatible format and keeps its name for the core", async () => {
+  const saved = [globalThis.createImageBitmap, globalThis.OffscreenCanvas];
+  globalThis.createImageBitmap = async () => ({ width: 400, height: 300, close() {} });
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) {
+      Object.assign(this, { width, height });
+    }
+    getContext() {
+      return { drawImage() {} };
+    }
+    async convertToBlob({ type }) {
+      return new Blob([`${this.width}x${this.height}`], { type });
+    }
+  };
+  try {
+    const { player } = fakePlayer();
+    const file = (name, type, bytes = [1, 2, 3, 4]) => ({
+      name,
+      type,
+      lastModified: 1,
+      arrayBuffer: () => Promise.resolve(new Uint8Array(bytes).buffer),
+    });
+    const picked = (name, type, maxDimension = 0, quality = -1, current = false, bytes) =>
+      player.preparePicked(file(name, type, bytes), maxDimension, quality, current);
+
+    // An AVIF is not compatible: a JPEG, its name left for the core to change.
+    const avif = await picked("photo.avif", "image/avif");
+    assert.deepEqual([avif.type, avif.name, avif.width, avif.height], ["image/jpeg", "photo.avif", 400, 300]);
+    // The app asked for the current format: kept as it is.
+    const kept = await picked("photo.avif", "image/avif", 0, -1, true, [5, 6]);
+    assert.deepEqual([kept.type, kept.name, kept.width, kept.height], ["image/avif", "photo.avif", 400, 300]);
+    assert.deepEqual([...kept.bytes], [5, 6]);
+    // A PNG larger than the limit is scaled and stays a PNG.
+    const png = await picked("photo.png", "image/png", 100);
+    assert.deepEqual([png.type, png.name, png.width, png.height], ["image/png", "photo.png", 100, 75]);
+    // A JPEG with a quality is encoded again.
+    const jpeg = await picked("photo.jpg", "image/jpeg", 0, 0.5);
+    assert.deepEqual([jpeg.type, jpeg.name], ["image/jpeg", "photo.jpg"]);
+    // A compatible format with nothing asked is kept.
+    const webp = await picked("photo.webp", "image/webp");
+    assert.deepEqual([webp.type, webp.name, webp.width, webp.height], ["image/webp", "photo.webp", 400, 300]);
+    // A name without an extension is not cut at its last dot.
+    const named = await picked("v1.2 draft", "image/jpeg", 0, 0.5);
+    assert.deepEqual([named.type, named.name], ["image/jpeg", "v1.2 draft"]);
+  } finally {
+    globalThis.createImageBitmap = saved[0];
+    globalThis.OffscreenCanvas = saved[1];
+  }
+});
+
 test("a textarea reports its scrolling only while a bar of the app's follows it", () => {
   const { player } = fakePlayer();
   const field = {
