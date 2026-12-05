@@ -194,7 +194,10 @@ restores `KeyCapture::None`.
 
 The logical key comes from GDK's keyval, so Shift's case (`"K"`) and a non-US layout's character are reported as the
 source gives them. Enter, arrows and common media, volume and browser keys use UI Events spellings
-(`"Enter"`, `"ArrowLeft"`, `"MediaPlayPause"`, `"AudioVolumeUp"`, `"BrowserBack"`). `KeyEvent::code` is the
+(`"Enter"`, `"ArrowLeft"`, `"MediaPlayPause"`, `"AudioVolumeUp"`, `"BrowserBack"`). `KeyEvent::timestamp` is GDK's
+event time, a `u32` of milliseconds, unwrapped as the pointer's touch times are (`input::event_time`): the first
+near GLib's monotonic clock, each later one counted on from the last, so it keeps counting past the wrap after
+49.7 days. `KeyEvent::code` is the
 DOM `KeyboardEvent.code` of GDK's hardware keycode: the key's physical place by the XKB keycode (the X11 keycode,
 the evdev code plus 8 on Wayland), so the A key is `"KeyA"` on an AZERTY or Cyrillic layout even though it types `q`
 or `ф` there, keypad keys keep `"Numpad1"` / `"NumpadEnter"`, and the sides are `"ShiftLeft"` / `"ShiftRight"` and

@@ -146,7 +146,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), keyEvent: () => values.result(wasm.nsh_browser_test_key_event()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -1106,6 +1106,16 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
       phase: "move", timestamp: 10, activated: undefined,
       points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY, eraser: false, barrel: false, coalesced: [] }],
     })));
+  } finally { f.close(); }
+});
+
+test("a key's payload carries the native host's fields, its time included", { skip: !path }, async () => {
+  const f = await fixture();
+  try {
+    assert.deepEqual(f.keyEvent(), {
+      key: "Enter", code: "Enter", repeat: false, defaultPrevented: false, timestamp: 1234.5,
+      modifiers: { control: false, alt: false, shift: false, platform: false },
+    });
   } finally { f.close(); }
 });
 

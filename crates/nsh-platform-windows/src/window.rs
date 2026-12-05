@@ -1148,7 +1148,7 @@ pub(crate) fn run_loop() -> i32 {
 /// [`WM_NSH_KEYDOWN`] / [`WM_NSH_SYSKEYDOWN`]) describes: its virtual key,
 /// the scan code and extended bit (`crate::keyboard` makes the physical
 /// key of them), the message's previous-key-state bit as an auto-repeat,
-/// and whether it came as a system (Alt) key.
+/// whether it came as a system (Alt) key, and the message's time.
 fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
     let bits = lparam.0 as usize;
     let down = matches!(
@@ -1166,6 +1166,8 @@ fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
         // A `WM_KEY*` message from the queue went through the caller's
         // `TranslateMessage`; its private, captured form did not.
         translated: matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP),
+        // SAFETY: a plain query; the message being dispatched is this one.
+        time: Some(unsafe { GetMessageTime() } as u32),
     }
 }
 

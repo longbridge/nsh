@@ -235,6 +235,10 @@ pub(crate) struct KeyEvent {
     /// [`crate::window::WM_NSH_SYSKEYDOWN`]) and for input synthesized
     /// inside the backend, which queued nothing.
     pub(crate) translated: bool,
+    /// When the message was posted (`GetMessageTime`: `GetTickCount`'s
+    /// milliseconds), or `None` for input the backend made, timed when
+    /// reported ([`Surface::event_time`](crate::surface::Surface::event_time)).
+    pub(crate) time: Option<u32>,
 }
 
 /// The mouse cursor.

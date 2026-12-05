@@ -30,13 +30,13 @@ function App() {
       onKeyDown={(e) =>
         note(`outer down ${e.key} ${e.code} ${e.defaultPrevented}`)
       }
-      onKeyUp={(e) => note(`outer up ${e.key} ${e.defaultPrevented}`)}
+      onKeyUp={(e) => note(`outer up ${e.key} ${e.defaultPrevented} ${e.timestamp}`)}
     >
       <View testID="mid" onKeyDown={(e) => note(`mid down ${e.key}`)}>
         <View
           testID="inner"
           focusable
-          onKeyDown={(e) => note(`inner down ${e.key}`)}
+          onKeyDown={(e) => note(`inner down ${e.key} at ${e.timestamp}`)}
           onKeyUp={(e) => note(`inner up ${e.key}`)}
         />
       </View>
@@ -135,19 +135,24 @@ fn one_key_event_bubbles_once_with_its_capture() {
     down.code = "KeyK".into();
     down.modifiers = modifiers;
     down.default_prevented = true;
+    down.timestamp = 1000.5;
     control.dispatch_event(inner.0, EventKind::KeyDown, EventPayload::Key(down));
     // One platform event, one delivery per listening ancestor: the exact
     // log would repeat a view that heard it twice.
-    until_log(&rx, "log inner down k|mid down k|outer down k KeyK true");
+    until_log(
+        &rx,
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true",
+    );
 
     let mut up = KeyEvent::default();
     up.key = "k".into();
     up.code = "KeyK".into();
     up.modifiers = modifiers;
     up.default_prevented = true;
+    up.timestamp = 1250.5;
     control.dispatch_event(inner.0, EventKind::KeyUp, EventPayload::Key(up));
     until_log(
         &rx,
-        "log inner down k|mid down k|outer down k KeyK true|inner up k|outer up k true",
+        "log inner down k at 1000.5|mid down k|outer down k KeyK true|inner up k|outer up k true 1250.5",
     );
 }

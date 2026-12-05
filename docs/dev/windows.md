@@ -296,7 +296,9 @@ ancestors within the same window:
   `ControlLeft`/`ControlRight`, …), never derived from the layout's character or the virtual key; `""` when the
   message carries no scan code, as input injected as text does. `modifiers` are the keys held after the
   transition, `repeat` is the message's previous-key-state bit, and `default_prevented` says whether a capture rule
-  took this press.
+  took this press. `timestamp` is the message's `GetMessageTime`, placed on `Surface::clock` (the touches' clock)
+  by its age against `GetTickCount`, so the 32-bit tick count's wrap after 49.7 days never shows; input the
+  backend makes itself (`time: 0`) is timed when reported.
 - `capture_keys` is read from the mounted props of the focused view and its enabled ancestors, with the app
   keymap's own keystrokes (`crate::keymap`: virtual keys, so Ctrl+C is the same key under a Cyrillic layout):
   `KeyCapture::All` takes every key, `KeyCapture::keys([...])` the listed shortcuts, and a key without a shortcut

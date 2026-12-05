@@ -112,6 +112,7 @@ canvas::tiles::TileCache::set_pixel_ratio(pixel_ratio)           # a pixel densi
 canvas::tiles::visible_tiles(pan)                                # a pan read from recorded slots (generic numbers, the view's points)
 canvas::tiles::visible_tiles(pixel_ratio)                        # a pixel density (device pixels per point)
 canvas::tiles::visible_tiles(zoom)                               # a zoom factor (a scale, a recorded slot)
+keyboard::KeyEvent.timestamp                                     # time
 ops::CoalescedSample.pressure                                    # a pressure, 0..1 as the DOM PointerEvent's
 ops::CoalescedSample.tilt_x                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
 ops::CoalescedSample.tilt_y                                      # a pen tilt in degrees, as the DOM PointerEvent's tiltX / tiltY
