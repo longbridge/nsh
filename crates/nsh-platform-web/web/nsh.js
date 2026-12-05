@@ -8449,7 +8449,15 @@ class Player {
   announce(text) {
     // Cleared first: the same text again is announced again.
     this.live.textContent = "";
-    setTimeout(() => { this.live.textContent = text; }, 50);
+    if (this.announcements) {
+      this.announcements.push(text);
+      return;
+    }
+    this.announcements = [text];
+    setTimeout(() => {
+      this.live.textContent = this.announcements.join("\n");
+      this.announcements = null;
+    }, 50);
   }
 
   /** Whether the keyboard focus is in a text field, other than `el`, that
