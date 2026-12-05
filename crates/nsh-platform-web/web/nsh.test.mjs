@@ -1442,6 +1442,19 @@ test("setAccessibilityFocus leaves the keyboard focus in a field the user is typ
   }
 });
 
+test("announce writes messages that arrive together in order", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  player.live = { textContent: "" };
+  player.announce("First");
+  player.announce("Second");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "First\nSecond");
+  player.announce("Third");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "Third");
+});
+
 test("blur takes the focus off its own view only; the root's off any", () => {
   const { player } = fakePlayer();
   const focusable = (children = []) => {
