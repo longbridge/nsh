@@ -5784,6 +5784,20 @@ expect year:2029
 absent year:2019
 absent year:2030
 covers [props] Calendar.yearRange
+# base-calendar-default-month
+tap id:case-base-calendar-default-month
+# Without a value the calendar starts on `defaultMonth`, not on today's month.
+expect A2027-03-20
+expect AyearToggle:2027
+# A value's month comes before it.
+expect B2026-12-17
+absent B2027-03-20
+covers [props] Calendar.defaultMonth
+# The picker's calendar opens on it too.
+tap id:month-trigger
+expect P2028-02-01
+expect PyearToggle:2028
+covers [props] DatePicker.defaultMonth
 # base-time-field-parts
 tap id:case-base-time-field-parts
 # Down to the second on a twelve-hour clock, each segment the app's.

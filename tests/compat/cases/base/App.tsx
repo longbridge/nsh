@@ -78,6 +78,7 @@ import BaseCommandParts from "./base-command-parts";
 import BaseDatePicker from "./base-date-picker";
 import BaseTimeFieldParts from "./base-time-field-parts";
 import BaseCalendarYears from "./base-calendar-years";
+import BaseCalendarDefaultMonth from "./base-calendar-default-month";
 import BaseDatePickerParts from "./base-date-picker-parts";
 import BaseEmojiPicker from "./base-emoji-picker";
 import BaseEmojiPickerParts from "./base-emoji-picker-parts";
@@ -185,6 +186,7 @@ const cases: Record<string, () => JSX.Element> = {
   "base-date-picker": BaseDatePicker,
   "base-time-field-parts": BaseTimeFieldParts,
   "base-calendar-years": BaseCalendarYears,
+  "base-calendar-default-month": BaseCalendarDefaultMonth,
   "base-date-picker-parts": BaseDatePickerParts,
   "base-emoji-picker": BaseEmojiPicker,
   "base-emoji-picker-parts": BaseEmojiPickerParts,
