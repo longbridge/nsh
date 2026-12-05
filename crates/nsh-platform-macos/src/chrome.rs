@@ -54,6 +54,7 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -74,15 +75,16 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSButton, NSEvent, NSEventModifierFlags, NSImage, NSMenu, NSMenuItem,
-    NSRunningApplication, NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow,
-    NSWindowButton, NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
+    NSApplication, NSButton, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventTrackingRunLoopMode, NSEventType, NSImage, NSMenu, NSMenuItem, NSRunningApplication,
+    NSScreen, NSView, NSViewFrameDidChangeNotification, NSWindow, NSWindowButton,
+    NSWindowDidMoveNotification, NSWindowDidResizeNotification, NSWindowStyleMask,
     NSWindowTitleVisibility,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
-    NSString, NSUserDefaults, ns_string,
+    NSDate, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect,
+    NSSize, NSString, NSUserDefaults, ns_string,
 };
 
 use crate::surface::Surface;
@@ -1229,9 +1231,145 @@ pub(crate) fn mouse_down(surface: &Surface, event: &NSEvent, x: f32, y: f32) -> 
             _ => window.zoom(None),
         }
     } else {
-        window.performWindowDragWithEvent(event);
+        drag_window(surface.mtm, &window, event);
     }
     true
+}
+
+/// Polling interval while tracking a non-activating panel drag so an inactive
+/// app follows cursor motion smoothly and notices button release even if the
+/// mouse-up lands outside the app.
+const PANEL_DRAG_POLL_SECS: f64 = 0.016;
+
+/// Minimum origin delta (in points) before moving a panel during manual drag
+/// tracking, avoiding redundant frame updates while the pointer is still.
+const PANEL_DRAG_MOVE_EPSILON: f64 = 0.25;
+
+/// Defensive idle timeout when a drag starts without the primary hardware
+/// button reported down (e.g. three-finger drag or synthesized events) and no
+/// `LeftMouseUp` arrives.
+const PANEL_DRAG_SYNTHETIC_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Moves `window` with the pointer, starting from `event`.
+///
+/// Regular windows delegate to `performWindowDragWithEvent:` for native
+/// snapping and Spaces integration. For non-activating panels
+/// (`NSWindowStyleMask::NonactivatingPanel`), AppKit/SkyLight silently ignores
+/// `performWindowDragWithEvent:` when the app is inactive or when started from
+/// a `LeftMouseDragged` event after click slop; track the pointer directly in
+/// `NSEventTrackingRunLoopMode` so floating panels drag on the first gesture
+/// from the background without activating the app.
+pub(crate) fn drag_window(mtm: MainThreadMarker, window: &NSWindow, event: &NSEvent) {
+    if uses_manual_panel_drag(window.styleMask()) {
+        if window.isMovable() {
+            track_panel_drag(mtm, window, event);
+        }
+        return;
+    }
+    window.performWindowDragWithEvent(event);
+}
+
+fn uses_manual_panel_drag(style: NSWindowStyleMask) -> bool {
+    style.contains(NSWindowStyleMask::NonactivatingPanel)
+}
+
+fn next_drag_origin(
+    start_origin: NSPoint,
+    start_mouse: NSPoint,
+    current_mouse: NSPoint,
+) -> NSPoint {
+    NSPoint::new(
+        start_origin.x + (current_mouse.x - start_mouse.x),
+        start_origin.y + (current_mouse.y - start_mouse.y),
+    )
+}
+
+fn drag_moved_enough(a: NSPoint, b: NSPoint) -> bool {
+    (a.x - b.x).abs() >= PANEL_DRAG_MOVE_EPSILON || (a.y - b.y).abs() >= PANEL_DRAG_MOVE_EPSILON
+}
+
+fn initial_drag_mouse_location(
+    mtm: MainThreadMarker,
+    window: &NSWindow,
+    start_origin: NSPoint,
+    event: &NSEvent,
+) -> NSPoint {
+    let is_left_drag = matches!(
+        event.r#type(),
+        NSEventType::LeftMouseDown | NSEventType::LeftMouseDragged
+    );
+    if is_left_drag && event.window(mtm).as_deref() == Some(window) {
+        let loc = event.locationInWindow();
+        return NSPoint::new(start_origin.x + loc.x, start_origin.y + loc.y);
+    }
+    NSEvent::mouseLocation()
+}
+
+fn track_panel_drag(mtm: MainThreadMarker, window: &NSWindow, event: &NSEvent) {
+    let start_origin = window.frame().origin;
+    let start_mouse = initial_drag_mouse_location(mtm, window, start_origin, event);
+    let mut last_origin = start_origin;
+    let button_held_at_start = (NSEvent::pressedMouseButtons() & 1) != 0;
+
+    if button_held_at_start {
+        let current = NSEvent::mouseLocation();
+        let initial_target = next_drag_origin(start_origin, start_mouse, current);
+        if drag_moved_enough(initial_target, last_origin) {
+            window.setFrameOrigin(initial_target);
+            last_origin = initial_target;
+        }
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+    let mask = NSEventMask::LeftMouseDragged | NSEventMask::LeftMouseUp;
+    // SAFETY: `NSEventTrackingRunLoopMode` is an immutable AppKit constant.
+    let mode = unsafe { NSEventTrackingRunLoopMode };
+    let mut last_activity = Instant::now();
+
+    loop {
+        if button_held_at_start && (NSEvent::pressedMouseButtons() & 1) == 0 {
+            break;
+        }
+        let expiration = NSDate::dateWithTimeIntervalSinceNow(PANEL_DRAG_POLL_SECS);
+        let next =
+            app.nextEventMatchingMask_untilDate_inMode_dequeue(mask, Some(&expiration), mode, true);
+
+        let cursor = if button_held_at_start {
+            Some(NSEvent::mouseLocation())
+        } else {
+            next.as_deref().and_then(|ev| {
+                (ev.r#type() == NSEventType::LeftMouseDragged).then(|| {
+                    if ev.window(mtm).as_deref() == Some(window) {
+                        let origin = window.frame().origin;
+                        let loc = ev.locationInWindow();
+                        NSPoint::new(origin.x + loc.x, origin.y + loc.y)
+                    } else {
+                        NSEvent::mouseLocation()
+                    }
+                })
+            })
+        };
+
+        if let Some(cur) = cursor {
+            let target = next_drag_origin(start_origin, start_mouse, cur);
+            if drag_moved_enough(target, last_origin) {
+                window.setFrameOrigin(target);
+                last_origin = target;
+                last_activity = Instant::now();
+            }
+        }
+
+        if let Some(ev) = next {
+            last_activity = Instant::now();
+            if ev.r#type() == NSEventType::LeftMouseUp {
+                break;
+            }
+        } else if !button_held_at_start
+            && last_activity.elapsed() >= PANEL_DRAG_SYNTHETIC_IDLE_TIMEOUT
+        {
+            break;
+        }
+    }
 }
 
 // --- Menus ------------------------------------------------------------------------------
@@ -2048,5 +2186,42 @@ mod tests {
         );
         assert_eq!(equivalent("mod+plus").0, "=");
         assert_eq!(equivalent("cmd+pagedown").0, "\u{f72d}");
+    }
+
+    #[test]
+    fn only_nonactivating_panels_use_manual_drag_tracking() {
+        assert!(uses_manual_panel_drag(
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel
+        ));
+        assert!(uses_manual_panel_drag(
+            NSWindowStyleMask::UtilityWindow | NSWindowStyleMask::NonactivatingPanel
+        ));
+        assert!(!uses_manual_panel_drag(
+            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Resizable
+        ));
+        assert!(!uses_manual_panel_drag(NSWindowStyleMask::UtilityWindow));
+        assert!(!uses_manual_panel_drag(NSWindowStyleMask::Borderless));
+    }
+
+    #[test]
+    fn panel_drag_origin_tracks_positive_negative_and_multi_display_deltas() {
+        let start_origin = NSPoint::new(1200.0, 240.0);
+        let start_mouse = NSPoint::new(1250.0, 280.0);
+
+        let moved_right_up =
+            next_drag_origin(start_origin, start_mouse, NSPoint::new(1310.5, 305.25));
+        assert!((moved_right_up.x - 1260.5).abs() < 1e-6);
+        assert!((moved_right_up.y - 265.25).abs() < 1e-6);
+
+        let moved_left_down =
+            next_drag_origin(start_origin, start_mouse, NSPoint::new(-250.0, -120.0));
+        assert!((moved_left_down.x - -300.0).abs() < 1e-6);
+        assert!((moved_left_down.y - -160.0).abs() < 1e-6);
+
+        assert!(!drag_moved_enough(
+            start_origin,
+            NSPoint::new(1200.1, 240.1)
+        ));
+        assert!(drag_moved_enough(start_origin, NSPoint::new(1200.5, 240.0)));
     }
 }
