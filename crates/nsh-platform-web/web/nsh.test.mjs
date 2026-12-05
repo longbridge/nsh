@@ -1804,6 +1804,33 @@ test("selectTextOnFocus selects the text on focus and keeps a press's own select
   }
 });
 
+test("an email field selects its text on focus and from setSelection", () => {
+  const { player } = fakePlayer();
+  Object.assign(player, { setState() {}, caretMoved() {}, event() {} });
+  globalThis.document = { activeElement: null };
+  try {
+    const listeners = {};
+    let selected = 0;
+    const field = {
+      tagName: "INPUT",
+      type: "email",
+      value: "a@b.c",
+      addEventListener: (type, listener) => (listeners[type] = listener),
+      setSelectionRange() { throw new Error("an email field has no ranges"); },
+      select: () => selected++,
+    };
+    const el = { _id: 4, _events: new Set(), _config: { selectTextOnFocus: true }, _field: field };
+    player.views = new Map([[4, el]]);
+    player.wireInput(el, field);
+    listeners.focus();
+    player.op_cmd(["cmd", 4, "setSelection", 0, 5]);
+    player.op_cmd(["cmd", 4, "setSelection", 1, 2]);
+    assert.equal(selected, 2);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /** A player whose core answers are `interest` — whether the focused view's
  * logical ancestry hears or captures keys — and `capture` — whether this
  * transition is taken. `calls` keeps the canonical stroke, direction, raw
