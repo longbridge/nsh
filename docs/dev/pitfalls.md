@@ -682,7 +682,11 @@ Things that were found the hard way. Read the section of the area you change bef
   and the visible rows jumped by it, while a slow drag over the same rows kept them still. `VScroll` and `HScroll` run
   their flings themselves (`ScrollBox.Glide`: the platform's `OverScroller.fling` arguments, plus the shifts
   `scrollByPx` applied). Starting a new fling from the moved position instead goes farther than the rest of the curve:
-  repeated over a run of measured rows it sped the fling up and ran it far past its end.
+  repeated over a run of measured rows it sped the fling up and ran it far past its end. Animated scroll commands
+  (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
+  that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
+  once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
+  `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set
