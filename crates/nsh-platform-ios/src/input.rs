@@ -37,7 +37,8 @@ use objc2_ui_kit::{
     UIAccessibilityIdentification, UIColor, UIControl, UIControlEvents, UIEdgeInsets,
     UIKeyboardAppearance, UIKeyboardType, UILabel, UIPress, UIPressesEvent, UIResponder,
     UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextField,
-    UITextSmartDashesType, UITextSmartQuotesType, UITextView, UIView, UIViewAutoresizing,
+    UITextInlinePredictionType, UITextSmartDashesType, UITextSmartQuotesType,
+    UITextSpellCheckingType, UITextView, UIView, UIViewAutoresizing,
 };
 
 use crate::{target::EventTarget, text};
@@ -174,6 +175,16 @@ define_class!(
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), hasText] }
+        }
+
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -402,6 +413,16 @@ define_class!(
             }
             // SAFETY: calling the superclass implementation.
             unsafe { msg_send![super(self), hasText] }
+        }
+
+        /// A sink has no rect for its text ([`sink_text_rect`]).
+        #[unsafe(method(firstRectForRange:))]
+        fn first_rect(&self, range: &AnyObject) -> CGRect {
+            if let Some(rect) = sink_text_rect(self.as_ref(), self.ivars()) {
+                return rect;
+            }
+            // SAFETY: calling the superclass implementation.
+            unsafe { msg_send![super(self), firstRectForRange: range] }
         }
 
         /// A paste (the edit menu, Command+V): reported, and its text
@@ -1239,6 +1260,10 @@ pub(crate) struct Input {
     /// A locale update arrived during an IME composition and waits until the
     /// composition ends before touching editor attributes or text storage.
     pending_locale: bool,
+    /// The focused input's keyboard traits changed during an IME
+    /// composition: the keyboard shows them once it ends
+    /// ([`Self::reload_keyboard`]).
+    pending_reload: bool,
     config: Option<InputConfig>,
     content: Bounds<Points>,
     /// The app listens to pastes (`onPaste`).
@@ -1260,6 +1285,7 @@ impl Input {
             pending: None,
             applied_locale: None,
             pending_locale: false,
+            pending_reload: false,
             config: None,
             content: Bounds::default(),
             paste_listens: false,
@@ -1367,6 +1393,10 @@ impl Input {
         target: &EventTarget,
         mtm: MainThreadMarker,
     ) {
+        let reload = self
+            .config
+            .as_ref()
+            .is_some_and(|old| keyboard_traits_changed(old, &config));
         let multiline = matches!(self.editor, Editor::Area { .. });
         if config.multiline != multiline {
             let text = self.text();
@@ -1474,6 +1504,9 @@ impl Input {
         self.config = Some(config);
         self.sync_locale(false);
         self.update_placeholder();
+        if reload {
+            self.reload_keyboard();
+        }
         if reports {
             target.input_scrolled(self.editor_view());
         }
@@ -1568,7 +1601,25 @@ impl Input {
         if self.pending_locale {
             self.sync_locale(true);
         }
+        if self.pending_reload {
+            self.reload_keyboard();
+        }
         Some((false, String::new()))
+    }
+
+    /// Shows the keyboard traits the focused input was given since it
+    /// became first responder, the only time UIKit reads them on its own (a
+    /// RichEditor's sink stops correcting and capitalizing in a code
+    /// block). An IME composition ends first, as for the value and the
+    /// locale: the keyboard is not reconfigured under its marked text.
+    fn reload_keyboard(&mut self) {
+        let view = self.editor_view();
+        let focused = view.isFirstResponder();
+        let composing = self.composition.is_some() || marked_text(view).is_some();
+        self.pending_reload = focused && composing;
+        if focused && !composing {
+            self.editor_view().reloadInputViews();
+        }
     }
 
     /// Applies `config.locale` to the active editor when it changed (or when
@@ -1735,8 +1786,21 @@ fn traits(view: &AnyObject, config: &InputConfig) {
     } else {
         (UITextSmartQuotesType::No.0, UITextSmartDashesType::No.0)
     };
+    // A sink's text is drawn by its editor, not by the sink: spelling
+    // underlines and inline predictions (iOS 17) would show at the sink
+    // instead, on top of the editor's text.
+    let sink = is_sink(config);
+    let (spelling, predictions) = if sink {
+        (UITextSpellCheckingType::No, UITextInlinePredictionType::No)
+    } else {
+        (
+            UITextSpellCheckingType::Default,
+            UITextInlinePredictionType::Default,
+        )
+    };
     // SAFETY: UITextField and UITextView adopt UITextInputTraits; each
-    // setter takes the NSInteger-backed enum (BOOL, or string) passed here.
+    // setter takes the NSInteger-backed enum (BOOL, or string) passed here;
+    // `inlinePredictionType`, new in iOS 17, only where the view has it.
     unsafe {
         send(view, sel!(setSecureTextEntry:), Bool::new(config.secure));
         send(view, sel!(setKeyboardType:), keyboard.0);
@@ -1746,6 +1810,11 @@ fn traits(view: &AnyObject, config: &InputConfig) {
         send(view, sel!(setAutocorrectionType:), correct.0);
         send(view, sel!(setSmartQuotesType:), smart.0);
         send(view, sel!(setSmartDashesType:), smart.1);
+        send(view, sel!(setSpellCheckingType:), spelling.0);
+        let predicts: bool = msg_send![view, respondsToSelector: sel!(setInlinePredictionType:)];
+        if predicts {
+            send(view, sel!(setInlinePredictionType:), predictions.0);
+        }
         let content_type =
             content_type(config.auto_fill).map_or(std::ptr::null(), |t| t as *const NSString);
         send(view, sel!(setTextContentType:), content_type);
@@ -1966,6 +2035,44 @@ fn is_sink(config: &InputConfig) -> bool {
     config.caret_hidden && config.style.color.is_transparent()
 }
 
+/// `CGRectNull`, which objc2-core-foundation leaves out.
+const NULL_RECT: CGRect = CGRect::new(
+    CGPoint::new(CGFloat::INFINITY, CGFloat::INFINITY),
+    CGSize::ZERO,
+);
+
+/// The rect a sink ([`is_sink`]) gives for its text (`firstRectForRange:`):
+/// none, as its editor draws the text elsewhere than the sink's own layout,
+/// a point wide. UIKit anchors the keyboard's autocorrection prompt to it
+/// (on iOS 26 a highlight over the word it will correct), which would show
+/// lines above the editor's caret; the keyboard's bar still offers the
+/// correction. An input method's marked text keeps its rect, by which its
+/// candidates are placed.
+fn sink_text_rect(view: &UIView, ivars: &InputIvars) -> Option<CGRect> {
+    hides_text_rect(ivars.sink.get(), marked_text(view).is_some()).then_some(NULL_RECT)
+}
+
+/// Whether an input gives no rect for its text: a sink, unless an input
+/// method composes in it ([`sink_text_rect`]).
+fn hides_text_rect(sink: bool, composing: bool) -> bool {
+    sink && !composing
+}
+
+/// Whether `new` changes what [`traits`] gives the keyboard. UIKit reads a
+/// text view's traits when it becomes first responder: a focused input
+/// shows new ones once its keyboard is reloaded. `secure` is left out: a
+/// password shown or hidden as it is typed keeps the keyboard it is typed
+/// on.
+fn keyboard_traits_changed(old: &InputConfig, new: &InputConfig) -> bool {
+    old.keyboard != new.keyboard
+        || old.keyboard_appearance != new.keyboard_appearance
+        || old.return_key != new.return_key
+        || old.auto_capitalize != new.auto_capitalize
+        || old.auto_correct != new.auto_correct
+        || old.auto_fill != new.auto_fill
+        || is_sink(old) != is_sink(new)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2006,6 +2113,16 @@ mod tests {
         assert!(ios17_content_type(c"UITextContentTypeThatDoesNotExist").is_none());
     }
 
+    /// A sink gives no rect for its text, so the keyboard's autocorrection
+    /// prompt is not drawn at its point-wide layout; an input method's
+    /// candidates are still placed by its marked text.
+    #[test]
+    fn a_sink_gives_no_text_rect_unless_an_input_method_composes() {
+        assert!(hides_text_rect(true, false));
+        assert!(!hides_text_rect(true, true));
+        assert!(!hides_text_rect(false, false));
+    }
+
     /// Only an input without a caret and with transparent text is a sink:
     /// an app's `caret={false}` input keeps its selection's tint.
     #[test]
@@ -2021,6 +2138,38 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    /// A focused input's keyboard is reloaded for what it shows (a
+    /// RichEditor's sink entering a code block turns its corrections and
+    /// capitals off), not for every new configuration.
+    #[test]
+    fn only_a_change_the_keyboard_shows_reloads_it() {
+        let old = InputConfig::default();
+        let changes: [fn(&mut InputConfig); 7] = [
+            |c| c.keyboard = KeyboardType::Email,
+            |c| c.keyboard_appearance = KeyboardAppearance::Dark,
+            |c| c.return_key = ReturnKeyType::Send,
+            |c| c.auto_capitalize = AutoCapitalize::None,
+            |c| c.auto_correct = !c.auto_correct,
+            |c| c.auto_fill = AutoFill::Email,
+            |c| {
+                c.caret_hidden = true;
+                c.style.color = Color::TRANSPARENT;
+            },
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut new = old.clone();
+            change(&mut new);
+            assert!(keyboard_traits_changed(&old, &new), "change {i}");
+        }
+
+        let mut new = old.clone();
+        new.placeholder = "Notes".into();
+        new.style.color = Color::BLACK;
+        new.max_length = Some(10);
+        new.secure = true;
+        assert!(!keyboard_traits_changed(&old, &new));
     }
 
     /// An `autoFocus` asked for while the input had no window: UIKit answers
