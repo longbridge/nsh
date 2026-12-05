@@ -11,13 +11,16 @@
 pub const PAGE: usize = 1024;
 
 struct Page<T> {
-    entries: Box<[Option<T>]>,
+    entries: Box<[Option<T>; PAGE]>,
     used: usize,
 }
 
 /// Entries by id (a `usize` index), in pages freed when they empty.
 pub struct IdTable<T> {
     pages: Vec<Option<Page<T>>>,
+    /// One recently emptied page kept for immediate reuse so 1-in/1-out churn
+    /// across page boundaries does not allocate and free a page per op.
+    spare: Option<Box<[Option<T>; PAGE]>>,
     len: usize,
 }
 
@@ -32,6 +35,7 @@ impl<T> IdTable<T> {
     pub const fn new() -> Self {
         IdTable {
             pages: Vec::new(),
+            spare: None,
             len: 0,
         }
     }
@@ -76,14 +80,23 @@ impl<T> IdTable<T> {
         self.get(id).is_some()
     }
 
+    fn alloc_entries() -> Box<[Option<T>; PAGE]> {
+        let mut v = Vec::with_capacity(PAGE);
+        v.resize_with(PAGE, || None);
+        v.into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!())
+    }
+
     /// Sets the entry of `id`; returns the one it replaced.
     pub fn insert(&mut self, id: usize, value: T) -> Option<T> {
         let at = id / PAGE;
         if at >= self.pages.len() {
             self.pages.resize_with(at + 1, || None);
         }
+        let spare = &mut self.spare;
         let page = self.pages[at].get_or_insert_with(|| Page {
-            entries: std::iter::repeat_with(|| None).take(PAGE).collect(),
+            entries: spare.take().unwrap_or_else(Self::alloc_entries),
             used: 0,
         });
         let old = page.entries[id % PAGE].replace(value);
@@ -102,20 +115,40 @@ impl<T> IdTable<T> {
         page.used -= 1;
         self.len -= 1;
         if page.used == 0 {
-            self.pages[at] = None;
+            if let Some(emptied) = self.pages[at].take()
+                && self.spare.is_none()
+            {
+                self.spare = Some(emptied.entries);
+            }
             while matches!(self.pages.last(), Some(None)) {
                 self.pages.pop();
             }
-            if self.pages.capacity() > 2 * self.pages.len() + 64 {
+            if self.pages.capacity() > 2 * self.pages.len() + 128 {
                 self.pages.shrink_to_fit();
             }
         }
         Some(old)
     }
 
+    /// Visits live `(id, &value)` pairs in ascending id order, skipping freed
+    /// pages.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.pages
+            .iter()
+            .enumerate()
+            .filter_map(|(page_idx, page)| Some((page_idx * PAGE, page.as_ref()?)))
+            .flat_map(|(base, page)| {
+                page.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(offset, entry)| Some((base + offset, entry.as_ref()?)))
+            })
+    }
+
     /// Removes every entry.
     pub fn clear(&mut self) {
         self.pages = Vec::new();
+        self.spare = None;
         self.len = 0;
     }
 }
@@ -173,5 +206,16 @@ mod tests {
         assert_eq!(t.extent(), PAGE);
         t.remove(5);
         assert_eq!(t.extent(), 0);
+    }
+
+    #[test]
+    fn iter_visits_live_entries_in_ascending_id_order_skipping_empty_pages() {
+        let mut t = IdTable::new();
+        t.insert(0, "root");
+        t.insert(PAGE + 5, "mid");
+        t.insert(3 * PAGE + 2, "tail");
+        t.remove(PAGE + 5);
+        let items: Vec<_> = t.iter().map(|(id, &v)| (id, v)).collect();
+        assert_eq!(items, vec![(0, "root"), (3 * PAGE + 2, "tail")]);
     }
 }
