@@ -633,6 +633,35 @@ impl AppCrate {
         cmd
     }
 
+    /// Whether the crate ships an SVG file under its `assets/` directory,
+    /// which its `assets!()` builds only with nsh-core's `svg` feature.
+    pub(crate) fn ships_svgs(&self) -> bool {
+        fn ships(dir: &Path) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            entries.filter_map(Result::ok).any(|entry| {
+                let path = entry.path();
+                path.is_dir() && ships(&path)
+                    || path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+            })
+        }
+        ships(&self.dir.join("assets"))
+    }
+
+    /// Whether the crate's manifest depends on `nsh-core` directly (not as
+    /// a dev-dependency), so `--features nsh-core/svg` names a dependency
+    /// of its.
+    pub(crate) fn declares_nsh_core(&self) -> bool {
+        nsh_dependencies(self).is_ok_and(|deps| {
+            deps.iter()
+                .any(|dep| dep["name"].as_str() == Some("nsh-core"))
+        })
+    }
+
     /// The name the generated code links it by (`app_gallery_native`):
     /// one per crate, so each crate's entry is found in its own.
     fn name(&self) -> String {
@@ -6260,6 +6289,45 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    }
+
+    #[test]
+    fn a_crate_ships_svgs_when_its_assets_hold_one() {
+        let dir = std::env::temp_dir().join(format!("nsh-ships-svgs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "pub fn x() {}\n", "");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(!app.ships_svgs());
+
+        std::fs::create_dir_all(crate_dir.join("assets/icons")).unwrap();
+        std::fs::write(crate_dir.join("assets/icons/dash.svg"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+
+        // The extension is case-insensitive, and other files don't count.
+        std::fs::remove_file(crate_dir.join("assets/icons/dash.svg")).unwrap();
+        std::fs::write(crate_dir.join("assets/logo.SVG"), "<svg/>").unwrap();
+        assert!(app.ships_svgs());
+        std::fs::remove_file(crate_dir.join("assets/logo.SVG")).unwrap();
+        std::fs::write(crate_dir.join("assets/icon.png"), "").unwrap();
+        assert!(!app.ships_svgs());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crate_declares_nsh_core_when_its_manifest_depends_on_it() {
+        let dir = std::env::temp_dir().join(format!("nsh-declares-core-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crate_dir = dir.join("charts");
+        write_crate(&crate_dir, "charts", "", "nsh-core = \"0.8\"\n");
+        let app = AppCrate::new("charts".into(), crate_dir.clone());
+        assert!(app.declares_nsh_core());
+
+        let plain_dir = dir.join("plain");
+        write_crate(&plain_dir, "plain", "", "");
+        let plain = AppCrate::new("plain".into(), plain_dir);
+        assert!(!plain.declares_nsh_core());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
