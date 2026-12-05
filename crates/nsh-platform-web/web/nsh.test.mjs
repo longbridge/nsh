@@ -6742,3 +6742,32 @@ test("a Tab that Android sends as 229 still stays in the overlay", () => {
     delete globalThis.document;
   }
 });
+
+test("one Ctrl + wheel notch pinches a view by one step in every browser", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = { _id: 7, _gestures: { pinch: true } };
+  const calls = [];
+  const player = Object.create(Player.prototype);
+  player.viewOf = () => view;
+  player.ancestors = () => [view];
+  player.call = (f) => f({ nsh_transform_gesture: (...args) => calls.push(args) });
+  // One event from rest: the scale it reports, then its 150 ms end, so the
+  // next event starts from rest too.
+  const scale = (deltaY, deltaMode) => {
+    calls.length = 0;
+    player.wheelPinch({ target: view, deltaY, deltaMode });
+    const value = calls.find(([, , phase]) => phase === 1)[3];
+    t.mock.timers.tick(150);
+    return value;
+  };
+  const close = (actual, expected, message) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${message}: ${actual} is not ${expected}`);
+  // Chromium sends a mouse notch as about 100 pixels, Firefox as 3 lines.
+  const chromium = scale(100, 0);
+  close(chromium, 1 / 1.1, "a Chromium notch out");
+  close(scale(-100, 0), 1.1, "a Chromium notch in");
+  close(scale(3, 1), chromium, "a Firefox notch out is a Chromium notch");
+  close(scale(-3, 1), 1.1, "a Firefox notch in");
+  // A touchpad pinch sends small pixel deltas, which keep their rate.
+  close(scale(-10, 0), Math.exp(0.1), "a touchpad pinch step");
+});

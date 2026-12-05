@@ -157,6 +157,10 @@ const REFRESH_SPACE = 56;
  * `input::PAN_SLOP`): less than the browsers' own, so the move that
  * decides comes before they start scrolling. */
 const PAN_SLOP = 6;
+/** One Ctrl + wheel notch's scale and size in points (`ZOOM_STEP` and
+ * `ZOOM_NOTCH` of `crates/nsh-core/src/input.rs`: three lines of 16). */
+const ZOOM_STEP = 1.1;
+const ZOOM_NOTCH = 48;
 /** Desktop scroll bars (`showBar`): thickness, margin, the band along the
  * edge a press grabs (points), and how long a shown bar stays (ms). */
 const BAR_THICK = 4;
@@ -11187,7 +11191,12 @@ class Player {
       t = this.wheelPinchState = { el, scale: 1, timer: 0 };
       this.call((w) => w.nsh_transform_gesture(el._id, 0, 0, 1));
     }
-    t.scale *= Math.exp(-e.deltaY / 100);
+    t.scale *=
+      e.deltaMode === 1
+        ? Math.pow(ZOOM_STEP, -((e.deltaY * 16) / ZOOM_NOTCH))
+        : e.deltaMode === 2 || Math.abs(e.deltaY) >= 50
+          ? Math.pow(ZOOM_STEP, -Math.sign(e.deltaY))
+          : Math.exp(-e.deltaY / 100);
     this.call((w) => w.nsh_transform_gesture(t.el._id, 0, 1, t.scale));
     clearTimeout(t.timer);
     t.timer = setTimeout(() => {
