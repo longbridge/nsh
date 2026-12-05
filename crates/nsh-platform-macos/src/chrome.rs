@@ -169,6 +169,18 @@ pub(crate) struct Chrome {
     /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item and
     /// Command-Q ask it ([`ask_quit`]).
     pub(crate) asks_quit: Cell<bool>,
+    /// The context menus the core asked for ([`DesktopCommand::PopupMenu`]),
+    /// counted: each shows from the run loop later, unless a
+    /// [`DesktopCommand::ClosePopupMenu`] came first.
+    popups_asked: Cell<u64>,
+    /// How many of those a [`DesktopCommand::ClosePopupMenu`] closed: one
+    /// counted up to here does not show.
+    popups_closed: Cell<u64>,
+    /// The context menu tracking now, for [`DesktopCommand::ClosePopupMenu`].
+    open_popup: RefCell<Option<Retained<NSMenu>>>,
+    /// The core closed that menu: its answer is settled, so its close is
+    /// not reported (it would settle a menu shown after it).
+    popup_closed_by_core: Cell<bool>,
 }
 
 /// A window's title bar as the app set it (`titleBar`).
@@ -1001,8 +1013,13 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             let key = surface.key();
             let items = items.clone();
             let at = at.map(|p| (p.x.0, p.y.0));
+            let chrome = &surface.chrome;
+            let asked = chrome.popups_asked.get() + 1;
+            chrome.popups_asked.set(asked);
             let block = block2::RcBlock::new(move || {
-                if let Some(surface) = Surface::with_key(key) {
+                if let Some(surface) = Surface::with_key(key)
+                    && surface.chrome.popups_closed.get() < asked
+                {
                     popup(&surface, &items, at);
                 }
             });
@@ -1014,6 +1031,17 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             unsafe {
                 objc2_foundation::NSRunLoop::mainRunLoop().performInModes_block(&modes, &block)
             };
+        }
+        // The owner that showed it went: the menu closes, or does not show
+        // if it has not yet (#4484).
+        DesktopCommand::ClosePopupMenu => {
+            let chrome = &surface.chrome;
+            chrome.popups_closed.set(chrome.popups_asked.get());
+            let open = chrome.open_popup.borrow().clone();
+            if let Some(menu) = open {
+                chrome.popup_closed_by_core.set(true);
+                menu.cancelTrackingWithoutAnimation();
+            }
         }
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
@@ -1840,14 +1868,19 @@ fn popup(surface: &Rc<Surface>, items: &Arc<[MenuItem]>, at: Option<(f32, f32)>)
     };
     #[cfg(feature = "dev")]
     OPEN_MENU.with(|open| *open.borrow_mut() = Some(menu.clone()));
+    let before = surface.chrome.open_popup.replace(Some(menu.clone()));
     // Returns once the menu closed (the chosen item's action sent).
     menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(root));
+    surface.chrome.open_popup.replace(before);
     drop(loads);
     #[cfg(feature = "dev")]
     OPEN_MENU.with(|open| open.borrow_mut().take());
     // A menu opened during a press (`onPressDown`, a long press) took its
     // release: the press ends here, or the view would stay pressed.
     crate::input::cancel_pointer(surface);
+    if surface.chrome.popup_closed_by_core.replace(false) {
+        return;
+    }
     // The app's `Menu.popup` promise settles.
     surface.event(
         ROOT_ID,

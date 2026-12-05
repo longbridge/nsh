@@ -187,6 +187,12 @@ pub(crate) struct Chrome {
     /// The loads of its icons, which it opens once it has or after
     /// [`ICON_WAIT`].
     popup_icons: RefCell<Vec<crate::image::Load>>,
+    /// The app's context menu (`DesktopCommand::PopupMenu`) is tracking
+    /// now: [`close_app_popup`] ends it.
+    tracking_app_popup: Cell<bool>,
+    /// [`close_app_popup`] ended it: its answer is settled, so its close is
+    /// not reported (it would settle a menu shown after it).
+    app_popup_ended: Cell<bool>,
     /// The app's context menu tracking now, and the item a test chose
     /// from it (`nsh test --target windows`), carried out once it closes.
     #[cfg(feature = "dev")]
@@ -404,7 +410,9 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     // there.
     if !top_level(hwnd) {
         match command {
-            DesktopCommand::PopupMenu { .. } | DesktopCommand::SetMenuLabels(_) => {}
+            DesktopCommand::PopupMenu { .. }
+            | DesktopCommand::ClosePopupMenu
+            | DesktopCommand::SetMenuLabels(_) => {}
             DesktopCommand::RegisterGlobalShortcut { id, .. } => {
                 crate::global_shortcut::answer(surface, *id, false);
                 return;
@@ -487,6 +495,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
                 c.app_popup(items.clone(), at.map(|p| (p.x.0, p.y.0))),
             )
         }
+        DesktopCommand::ClosePopupMenu => close_app_popup(surface),
         DesktopCommand::SetTray(tray) => crate::tray::set(surface, tray.as_ref()),
         DesktopCommand::RegisterGlobalShortcut { id, shortcut } => {
             crate::global_shortcut::register(surface, *id, shortcut);
@@ -532,6 +541,25 @@ pub(crate) fn popup(surface: &Surface, hwnd: HWND, menu: Popup) {
         .collect();
     *surface.chrome.popup_icons.borrow_mut() = loads;
     crate::image::after(ICON_WAIT, move || post_popup(hwnd));
+}
+
+/// The owner that showed the app's context menu went
+/// (`DesktopCommand::ClosePopupMenu`, #4484): one still waiting to show does
+/// not, one tracking ends with nothing chosen. A menu of the platform's own
+/// (a text field's) is left alone.
+pub(crate) fn close_app_popup(surface: &Surface) {
+    let c = &surface.chrome;
+    let waiting = c.popup.borrow().as_ref().is_some_and(|p| p.awaited);
+    if waiting {
+        let popup = c.popup.borrow_mut().take();
+        let icons = std::mem::take(&mut *c.popup_icons.borrow_mut());
+        drop(popup);
+        drop(icons);
+    } else if c.tracking_app_popup.get() {
+        c.app_popup_ended.set(true);
+        // SAFETY: ends the menu this thread tracks, the app's.
+        let _ = unsafe { EndMenu() };
+    }
 }
 
 /// An item of a menu of the platform's own ([`popup_actions`]).
@@ -2590,6 +2618,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
         if actions.is_empty() {
             *surface.chrome.tracked_popup.borrow_mut() = Some(items.clone());
         }
+        surface.chrome.tracking_app_popup.set(awaited);
         let chosen = TrackPopupMenuEx(
             menu,
             (TPM_RETURNCMD
@@ -2602,6 +2631,7 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             hwnd,
             None,
         );
+        surface.chrome.tracking_app_popup.set(false);
         drop(loads);
         let _ = DestroyMenu(menu);
         chosen.0 as usize
@@ -2620,8 +2650,8 @@ pub(crate) fn show_popup(surface: &Rc<Surface>, hwnd: HWND) {
             None => choose(surface, hwnd, entry.id, entry.role, area.as_ref()),
         }
     }
-    // The app's `Menu.popup` promise settles.
-    if awaited {
+    // The app's `Menu.popup` promise settles, unless the core closed it.
+    if awaited && !surface.chrome.app_popup_ended.replace(false) {
         surface.event(
             ROOT_ID,
             EventKind::Menu,
