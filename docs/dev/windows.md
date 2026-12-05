@@ -103,13 +103,16 @@ server client, log forwarding, the error overlay: `dev.rs`). The host turns on `
   (`ViewState::natives`: text editors, alerts, overlays, videos — the `Hosted` trait), the scroll
   indicator, then the border, all inside an opacity layer when translucent (bounded by the area the subtree draws in:
   an unbounded layer is a surface as large as the clip around it, often the window; a view that paints only its
-  background color fades the color instead, with no layer). A view's content clip is pushed only when it has content
+  background color fades the color instead, with no layer). A `maskImage` is a layer inside that one whose opacity
+  brush is the topmost gradient of the list (`decor::mask_brush`: a gradient brush, or an image brush over a conic
+  gradient's bitmap), with the view's box as its geometric mask, so what overflows the box is cut as in CSS. A view's
+  content clip is pushed only when it has content
   (text, an image, a canvas). A subtree that draws nothing (no area and nothing outside it, with children that draw
   nothing or are clipped away: a `display: none` subtree, which the core lays out with no size) is left out at its top
   without visiting its views (`draws_nothing`). In the window's pass, a view whose own area (bounds, shadows, outlines,
   hosted items, through its transforms) lies outside what the window and the clips of the views around it leave
   visible, whichever ancestors those are, draws nothing of its own: with its subtree when that stays inside its box
-  (it clips, or has no children), else only its children, each culled the same way, so a long list in a box that does
+  (it clips or is masked, or has no children), else only its children, each culled the same way, so a long list in a box that does
   not clip draws only its rows in sight. Transforms are CSS-like 4x4 matrices
   (`geom.rs`); affine ones are Direct2D's 3x2 world transform, projective ones (perspective) draw the subtree into an
   offscreen bitmap mapped with `DrawBitmap`'s perspective transform. Units are points: the device context's DPI is
