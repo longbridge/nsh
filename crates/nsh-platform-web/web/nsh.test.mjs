@@ -6831,6 +6831,52 @@ test("window blur resets hoverButtons and cancels all active pointers", () => {
   }
 });
 
+test("window blur lets go of a Space press on a focused control", () => {
+  const windowListeners = new Map();
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const noop = () => {};
+  globalThis.window = {
+    addEventListener: (type, fn) => windowListeners.set(type, fn),
+  };
+  globalThis.document = {
+    addEventListener: noop,
+    createElement: (tag) => fakeElement(tag),
+  };
+  try {
+    const { player } = fakePlayer();
+    player.root = fakeElement("div");
+    player.installFileDrop = noop;
+    player.installInput();
+    // Space went down on the focused view and the page never sees its keyup:
+    // no `onPress`, and the long-press timer goes with `pressOut`.
+    const view = { _id: 7 };
+    const outs = [];
+    const states = [];
+    player.pointers = new Map();
+    player.keyPress = { press: view, states: [view] };
+    player.pressOut = (p, inside) => outs.push([p.press, inside]);
+    player.setState = (v, bit, on) => states.push([v, bit, on]);
+    const onBlur = windowListeners.get("blur");
+    assert.equal(typeof onBlur, "function", "registers window blur listener");
+    onBlur();
+    assert.deepEqual(outs, [[view, false]], "the press ends outside once");
+    assert.deepEqual(states, [[view, 1, false]], "the PRESSED state clears");
+    assert.equal(player.keyPress, null, "no press stays pending");
+    // The keyup that never came reports nothing more afterwards.
+    player.modifiersChanged = noop;
+    player.takesKeys = () => false;
+    player.keyUp({ key: " " });
+    assert.deepEqual(outs, [[view, false]], "the lost keyup does not press out again");
+    assert.deepEqual(states, [[view, 1, false]]);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancestor CSS zoom", () => {
   const savedStyle = globalThis.getComputedStyle;
   const styles = new Map();
