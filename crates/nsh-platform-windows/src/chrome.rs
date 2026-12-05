@@ -202,6 +202,10 @@ pub(crate) struct Chrome {
     /// Whether the app listens to quit requests, the request it has not
     /// answered yet, and its options ([`crate::quit_request`]).
     pub(crate) quit_requests: crate::quit_request::QuitRequests,
+    /// Window whose `WM_NCRBUTTONDOWN` on a `windowDrag` view was delivered
+    /// to an app context menu, so the paired `WM_NCRBUTTONUP` is consumed
+    /// instead of opening the system title-bar menu.
+    nc_rbutton: Cell<Option<HWND>>,
 }
 
 impl Chrome {
@@ -1282,6 +1286,9 @@ fn held(surface: &Surface, hwnd: HWND) -> bool {
 /// lost the foreground, or the press went stale): forgotten, the capture
 /// let go, and the hold ended.
 pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+    }
     if take_press(surface, hwnd).is_none() {
         return;
     }
@@ -1295,6 +1302,7 @@ pub(crate) fn press_lost(surface: &Surface, hwnd: HWND) {
 /// The app stopped (its views are gone): its held press is forgotten, and
 /// what the views heard of the pointer with it.
 pub(crate) fn reset_hover(surface: &Surface) {
+    surface.chrome.nc_rbutton.set(None);
     let press = surface.input.window_press.borrow_mut().take();
     for hwnd in press.map(|p| p.hwnd).into_iter().chain([surface.hwnd()]) {
         if let Some(cell) = crate::window::tracking(hwnd) {
@@ -1547,6 +1555,17 @@ pub(crate) fn nc_mouse(
         WM_NCLBUTTONDOWN if code == HTCAPTION && !crate::window::from_touch() => {
             hold_press(surface, hwnd, (p.x, p.y), (x, y), lparam)
         }
+        WM_NCRBUTTONDOWN | WM_NCRBUTTONDBLCLK => {
+            if code == HTCAPTION && !crate::window::from_touch() {
+                nc_context_menu(surface, hwnd, (x, y))
+            } else {
+                if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+                    surface.chrome.nc_rbutton.set(None);
+                }
+                None
+            }
+        }
+        WM_NCRBUTTONUP => nc_context_menu_up(surface, hwnd),
         WM_NCLBUTTONUP if is_button(code) => {
             if shell.pressed.replace(0) == code {
                 let attrs = shell.attrs();
@@ -1570,6 +1589,34 @@ pub(crate) fn nc_mouse(
             Some(LRESULT(0))
         }
         _ => None,
+    }
+}
+
+/// `WM_NCRBUTTONDOWN` / `WM_NCRBUTTONDBLCLK` on `HTCAPTION` at `at`
+/// (client points): when an app `windowDrag` view sits there and handles a
+/// context menu, deliver it and remember `hwnd` so the paired
+/// `WM_NCRBUTTONUP` is consumed instead of letting `DefWindowProc` open the
+/// system title-bar menu. Plain drag regions with no listener return `None`
+/// so the system window menu keeps working.
+fn nc_context_menu(surface: &Rc<Surface>, hwnd: HWND, at: (f32, f32)) -> Option<LRESULT> {
+    surface.chrome.nc_rbutton.set(None);
+    crate::input::drag_view(surface, at.0, at.1)?;
+    if crate::input::context_menu(surface, at.0, at.1, crate::window::modifiers()) {
+        surface.chrome.nc_rbutton.set(Some(hwnd));
+        Some(LRESULT(0))
+    } else {
+        None
+    }
+}
+
+/// Consumes `WM_NCRBUTTONUP` when [`nc_context_menu`] handled the
+/// corresponding right-button press on `hwnd`.
+fn nc_context_menu_up(surface: &Surface, hwnd: HWND) -> Option<LRESULT> {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+        Some(LRESULT(0))
+    } else {
+        None
     }
 }
 
@@ -2456,6 +2503,9 @@ fn take_bar(surface: &Surface, hwnd: HWND) -> Option<Bar> {
 /// with it, destroyed here, not by the system, so that no bar is left
 /// naming a menu that is gone.
 pub(crate) fn window_destroyed(surface: &Surface, hwnd: HWND) {
+    if surface.chrome.nc_rbutton.get() == Some(hwnd) {
+        surface.chrome.nc_rbutton.set(None);
+    }
     let Some(mut bar) = take_bar(surface, hwnd) else {
         return;
     };
@@ -3036,6 +3086,60 @@ mod tests {
         assert!(hold_press(&surface, hwnd, (20, 15), (20.0, 15.0), LPARAM(0)).is_some());
         reset_hover(&surface);
         assert!(!press_held(&surface, hwnd));
+    }
+
+    #[test]
+    fn window_drag_right_click_delivers_context_menu_only_when_handled() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let bar = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 40.0),
+        );
+        bar.state_mut().props.window_drag = Some(true);
+        let hwnd = HWND::default();
+
+        // Without an `onContextMenu` listener, fall through to `DefWindowProc`
+        // so the standard Windows title-bar system menu still opens.
+        assert!(nc_context_menu(&surface, hwnd, (20.0, 15.0)).is_none());
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        // With `onContextMenu`, consume both the press and its paired release.
+        bar.state_mut().events.set(EventKind::ContextMenu, true);
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        assert_eq!(nc_context_menu_up(&surface, hwnd), Some(LRESULT(0)));
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        // Outside the `windowDrag` view, leave non-client right-clicks alone.
+        assert!(nc_context_menu(&surface, hwnd, (20.0, 80.0)).is_none());
+
+        // Losing activation, resetting hover, or destroying the window clears
+        // any pending release suppression.
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        press_lost(&surface, hwnd);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        reset_hover(&surface);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
+
+        assert_eq!(
+            nc_context_menu(&surface, hwnd, (20.0, 15.0)),
+            Some(LRESULT(0))
+        );
+        window_destroyed(&surface, hwnd);
+        assert!(nc_context_menu_up(&surface, hwnd).is_none());
     }
 
     /// A role-only item reads the translated label, else the English

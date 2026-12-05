@@ -1605,7 +1605,7 @@ fn handle(
             return crate::chrome::nc_hit_test(surface, hwnd, lparam);
         }
         WM_NCMOUSEMOVE | WM_NCMOUSELEAVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP
-        | WM_NCLBUTTONDBLCLK => {
+        | WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN | WM_NCRBUTTONUP | WM_NCRBUTTONDBLCLK => {
             return crate::chrome::nc_mouse(surface, hwnd, msg, wparam, lparam);
         }
         WM_NCACTIVATE if data.top_level || data.window.is_some() => {
