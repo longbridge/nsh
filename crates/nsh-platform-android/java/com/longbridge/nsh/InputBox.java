@@ -432,6 +432,8 @@ final class InputBox extends FrameLayout implements Node {
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
                    int submit, boolean rtl, int fontVariant) {
         boolean restart = this.submit != submit && multiline && configured;
+        // A focused field that turns read-only keeps its focus and selection, but its keyboard goes away.
+        boolean lostEditing = this.editable && !editable && edit.hasFocus();
         this.multiline = multiline;
         this.editable = editable;
         this.submit = submit;
@@ -506,6 +508,7 @@ final class InputBox extends FrameLayout implements Node {
         if (!editable) {
             edit.setKeyListener(null);
             edit.setTextIsSelectable(true);
+            if (lostEditing) hideKeyboard();
         } else if (edit.isTextSelectable()) {
             edit.setTextIsSelectable(false);
             edit.setInputType(type);
@@ -1096,11 +1099,18 @@ final class InputBox extends FrameLayout implements Node {
      * no show flags (as React Native does), so the keyboard still rises.
      */
     private void showKeyboard() {
+        // A read-only field takes focus for selection and Copy, but nothing can be typed into it: no keyboard, and
+        // the one an editable field left up goes away. Only while this field has the focus: the hide is window-wide,
+        // and a deferred focus that lost to another field must not close that field's keyboard.
+        if (!editable) {
+            if (edit.hasFocus()) hideKeyboard();
+            return;
+        }
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm == null) return;
         if (imm.showSoftInput(edit, 0)) return;
         edit.post(() -> {
-            if (!edit.hasFocus()) return;
+            if (!edit.hasFocus() || !editable) return;
             InputMethodManager again = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (again != null) again.showSoftInput(edit, 0);
         });
@@ -1117,7 +1127,7 @@ final class InputBox extends FrameLayout implements Node {
 
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-        imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+        if (imm != null) imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
     }
 
     @Override
