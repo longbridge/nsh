@@ -608,6 +608,37 @@ pub(crate) fn test_paste(
     Ok(())
 }
 
+/// A test's input method (`nsh test --target ios`): composes `text` in the
+/// focused input as one does, marked text at the caret in place of what it
+/// composed (UITextInput's `setMarkedText:selectedRange:`), reported as the
+/// keyboard's edits are; an empty `text` ends the composition with nothing
+/// committed.
+#[cfg(feature = "dev")]
+pub(crate) fn test_compose(window: &objc2_ui_kit::UIWindow, text: &str) -> Result<(), String> {
+    let responder = crate::synth::first_responder(window).ok_or("no input has the focus")?;
+    let view: &UIView = if let Some(field) = responder.downcast_ref::<Field>() {
+        field.as_ref()
+    } else if let Some(area) = responder.downcast_ref::<Area>() {
+        area.as_ref()
+    } else {
+        return Err("no input of the app has the focus".into());
+    };
+    let marked = NSString::from_str(text);
+    // SAFETY: UITextField and UITextView adopt UITextInput, on the main
+    // thread, with a selection inside the marked text.
+    unsafe {
+        let _: () = msg_send![
+            view,
+            setMarkedText: &*marked,
+            selectedRange: NSRange::new(marked.length(), 0)
+        ];
+        if text.is_empty() {
+            let _: () = msg_send![view, unmarkText];
+        }
+    }
+    Ok(())
+}
+
 /// The input of the app that has the keyboard focus, if one has it
 /// (`nsh test --target ios`): typing or a paste into it needs no tap, which
 /// would move its caret or, on a word, select it.
@@ -1293,6 +1324,35 @@ impl Input {
                 let _: () = msg_send![view, replaceRange: &*selected, withText: &*text];
             }
         }
+    }
+
+    /// `commitComposition`: ends the input method's composition. A value
+    /// JS wrote during it, based on every edit, is set now: setting the
+    /// text ends the marked text and the keyboard's session, and the
+    /// composition's end is returned to report. Otherwise the marked text
+    /// stays as text (UITextInput's `unmarkText`): UIKit reports it with a
+    /// change callback of its own after this turn, which ends the
+    /// composition (`Mounter::input_edited`). A value set before that
+    /// callback would be overwritten by the text UIKit puts back.
+    pub(crate) fn commit_composition(&mut self) -> Option<(bool, String)> {
+        let marked = marked_text(self.editor_view()).is_some();
+        if !marked && self.composition.is_none() {
+            return None;
+        }
+        let pending = self.pending.take();
+        if let Some((text, count)) = pending
+            && count == self.count
+            && self.text() == self.known
+        {
+            self.composition = None;
+            self.set_text(&text);
+            return Some((false, String::new()));
+        }
+        if marked {
+            // SAFETY: UITextField and UITextView adopt UITextInput.
+            let _: () = unsafe { msg_send![self.editor_view(), unmarkText] };
+        }
+        None
     }
 
     /// The view that edits (first responder).

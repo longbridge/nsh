@@ -870,6 +870,9 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.int(65);
                         e.string(text);
                     }
+                    // `InputBox.commitComposition`: the composing text stays,
+                    // committed, and a value held for its end applies.
+                    Command::CommitComposition => e.int(70),
                     // `SystemUi.openPath`: the file at the path, a `content:`
                     // URI the app's FilesProvider serves, to the system's
                     // viewer (`ACTION_VIEW`); open dialogs use `Picker.java`

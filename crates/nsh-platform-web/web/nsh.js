@@ -6522,6 +6522,7 @@ class Player {
       this.selectionChanged(el, field);
     });
     field.addEventListener("focus", () => {
+      if (field._refocusing) return;
       this.setState(el, FOCUSED, true);
       this.event(el._id, "onFocus");
       if (el._config?.selectTextOnFocus && !field._shiftPress) {
@@ -6532,6 +6533,7 @@ class Player {
       this.fieldPressed(field);
     });
     field.addEventListener("blur", () => {
+      if (field._refocusing) return;
       field._selectOnUp = false;
       this.setState(el, FOCUSED, false);
       this.event(el._id, "onBlur");
@@ -8204,6 +8206,32 @@ class Player {
         if (!document.execCommand("insertText", false, args[0])) {
           field.setRangeText(args[0], field.selectionStart, field.selectionEnd, "end");
           field.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        break;
+      }
+      case "commitComposition": {
+        const field = el?._field;
+        if (!field?._composing) break;
+        // The text being composed is in the field's value already. A value
+        // held for the composition's end replaces it now: setting a field's
+        // value ends its composition.
+        const pending = field._pending;
+        if (pending) {
+          field._pending = null;
+          field._composing = false;
+          this.op_iv([, id, ...pending]);
+          this.compositionChanged(el, field, "");
+          break;
+        }
+        // No API ends a composition but leaving the field, where the input
+        // method commits it (`compositionend`): the field takes the focus
+        // back at once, and the app hears neither.
+        field._refocusing = true;
+        try {
+          field.blur();
+          field.focus();
+        } finally {
+          field._refocusing = false;
         }
         break;
       }

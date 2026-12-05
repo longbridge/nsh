@@ -881,13 +881,7 @@ final class InputBox extends FrameLayout implements Node {
         }
         Editable content = edit.getText();
         if (content == null) return;
-        if (BaseInputConnection.getComposingSpanStart(content) >= 0) {
-            BaseInputConnection.removeComposingSpans(content);
-            syncComposition();
-            // The keyboard drops the word it was composing rather than editing it on.
-            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-            if (imm != null) imm.restartInput(edit);
-        }
+        commitComposition();
         text = text.replace("\r\n", "\n").replace('\r', '\n');
         if (!multiline) {
             int end = text.length();
@@ -904,6 +898,20 @@ final class InputBox extends FrameLayout implements Node {
         edit.setSelection(caret);
         // An edit ends the EditText's toolbar, as its own paste does.
         finishTextActions();
+    }
+
+    /**
+     * `commitComposition` (and before `insertText`): the keyboard's composition ends, the text it composed staying
+     * as committed text; the end applies the value JS set during it ({@link #syncComposition}).
+     */
+    void commitComposition() {
+        Editable content = edit.getText();
+        if (content == null || BaseInputConnection.getComposingSpanStart(content) < 0) return;
+        BaseInputConnection.removeComposingSpans(content);
+        syncComposition();
+        // The keyboard drops the word it was composing rather than editing it on.
+        InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (imm != null) imm.restartInput(edit);
     }
 
     /** Selects {@code start..end} (clamped to the text). */

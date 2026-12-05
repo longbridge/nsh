@@ -163,6 +163,33 @@ input()
     })
 ```
 
+组字在用户确认上屏或离开输入框时结束，按下按钮并不会结束它：发送后清空自己的聊天输入框，会留下仍在组的字（例如用中文键盘输入的英文单词），并在下一条消息中再次发出。输入框 ref 的 `commitComposition()`（Rust 的 `commit_composition()`）像用户确认上屏那样结束组字，并让期间设置的值立即生效。在 iOS、Android、macOS 和 Web 上，正在组的字已经在应用读到的值里；在 Windows 和 Linux 上，组字期间应用设置的值会替换它，没有这样的值时，输入法会像输入框失去焦点时那样上屏或丢弃它。
+
+```tsx tabs
+const draft = signal("");
+let composer: InputRef | undefined;
+const send = () => {
+  post(draft());
+  draft.set("");
+  composer?.commitComposition();
+};
+<Input ref={composer} value={draft()} onChange={({ value }) => draft.set(value)} />
+```
+
+```rust tabs
+let draft = signal(String::new());
+let composer = element_ref();
+let send = move || {
+    post(&draft.get());
+    draft.set(String::new());
+    composer.commit_composition();
+};
+input()
+    .element_ref(&composer)
+    .value(move || draft.get())
+    .on_change(move |text: &str| draft.set(text.to_owned()))
+```
+
 不传值时输入框是**非受控**的：它自己保存文本，初始值为默认值（`.default_value(..)`，TSX 的 `defaultValue`），需要时从变化或提交事件读取。只在提交时读取的字段（例如密码）适合这样用。
 
 > [!NOTE]
@@ -380,6 +407,7 @@ pub fn sign_in() -> impl IntoElement {
 | `blur()` | `blur()` | 让它失去焦点。 |
 | `set_selection(start, end)` | `setSelection(start, end?)` | 选中 `start..end`（UTF-16 码元）；两者相等时为光标（TSX：不传 `end`）。 |
 | `insert_text(text)` | `insertText(text)` | 以用户编辑的方式用 `text` 替换选区：是输入框撤销历史中的一步，由 `onChange` 报告；目前只在 iOS、macOS、Linux、Windows、Web 和无头测试中生效（[粘贴](#粘贴图片和文件)）。 |
+| `commit_composition()` | `commitComposition()` | 像用户确认上屏那样结束输入法的组字，并让组字期间设置的值立即生效（[输入法](#输入法)）。 |
 
 在 macOS、Web 和 Android 上，可按压视图的 ref 的 `focus()` 和 `blur()` 也会像 Tab 一样移动键盘焦点（[键盘焦点](../elements/index.md#键盘焦点)）；在 Android 上，该视图在这次焦点期间可在触摸模式下获得焦点，默认按钮失去焦点后又恢复为触摸中性。
 

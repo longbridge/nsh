@@ -1842,6 +1842,33 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
     );
 }
 
+/// `Command::CommitComposition`: GTK resets the input method, as it does
+/// when the focus leaves or the text changes under it, and the input method
+/// ends its preedit there (`preedit_changed`), committing it or dropping it
+/// as on a blur. A value JS wrote during the composition replaces what was
+/// composed now rather than at that end: a commit coming then would be a
+/// newer edit, and the value would be dropped as stale.
+pub(crate) fn commit_composition(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    if input.composition.borrow().is_none() {
+        return;
+    }
+    let held = input.held.borrow_mut().take();
+    // Not borrowed while GTK resets: the input method's signals come back here.
+    let editor = input.editor.borrow().clone();
+    match &editor {
+        Editor::Line(t) => t.reset_im_context(),
+        Editor::Area { view, .. } => view.reset_im_context(),
+    }
+    if let Some((text, count)) = held
+        && count >= input.count.get()
+    {
+        input.replace_text(&text);
+    }
+}
+
 /// `Command::InsertText`: `text` in place of the selection, as the user's
 /// edit, through the editors' own keybinding signals, so GTK records it in
 /// the undo history (`gtk_editable_insert_text` from outside an edit would

@@ -163,6 +163,33 @@ input()
     })
 ```
 
+A composition ends when the user commits it or leaves the input, not when they press a button: a chat composer that empties itself on Send would keep what is still being composed (an English word typed with a Chinese keyboard, say) and send it again with the next message. The input ref's `commitComposition()` (Rust `commit_composition()`) ends it as the user's commit would and applies the value set meanwhile at once. On iOS, Android, macOS and the web what was composed is part of the value the app read; on Windows and Linux a value the app set during the composition replaces it, and without one the input method commits it or drops it as when the input loses the focus.
+
+```tsx tabs
+const draft = signal("");
+let composer: InputRef | undefined;
+const send = () => {
+  post(draft());
+  draft.set("");
+  composer?.commitComposition();
+};
+<Input ref={composer} value={draft()} onChange={({ value }) => draft.set(value)} />
+```
+
+```rust tabs
+let draft = signal(String::new());
+let composer = element_ref();
+let send = move || {
+    post(&draft.get());
+    draft.set(String::new());
+    composer.commit_composition();
+};
+input()
+    .element_ref(&composer)
+    .value(move || draft.get())
+    .on_change(move |text: &str| draft.set(text.to_owned()))
+```
+
 An input is **uncontrolled** without a value: it keeps its own text, starting at its default value (`.default_value(..)`, TSX `defaultValue`), and you read it from the change or submit event when you need it. Use this for fields you only read on submit, such as a password.
 
 > [!NOTE]
@@ -382,6 +409,7 @@ An input's ref has:
 | `blur()` | `blur()` | Unfocuses it. |
 | `set_selection(start, end)` | `setSelection(start, end?)` | Selects `start..end` (UTF-16 units); a caret when they are equal (TSX: without `end`). |
 | `insert_text(text)` | `insertText(text)` | Inserts `text` in place of the selection as the user's edit: one step of the input's undo history, reported by `onChange`; iOS, macOS, Linux, the web and headless tests ([pasting](#pasting-images-and-files)). |
+| `commit_composition()` | `commitComposition()` | Ends an input method's composition as the user's commit would and applies a value set during it now ([input methods](#input-methods)). |
 
 On macOS, the web and Android, `focus()` and `blur()` on the ref of a view that takes presses move the keyboard focus as Tab does ([keyboard focus](../elements/index.md#keyboard-focus)); on Android the view is focusable in touch mode for that focus session, and a default button is touch-neutral again once it blurs.
 
