@@ -6985,6 +6985,35 @@ test("a playing video stops when its source goes away", () => {
   assert.equal(el._progressTimer, 0);
 });
 
+test("a video keeps its other props when the browser refuses its rate", (t) => {
+  const { player } = fakePlayer();
+  const src = "https://example.test/app/movie.mp4";
+  let rate = 1;
+  const video = {
+    get playbackRate() { return rate; },
+    set playbackRate(value) {
+      if (value !== 0 && (value < 0.0625 || value > 16)) throw new DOMException("Unsupported rate", "NotSupportedError");
+      rate = value;
+    },
+  };
+  const el = { _id: 7, _video: video, _src: src, _paused: true, _poster: "" };
+  player.views = new Map([[7, el]]);
+  const props = (rate) => ["video", 7, src, null, true, false, 1, rate, true, "contain", true, 250];
+  const warnings = [];
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; });
+  console.warn = (...args) => warnings.push(args.join(" "));
+  assert.doesNotThrow(() => player.op_video(props(32)));
+  assert.equal(video.loop, true);
+  assert.equal(video.controls, true);
+  assert.equal(video.className, "nsh-fill nsh-fit-contain");
+  assert.equal(video.playbackRate, 1);
+  player.op_video(props(2));
+  assert.equal(video.playbackRate, 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /32/);
+});
+
 test("a live video loads and reports progress with a zero duration", () => {
   const { player, sent } = fakePlayer();
   const video = Object.assign(new EventTarget(), {
