@@ -107,7 +107,8 @@ pub struct StubNetwork {
 
 /// The answers a [`StubNetwork`] still owes, by what they wait for: a
 /// manual clock settles a step at once when every one waits for the clock
-/// to move, and wakes when a route's function answers.
+/// to move, wakes when a route's function answers, and holds a move until
+/// a route's function has answered.
 #[derive(Debug, Default)]
 pub(crate) struct Awaited {
     /// Responses waiting for their `delay` to pass on the clock.
@@ -119,6 +120,11 @@ pub(crate) struct Awaited {
 }
 
 impl Awaited {
+    /// Whether some route's function has not answered yet.
+    pub(crate) fn elsewhere(&self) -> bool {
+        self.elsewhere.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
     /// Whether some answers wait for the clock and none for anything else.
     pub(crate) fn only_on_clock(&self) -> bool {
         use std::sync::atomic::Ordering;

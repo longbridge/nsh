@@ -458,7 +458,11 @@ device's services; `RecordingNetwork` keeps the requests a network gets. On a ma
 `architecture.md` "Time") the driver moves the app's time: the engine's frame requests set a flag instead of waking a
 sleeping thread, and while it is set or a native animation that ends by itself runs, every wait (`pump`) takes a frame at once
 (`Headless::frame`: `advance_clock` by a frame's time, the frame, the animator's tick on the clock's time); `wait`,
-a long press's hold and scroll frames move the clock by their time; `run_for` / `fast_forward` / `set_system_time` are
+a long press's hold and scroll frames move the clock by their time, and before each frame of such a move
+(`Headless::elapse`) the driver waits for a stub route function's answer still owed (`Awaited::elsewhere`) and runs it
+at the clock's present time, so its `delay` and what it sets off count from the frame it was asked in, whatever the
+function's real time (`Headless::await_route_answers`; a function that holds its answer past the 2 s settle limit is
+waited for once per move); `run_for` / `fast_forward` / `set_system_time` are
 the test's (`app.clock`); after `pause_clock` (`app.clock.pause()`, `Headless.clock_paused`) only those and gestures
 move it: `wants_frames` is false, so neither settling nor `pump` runs a frame, `wait` passes real time, and
 `wait_until` / `next_frame` / `quiet` wait in real time; `fast_forward` then delivers a wanted frame once, at its time; a loop that never ends takes no frames of its own (it would move the clock for as long as
