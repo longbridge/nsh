@@ -1373,8 +1373,10 @@ mod tests {
             let surface = gtk_test::surface();
             let window = gtk_test::show(&surface);
             let focusable_props = |id| {
-                let mut props = ViewProps::default();
-                props.focusable = Some(true);
+                let props = ViewProps {
+                    focusable: Some(true),
+                    ..Default::default()
+                };
                 MountItem::ViewProps {
                     id,
                     props: Box::new(props),
@@ -1443,10 +1445,14 @@ mod tests {
         gtk_test::run(|| {
             let surface = gtk_test::surface();
             let window = gtk_test::show(&surface);
-            let mut a_props = ViewProps::default();
-            a_props.focusable = Some(true);
-            let mut b_props = ViewProps::default();
-            b_props.selectable_view = true;
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
+            let b_props = ViewProps {
+                selectable_view: true,
+                ..Default::default()
+            };
 
             surface.apply(&MountBatch {
                 items: vec![
@@ -1593,8 +1599,10 @@ mod tests {
                 ],
             });
             assert!(a.is_focus());
-            let mut props = ViewProps::default();
-            props.focusable = Some(true);
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
             surface.apply(&MountBatch {
                 items: vec![
                     MountItem::Create {
@@ -1632,8 +1640,10 @@ mod tests {
         gtk_test::run(|| {
             let surface = gtk_test::surface();
             let window = gtk_test::show(&surface);
-            let mut a_props = ViewProps::default();
-            a_props.focusable = Some(true);
+            let a_props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
             surface.apply(&MountBatch {
                 items: vec![
                     MountItem::Create {
@@ -1738,8 +1748,10 @@ mod tests {
         gtk_test::run(|| {
             let surface = gtk_test::surface();
             let window = gtk_test::show(&surface);
-            let mut focusable = ViewProps::default();
-            focusable.focusable = Some(true);
+            let focusable = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
             surface.apply(&MountBatch {
                 items: vec![
                     MountItem::Create {
@@ -1904,8 +1916,10 @@ mod tests {
                 GtkWindowExt::focus(&window)
             );
 
-            let mut props = ViewProps::default();
-            props.focusable = Some(true);
+            let props = ViewProps {
+                focusable: Some(true),
+                ..Default::default()
+            };
             let pending_button = |id, command| MountBatch {
                 items: vec![
                     MountItem::Create {
