@@ -884,17 +884,19 @@ pub fn go_to_next_cell(dir: i32) -> BoxCommand {
         let Some(next) = find_next_cell(&cell, dir) else {
             return false;
         };
-        with_tr(state, dispatch, |tr| {
-            let Ok(next) = tr.doc().resolve(next) else {
-                return false;
-            };
-            let Some(after) = move_cell_forward(&next) else {
-                return false;
-            };
+        let Ok(next) = state.doc().resolve(next) else {
+            return false;
+        };
+        let Some(after) = move_cell_forward(&next) else {
+            return false;
+        };
+        if let Some(dispatch) = dispatch {
+            let mut tr = state.tr();
             tr.set_selection(TextSelection::between(&next, &after, None));
             tr.scroll_into_view();
-            true
-        })
+            dispatch(tr);
+        }
+        true
     })
 }
 
@@ -916,6 +918,9 @@ pub fn go_to_next_cell_or_add_row() -> BoxCommand {
         let (Some(rect), Some(cell)) = (selected_rect(state), selection_cell(state)) else {
             return false;
         };
+        if dispatch.is_none() {
+            return true;
+        }
         with_tr(state, dispatch, |tr| {
             add_row(tr, &rect, rect.rect.bottom);
             let cell = tr.mapping.map(cell.pos, 1);

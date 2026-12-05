@@ -535,6 +535,21 @@ impl PluginSpec for Suggestion {
         false
     }
 
+    fn can_handle_key_down(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        let Some(current) = self.key.get_state::<SuggestionState>(state) else {
+            return false;
+        };
+        if !current.active {
+            return false;
+        }
+        if self.options.on_key_down.is_some() {
+            return true;
+        }
+        current.open
+            && !(event.mod_key || event.ctrl || event.alt || event.meta)
+            && self.options.capture_keys.iter().any(|k| k == &event.key)
+    }
+
     fn decorations(&self, state: &EditorState) -> Option<DecorationSet> {
         let current = self.key.get_state::<SuggestionState>(state)?;
         if !current.active {

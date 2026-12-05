@@ -537,6 +537,10 @@ impl Rv {
                 .push(request);
             requested.wake();
         }));
+        let key_waker: Arc<dyn Fn() + Send + Sync> = {
+            let wake = wake.clone();
+            Arc::new(move || wake.wake())
+        };
         let notified = self.notified;
         spawn(async move {
             loop {
@@ -588,7 +592,10 @@ impl Rv {
             if !rv.focused.get() {
                 return;
             }
-            for spec in keys::key_table().into_iter().filter(|spec| !spec.copy) {
+            for spec in keys::key_table()
+                .into_iter()
+                .filter(|spec| !spec.copy && !spec.focus_tab)
+            {
                 let rv = rv.clone();
                 let event = spec.event.clone();
                 on_key_with(
@@ -596,6 +603,83 @@ impl Rv {
                     KeyOptions {
                         when: When::Always,
                         repeat: spec.repeat,
+                        for_focus: true,
+                        ..Default::default()
+                    },
+                    move |_| rv.key(&event),
+                );
+            }
+        });
+        // Plain Tab and Shift-Tab: bind only while editable and a plugin
+        // handles the key in the current state (list indent, table cell
+        // navigation, code-block indent, or an active suggestion). Otherwise
+        // leave them unbound so platform focus navigation handles them, as
+        // in ProseMirror. Memoized so typing does not rebind keys while the
+        // pair of booleans stays unchanged.
+        let tab_keys: Vec<keys::KeySpec> = keys::key_table()
+            .into_iter()
+            .filter(|spec| spec.focus_tab)
+            .collect();
+        let bind_tab = {
+            let rv = self.clone();
+            let tab_keys = tab_keys.clone();
+            computed(move || {
+                if !rv.focused.get() || !rv.props.editable.get() {
+                    return (false, false);
+                }
+                rv.doc_rev.get();
+                rv.sel_rev.get();
+                rv.track_notified();
+                if !rv.session.is_editable() {
+                    return (false, false);
+                }
+                let state = rv.session.state();
+                if state
+                    .plugins()
+                    .iter()
+                    .any(|p| p.editable(&state) == Some(false))
+                {
+                    return (false, false);
+                }
+                for plugin in state.plugins() {
+                    if let Some(hooks) = plugin
+                        .__js_hooks()
+                        .and_then(|any| any.downcast::<crate::rich_editor::js::HookRef>().ok())
+                    {
+                        hooks.subscribe_keys(Arc::downgrade(&key_waker));
+                    }
+                }
+                let mut bind = (false, false);
+                for spec in &tab_keys {
+                    if rv.handles_tab(&state, &spec.event) {
+                        if spec.event.shift {
+                            bind.1 = true;
+                        } else {
+                            bind.0 = true;
+                        }
+                    }
+                }
+                bind
+            })
+        };
+        let rv = self.clone();
+        effect(move || {
+            let (plain_tab, shift_tab) = bind_tab.get();
+            for spec in &tab_keys {
+                let active = if spec.event.shift {
+                    shift_tab
+                } else {
+                    plain_tab
+                };
+                if !active {
+                    continue;
+                }
+                let rv = rv.clone();
+                let event = spec.event.clone();
+                on_key_with(
+                    &spec.keystroke,
+                    KeyOptions {
+                        when: When::Always,
                         for_focus: true,
                         ..Default::default()
                     },
@@ -1034,6 +1118,22 @@ impl Rv {
         if let Err(e) = self.session.dispatch(tr) {
             log::warn!("RichEditor: a transaction was refused: {e}");
         }
+    }
+
+    /// Subscribes the caller to session state notifications without exposing
+    /// the raw signal.
+    pub(super) fn track_notified(&self) {
+        self.notified.get();
+    }
+
+    /// Whether `Tab` or `Shift-Tab` is handled by a plugin (or base keymap)
+    /// in `state` without dispatching a transaction.
+    fn handles_tab(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        state
+            .plugins()
+            .iter()
+            .any(|p| p.can_handle_key_down(state, event))
+            || self.base_keymap.can_handle(state, event)
     }
 
     /// Whether the document can be edited: the prop and every plugin.

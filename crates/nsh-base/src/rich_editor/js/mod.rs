@@ -31,7 +31,7 @@ use nsh_core::{
 pub(crate) use self::{
     commands::{RichCommand, RichCommandName, RichFormat},
     json::SliceJson,
-    plugins::{RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
+    plugins::{HookRef, RichClipboardContent, RichEditorPlugin, RichPluginSpec, paste_hooks},
 };
 use self::{
     commands::{doc_of, fragment_of, resolve_with},
@@ -39,9 +39,9 @@ use self::{
         AttrsJson, Content, NodeJson, SchemaSpecJson, SelectionJson, StateJson, TransactionJson,
     },
     plugins::{
-        CallGuard, HookRef, KeyBindings, PluginEntry, RichDecoration, RichInputRule,
-        RichInputRuleKind, RichPluginKind, decorations_json, in_js_call, resolve_plugins,
-        transaction_from_json, transaction_json,
+        CallGuard, KeyBindings, PluginEntry, RichDecoration, RichInputRule, RichInputRuleKind,
+        RichPluginKind, decorations_json, in_js_call, resolve_plugins, transaction_from_json,
+        transaction_json,
     },
 };
 use super::{

@@ -199,6 +199,14 @@ pub trait PluginSpec: Send + Sync {
         false
     }
 
+    /// Whether [`Self::handle_key_down`] would handle `event` in `state`,
+    /// without dispatching a transaction. Used by the view to leave unhandled
+    /// `Tab` / `Shift-Tab` presses to platform focus navigation.
+    fn can_handle_key_down(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        let _ = (state, event);
+        false
+    }
+
     /// Handles `text` typed over `from..to`; `true` when it did (the view
     /// then inserts nothing).
     fn handle_text_input(

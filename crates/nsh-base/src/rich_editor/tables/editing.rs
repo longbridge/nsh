@@ -392,6 +392,10 @@ impl PluginSpec for TableEditing {
         self.keymap.handle(state, event, dispatch)
     }
 
+    fn can_handle_key_down(&self, state: &EditorState, event: &KeyEvent) -> bool {
+        self.keymap.can_handle(state, event)
+    }
+
     fn create_selection_between(
         &self,
         state: &EditorState,
