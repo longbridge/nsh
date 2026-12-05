@@ -6564,6 +6564,37 @@ test("a native component the page did not register leaves its view empty, said o
   assert.match(logs[0][1], /lb\.unknown/);
 });
 
+test("a gesture resumes the audio context again after the browser interrupted it", async (t) => {
+  const savedWindow = globalThis.window;
+  t.after(() => { globalThis.window = savedWindow; });
+  globalThis.window = new EventTarget();
+  let resumes = 0;
+  globalThis.window.AudioContext = class extends EventTarget {
+    to(state) {
+      this.state = state;
+      this.dispatchEvent(new Event("statechange"));
+    }
+    async resume() {
+      resumes++;
+      this.to("running");
+    }
+  };
+  const { player } = fakePlayer();
+  const ctx = player.audioContext();
+  const click = async () => {
+    globalThis.window.dispatchEvent(new Event("click"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    return resumes;
+  };
+  assert.equal(await click(), 1);
+  assert.equal(await click(), 1, "a running context is left alone");
+  ctx.to("interrupted");
+  assert.equal(await click(), 2);
+  ctx.to("interrupted");
+  player.audioDispose();
+  assert.equal(await click(), 2, "a disposed player hears no gestures");
+});
+
 test("registering replaces a component of that name and refuses NSH's own names", () => {
   const made = [];
   const { player } = fakePlayer();
