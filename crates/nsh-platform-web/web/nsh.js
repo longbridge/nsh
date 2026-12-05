@@ -5936,6 +5936,32 @@ class Player {
     }
   }
 
+  /** Safari's touchpad pinches (gesture events) on a view with `pinch`
+   * values: `nsh_transform_gesture` from the start to the end. iOS Safari
+   * sends these for two-finger touches too, which the touch path already
+   * pinches (`startTwoFinger`). */
+  gesturePinch(e, phase) {
+    let p = this.gesturePinchState;
+    if (phase === 0) {
+      this.gesturePinchState = p = null;
+      if (this.gesture) return;
+      for (const q of this.pointers.values()) if (q.pointerType === "touch") return;
+      const view = this.viewOf(e.target);
+      const el = view && this.ancestors(view).find((v) => v._gestures?.pinch);
+      if (!el) return;
+      p = this.gesturePinchState = { el, scale: e.scale ?? 1 };
+    }
+    if (!p) return;
+    if (!p.el.isConnected) {
+      this.gesturePinchState = null;
+      return;
+    }
+    e.preventDefault();
+    p.scale = e.scale ?? p.scale;
+    this.call((w) => w.nsh_transform_gesture(p.el._id, 0, phase, p.scale));
+    if (phase === 2) this.gesturePinchState = null;
+  }
+
   // Pull to refresh (vertical scroll views with `onRefresh`, and
   // `refreshing`): dragged past the top, the content moves down over a
   // spinner; released far enough, it refreshes and keeps room for the
@@ -9963,9 +9989,12 @@ class Player {
     });
     root.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
     // Safari's touchpad pinches (it sends no ctrl+wheel).
-    root.addEventListener("gesturestart", (e) => this.pinchEvent(e, 0) || this.gestureZoom(e, 0));
-    root.addEventListener("gesturechange", (e) => this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)));
-    root.addEventListener("gestureend", (e) => this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)));
+    root.addEventListener("gesturestart", (e) =>
+      this.pinchEvent(e, 0) || this.gestureZoom(e, 0) || this.gesturePinch(e, 0));
+    root.addEventListener("gesturechange", (e) =>
+      this.pinchEvent(e, 1) || (this.gesture && this.gestureZoom(e, 1)) || this.gesturePinch(e, 1));
+    root.addEventListener("gestureend", (e) =>
+      this.pinchEvent(e, 2) || (this.gesture && this.gestureZoom(e, 2)) || this.gesturePinch(e, 2));
     root.addEventListener("pointermove", (e) => {
       this.mouseMoved(e);
       if (e.pointerType !== "mouse") return;

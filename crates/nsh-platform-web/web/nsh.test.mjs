@@ -6742,3 +6742,66 @@ test("a Tab that Android sends as 229 still stays in the overlay", () => {
     delete globalThis.document;
   }
 });
+
+test("a Mac touchpad pinch in Safari pinches a view's pinch values, not the page", () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const noop = () => {};
+  globalThis.window = { addEventListener: noop };
+  globalThis.document = { addEventListener: noop, createElement: (tag) => fakeElement(tag) };
+  try {
+    const { player } = fakePlayer();
+    const root = fakeElement("div");
+    player.root = root;
+    player.installFileDrop = noop;
+    player.installInput();
+
+    const view = {
+      _id: 7,
+      _gestures: { pinch: true },
+      isConnected: true,
+      getBoundingClientRect: () => ({ left: 0, top: 0 }),
+    };
+    player.viewOf = () => view;
+    player.ancestors = () => [view];
+    // No zoomable scroll view takes the gesture first.
+    player.zooms = () => false;
+    player.pointers = new Map();
+    const calls = [];
+    player.call = (f) => f({ nsh_transform_gesture: (...args) => calls.push(args) });
+    const pinch = (type, scale) => {
+      let prevented = false;
+      fire(root, type, {
+        target: view,
+        scale,
+        clientX: 30,
+        clientY: 40,
+        preventDefault: () => (prevented = true),
+      });
+      return prevented;
+    };
+
+    assert.equal(pinch("gesturestart", 1), true);
+    assert.equal(pinch("gesturechange", 1.5), true);
+    assert.equal(pinch("gestureend", 1.5), true);
+    assert.deepEqual(calls, [
+      [7, 0, 0, 1],
+      [7, 0, 1, 1.5],
+      [7, 0, 2, 1.5],
+    ]);
+
+    // iOS Safari sends gesture events for two-finger touches too; the touch
+    // path pinches those, so these must not pinch the view a second time.
+    calls.length = 0;
+    player.pointers = new Map([[1, { pointerType: "touch" }]]);
+    assert.equal(pinch("gesturestart", 1), false);
+    assert.equal(pinch("gesturechange", 1.5), false);
+    assert.equal(pinch("gestureend", 1.5), false);
+    assert.deepEqual(calls, []);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
