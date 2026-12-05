@@ -4346,6 +4346,7 @@ tap id:case-base-set-theme
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 prop id:page headerStyle backgroundColor=#138a5aff
 # `token()` reads it at once and classes follow. nsh.json's theme is not
 # under it (`radius-card` is gone), the default is (`primary`).
@@ -4386,11 +4387,20 @@ tap id:bad-suffix
 expect theme result bad-suffix refused TypeError
 expect theme up #2563ebff
 style id:themed backgroundColor #2563ebff
+tap id:bad-calc
+expect theme result bad-calc refused TypeError
+expect theme up #2563ebff
+style id:themed backgroundColor #2563ebff
+tap id:set-derived
+expect theme result derived 12
+expect theme radius-card 12
+style id:themed borderRadius 12
 tap id:built
 expect theme result built
 expect theme up #138a5aff
 expect theme radius-card 14
 style id:themed backgroundColor #138a5aff
+style id:themed borderRadius 10
 covers [nsh] setTheme
 
 # base-resizable
