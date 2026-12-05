@@ -6566,33 +6566,49 @@ test("a native component the page did not register leaves its view empty, said o
 
 test("a gesture resumes the audio context again after the browser interrupted it", async (t) => {
   const savedWindow = globalThis.window;
-  t.after(() => { globalThis.window = savedWindow; });
+  t.after(() => {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+  });
   globalThis.window = new EventTarget();
   let resumes = 0;
   globalThis.window.AudioContext = class extends EventTarget {
-    to(state) {
-      this.state = state;
-      this.dispatchEvent(new Event("statechange"));
-    }
-    async resume() {
+    state = "suspended";
+    resume() {
       resumes++;
-      this.to("running");
+      this.state = "running";
+      this.dispatchEvent(new Event("statechange"));
+      return Promise.resolve();
     }
   };
   const { player } = fakePlayer();
   const ctx = player.audioContext();
-  const click = async () => {
-    globalThis.window.dispatchEvent(new Event("click"));
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    return resumes;
-  };
-  assert.equal(await click(), 1);
-  assert.equal(await click(), 1, "a running context is left alone");
-  ctx.to("interrupted");
-  assert.equal(await click(), 2);
-  ctx.to("interrupted");
+  const click = () => globalThis.window.dispatchEvent(new Event("click"));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 1);
+
+  // A gesture while the context runs does not resume it again.
+  click();
+  await settle();
+  assert.equal(resumes, 1);
+
+  // Safari interrupts a running context for a call, Siri or a locked screen.
+  ctx.state = "interrupted";
+  ctx.dispatchEvent(new Event("statechange"));
+  click();
+  await settle();
+  assert.equal(ctx.state, "running");
+  assert.equal(resumes, 2);
+
+  // Disposing leaves no gesture listener of the context on the window.
   player.audioDispose();
-  assert.equal(await click(), 2, "a disposed player hears no gestures");
+  click();
+  await settle();
+  assert.equal(resumes, 2);
 });
 
 test("registering replaces a component of that name and refuses NSH's own names", () => {
