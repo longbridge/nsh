@@ -2505,6 +2505,60 @@ test("data that does not load reaches the engine as none", async () => {
   assert.deepEqual(handed, [["syntaxes", [], 0]]);
 });
 
+test("fs exists is false for a missing path or one through a file, and true for a file", async () => {
+  const { player } = fakePlayer();
+  const failure = (name) => Object.assign(new Error(name), { name });
+  const directory = (entries = new Map()) => ({
+    kind: "directory",
+    async getDirectoryHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "file") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = directory();
+      entries.set(name, created);
+      return created;
+    },
+    async getFileHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "directory") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = { kind: "file" };
+      entries.set(name, created);
+      return created;
+    },
+  });
+  const root = directory(new Map([["cache", { kind: "file" }]]));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("app"));
+  const namespace = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+  const apps = directory(new Map([[namespace, root]]));
+  const origin = directory(new Map([["nsh-files", apps]]));
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { storage: { getDirectory: async () => origin } },
+  });
+  let answer;
+  player.wasm.nsh_filesystem_reply = (_id, p, l) => {
+    answer(JSON.parse(player.str(p, l)));
+    return -1;
+  };
+  player.call = (f) => f(player.wasm);
+  const exists = async (id, path) => {
+    const reply = new Promise((resolve) => { answer = resolve; });
+    player.filesystemStart(id, { op: "exists", path, namespace: "app" }, new Uint8Array());
+    return reply;
+  };
+  try {
+    assert.deepEqual(await exists(1, "cache/index.json"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(2, "missing/x"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(3, "cache"), { kind: "exists", value: true });
+  } finally {
+    Object.defineProperty(globalThis, "navigator", saved);
+  }
+});
+
 test("a paused WebSocket holds its events, in order, until the engine resumes it", async () => {
   const { player } = fakePlayer();
   const sockets = [];
