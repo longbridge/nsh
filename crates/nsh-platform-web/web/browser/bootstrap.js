@@ -2606,12 +2606,13 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
 		}
 		get(id) {
-			const slot = this.slot(id >>> 0);
+			const slot = this.slot(id);
 			const value = slot.weak ? slot.weak.deref() : slot.value;
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
@@ -2704,6 +2705,7 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
@@ -2775,7 +2777,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2827,6 +2829,9 @@
 				return at;
 			};
 			return { value: (op, a, b, c, number) => {
+				a >>>= 0;
+				b >>>= 0;
+				c >>>= 0;
 				try {
 					switch (op) {
 						case 0: {
