@@ -6421,6 +6421,67 @@ test("a text drawn as a heading after its links keeps their hover", () => {
   }
 });
 
+test("a tinted image clears its mask and follows its resize mode", async (t) => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { adoptedStyleSheets: [], head: { append() {} } };
+  const classList = (el, initial = "") => {
+    const names = new Set(initial.split(/\s+/).filter(Boolean));
+    Object.assign(el.classList, {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle(name, force) {
+        if (force ?? !names.has(name)) names.add(name);
+        else names.delete(name);
+      },
+    });
+  };
+  const imageView = (src, tintClass = null) => {
+    const el = fakeElement("div");
+    const img = fakeElement("img");
+    classList(el, tintClass ?? "");
+    classList(img);
+    Object.assign(el, {
+      _kind: "image", _img: img, _tint: "rgb(255, 0, 0)", _src: src, _tintClass: tintClass, _events: new Set(),
+    });
+    return el;
+  };
+  try {
+    await t.test("removing the source removes the mask", () => {
+      const { player } = fakePlayer();
+      const el = imageView("https://example.test/icon.svg", "nsh-old-tint");
+      player.views = new Map([[8, el]]);
+      player.op_img([, 8, null, "contain", null, 0, 0, "", null]);
+      assert.equal(el.classList.contains("nsh-old-tint"), false);
+      assert.equal(el._tintClass, null);
+    });
+    await t.test("the same source follows a new resize mode", () => {
+      const { player } = fakePlayer();
+      const el = imageView(null);
+      player.views = new Map([[8, el]]);
+      player.setImageSource = () => {};
+      const uri = "https://example.test/icon.svg";
+      player.op_img([, 8, uri, "contain", null, 0, 0, "", null]);
+      const contain = el._tintClass;
+      assert.ok(contain);
+      player.op_img([, 8, uri, "cover", null, 0, 0, "", null]);
+      assert.notEqual(el._tintClass, contain);
+    });
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
 test("a click with a modifier key on a link is the browser's: the link takes no press", () => {
   inPage(() => {
     globalThis.document.elementFromPoint = () => null;
