@@ -137,6 +137,9 @@ mod dirty {
     pub(super) const SHADER: u32 = 1 << 19;
     /// Emit [`crate::MountItem::NavShader`].
     pub(super) const NAV_SHADER: u32 = 1 << 20;
+    /// Measure an input whose view is not made yet
+    /// ([`super::Core::measure_input`]).
+    pub(super) const INPUT_MEASURE: u32 = 1 << 21;
 }
 
 /// A layout root other than the surface's: screens, modals and header
@@ -734,9 +737,12 @@ struct Node {
     positional: Positional,
     /// Styled with the margin its parent's `space-*` gives it.
     spaced: bool,
-    /// The text color it inherits (`None`: React Native's black), CSS's
-    /// `currentColor` unless it sets its own.
-    inherited_color: Option<Color>,
+    /// What the views above it passed on to it, as it took it last
+    /// ([`Core::inherit`]): its texts, inputs and drawings read it, and its
+    /// classes its color (`currentColor`). Taken out of the tree, it keeps
+    /// what it took where it was. A raw text takes nothing: its block
+    /// builds it.
+    inherits: Rc<Inherited>,
     /// CSS's `perspective` its style gives its children.
     child_perspective: Option<Points>,
     /// The `ch` its classes were resolved with (`max-w-prose`).
@@ -1068,7 +1074,8 @@ impl Node {
         props
     }
 
-    fn new(id: NodeId, kind: Kind) -> Self {
+    /// A node taking `inherited`, the root's ([`Core::base_inherited`]).
+    fn new(id: NodeId, kind: Kind, inherited: &Rc<Inherited>) -> Self {
         Self {
             id,
             kind,
@@ -1102,7 +1109,7 @@ impl Node {
             parts: None,
             positional: Positional::NONE,
             spaced: false,
-            inherited_color: None,
+            inherits: inherited.clone(),
             child_perspective: None,
             ch: 0.0,
             reads_ch: false,
@@ -1243,22 +1250,62 @@ struct SameLines {
 /// of a window's resize need no typesetting ([`measure_text`]).
 const SAME_LINES_AHEAD: f32 = 8.0;
 
-/// What a text block or an input takes from the views above it
-/// ([`Core::inherited_text`]). Texts and inputs read what they inherit
-/// here, and [`Core::insert`] compares it when a node moves in the tree,
-/// so a property they inherit is listed once: one read past it would not
-/// follow a moved node.
-#[derive(PartialEq)]
-struct InheritedText {
-    /// The text style ([`Core::inherited_text_style`]).
+/// What the views above a node pass on to it, as CSS inherits: the text
+/// color and style, the wrapping and selection classes, the alignment and
+/// indent, and the paint properties. A node keeps what it took
+/// ([`Node::inherits`]): a change of what a view passes on goes down as far
+/// as it changes what the nodes below take, and a node put under another
+/// parent compares what it took with what that one passes on
+/// ([`Core::inherit`]).
+#[derive(Clone, Default, PartialEq)]
+struct Inherited {
+    /// The text color (`None`: React Native's black), CSS's `currentColor`
+    /// unless a node sets its own.
+    color: Option<Color>,
+    /// The text style.
     style: ResolvedTextStyle,
-    /// Wrapping, selection and the selection's highlight, and
-    /// `text-pretty` ([`Core::inherited_text_wrap`]).
-    wrap: (Option<bool>, Option<bool>, Option<Color>, bool),
-    /// The nearest alignment above ([`Core::inherited_text_align`]).
+    /// The wrapping (`whitespace-*`), the selection (`select-*`) and its
+    /// highlight, and `text-pretty`, which goes with the wrapping
+    /// ([`Core::inherited_text_props`]).
+    wrap: Wrap,
+    /// The nearest alignment ([`Core::inherited_text_align`]).
     align: Option<(TextAlign, bool)>,
     /// The indent in effect ([`Core::inherited_text_indent`]).
     indent: Option<Points>,
+    /// The paint properties ([`Core::resolved_paint`]).
+    paint: PaintStyle,
+}
+
+/// Whether lines wrap, whether text is selectable, the selection's
+/// highlight, and whether lines wrap `text-pretty`, where a view sets them.
+type Wrap = (Option<bool>, Option<bool>, Option<Color>, Option<bool>);
+
+/// `node`'s wrapping and selection ([`Wrap`]) over `inherited`: its classes
+/// (and, but in a text or an input, its own selection color, over its
+/// classes') where they say.
+fn wrap_over(node: &Node, inherited: Wrap) -> Wrap {
+    let (mut no_wrap, mut selectable, mut highlight, mut pretty) = (None, None, None, None);
+    if !matches!(node.kind, Kind::Text | Kind::Input) {
+        highlight = node.paragraph.selection_color;
+    }
+    if let Some(c) = node.class_props.as_deref() {
+        if c.no_wrap.is_some() {
+            pretty = Some(c.pretty);
+        }
+        no_wrap = c.no_wrap;
+        selectable = c.selectable;
+        highlight = highlight.or(c.selection_color);
+    }
+    (
+        no_wrap.or(inherited.0),
+        selectable.or(inherited.1),
+        highlight.or(inherited.2),
+        if no_wrap.is_some() {
+            pretty
+        } else {
+            inherited.3
+        },
+    )
 }
 
 /// The final text can have fitted font sizes, so retain it with its layout.
@@ -1805,6 +1852,17 @@ pub struct Core<M: TextEngine> {
     /// `font-sans` (`None`: the system's), as a page's is Tailwind's
     /// `--font-sans`.
     default_font: Option<crate::style::FontFamily>,
+    /// What the root takes: the default text style.
+    base_inherited: Rc<Inherited>,
+    /// The last view setting something of what its children inherit that a
+    /// node was put under, what it took then, and what it passes on: the
+    /// nodes put under it next share it (a list's rows, added or moved one
+    /// by one), as a browser shares the style of siblings styled alike, so
+    /// they compare by pointer ([`Core::take_from`]).
+    shared_passes: Option<(Key, Rc<Inherited>, Rc<Inherited>)>,
+    /// The nodes [`Core::inherit`] has yet to pass a change on to, kept
+    /// between calls for its capacity.
+    inheriting: Vec<(Key, Rc<Inherited>)>,
     queue: Vec<Key>,
     /// Parents whose children moved, each once: their children's positions
     /// are looked at before the next flush (`classes.rs` `flush_positions`),
@@ -1918,7 +1976,8 @@ impl<M: TextEngine> Core<M> {
         let mut layout = LayoutTree::with_capacity(256);
         let root_layout = layout.new_leaf(root_style(viewport));
         let mut nodes = Slab::with_capacity(256);
-        let mut root = Node::new(ROOT_ID, Kind::View);
+        let base_inherited = Rc::new(Inherited::default());
+        let mut root = Node::new(ROOT_ID, Kind::View, &base_inherited);
         root.layout = Some(root_layout);
         // The platform owns the root view.
         root.created = true;
@@ -2087,6 +2146,9 @@ impl<M: TextEngine> Core<M> {
             color_changed: Vec::new(),
             font_scale: 1.0,
             default_font: None,
+            base_inherited,
+            shared_passes: None,
+            inheriting: Vec::new(),
             queue: Vec::new(),
             position_parents: Vec::new(),
             needs_layout: true,
@@ -2253,6 +2315,11 @@ impl<M: TextEngine> Core<M> {
             return;
         }
         self.default_font = family;
+        self.base_inherited = Rc::new(Inherited {
+            style: self.base_text_style(),
+            ..Inherited::default()
+        });
+        self.inherit(self.root, self.base_inherited.clone());
         self.ch_changed(self.root);
         self.relayout_text();
     }
@@ -4509,7 +4576,7 @@ impl<M: TextEngine> Core<M> {
         if self.slots.contains(idx) || self.runs.contains_key(&id) {
             return Err(ApplyError::DuplicateNode(id));
         }
-        let key = self.nodes.insert(Node::new(id, kind)) as Key;
+        let key = self.nodes.insert(Node::new(id, kind, &self.base_inherited)) as Key;
         self.insert_key(idx, key);
         // An overlay's explicit anchor may name this id for the first time.
         self.dirty_overlay_listeners();
@@ -4903,7 +4970,7 @@ impl<M: TextEngine> Core<M> {
         retags.made.remove(&id);
         retags.retagged.insert(id, self.mount.len());
         // The kind's own state and layout.
-        let fresh = Node::new(id, kind);
+        let fresh = Node::new(id, kind, &self.base_inherited);
         let node = &mut self.nodes[key as usize];
         node.created = false;
         node.kind = kind;
@@ -4915,6 +4982,9 @@ impl<M: TextEngine> Core<M> {
         node.control = fresh.control;
         node.component = fresh.component;
         let layout = node.layout.expect("a view has a layout");
+        // What it passes on follows its kind (a text passes on its color,
+        // alignment and indent only).
+        self.repass(key);
         self.dirty_overlays();
         self.layout.set_node_context(layout, leaf_context(kind));
         self.became(key);
@@ -4990,10 +5060,22 @@ impl<M: TextEngine> Core<M> {
         self.retags = None;
     }
 
+    /// Measures input `key` again ([`Core::measure_input_now`]); one whose
+    /// view is not made yet as the commit starts, with what it has then:
+    /// built out of the tree, it is made, given its value and put under the
+    /// views passing it their font first.
+    fn measure_input(&mut self, key: Key) {
+        if self.nodes[key as usize].created {
+            self.measure_input_now(key);
+        } else {
+            self.mark(key, dirty::INPUT_MEASURE);
+        }
+    }
+
     /// Rebuilds the text an input is measured with: what it shows while an
     /// input method composes, else its value, else its placeholder, else an
     /// empty line.
-    fn measure_input(&mut self, key: Key) {
+    fn measure_input_now(&mut self, key: Key) {
         let node = &self.nodes[key as usize];
         let (Some(input), Some(layout)) = (&node.input, node.layout) else {
             return;
@@ -5045,7 +5127,7 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let style = scaled(
-            self.inherited_text(key).style.inherit(&node.text_style),
+            self.inherited_text_style(key).inherit(&node.text_style),
             node.paragraph.font_multiplier(self.font_scale),
         );
         text.paragraph_strut = Some(style);
@@ -5422,7 +5504,7 @@ impl<M: TextEngine> Core<M> {
         let text_same = text.same(&node.text_style);
         let text_changed = !text_same || span_drawing_changed;
         // What its children inherit as `currentColor`.
-        let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherited_color);
+        let passed_color = |node: &Node, text: &TextStyle| text.color.or(node.inherits.color);
         let color_passed =
             !text_same && passed_color(node, &node.text_style) != passed_color(node, text.get());
         let animation_changed = node.animated != animated;
@@ -5541,15 +5623,11 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
         }
-        if color_passed {
-            let node = &self.nodes[key as usize];
-            let color = node.text_style.color.or(node.inherited_color);
-            self.inherit_color(key, color);
-        }
         // A canvas painting with its view's style (`currentColor` too) sees
-        // the change, and so do the ones inside it, which inherit it.
+        // the change, and the nodes inside take what it passes on now.
         if paint_changed || text_changed {
-            self.mark_view_painted(key);
+            self.mark_painted(key);
+            self.repass(key);
         }
         if flipped {
             self.update_children_direction(key);
@@ -5561,29 +5639,21 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
-    /// Marks the canvases at and inside `key` that paint with their view's
-    /// style ([`crate::canvas::Drawing::view_paints`]) to be sent again.
-    fn mark_view_painted(&mut self, key: Key) {
-        let mut stack = vec![key];
-        while let Some(k) = stack.pop() {
-            let node = &self.nodes[k as usize];
-            match node.kind {
-                Kind::Canvas => {
-                    if node
-                        .drawing
-                        .as_ref()
-                        .is_some_and(|d| !d.view_paints.is_empty())
-                    {
-                        self.mark(k, dirty::CANVAS);
-                    }
-                }
-                Kind::Text | Kind::RawText | Kind::Input => {}
-                // An `svg()` drawn as an image paints `currentColor` too.
-                _ if node.image.as_ref().is_some_and(|i| i.svg_current_color) => {
-                    self.mark(k, dirty::IMAGE);
-                }
-                _ => stack.extend_from_slice(&self.nodes[k as usize].children),
+    /// Marks `key` to be drawn again if it paints with its view's style:
+    /// a canvas whose drawing does ([`crate::canvas::Drawing::view_paints`]),
+    /// or an `svg()` drawn as an image, which paints `currentColor`.
+    fn mark_painted(&mut self, key: Key) {
+        let node = &self.nodes[key as usize];
+        if node.kind == Kind::Canvas {
+            if node
+                .drawing
+                .as_ref()
+                .is_some_and(|d| !d.view_paints.is_empty())
+            {
+                self.mark(key, dirty::CANVAS);
             }
+        } else if node.image.as_ref().is_some_and(|i| i.svg_current_color) {
+            self.mark(key, dirty::IMAGE);
         }
     }
 
@@ -5641,29 +5711,13 @@ impl<M: TextEngine> Core<M> {
     /// for `currentColor`.
     fn resolved_paint(&self, key: Key) -> (PaintStyle, crate::style::Color) {
         let node = &self.nodes[key as usize];
-        let inherited = self.inherited_paint(key);
+        let inherited = &node.inherits;
         let paint = match node.paint.as_deref() {
-            Some(own) => own.inherit(&inherited),
-            None => inherited,
+            Some(own) => own.inherit(&inherited.paint),
+            None => inherited.paint.clone(),
         };
-        let color = node
-            .text_style
-            .color
-            .unwrap_or_else(|| self.inherited_text_style(key).color);
+        let color = node.text_style.color.unwrap_or(inherited.style.color);
         (paint, color)
-    }
-
-    /// The paint properties the views around `key` pass on to it.
-    fn inherited_paint(&self, key: Key) -> PaintStyle {
-        let mut paint = PaintStyle::default();
-        let mut k = self.nodes[key as usize].parent;
-        while k != NO_KEY {
-            if let Some(p) = self.nodes[k as usize].paint.as_deref() {
-                paint = paint.inherit(p);
-            }
-            k = self.nodes[k as usize].parent;
-        }
-        paint
     }
 
     /// The direction `key` lays out in: its own, else its parent's (the
@@ -7023,7 +7077,7 @@ impl<M: TextEngine> Core<M> {
                         self.mark_text_block(key);
                     } else {
                         // A view's: the texts and inputs inside take it
-                        // (`inherited_text_wrap`).
+                        // (`inherited_text_props`).
                         self.mark_inheriting_text(key);
                     }
                 }
@@ -8042,13 +8096,6 @@ impl<M: TextEngine> Core<M> {
         {
             return Err(ApplyError::BadAnchor(self.nodes[b as usize].id));
         }
-        // Under another parent in the tree, what the texts and drawings
-        // inside take from the views above changes: when it joins the tree,
-        // or moves in it.
-        let joins = from != parent && self.in_tree(parent);
-        // Moved in the tree: what they took from the views they leave.
-        let inherited =
-            (joins && from != NO_KEY && self.in_tree(from)).then(|| self.inherited_context(child));
 
         // Detach from the current position. A native view that stays visible
         // is moved by the insert below, so only emit a remove when the new
@@ -8110,41 +8157,9 @@ impl<M: TextEngine> Core<M> {
         if self.nodes[parent as usize].child_perspective.is_some() {
             self.mark(child, dirty::VIEW | dirty::ANIMATION);
         }
-        let node = &self.nodes[parent as usize];
-        let color = node.text_style.color.or(node.inherited_color);
-        if self.nodes[child as usize].inherited_color != color {
-            self.inherit_color_from(child, color);
-        }
-        // Its texts and drawings take what the views here pass on, as CSS
-        // styles a node once it is connected and follows it when it moves.
-        if joins {
-            match inherited {
-                // Moved in the tree: they were made with what the views where
-                // it was pass on (a change there marks them), so what reads a
-                // value that differs here is made again.
-                Some((text, paint)) => {
-                    let (text_here, paint_here) = self.inherited_context(child);
-                    if text_here != text {
-                        self.mark_texts(vec![child]);
-                    }
-                    // A drawing reads the paint and the text color
-                    // ([`Core::resolved_paint`]), not the font or the wrapping.
-                    if paint_here != paint || text_here.style.color != text.style.color {
-                        self.mark_view_painted(child);
-                    }
-                }
-                // Joining the tree: they were made out of it (a component's
-                // children waiting for its view, a slot's content for its
-                // target), or where it was before it was removed (a closed
-                // `Collapsible`'s content), so all are made again. Out of the
-                // tree nothing is marked: a subtree built from the inside out
-                // is walked once, where it joins.
-                None => {
-                    self.mark_texts(vec![child]);
-                    self.mark_view_painted(child);
-                }
-            }
-        }
+        // It takes what the views here pass on, as CSS styles a node where
+        // it is: what differs from what it took where it was is made again.
+        self.take_from(child, parent);
         self.groups_changed(child, parent);
         let child_node = &self.nodes[child as usize];
         if child_node
@@ -8457,6 +8472,10 @@ impl<M: TextEngine> Core<M> {
             self.dirty_overlays();
         }
         self.dirty_overlay_listeners();
+        // What it passed on is not another node's made with its key.
+        if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
+            self.shared_passes = None;
+        }
         let node = self.nodes.remove(key as usize);
         self.ch_readers -= usize::from(node.reads_ch);
         self.slots.remove(id as usize);
@@ -9451,6 +9470,9 @@ impl<M: TextEngine> Core<M> {
                 // Whether it shows characters (`terminal_layout::Role`).
                 self.sync_grid_role(key);
             }
+            if flags & dirty::INPUT_MEASURE != 0 {
+                self.measure_input_now(key);
+            }
             let node = &self.nodes[key as usize];
             if !node.created {
                 continue;
@@ -9717,14 +9739,14 @@ impl<M: TextEngine> Core<M> {
                     if let Some(c) = class {
                         config.placeholder_color = config.placeholder_color.or(c.placeholder_color);
                     }
-                    let inherited = self.inherited_text(key);
-                    config.selection_color = config.selection_color.or(inherited.wrap.2);
+                    config.selection_color =
+                        config.selection_color.or(self.inherited_text_props(key).2);
                     config.caret_color = config
                         .caret_color
                         .or(node.text_style.caret_color)
                         .or(class.and_then(|c| c.caret_color));
                     config.style = scaled(
-                        inherited.style.inherit(&node.text_style),
+                        self.inherited_text_style(key).inherit(&node.text_style),
                         node.paragraph.font_multiplier(self.font_scale),
                     );
                     config.align = directed_align(
@@ -9861,40 +9883,208 @@ impl<M: TextEngine> Core<M> {
         self.mark(key, dirty::COMPONENT);
     }
 
-    /// Texts and spans around `key` (it is inside an attachment) pass on
-    /// their color only, as `currentColor` reaches the attachment's view:
-    /// the attachment takes the color of the text it sits in, while its
-    /// font and line height stay its own, which size the box its line
-    /// makes room for.
-    fn inherited_text_style(&self, key: Key) -> ResolvedTextStyle {
-        let mut chain: Vec<Key> = Vec::new();
-        let mut k = self.nodes[key as usize].parent;
-        while k != NO_KEY {
-            let node = &self.nodes[k as usize];
-            let passes = if node.kind == Kind::Text {
-                node.text_style.color.is_some()
-            } else {
-                node.text_style != TextStyle::default()
-            };
-            if passes {
-                chain.push(k);
+    /// What `key` passes on to its children when it takes `inherited`: its
+    /// text style over it (a text, and a span, passes on its color only, as
+    /// `currentColor` reaches an attachment's view: the attachment's font
+    /// and line height stay its own, which size the box its line makes room
+    /// for), and its wrapping and selection, alignment, indent and paint
+    /// properties where it sets them.
+    fn passed_on(&self, key: Key, inherited: &Inherited) -> Inherited {
+        let node = &self.nodes[key as usize];
+        let style = if node.kind == Kind::Text {
+            ResolvedTextStyle {
+                color: node.text_style.color.unwrap_or(inherited.style.color),
+                ..inherited.style
             }
-            k = node.parent;
+        } else if node.text_style == TextStyle::default() {
+            inherited.style
+        } else {
+            inherited.style.inherit(&node.text_style)
+        };
+        let align = node
+            .text_style
+            .text_align
+            .map(|a| (a, node.text_style.text_align_physical));
+        Inherited {
+            color: node.text_style.color.or(inherited.color),
+            style,
+            wrap: wrap_over(node, inherited.wrap),
+            align: align.or(inherited.align),
+            indent: self.own_indent(key).or(inherited.indent),
+            paint: match node.paint.as_deref() {
+                Some(own) => own.inherit(&inherited.paint),
+                None => inherited.paint.clone(),
+            },
         }
-        chain
-            .iter()
-            .rev()
-            .fold(self.base_text_style(), |style, &k| {
-                let node = &self.nodes[k as usize];
-                if node.kind == Kind::Text {
-                    ResolvedTextStyle {
-                        color: node.text_style.color.unwrap_or(style.color),
-                        ..style
-                    }
-                } else {
-                    style.inherit(&node.text_style)
-                }
+    }
+
+    /// Whether `key` sets something of what its children inherit: if not,
+    /// it passes on what it takes ([`Core::passed_on`]).
+    fn passes_own(&self, key: Key) -> bool {
+        let node = &self.nodes[key as usize];
+        if node.paint.is_some()
+            || node.class_props.as_deref().is_some_and(|c| {
+                c.no_wrap.is_some() || c.selectable.is_some() || c.selection_color.is_some()
             })
+            || (!matches!(node.kind, Kind::Text | Kind::Input)
+                && node.paragraph.selection_color.is_some())
+        {
+            return true;
+        }
+        let style = &node.text_style;
+        if style.is_default() {
+            return false;
+        }
+        // A text passes on its color, alignment and indent.
+        node.kind != Kind::Text
+            || style.color.is_some()
+            || style.text_align.is_some()
+            || style.text_indent.is_some()
+            || style.text_indent_em.is_some()
+    }
+
+    /// `key` takes what `parent` passes on ([`Core::inherit`]).
+    fn take_from(&mut self, key: Key, parent: Key) {
+        let node = &self.nodes[key as usize];
+        if node.kind == Kind::RawText {
+            return;
+        }
+        let had = &node.inherits;
+        let taken = &self.nodes[parent as usize].inherits;
+        let shared = self
+            .shared_passes
+            .as_ref()
+            .filter(|(k, t, _)| *k == parent && Rc::ptr_eq(t, taken));
+        let inherited = if let Some((_, _, passes)) = shared {
+            if Rc::ptr_eq(passes, had) {
+                return;
+            }
+            passes.clone()
+        } else if !self.passes_own(parent) {
+            if Rc::ptr_eq(taken, had) {
+                return;
+            }
+            taken.clone()
+        } else {
+            let passes = self.passed_on(parent, taken);
+            let passes = if passes == **had {
+                had.clone()
+            } else {
+                Rc::new(passes)
+            };
+            self.shared_passes = Some((parent, taken.clone(), passes.clone()));
+            passes
+        };
+        self.inherit(key, inherited);
+    }
+
+    /// `key` takes `inherited` from its parent ([`Inherited`]). Where it
+    /// differs from what it took, its text or input is built again if the
+    /// text style, wrapping, alignment or indent changed, its drawing drawn
+    /// again if the paint or the color did, and its classes styled again if
+    /// they read the color (`currentColor`); and what it passes on goes to
+    /// its children, as far as it changes what they take.
+    fn inherit(&mut self, key: Key, inherited: Rc<Inherited>) {
+        let node = &mut self.nodes[key as usize];
+        if Rc::ptr_eq(&node.inherits, &inherited) {
+            return;
+        }
+        if *node.inherits == *inherited {
+            node.inherits = inherited;
+            return;
+        }
+        let mut stack = std::mem::take(&mut self.inheriting);
+        stack.push((key, inherited));
+        self.pass_down(stack);
+    }
+
+    /// Has the nodes in `stack` take what is queued for them, and passes
+    /// what changes on below them ([`Core::inherit`]).
+    fn pass_down(&mut self, mut stack: Vec<(Key, Rc<Inherited>)>) {
+        while let Some((k, inherited)) = stack.pop() {
+            let node = &mut self.nodes[k as usize];
+            if Rc::ptr_eq(&node.inherits, &inherited) {
+                continue;
+            }
+            if *node.inherits == *inherited {
+                // What it passes on is the same too.
+                node.inherits = inherited;
+                continue;
+            }
+            let old = std::mem::replace(&mut node.inherits, inherited);
+            let new = &node.inherits;
+            let text = old.style != new.style
+                || old.wrap != new.wrap
+                || old.align != new.align
+                || old.indent != new.indent;
+            // A drawing reads the paint and the text color
+            // ([`Core::resolved_paint`]), not the font or the wrapping.
+            let paint = old.paint != new.paint || old.style.color != new.style.color;
+            // Styled again as the commit starts, where the color it was
+            // styled with is not the one it inherits then (a subtree built
+            // from the inside out passes through several).
+            if old.color != new.color
+                && !node.color_queued
+                && (node.inline_style.reads_current_color()
+                    || node
+                        .classes
+                        .as_ref()
+                        .is_some_and(|c| c.deps() & crate::tailwind::deps::CURRENT_COLOR != 0))
+            {
+                node.color_queued = true;
+                self.color_changed.push((k, node.id));
+            }
+            let node = &self.nodes[k as usize];
+            match node.kind {
+                Kind::Text if text && !node.inline => self.mark_text_block(k),
+                Kind::Input if text => {
+                    self.measure_input(k);
+                    self.mark(k, dirty::INPUT);
+                }
+                _ if paint => self.mark_painted(k),
+                _ => {}
+            }
+            self.pass_on(k, &mut stack);
+        }
+        self.inheriting = stack;
+    }
+
+    /// What `key` sets itself, of what its children inherit, changed: they
+    /// take what it passes on now ([`Core::inherit`]).
+    fn repass(&mut self, key: Key) {
+        if self.shared_passes.as_ref().is_some_and(|(k, ..)| *k == key) {
+            self.shared_passes = None;
+        }
+        let mut stack = std::mem::take(&mut self.inheriting);
+        self.pass_on(key, &mut stack);
+        self.pass_down(stack);
+    }
+
+    /// Queues `key`'s children in `stack` to take what it passes on. A raw
+    /// text takes nothing: its block builds it, with its own style.
+    fn pass_on(&mut self, key: Key, stack: &mut Vec<(Key, Rc<Inherited>)>) {
+        let node = &self.nodes[key as usize];
+        if node.children.is_empty() {
+            return;
+        }
+        let passes = if self.passes_own(key) {
+            Rc::new(self.passed_on(key, &node.inherits))
+        } else {
+            node.inherits.clone()
+        };
+        let children = &self.nodes[key as usize].children;
+        stack.extend(
+            children
+                .iter()
+                .filter(|&&c| self.nodes[c as usize].kind != Kind::RawText)
+                .map(|&c| (c, passes.clone())),
+        );
+    }
+
+    /// The text style the views around `key` pass on to it
+    /// ([`Core::passed_on`]).
+    fn inherited_text_style(&self, key: Key) -> ResolvedTextStyle {
+        self.nodes[key as usize].inherits.style
     }
 
     /// What the classes of `key`, else of the nearest view around it that
@@ -9903,79 +10093,42 @@ impl<M: TextEngine> Core<M> {
     /// CSS's `white-space` and `user-select: auto` do, and `selection:bg-*`
     /// reaches the texts inside (Tailwind's `& *::selection`), as a view's
     /// own color does (Rust's `Element::selection_color`, over its
-    /// classes'); and whether its lines wrap `text-pretty`, which inherits
-    /// with `white-space` (the same classes set both). One walk up.
+    /// classes').
+    fn inherited_text_props(&self, key: Key) -> (Option<bool>, Option<bool>, Option<Color>) {
+        let (no_wrap, selectable, highlight, _) = self.inherited_text_wrap(key);
+        (no_wrap, selectable, highlight)
+    }
+
+    /// [`Core::inherited_text_props`] and whether its lines wrap
+    /// `text-pretty`, which inherits with `white-space` (the same classes
+    /// set both).
     fn inherited_text_wrap(&self, key: Key) -> (Option<bool>, Option<bool>, Option<Color>, bool) {
-        let (mut no_wrap, mut selectable, mut highlight) = (None, None, None);
-        let mut pretty = None;
-        let mut k = key;
-        while k != NO_KEY && (no_wrap.is_none() || selectable.is_none() || highlight.is_none()) {
-            let node = &self.nodes[k as usize];
-            if !matches!(node.kind, Kind::Text | Kind::Input) {
-                highlight = highlight.or(node.paragraph.selection_color);
-            }
-            if let Some(c) = node.class_props.as_deref() {
-                if no_wrap.is_none() && c.no_wrap.is_some() {
-                    pretty = Some(c.pretty);
-                }
-                no_wrap = no_wrap.or(c.no_wrap);
-                selectable = selectable.or(c.selectable);
-                highlight = highlight.or(c.selection_color);
-            }
-            k = node.parent;
-        }
+        let node = &self.nodes[key as usize];
+        let (no_wrap, selectable, highlight, pretty) = wrap_over(node, node.inherits.wrap);
         (no_wrap, selectable, highlight, pretty.unwrap_or(false))
     }
 
     /// The nearest `textAlign` set on a view around `key`.
     fn inherited_text_align(&self, key: Key) -> Option<(TextAlign, bool)> {
-        let mut k = self.nodes[key as usize].parent;
-        while k != NO_KEY {
-            let node = &self.nodes[k as usize];
-            if let Some(a) = node.text_style.text_align {
-                return Some((a, node.text_style.text_align_physical));
-            }
-            k = node.parent;
-        }
-        None
+        self.nodes[key as usize].inherits.align
     }
 
-    /// `textIndent` in effect for `key`: the nearest node that sets it,
-    /// with an `em` value resolved against that node's font size (an
-    /// inherited length does not grow with a child's font, as in CSS).
+    /// `textIndent` in effect for `key`: its own, else the one it inherits.
     fn inherited_text_indent(&self, key: Key) -> Option<Points> {
-        let mut k = key;
-        while k != NO_KEY {
-            let style = &self.nodes[k as usize].text_style;
-            // A node sets one of the two (`textIndent` clears the other).
-            if let Some(em) = style.text_indent_em {
-                return Some(Points(self.font_size_at(k) * em));
-            }
-            if let Some(points) = style.text_indent {
-                return Some(points);
-            }
-            k = self.nodes[k as usize].parent;
-        }
-        None
+        self.own_indent(key)
+            .or(self.nodes[key as usize].inherits.indent)
     }
 
-    /// What the texts and inputs at and below `key` take from the views
-    /// above it.
-    fn inherited_text(&self, key: Key) -> InheritedText {
-        InheritedText {
-            style: self.inherited_text_style(key),
-            wrap: self.inherited_text_wrap(key),
-            align: self.inherited_text_align(key),
-            indent: self.inherited_text_indent(key),
+    /// The `textIndent` `key` sets, an `em` value resolved against its font
+    /// size (an inherited length does not grow with a child's font, as in
+    /// CSS).
+    fn own_indent(&self, key: Key) -> Option<Points> {
+        let style = &self.nodes[key as usize].text_style;
+        // A node sets one of the two (`textIndent` clears the other).
+        match style.text_indent_em {
+            Some(em) => Some(Points(self.font_size_at(key) * em)),
+            None => style.text_indent,
         }
-    }
-
-    /// What the texts, inputs and drawings at and below `key` take from the
-    /// views above it: [`Core::inherited_text`], and the paint properties
-    /// [`Core::resolved_paint`] folds its own over (its `currentColor` is
-    /// the inherited text style's color).
-    fn inherited_context(&self, key: Key) -> (InheritedText, PaintStyle) {
-        (self.inherited_text(key), self.inherited_paint(key))
     }
 
     /// The font size `key` resolves to: its own (`fontSize`, an `em` or a
@@ -10001,30 +10154,7 @@ impl<M: TextEngine> Core<M> {
     /// Text blocks and inputs inside `key` inherit its new text style.
     fn mark_inheriting_text(&mut self, key: Key) {
         self.ch_changed(key);
-        let children = self.nodes[key as usize].children.clone();
-        self.mark_texts(children);
-    }
-
-    /// The text blocks and inputs in `stack` and below them are built and
-    /// measured again: what they inherit changed.
-    fn mark_texts(&mut self, mut stack: Vec<Key>) {
-        while let Some(k) = stack.pop() {
-            match self.nodes[k as usize].kind {
-                // The texts inside its attachments inherit too.
-                Kind::Text => {
-                    if !self.nodes[k as usize].inline {
-                        self.mark_text_block(k);
-                    }
-                    stack.extend_from_slice(&self.nodes[k as usize].children);
-                }
-                Kind::Input => {
-                    self.measure_input(k);
-                    self.mark(k, dirty::INPUT);
-                }
-                Kind::RawText => {}
-                _ => stack.extend_from_slice(&self.nodes[k as usize].children),
-            }
-        }
+        self.repass(key);
     }
 
     /// Rebuilds the attributed text of a block. Returns true if it changed.
@@ -10040,12 +10170,8 @@ impl<M: TextEngine> Core<M> {
         let class = node.class_props.as_deref();
         let explicit_ellipsize = class.and_then(|c| c.ellipsize);
         let ellipsize = explicit_ellipsize.unwrap_or_default();
-        let InheritedText {
-            style: inherited,
-            wrap: (no_wrap, selectable, highlight, pretty),
-            align: inherited_align,
-            indent,
-        } = self.inherited_text(key);
+        let inherited = self.inherited_text_style(key);
+        let (no_wrap, selectable, highlight, pretty) = self.inherited_text_wrap(key);
         // As in CSS, a nowrap line that clips and sets an ellipsis is cut
         // at its box, as `truncate` does; `textOverflow` defaults to `clip`.
         let clamps_nowrap = no_wrap == Some(true)
@@ -10060,7 +10186,7 @@ impl<M: TextEngine> Core<M> {
             .text_style
             .text_align
             .map(|align| (align, node.text_style.text_align_physical))
-            .or(inherited_align)
+            .or_else(|| self.inherited_text_align(key))
             .unwrap_or_default();
         let base = inherited.inherit(&node.text_style);
         let mut text = AttributedText {
@@ -10084,8 +10210,10 @@ impl<M: TextEngine> Core<M> {
             ..AttributedText::default()
         };
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
-        let options =
-            crate::TextOptions::default().indent(indent.map(|indent| indent * multiplier));
+        let options = crate::TextOptions::default().indent(
+            self.inherited_text_indent(key)
+                .map(|indent| indent * multiplier),
+        );
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
         let mut parts = TextAttachments {
