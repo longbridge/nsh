@@ -4726,6 +4726,31 @@ test("imageDensity ignores query and fragment on remote URLs only", () => {
   assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
 });
 
+test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  const src = "https://example.test/icon.svg";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="currentColor"/></svg>';
+  const saved = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("offline");
+    return { ok: true, text: async () => svg };
+  };
+  t.after(() => {
+    globalThis.fetch = saved;
+  });
+  // A failed download is no text: the first answer is the address itself.
+  assert.equal(await player.svgInColor(src, "red"), src);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // It was not kept, so the next view of the icon loads it and colors it.
+  assert.equal(calls, 1);
+  assert.match(await player.svgInColor(src, "red"), /^blob:/);
+  assert.equal(calls, 2);
+});
+
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
   fakeOffscreen(t, { noContext: 100 });
   const { player, answers } = renderingPlayer();
