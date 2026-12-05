@@ -8581,7 +8581,7 @@ class Player {
       }, () => {});
     };
     const release = () => {
-      for (const type of types) window.removeEventListener(type, unlock, true);
+      for (const type of types) window.removeEventListener(type, unlock, { capture: true });
       audio.unlock = null;
     };
     const listen = () => {
