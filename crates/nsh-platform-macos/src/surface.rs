@@ -31,7 +31,9 @@
 //! content and showed its background in the new area until the animation
 //! ended. An engine that misses the deadline (JS busy) is not waited for
 //! again until it catches up, so a slow app resizes as before, a frame or
-//! more behind.
+//! more behind; meanwhile each step applies, without waiting, what the
+//! engine finished since the last one, or an animated resize would show
+//! the size of the step that missed until it ended (#4353).
 
 use std::{
     cell::{Cell, RefCell},
@@ -727,10 +729,7 @@ impl Surface {
     /// batches are being applied or the windows are borrowed: a resize
     /// from there would apply batches inside them.
     pub(crate) fn await_layout(self: &Rc<Self>, id: NodeId, size: Size<Points>) {
-        if self.resize_late.get()
-            || self.mounter.try_borrow_mut().is_err()
-            || self.windows.try_borrow_mut().is_err()
-        {
+        if self.mounter.try_borrow_mut().is_err() || self.windows.try_borrow_mut().is_err() {
             return;
         }
         let Some(rx) = self.rx.borrow().clone() else {
@@ -739,6 +738,11 @@ impl Surface {
         if self.control.borrow().is_none() {
             return;
         }
+        // An engine behind is not waited for, but what it finished since
+        // the last step is applied now: in AppKit's animated resizes the
+        // main queue does not drain, and a missed deadline left the content
+        // at that step's size until the animation ended (#4353).
+        let late = self.resize_late.get();
         let deadline = Instant::now() + RESIZE_WAIT;
         let monitor = self.perf.borrow().clone();
         let mut applied = false;
@@ -754,16 +758,22 @@ impl Surface {
                     };
                     applied |= self.handle(message, monitor.as_deref());
                 }
-                loop {
-                    let Ok(message) = rx.recv_deadline(deadline) else {
-                        self.resize_late.set(true);
+                let mut done = false;
+                while !done {
+                    let message = match late {
+                        true => rx.try_recv().ok(),
+                        false => rx.recv_deadline(deadline).ok(),
+                    };
+                    let Some(message) = message else {
                         break;
                     };
-                    let done = matches!(message, Message::Resized(i, s) if i == id && s == size);
+                    done = matches!(message, Message::Resized(i, s) if i == id && s == size);
                     applied |= self.handle(message, monitor.as_deref());
-                    if done {
-                        break;
-                    }
+                }
+                // Only the layout at this size catches the engine up: one
+                // of an earlier step, applied above, does not.
+                if !done {
+                    self.resize_late.set(true);
                 }
                 if applied {
                     self.write_animations();
