@@ -7141,6 +7141,60 @@ test("registering replaces a component of that name and refuses NSH's own names"
   assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
 });
 
+test("a native component's input takes a mouse click", () => {
+  const { player } = fakePlayer();
+  const root = { _id: 1, parentNode: null };
+  const view = { _id: 4, _component: {}, parentNode: root };
+  const input = { parentNode: view };
+  const plain = { _id: 5, parentNode: root };
+  player.root = root;
+  globalThis.document = { activeElement: null, hasFocus: () => true };
+  let prevented = 0;
+  const event = (target) => ({ target, button: 0, detail: 1, preventDefault: () => prevented++ });
+  try {
+    player.mouseDown(event(input));
+    assert.equal(prevented, 0);
+    player.mouseDown(event(plain));
+    assert.equal(prevented, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a native component's input takes editing keys", () => {
+  const { player } = keyPlayer();
+  const view = keyFocus(player);
+  view._component = {};
+  const input = {
+    tagName: "INPUT",
+    parentNode: view,
+    closest: () => null,
+    matches: (selector) => selector === "input, textarea, select",
+    classList: { contains: () => false },
+  };
+  player.root.contains = (el) => el === view || el === input;
+  globalThis.document.activeElement = input;
+  const keys = [];
+  player.wasm.nsh_key = (...args) => {
+    keys.push(args);
+    return -1;
+  };
+  let scrolled = 0;
+  player.scrollKey = () => {
+    scrolled++;
+    return true;
+  };
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0][2] & 1, 1);
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(scrolled, 0);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
