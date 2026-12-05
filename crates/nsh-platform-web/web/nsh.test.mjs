@@ -3215,6 +3215,108 @@ test("a zoomable scroll view with centerContent centers smaller content; one tha
   assert.deepEqual(player.layerOffset(scroll({ refreshIndicator: { height: 40 } })), [0, 0]);
 });
 
+/** Runs `f` with the page's animation frames under its control: `frame()`
+ * runs the ones asked for so far, and `pending()` counts them; a cancelled
+ * one never runs. */
+function panFrames(f) {
+  let due = new Map();
+  let next = 0;
+  const saved = [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame];
+  globalThis.requestAnimationFrame = (callback) => {
+    due.set(++next, callback);
+    return next;
+  };
+  globalThis.cancelAnimationFrame = (id) => due.delete(id);
+  const frame = (at) => {
+    const now = due;
+    due = new Map();
+    for (const callback of now.values()) callback(at);
+  };
+  try {
+    f({ frame, pending: () => due.size });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame] = saved;
+  }
+}
+
+test("a touch on a zoomable view stops the pan glide it lands on, ending its momentum once", () => {
+  inPage(() => panFrames(({ frame, pending }) => {
+    const { player, sent } = fakePlayer();
+    player.wasm.nsh_scroll_ended = () => -1;
+    player.snapMarkers = () => {};
+    const view = {
+      _id: 5,
+      _kind: "scroll",
+      _events: new Set(["onMomentumEnd"]),
+      _behavior: { pinch: true },
+      _tracked: 0,
+      scrollLeft: 0,
+      scrollTop: 0,
+      classList: { add() {}, remove() {} },
+    };
+    Object.assign(player, {
+      pointers: new Map(),
+      root: { clientWidth: 600, clientHeight: 400 },
+      viewOf: () => view,
+      ancestors: () => [view],
+      editable: () => false,
+      areaSelects: () => false,
+      windowLayer: () => null,
+      point: (e) => [e.clientX, e.clientY],
+      pickPress: () => ({ press: null, longPress: null }),
+      startsAt: () => true,
+      zooms: () => true,
+    });
+    // The drag under the finger drove it; the glide's end undoes that.
+    player.drive(view, 1);
+    player.glide(view, 0, -2000);
+    assert.equal(pending(), 1, "the glide's frame");
+    player.pointerDown({
+      pointerId: 1, pointerType: "touch", button: 0, isPrimary: true,
+      clientX: 10, clientY: 10, target: view, preventDefault() {},
+    });
+    assert.equal(pending(), 0, "the touch stops the glide's frame");
+    const top = view.scrollTop;
+    frame(performance.now() + 16);
+    assert.equal(view.scrollTop, top, "the content does not move on under the finger");
+    assert.deepEqual(sent.map(([name]) => name), ["onMomentumEnd"]);
+    assert.equal(view._driven, 0, "its drive is undone");
+  }));
+});
+
+test("a scroll command from the app stops a zoomable view's pan glide before it lands", () => {
+  panFrames(({ frame, pending }) => {
+    const { player, sent } = fakePlayer();
+    player.wasm.nsh_scroll_ended = () => -1;
+    player.snapMarkers = () => {};
+    const view = {
+      _id: 5,
+      _kind: "scroll",
+      _events: new Set(["onMomentumEnd"]),
+      _behavior: {},
+      _applied: 0,
+      _driven: 0,
+      scrollLeft: 0,
+      scrollTop: 0,
+      classList: { add() {}, remove() {} },
+      scrollTo({ left, top }) {
+        this.scrollLeft = left;
+        this.scrollTop = top;
+      },
+    };
+    player.drive(view, 1);
+    player.glide(view, 0, -2000);
+    assert.equal(pending(), 1, "the glide's frame");
+    player.scrollCommand(view, 0, 100, false);
+    frame(performance.now() + 16);
+    frame(performance.now() + 32);
+    assert.equal(view.scrollTop, 100, "the command lands where the glide would have taken it on");
+    assert.equal(pending(), 0, "no glide frame follows the command");
+    assert.deepEqual(sent.map(([name]) => name), ["onMomentumEnd"]);
+    assert.equal(view._driven, 0, "its drive is undone");
+  });
+});
+
 test("closing a modal opened from another gives the focus back to what opened it in that one", () => {
   const { player } = fakePlayer();
   const children = [];
