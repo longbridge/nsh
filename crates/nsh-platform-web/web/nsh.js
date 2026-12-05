@@ -711,6 +711,15 @@ function keyCode(e) {
 }
 
 /**
+ * Whether an input method takes key event `e`. Safari clears `isComposing`
+ * before the Return or Escape that ends a composition; only its 229 tells.
+ * Android's keyboards send 229 for other keys too, outside a composition.
+ */
+function composes(e) {
+  return e.isComposing || (e.keyCode === 229 && (e.key === "Enter" || e.key === "Escape"));
+}
+
+/**
  * The text key event `e` types, in its case and layout (`e.key` when it is
  * one printable user-perceived character: Shift's `A`, `é`, `ж`), for the
  * app's bindings of typed characters (`nsh_key_typed`); "" for a named key
@@ -9626,7 +9635,7 @@ class Player {
         enable();
         field.addEventListener("input", enable);
         field.addEventListener("keydown", (e) => {
-          if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+          if (e.key !== "Enter" || composes(e)) return;
           e.preventDefault();
           const b = all[preferred];
           if (b && !b.disabled) close(preferred);
@@ -10134,8 +10143,7 @@ class Player {
    * focus' own bindings (`Keymap::find_at`).
    */
   shortcut(e, editing, control = false) {
-    // Safari clears isComposing first; Android's 229 Backspace still deletes.
-    const code = e.isComposing || (e.keyCode === 229 && (e.key === "Enter" || e.key === "Escape")) ? -1 : keyCode(e);
+    const code = composes(e) ? -1 : keyCode(e);
     if (code < 0) return -1;
     const mods = (e.ctrlKey ? 1 : 0) | (e.altKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     return this.wasm.nsh_key(code, mods, (editing ? 1 : 0) | (control ? 2 : 0), e.repeat ? 1 : 0);
@@ -10204,7 +10212,7 @@ class Player {
       e.stopPropagation();
       return;
     }
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (e.defaultPrevented || composes(e)) return;
     // A key the focus hears as a raw transition goes to the core with the
     // browser's own logical key and DOM code, and its canonical
     // shortcut stroke for `captureKeys`; a mounted capture rule takes it

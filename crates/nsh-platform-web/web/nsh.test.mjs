@@ -6438,3 +6438,16 @@ test("a playing video stops when its source goes away", () => {
   assert.deepEqual(calls.slice(-2), ["src", "load"]);
   assert.equal(el._progressTimer, 0);
 });
+
+test("a Tab that Android sends as 229 still stays in the overlay", () => {
+  const { player } = keyPlayer();
+  keyFocus(player);
+  let kept = 0;
+  player.overlayTab = () => true;
+  try {
+    player.keyDown(keyEvent({ key: "Tab", code: "", keyCode: 229, isComposing: false, preventDefault: () => kept++, stopPropagation() {} }));
+    assert.equal(kept, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
