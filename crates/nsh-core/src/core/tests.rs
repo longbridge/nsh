@@ -56013,7 +56013,22 @@ mod audio {
                     });
                     "load".to_owned()
                 }
-                AudioCommand::LoadUrl { url, .. } => format!("load {url}"),
+                AudioCommand::LoadUrl {
+                    url,
+                    max_bytes,
+                    max_duration,
+                    ..
+                } => {
+                    assert_eq!(*max_bytes, crate::audio::MAX_SOUND_BYTES);
+                    assert_eq!(*max_duration, crate::audio::MAX_SOUND_DURATION);
+                    let d = self.decodes.lock().unwrap();
+                    events.send(AudioEvent::Loaded {
+                        duration: d.duration,
+                        bytes: d.bytes,
+                        truncated: d.truncated,
+                    });
+                    format!("load {url}")
+                }
                 AudioCommand::Play { volume, rate, .. } => format!("play {volume} {rate}"),
                 AudioCommand::Stop { .. } => "stop".into(),
                 AudioCommand::Unload { .. } => "unload".into(),
@@ -56114,6 +56129,22 @@ mod audio {
                 Ok(_) => "loaded".into(),
                 Err(failure) => format!("{} {:?}", failure.error.as_str(), failure.permission),
             });
+        });
+        text(move || shown.get())
+    }
+
+    /// Loads an Android MediaStore item twice and plays it.
+    #[component]
+    fn MediaClick() -> impl IntoElement {
+        let shown = signal(String::new());
+        spawn(async move {
+            const ITEM: &str = "content://media/external/audio/media/7";
+            let a = load_sound(ITEM).await;
+            let b = load_sound(ITEM).await;
+            if let (Ok(a), Ok(_)) = (&a, &b) {
+                a.play(1.0, 1.0);
+            }
+            shown.set(format!("{} {}", failed(a), failed(b)));
         });
         text(move || shown.get())
     }
@@ -56293,6 +56324,47 @@ mod audio {
             "not-allowed Some(\"audio\")"
         );
         c.set_image_context(crate::image::loader::Context::default());
+        assert_eq!(audio.log(), Vec::<String>::new());
+    }
+
+    /// A MediaStore item (`content://media/…`) is read by the platform
+    /// (Android's provider), once, and only where `mediaLibrary` grants it.
+    #[test]
+    fn a_media_store_sound_is_loaded_by_the_platform() {
+        let audio = FakeAudio::new();
+        let mut c = core();
+        c.set_audio(Some(audio.clone()));
+        let access = |caps: serde_json::Value| {
+            Arc::new(crate::access::Access {
+                declared: crate::access::Capabilities::from_json(&caps).unwrap(),
+                granted: None,
+            })
+        };
+        let granted = access(serde_json::json!({ "audio": true, "mediaLibrary": true }));
+        c.set_access(granted.clone());
+        c.set_image_context(crate::image::loader::Context {
+            access: granted,
+            ..Default::default()
+        });
+        assert_eq!(shown_after::<MediaClick>(&mut c), "loaded 400 loaded 400");
+        settle(&mut c);
+        assert_eq!(
+            audio.log()[..2],
+            ["load content://media/external/audio/media/7", "play 1 1"]
+        );
+
+        // Without `mediaLibrary` the core refuses it before the platform
+        // sees it.
+        let audio = FakeAudio::new();
+        let mut c = core();
+        c.set_audio(Some(audio.clone()));
+        let refused = access(serde_json::json!({ "audio": true }));
+        c.set_access(refused.clone());
+        c.set_image_context(crate::image::loader::Context {
+            access: refused,
+            ..Default::default()
+        });
+        assert_eq!(shown_after::<MediaClick>(&mut c), "not-allowed not-allowed");
         assert_eq!(audio.log(), Vec::<String>::new());
     }
 

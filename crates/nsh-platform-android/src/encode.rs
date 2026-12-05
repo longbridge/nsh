@@ -1000,10 +1000,11 @@ const DIALOG_TOKENS: [&str; 5] = [
 ];
 
 /// An audio command after its opcode (47), as `Audio.command` reads it:
-/// 0 load (id, bytes, hint, max duration in ms), 1 load from a URL (id),
-/// 2 play (id, volume, rate), 3 stop (id), 4 unload (id), 5 open (id, src,
-/// volume, rate, loop), 6 preload (id), 7 resume (id), 8 pause (id), 9 seek
-/// (id, ms), 10 set (id, volume, rate, loop), 11 close (id).
+/// 0 load (id, bytes, hint, max duration in ms), 1 load from a MediaStore
+/// item (id, URL, max bytes, max duration in ms), 2 play (id, volume,
+/// rate), 3 stop (id), 4 unload (id), 5 open (id, src, volume, rate, loop),
+/// 6 preload (id), 7 resume (id), 8 pause (id), 9 seek (id, ms), 10 set
+/// (id, volume, rate, loop), 11 close (id).
 fn audio_command(e: &mut Encoded, command: AudioCommand) {
     let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
     match command {
@@ -1021,9 +1022,17 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
             e.string(hint);
             e.int(ms(max_duration));
         }
-        AudioCommand::LoadUrl { id, .. } => {
+        AudioCommand::LoadUrl {
+            id,
+            url,
+            max_bytes,
+            max_duration,
+        } => {
             e.int(1);
             e.int(id as i32);
+            e.string(url);
+            e.int(max_bytes.min(i32::MAX as usize) as i32);
+            e.int(ms(max_duration));
         }
         AudioCommand::Play { id, volume, rate } => {
             e.int(2);
