@@ -244,6 +244,9 @@ pub(crate) struct InputState {
     /// The input method's composition (its preedit text) while one is in
     /// progress: GTK shows it in the editor, outside the text.
     composition: RefCell<Option<String>>,
+    /// Plain Escape was pressed during a composition: cancel it before the
+    /// window blurs or navigates if the input method did not consume the key.
+    cancelling_composition: Cell<bool>,
     /// A multiline editor's lines of the configured height.
     lines: RefCell<LineBoxes>,
     /// JS's value set during a composition, with its count: setting the
@@ -503,6 +506,22 @@ impl Ctx {
         self.send_composition(true, text);
     }
 
+    /// Cancels an active input-method composition, returning whether one was
+    /// in progress.
+    fn cancel_composition(&self) -> bool {
+        let Some(input) = self.input.upgrade() else {
+            return false;
+        };
+        input.cancelling_composition.set(false);
+        if input.composition.borrow().is_none() {
+            return false;
+        }
+        let editor = input.editor.borrow().clone();
+        reset_im_context(&editor);
+        self.composition_ended();
+        true
+    }
+
     /// The composition ended. The text it committed is inserted around the
     /// same time, so its end is reported once idle, after that text's
     /// `onChangeText`; then the value JS set meanwhile applies.
@@ -570,6 +589,7 @@ impl Ctx {
         }
         self.flush_change();
         if !focused {
+            input.cancelling_composition.set(false);
             // GTK resets the input method when the focus leaves.
             self.composition_ended();
         }
@@ -870,6 +890,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         selection: Cell::new((0, 0)),
         caret: Cell::new(Bounds::default()),
         composition: RefCell::new(None),
+        cancelling_composition: Cell::new(false),
         lines: RefCell::default(),
         held: RefCell::new(None),
         cx: std::cell::OnceCell::new(),
@@ -883,6 +904,24 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         input: Rc::downgrade(&input),
     };
     attach(&cx, &input.editor.borrow(), &input);
+    // Bubble-phase guard on the wrapper NshView runs strictly after the editor
+    // widget's own target/bubble controllers (including GTK's IM controller)
+    // and before the window's key controller, so an Escape that started during
+    // a composition cannot also blur or dismiss a `closeOnEscape` window even
+    // if the editor reset its IM context and returned `Proceed`.
+    let bubble_keys = gtk::EventControllerKey::new();
+    let c = cx.clone();
+    bubble_keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape
+            && let Some(input) = c.input.upgrade()
+            && input.cancelling_composition.replace(false)
+        {
+            c.cancel_composition();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    view.add_controller(bubble_keys);
     let _ = input.cx.set(cx);
     view.state_mut().input = Some(input);
 }
@@ -1079,8 +1118,27 @@ fn attach(cx: &Ctx, editor: &Editor, input: &InputState) {
         if key == gtk::gdk::Key::BackSpace && editable && input.editor.borrow().is_empty() {
             c.key_press("Backspace");
         }
-        // Reported as on macOS; the window's keys then leave the field
-        // (`navigation::key_pressed`).
+        // Reported as on macOS; the window's keys then leave the field (or
+        // dismiss a `closeOnEscape` window), unless plain Escape is cancelling
+        // an active input-method composition.
+        let plain = !modifiers.intersects(
+            gtk::gdk::ModifierType::CONTROL_MASK
+                | gtk::gdk::ModifierType::ALT_MASK
+                | gtk::gdk::ModifierType::SHIFT_MASK
+                | gtk::gdk::ModifierType::SUPER_MASK,
+        );
+        if key == gtk::gdk::Key::Escape && plain && input.composition.borrow().is_some() {
+            if !input.cancelling_composition.replace(true) {
+                let weak = c.input.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(input) = weak.upgrade() {
+                        input.cancelling_composition.set(false);
+                    }
+                });
+            }
+            return glib::Propagation::Proceed;
+        }
+        input.cancelling_composition.set(false);
         if key == gtk::gdk::Key::Escape {
             c.key_press("Escape");
         }
@@ -1774,6 +1832,82 @@ pub(crate) fn content(view: &NshView, content: Bounds<Points>) {
 /// keyboard to show it over on the desktop, so it stays unmounted.
 pub(crate) fn accessory(_surface: &Rc<Surface>, _parent: &NshView, child: &NshView) {
     log::debug!("input accessory {} is not shown on Linux", child.id());
+}
+
+/// Cancels an active input-method composition in the focused input under
+/// `host`, returning `true` when one was active.
+pub(crate) fn cancel_composition_in(host: &NshView) -> bool {
+    let Some(focus) = host.root().and_then(|r| r.focus()) else {
+        return false;
+    };
+    let Some(view) = focus
+        .ancestor(NshView::static_type())
+        .and_then(|v| v.downcast::<NshView>().ok())
+    else {
+        return false;
+    };
+    let Some(input) = view.state().input.clone() else {
+        return false;
+    };
+    input.cx.get().is_some_and(Ctx::cancel_composition)
+}
+
+/// Resets the GTK input-method context attached to `editor` (both multiline
+/// `gtk::TextView` and single-line `gtk::Text`).
+fn reset_im_context(editor: &Editor) {
+    match editor {
+        Editor::Area { view, .. } => view.reset_im_context(),
+        Editor::Line(text) => {
+            for item in text.observe_controllers().into_iter().flatten() {
+                if let Ok(controller) = item.downcast::<gtk::EventControllerKey>()
+                    && let Some(im) = controller.im_context()
+                {
+                    im.reset();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn use_simple_im_for_test(view: &NshView) {
+    let Some(input) = view.state().input.clone() else {
+        return;
+    };
+    let widget = input.editor.borrow().widget();
+    for item in widget.observe_controllers().into_iter().flatten() {
+        if let Ok(controller) = item.downcast::<gtk::EventControllerKey>()
+            && let Some(im) = controller.im_context()
+            && let Ok(multi) = im.downcast::<gtk::IMMulticontext>()
+        {
+            multi.set_context_id(Some("gtk-im-context-simple"));
+        }
+    }
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn native_preedit_for_test(view: &NshView) -> String {
+    let Some(input) = view.state().input.clone() else {
+        return String::new();
+    };
+    let widget = input.editor.borrow().widget();
+    for item in widget.observe_controllers().into_iter().flatten() {
+        if let Ok(controller) = item.downcast::<gtk::EventControllerKey>()
+            && let Some(im) = controller.im_context()
+        {
+            let (preedit, _, _) = im.preedit_string();
+            return preedit.to_string();
+        }
+    }
+    String::new()
+}
+
+#[cfg(all(test, feature = "dev"))]
+pub(crate) fn is_composing_for_test(view: &NshView) -> bool {
+    view.state()
+        .input
+        .as_ref()
+        .is_some_and(|i| i.composition.borrow().is_some())
 }
 
 /// `focus()`.
