@@ -2375,7 +2375,10 @@ class Player {
     this.viewportPageRelease?.(); this.viewportPageRelease = null;
     for (const layer of this.frameLayers ?? []) layer.remove();
     this.frameLayers?.clear();
-    if (this.viewportDialogs) this.dialogs = [];
+    // The next app starts with no alert of the replaced one's, inside the
+    // container or over the window: the engine that asked is gone, so none
+    // gets `onDialog`.
+    this.dialogs = [];
     this.viewportObserver?.disconnect();
     for (const el of this.floats ?? []) this.sinkFloat(el);
     this.floats = [];
