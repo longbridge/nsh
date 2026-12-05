@@ -203,6 +203,18 @@ struct Moving {
     source: Option<(usize, usize)>,
 }
 
+/// How long the viewport keeps its size before a resize is over
+/// ([`Rv::window_resizing`]).
+const RESIZE_SETTLE: Duration = Duration::from_millis(150);
+
+/// The viewport size `doc_window` last saw, and whether it is changing.
+#[derive(Default)]
+struct WindowResize {
+    viewport: Size<Points>,
+    resizing: bool,
+    settle: Option<Spawned<()>>,
+}
+
 /// What the native input that takes typed text holds.
 #[derive(Debug, Default)]
 struct Sink {
@@ -412,6 +424,10 @@ pub(crate) struct Rv {
     scroll_owner: Owner,
     /// The top-level block index range currently mounted by `doc_window`.
     pub(super) mounted_window: Rc<Cell<(usize, usize)>>,
+    /// A resize `doc_window` is in (see [`Rv::window_resizing`]).
+    window_resize: Rc<RefCell<WindowResize>>,
+    /// A resize ended: `doc_window` takes the new viewport's window.
+    pub(super) window_settled: Signal<u64>,
     blink_task: Rc<RefCell<Option<Spawned<()>>>>,
     base_keymap: Rc<Keymap>,
     /// A press on a table's handle or grip being dragged.
@@ -483,6 +499,8 @@ impl Rv {
             scroll_wait: Rc::default(),
             scroll_owner: Owner::current(),
             mounted_window: Rc::default(),
+            window_resize: Rc::default(),
+            window_settled: signal(0),
             blink_task: Rc::default(),
             base_keymap: Rc::new(base_keymap),
             table_gesture: Rc::default(),
@@ -3213,6 +3231,33 @@ impl Rv {
             self.close_edit_menu();
         }
         self.restart_blink();
+    }
+
+    /// Whether the viewport is being resized: it changed size less than
+    /// [`RESIZE_SETTLE`] ago. A long document's window does not grow while
+    /// it is (`render::doc_window`), so each step of a live resize or a
+    /// zoom re-wraps the blocks already mounted and mounts none; once the
+    /// size stays put, [`Rv::window_settled`] has it take the new size's.
+    pub(super) fn window_resizing(&self, viewport: Size<Points>) -> bool {
+        let mut resize = self.window_resize.borrow_mut();
+        if resize.viewport != viewport {
+            // The first size the viewport has is no resize.
+            let first = resize.viewport == Size::default();
+            resize.viewport = viewport;
+            if !first {
+                resize.resizing = true;
+                let rv = self.clone();
+                // Replacing the task cancels the last one: the resize ends
+                // a settle time after its last step.
+                resize.settle = Some(self.scroll_owner.run(|| {
+                    set_timeout(RESIZE_SETTLE, move || {
+                        rv.window_resize.borrow_mut().resizing = false;
+                        rv.window_settled.update(|n| *n += 1);
+                    })
+                }));
+            }
+        }
+        resize.resizing
     }
 
     fn restart_blink(&self) {
