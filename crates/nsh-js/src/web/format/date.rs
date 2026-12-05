@@ -209,7 +209,8 @@ fn zone_name(
 /// `offset` minutes east of UTC (the zone's offset at that time), the zone
 /// named by `abbr` where it has one (a named zone's: `EST`) and by `long`
 /// where the data has that (`Eastern Standard Time`). A second's fraction
-/// follows the language's decimal separator.
+/// follows the language's decimal separator, and the digits are the
+/// language's.
 pub(crate) fn format(
     ms: f64,
     offset: i32,
@@ -219,7 +220,7 @@ pub(crate) fn format(
     f: &Format,
     locale: &Locale,
 ) -> Vec<Part> {
-    let dates = &locale.dates;
+    let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
     let date = date_parts(&c, f, dates);
@@ -230,6 +231,7 @@ pub(crate) fn format(
         literal(&mut parts, &dates.date_time_sep);
     }
     parts.extend(time);
+    numbers.write_digits(&mut parts);
     parts
 }
 
@@ -635,6 +637,105 @@ mod tests {
             ..DATE
         };
         assert_eq!(fmt("tr-TR", numeric), "16.10.2026 Cuma");
+    }
+
+    /// Persian as ICU 78 formats it in the Gregorian calendar
+    /// (`fa-IR-u-ca-gregory`): `۲۰۲۶/۱۰/۱۶`, `۱۶ اکتبر ۲۰۲۶`,
+    /// `جمعه ۱۶ اکتبر ۲۰۲۶`, and unpadded 24-hour times, in its own
+    /// digits. Dari writes its month names. Every value is ICU 78's but
+    /// the zone's name, which stays English. Native Shell joins a date
+    /// and a time with the language's one separator, which is ICU's after
+    /// a short month (`both`): ICU writes an ASCII comma after a numeric
+    /// date and `ساعت` after a long month.
+    #[test]
+    fn persian_dates_like_browsers() {
+        assert_eq!(fmt("fa-IR", DATE), "۲۰۲۶/۱۰/۱۶");
+        let two = Format {
+            year: Some(Num::TwoDigit),
+            month: Some(Month::Num(Num::TwoDigit)),
+            day: Some(Num::TwoDigit),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", two), "۲۶/۱۰/۱۶");
+        let month = Format {
+            month: Some(Month::Text(Text::Long)),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", month), "۱۶ اکتبر ۲۰۲۶");
+        assert_eq!(fmt("fa-AF", month), "۱۶ اکتوبر ۲۰۲۶");
+        let long = Format {
+            weekday: Some(Text::Long),
+            ..month
+        };
+        assert_eq!(fmt("fa-IR", long), "جمعه ۱۶ اکتبر ۲۰۲۶");
+        let narrow = Format {
+            weekday: Some(Text::Narrow),
+            month: Some(Month::Text(Text::Narrow)),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", narrow), "ج ۱۶ ا ۲۰۲۶");
+        assert_eq!(fmt("fa-IR", TIME), "۱۵:۰۴:۰۵");
+        let h12 = Format {
+            hour_cycle: Some(HourCycle::H12),
+            second: None,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", h12), "۳:۰۴ ب.ظ.");
+        let both = Format {
+            month: Some(Month::Text(Text::Short)),
+            hour: Some(Num::Numeric),
+            minute: Some(Num::Numeric),
+            second: Some(Num::Numeric),
+            ..DATE
+        };
+        assert_eq!(fmt("fa-IR", both), "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵");
+        // After a long month a browser writes `ساعت` in place of the comma.
+        assert_eq!(
+            fmt(
+                "fa-IR",
+                Format {
+                    month: Some(Month::Text(Text::Long)),
+                    ..both
+                }
+            ),
+            "۱۶ اکتبر ۲۰۲۶، ۱۵:۰۴:۰۵"
+        );
+        let hour = Format {
+            minute: None,
+            second: None,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", hour), "۱۵");
+        let fraction = Format {
+            fraction: 2,
+            ..TIME
+        };
+        assert_eq!(fmt("fa-IR", fraction), "۱۵:۰۴:۰۵٫۶۷");
+        let locale = resolve(&["fa-IR".to_owned()], "en-US");
+        // The morning's day period.
+        let text: String = format(
+            T - 12.0 * 3_600_000.0,
+            0,
+            Zone::Utc,
+            None,
+            None,
+            &h12,
+            &locale,
+        )
+        .into_iter()
+        .map(|p| p.value)
+        .collect();
+        assert_eq!(text, "۳:۰۴ ق.ظ.");
+        // A zone's name keeps its English and takes the digits.
+        let zone = Format {
+            zone_name: Some(ZoneName::LongOffset),
+            ..TIME
+        };
+        let text: String = format(T, 210, Zone::Offset(210), None, None, &zone, &locale)
+            .into_iter()
+            .map(|p| p.value)
+            .collect();
+        assert_eq!(text, "۱۸:۳۴:۰۵ GMT+۰۳:۳۰");
     }
 
     #[test]
