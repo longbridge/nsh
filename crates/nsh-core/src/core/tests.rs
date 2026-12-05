@@ -10492,6 +10492,19 @@ fn the_apps_appearance_wins_over_the_systems() {
 }
 
 #[test]
+fn platform_variants_restyle_when_the_platform_changes() {
+    let mut c = core();
+    view_with_classes(&mut c, 2, "bg-white ios:bg-black");
+    let background = |batch: &MountBatch| view_style_of(batch, 2).map(|s| s.background_color);
+    assert_eq!(background(&c.commit().unwrap()), Some(Color(0x0000_00ff)));
+    c.set_class_environment(crate::tailwind::ClassEnvironment {
+        platform: crate::tailwind::Platform::Other,
+        ..Default::default()
+    });
+    assert_eq!(background(&c.commit().unwrap()), Some(Color(0xffff_ffff)));
+}
+
+#[test]
 fn pointer_and_terminal_restyle_natively() {
     let mut c = core();
     view_with_classes(
