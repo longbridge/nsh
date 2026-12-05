@@ -1182,6 +1182,9 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::ViewableItemsChange,
     // Text dropped on a Rust component (`RichEditor` inserts it).
     EventKind::TextDrop,
+    // The keyboard's trackpad over a Rust component's input (`RichEditor`
+    // moves its caret).
+    EventKind::FloatingCursor,
     // `NavPage`'s `onDismiss` / `onBackPress` and `Dialog`'s `onClose` /
     // `onCancel` / `onOpenChange` / `onOpen`: the navigation's handlers
     // (`nsh-js` `navigation.rs`), declared with its components.
