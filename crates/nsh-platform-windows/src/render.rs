@@ -56,7 +56,7 @@ use windows::{
                 D2D1_INTERPOLATION_MODE_LINEAR, D2D1_LAYER_OPTIONS1,
                 D2D1_LAYER_OPTIONS1_IGNORE_ALPHA, D2D1_LAYER_OPTIONS1_INITIALIZE_FROM_BACKGROUND,
                 D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_MAP_OPTIONS_READ,
-                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1,
+                D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE, ID2D1Bitmap1, ID2D1Brush,
                 ID2D1DeviceContext, ID2D1Geometry, ID2D1Image, ID2D1SolidColorBrush,
             },
             DirectWrite::IDWriteRenderingParams,
@@ -107,13 +107,15 @@ pub(crate) const INFINITE: D2D_RECT_F = D2D_RECT_F {
 /// What was pushed on the context, to pop it the same way (and push it
 /// again: [`DrawCx::flatten`]).
 enum Pushed {
-    /// A layer: its opacity, mask, content bounds and options, with the
-    /// transform it was pushed with and precomputed world-space mask bounds
-    /// so [`DrawCx::clip_bounds`] never calls COM `GetBounds` per child view.
+    /// A layer: its opacity, mask, opacity brush (`maskImage`), content
+    /// bounds and options, with the transform it was pushed with and
+    /// precomputed world-space mask bounds so [`DrawCx::clip_bounds`] never
+    /// calls COM `GetBounds` per child view.
     Layer {
         transform: Matrix3x2,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
         world_bounds: Option<D2D_RECT_F>,
         bounds: D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
@@ -505,37 +507,50 @@ impl<'a> DrawCx<'a> {
 
     /// Draws what follows at `opacity`.
     pub(crate) fn push_opacity(&mut self, opacity: f32) {
-        self.push_layer(opacity, None, INFINITE, true);
+        self.push_layer(opacity, None, None, INFINITE, true);
     }
 
     /// Draws what follows at `opacity`, all of it inside `bounds` (current
     /// coordinates): Direct2D sizes the layer's surface to them, where an
     /// unbounded layer takes the whole clip (the window's, often).
     pub(crate) fn push_opacity_within(&mut self, opacity: f32, bounds: D2D_RECT_F) {
-        self.push_layer(opacity, None, bounds, true);
+        self.push_layer(opacity, None, None, bounds, true);
     }
 
     /// Clips what follows to `geometry` (in the current coordinates), its
     /// content inside `bounds` (the same coordinates): the layer's
     /// surface, and an opaque clip's background copy, covers them only.
     pub(crate) fn push_clip_geometry(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), bounds, true);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, true);
     }
 
     /// Clips what follows to `geometry` as [`Self::push_clip_geometry`],
     /// for clipped drawing that holds no text (fills, borders, images):
     /// the background copy that keeps text as on the window buys nothing then.
     pub(crate) fn push_clip_shapes(&mut self, geometry: &ID2D1Geometry, bounds: D2D_RECT_F) {
-        self.push_layer(1.0, Some(geometry.clone()), bounds, false);
+        self.push_layer(1.0, Some(geometry.clone()), None, bounds, false);
     }
 
-    /// Pushes a layer of `opacity` masked by `mask`, its content inside
-    /// `bounds` (current coordinates); `text` whether the content may
-    /// hold text worth keeping as on the window.
+    /// Draws what follows with its alpha multiplied by `brush`'s (in the
+    /// current coordinates), clipped to `geometry` when given, its content
+    /// inside `bounds`: a view's `maskImage`.
+    pub(crate) fn push_mask(
+        &mut self,
+        brush: &ID2D1Brush,
+        geometry: Option<ID2D1Geometry>,
+        bounds: D2D_RECT_F,
+    ) {
+        self.push_layer(1.0, geometry, Some(brush.clone()), bounds, true);
+    }
+
+    /// Pushes a layer of `opacity` masked by `mask` and by the alpha of
+    /// `brush`, its content inside `bounds` (current coordinates); `text`
+    /// whether the content may hold text worth keeping as on the window.
     fn push_layer(
         &mut self,
         opacity: f32,
         mask: Option<ID2D1Geometry>,
+        brush: Option<ID2D1Brush>,
         bounds: D2D_RECT_F,
         text: bool,
     ) {
@@ -543,9 +558,11 @@ impl<'a> DrawCx<'a> {
         // geometric clip layer (rounded corners, multi-rect partial frames) can
         // initialize from the background and ignore alpha so Direct2D draws
         // text as on the window, not with its alpha-layer text antialiasing.
+        // A layer with an opacity brush fades what it holds: never opaque.
         let opaque_clip = text
             && opacity >= 1.0
             && mask.is_some()
+            && brush.is_none()
             && self.opaque_target
             && self.translucent_layers == 0;
         let options = if opaque_clip {
@@ -554,7 +571,7 @@ impl<'a> DrawCx<'a> {
             self.translucent_layers += 1;
             D2D1_LAYER_OPTIONS1_NONE
         };
-        self.push_layer_raw(opacity, mask.as_ref(), &bounds, options);
+        self.push_layer_raw(opacity, mask.as_ref(), brush.as_ref(), &bounds, options);
         let transform = self.dc_transform();
         let world_bounds = mask.as_ref().and_then(|m| {
             // SAFETY: a COM call on a live geometry, computed once per push.
@@ -564,6 +581,7 @@ impl<'a> DrawCx<'a> {
             transform,
             opacity,
             mask,
+            brush,
             world_bounds,
             bounds,
             options,
@@ -574,6 +592,7 @@ impl<'a> DrawCx<'a> {
         &self,
         opacity: f32,
         mask: Option<&ID2D1Geometry>,
+        brush: Option<&ID2D1Brush>,
         bounds: &D2D_RECT_F,
         options: D2D1_LAYER_OPTIONS1,
     ) {
@@ -583,14 +602,18 @@ impl<'a> DrawCx<'a> {
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             maskTransform: Matrix3x2::identity(),
             opacity,
-            opacityBrush: std::mem::ManuallyDrop::new(None),
+            opacityBrush: std::mem::ManuallyDrop::new(brush.cloned()),
             layerOptions: options,
         };
         // SAFETY: valid parameters; popped by `pop`.
         unsafe { self.dc.PushLayer(&params, None) };
-        // The parameters own a reference to the mask: release it.
-        // SAFETY: the field is not used afterwards.
-        unsafe { std::mem::ManuallyDrop::drop(&mut params.geometricMask) };
+        // The parameters own a reference to the mask and the brush: release
+        // them.
+        // SAFETY: the fields are not used afterwards.
+        unsafe {
+            std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+            std::mem::ManuallyDrop::drop(&mut params.opacityBrush);
+        }
     }
 
     /// The context's current transform.
@@ -623,13 +646,14 @@ impl<'a> DrawCx<'a> {
                     transform,
                     opacity,
                     mask,
+                    brush,
                     bounds,
                     options,
                     ..
                 } => {
                     // SAFETY: a COM call on the live context.
                     unsafe { self.dc.SetTransform(transform) };
-                    self.push_layer_raw(*opacity, mask.as_ref(), bounds, *options);
+                    self.push_layer_raw(*opacity, mask.as_ref(), brush.as_ref(), bounds, *options);
                 }
                 Pushed::Clip {
                     transform, rect, ..
@@ -1095,8 +1119,11 @@ fn draw_view_inner(
     // is left out whole; otherwise only the children are drawn, each
     // culled the same way, so a long list in a box that does not clip
     // draws only its rows in sight.
+    // A mask clips the subtree to the view's box, as `overflow: hidden` does.
+    let masked = crate::decor::masked(&state);
     if cx.window.is_some() && painted.is_none() && !state.has_unclipped_natives() {
         if state.clips()
+            || masked
             || crate::shader::effect(&state)
             || view.with_children(<[NshView]>::is_empty)
         {
@@ -1117,10 +1144,19 @@ fn draw_view_inner(
     if let Some(damage) = &cx.damage
         && !damage.iter().any(|d| intersects(&own, d))
         && !state.has_unclipped_natives()
-        && (state.clips() || view.with_children(<[NshView]>::is_empty))
+        && (state.clips() || masked || view.with_children(<[NshView]>::is_empty))
     {
         return;
     }
+    // The mask's brush; a mask that lets nothing through hides it all.
+    let mask = if masked {
+        match crate::decor::mask_brush(cx, &state) {
+            Some(brush) => Some((brush, state.frame.size)),
+            None => return,
+        }
+    } else {
+        None
+    };
     // Drawn above a web view reached before it, if any.
     cx.realize();
     let layered = crate::decor::layered(&state);
@@ -1142,6 +1178,13 @@ fn draw_view_inner(
             Some(area) => cx.push_opacity_within(opacity, area),
             None => cx.push_opacity(opacity),
         }
+    }
+    // Masked after the filters (drawn inside it), as CSS does: the brush's
+    // alpha fades all the view draws, and what overflows its box is cut.
+    if let Some((brush, size)) = &mask {
+        let (w, h) = (size.width.0, size.height.0);
+        let geometry = cx.rounded_geometry(crate::geom::rect(0.0, 0.0, w, h), [0.0; 4]);
+        cx.push_mask(brush, geometry, rect_f(0.0, 0.0, w, h));
     }
     if let Some((rect, radii)) = clip_path {
         cx.push_clip_rounded(rect, radii.to_array().map(|r| r.0));
@@ -1167,6 +1210,9 @@ fn draw_view_inner(
     cx.alpha = alpha;
     cx.fade = fade;
     if clip_path.is_some() {
+        cx.pop();
+    }
+    if mask.is_some() {
         cx.pop();
     }
     if grouped {
@@ -1300,7 +1346,8 @@ pub(crate) fn drawn_area(view: &NshView) -> Option<D2D_RECT_F> {
         right: w + o,
         bottom: h + o,
     };
-    if state.clips() {
+    // A mask cuts what overflows the box, as a clip does.
+    if state.clips() || crate::decor::masked(&state) {
         return Some(area);
     }
     if state.has_unclipped_natives() {
@@ -3225,6 +3272,62 @@ mod tests {
         crate::decor::probe::reset();
         draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
         assert_eq!(crate::decor::probe::geometries(), 1);
+    }
+
+    /// A `maskImage` fades the view along its gradient and cuts a child
+    /// that overflows the view's box.
+    #[test]
+    fn a_mask_image_fades_the_view_and_cuts_its_overflow() {
+        use nsh_core::{ColorStop, Gradient, GradientKind, geometry::deg};
+        let Ok(gfx) = gfx::get() else {
+            // No Direct3D device, not even WARP.
+            return;
+        };
+        let size = (120, 40);
+        let surface = Surface::new(Default::default());
+        surface.resized(size, 1.0);
+        let root = surface.root.clone();
+        let masked = view(Some(&root), 2, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
+        {
+            let mut s = masked.state_mut();
+            s.style.background_color = Color(0xff0000ff);
+            let stop = |color| ColorStop {
+                color,
+                position: None,
+            };
+            let g = Gradient {
+                kind: GradientKind::Linear { angle: deg(90.0) },
+                stops: vec![stop(Color(0x000000ff)), stop(Color(0x00000000))],
+                repeating: false,
+            };
+            s.style.effects = Some(std::sync::Arc::new(Effects {
+                mask_images: vec![g],
+                ..Effects::default()
+            }));
+        }
+        let child = view(
+            Some(&masked),
+            4,
+            ViewKind::View,
+            rect(80.0, 0.0, 40.0, 40.0),
+        );
+        child.state_mut().style.background_color = Color(0x0000ffff);
+        let into = target(&gfx, size);
+        draw_into(&surface, &gfx, &into, 1.0, false, None, None, None).unwrap();
+        let pixels = read(&gfx, &into, size);
+        // BGRA over the surface's white: red shows as a low green channel.
+        let px = |x: u32| {
+            let i = ((20 * size.0 + x) * 4) as usize;
+            [pixels[i], pixels[i + 1], pixels[i + 2]]
+        };
+        assert!(px(2)[1] < 16, "red at the start: {:?}", px(2));
+        assert!(
+            (100..160).contains(&px(50)[1]),
+            "half at the middle: {:?}",
+            px(50)
+        );
+        assert!(px(98)[1] > 240, "clear at the end: {:?}", px(98));
+        assert_eq!(px(110), [255; 3], "the overflowing child is cut");
     }
 
     /// Damage that meets a parent's own decoration repaints it and the

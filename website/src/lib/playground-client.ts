@@ -173,6 +173,7 @@ export async function mountPlayground(root: HTMLElement) {
       // basicSetup's keymap binds Mod-Enter to insertBlankLine; earlier wins.
       keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       basicSetup,
+      EditorView.contentAttributes.of({ 'aria-label': t.editor }),
       javascript({ jsx: true, typescript: true }),
       syntaxHighlighting(classHighlighter),
       EditorView.updateListener.of((update) => {

@@ -2014,8 +2014,9 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta and `repeat` for an
-/// auto-repeat.
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
+/// page's time origin, the clock of the touches' time).
 ///
 /// The core builds the event, decides from the mounted `captureKeys` rules
 /// of `id` and its enabled ancestors whether the policy took this
@@ -2044,6 +2045,7 @@ pub unsafe extern "C" fn nsh_key_event(
     code_len: usize,
     modifiers: u32,
     repeat: u32,
+    time: f64,
 ) -> f64 {
     // SAFETY: guaranteed by the caller.
     let key = unsafe { string(key, key_len) };
@@ -2062,6 +2064,7 @@ pub unsafe extern "C" fn nsh_key_event(
     event.code = nsh_core::element::SharedString::from(code);
     event.modifiers = modifiers;
     event.repeat = repeat != 0;
+    event.timestamp = time;
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {

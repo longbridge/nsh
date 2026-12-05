@@ -6,7 +6,7 @@
 
 use super::{
     Part,
-    locale::{Dates, Field, english_names},
+    locale::{Dates, Field, Locale, english_names},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,7 +93,8 @@ pub(crate) struct Format {
     pub(crate) hour: Option<Num>,
     pub(crate) minute: Option<Num>,
     pub(crate) second: Option<Num>,
-    /// Digits of the second's fraction (0–3).
+    /// Digits of the second's fraction (0–3), after the language's decimal
+    /// separator.
     pub(crate) fraction: u8,
     /// `None`: the locale's.
     pub(crate) hour_cycle: Option<HourCycle>,
@@ -207,7 +208,8 @@ fn zone_name(
 /// The parts of the time `ms` (milliseconds since the epoch), written
 /// `offset` minutes east of UTC (the zone's offset at that time), the zone
 /// named by `abbr` where it has one (a named zone's: `EST`) and by `long`
-/// where the data has that (`Eastern Standard Time`).
+/// where the data has that (`Eastern Standard Time`). A second's fraction
+/// follows the language's decimal separator.
 pub(crate) fn format(
     ms: f64,
     offset: i32,
@@ -215,12 +217,13 @@ pub(crate) fn format(
     abbr: Option<&str>,
     long: Option<&str>,
     f: &Format,
-    dates: &Dates,
+    locale: &Locale,
 ) -> Vec<Part> {
+    let dates = &locale.dates;
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
     let date = date_parts(&c, f, dates);
-    let time = time_parts(&c, f, dates, zone, offset, abbr, long);
+    let time = time_parts(&c, f, locale, zone, offset, abbr, long);
     let has_date = !date.is_empty();
     parts.extend(date);
     if has_date && !time.is_empty() {
@@ -361,12 +364,13 @@ fn date_parts(c: &Civil, f: &Format, dates: &Dates) -> Vec<Part> {
 fn time_parts(
     c: &Civil,
     f: &Format,
-    dates: &Dates,
+    locale: &Locale,
     zone: Zone,
     offset: i32,
     abbr: Option<&str>,
     long: Option<&str>,
 ) -> Vec<Part> {
+    let (dates, numbers) = (&locale.dates, &locale.numbers);
     let mut parts = Vec::new();
     let cycle = f.cycle(dates);
     let twelve = matches!(cycle, HourCycle::H11 | HourCycle::H12);
@@ -412,7 +416,7 @@ fn time_parts(
     }
     if f.fraction > 0 {
         if !clock.is_empty() {
-            literal(&mut clock, ".");
+            literal(&mut clock, &numbers.decimal);
         }
         let digits = format!("{:03}", c.millisecond);
         field(
@@ -476,7 +480,7 @@ mod tests {
 
     fn fmt(tag: &str, f: Format) -> String {
         let locale = resolve(&[tag.to_owned()], "en-US");
-        format(T, 0, Zone::Utc, None, None, &f, &locale.dates)
+        format(T, 0, Zone::Utc, None, None, &f, &locale)
             .into_iter()
             .map(|p| p.value)
             .collect()
@@ -667,6 +671,8 @@ mod tests {
             ..TIME
         };
         assert_eq!(fmt("en-US", fraction), "15:04:05.67");
+        // After the language's decimal separator, as browsers write it.
+        assert_eq!(fmt("de-DE", fraction), "15:04:05,67");
         let zone = Format {
             zone_name: Some(ZoneName::Short),
             ..TIME
@@ -696,7 +702,7 @@ mod tests {
                 zone_name: Some(ZoneName::Short),
                 ..TIME
             },
-            &locale.dates,
+            &locale,
         )
         .into_iter()
         .map(|p| p.value)

@@ -249,7 +249,20 @@ first and the next press moves past it (`inline_node_beside`, prosemirror-view's
 shows it as `selected`, the caret being hidden. An atom drawn without a node view (a built-in image), or whose spec
 turns `selectable` off (a mention, a hard break), is stepped over as one character. An Escape none of them takes collapses
 a selection to its head; with nothing selected, in a terminal, it blurs the editor, so the focus can leave it (Escape
-stays bound for the plugins' own, a suggestion's).
+stays bound for the plugins' own, a suggestion's). The keyboard's trackpad on iOS 17 and later (the space bar held, two
+fingers on an iPad's keyboard) moves the editor's caret, not the sink's: the sink listens to the internal
+`onFloatingCursor` (`EventKind::FloatingCursor`: `phase` `start`, `move` or `end`, and `position`, the trackpad's point
+in the sink), so UIKit's floating cursor, which walks the caret through the text the sink holds, does not run
+(`Rv::floating_cursor`). Only the point's moves count: each puts the caret at the text nearest the caret's middle at the
+start moved by as much (`hit`, anywhere in the document, scrolled into view), as a text view's floating cursor. The
+point goes as far as the content box's edges or, along a table's rows, as the table's first and last columns
+(`table_reach`), which the table scrolls to show; a move past them moves the start on, so turning back moves the caret
+at once. When the caret's table scrolls sideways to show it, the start moves with what the table shows
+(`Floating::table`), or the caret would run a column ahead at each move. The caret is drawn steady meanwhile, the sink
+keeps the text it held at the start, and the end (or the sink's blur, as UIKit reports the end to the input that has the
+focus then) sets the sink to the text before the caret. During a composition the trackpad leaves the caret alone. iOS 15
+and 16 bound the trackpad's point to the sink, a point wide, so there the input does not report it and UIKit's floating
+cursor runs (`reports_trackpad`).
 Presses: a node view's `handle_event`, the plugins' click hooks (`handle_click_on` per ancestor, then
 `handle_click`, double and triple likewise), then a caret (Shift extends), a word, the textblock or a node selection (a press inside an inline node view's box
 selects its node without Shift or Mod: `inline_view_at`, after prosemirror-view's `selectClickedLeaf`; an inline
@@ -351,9 +364,10 @@ Each table's handles and grips are a region of their own (`table_controls`), pla
 (`Rv::table_layout`). Every block reports its frame in an event of its own, so a region over all the tables, run again
 on `layout_rev`, laid every table out again for each block: the first commit of a long document with tables grew with
 its square. A table's region follows its own revision (`Rv::watch_table`), which `Rv::table_moved` moves when the
-table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::table_holders` lists the tables
-in each box, the document's included), and the selection's table (a memo of its block) wakes only the two tables a
-change of it concerns. The drop line is a region of its own too (`drop_line`).
+table's frame, a cell's frame, or the frame or inset of a box around it changes (`Tree::tables` lists the
+document's tables in order, and `Tree::table_holders` those in each other box), and the selection's table
+(a memo of its block) wakes only the two tables a change of it concerns. The drop line is a region of its own too
+(`drop_line`).
 
 ## The JS API (`rich_editor/js/`)
 

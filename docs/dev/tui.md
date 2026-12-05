@@ -983,6 +983,9 @@ vocabulary, and `all` captures keys no shortcut can name too. It is re-read on e
 unmounting a rule applies at once. A native control keeps its own keys: while a text field or the Minibuffer has
 the keys, views hear no raw transitions, and a capture around the field cannot intercept what is typed into it.
 
+A terminal sends no time with its input, so a `KeyEvent`'s `timestamp` is when the host read the key, in
+milliseconds on `Pointer::epoch`, the origin its drags' touches count from.
+
 What a `KeyEvent` can say follows the input source. A plain terminal, or a legacy one, sends presses: a press
 is a key down, and the host invents no release, repeat or physical code for it. A release and an auto-repeat
 are sent only by a source that reports event types: the kitty keyboard protocol, which the standalone host

@@ -673,6 +673,9 @@ struct Cx {
     /// How many lists the blocks being made are in (a copy keeps the depth
     /// it was made at, for content made later).
     list_depth: std::cell::Cell<u8>,
+    /// Inside a checked task item's content: its muted, struck-through
+    /// style is inherited, so the items nested in it reset it.
+    in_done: std::cell::Cell<bool>,
     /// Which task item of the document the next one made is (a copy keeps
     /// its place, for content made later).
     task: std::cell::Cell<u32>,
@@ -716,6 +719,7 @@ impl Cx {
             highlighter: use_context::<CodeHighlighter>(),
             caret_placed: Rc::default(),
             list_depth: std::cell::Cell::new(0),
+            in_done: std::cell::Cell::new(false),
             task: std::cell::Cell::new(0),
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
@@ -1274,15 +1278,22 @@ impl Cx {
                         .line_through()
                         .text_decoration_color(move || theme().muted_foreground.opacity(0.6))
                 });
-            let row = view().flex_row().map(|v| {
-                if terminal {
-                    v
-                } else if task {
-                    v.gap(px(8.0)).ps(px(1.5))
-                } else {
-                    v.ps(px(LIST_INDENT))
-                }
-            });
+            // A checked item's style is its own: an item nested in one,
+            // its marker included, takes the document's again.
+            let row = view()
+                .flex_row()
+                .when(self.in_done.get(), |v| {
+                    v.text_color(move || theme().foreground).no_underline()
+                })
+                .map(|v| {
+                    if terminal {
+                        v
+                    } else if task {
+                        v.gap(px(8.0)).ps(px(1.5))
+                    } else {
+                        v.ps(px(LIST_INDENT))
+                    }
+                });
             // Before the content when a box, inside it (placed over the
             // indent) when a bullet or a number.
             // In a terminal the marker is text before the content, always.
@@ -1295,7 +1306,9 @@ impl Cx {
             // the texts in tree order, and a marker comes before the
             // item's text and its nested lists, as it reads.
             let content = content.child(inside);
+            let in_done = self.in_done.replace(done);
             let content = self.blocks(content, &item.children, &key, tail && i + 1 == n);
+            self.in_done.set(in_done);
             self.part(row, Part::ListItem)
                 .child(before)
                 .child(self.part(content, Part::ListItemContent))

@@ -943,18 +943,24 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn diagonal_resize_cursors_keep_their_axes() {
+fn resize_cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
         ("nwse-resize", Cursor::NwseResize),
-        ("nw-resize", Cursor::NwseResize),
-        ("se-resize", Cursor::NwseResize),
+        ("nw-resize", Cursor::NwResize),
+        ("se-resize", Cursor::SeResize),
         ("nesw-resize", Cursor::NeswResize),
-        ("ne-resize", Cursor::NeswResize),
-        ("sw-resize", Cursor::NeswResize),
-        ("ew-resize", Cursor::ColResize),
-        ("ns-resize", Cursor::RowResize),
+        ("ne-resize", Cursor::NeResize),
+        ("sw-resize", Cursor::SwResize),
+        ("col-resize", Cursor::ColResize),
+        ("row-resize", Cursor::RowResize),
+        ("ew-resize", Cursor::EwResize),
+        ("ns-resize", Cursor::NsResize),
+        ("n-resize", Cursor::NResize),
+        ("e-resize", Cursor::EResize),
+        ("s-resize", Cursor::SResize),
+        ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
     ] {
         let mut inline = Style::default();
@@ -1286,6 +1292,17 @@ fn variants() {
     };
     let (s, _) = styled_with("pt-1 ios:pt-3 web:pt-5", web, (390.0, 844.0), 0);
     assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(20.0));
+    let other = ClassEnvironment {
+        platform: Platform::Other,
+        ..ClassEnvironment::default()
+    };
+    let (s, _) = styled_with(
+        "pt-1 ios:pt-3 android:pt-5 web:pt-6",
+        other,
+        (390.0, 844.0),
+        0,
+    );
+    assert_eq!(s.layout.padding.top, taffy::LengthPercentage::length(4.0));
     let (s, _) = styled_with(
         "w-screen h-screen",
         ClassEnvironment::default(),

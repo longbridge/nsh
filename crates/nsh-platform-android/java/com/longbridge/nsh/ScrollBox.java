@@ -543,6 +543,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (y != Integer.MIN_VALUE) {
                 scrollTo(getScrollX(), y);
                 if (glide.consumed(y, getScrollY())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollY());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -630,6 +634,10 @@ final class ScrollBox extends FrameLayout implements Node {
             if (x != Integer.MIN_VALUE) {
                 scrollTo(x, getScrollY());
                 if (glide.consumed(x, getScrollX())) postInvalidateOnAnimation();
+                // Run into the end: the platform's fling takes the velocity left, from the end, into its
+                // edge effect (the stretch, the glow before Android 12), as its own fling does
+                int left = glide.absorb(getScrollX());
+                if (left != 0) super.fling(left);
             }
         }
 
@@ -983,10 +991,14 @@ final class ScrollBox extends FrameLayout implements Node {
      * many rows sped up and ran far past where it would have stopped.
      */
     private static final class Glide {
+        /** {@code OverScroller}'s default duration, which {@code ScrollView.smoothScrollBy} uses. */
+        private static final int SMOOTH_SCROLL_MS = 250;
         private final OverScroller curve;
         private int shift;
         private int last;
         private boolean bounded;
+        /** The bounded curve's end and direction. */
+        private int max, dir;
 
         Glide(Context context) {
             curve = new OverScroller(context);
@@ -994,6 +1006,8 @@ final class ScrollBox extends FrameLayout implements Node {
 
         void start(int pos, int velocity, int max, boolean bounces) {
             bounded = bounces;
+            this.max = Math.max(0, max);
+            dir = Integer.signum(velocity);
             shift = 0;
             last = 0;
             if (bounded) {
@@ -1007,6 +1021,20 @@ final class ScrollBox extends FrameLayout implements Node {
                 // A layout or anchor adjustment must not restart the curve.
                 curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
             }
+        }
+
+        /**
+         * An animated scroll command from {@code from} to {@code to}: the platform's smooth scroll
+         * ({@code ScrollView.smoothScrollTo}, the same curve and duration), run here so it moves with the core's
+         * anchoring scrolls ({@link #shift}) as a fling does. The platform's keeps its scroller private: an
+         * anchoring {@code ScrollBy} during it (a row measured at its real size while a list scrolls to it) lasted
+         * one frame, and the animation then went on to the target it had, short of the row by its growth.
+         */
+        void scrollTo(int from, int to) {
+            bounded = true;
+            shift = 0;
+            last = 0;
+            curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
         }
 
         void shift(int d) {
@@ -1029,6 +1057,25 @@ final class ScrollBox extends FrameLayout implements Node {
             int target = current + (pos - last);
             last = pos;
             return target;
+        }
+
+        /**
+         * The velocity (px/s, signed) left when a bounded glide runs into
+         * the end it heads for, at {@code actual}, ending the glide; else 0.
+         * The curve stops dead there (no overfling, see {@link #start}).
+         */
+        int absorb(int actual) {
+            // Called right after a frame of the curve: the frame that reaches the end also finishes it
+            if (!bounded || dir == 0) return 0;
+            int pos = curve.getCurrX();
+            if (dir > 0 ? pos < max : pos > 0) return 0;
+            int velocity = Math.round(curve.getCurrVelocity()) * dir;
+            stop();
+            dir = 0;
+            // Content shifted under it (anchoring): the view is not where the curve is, so not at its end. Content
+            // that grew at the end lets the platform fling carry on into it, as a platform fling would
+            if (actual != pos + shift) return 0;
+            return velocity;
         }
 
         boolean consumed(int target, int actual) {
@@ -1068,7 +1115,15 @@ final class ScrollBox extends FrameLayout implements Node {
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
-        if (scroller instanceof ScrollView) {
+        // A glide in flight (a fling, an earlier command) gives way to the command.
+        Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
+                : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
+        if (glide != null) glide.stop();
+        if (animated && glide != null) {
+            if (horizontal) glide.scrollTo(scroller.getScrollX(), toX);
+            else glide.scrollTo(scroller.getScrollY(), toY);
+            scroller.postInvalidateOnAnimation();
+        } else if (scroller instanceof ScrollView) {
             if (animated) ((ScrollView) scroller).smoothScrollTo(toX, toY);
             else scroller.scrollTo(toX, toY);
         } else {

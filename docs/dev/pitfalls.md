@@ -157,6 +157,21 @@ Things that were found the hard way. Read the section of the area you change bef
   become the first responder and take typed text. Without it a hidden input (the `Editor`'s sink at its caret) takes
   the touches of whatever lies under it. A JS responder that blocks also cancels the `PressRecognizer`s of the views
   around it (`set_js_responder`): they keep tracking a finger a descendant took, and its lift was a press on them.
+- **The keyboard's trackpad moves the first responder's own caret through its own text** (UIKit's floating cursor: the
+  space bar held, two fingers on an iPad's keyboard): the keyboard calls the input's `beginFloatingCursorAtPoint:` /
+  `updateFloatingCursorAtPoint:` / `endFloatingCursor`, at every point also selects the input's text there
+  (`closestPositionToPoint:`, then `setSelectedTextRange:`), and after a flick moves the caret on by a line or a
+  paragraph of that text. In a sink, a point wide and holding only some of the text before the caret, the caret
+  moved only within that text, never past where it started. An input that listens to `onFloatingCursor` (the
+  `RichEditor`'s sink; `input.rs`) reports the three calls instead of calling UIKit's, and answers
+  `closestPositionToPoint:` with its caret until the end while it has the focus (the keyboard sends the end to
+  whichever input has it then); a flick still moves its caret through its text. Without UIKit's session
+  (`_UITextFloatingCursorSession`) iOS 17 and later do not bound the point
+  (`boundedDeltaForTranslation:cursorLocationBase:` is zero); the legacy selection view, all iOS 15 and 16 have,
+  bounds it to the input's selection clip rect or its `textInputView`'s bounds
+  (`-[UITextSelectionView floatingCursorPositionForPoint:lineSnapping:]`), which for a sink is a point by 16 (read
+  from UIKit's code, not tried on those versions). So an input reports the trackpad only where
+  `UITextSelectionDisplayInteraction` exists (iOS 17 and later, `reports_trackpad`); iOS 15 and 16 keep UIKit's.
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
@@ -682,7 +697,11 @@ Things that were found the hard way. Read the section of the area you change bef
   and the visible rows jumped by it, while a slow drag over the same rows kept them still. `VScroll` and `HScroll` run
   their flings themselves (`ScrollBox.Glide`: the platform's `OverScroller.fling` arguments, plus the shifts
   `scrollByPx` applied). Starting a new fling from the moved position instead goes farther than the rest of the curve:
-  repeated over a run of measured rows it sped the fling up and ran it far past its end.
+  repeated over a run of measured rows it sped the fling up and ran it far past its end. Animated scroll commands
+  (`scrollToIndex`, `scrollToEnd`, `scrollTo` with `animated`) are the same: `smoothScrollTo` keeps its animation in
+  that private scroller, so a list scrolled to a new row at its end went back by the row's growth past its estimate
+  once the animation ran on to the target it started with. They run in the glide too (`Glide.scrollTo`: the platform's
+  `startScroll` and duration), and any command stops the glide in flight.
 - **Android, safe area**: `NshView` reports only the parts of the system bars / keyboard that overlap it (like UIKit's
   `safeAreaInsets`), so embedded views below a toolbar get no top inset. Overlays use the same overlap (`topInset()`).
 - **Android, dev assets come over plain HTTP**, which apps block by default (API 28+): the dev host APK and `nsh-dev.aar` set

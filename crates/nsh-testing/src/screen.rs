@@ -334,6 +334,8 @@ struct View {
     selected: bool,
     /// Its `accessibilityState`.
     accessibility_state: AccessibilityState,
+    /// Hidden from assistive technologies (`accessibilityElementsHidden` / `aria-hidden`).
+    accessibility_hidden: bool,
     /// A composite input's document text, distinct from its keyboard sink.
     value_text: Option<Arc<str>>,
     /// Its `accessibilityLevel`.
@@ -787,6 +789,7 @@ impl Screen {
                 view.key_parent = props.key_parent;
                 view.selected = props.accessibility.state.selected;
                 view.accessibility_state = props.accessibility.state;
+                view.accessibility_hidden = props.accessibility.hidden;
                 view.value_text = props
                     .accessibility
                     .value
@@ -977,6 +980,7 @@ impl Screen {
                 nsh_core::desktop::DesktopCommand::PopupMenu { items, .. } => {
                     self.menu = Some(items.clone());
                 }
+                nsh_core::desktop::DesktopCommand::ClosePopupMenu => self.menu = None,
                 nsh_core::desktop::DesktopCommand::SetMenu(items) => {
                     self.app_menu = items.clone();
                 }
@@ -1242,10 +1246,18 @@ impl Screen {
         &self,
         selector: Option<&str>,
     ) -> Result<Option<AccessibilityNode>, String> {
+        let nodes = self.layout_nodes();
         let target = match selector {
             Some(selector) => {
                 let parsed = Selector::parse(selector)?;
-                match self.resolve(&parsed)[..] {
+                let visible: Vec<NodeId> = self
+                    .resolve(&parsed)
+                    .into_iter()
+                    .filter(|&id| {
+                        nodes.iter().any(|n| n.id == id) && !self.is_accessibility_hidden(id)
+                    })
+                    .collect();
+                match visible[..] {
                     [id] => Some(id),
                     [] => return Ok(None),
                     ref all => return Err(format!("`{selector}` matches {} views", all.len())),
@@ -1253,10 +1265,6 @@ impl Screen {
             }
             None => None,
         };
-        let nodes = self.layout_nodes();
-        if target.is_some_and(|id| !nodes.iter().any(|n| n.id == id)) {
-            return Ok(None);
-        }
         let mut children: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
         for n in &nodes {
             children.entry(n.parent).or_default().push(n.id);
@@ -1264,6 +1272,19 @@ impl Screen {
         Ok(Some(
             self.accessibility_node(target.unwrap_or(ROOT), &children),
         ))
+    }
+
+    fn is_accessibility_hidden(&self, mut id: NodeId) -> bool {
+        while let Some(v) = self.nodes.get(&id) {
+            if v.accessibility_hidden {
+                return true;
+            }
+            let Some(parent) = v.parent else {
+                break;
+            };
+            id = parent;
+        }
+        false
     }
 
     fn accessibility_node(
@@ -1296,6 +1317,9 @@ impl Screen {
             let Some(v) = self.nodes.get(&c) else {
                 continue;
             };
+            if v.accessibility_hidden {
+                continue;
+            }
             if v.role != AccessibilityRole::None || v.label.is_some() {
                 node.children.push(self.accessibility_node(c, children));
             } else if let Some(inner) = children.get(&c) {
@@ -2929,11 +2953,14 @@ impl Screen {
         }
         let mut texts = Vec::new();
         let mut stack = vec![id];
-        while let Some(id) = stack.pop() {
-            if let Some(text) = self.nodes.get(&id).and_then(|v| v.text.as_deref()) {
+        while let Some(cur) = stack.pop() {
+            if cur != id && self.nodes.get(&cur).is_some_and(|v| v.accessibility_hidden) {
+                continue;
+            }
+            if let Some(text) = self.nodes.get(&cur).and_then(|v| v.text.as_deref()) {
                 texts.push(text.trim());
             }
-            if let Some(children) = self.children.get(&id) {
+            if let Some(children) = self.children.get(&cur) {
                 stack.extend(children.iter().rev());
             }
         }
@@ -3439,8 +3466,7 @@ impl Screen {
                 return false;
             };
             if let Some(input) = &v.input {
-                return input.config.editable
-                    && v.focusable != Some(false)
+                return v.focusable.unwrap_or(input.config.editable)
                     && !self.disabled_from(id, None);
             }
             // A link in a text view is a stop after it, in text order
@@ -3496,7 +3522,7 @@ impl Screen {
             return false;
         }
         if let Some(input) = &v.input {
-            return input.config.editable && v.focusable != Some(false);
+            return v.focusable.unwrap_or(input.config.editable);
         }
         // A link in a text view is a stop after it, in text order
         // (`TextLink::focus_stop`).
@@ -4544,5 +4570,106 @@ mod tests {
         screen.apply(&batch(vec![linked(Vec::new())]));
         assert_eq!(pick(&screen, "Privacy"), Pick::None);
         assert_eq!(screen.span(102), None);
+    }
+
+    #[test]
+    fn accessibility_tree_and_names_skip_accessibility_hidden_subtrees() {
+        let mut screen = Screen::default();
+        let props = |id, mut edit: Box<dyn FnMut(&mut nsh_core::ViewProps)>| {
+            let mut p = nsh_core::ViewProps::default();
+            edit(&mut p);
+            MountItem::ViewProps {
+                id,
+                props: Box::new(p),
+            }
+        };
+        let label_text = |id, value: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: value.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::View),
+            create(5, ViewKind::Text),
+            create(6, ViewKind::View),
+            create(7, ViewKind::Text),
+            frame(2, 0.0, 0.0, 400.0, 200.0),
+            frame(3, 0.0, 0.0, 200.0, 40.0),
+            frame(4, 0.0, 0.0, 100.0, 40.0),
+            frame(5, 0.0, 0.0, 100.0, 40.0),
+            frame(6, 0.0, 40.0, 200.0, 40.0),
+            frame(7, 0.0, 0.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 3),
+            insert(3, 4),
+            insert(4, 5),
+            insert(2, 6),
+            insert(6, 7),
+            props(
+                3,
+                Box::new(|p| {
+                    p.test_id = Some("hidden-wrap".into());
+                    p.accessibility.hidden = true;
+                }),
+            ),
+            props(
+                4,
+                Box::new(|p| {
+                    p.test_id = Some("hidden-btn".into());
+                    p.accessibility.role = AccessibilityRole::Button;
+                }),
+            ),
+            label_text(5, "Hidden"),
+            props(
+                6,
+                Box::new(|p| {
+                    p.test_id = Some("shown-btn".into());
+                    p.accessibility.role = AccessibilityRole::Button;
+                }),
+            ),
+            label_text(7, "Shown"),
+        ]));
+
+        let tree = screen.accessibility(None).unwrap().unwrap();
+        assert_eq!(tree.children.len(), 1);
+        assert_eq!(tree.children[0].name, "Shown");
+        assert!(
+            screen
+                .accessibility(Some("id:hidden-btn"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            screen
+                .accessibility(Some("id:hidden-wrap"))
+                .unwrap()
+                .is_none()
+        );
+
+        // A visible button whose decorative child is accessibility_hidden omits the hidden text from its name.
+        screen.apply(&batch(vec![
+            create(8, ViewKind::Text),
+            frame(8, 100.0, 0.0, 40.0, 40.0),
+            insert(6, 8),
+            props(8, Box::new(|p| p.accessibility.hidden = true)),
+            label_text(8, "Decorative"),
+        ]));
+        let shown = screen.accessibility(Some("id:shown-btn")).unwrap().unwrap();
+        assert_eq!(shown.name, "Shown");
+
+        // One visible and one accessibility_hidden button with the same name must resolve
+        // to the visible button instead of erroring as ambiguous.
+        screen.apply(&batch(vec![label_text(5, "Shown")]));
+        let by_role = screen
+            .accessibility(Some("role:button[Shown]"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(by_role.name, "Shown");
     }
 }

@@ -116,16 +116,17 @@ use windows::{
                 CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
                 CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
                 EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
-                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
-                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
-                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
-                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
-                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_USECTF, TM_MULTICODEPAGE,
-                TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
-                TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
-                TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
-                TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE, TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY,
-                TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE, TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
+                EM_SETEDITSTYLEEX, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
+                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
+                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
+                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
+                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT,
+                SES_EX_NOACETATESELECTION, SES_USECTF, TM_MULTICODEPAGE, TM_MULTILEVELUNDO,
+                TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL, TXTBIT_CHARFORMATCHANGE,
+                TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE, TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE,
+                TXTBIT_HIDESELECTION, TXTBIT_MAXLENGTHCHANGE, TXTBIT_MULTILINE,
+                TXTBIT_PARAFORMATCHANGE, TXTBIT_READONLY, TXTBIT_RICHTEXT, TXTBIT_SCROLLBARCHANGE,
+                TXTBIT_USEPASSWORD, TXTBIT_WORDWRAP,
             },
             Input::{
                 Ime::{
@@ -1130,6 +1131,21 @@ impl InputState {
         if self.use_gdi.get() == resolved.gdi_custom {
             self.font_generation.set(generation);
         }
+        // RichEdit blends an acetate selection (its default) from
+        // COLOR_HIGHLIGHT, so an explicit `selectionColor` would never show
+        // as set: turn acetate off for it, and restore it when the color
+        // goes away or is transparent (fields that draw their own
+        // selection, such as OTP boxes, set a transparent color).
+        let acetate_off = config.selection_color.is_some_and(|c| alpha(c) > 0.0);
+        e.send(
+            EM_SETEDITSTYLEEX,
+            if acetate_off {
+                SES_EX_NOACETATESELECTION as usize
+            } else {
+                0
+            },
+            SES_EX_NOACETATESELECTION as isize,
+        );
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
@@ -4453,6 +4469,33 @@ mod tests {
         );
         value(&view, text, 1);
         (view, input, cfg)
+    }
+
+    /// An explicit opaque `selectionColor` turns acetate selection off, so
+    /// RichEdit paints it as set instead of blending it toward the system
+    /// window color; without one (or a transparent one, as OTP fields set)
+    /// acetate keeps its default.
+    #[test]
+    fn an_explicit_selection_color_turns_acetate_selection_off() {
+        use windows::Win32::UI::Controls::RichEdit::EM_GETEDITSTYLEEX;
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 505, "Segoe UI", "ab");
+        let acetate_off = |input: &InputState| {
+            editor(input).send(EM_GETEDITSTYLEEX, 0, 0).0.0 as u32 & SES_EX_NOACETATESELECTION != 0
+        };
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x4772_b3ff));
+        config(&surface, &view, &cfg);
+        assert!(acetate_off(&input));
+
+        cfg.selection_color = Some(Color(0x0000_0000));
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
+
+        cfg.selection_color = None;
+        config(&surface, &view, &cfg);
+        assert!(!acetate_off(&input));
     }
 
     #[test]

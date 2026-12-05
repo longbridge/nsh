@@ -239,6 +239,18 @@ pub(crate) enum Cursor {
     ResizeNwse,
     /// Resize northeast and southwest.
     ResizeNesw,
+    /// A column divider (arrows on both sides of a bar).
+    ResizeColumn,
+    /// A row divider.
+    ResizeRow,
+    /// Move the top edge up.
+    ResizeUp,
+    /// Move the bottom edge down.
+    ResizeDown,
+    /// Move the left edge left.
+    ResizeLeft,
+    /// Move the right edge right.
+    ResizeRight,
     /// Busy.
     Wait,
     /// Working in the background.
@@ -693,10 +705,17 @@ fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        C::ColResize => Cursor::ResizeColumn,
+        C::RowResize => Cursor::ResizeRow,
+        C::EwResize => Cursor::ResizeEw,
+        C::NsResize => Cursor::ResizeNs,
+        C::NResize => Cursor::ResizeUp,
+        C::SResize => Cursor::ResizeDown,
+        C::WResize => Cursor::ResizeLeft,
+        C::EResize => Cursor::ResizeRight,
+        // GPUI has no single-arrow diagonal cursors.
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }
@@ -1533,6 +1552,9 @@ pub(crate) fn notify_raw(surface: &Surface, raw: &crate::keys::RawKey) -> bool {
     // the platform's default, so the mounted rules are read here.
     let captured = captures(surface, &view, raw.stroke());
     event.default_prevented = captured;
+    // GPUI gives a key no time of its own: it is timed as it arrives, on
+    // the clock of the pointer's touches.
+    event.timestamp = surface.clock() * 1000.0;
     let kind = if raw.down {
         EventKind::KeyDown
     } else {
@@ -4113,6 +4135,13 @@ mod tests {
         assert_eq!(css_cursor(C::None), Some(Cursor::Hidden));
         assert_eq!(css_cursor(C::NwseResize), Some(Cursor::ResizeNwse));
         assert_eq!(css_cursor(C::NeswResize), Some(Cursor::ResizeNesw));
+        // Dividers keep their barred cursors; edges get plain arrows (#4535).
+        assert_eq!(css_cursor(C::ColResize), Some(Cursor::ResizeColumn));
+        assert_eq!(css_cursor(C::RowResize), Some(Cursor::ResizeRow));
+        assert_eq!(css_cursor(C::EwResize), Some(Cursor::ResizeEw));
+        assert_eq!(css_cursor(C::NsResize), Some(Cursor::ResizeNs));
+        assert_eq!(css_cursor(C::EResize), Some(Cursor::ResizeRight));
+        assert_eq!(css_cursor(C::NResize), Some(Cursor::ResizeUp));
     }
 
     #[test]
