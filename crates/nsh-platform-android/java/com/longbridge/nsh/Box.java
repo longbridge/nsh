@@ -680,7 +680,11 @@ class Box extends ViewGroup implements Node, NshView.ShaderFrames {
         float inset = clip && decor.rounded() && decor.hasBorder() && decor.uniformBorder() ? decor.borderWidths[0] : 0;
         if ((decor.needsPathClip(clip) || inset > 0) && content == null) {
             Path shape = decor.shape(new Rect(0, 0, getWidth(), getHeight()), inset, clipPath);
-            if (decor.continuous && canvas.isHardwareAccelerated() && outside(shape, inset)) {
+            // Not over a web view: {@link #drawInCorners} draws the children once per piece, a
+            // corner's through a layer, and the WebView's Vulkan functor aborts when a frame
+            // draws it that way (SIGTRAP in `WebViewFunctor::drawVk`, WebView 157 on Android
+            // 17). A box holding one clips to the path instead, which draws its children once.
+            if (decor.continuous && canvas.isHardwareAccelerated() && !StackBox.showsWebView(this) && outside(shape, inset)) {
                 drawInCorners(canvas);
                 return;
             }

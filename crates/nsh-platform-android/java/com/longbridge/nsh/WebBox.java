@@ -112,6 +112,9 @@ final class WebBox extends WidgetBox {
             if (p instanceof StackBox.ScreenBox && ((View) p).getLayerType() == View.LAYER_TYPE_HARDWARE) {
                 ((View) p).setLayerType(View.LAYER_TYPE_NONE, null);
             }
+            // A box that clips to continuous corners draws differently over a web view
+            // ({@link Box#drawChildren}): it records its drawing anew.
+            if (p instanceof Box) ((View) p).invalidate();
         }
     }
 
