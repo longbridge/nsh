@@ -273,7 +273,6 @@ pub use crate::element::{
 #[allow(deprecated)]
 pub use crate::element::{Modal, Screen, Stack};
 #[allow(deprecated)]
-pub use crate::element::{VirtualList, virtual_list};
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::element::{background, blocking};
 /// The app's host ([`crate::host_channel`]; TS: `nsh`'s `host`).
