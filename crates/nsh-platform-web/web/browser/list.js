@@ -111,6 +111,7 @@ export function createLists(invoke, values, reactive, dom, live, wake) {
         try {
         const existing = state.cells.get(slotId);
         if (existing) { existing.index.set(first); continue; }
+        if (first >= reactive.untracked(() => state.items().length)) continue;
         const entry = reactive.runWithOwner(state.owner, () => reactive.root(dispose => {
           const index = reactive.signal(first);
           let previous;
