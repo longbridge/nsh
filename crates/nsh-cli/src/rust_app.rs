@@ -3365,7 +3365,7 @@ incremental = false
                 self.bin("test"),
                 self.nsh.dep("nsh-core", ""),
                 self.nsh.dep("nsh-testing", ", features = [\"js\"]"),
-                self.nsh.dep("nsh-base", ""),
+                self.nsh.dep("nsh-base", ", features = [\"emoji-picker\"]"),
                 self.dependencies(),
                 self.hack_dependency(),
             ),
@@ -7058,6 +7058,11 @@ mod tests {
         );
         let cargo = std::fs::read_to_string(app.workspace.join("test/Cargo.toml")).unwrap();
         assert!(cargo.contains("features = [\"js\"]"), "{cargo}");
+        assert!(
+            cargo.lines().any(|line| line.starts_with("nsh-base = ")
+                && line.contains("features = [\"emoji-picker\"]")),
+            "{cargo}"
+        );
         assert!(super::is_root(Path::new("/app/nsh.json")));
         assert!(!super::is_root(Path::new("/app/App.tsx")));
         let _ = std::fs::remove_dir_all(&dir);
