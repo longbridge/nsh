@@ -1178,7 +1178,9 @@ impl Surface {
         self.base.borrow().is_some()
             && crate::window::shell(self.hwnd()).is_none_or(|shell| {
                 let attrs = shell.attrs();
-                attrs.transparent || attrs.backdrop != nsh_core::desktop::Backdrop::None
+                attrs.transparent
+                    || crate::shell::system_backdrop(attrs.backdrop)
+                        != nsh_core::desktop::Backdrop::None
             })
     }
 
