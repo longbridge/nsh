@@ -5545,8 +5545,21 @@ test("navigation and modal cleanup restore a view's cached style transform", () 
     player.stackChanged(stack, second);
     assert.equal(second.style.transform, "scale(0.95)");
 
+    // Navigation push parallax: op_s on the underlying page caches the new base transform
+    // without clobbering parallax, and goBack() restores the latest cached base transform.
+    player.views = new Map([[1, first], [2, second]]);
+    player.placeCorners = () => {};
+    player.endNavShader = () => {};
+    player.screenMotion = () => ({ duration: 300, fade: false });
+    player.moveScreens = Object.getPrototypeOf(player).moveScreens;
+    player.moveScreens(first, second, true);
+    assert.equal(first.style.transform, "translateX(-30%)");
+    player.op_s(["s", 1, "nsh-11111111", null, null, "translateY(16px)"]);
+    assert.equal(first.style.transform, "translateX(-30%)");
+
+    player.moveScreens = () => {};
     player.goBack(second);
-    assert.equal(first.style.transform, "translateY(8px)");
+    assert.equal(first.style.transform, "translateY(16px)");
 
     // Modal: present() restores cached _transform when entrance completes.
     const dialog = makeEl(3, "modal");

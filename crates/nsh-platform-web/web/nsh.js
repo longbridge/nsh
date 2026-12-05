@@ -820,9 +820,15 @@ function cssClass(text, weight = 2) {
   return name;
 }
 
-/** Restores a view's inline transform to its active animation or static style transform. */
+/** Marks `el`'s inline transform as transiently owned by navigation/modal motion. */
+function setTransientTransform(el, value) {
+  el._transientTransform = true;
+  el.style.transform = value;
+}
+
+/** Releases transient transform ownership and restores `el`'s active animation or static style transform. */
 function restoreTransform(el) {
-  el._slideHidden = false;
+  el._transientTransform = false;
   const base = el._animation?.transform || el._transform || "";
   if (el.style.transform !== base) el.style.transform = base;
 }
@@ -3197,7 +3203,7 @@ class Player {
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
       el._transform = nextTransform;
-      if (!el._animation.transform && !el._slideHidden) el.style.transform = nextTransform;
+      if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
     }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
@@ -3306,7 +3312,10 @@ class Player {
     // motions write a view's transform and opacity too.
     if (prop === "transform" && value === "") {
       el._animation[prop] = "";
-      restoreTransform(el);
+      if (!el._transientTransform) {
+        const base = el._transform || "";
+        if (el.style.transform !== base) el.style.transform = base;
+      }
       return;
     }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
@@ -6863,7 +6872,7 @@ class Player {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
       if (!motion.fade && old) {
         old.animate(shift(0, parallax), options);
-        old.style.transform = `translateX(${parallax}%)`;
+        setTransientTransform(old, `translateX(${parallax}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
@@ -7545,10 +7554,7 @@ class Player {
   hideModal(el, motion) {
     const frame = el._frame ?? [0, 0, ...this.size];
     const below = (this.viewportDialogs ? frame[3] : this.size[1]) - frame[1];
-    if (motion === "slide") {
-      el._slideHidden = true;
-      el.style.transform = `translateY(${below}px)`;
-    }
+    if (motion === "slide") setTransientTransform(el, `translateY(${below}px)`);
     if (motion === "fade") el.style.opacity = "0";
   }
 
