@@ -92,6 +92,62 @@ pub fn oblique(font: &CTFont) -> CFRetained<CTFont> {
     unsafe { font.copy_with_attributes(0.0, &skew, None) }
 }
 
+/// Set the OpenType weight coordinate on the selected primary and fallback
+/// faces, where they have a `wght` axis. Static faces retain the platform's
+/// trait-based matching.
+pub fn with_weights(
+    mut font: CFRetained<CTFont>,
+    fallbacks: &mut [CFRetained<CTFont>],
+    weight: u16,
+) -> CFRetained<CTFont> {
+    with_weight(&mut font, weight);
+    for fallback in fallbacks {
+        with_weight(fallback, weight);
+    }
+    font
+}
+
+fn with_weight(font: &mut CFRetained<CTFont>, weight: u16) {
+    use objc2_core_foundation::CFNumber;
+    use objc2_core_text::{
+        kCTFontVariationAxisIdentifierKey, kCTFontVariationAxisMaximumValueKey,
+        kCTFontVariationAxisMinimumValueKey,
+    };
+    // SAFETY: CoreText returns an array of axis dictionaries with string
+    // keys and numeric identifiers and bounds. The descriptor copy changes
+    // only the specified axis; size and matrix remain those of the font.
+    unsafe {
+        if let Some(axes) = font.variation_axes() {
+            let axes: &objc2_core_foundation::CFArray<CFDictionary<CFString, CFType>> =
+                axes.cast_unchecked();
+            for axis in axes.iter() {
+                let number = |key: &CFString| axis.get(key)?.downcast::<CFNumber>().ok();
+                let Some(id) = number(kCTFontVariationAxisIdentifierKey) else {
+                    continue;
+                };
+                if id.as_i32() != Some(i32::from_be_bytes(*b"wght")) {
+                    continue;
+                }
+                let Some(min) =
+                    number(kCTFontVariationAxisMinimumValueKey).and_then(|n| n.as_cgfloat())
+                else {
+                    break;
+                };
+                let Some(max) =
+                    number(kCTFontVariationAxisMaximumValueKey).and_then(|n| n.as_cgfloat())
+                else {
+                    break;
+                };
+                let descriptor = font
+                    .font_descriptor()
+                    .copy_with_variation(&id, (weight as CGFloat).clamp(min, max));
+                *font = font.copy_with_attributes(0.0, std::ptr::null(), Some(&descriptor));
+                return;
+            }
+        }
+    }
+}
+
 /// The italic face of `font`'s family, if it has one.
 pub fn italic_face(font: &CTFont) -> Option<CFRetained<CTFont>> {
     let italic = CTFontSymbolicTraits::TraitItalic;
