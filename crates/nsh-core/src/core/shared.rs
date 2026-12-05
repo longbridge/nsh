@@ -674,7 +674,7 @@ impl<M: TextEngine> Core<M> {
         if let Some(scroll) = node.scroll.as_deref()
             && !node.list.as_ref().is_some_and(|l| l.parent)
         {
-            let (dx, dy) = self.content_offset(scroll, node.list.as_deref());
+            let (dx, dy) = self.content_offset(node, scroll);
             let z = if scroll.zoom > 0.0 { scroll.zoom } else { 1.0 };
             x = (x + dx) / z;
             y = (y + dy) / z;
@@ -709,7 +709,7 @@ impl<M: TextEngine> Core<M> {
             if let Some(scroll) = n.scroll.as_deref()
                 && !n.list.as_ref().is_some_and(|l| l.parent)
             {
-                let (x, y) = self.content_offset(scroll, n.list.as_deref());
+                let (x, y) = self.content_offset(n, scroll);
                 let z = scroll.zoom;
                 frame.origin = point(px(frame.origin.x.0 * z - x), px(frame.origin.y.0 * z - y));
                 frame.size.width = px(frame.size.width.0 * z);

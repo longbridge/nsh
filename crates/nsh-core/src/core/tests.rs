@@ -66206,3 +66206,919 @@ fn a_shared_bounds_old_view_shows_until_the_move_settles() {
     assert_eq!(deletes(&items), vec![20, 21], "{:?}", batch.items);
     assert_eq!(c.next_task_timer(), None);
 }
+
+#[test]
+fn own_list_explicit_scroll_to_preserves_negative_offset_for_native_insets() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(10),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Explicit native ScrollTo offsets (such as UIKit adjustedContentInset
+    // negative top offsets) must pass through intact to the platform.
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 2,
+            command: Command::ScrollTo {
+                x: Points::ZERO,
+                y: Points(-60.0),
+                animated: false,
+            },
+        }],
+    );
+    let batch = c.commit().unwrap();
+    let sent: Vec<f32> = batch
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo { y, .. },
+            } => Some(y.0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, vec![-60.0]);
+}
+
+#[test]
+fn splice_anchor_keeps_surviving_cell_measured_position_stable_across_apply_and_commit() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::EstimatedItemSize(Points(50.0)),
+            },
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(40),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    c.set_scroll_offset(2, point(px(0.0), px(200.0)), 0);
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    let mut cell_id = 100u32;
+    let mut tracked_cell = None;
+    let mut ops = Vec::new();
+    for bind in binds {
+        for (slot, index) in bind.binds {
+            ops.push(Op::Create {
+                id: cell_id,
+                tag: Tag::Cell,
+            });
+            ops.push(Op::SetProp {
+                id: cell_id,
+                prop: Prop::Slot(CellSlot::Item(slot)),
+            });
+            ops.push(style_op(cell_id, &[("height", StyleValue::Number(50.0))]));
+            ops.push(Op::Insert {
+                parent: 2,
+                child: cell_id,
+                before: None,
+            });
+            ops.push(Op::SetProp {
+                id: cell_id,
+                prop: Prop::CellIndex(index),
+            });
+            if index == 5 {
+                tracked_cell = Some(cell_id);
+            }
+            cell_id += 1;
+        }
+    }
+    apply(&mut c, ops);
+    c.commit();
+    let cell = tracked_cell.expect("item 5 mounted");
+
+    // Item 5 is at y = 250 in content coords with scroll_y = 200 -> page y = 50.
+    let before = c.measure(cell).unwrap().page.y.0;
+    assert_eq!(before, 50.0);
+
+    // Prepend 2 items above the viewport: between apply(ListDiff) and commit(),
+    // cell frames have not shifted yet so measure() must stay at 50.0.
+    apply(
+        &mut c,
+        vec![Op::SetProp {
+            id: 2,
+            prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(40, 0, 0, 2))),
+        }],
+    );
+    assert_eq!(
+        c.measure(cell).unwrap().page.y.0,
+        before,
+        "pre-commit measure must not shift before update_list moves cell frames"
+    );
+
+    // After commit (before platform acks ScrollBy(+100)), cell moved +100 and
+    // replay_shown moved +100, so measure() still stays at 50.0.
+    c.commit();
+    assert_eq!(
+        c.measure(cell).unwrap().page.y.0,
+        before,
+        "post-commit measure before platform ack must stay anchored"
+    );
+}
+
+#[test]
+fn outer_scroll_pending_survives_dependent_swap_and_prunes_on_ack() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::Scroll,
+            },
+            style_op(2, &[("height", StyleValue::Number(200.0))]),
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Count(30),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+
+    // Ask the parent-viewport list to scroll its outer ScrollView so pending is populated.
+    apply(
+        &mut c,
+        vec![Op::Command {
+            id: 4,
+            command: Command::ScrollToIndex {
+                index: 15,
+                animated: false,
+                view_position: crate::geometry::Percentage(0.0),
+                view_offset: Points::ZERO,
+            },
+        }],
+    );
+    c.commit();
+    let key2 = *c.slots.get(2).unwrap();
+    let issued = c.nodes[key2 as usize].scroll.as_ref().unwrap().issued;
+    assert!(
+        !c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "outer scroll 2 should have pending entry after ScrollToIndex"
+    );
+
+    // Swapping out the last dependent list for a replacement list inside the same
+    // ScrollView must preserve the in-flight ScrollTo so the replacement virtualizes
+    // against the pending target instead of jumping back to 0.
+    apply(
+        &mut c,
+        vec![
+            Op::Remove {
+                parent: 2,
+                child: 4,
+            },
+            Op::Create {
+                id: 5,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 5,
+                prop: Prop::Count(30),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 5,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    assert!(
+        !c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "swapping dependent list must preserve in-flight ScrollTo in pending"
+    );
+    let key5 = *c.slots.get(5).unwrap();
+    assert!(
+        c.nodes[key5 as usize].list.as_ref().unwrap().offset >= 500.0,
+        "replacement list should virtualize against preserved in-flight ScrollTo target"
+    );
+
+    // Detaching the last dependent list leaves pending until the platform acks it;
+    // once set_scroll_offset reports `applied == issued`, pending is pruned even with
+    // zero dependents so stale entries cannot linger.
+    apply(
+        &mut c,
+        vec![Op::Remove {
+            parent: 2,
+            child: 5,
+        }],
+    );
+    c.commit();
+    assert!(
+        c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .dependents
+            .is_empty()
+    );
+    c.set_scroll_offset(2, point(px(0.0), px(600.0)), issued);
+    assert!(
+        c.nodes[key2 as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending
+            .is_empty(),
+        "acking set_scroll_offset after last dependent detaches must prune scroll.pending"
+    );
+}
+
+#[test]
+fn outer_scroll_mount_order_matches_issued_sequence_with_combined_to_and_by() {
+    // 1. Plain ScrollView with a parent-viewport list: when both an instant/animated
+    //    ScrollTo and a negative splice ScrollBy land in the same commit, mount order
+    //    always matches issued sequence numbers and plain ScrollView targets clamp.
+    let setup = |animated: bool, to_y: f32| {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        // Scroll down so removing items at index 0 triggers a negative reading anchor.
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+
+        // Issue a scroll-to first, then shrink items above the viewport in the same commit
+        // (via ask_outer ordering: to first, then by < 0).
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((to_y, animated)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        // Also shrink list 4 so ScrollContent shrinks in the same batch.
+        apply(
+            &mut c,
+            vec![Op::SetProp {
+                id: 4,
+                prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(30, 0, 3, 0))),
+            }],
+        );
+        let batch = c.commit().unwrap();
+        (c, key2, batch)
+    };
+
+    // 1a. Instant ScrollTo(40.0) + negative by (-120.0) with no inset clamps to 0.0
+    // consistently across Asked::shown, mounted Command::ScrollTo, pending replay, and measure().
+    let (mut c_inst, key2_inst, batch_inst) = {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((40.0, false)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        let pre_commit_y = c.measure(4).unwrap().page.y.0;
+        assert_eq!(
+            pre_commit_y, 0.0,
+            "pre-commit Asked::shown must clamp 40 - 120 to 0.0 (child at content y=0 measures at 0.0)"
+        );
+        let batch = c.commit().unwrap();
+        let post_commit_y = c.measure(4).unwrap().page.y.0;
+        assert_eq!(
+            post_commit_y, 0.0,
+            "post-commit pending replay must match mounted clamped offset 0.0"
+        );
+        (c, key2, batch)
+    };
+    let inst_items: Vec<_> = batch_inst
+        .items
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                MountItem::ScrollBy { id: 2, .. }
+                    | MountItem::Command {
+                        id: 2,
+                        command: Command::ScrollTo { .. }
+                    }
+            )
+        })
+        .collect();
+    assert_eq!(inst_items.len(), 1, "instant to absorbs by: {inst_items:?}");
+    assert!(
+        matches!(
+            inst_items[0],
+            MountItem::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    y,
+                    animated: false,
+                    ..
+                }
+            } if y.0 == 0.0
+        ),
+        "expected clamped ScrollTo(0.0): {inst_items:?}"
+    );
+    assert_eq!(
+        c_inst.nodes[key2_inst as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .pending,
+        vec![(
+            1,
+            list::PendingScroll::To {
+                offset: 0.0,
+                animated: false,
+            }
+        )]
+    );
+    let _ = &mut c_inst;
+
+    // 1b. Outer ScrollView with declared 30pt leading inset: a parent-viewport list
+    // starting at 0 issuing ScrollTo(-30.0) resolves and mounts -30.0 (not 0.0) and
+    // measures child 4 at page y = 30.0.
+    {
+        let mut c = core();
+        let insets = crate::geometry::Edges {
+            top: px(30.0),
+            right: Points::ZERO,
+            bottom: Points::ZERO,
+            left: Points::ZERO,
+        };
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Scroll,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Scroll(crate::ops::ScrollProp::ContentInset(insets)),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        apply(
+            &mut c,
+            vec![Op::Command {
+                id: 4,
+                command: Command::ScrollTo {
+                    x: Points::ZERO,
+                    y: Points(-30.0),
+                    animated: false,
+                },
+            }],
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![-30.0],
+            "outer leading inset must allow list-generated ScrollTo(-30.0)"
+        );
+        let key2 = *c.slots.get(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].scroll.as_ref().unwrap().pending,
+            vec![(
+                1,
+                list::PendingScroll::To {
+                    offset: -30.0,
+                    animated: false,
+                }
+            )]
+        );
+        assert_eq!(
+            c.measure(4).unwrap().page.y.0,
+            30.0,
+            "child at content y=0 with outer scroll offset -30.0 must measure at page y=30.0"
+        );
+    }
+
+    // Animated ScrollTo(500.0) + negative by emits ScrollBy BEFORE ScrollContent and
+    // animated ScrollTo AFTER ScrollBy, matching pending sequence [By, To(animated: true)].
+    let (c_anim, key2_anim, batch_anim) = setup(true, 500.0);
+    let scroll_by_pos = batch_anim
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::ScrollBy { id: 2, dy, .. } if dy.0 < 0.0))
+        .expect("animated case emits ScrollBy");
+    let scroll_to_pos = batch_anim
+        .items
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { animated: true, .. }
+                }
+            )
+        })
+        .expect("animated case emits animated ScrollTo");
+    assert!(
+        scroll_by_pos < scroll_to_pos,
+        "ScrollBy ({scroll_by_pos}) must precede animated ScrollTo ({scroll_to_pos})"
+    );
+    let pending = &c_anim.nodes[key2_anim as usize]
+        .scroll
+        .as_ref()
+        .unwrap()
+        .pending;
+    assert_eq!(pending.len(), 2, "expected [By, To], got {pending:?}");
+    assert!(matches!(pending[0], (1, list::PendingScroll::By(dy)) if dy < 0.0));
+    assert!(matches!(
+        pending[1],
+        (2, list::PendingScroll::To { animated: true, .. })
+    ));
+
+    // 1c. Outer List (instead of plain ScrollView): instant ScrollTo(40.0) + negative
+    //     by (-120.0) with no inset clamps BOTH the mounted ScrollTo AND own.offset /
+    //     measured reading position to 0.0 before any native ack.
+    {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+        c.commit();
+        let key2 = *c.slots.get(2).unwrap();
+        c.ask_outer(key2, Some((40.0, false)), 0.0);
+        c.ask_outer(key2, None, -120.0);
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            0.0,
+            "outer list logical offset must clamp 40 - 120 to 0.0 immediately"
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, vec![0.0]);
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            0.0,
+            "outer list logical offset after commit (pre-ack) must stay 0.0"
+        );
+        let pos = c.list_scroll_position(2).unwrap();
+        assert_eq!(
+            (pos.index, pos.offset.0),
+            (0, 0.0),
+            "outer list list_scroll_position before native ack must be (0, 0.0)"
+        );
+    }
+
+    // 1d. Outer List (200pt) hosting one cell with a ListViewport::Parent inner list:
+    //     truncating the inner list from 30*40 (1200pt) to 10*40 (400pt) and requesting
+    //     instant ScrollTo(800) in the same commit must reconcile BOTH the mounted command
+    //     and pre-ack reading position / logical offset to the shrunk max (200.0).
+    {
+        let mut c = core();
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::List,
+                },
+                style_op(2, &[("height", StyleValue::Number(200.0))]),
+                Op::SetProp {
+                    id: 2,
+                    prop: Prop::Count(1),
+                },
+                Op::Insert {
+                    parent: ROOT_ID,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        c.commit();
+        let mut binds = Vec::new();
+        c.take_list_binds(&mut binds);
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 50,
+                    tag: Tag::Cell,
+                },
+                Op::SetProp {
+                    id: 50,
+                    prop: Prop::Slot(CellSlot::Item(0)),
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 50,
+                    before: None,
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::List,
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::ListViewport(crate::ListViewport::Parent),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::EstimatedItemSize(Points(40.0)),
+                },
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(30),
+                },
+                Op::Insert {
+                    parent: 50,
+                    child: 4,
+                    before: None,
+                },
+                Op::SetProp {
+                    id: 50,
+                    prop: Prop::CellIndex(0),
+                },
+            ],
+        );
+        c.commit();
+
+        // Same commit: truncate inner list from 30 -> 10 rows (shrinking outer max 1000 -> 200)
+        // and request instant ScrollTo(800) on the inner list.
+        apply(
+            &mut c,
+            vec![
+                Op::SetProp {
+                    id: 4,
+                    prop: Prop::Count(10),
+                },
+                Op::Command {
+                    id: 4,
+                    command: Command::ScrollTo {
+                        x: Points::ZERO,
+                        y: Points(800.0),
+                        animated: false,
+                    },
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        let sent: Vec<f32> = batch
+            .items
+            .iter()
+            .filter_map(|m| match m {
+                MountItem::Command {
+                    id: 2,
+                    command:
+                        Command::ScrollTo {
+                            y, animated: false, ..
+                        },
+                } => Some(y.0),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![200.0],
+            "outer List ScrollTo must clamp against shrunk inner-list bounds (200.0)"
+        );
+        let key2 = *c.slots.get(2).unwrap();
+        assert_eq!(
+            c.nodes[key2 as usize].list.as_ref().unwrap().offset,
+            200.0,
+            "outer List logical offset must reconcile to 200.0 before native ack"
+        );
+        let pos = c.list_scroll_position(2).unwrap();
+        assert_eq!(
+            (pos.index, pos.offset.0),
+            (0, 200.0),
+            "outer List reading position must match mounted 200.0 before native ack"
+        );
+    }
+
+    // 2. Outer List with a nested ListViewport::Parent list: when outer List emits
+    //    Command::ScrollTo in the same commit that the nested list shrinks (asking
+    //    ScrollBy < 0), send_outer_scrolls must NOT insert ScrollBy before ScrollTo.
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 2,
+                tag: Tag::List,
+            },
+            style_op(2, &[("height", StyleValue::Number(400.0))]),
+            Op::SetProp {
+                id: 2,
+                prop: Prop::Count(1),
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+        ],
+    );
+    c.commit();
+    let mut binds = Vec::new();
+    c.take_list_binds(&mut binds);
+    apply(
+        &mut c,
+        vec![
+            Op::Create {
+                id: 50,
+                tag: Tag::Cell,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::Slot(CellSlot::Item(0)),
+            },
+            Op::Insert {
+                parent: 2,
+                child: 50,
+                before: None,
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::List,
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListViewport(crate::ListViewport::Parent),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::EstimatedItemSize(Points(40.0)),
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::Count(40),
+            },
+            Op::Insert {
+                parent: 50,
+                child: 4,
+                before: None,
+            },
+            Op::SetProp {
+                id: 50,
+                prop: Prop::CellIndex(0),
+            },
+        ],
+    );
+    c.commit();
+    // Scroll outer list down to 400 so inner list shrink above viewport asks negative ScrollBy.
+    c.set_scroll_offset(2, point(px(0.0), px(400.0)), 0);
+    c.commit();
+
+    // Same commit: outer list gets Command::ScrollTo while inner list shrinks above viewport.
+    apply(
+        &mut c,
+        vec![
+            Op::Command {
+                id: 2,
+                command: Command::ScrollTo {
+                    x: Points::ZERO,
+                    y: Points(300.0),
+                    animated: false,
+                },
+            },
+            Op::SetProp {
+                id: 4,
+                prop: Prop::ListDiff(Rc::new(crate::list_diff::ListDiff::splice(40, 0, 3, 0))),
+            },
+        ],
+    );
+    let batch = c.commit().unwrap();
+    let scroll_to_idx = batch
+        .items
+        .iter()
+        .position(|m| {
+            matches!(
+                m,
+                MountItem::Command {
+                    id: 2,
+                    command: Command::ScrollTo { .. }
+                }
+            )
+        })
+        .expect("outer list ScrollTo emitted");
+    if let Some(scroll_by_idx) = batch
+        .items
+        .iter()
+        .position(|m| matches!(m, MountItem::ScrollBy { id: 2, .. }))
+    {
+        assert!(
+            scroll_to_idx < scroll_by_idx,
+            "nested ScrollBy ({scroll_by_idx}) overtook outer Command::ScrollTo ({scroll_to_idx}): {:?}",
+            batch.items
+        );
+    }
+}
