@@ -218,8 +218,9 @@
 - **`currentColor`**: a border, an outline or a ring whose classes set a width and no color (`border`, `outline-2`,
   `ring`; preflight's `border: 0 solid`) is drawn in the node's text color: its inline style's, its classes', else the one
   it inherits, else black (`CurrentColor`, `Decl::CurrentColor`; such classes depend on `deps::CURRENT_COLOR`). Each node
-  keeps the color it inherits (`inherited_color`): an insert compares it with its new parent's, and a change of a node's
-  color passes down to the descendants that set none (`Core::inherit_color`), restyling those that read it. A style
+  keeps the color it inherits (`Inherited`, "Text style inheritance" below): an insert compares it with its new
+  parent's, and a change of a node's color passes down to the descendants that set none (`Core::inherit`), restyling
+  those that read it. A style
   that sets a border or an outline width and not its color does the same (`StyleDecl::CurrentColor`, applied before
   the classes by `StylePatch::apply_defaults`; such a node is styled as one with classes, and again when its inherited
   color changes). So does a style's `boxShadow` / `textShadow` layer that names no color (`StyleDecl::CurrentColor(BoxShadow)`, the layers in `Pending`, filled in by `Style::apply_current_color` once the node's text color is known),
@@ -255,6 +256,15 @@
   style key) and `select-*` classes, as CSS's `white-space` and `user-select: auto` (`Core::inherited_text_props`:
   the text's own, else the nearest view's that says; `select-auto` says none, so it takes the view's). As in CSS,
   a `nowrap` text that clips and sets an ellipsis is clamped to one line like `truncate` (`Core::rebuild_text`).
+  Each node keeps what it inherits (`Inherited`: the text color and style, the wrapping and selection classes, the
+  alignment and indent, and the paint properties), as CSS computes each element's style, and its texts, inputs and
+  drawings read it there (`Core::inherited_text_style`, `Core::resolved_paint`). A change of what a view passes on
+  (`Core::passed_on`) goes down as far as it changes what the nodes below take (`Core::inherit`), building again the
+  texts and inputs and drawing again the canvases and `currentColor` SVG images that read what changed. An insert
+  compares what the node took where it was with what its new parent passes on: a node moved, or removed and put back,
+  under views passing the same makes nothing again, and one put under views passing something else takes it (a Rust
+  component's children built before its view is made, a `Collapsible`'s content kept while it is closed). Out of the
+  tree a node keeps what it took where it was.
   Inset padding / margin (set by Rust
   components with `.inset_padding(..)` / `.inset_margin(..)`) and `env()` terms ("Environment variables") are added to the resolved padding / margin, so classes and
   styles keep their own.
