@@ -11052,6 +11052,13 @@ impl<M: TextEngine> Core<M> {
         self.header_heights != crate::NO_NATIVE_HEADER
     }
 
+    /// Whether the screen's native header draws a large title: only UIKit
+    /// has one. Elsewhere (Android) `headerLargeTitle` changes nothing and
+    /// the content stays below the opaque bar.
+    fn native_large_title(&self, screen: &ScreenConfig) -> bool {
+        screen.large_title && self.components.environment.os == crate::platform::Os::Ios
+    }
+
     /// The size of screen `key`: its stack's (`None` outside a stack).
     fn screen_size(&self, key: Key) -> Option<Size<Points>> {
         let parent = self.nodes[key as usize].parent;
@@ -11162,9 +11169,10 @@ impl<M: TextEngine> Core<M> {
                     return;
                 };
                 let c = &root.screen;
+                let large_title = self.native_large_title(c);
                 let measured = root
                     .header
-                    .filter(|_| !c.large_title && !c.header_transparent);
+                    .filter(|_| !large_title && !c.header_transparent);
                 let header = if !native_header {
                     drawn_header
                 } else if !c.header_visible {
@@ -11172,7 +11180,7 @@ impl<M: TextEngine> Core<M> {
                 } else if let Some(measured) = measured {
                     measured
                 } else {
-                    let bar = if c.large_title {
+                    let bar = if large_title {
                         self.header_heights.1
                     } else {
                         self.header_heights.0
@@ -11281,7 +11289,8 @@ impl<M: TextEngine> Core<M> {
                 // natively).
                 Kind::Screen
                     if native_header
-                        && (root.screen.header_transparent || root.screen.large_title) =>
+                        && (root.screen.header_transparent
+                            || self.native_large_title(&root.screen)) =>
                 {
                     0.0
                 }

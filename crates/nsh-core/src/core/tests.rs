@@ -8373,6 +8373,80 @@ fn screens_fill_their_stack_below_the_header() {
     assert_eq!(frame_of(&batch, 4), Some(rect(0.0, 0.0, 320.0, 480.0)));
 }
 
+/// Only UIKit draws a large title, and its scroll views inset themselves
+/// under it: on iOS the content starts at the top. Android has no large
+/// title, so its content stays below the opaque bar, as without one.
+#[test]
+fn a_large_title_lays_content_under_the_header_only_on_ios() {
+    for (os, top) in [
+        (crate::platform::Os::Ios, 0.0),
+        (crate::platform::Os::Android, 64.0),
+    ] {
+        let mut c = core();
+        c.set_environment(crate::element::Environment {
+            os,
+            ..Default::default()
+        });
+        c.set_safe_area(crate::EdgeInsets {
+            top: px(20.0),
+            ..Default::default()
+        });
+        apply(
+            &mut c,
+            vec![
+                Op::Create {
+                    id: 2,
+                    tag: Tag::Stack,
+                },
+                style_op(2, &[("flex", StyleValue::Number(1.0))]),
+                Op::Create {
+                    id: 3,
+                    tag: Tag::Screen,
+                },
+                Op::SetProp {
+                    id: 3,
+                    prop: Prop::Screen(crate::ScreenProp::HeaderLargeTitle(true)),
+                },
+                Op::Create {
+                    id: 4,
+                    tag: Tag::View,
+                },
+                style_op(4, &[("flex", StyleValue::Number(1.0))]),
+                Op::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 2,
+                    child: 3,
+                    before: None,
+                },
+                Op::Insert {
+                    parent: 1,
+                    child: 2,
+                    before: None,
+                },
+            ],
+        );
+        let batch = c.commit().unwrap();
+        assert_eq!(
+            frame_of(&batch, 4),
+            Some(rect(0.0, top, 320.0, 480.0 - top)),
+            "{os:?}"
+        );
+        // A header the platform measured counts on Android as without a
+        // large title.
+        c.set_screen_header(3, Some(px(60.0)));
+        let frame = c.commit().and_then(|batch| frame_of(&batch, 4));
+        if top == 0.0 {
+            assert_eq!(frame, None, "{os:?}");
+        } else {
+            assert_eq!(frame, Some(rect(0.0, 60.0, 320.0, 420.0)), "{os:?}");
+        }
+    }
+}
+
 /// Without a native header, a screen's `header` slot is as wide as the
 /// screen whatever it holds: a long one-line title shrinks instead of
 /// pushing the header, and the button after it, past the window's edge.
