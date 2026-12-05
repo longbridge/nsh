@@ -31,6 +31,33 @@ test("the network is the browser's link, none while it is offline", () => {
   assert.deepEqual(webNetwork(undefined).kind, "unknown");
 });
 
+test("an image's placeholder stays while a source that replaced a fading one loads", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  const classes = () => {
+    const names = new Set();
+    return {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+    };
+  };
+  const img = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const ph = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const el = { _id: 1, _img: img, _ph: ph, _events: new Set(), classList: classes(), insertBefore() {}, append() {} };
+  player.views = new Map([[1, el]]);
+  player.op_img([, 1, "https://a.test/1.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(100);
+  player.op_img([, 1, "https://a.test/2.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), false, "the placeholder shows while the new source loads");
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];
