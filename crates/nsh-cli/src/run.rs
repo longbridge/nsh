@@ -342,12 +342,22 @@ pub(crate) fn run(
             // overrides it (a host run for one of the app's windows can
             // name itself).
             let entry = entry.canonicalize()?;
-            let config = crate::package::read_config(&entry).unwrap_or_default();
+            let mut config = crate::package::read_config(&entry).unwrap_or_default();
             let (app_name, id) = crate::package::name_and_id(&entry, &config);
             let name = window.name.unwrap_or(&app_name);
-            let host = match &sign {
-                Some(identity) => signed_host(&host, &work.join("signed"), identity, &id)?,
-                None => host,
+            let host = match package_macos(
+                &work.join("macos"),
+                &host,
+                &mut config,
+                &app_name,
+                &id,
+                sign.as_deref(),
+            )? {
+                Some(exe) => exe,
+                None => match &sign {
+                    Some(identity) => signed_host(&host, &work.join("signed"), identity, &id)?,
+                    None => host,
+                },
             };
             let mut command = Command::new(&host);
             command.env("NSH_DEV_APP_DIR", work.parent().expect("source directory"));
@@ -484,7 +494,7 @@ fn run_rust_app(
     let app =
         crate::rust_app::current().context("nsh.json: \"root\" needs \"rust\", the app's crate")?;
     let entry = dunce::canonicalize(entry)?;
-    let config = crate::package::read_config(&entry)?;
+    let mut config = crate::package::read_config(&entry)?;
     let (name, id) = crate::package::name_and_id(&entry, &config);
     let built = crate::build::rust_root();
     // The package's `nsh` directory for the runners that run in place:
@@ -525,12 +535,19 @@ fn run_rust_app(
     match target {
         Target::Linux | Target::Macos | Target::Windows => {
             let runner = crate::runtime::file(target.platform(), false)?;
-            let runner = match sign {
-                Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
-                None => runner,
-            };
             let dir = run.join("run/nsh");
             resources(&dir)?;
+            let runner = if target == Target::Macos
+                && let Some(exe) =
+                    package_macos(&run.join("macos"), &runner, &mut config, &name, &id, sign)?
+            {
+                exe
+            } else {
+                match sign {
+                    Some(identity) => signed_host(&runner, &work.join("signed"), identity, &id)?,
+                    None => runner,
+                }
+            };
             if target == Target::Linux {
                 dev_desktop_entry(&id, &runner);
             }
@@ -1293,6 +1310,204 @@ fn is_stale(src: &Path, dest: &Path) -> anyhow::Result<bool> {
     Ok(src_meta.len() != dest_meta.len() || src_meta.modified()? > dest_meta.modified()?)
 }
 
+/// Creates (or refreshes) `<dir>/NshDev.app` around the AppKit host binary
+/// when `config` or the app's crates add `macos.infoPlist` or
+/// `macos.infoPlistStrings` entries, returning the executable path inside the
+/// bundle to spawn directly. Returns `None` when no macOS plist metadata is
+/// added, keeping the bare-host fast path.
+pub(crate) fn package_macos(
+    dir: &Path,
+    host: &Path,
+    config: &mut crate::package::AppConfig,
+    name: &str,
+    id: &str,
+    sign: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let meta = macos_dev_crate_meta(host);
+    let exe_name = host
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("the host's file name")?;
+    let Some((plist, localized)) = macos_dev_bundle_info(config, &meta, name, id, exe_name)? else {
+        return Ok(None);
+    };
+    let mut xml = Vec::new();
+    plist::Value::Dictionary(plist).to_writer_xml(&mut xml)?;
+    let (identity, identifier) = sign.map_or(("-", None), |identity| (identity, Some(id)));
+    let sign_key = format!("{identity}\n{}", identifier.unwrap_or_default());
+    let exe = install_macos_bundle(dir, host, exe_name, &xml, &localized, &sign_key, |app| {
+        codesign_dev_host(app, identity, identifier)
+    })?;
+    Ok(Some(exe))
+}
+
+fn macos_host_triple(host: &Path) -> String {
+    let mut header = [0u8; 12];
+    if let Ok(mut file) = fs::File::open(host)
+        && std::io::Read::read_exact(&mut file, &mut header).is_ok()
+        && let Some(triple) = crate::package::macho_target(&header)
+    {
+        return triple.to_owned();
+    }
+    crate::runtime::rustc_host(None).unwrap_or_else(|| {
+        if cfg!(target_arch = "x86_64") {
+            "x86_64-apple-darwin".to_owned()
+        } else {
+            "aarch64-apple-darwin".to_owned()
+        }
+    })
+}
+
+fn macos_dev_crate_meta(host: &Path) -> crate::module_meta::ModuleMeta {
+    let Some(app) = crate::rust_app::current() else {
+        return crate::module_meta::ModuleMeta::default();
+    };
+    let triple = macos_host_triple(host);
+    match crate::module_meta::ModuleMeta::of_workspace(
+        &app.workspace().join("Cargo.toml"),
+        &[&triple],
+    ) {
+        Ok(meta) => meta,
+        Err(error) => {
+            ui::warn(format!(
+                "the development host leaves out what the app's crates declare: {error}"
+            ));
+            crate::module_meta::ModuleMeta::default()
+        }
+    }
+}
+
+fn macos_dev_bundle_info(
+    config: &mut crate::package::AppConfig,
+    meta: &crate::module_meta::ModuleMeta,
+    name: &str,
+    id: &str,
+    executable: &str,
+) -> anyhow::Result<
+    Option<(
+        plist::Dictionary,
+        std::collections::BTreeMap<String, String>,
+    )>,
+> {
+    meta.apply(config, crate::module_meta::Platform::Macos)?;
+    let strings = config.macos.info_plist_strings()?;
+    if config.macos.info_plist.is_empty()
+        && strings.values().all(std::collections::BTreeMap::is_empty)
+    {
+        return Ok(None);
+    }
+    // Distinct bundle ID keeps Launch Services lookups for the shipping app
+    // separate; Storage and explicit `--sign` keep the app's id.
+    let bundle_id = format!("{id}.nsh-dev");
+    let mut plist = crate::package::macos_info_plist(name, &bundle_id, executable, config, false)?;
+    // Keep the bare host's embedded web media descriptions so media capture
+    // in dev continues working unless the app overrides them.
+    for (_, key, text) in crate::package::WEB_MEDIA_USAGE_DESCRIPTIONS {
+        if !plist.contains_key(key) {
+            plist.insert(key.into(), text.into());
+        }
+    }
+    let localized =
+        crate::apple::localized_info(&strings, &plist, crate::apple::ApplePlatform::Macos)?;
+    Ok(Some((plist, localized)))
+}
+
+fn host_file_stamp(host: &Path) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(host).with_context(|| format!("read {}", host.display()))?;
+        Ok(format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = host;
+        bail!("macOS development bundles require macOS")
+    }
+}
+
+fn install_macos_bundle(
+    dir: &Path,
+    host: &Path,
+    exe_name: &str,
+    xml: &[u8],
+    localized: &std::collections::BTreeMap<String, String>,
+    sign_key: &str,
+    sign: impl FnOnce(&Path) -> anyhow::Result<()>,
+) -> anyhow::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("bundle.lock"))?;
+    lock.lock()?;
+    let app = dir.join(format!("{APP_NAME}.app"));
+    let contents = app.join("Contents");
+    let macos = contents.join("MacOS");
+    let resources = contents.join("Resources");
+    let exe = macos.join(exe_name);
+    let plist_path = contents.join("Info.plist");
+    let stamp_file = dir.join(format!("{APP_NAME}.stamp"));
+    let stamp = format!("{sign_key}\n{exe_name}\n{}\n", host_file_stamp(host)?);
+
+    fs::create_dir_all(&macos)?;
+    let info_changed = fs::read(&plist_path).ok().as_deref() != Some(xml);
+    if info_changed {
+        fs::write(&plist_path, xml)?;
+    }
+    let strings_changed = crate::apple::write_localized_info(&resources, localized)?;
+    let stamp_changed = !exe.exists()
+        || !contents.join("_CodeSignature").exists()
+        || fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp.as_str());
+    if info_changed || strings_changed || stamp_changed {
+        let _ = fs::remove_file(&stamp_file);
+        // Copy then rename so a running host keeps mapping its unlinked inode
+        // while codesign writes the new signature.
+        let tmp = macos.join(format!("{exe_name}.{}.tmp", std::process::id()));
+        fs::copy(host, &tmp).with_context(|| format!("copy {}", host.display()))?;
+        fs::rename(&tmp, &exe)?;
+        sign(&app)?;
+        fs::write(&stamp_file, stamp)?;
+    }
+    Ok(exe)
+}
+
+fn codesign_dev_host(
+    target: &Path,
+    identity: &str,
+    identifier: Option<&str>,
+) -> anyhow::Result<()> {
+    let step = ui::Step::start(if identity == "-" && identifier.is_none() {
+        "signing the development host ad hoc".to_owned()
+    } else {
+        format!("signing the development host as {identity}")
+    });
+    let output = Command::new("codesign")
+        .args(dev_host_codesign_args(target, identity, identifier))
+        .stdout(Stdio::null())
+        .output()
+        .context("run codesign")?;
+    if !output.status.success() {
+        bail!(
+            "codesign failed for {}: {}",
+            target.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    step.finish();
+    Ok(())
+}
+
 /// The macOS host `host` signed with `identity` (`nsh run --sign`), under
 /// the app's `id` as its code signing identifier, which a package's
 /// executable has too. An ad hoc signature names the binary's hash, new
@@ -1305,21 +1520,7 @@ fn is_stale(src: &Path, dest: &Path) -> anyhow::Result<bool> {
 /// (Cargo built it anew) or the identity or id does.
 fn signed_host(host: &Path, dir: &Path, identity: &str, id: &str) -> anyhow::Result<PathBuf> {
     signed_copy(host, dir, &format!("{identity}\n{id}"), |file| {
-        let step = ui::Step::start(format!("signing the development host as {identity}"));
-        let output = Command::new("codesign")
-            .args(dev_host_codesign_args(file, identity, id))
-            .stdout(Stdio::null())
-            .output()
-            .context("run codesign")?;
-        if !output.status.success() {
-            bail!(
-                "codesign failed for {}: {}",
-                host.display(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        step.finish();
-        Ok(())
+        codesign_dev_host(file, identity, Some(id))
     })
 }
 
@@ -1327,19 +1528,19 @@ fn signed_host(host: &Path, dir: &Path, identity: &str, id: &str) -> anyhow::Res
 /// ([`crate::package::codesign_macos_args`]) it has no Hardened Runtime,
 /// which would keep debuggers from attaching, and no secure timestamp,
 /// which would ask Apple's server on every rebuild.
-fn dev_host_codesign_args(file: &Path, identity: &str, id: &str) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "--force",
-        "--sign",
-        identity,
-        "--identifier",
-        id,
-        "--timestamp=none",
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
-    args.push(file.as_os_str().to_owned());
+fn dev_host_codesign_args(
+    file: &Path,
+    identity: &str,
+    id: Option<&str>,
+) -> Vec<std::ffi::OsString> {
+    let mut args: Vec<std::ffi::OsString> = ["--force", "--sign", identity]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+    if let Some(id) = id {
+        args.extend(["--identifier".into(), id.into()]);
+    }
+    args.extend(["--timestamp=none".into(), file.as_os_str().to_owned()]);
     args
 }
 
@@ -1828,7 +2029,7 @@ mod tests {
         let args = super::dev_host_codesign_args(
             std::path::Path::new("/w/.nsh/signed/host"),
             "Apple Development: A (TEAM)",
-            "com.example.app",
+            Some("com.example.app"),
         );
         assert_eq!(
             args,
@@ -1840,6 +2041,20 @@ mod tests {
                 "com.example.app",
                 "--timestamp=none",
                 "/w/.nsh/signed/host",
+            ]
+        );
+        assert_eq!(
+            super::dev_host_codesign_args(
+                std::path::Path::new("/w/.nsh/macos/NshDev.app"),
+                "-",
+                None
+            ),
+            [
+                "--force",
+                "--sign",
+                "-",
+                "--timestamp=none",
+                "/w/.nsh/macos/NshDev.app",
             ]
         );
     }
@@ -2215,5 +2430,203 @@ mod tests {
             .unwrap(),
             super::info_plist(Target::Ios)
         );
+    }
+
+    #[test]
+    fn macos_dev_bundle_merges_and_validates_plist_and_localizations() {
+        use serde_json::json;
+        const KEY: &str = "NSBluetoothAlwaysUsageDescription";
+        let info = |config: &mut crate::package::AppConfig,
+                    meta: &crate::module_meta::ModuleMeta| {
+            super::macos_dev_bundle_info(
+                config,
+                meta,
+                "Probe",
+                "com.example.probe",
+                "nsh-macos-host",
+            )
+        };
+
+        let mut config: crate::package::AppConfig = serde_json::from_value(json!({
+            "schemes": ["probe"],
+            "macos": {
+                "infoPlist": { KEY: "App wording" },
+                "infoPlistStrings": { "zh-Hans": { KEY: "App translation" }, "ko": {} }
+            }
+        }))
+        .unwrap();
+        config.localizations = vec!["fr".into()];
+        let mut meta = crate::module_meta::ModuleMeta::default();
+        meta.macos_info.insert(KEY.into(), json!("Crate wording"));
+        meta.macos_info
+            .insert("NSExampleUsageDescription".into(), json!("Crate only"));
+        meta.macos_strings.insert(
+            "fr".into(),
+            json!({ KEY: "Crate translation", "NSExampleUsageDescription": "Crate French" }),
+        );
+        let (plist, strings) = info(&mut config, &meta).unwrap().unwrap();
+        assert_eq!(plist[KEY].as_string(), Some("App wording"));
+        assert_eq!(
+            plist["NSExampleUsageDescription"].as_string(),
+            Some("Crate only")
+        );
+        assert_eq!(
+            plist["NSCameraUsageDescription"].as_string(),
+            Some("The app's web pages use the camera.")
+        );
+        assert_eq!(
+            plist["NSMicrophoneUsageDescription"].as_string(),
+            Some("The app's web pages use the microphone.")
+        );
+        assert_eq!(
+            plist["CFBundleIdentifier"].as_string(),
+            Some("com.example.probe.nsh-dev")
+        );
+        assert_eq!(
+            plist["CFBundleLocalizations"],
+            plist::Value::Array(vec!["en".into(), "fr".into(), "zh-Hans".into()])
+        );
+        assert_eq!(
+            strings["zh-Hans"],
+            "\"NSBluetoothAlwaysUsageDescription\" = \"App translation\";\n"
+        );
+        assert_eq!(
+            strings["fr"],
+            "\"NSExampleUsageDescription\" = \"Crate French\";\n"
+        );
+        assert!(!strings.contains_key("ko"));
+        assert!(
+            !plist.contains_key("CFBundleURLTypes") && !plist.contains_key("CFBundleDocumentTypes")
+        );
+
+        for key in [
+            "CFBundleIdentifier",
+            "CFBundleURLTypes",
+            "CFBundleDocumentTypes",
+        ] {
+            let mut bad = crate::package::AppConfig::default();
+            bad.macos.info_plist.insert(key.into(), json!("Override"));
+            let error = info(&mut bad, &Default::default()).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("macos.infoPlist: `{key}` is set by NSH")),
+                "{error}"
+            );
+        }
+
+        let clash_meta = json!({
+            "packages": [
+                { "id": "a", "name": "a", "metadata": { "nsh": { "macos": { "infoPlist": { KEY: "First" } } } } },
+                { "id": "b", "name": "b", "metadata": { "nsh": { "macos": { "infoPlist": { KEY: "Second" } } } } }
+            ],
+            "resolve": { "nodes": [{ "id": "a" }, { "id": "b" }] }
+        });
+        let (meta, _) = crate::module_meta::ModuleMeta::from_metadata(&clash_meta).unwrap();
+        let mut config = crate::package::AppConfig::default();
+        assert!(
+            info(&mut config, &meta)
+                .unwrap_err()
+                .to_string()
+                .contains("a and b set")
+        );
+        config.macos.info_plist.insert(KEY.into(), json!("Settled"));
+        assert_eq!(
+            info(&mut config, &meta).unwrap().unwrap().0[KEY].as_string(),
+            Some("Settled")
+        );
+    }
+
+    #[test]
+    fn no_macos_plist_skips_dev_bundle() {
+        use serde_json::json;
+        let dir = std::env::temp_dir().join(format!("nsh-no-macos-dev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut config: crate::package::AppConfig = serde_json::from_value(json!({
+            "ios": { "infoPlist": { "NSBluetoothAlwaysUsageDescription": "iOS only" } },
+            "macos": { "infoPlistStrings": { "zh-Hans": {} } }
+        }))
+        .unwrap();
+        config.localizations = vec!["fr".into()];
+        let bundled = super::package_macos(
+            &dir,
+            std::path::Path::new("/runtime/nsh-macos-host"),
+            &mut config,
+            "Probe",
+            "com.example.probe",
+            None,
+        )
+        .unwrap();
+        assert!(bundled.is_none() && !dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_dev_bundle_caches_and_rebuilds_on_input_changes() {
+        use std::io::Read as _;
+        let dir = std::env::temp_dir().join(format!("nsh-macos-dev-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let host = dir.join("nsh-macos-host");
+        std::fs::write(&host, "build 1").unwrap();
+        let cache = dir.join("macos");
+        let signs = std::cell::Cell::new(0);
+        let install = |xml: &[u8], text: &str, sign_key: &str| {
+            let localized = std::collections::BTreeMap::from([(
+                "zh-Hans".to_owned(),
+                format!("\"KEY\" = \"{text}\";\n"),
+            )]);
+            super::install_macos_bundle(
+                &cache,
+                &host,
+                "nsh-macos-host",
+                xml,
+                &localized,
+                sign_key,
+                |app| {
+                    signs.set(signs.get() + 1);
+                    std::fs::create_dir_all(app.join("Contents/_CodeSignature"))?;
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        let exe = install(b"<plist>1</plist>", "A", "-\n");
+        let mut running = std::fs::File::open(&exe).unwrap();
+        assert_eq!(install(b"<plist>1</plist>", "A", "-\n"), exe);
+        assert_eq!(signs.get(), 1);
+        install(b"<plist>2</plist>", "A", "-\n");
+        install(b"<plist>2</plist>", "B", "-\n");
+        install(b"<plist>2</plist>", "B", "-\ncom.example.probe");
+        assert_eq!(signs.get(), 4);
+        // Same-length overwrite with restored mtime still updates ctime.
+        let modified = std::fs::metadata(&host).unwrap().modified().unwrap();
+        std::fs::write(&host, "build 2").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&host)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        install(b"<plist>2</plist>", "B", "-\ncom.example.probe");
+        assert_eq!(signs.get(), 5);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "build 2");
+        let mut old = String::new();
+        running.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "build 1");
+        // Failed signing clears the stamp so the next run retries.
+        assert!(
+            super::install_macos_bundle(
+                &cache,
+                &host,
+                "nsh-macos-host",
+                b"<plist>3</plist>",
+                &Default::default(),
+                "-\n",
+                |_| anyhow::bail!("signing failed"),
+            )
+            .is_err()
+        );
+        install(b"<plist>3</plist>", "B", "-\n");
+        assert_eq!(signs.get(), 6);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
