@@ -163,7 +163,7 @@ pub struct TextSelectionEvent {
 pub struct TextSelectionEndpoint {
     /// The item's key, as the list names it: a TSX `List`'s
     /// `keyExtractor`, else the item's `key` or `id`, else its index. A
-    /// Rust component's list (`virtual_list`) in a TSX `List`'s item leaves
+    /// Rust component's list (`list`) in a TSX `List`'s item leaves
     /// the key to that item; with no TSX list around, its row goes by its
     /// index. The index is written in decimal.
     pub key: String,
@@ -212,6 +212,14 @@ pub struct WebNavigation {
     pub can_go_back: bool,
     /// `go_forward` would do something.
     pub can_go_forward: bool,
+}
+
+/// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShaderErrorEvent {
+    /// The refusal message, without driver diagnostics.
+    pub message: String,
 }
 
 /// A video loaded (`on_load`): its length in seconds and size in pixels.
@@ -550,6 +558,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {
+    Some(Cow::Owned(ShaderErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn data(p: &EventPayload) -> Option<Cow<'_, str>> {

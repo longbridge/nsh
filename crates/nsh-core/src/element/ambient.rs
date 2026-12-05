@@ -852,7 +852,7 @@ pub fn open_url(url: impl Into<String>) -> Answer<bool> {
 /// answer says whether the system clipboard took it
 /// ([`ClipboardWrite`]); drop it when that does not matter, the write
 /// happens either way.
-pub fn set_clipboard(text: impl Into<String>) -> Answer<ClipboardWrite> {
+pub fn set_clipboard_text(text: impl Into<String>) -> Answer<ClipboardWrite> {
     let (answer, action) = super::services::set_clipboard(text.into());
     act(action);
     answer
@@ -873,7 +873,7 @@ pub fn set_clipboard_item(item: ClipboardItem) -> Answer<ClipboardWrite> {
 
 /// The text on the system clipboard, `""` when it holds none (TS:
 /// `Clipboard.readText`), to await in a task.
-pub fn clipboard_string() -> Answer<String> {
+pub fn clipboard_text() -> Answer<String> {
     let (answer, action) = super::services::clipboard_string();
     act(action);
     answer
@@ -889,7 +889,7 @@ pub(crate) fn clipboard_checked_string() -> Answer<Option<String>> {
 }
 
 /// Whether the system clipboard holds text (TS: `Clipboard.hasText`).
-pub fn clipboard_has_string() -> Answer<bool> {
+pub fn clipboard_has_text() -> Answer<bool> {
     let (answer, action) = super::services::clipboard_has_string();
     act(action);
     answer
@@ -1697,9 +1697,7 @@ impl Future for Delay {
 /// `requestAnimationFrame` waits for). Awaited in a loop, it runs once per
 /// frame.
 pub fn next_frame() -> Answer<Instant> {
-    let (answer, action) = super::services::frame();
-    act(action);
-    answer
+    executor().next_frame()
 }
 
 /// Runs `f` once the app has handled every event emitted so far
@@ -1989,7 +1987,12 @@ pub fn on_key_char(options: KeyOptions, handler: impl Fn(&str) + 'static) {
     let keys = executor().keys.clone();
     let id = keys.borrow_mut().add(
         |id| {
-            crate::keymap::KeyBinding::new(id, stroke, crate::keymap::When::NotEditing, options.repeat)
+            crate::keymap::KeyBinding::new(
+                id,
+                stroke,
+                crate::keymap::When::NotEditing,
+                options.repeat,
+            )
         },
         "".into(),
         handler,

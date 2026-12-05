@@ -23,6 +23,10 @@
 //! }
 //! ```
 //!
+//! `mediaLibrary` lets image, video and sound sources name Android
+//! MediaStore items (`content://media/…`), which the system grants by the
+//! app's own media permission (`READ_MEDIA_*`) item by item; other
+//! `content://` providers stay refused, as they can be other apps' files.
 //! `share` lets the app show the system's share sheet (`Share` of
 //! `nsh-extra`, which checks it): what it shares leaves the app where the user sends
 //! it, and the files it shares are also checked against `fs.read`.
@@ -676,6 +680,10 @@ pub struct Capabilities {
     pub notifications: bool,
     /// The app may play sound (`Sound` and `AudioPlayer` of `nsh`).
     pub audio: bool,
+    /// Media sources may name Android MediaStore items
+    /// (`content://media/…`), which the system gates by the app's media
+    /// permission (`mediaLibrary`).
+    pub media_library: bool,
     /// The app may act on the application as a whole: the main window, the
     /// application menu, the tray, global shortcuts, quitting, restarting
     /// and launching at login (`nsh/desktop`), and the app's page in the
@@ -793,6 +801,16 @@ pub(crate) fn media_grant_advice(uri: &str, base: Option<&str>) -> String {
     if media_capability(uri, base) == "fs" {
         return LOCAL_FILE_ADVICE.to_owned();
     }
+    if is_media_store(uri) {
+        return MEDIA_STORE_ADVICE.to_owned();
+    }
+    if let Some(scheme) = scheme_of(uri)
+        && !["http", "https", "ws", "wss"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    {
+        return OTHER_SCHEME_ADVICE.to_owned();
+    }
     let unambiguous = !uri.contains('\\') && !uri.bytes().any(|b| b.is_ascii_control());
     if scheme_of(uri).is_none() && uri.starts_with("//") && unambiguous {
         let resolved = base
@@ -828,6 +846,13 @@ const ASSET_ADVICE: &str = "bundled files are named by a path inside the app's f
 /// [`media_grant_advice`] for a local file.
 const LOCAL_FILE_ADVICE: &str =
     "a local file is read under capabilities.fs.read in nsh.json: add a root that holds it";
+
+/// [`media_grant_advice`] for an Android MediaStore item.
+const MEDIA_STORE_ADVICE: &str = "a MediaStore item (content://media/…) is granted by \"mediaLibrary\": true in capabilities in nsh.json";
+
+/// [`media_grant_advice`] for a scheme no grant loads (`content:` of other
+/// providers, custom schemes): a host grant would not change it.
+const OTHER_SCHEME_ADVICE: &str = "media loads http(s) URLs, local files, asset:, data:, blob: and content://media/ items only: no grant loads this scheme";
 
 /// [`media_grant_advice`] for a protocol-relative source without a base.
 const NO_SCHEME_ADVICE: &str =
@@ -1006,9 +1031,21 @@ fn scheme_of(uri: &str) -> Option<&str> {
 
 /// Whether an app without capabilities loads media source `uri`: as before
 /// its sources were read as WHATWG's parser reads them, anything without
-/// `://`, and URLs `allows_http` grants.
+/// `://`, Android MediaStore items, and URLs `allows_http` grants.
 fn media_as_written(uri: &str, allows_http: impl Fn(&str) -> bool) -> bool {
-    !uri.contains("://") || is_own_media(uri) || local_file(uri).is_some() || allows_http(uri)
+    !uri.contains("://")
+        || is_own_media(uri)
+        || local_file(uri).is_some()
+        || is_media_store(uri)
+        || allows_http(uri)
+}
+
+/// Whether `uri` is an Android MediaStore item (`content://media/…`). The
+/// OS gates it with the app's own media permission (`READ_MEDIA_*`), and
+/// `MediaPlayer` opens it through the provider (#4075). Other providers'
+/// `content://` URIs stay refused: they can be another app's files.
+fn is_media_store(uri: &str) -> bool {
+    starts_with_ignoring_case(uri, "content://media/")
 }
 
 /// `serialized`, or `written` when the two are the same.
@@ -1258,6 +1295,7 @@ impl Capabilities {
             speech: true,
             notifications: true,
             audio: true,
+            media_library: true,
             application: true,
             home_dir: true,
             open_url: Some(OpenUrlGrant::default()),
@@ -1314,7 +1352,7 @@ impl Capabilities {
     /// `dropped`: lenient, recording what unknown keys dropped; `None`:
     /// strict.
     fn parse(value: &Value, mut dropped: Option<&mut Vec<String>>) -> Result<Self, String> {
-        const KNOWN: [&str; 16] = [
+        const KNOWN: [&str; 17] = [
             "windows",
             "network",
             "webview",
@@ -1325,6 +1363,7 @@ impl Capabilities {
             "speech",
             "notifications",
             "audio",
+            "mediaLibrary",
             "application",
             "homeDir",
             "openUrl",
@@ -1487,6 +1526,11 @@ impl Capabilities {
             caps.audio = audio
                 .as_bool()
                 .ok_or("capabilities.audio must be a boolean")?;
+        }
+        if let Some(media_library) = obj.get("mediaLibrary") {
+            caps.media_library = media_library
+                .as_bool()
+                .ok_or("capabilities.mediaLibrary must be a boolean")?;
         }
         if let Some(application) = obj.get("application") {
             caps.application = application
@@ -1755,6 +1799,9 @@ impl Capabilities {
         }
         if self.audio {
             obj.insert("audio".into(), true.into());
+        }
+        if self.media_library {
+            obj.insert("mediaLibrary".into(), true.into());
         }
         if self.application {
             obj.insert("application".into(), true.into());
@@ -2427,6 +2474,9 @@ impl Access {
         if self.is_unrestricted() {
             return media_as_written(uri, |url| self.allows_http("GET", url))
                 .then_some(Cow::Borrowed(uri));
+        }
+        if is_media_store(uri) {
+            return self.each(|c| c.media_library).then_some(Cow::Borrowed(uri));
         }
         let file_url = starts_with_ignoring_case(uri, "file:");
         if (base.is_none() || file_url)
@@ -4750,6 +4800,63 @@ mod tests {
             Access::default().media_url("//bank.example/x.png", None, None),
             Some(std::borrow::Cow::Borrowed("//bank.example/x.png"))
         ));
+    }
+
+    #[test]
+    fn media_library_grants_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        let access = |declared: serde_json::Value, granted: Option<serde_json::Value>| Access {
+            declared: Capabilities::from_json(&declared).unwrap(),
+            granted: granted.map(|g| Capabilities::from_json(&g).unwrap()),
+        };
+        let library = serde_json::json!({ "mediaLibrary": true, "network": { "hosts": ["*"] } });
+        let granted = access(library.clone(), None);
+        assert_eq!(granted.media_url(item, None, None).as_deref(), Some(item));
+        assert!(granted.allows_media("CONTENT://media/external/images/media/7"));
+        assert!(!granted.allows_media("content://com.other.app.files/secret"));
+        assert!(!granted.allows_media("content://media.evil/x"));
+        // The embedder must grant it too.
+        let denied = access(
+            library,
+            Some(serde_json::json!({ "network": { "hosts": ["*"] } })),
+        );
+        assert_eq!(denied.media_url(item, None, None), None);
+        // Serialized only when granted, and read back.
+        let caps = Capabilities::from_json(&serde_json::json!({ "mediaLibrary": true })).unwrap();
+        assert!(caps.media_library);
+        assert_eq!(caps.to_json()["mediaLibrary"], serde_json::json!(true));
+        assert!(
+            Capabilities::default()
+                .to_json()
+                .get("mediaLibrary")
+                .is_none()
+        );
+        assert!(Capabilities::from_json(&serde_json::json!({ "mediaLibrary": "yes" })).is_err());
+        assert_eq!(media_grant_advice(item, None), MEDIA_STORE_ADVICE);
+        assert_eq!(
+            media_grant_advice("content://com.other.app.files/secret", None),
+            OTHER_SCHEME_ADVICE
+        );
+    }
+
+    #[test]
+    fn an_app_without_capabilities_plays_media_store_items_only() {
+        let item = "content://media/external/video/media/1";
+        assert_eq!(
+            Access::default().media_url(item, None, None).as_deref(),
+            Some(item)
+        );
+        assert_eq!(
+            Access::default().media_url("content://com.other.app.files/secret", None, None),
+            None
+        );
+        let caps =
+            Capabilities::from_json(&serde_json::json!({ "network": { "hosts": ["*"] } })).unwrap();
+        let restricted = Access {
+            declared: caps,
+            granted: None,
+        };
+        assert_eq!(restricted.media_url(item, None, None), None);
     }
 
     #[test]

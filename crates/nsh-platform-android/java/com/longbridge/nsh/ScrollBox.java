@@ -983,6 +983,8 @@ final class ScrollBox extends FrameLayout implements Node {
      * many rows sped up and ran far past where it would have stopped.
      */
     private static final class Glide {
+        /** {@code OverScroller}'s default duration, which {@code ScrollView.smoothScrollBy} uses. */
+        private static final int SMOOTH_SCROLL_MS = 250;
         private final OverScroller curve;
         private int shift;
         private int last;
@@ -1007,6 +1009,20 @@ final class ScrollBox extends FrameLayout implements Node {
                 // A layout or anchor adjustment must not restart the curve.
                 curve.fling(0, 0, velocity, 0, Integer.MIN_VALUE, Integer.MAX_VALUE, 0, 0, 0, 0);
             }
+        }
+
+        /**
+         * An animated scroll command from {@code from} to {@code to}: the platform's smooth scroll
+         * ({@code ScrollView.smoothScrollTo}, the same curve and duration), run here so it moves with the core's
+         * anchoring scrolls ({@link #shift}) as a fling does. The platform's keeps its scroller private: an
+         * anchoring {@code ScrollBy} during it (a row measured at its real size while a list scrolls to it) lasted
+         * one frame, and the animation then went on to the target it had, short of the row by its growth.
+         */
+        void scrollTo(int from, int to) {
+            bounded = true;
+            shift = 0;
+            last = 0;
+            curve.startScroll(from, 0, to - from, 0, SMOOTH_SCROLL_MS);
         }
 
         void shift(int d) {
@@ -1068,7 +1084,15 @@ final class ScrollBox extends FrameLayout implements Node {
         int toX = Math.max(0, Math.min(x, maxX)), toY = Math.max(0, Math.min(y, maxY));
         owedX = x - toX;
         owedY = y - toY;
-        if (scroller instanceof ScrollView) {
+        // A glide in flight (a fling, an earlier command) gives way to the command.
+        Glide glide = scroller instanceof VScroll ? ((VScroll) scroller).glide
+                : scroller instanceof HScroll ? ((HScroll) scroller).glide : null;
+        if (glide != null) glide.stop();
+        if (animated && glide != null) {
+            if (horizontal) glide.scrollTo(scroller.getScrollX(), toX);
+            else glide.scrollTo(scroller.getScrollY(), toY);
+            scroller.postInvalidateOnAnimation();
+        } else if (scroller instanceof ScrollView) {
             if (animated) ((ScrollView) scroller).smoothScrollTo(toX, toY);
             else scroller.scrollTo(toX, toY);
         } else {

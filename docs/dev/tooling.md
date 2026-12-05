@@ -294,6 +294,12 @@ applied to a model of the native views (`headless::Screen`, `headless/screen.rs`
 An observer sees every batch with the step it came in; `print_batch` prints it as `nsh test --trace` does
 (`── press(id:save): 8 items`).
 
+An engine thread that panics ends the app's run (`headless/engine_panic.rs`): the step it happened in and every step
+after it fail at once with the panic's message and location, instead of waiting for an engine that is gone, and the
+runner fails the test with it when no step came after (`Driver::unreported_stop`). The panic is still printed by the
+hook in place, with its backtrace under `RUST_BACKTRACE`. A panic in the app's own Rust code is not one: the core
+catches it and the app keeps running.
+
 Text is laid out with `ApproxTextEngine` (every character `0.55 ×` the font size wide, wrapped at the box's width,
 an inline view or image on the line its character wraps to) unless the test starts the app
 with `Headless::start_with_text_engine`, which takes a function that makes a platform's engine on the engine's thread
@@ -453,7 +459,9 @@ device's services; `RecordingNetwork` keeps the requests a network gets. On a ma
 sleeping thread, and while it is set or a native animation that ends by itself runs, every wait (`pump`) takes a frame at once
 (`Headless::frame`: `advance_clock` by a frame's time, the frame, the animator's tick on the clock's time); `wait`,
 a long press's hold and scroll frames move the clock by their time; `run_for` / `fast_forward` / `set_system_time` are
-the test's (`app.clock`); a loop that never ends takes no frames of its own (it would move the clock for as long as
+the test's (`app.clock`); after `pause_clock` (`app.clock.pause()`, `Headless.clock_paused`) only those and gestures
+move it: `wants_frames` is false, so neither settling nor `pump` runs a frame, `wait` passes real time, and
+`wait_until` / `next_frame` / `quiet` wait in real time; `fast_forward` then delivers a wanted frame once, at its time; a loop that never ends takes no frames of its own (it would move the clock for as long as
 a step or `waitFor` waits), its values move as the clock does; the settle limit is also 2 s of the clock's time; `StubNetwork::with_clock` holds delayed
 responses back as the clock's alarms. A step settles without waiting for quiet (`Headless::idle_on_manual_clock`):
 `EngineControl::flush` has the engine run what was sent to it and what is due at the clock's time, again while that
@@ -1213,6 +1221,11 @@ Builds that link nothing of the app's own (`rust_app.rs`):
   own old `.nsh/rust` is removed.
 - Every generated workspace builds the crates the app does not write (`[profile.dev.package."*"]`) optimized; the
   app's crates and nsh's crates from a checkout stay at `opt-level = 0` with full debug info.
+- When a command builds no `dev` host, runner or headless runner for this machine to share a build with (packages for
+  phones and the web, `nsh build`, `nsh check`, `nsh publish`, `nsh run` / `nsh dev` for another target, GPUI's and the
+  terminal's included, and `nsh dev --server-only`), `describe` builds with the generated `describe` profile instead of
+  `dev`: unoptimized, without debug info or an incremental cache (`RustApp::describe_profile`). It inherits `release`,
+  so build scripts see `PROFILE=release`.
 - `BuiltOnce` skips Cargo for a build whose manifests name only generated or installed paths: it records a fingerprint
   (this nsh's binary, the manifests and lock, the package's generated files, the command line and Cargo's environment)
   with the binary's size and time in `<workspace>/.built/`, and returns the binary while both hold. Even a no-op Cargo
@@ -1383,31 +1396,22 @@ tests, in a job of their own, because they spend minutes building what they run;
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
 on `main` run every check on GitHub's runners.
 
-The release's x86_64 Linux and Windows builds (`release.yml` `dist`) and the crates' publication (`release-crate.yml`)
-run on the self-hosted runners first, so a release does not wait behind the organization's other jobs for GitHub's.
-Only the `public` runners serve this public repository, and they are x86_64 Linux and Windows machines: the macOS
-and ARM builds stay on GitHub's runners. GitHub's runners take over in two ways:
+The release (`release.yml`: `Plan`, the x86_64 Linux and Windows builds, `Release`, `Nightly`) and the crates'
+publication (`release-crate.yml`) run on the self-hosted runners first, so a release does not wait behind the
+organization's other jobs for GitHub's. Only the `public` runners serve this public repository, and they are x86_64
+Linux and Windows machines: the macOS and ARM builds stay on GitHub's runners. GitHub's runners take over:
 
-- `Plan` (and `release-crate.yml` `pick`, `.github/actions/runners`) picks GitHub's runners when a run asks for them
-  (the dispatch input *github-runners*, or the repository variable `RELEASE_RUNNERS=github`), or when the secret
-  `RUNNERS_TOKEN` (a token with the organization permission "Self-hosted runners: Read") shows no online runner of
-  that system. Without that secret the self-hosted runners are taken to be there.
-- A build that fails on a self-hosted runner is built again on GitHub's (`dist-github`, which builds only the
-  archives still missing; `publish-github`, which skips the crates already on crates.io). A Linux build checks that
-  the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
+- for the whole run when it asks for them (the dispatch input *github-runners*, or the repository variable
+  `RELEASE_RUNNERS=github`): the way to release while the self-hosted runners are down, since `Plan`, which picks the
+  runners, cannot fall back on its own;
+- for a system whose self-hosted runners are all offline, when the secret `RUNNERS_TOKEN` (a token with the
+  organization permission "Self-hosted runners: Read") lets `Plan` see them (`.github/actions/runners`);
+- for a job that fails on a self-hosted runner: `dist-github` builds the archives still missing, `Release (GitHub)`
+  and `Nightly (GitHub)` run their job again, `publish-github` publishes the crates not on crates.io yet. A Linux build
+  checks that the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
 
-`Release` and `Nightly` collect the archives once every platform built, either way, and check none is missing. They,
-`Plan`, the Homebrew formula's update and the website's deployment run on GitHub's runners.
-
-The checks (Core, Linux, Windows, TUI, Rust application, Examples, Compat) run on pull requests, and on `main` every
-three hours (skipped when `main` has not moved since the last scheduled run, `changed.yml`) and on manual runs, never on every push: a push to `main` is a pull request that already passed
-them. The scheduled runs save the dependencies' caches the pull requests restore. TUI's
-macOS check runs only in the scheduled runs. So do Rust application's tests in Chrome, except the smoke set
-(`examples/gallery/tests/smoke.test.tsx`: typing, the focus a press gives, the keymap's shortcuts), which pull requests
-that touch `nsh-platform-web`, `nsh-base` or `nsh-testing` run too. The macOS workflow runs the same smoke set in AppKit
-windows (`nsh test --target macos`) on pull requests that touch the macOS backend, `nsh-platform-apple`,
-`nsh-macos-host` or `nsh-testing`, and on `main` every three hours. The Website workflow builds the site on pull
-requests only when `website/`, the skills, the tasks examples or `nsh-platform-web` change.
+`Release` and `Nightly` start once every platform built, either way, and check that no archive is missing. The
+Homebrew formula's update and the website's deployment run on GitHub's runners.
 
 ### Benchmarks
 

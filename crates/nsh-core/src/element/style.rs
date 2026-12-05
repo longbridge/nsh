@@ -2949,7 +2949,7 @@ pub trait Styled: Sized {
     /// values create no binding.
     /// `.mask_linear(deg(90.0), [transparent_black(), black(), transparent_black()])`.
     /// An empty stop vector clears the mask reactively. Includes backdrop filters.
-    /// Not drawn on Windows and GPUI.
+    /// Not drawn on GPUI.
     fn mask_linear(
         mut self,
         angle: impl IntoReactive<Radians>,

@@ -1594,14 +1594,14 @@ view()
 
 ## Clipboard
 
-剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard`、`clipboard_string` 等）；TSX 从 `nsh` 导入 `Clipboard`。
+剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard_text`、`clipboard_text` 等）；TSX 从 `nsh` 导入 `Clipboard`。
 
 ```tsx tabs
 import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard、clipboard_string、clipboard_image……
+use nsh_core::prelude::*; // set_clipboard_text、clipboard_text、clipboard_image……
 use nsh_core::element::ClipboardImage;
 ```
 
@@ -1632,10 +1632,10 @@ interface ClipboardImage {
 
 | TS | Rust（`nsh_core::prelude`） |
 |---|---|
-| `await Clipboard.writeText(text)` | `set_clipboard(text).await -> ClipboardWrite` |
+| `await Clipboard.writeText(text)` | `set_clipboard_text(text).await -> ClipboardWrite` |
 | `await Clipboard.write({ text, html })` | `set_clipboard_item(item).await -> ClipboardWrite`（一个 `ClipboardItem`） |
-| `await Clipboard.readText()` | `clipboard_string().await -> String` |
-| `await Clipboard.hasText()` | `clipboard_has_string().await -> bool` |
+| `await Clipboard.readText()` | `clipboard_text().await -> String` |
+| `await Clipboard.hasText()` | `clipboard_has_text().await -> bool` |
 | `await Clipboard.writeImage(src)` | `set_clipboard_image(src)` |
 | `await Clipboard.readImage()` | `clipboard_image().await -> Option<ClipboardImage>` |
 | `await Clipboard.hasImage()` | `clipboard_has_image().await -> bool` |
@@ -1655,7 +1655,7 @@ iOS、桌面和 Web 上可以通过剪贴板传递图片。在 Android 上，剪
 writeText(text: string): Promise<ClipboardWrite>;
 ```
 
-把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard(text)`。
+把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard_text(text)`。
 
 结果表示这次写入的情况：系统剪贴板接收时为 `"written"`（Windows、macOS、Web），被拒绝时为 `"failed"`（剪贴板被其他应用占用、浏览器拒绝），平台无法确认时为 `"requested"`（iOS、Android、Linux、GPUI 宿主、终端）。NSH 不会读回剪贴板来确认。只在 `"written"` 时显示“已复制”，`"failed"` 时保留手动复制入口。Rust 中返回 `ClipboardWrite`；不关心结果时直接丢弃，写入照常进行。
 
@@ -1683,7 +1683,7 @@ fn copy_button(code: Signal<String>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
         .on_press(move || {
-            set_clipboard(code.get());
+            set_clipboard_text(code.get());
             copied.set(true);
         })
         .child(text(move || if copied.get() { "已复制" } else { "复制" }))
@@ -1729,7 +1729,7 @@ set_clipboard_item(item);
 readText(): Promise<string>;
 ```
 
-返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_string()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
+返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_text()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
 
 ```tsx tabs
 const pasted = await Clipboard.readText();
@@ -1738,7 +1738,7 @@ if (pasted) code.set(pasted.trim());
 
 ```rust tabs
 spawn(async move {
-    let pasted = clipboard_string().await;
+    let pasted = clipboard_text().await;
     if !pasted.is_empty() {
         code.set(pasted.trim().to_string());
     }
@@ -1751,7 +1751,7 @@ spawn(async move {
 hasText(): Promise<boolean>;
 ```
 
-返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_string()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
+返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_text()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
 
 ```tsx tabs
 const canPaste = signal(false);
@@ -1760,7 +1760,7 @@ Clipboard.hasText().then((has) => canPaste.set(has));
 
 ```rust tabs
 let can_paste = signal(false);
-spawn(async move { can_paste.set(clipboard_has_string().await) });
+spawn(async move { can_paste.set(clipboard_has_text().await) });
 ```
 
 ### Clipboard.readImage
@@ -1848,7 +1848,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
         if clipboard_has_image().await {
             paste().await;
         } else {
-            insert_text(&clipboard_string().await);
+            insert_text(&clipboard_text().await);
         }
     });
 });

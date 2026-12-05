@@ -235,6 +235,10 @@ pub(crate) struct KeyEvent {
     /// [`crate::window::WM_NSH_SYSKEYDOWN`]) and for input synthesized
     /// inside the backend, which queued nothing.
     pub(crate) translated: bool,
+    /// When the message was posted (`GetMessageTime`: `GetTickCount`'s
+    /// milliseconds), or `None` for input the backend made, timed when
+    /// reported ([`Surface::event_time`](crate::surface::Surface::event_time)).
+    pub(crate) time: Option<u32>,
 }
 
 /// The mouse cursor.
@@ -1088,10 +1092,12 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        // Nor single-arrow or barred resize cursors: each resize cursor
+        // shows its axis's double arrow.
+        C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
+        C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }
@@ -1291,9 +1297,10 @@ pub(crate) fn show_context_menu(surface: &Rc<Surface>, view: &NshView) -> bool {
 /// menu, but where its selectable view, or a view between them, listens
 /// ([`nsh_core::input::context_menu_target`], as on Linux and macOS; the
 /// listener's menu acts on that view's selection: [`menu_area`]).
-fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
+/// Returns `true` when a view or edit menu handled the click.
+pub(crate) fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) -> bool {
     let Some(hit) = pick(&surface.input_root(), x, y, true) else {
-        return;
+        return false;
     };
     surface.chrome.context_area.take();
     let mut views = Vec::new();
@@ -1328,6 +1335,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
             );
             let id = v.state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
             // Outside the open overlays: it only closes them.
@@ -1340,9 +1348,11 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
             );
             let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::Field(i)) => {
             crate::text_input::context_menu(surface, &views[i], None);
+            true
         }
         Some(nsh_core::input::ContextMenuTarget::EditMenu(i)) => {
             // Text in a selectable view has the area's menu.
@@ -1351,8 +1361,9 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 Some(area) => crate::selectable_view::context_menu(surface, &area),
                 None => crate::text::context_menu(surface, v),
             }
+            true
         }
-        None => {}
+        None => false,
     }
 }
 

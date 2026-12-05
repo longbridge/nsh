@@ -243,4 +243,14 @@ impl ShaderView {
     pub fn render(&mut self, _renderer: &Renderer, _now: Instant) -> bool {
         false
     }
+
+    /// No frame and no pipeline refusal: there is no renderer.
+    pub fn render_with_refusal(
+        &mut self,
+        _renderer: &Renderer,
+        _now: Instant,
+        _refused: &mut dyn FnMut(u64),
+    ) -> bool {
+        false
+    }
 }

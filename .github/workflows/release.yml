@@ -88,9 +88,13 @@ env:
 jobs:
   # What to build: the tag, the latest main for the nightly (nothing when
   # the nightly already has it), or the branch the run was started on.
+  # Like every job of the release it runs on a self-hosted runner first
+  # (docs/dev/tooling.md "Runners"). It picks the runners, so it has no
+  # fallback of its own: when the self-hosted runners are down, start the
+  # run with *github-runners*, or set the variable `RELEASE_RUNNERS=github`.
   plan:
     name: Plan
-    runs-on: ubuntu-latest
+    runs-on: ${{ (inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github') && 'ubuntu-latest' || fromJSON('["public", "Linux", "X64"]') }}
     # A published prerelease (the nightly itself) is not a stable release.
     if: github.event_name != 'release' || !github.event.release.prerelease
     outputs:
@@ -105,9 +109,9 @@ jobs:
         with:
           sparse-checkout: .github/actions
 
-      # Whether the x86_64 Linux and Windows builds run on the self-hosted
-      # runners: yes unless the run or the variable `RELEASE_RUNNERS=github`
-      # asks for GitHub's, or `RUNNERS_TOKEN` shows none of them online.
+      # Whether the other jobs run on the self-hosted runners: yes unless the
+      # run or the variable `RELEASE_RUNNERS=github` asks for GitHub's, or
+      # `RUNNERS_TOKEN` shows none of a system's online.
       - id: runners
         uses: ./.github/actions/runners
         with:
@@ -119,6 +123,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          # curl and jq: a self-hosted runner need not have gh.
+          api() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$GITHUB_API_URL/$1"; }
           if [[ -n "$TAG" && "$NIGHTLY" == true ]]; then
             echo "::error::a run releases a tag or the nightly, not both"
             exit 1
@@ -127,14 +133,14 @@ jobs:
           if [[ -n "$TAG" ]]; then
             ref="$TAG"
           elif [[ "$NIGHTLY" == true ]]; then
-            ref=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+            ref=$(api "repos/$GH_REPO/commits/main" | jq -r .sha)
             # Release day: the stable release refreshes the nightly once it
             # is published, so the 02:30 build would only be replaced.
             if [[ "$GITHUB_EVENT_NAME" == schedule && "$(TZ=Asia/Singapore date +%u)" == 3 ]]; then
               echo "Wednesday is release day; the stable release refreshes the nightly."
               build=false
             fi
-            built=$(gh api "repos/$GH_REPO/commits/nightly" --jq .sha 2> /dev/null || true)
+            built=$(api "repos/$GH_REPO/commits/nightly" 2> /dev/null | jq -r .sha || true)
             if [[ "$ref" == "$built" && "$GITHUB_EVENT_NAME" == schedule ]]; then
               echo "The nightly already has main ($ref)."
               build=false
@@ -237,15 +243,15 @@ jobs:
 
   release:
     name: Release
-    needs: [dist, dist-github]
+    needs: [plan, dist, dist-github]
     # Every platform built, the first time or on GitHub's runners after a
     # self-hosted runner failed (`dist-github`); the step below checks that
     # no archive is missing.
     if: ${{ !cancelled() && (needs.dist.result == 'success' || needs.dist-github.result == 'success') && (inputs.tag != '' || (github.event_name == 'push' && github.ref_type == 'tag')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.plan.outputs.linux == 'true' && fromJSON('["public", "Linux", "X64"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
-    steps:
+    steps: &release
       - uses: actions/checkout@v6
         with:
           ref: ${{ env.TAG }}
@@ -259,7 +265,8 @@ jobs:
       - name: Check every platform's archive
         run: |
           for platform in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
-            ls assets/nsh-$platform.tar.gz assets/nsh-$platform.zip 2> /dev/null | grep -q . || {
+            # One of the two exists; under `pipefail` an `ls` of both fails.
+            [[ -e assets/nsh-$platform.tar.gz || -e assets/nsh-$platform.zip ]] || {
               echo "::error::nsh-$platform is missing"
               exit 1
             }
@@ -288,6 +295,16 @@ jobs:
           fail_on_unmatched_files: true
           files: assets/*
 
+  # Release again from GitHub's runner when the self-hosted one failed.
+  release-github:
+    name: Release (GitHub)
+    needs: [plan, release]
+    if: ${{ !cancelled() && needs.release.result == 'failure' && needs.plan.outputs.linux == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps: *release
+
   # The nightly replaces the previous one: its release and its tag are
   # deleted and made again at the new commit, the assets under the same
   # names. `gh release create` uploads them to a draft and publishes it
@@ -296,10 +313,10 @@ jobs:
     name: Nightly
     needs: [plan, dist, dist-github]
     if: ${{ !cancelled() && (needs.dist.result == 'success' || needs.dist-github.result == 'success') && needs.plan.outputs.build == 'true' && (github.event_name == 'schedule' || github.event_name == 'release' || inputs.nightly == true) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.plan.outputs.linux == 'true' && fromJSON('["public", "Linux", "X64"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
-    steps:
+    steps: &nightly
       - uses: actions/download-artifact@v4
         with:
           pattern: nsh-*
@@ -309,7 +326,8 @@ jobs:
       - name: Check every platform's archive
         run: |
           for platform in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
-            ls assets/nsh-$platform.tar.gz assets/nsh-$platform.zip 2> /dev/null | grep -q . || {
+            # One of the two exists; under `pipefail` an `ls` of both fails.
+            [[ -e assets/nsh-$platform.tar.gz || -e assets/nsh-$platform.zip ]] || {
               echo "::error::nsh-$platform is missing"
               exit 1
             }
@@ -343,3 +361,14 @@ jobs:
           gh release delete nightly --cleanup-tag --yes 2> /dev/null || true
           gh release create nightly assets/* --target "$SHA" --prerelease --latest=false \
             --title "nsh nightly $date ($short)" --notes "$notes"
+
+  # The nightly again from GitHub's runner when the self-hosted one failed:
+  # it deletes and makes the release afresh, so running it twice is safe.
+  nightly-github:
+    name: Nightly (GitHub)
+    needs: [plan, nightly]
+    if: ${{ !cancelled() && needs.nightly.result == 'failure' && needs.plan.outputs.linux == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps: *nightly

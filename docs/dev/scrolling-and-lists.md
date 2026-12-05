@@ -121,6 +121,10 @@
   distance from the end (the bottom) only while it is at its start, where item 0 shows (a chat's new message);
   scrolled away from it, a splice or a measurement before the viewport keeps the visible rows in place as on other
   lists (`ListState::loads_at_start`, `keeps_visible_rows`; `measured` returns what cancels `anchor_end`'s scroll).
+  There a measured row that changes size again and ends below the viewport's top (the newest one cut by the bottom,
+  a reply streaming into it, or one whole in view) keeps its top, as rows read from their top: the rows above it stay
+  and those below it move, as in a list that is not inverted; a row measured for the first time (scrolled in at the
+  top) and one the top cuts through grow upwards, keeping the rows under them.
 - **Spare list cells** (recycled cells without an item) keep their last row. The core hides them (`Core::set_spare`:
   `visibility: hidden` and `accessibilityElementsHidden`) when they lie in the render window, were never placed or
   the items changed, and shows them as it places them; the few the window leaves behind while scrolling stay shown.
@@ -189,5 +193,5 @@
   cells whose item moved); the rest of the overscan is bound by the engine over the following turns and frames
   within a budget. Cells assigned but not bound yet are moved out of sight like unassigned ones. Rust components'
   lists bind in the core, unpaced.
-- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `virtual_list(..)`) and
-  `VirtualList`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.
+- **Rust components**: the same props are `Scrollable`'s methods (`scroll()`, `list(..)`) and
+  `List`'s (header, footer, empty view, separators, sticky rows, viewability); `docs/dev/components.md`.

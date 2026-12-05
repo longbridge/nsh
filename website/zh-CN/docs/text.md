@@ -318,7 +318,7 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 text(order_number).select_text().selection_color(rgb(0x7c3aed))
 ```
 
-要在代码中复制（比如“复制”按钮），在 Rust 中使用 `set_clipboard(..)`，在 TSX 中使用 [`Clipboard`](../modules/nsh.md#clipboard)。
+要在代码中复制（比如“复制”按钮），在 Rust 中使用 `set_clipboard_text(..)`，在 TSX 中使用 [`Clipboard`](../modules/nsh.md#clipboard)。
 
 在终端宿主中，拖过可选择的 View 或 Text 即可按完整字素选择文本，双击选择一个词，三击选择其段落，双击或三击后继续拖动则按词或段落扩展选区，选中的 Cell 以反色显示。
 用 Ctrl+C、Ctrl+Shift+C、Ctrl+Insert、Alt+W 或 Cmd+C 复制，宿主通过 OSC 52 把文本发送到终端剪贴板。

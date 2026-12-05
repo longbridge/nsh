@@ -943,18 +943,24 @@ fn effects_and_interaction() {
 }
 
 #[test]
-fn diagonal_resize_cursors_keep_their_axes() {
+fn resize_cursors_keep_their_shapes() {
     use crate::style::StyleValue;
 
     for (name, expected) in [
         ("nwse-resize", Cursor::NwseResize),
-        ("nw-resize", Cursor::NwseResize),
-        ("se-resize", Cursor::NwseResize),
+        ("nw-resize", Cursor::NwResize),
+        ("se-resize", Cursor::SeResize),
         ("nesw-resize", Cursor::NeswResize),
-        ("ne-resize", Cursor::NeswResize),
-        ("sw-resize", Cursor::NeswResize),
-        ("ew-resize", Cursor::ColResize),
-        ("ns-resize", Cursor::RowResize),
+        ("ne-resize", Cursor::NeResize),
+        ("sw-resize", Cursor::SwResize),
+        ("col-resize", Cursor::ColResize),
+        ("row-resize", Cursor::RowResize),
+        ("ew-resize", Cursor::EwResize),
+        ("ns-resize", Cursor::NsResize),
+        ("n-resize", Cursor::NResize),
+        ("e-resize", Cursor::EResize),
+        ("s-resize", Cursor::SResize),
+        ("w-resize", Cursor::WResize),
         ("move", Cursor::Move),
     ] {
         let mut inline = Style::default();
@@ -2283,6 +2289,67 @@ fn env_in_arbitrary_spacing() {
          pb-[calc(env(safe-area-inset-top)*2)] w-[env(safe-area-inset-top)]",
     );
     assert_eq!(list.unknown().len(), 5, "{:?}", list.unknown());
+}
+
+/// `var()` of a design token inside an arbitrary value, which Tailwind CSS
+/// writes through to CSS and CSS resolves: the same as the `(--name)`
+/// shorthand Tailwind defines as `[var(--name)]`.
+#[test]
+fn var_of_a_token_in_an_arbitrary_value() {
+    let mut tokens = ui_theme();
+    tokens.set_number("press", 0.97);
+    tokens.set_number("ring-width", 3.0);
+    let mut theme = Theme::default();
+    theme.set_tokens(&tokens);
+    let same = |written: &str, shorthand: &str| {
+        let (a, b) = (styled_in(&theme, written), styled_in(&theme, shorthand));
+        assert_eq!(
+            format!("{a:?}"),
+            format!("{b:?}"),
+            "{written} vs {shorthand}"
+        );
+    };
+    same("rounded-[var(--radius)]", "rounded-(--radius)");
+    same("bg-[var(--primary)]", "bg-(--primary)");
+    same("bg-[color:var(--primary)]", "bg-(color:--primary)");
+    same("scale-[var(--press)]", "scale-(--press)");
+    same("-scale-x-[var(--press)]", "-scale-x-(--press)");
+    same(
+        "ring-[length:var(--ring-width)]",
+        "ring-(length:--ring-width)",
+    );
+    same("scale-[number:var(--press)]", "scale-(number:--press)");
+    let radius = tokens.number("radius").unwrap();
+    assert_eq!(
+        styled_in(&theme, "rounded-[var(--radius)]")
+            .view
+            .border_radius,
+        px(radius)
+    );
+    // Two tokens in one value, inside a function that stays as written.
+    let hex = |name: &str| format!("#{:08x}", Color::from(tokens.color(name).unwrap().light).0);
+    same(
+        "bg-[linear-gradient(90deg,var(--primary),var(--muted))]",
+        &format!(
+            "bg-[linear-gradient(90deg,{},{})]",
+            hex("primary"),
+            hex("muted")
+        ),
+    );
+    // It follows the tokens, as the shorthand does; a value naming none
+    // doesn't.
+    let list = parse(&theme, "rounded-[var(--radius)]");
+    assert_ne!(list.deps() & deps::THEME, 0);
+    let list = parse(&theme, "w-[nope(1px)] rounded-[myvar(--radius)]");
+    assert_eq!(list.deps() & deps::THEME, 0);
+    assert_eq!(list.unknown().len(), 2, "{:?}", list.unknown());
+    // A token there is not, a fallback, or a hint the token can't take
+    // stays unknown.
+    let list = parse(
+        &theme,
+        "rounded-[var(--nope)] rounded-[var(--radius,_4px)] bg-[image:var(--primary)]",
+    );
+    assert_eq!(list.unknown().len(), 3, "{:?}", list.unknown());
 }
 
 /// `bg-[image:…]`: Tailwind's type hint for an arbitrary background image.

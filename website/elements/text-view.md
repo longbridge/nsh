@@ -787,7 +787,7 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
     button()
         .on_press(move || {
             let document = TextView::parse(reply.get().to_string(), None, None);
-            set_clipboard(TextView::plain_text(document));
+            set_clipboard_text(TextView::plain_text(document));
         })
         .child(text("Copy"))
 }

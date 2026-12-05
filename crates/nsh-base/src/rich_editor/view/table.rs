@@ -765,6 +765,22 @@ impl Rv {
             .or_else(|| geo.hit(at))
     }
 
+    /// How far left and right the tables whose rows run across `y` (in
+    /// the content box) reach as scrolled sideways: past the content box's
+    /// edges when wider than it. None when no table's rows do.
+    pub(crate) fn table_reach(&self, y: Points) -> Option<(Points, Points)> {
+        let geo = self.geo.borrow();
+        geo.table_scroll
+            .keys()
+            .filter_map(|id| {
+                let origin = geo.origin(*id)?;
+                let (_, grid) = geo.frames.get(id)?;
+                (y >= origin.y && y < origin.y + grid.size.height)
+                    .then(|| (origin.x, origin.x + grid.size.width))
+            })
+            .reduce(|(left, right), (l, r)| (left.min(l), right.max(r)))
+    }
+
     /// The tables as laid out, from their cells' frames.
     pub(crate) fn table_layouts(&self) -> Vec<TableLayout> {
         let tree = self.tree.borrow();

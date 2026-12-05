@@ -558,6 +558,11 @@ impl NshView {
         self.0.state.try_borrow().ok()
     }
 
+    /// Its state to change, unless an outer UI callback still borrows it.
+    pub(crate) fn try_state_mut(&self) -> Option<RefMut<'_, ViewState>> {
+        self.0.state.try_borrow_mut().ok()
+    }
+
     /// Node id.
     pub(crate) fn id(&self) -> NodeId {
         self.state().id

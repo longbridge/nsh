@@ -826,10 +826,16 @@ impl Session {
             ..default
         };
         settings.apply(&mut config.environment);
-        // The link that launched it, there before the app's code runs.
-        let started = match &launch.url_scheme {
-            Some(url) => Headless::start_with_link(config, url),
-            None => Headless::start(config),
+        // The link that launched it, there before the app's code runs. A
+        // size the test gave (both sides) is the size of a desktop app's
+        // window.
+        let started = if launch.width.is_some() && launch.height.is_some() {
+            Headless::start_sized(config, launch.url_scheme.as_deref())
+        } else {
+            match &launch.url_scheme {
+                Some(url) => Headless::start_with_link(config, url),
+                None => Headless::start(config),
+            }
         };
         let mut app =
             started.map_err(|e| format!("open({entry:?}): the engine did not start: {e}"))?;
@@ -1011,27 +1017,33 @@ impl Session {
 
     /// Closes the apps opened since `mark`, and returns the texts on
     /// screen of the newest app open before (a failure's screen, which
-    /// may be an app a `beforeAll` opened).
-    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Option<Vec<String>> {
+    /// may be an app a `beforeAll` opened) and why an open app stopped,
+    /// if no step failed with it yet.
+    async fn close_apps_since(self: &Arc<Self>, mark: usize) -> Closed {
         let session = self.clone();
         nsh_core::prelude::blocking(move || session.close_apps(mark))
             .await
-            .ok()
-            .flatten()
+            .unwrap_or_default()
     }
 
     /// [`Self::close_apps_since`], on this thread.
-    fn close_apps(&self, mark: usize) -> Option<Vec<String>> {
+    fn close_apps(&self, mark: usize) -> Closed {
         let mut apps = self.apps.lock().unwrap_or_else(|e| e.into_inner());
         let screen = apps.iter().rev().find_map(|app| {
             let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
             app.as_mut()?.texts().ok()
         });
+        // An app open before `mark` (a `beforeAll`'s) that stopped meanwhile
+        // fails what ran too, once.
+        let stopped = apps.iter().find_map(|app| {
+            let mut app = app.lock().unwrap_or_else(|e| e.into_inner());
+            app.as_mut()?.unreported_stop()
+        });
         let mark = mark.min(apps.len());
         for app in apps.drain(mark..) {
             drop(app.lock().unwrap_or_else(|e| e.into_inner()).take());
         }
-        screen
+        Closed { screen, stopped }
     }
 
     fn wants(&self, name: &str) -> bool {
@@ -1279,9 +1291,8 @@ impl Run {
                         failed.get_or_insert(failure);
                     }
                 }
-                let screen = self.session.close_apps_since(mark).await;
-                if let Some(mut failure) = failed {
-                    failure.screen = failure.screen.or(screen);
+                let closed = self.session.close_apps_since(mark).await;
+                if let Some(failure) = closed.failure(failed) {
                     self.report(
                         cx.name(&suite.name_or("afterAll")),
                         start.elapsed(),
@@ -1337,13 +1348,10 @@ impl Run {
         }
         // The apps go before the next test starts, whatever this one left
         // running.
-        let screen = self.session.close_apps_since(mark).await;
-        let outcome = match failed {
+        let closed = self.session.close_apps_since(mark).await;
+        let outcome = match closed.failure(failed) {
             None => Ok(()),
-            Some(mut failure) => {
-                failure.screen = failure.screen.or(screen);
-                Err(failure)
-            }
+            Some(failure) => Err(failure),
         };
         self.report(name, start.elapsed(), outcome);
     }
@@ -1400,6 +1408,35 @@ impl Suite {
             what.to_owned()
         } else {
             format!("{} › {what}", self.name)
+        }
+    }
+}
+
+/// What closing a test's apps found ([`Session::close_apps_since`]).
+#[derive(Default)]
+struct Closed {
+    /// The texts on screen of the newest app open before them.
+    screen: Option<Vec<String>>,
+    /// Why an open app stopped (its engine's thread panicked) without a
+    /// step failing with it: after the test's last step, it fails the test
+    /// all the same.
+    stopped: Option<String>,
+}
+
+impl Closed {
+    /// `failed`, the test's or hook's failure, given this screen; else a
+    /// failure for an app that stopped.
+    fn failure(self, failed: Option<Failure>) -> Option<Failure> {
+        match failed {
+            Some(mut failure) => {
+                failure.screen = failure.screen.or(self.screen);
+                Some(failure)
+            }
+            None => self.stopped.map(|message| Failure {
+                message,
+                stack: None,
+                screen: self.screen,
+            }),
         }
     }
 }

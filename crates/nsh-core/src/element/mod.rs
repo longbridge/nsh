@@ -112,12 +112,16 @@ pub use nsh_macros::{
 pub use self::host::{Modal, Screen, Stack};
 #[doc(hidden)]
 pub use self::host::{modal, screen, stack};
+#[cfg(test)]
+pub(crate) use self::system::{listener_task, started_task};
+#[allow(deprecated)]
 pub(crate) use self::{
     ambient::act,
     animated::LiveNode,
     back::BackListener,
     builder::{ElKind, JsText, PlaceFn},
     component::{AnyInstance, caught, panic_message},
+    system::take_listens,
     task::{
         Action, AfterAnswer, AnswerSlot, AudioAction, ClipboardRead, Executor, FileAnswer,
         NotificationAction,
@@ -168,7 +172,8 @@ pub use self::{
     events::{
         CaretEvent, Composition, FileDragEvent, FileDropEvent, GestureEvent, HintReason,
         ImageProgress, NativeEvent, OverlayPosition, PanEvent, ScrollEvent, Selection,
-        TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, TextSelectionEndpoint, TextSelectionEvent, VideoInfo, VideoProgress,
+        WebNavigation,
     },
     flow::{Each, If, IntoElements, Reset, catch_error, dynamic, each, when},
     host::{
@@ -215,7 +220,7 @@ pub use self::{
         InContext, JsValue, NodeRef, PropEnum, PropError, SharedString, TsType, TsTypes,
         render_params_of, ts_of,
     },
-    virtual_list::{ListLayout, ViewableItems, VirtualList, virtual_list},
+    virtual_list::{List, ListLayout, ViewableItems, list},
     watch::OrderWatch,
 };
 #[doc(hidden)]

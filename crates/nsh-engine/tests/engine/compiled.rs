@@ -1511,6 +1511,15 @@ fn dialogs_render_their_parts_and_close_from_the_backdrop() {
         i,
         MountItem::Insert { parent, child, before: Some(b) } if *parent == modal && *child == backdrop && *b == parts[0]
     )));
+    // Its presses are the pointer's: assistive technologies don't get an
+    // unnamed button (Escape and the dialog's controls close it).
+    assert!(
+        batch.items.iter().any(|i| matches!(
+            i,
+            MountItem::ViewProps { id, props } if *id == backdrop && props.accessibility.hidden
+        )),
+        "the backdrop is hidden from assistive technologies"
+    );
     // Pressing it closes the dialog although `open` stays true.
     control.dispatch_event(backdrop, EventKind::Press, EventPayload::None);
     let batch = next(&rx, |b| {

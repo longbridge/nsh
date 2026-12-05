@@ -199,7 +199,7 @@ final class ModalHost {
     /**
      * The activity goes for a configuration change: the dialog window, which is the activity's, goes now, its content
      * kept as it is for the one made again ({@link #enterWindow}). A presentation or dismissal under way ends first,
-     * with its event.
+     * with its event. The view's destruction takes the window the same way ({@link Mounter#closeModals}), for good.
      */
     void leaveWindow() {
         if (dialog == null) return;

@@ -241,6 +241,29 @@ fn paint_batch(batch: &MountBatch, scale: CGFloat, state: &mut State) -> Rasters
         {
             continue;
         }
+        // A pooled atlas can hold what it showed before. The shelf above
+        // clears their shared horizontal gap only across its own width;
+        // when the shelf below is wider, the rest would keep stale pixels
+        // next to its texts' top edges. Clear each shelf's top band now,
+        // before the paint threads start, so their writes stay disjoint.
+        // SAFETY: the atlas is locked above, its rows are `width` 'BGRA'
+        // pixels, and no paint thread has started yet.
+        unsafe {
+            let row = atlas.surface.bytes_per_row();
+            let base = atlas.surface.base_address().as_ptr().cast::<u8>();
+            let bytes = atlas.surface.width() * 4;
+            let mut shelf_top = 0;
+            for (_, place) in &atlas.jobs {
+                let y = place.1;
+                if y == shelf_top {
+                    continue;
+                }
+                for r in y.saturating_sub(ATLAS_GAP)..y {
+                    std::ptr::write_bytes(base.add(r * row), 0, bytes);
+                }
+                shelf_top = y;
+            }
+        }
         locked.push(atlas);
         for (job, place) in &atlas.jobs {
             targets.push(Target {
@@ -415,8 +438,9 @@ impl Target<'_> {
         let surface = &atlas.surface;
         // SAFETY: the atlas is locked for writing by `paint_batch` until
         // every thread is done; this place (`w` × `h` pixels at `x`, `y`,
-        // and the gaps to its right and below) is this text's alone, and
-        // only it is written.
+        // and the gaps to its right and below) is disjoint from every other
+        // paint thread's, and the shelf's top band was cleared before they
+        // started.
         unsafe {
             let row = surface.bytes_per_row();
             let origin = surface.base_address().as_ptr().cast::<u8>();
@@ -922,7 +946,10 @@ mod tests {
     use objc2_io_surface::{IOSurfaceLockOptions, IOSurfacePurgeabilityState, IOSurfaceRef};
     use objc2_quartz_core::CALayer;
 
-    use super::{super::CoreTextEngine, POOL, Place, Pool, QUIET, Rasters, State, prerender};
+    use super::{
+        super::CoreTextEngine, ATLAS_GAP, ATLAS_WIDTH, POOL, Place, Pool, QUIET, Rasters, State,
+        prerender,
+    };
 
     /// What the probe layer paints.
     type Paint = Box<dyn Fn(&CGContext)>;
@@ -1259,6 +1286,130 @@ mod tests {
         }
         assert!(inked, "the text is painted");
         assert!(worst <= 2, "colors differ by up to {worst}");
+    }
+
+    /// A batch whose first shelf is narrower than its second: at 1× the
+    /// views are A(1000×100), B(600×100), C(1000×99) and D(1024×99), so
+    /// the second shelf starts at y = 102 and reaches x = 2026. Six short
+    /// texts fill a third shelf, enough for the batch to paint on several
+    /// workers while still rounding the atlas to 256 pixels tall.
+    fn narrow_wide_shelves_batch(engine: &CoreTextEngine) -> MountBatch {
+        let specs = [
+            (1_000, 1_000.0, 100.0),
+            (1_001, 600.0, 100.0),
+            (1_002, 1_000.0, 99.0),
+            (1_003, 1_024.0, 99.0),
+            (1_004, 100.0, 20.0),
+            (1_005, 100.0, 20.0),
+            (1_006, 100.0, 20.0),
+            (1_007, 100.0, 20.0),
+            (1_008, 100.0, 20.0),
+            (1_009, 100.0, 20.0),
+        ];
+        let mut items = Vec::new();
+        for (id, width, height) in specs {
+            let (item, _) = text_item(engine, id);
+            items.push(MountItem::Frame {
+                id,
+                frame: Bounds::new(Point::default(), Size::new(Points(width), Points(height))),
+            });
+            items.push(item);
+        }
+        MountBatch { items }
+    }
+
+    /// Fills the visible pixels of `surface` with `byte`, as the stale
+    /// glyphs a pooled atlas can hold from the batch that showed it before.
+    fn fill_surface(surface: &IOSurfaceRef, byte: u8) {
+        // SAFETY: locked for writing while its visible rows are filled.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::empty(), std::ptr::null_mut()),
+                0
+            );
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            for y in 0..surface.height() {
+                std::ptr::write_bytes(base.add(y * stride), byte, surface.width() * 4);
+            }
+            surface.unlock(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        }
+    }
+
+    /// Every pixel in the `ATLAS_GAP` border around every `place` is
+    /// transparent, including the corners, clipped only by the surface.
+    fn assert_clear_gaps(surface: &IOSurfaceRef, places: &[Place]) {
+        // SAFETY: locked for reading while the pixels are checked.
+        unsafe {
+            assert_eq!(
+                surface.lock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut()),
+                0
+            );
+            let base = surface.base_address().as_ptr().cast::<u8>();
+            let stride = surface.bytes_per_row();
+            for &(x, y, w, h) in places {
+                let left = x.saturating_sub(ATLAS_GAP);
+                let top = y.saturating_sub(ATLAS_GAP);
+                let right = (x + w + ATLAS_GAP).min(surface.width());
+                let bottom = (y + h + ATLAS_GAP).min(surface.height());
+                for py in top..bottom {
+                    let row =
+                        std::slice::from_raw_parts(base.add(py * stride), surface.width() * 4);
+                    for px in left..right {
+                        let inside = px >= x && px < x + w && py >= y && py < y + h;
+                        if inside {
+                            continue;
+                        }
+                        let pixel = &row[px * 4..px * 4 + 4];
+                        assert_eq!(
+                            pixel,
+                            &[0, 0, 0, 0][..],
+                            "stale pixel at ({px}, {py}), beside place ({x}, {y}, {w}, {h})"
+                        );
+                    }
+                }
+            }
+            surface.unlock(IOSurfaceLockOptions::ReadOnly, std::ptr::null_mut());
+        }
+    }
+
+    /// A reused pooled atlas clears every gap around its texts: the wide
+    /// second shelf's top gap reaches beyond the narrow first shelf's.
+    #[test]
+    fn a_reused_atlas_clears_the_gaps_on_every_side() {
+        let engine = CoreTextEngine::default();
+        let batch = narrow_wide_shelves_batch(&engine);
+        let scale: CGFloat = 1.0;
+
+        let first = prerender(&batch, scale, &mut State::default());
+        assert_eq!(first.0.len(), 10);
+        let mut atlas = None;
+        for raster in first.0.values() {
+            assert_eq!(raster.surface.width(), ATLAS_WIDTH);
+            assert_eq!(raster.surface.height(), 256);
+            let ptr = &*raster.surface as *const IOSurfaceRef;
+            if let Some(atlas) = atlas {
+                assert_eq!(atlas, ptr, "one atlas");
+            } else {
+                atlas = Some(ptr);
+            }
+        }
+        let atlas = atlas.expect("an atlas");
+        drop(first);
+
+        with_kept(&POOL, atlas, |surface| fill_surface(surface, 0xff));
+
+        let second = prerender(&batch, scale, &mut State::default());
+        assert_eq!(second.0.len(), 10);
+        let mut places = Vec::new();
+        let mut reused = None;
+        for raster in second.0.values() {
+            let ptr = &*raster.surface as *const IOSurfaceRef;
+            assert_eq!(ptr, atlas, "the pooled atlas is reused");
+            places.push(raster.place.expect("in an atlas"));
+            reused = Some(raster);
+        }
+        assert_clear_gaps(&reused.expect("a raster").surface, &places);
     }
 
     #[test]

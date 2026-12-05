@@ -772,9 +772,9 @@ fn apply_update(ui: &RefCell<DevUi>) {
     }
 }
 
-/// `app` came: the window, held until its options came, shows unless they
-/// say it starts hidden (nsh.json `window.defaultVisible: false`), as the
-/// app's package shows it.
+/// `app` came: the host window stays hidden unless `visible_at_launch()`
+/// says to show it; in window model v2 the host remains hidden and the app
+/// opens its own `<Window>`s.
 fn app_came(ui: &RefCell<DevUi>, view: &AppView, app: &App) {
     if !std::mem::take(&mut ui.borrow_mut().held) {
         return;
@@ -785,7 +785,7 @@ fn app_came(ui: &RefCell<DevUi>, view: &AppView, app: &App) {
     {
         view.show();
     } else {
-        log::info!("the main window starts hidden (nsh.json window.defaultVisible: false)");
+        log::info!("the app host window stays hidden; the app opens its own windows");
     }
 }
 

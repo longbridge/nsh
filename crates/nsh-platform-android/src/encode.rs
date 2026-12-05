@@ -1342,11 +1342,13 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NotAllowed => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
-        Cursor::ColResize => 14,
-        Cursor::RowResize => 15,
+        // Android's pointer icons have no single-arrow or barred resize
+        // shapes: each resize cursor shows its axis's double arrow.
+        Cursor::ColResize | Cursor::EwResize | Cursor::EResize | Cursor::WResize => 14,
+        Cursor::RowResize | Cursor::NsResize | Cursor::NResize | Cursor::SResize => 15,
         Cursor::None => 16,
-        Cursor::NwseResize => 17,
-        Cursor::NeswResize => 18,
+        Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
+        Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1852,8 +1854,8 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.caret_hidden);
     // `pasteBehavior`: whether a paste inserts its text.
     e.bool(c.paste_behavior == nsh_core::PasteBehavior::Insert);
-    // `pasteMaxSize` in bytes (-1: none); a Java array holds at most
-    // `i32::MAX` bytes, so a larger limit reads what the heap holds.
+    // `pasteMaxSize` in bytes (-1: none), an `int`: a larger limit, as
+    // none, reads at most `i32::MAX` bytes.
     e.int(
         c.paste_max_size
             .map_or(-1, |max| max.min(i32::MAX as u64) as i32),

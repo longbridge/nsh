@@ -717,6 +717,8 @@ impl ListState {
         }
         self.items_changed = true;
         self.pin = None;
+        // Where each row went, once: the anchor and the cells read it.
+        let indices = diff.new_indices();
         let anchor = self.visible_anchor().and_then(|(cut, _)| {
             let (first, _) = self.reading_anchor()?;
             let top = self.natural_offset();
@@ -724,26 +726,22 @@ impl ListState {
             (first..self.count)
                 .take_while(|&i| self.item_at(i) < bottom)
                 .chain(cut..first)
-                .find_map(|i| match diff.new_index(i) {
-                    Some((to, false)) => Some((to, self.item_at(i) - top)),
-                    _ => None,
-                })
+                .find_map(|i| Some((diff.stayed(&indices, i)?, self.item_at(i) - top)))
         });
         let natural_before = self.natural_offset();
         let mut sizes = Vec::with_capacity(diff.new_len as usize);
-        for run in &diff.runs {
-            let len = run.len() as usize;
-            match run.from().and_then(|from| {
+        diff.for_each_source(|from, len| {
+            let len = len as usize;
+            match from.and_then(|from| {
                 let from = from as usize;
                 self.sizes.get(from..from + len)
             }) {
                 Some(measured) => sizes.extend_from_slice(measured),
                 None => sizes.resize(sizes.len() + len, f32::NAN),
             }
-        }
+        });
         self.sizes = sizes;
         self.count = diff.new_len;
-        let indices = diff.new_indices();
         self.follow_items(|i| indices.get(i as usize).copied().flatten());
         self.kept.sort_unstable();
         self.rebuild_offsets();
@@ -1675,7 +1673,9 @@ impl ListState {
     /// first shows it, so one cut at its first measurement was never seen
     /// (rows inserted right after a cut row): its estimate only placed it.
     /// A row already measured is being read and keeps its start, the rows
-    /// below it moving.
+    /// below it moving; in an inverted list that keeps the visible rows,
+    /// one ending below the viewport's top keeps its top (its end) instead,
+    /// the rows above it staying.
     pub(super) fn measured(&mut self, i: u32, size: f32) -> f32 {
         let idx = i as usize;
         if idx >= self.sizes.len() || self.sizes[idx] == size {
@@ -1689,7 +1689,13 @@ impl ListState {
         let above_viewport = row_start < natural
             && (row_start + before <= natural
                 || (unseen && self.cut_above_a_row_in_view(row, natural)));
-        let keep = above_viewport && self.keeps_visible_rows_at(natural);
+        // An inverted list lays its rows out from the bottom, but each row
+        // still reads from its top, where a measured row that changes keeps
+        // its place: one ending below the viewport's top moves the rows
+        // under it (its newer rows), not those above.
+        let read_from_its_top =
+            self.inverted && !unseen && row_start + before <= natural + self.viewport;
+        let keep = (above_viewport || read_from_its_top) && self.keeps_visible_rows_at(natural);
         self.sizes[idx] = size;
         let delta = self.row_size(row) - before;
         if delta != 0.0 {
@@ -4129,6 +4135,83 @@ mod tests {
         lay_out(&mut l, &[(0, 80.0), (8, 80.0)]);
         // Still at the end: item 0 shows at the bottom.
         assert_eq!(l.offset, l.content_len() - l.viewport);
+    }
+
+    /// An inverted chat that loads at its start, its rows 0..10 measured,
+    /// scrolled `natural` points up from its end.
+    fn inverted_near_its_end(natural: f32) -> ListState {
+        let mut l = inverted_history(true);
+        l.reported(l.anchored_end, 0);
+        lay_out(&mut l, &(0..10).map(|i| (i, 50.0)).collect::<Vec<_>>());
+        l.reported(l.anchored_end - natural, 0);
+        lay_out(&mut l, &[]);
+        l
+    }
+
+    /// Where the top of item `i` is on screen.
+    fn top_on_screen(l: &ListState, i: u32) -> f32 {
+        let size = l.row_size(l.row_of(i));
+        l.to_content(l.item_at(i), size) - l.offset
+    }
+
+    #[test]
+    fn inverted_scrolled_up_keeps_the_top_of_a_row_growing_at_its_bottom() {
+        // The newest row shows its top above the viewport's bottom, 20 of
+        // its points below it: a reply streaming into it grows it below
+        // the viewport, and nothing on screen moves.
+        let mut l = inverted_near_its_end(20.0);
+        let (newest, above) = (top_on_screen(&l, 0), top_on_screen(&l, 1));
+        assert!(newest > 300.0 && newest < 400.0, "{newest}");
+        for size in [80.0, 140.0, 141.5] {
+            lay_out(&mut l, &[(0, size)]);
+            assert_eq!(top_on_screen(&l, 0), newest, "{size}");
+            assert_eq!(top_on_screen(&l, 1), above, "{size}");
+        }
+        // A row whole in view grows the same way: the rows above it stay,
+        // those below it (newer) move down.
+        let (row, older, newer) = (
+            top_on_screen(&l, 3),
+            top_on_screen(&l, 4),
+            top_on_screen(&l, 2),
+        );
+        lay_out(&mut l, &[(3, 90.0)]);
+        assert_eq!(top_on_screen(&l, 3), row);
+        assert_eq!(top_on_screen(&l, 4), older);
+        assert_eq!(top_on_screen(&l, 2), newer + 40.0);
+        // So does one that shrinks.
+        lay_out(&mut l, &[(3, 60.0)]);
+        assert_eq!(top_on_screen(&l, 4), older);
+        assert_eq!(top_on_screen(&l, 2), newer + 10.0);
+    }
+
+    #[test]
+    fn inverted_scrolled_up_lets_rows_measured_first_or_cut_at_the_top_grow_up() {
+        // Rows scrolled into view at the top, measured for the first time,
+        // and a row the top of the viewport cuts through keep the rows
+        // below them (on screen) in place, as before.
+        let mut l = inverted_near_its_end(20.0);
+        let below = top_on_screen(&l, 7);
+        lay_out(&mut l, &[(8, 70.0)]);
+        assert_eq!(top_on_screen(&l, 7), below);
+        let below = top_on_screen(&l, 9);
+        lay_out(&mut l, &[(10, 70.0)]);
+        assert_eq!(top_on_screen(&l, 9), below);
+    }
+
+    #[test]
+    fn inverted_at_its_end_follows_a_growing_newest_row() {
+        let mut l = inverted_near_its_end(0.0);
+        lay_out(&mut l, &[(0, 120.0)]);
+        assert_eq!(l.offset, l.content_len() - l.viewport);
+    }
+
+    #[test]
+    fn inverted_without_load_more_at_start_keeps_its_distance_from_the_end_as_rows_grow() {
+        let mut l = inverted_near_its_end(20.0);
+        l.loads_at_start = false;
+        let distance = l.content_len() - l.offset;
+        lay_out(&mut l, &[(0, 120.0), (3, 90.0)]);
+        assert_eq!(l.content_len() - l.offset, distance);
     }
 
     #[test]

@@ -1459,6 +1459,7 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
             obj.set("modifiers", modifiers_object(cx, &event.modifiers)?)?;
             obj.set("repeat", event.repeat)?;
             obj.set("defaultPrevented", event.default_prevented)?;
+            obj.set("timestamp", event.timestamp)?;
         }
         EventPayload::Wheel(e) => {
             obj.set("position", point_object(cx, e.position)?)?;
@@ -2005,6 +2006,32 @@ mod tests {
         assert_eq!(host.target(), Release(0, 11, 3));
         // Per VM: another host keeps its own.
         assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
+    }
+
+    /// Nodes inserted before what follows them find it at once: looked for
+    /// from the front, n rows before a last child looked at n²/2 children.
+    #[test]
+    fn rows_inserted_before_a_last_child_look_at_few_children() {
+        let looked = |rows: usize| {
+            let host = Host::new().unwrap();
+            crate::dom::CHILDREN_LOOKED.with(|c| c.set(0));
+            host.eval_source(&format!(
+                r#"import {{ append, element, insert, text }} from "nsh:rt";
+                const view = element("view");
+                append(view, text("before"));
+                const after = text("after");
+                append(view, after);
+                insert(view, Array.from({{ length: {rows} }}, (_, i) => text(String(i))), after);"#
+            ))
+            .unwrap();
+            crate::dom::CHILDREN_LOOKED.with(|c| c.get())
+        };
+        let (few, many) = (looked(400), looked(1_600));
+        // Four times the rows: about four times the looking (sixteen before).
+        assert!(
+            many <= few * 6,
+            "{few} children looked at for 400 rows, {many} for 1,600"
+        );
     }
 
     #[test]

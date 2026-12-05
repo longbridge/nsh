@@ -1683,7 +1683,7 @@ impl Mounter {
                 if let Some(s) = self.slot(id) {
                     let view = s.native.view();
                     let update = self.layout_animation.and_then(|a| a.update);
-                    match update {
+                    let moves = match update {
                         // Views that already had a frame move; new ones appear.
                         Some(t)
                             if !self.created.contains(&id)
@@ -1693,9 +1693,13 @@ impl Mounter {
                             animate(&t, self.keyboard_motion, view, self.mtm, move || {
                                 set_frame(&target, frame)
                             });
+                            true
                         }
-                        _ => set_frame(view, frame),
-                    }
+                        _ => {
+                            set_frame(view, frame);
+                            false
+                        }
+                    };
                     if let Some(Refresh::Custom {
                         spinner: Some(spinner),
                         ..
@@ -1707,7 +1711,11 @@ impl Mounter {
                         video.layout();
                     }
                     if s.decor.sized() {
-                        self.decorate(id);
+                        if moves {
+                            self.decorate_along(id);
+                        } else {
+                            self.decorate(id);
+                        }
                     }
                 }
                 // A bounce jumps by a quarter of the height.
@@ -2113,6 +2121,9 @@ impl Mounter {
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
             MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
             MountItem::ScreenConfig { id, config } => {
+                // Found before the screen is borrowed; it lives on a page
+                // below, already mounted.
+                let zoom = config.zoom_source.and_then(|s| self.ui_view(s));
                 if let Some(Slot {
                     native: Native::Screen(screen),
                     ..
@@ -2123,6 +2134,7 @@ impl Mounter {
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
                     screen.set_hides_bottom_bar(hides);
+                    screen.set_zoom_source(zoom.as_deref());
                     self.dirty_headers.push(id);
                     if let Some(&stack) = self.hosts.get(&id) {
                         self.dirty_stacks.push(stack);
@@ -3591,6 +3603,20 @@ impl Mounter {
     }
 
     fn decorate(&mut self, id: NodeId) {
+        self.decorate_with(id, Decor::apply);
+    }
+
+    /// Like [`Mounter::decorate`] once a layout animation resized `id`: the
+    /// decoration moves with the view ([`Decor::apply_along`]).
+    fn decorate_along(&mut self, id: NodeId) {
+        self.decorate_with(id, Decor::apply_along);
+    }
+
+    fn decorate_with(
+        &mut self,
+        id: NodeId,
+        apply: fn(&mut Decor, &UIView, crate::decor::Kind, &ViewStyle, Color, MainThreadMarker),
+    ) {
         let (mtm, animator) = (self.mtm, &self.animator);
         let Some(s) = self.views.get_mut(id as usize).and_then(Option::as_mut) else {
             return;
@@ -3598,7 +3624,8 @@ impl Mounter {
         let background = dynamic_background(s, animator);
         let kind = s.native.kind();
         let bound = bound_style(s, animator);
-        s.decor.apply(
+        apply(
+            &mut s.decor,
             s.native.view(),
             kind,
             bound.as_ref().unwrap_or(&s.style),
@@ -4083,6 +4110,7 @@ impl Mounter {
         }
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
+            input.set_floating_listens(events.contains(EventKind::FloatingCursor));
         }
         let v = slot.values;
         let handoff = slot.pan_scroll_handoff;
@@ -6350,7 +6378,7 @@ impl Mounter {
 
     /// The shaders' display link fired.
     pub(crate) fn shader_frame(&mut self) {
-        self.shaders.frame();
+        self.shaders.frame(&self.control);
     }
 
     /// The GPU views' display link fired.

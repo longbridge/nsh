@@ -47,8 +47,10 @@ runs:
           windows=false
         elif [[ -n "$GH_TOKEN" ]]; then
           # Online, idle or busy: a busy runner takes the build when it is free.
-          online=$(gh api --paginate "orgs/$ORG/actions/runners" \
-            --jq '.runners[] | select(.status == "online") | [.labels[].name] | select(index("public")) | join(",")') || {
+          # curl and jq: a self-hosted runner need not have gh.
+          online=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/orgs/$ORG/actions/runners?per_page=100" |
+            jq -r '.runners[] | select(.status == "online") | [.labels[].name] | select(index("public")) | join(",")') || {
             echo "::warning::the organization's runners could not be listed; taking the self-hosted runners to be there"
             online="public,Linux,X64"$'\n'"public,Windows,X64"
           }

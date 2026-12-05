@@ -241,6 +241,9 @@ pub(crate) enum Action {
     /// A hint overlay's delay is over with the pointer on its anchor: it
     /// shows.
     Hint(NodeId),
+    /// A shared element's move has settled: the views it lifted above
+    /// their siblings go back.
+    SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.
@@ -555,6 +558,8 @@ pub(crate) struct Executor {
     /// they come due, and the engine's loop wakes for the soonest, as it does
     /// for JS's timers.
     timers: Arc<Timers>,
+    /// Slots delivered at the last display frame, in request order.
+    last_frame: RefCell<VecDeque<AnswerSlot<Instant>>>,
     /// What waits for the app to answer the events emitted before it
     /// ([`super::after_answer`]).
     answers: RefCell<Answers>,
@@ -643,6 +648,32 @@ impl Drop for TimerKey {
 }
 
 impl Executor {
+    pub(crate) fn next_frame(&self) -> Answer<Instant> {
+        let slot = self
+            .last_frame
+            .borrow_mut()
+            .pop_front()
+            .filter(|slot| !awaited(slot))
+            .unwrap_or_default();
+        slot.borrow_mut().value = None;
+        self.act(Action::Frame(slot.clone()));
+        Answer { slot }
+    }
+
+    pub(crate) fn deliver_frame(&self, frames: &mut VecDeque<AnswerSlot<Instant>>, at: Instant) {
+        let delivered = std::mem::take(frames);
+        let mut spare = self.last_frame.take();
+        spare.clear();
+        *frames = spare;
+        for slot in &delivered {
+            let waker = slot.borrow_mut().set_value(at);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        self.last_frame.replace(delivered);
+    }
+
     /// The derived nodes and their handles.
     pub(crate) fn derived(&self) -> std::cell::RefMut<'_, super::animated::Derived> {
         self.derived.borrow_mut()
@@ -901,10 +932,14 @@ impl<T> Default for Output<T> {
 }
 
 impl<T> Output<T> {
+    fn set_value(&mut self, value: T) -> Option<Waker> {
+        self.value = Some(value);
+        self.waker.take()
+    }
+
     /// Delivers `value`, waking the future waiting for it.
     pub(crate) fn deliver(&mut self, value: T) {
-        self.value = Some(value);
-        if let Some(waker) = self.waker.take() {
+        if let Some(waker) = self.set_value(value) {
             waker.wake();
         }
     }

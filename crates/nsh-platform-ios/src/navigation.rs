@@ -2640,6 +2640,42 @@ impl ScreenHost {
         // SAFETY: UIKit's property on the controller this screen wraps.
         let _: () = unsafe { msg_send![&*self.controller, setHidesBottomBarWhenPushed: hides] };
     }
+
+    /// `ios={{ zoomTransition }}`: the page zooms from and back into
+    /// `source` (UIKit's `.zoom`, iOS 18+, with its interactive swipe back
+    /// and pinch), or moves with its animation without one. Before the
+    /// push that shows it: the navigation controller reads it then, and
+    /// again on the way back.
+    pub(crate) fn set_zoom_source(&self, source: Option<&UIView>) {
+        // `preferredTransition` is iOS 18+ (nsh supports iOS 15).
+        if !self
+            .controller
+            .respondsToSelector(objc2::sel!(setPreferredTransition:))
+        {
+            return;
+        }
+        let Some(source) = source else {
+            self.controller.setPreferredTransition(None);
+            return;
+        };
+        // Weak: the page below may let the view go (a list recycling its
+        // cell); UIKit then zooms from the page's center.
+        let source = objc2::rc::Weak::from(source);
+        type Context = objc2_ui_kit::UIZoomTransitionSourceViewProviderContext;
+        let provider = block2::RcBlock::new(move |_: std::ptr::NonNull<Context>| -> *mut UIView {
+            // Autoreleased, as the block's return is not retained.
+            source
+                .load()
+                .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        });
+        // SAFETY: the block returns a view or null, as UIKit expects.
+        let transition = unsafe {
+            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
+                None, &provider,
+            )
+        };
+        self.controller.setPreferredTransition(Some(&transition));
+    }
 }
 
 pub(crate) fn keep_in_window(bar: &UINavigationBar) {

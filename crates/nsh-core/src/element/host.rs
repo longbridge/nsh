@@ -12,7 +12,7 @@ use super::{
     builder::{ElNode, Element, IntoElement, IntoListener, Listener, ParentElement},
     events::{
         self, CaretEvent, Composition, HintReason, NativeEvent, OverlayPosition, Selection,
-        VideoInfo, VideoProgress, WebNavigation,
+        ShaderErrorEvent, VideoInfo, VideoProgress, WebNavigation,
     },
 };
 use crate::{
@@ -589,6 +589,17 @@ crate::static_reactive!(
 );
 
 impl ShaderView {
+    /// The device refused this fill's pipeline. Called once for the current
+    /// source, with a [message](ShaderErrorEvent::message) (not the driver's diagnostic). Effects and
+    /// transitions do not report this event.
+    pub fn on_error<M>(self, listener: impl IntoListener<ShaderErrorEvent, M>) -> Self {
+        self.listen(
+            EventKind::Error,
+            listener.into_listener(),
+            events::shader_error,
+        )
+    }
+
     /// The program that draws its box, compiled once with
     /// [`Shader::compile`](crate::shader::Shader::compile) (a bound one
     /// draws the new program when it changes).
@@ -619,19 +630,22 @@ impl ShaderView {
             }
         };
         self.0.bind_attr(value, move |attrs, value| {
-            let mut uniforms = attrs
-                .props
-                .iter()
-                .find_map(|p| match p {
-                    Prop::Uniforms(u) => Some(u.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
+            let Some(uniforms) = attrs.props.iter_mut().find_map(|p| match p {
+                Prop::Uniforms(u) => Some(u),
+                _ => None,
+            }) else {
+                attrs
+                    .props
+                    .push(Prop::Uniforms(crate::shader::ShaderUniforms(vec![(
+                        name.clone(),
+                        value,
+                    )])));
+                return;
+            };
             match uniforms.0.iter_mut().find(|(n, _)| *n == name) {
                 Some(entry) => entry.1 = value,
                 None => uniforms.0.push((name.clone(), value)),
             }
-            set_in(&mut attrs.props, Prop::Uniforms(uniforms));
         });
         self
     }
@@ -1220,6 +1234,15 @@ impl NavPage {
         self.bind_prop(items, |items| {
             Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
         })
+    }
+
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
     }
 
     /// Whether the back button shows (default true).
@@ -3119,6 +3142,20 @@ mod tests {
         assert_eq!(released(&executor), 0, "the view keeps the animated node");
         drop(node);
         assert_eq!(released(&executor), 1, "and lets it go with the view");
+    }
+
+    #[test]
+    fn setting_another_uniform_keeps_a_list_in_place() {
+        let list = vec![UniformValue::Number(2.0); 4];
+        let at = list.as_ptr();
+        let node = shader().uniform("tint", list).uniform("speed", 1.0_f32).0;
+        let [Prop::Uniforms(values)] = node.attrs.props.as_slice() else {
+            panic!("the uniform prop")
+        };
+        let UniformValue::List(list) = &values.0[0].1 else {
+            panic!("the tint vector")
+        };
+        assert_eq!(list.as_ptr(), at);
     }
 
     #[test]

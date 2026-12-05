@@ -2141,6 +2141,25 @@ impl Clock {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.set_system_time(time.0)
     }
+
+    /// Pauses the clock, as Playwright's `clock.pauseAt` does at the
+    /// current time: from now on only `runFor`, `fastForward` and gestures
+    /// (by the time they take) move it. The other steps run what is due
+    /// now and leave the clock where it is; a frame the app asks for waits
+    /// for the next move, and native animations keep their values. Waits
+    /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
+    /// at their timeout. Headless only for now.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.pause_clock()
+    }
+
+    /// Resumes the clock after `pause()`: steps and waits move it
+    /// again while the app animates.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.resume_clock()
+    }
 }
 
 /// A window of an app (`app.window(id)`), on a desktop: what the platform
@@ -2459,7 +2478,8 @@ impl App {
     /// no selector says
     /// (`app.storage().note === "Milk"`). On a manual clock it moves the
     /// clock as `waitFor` does, a display frame between two looks, by the
-    /// timeout at most, and rejects as `waitFor` does.
+    /// timeout at most, and rejects as `waitFor` does; on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait_until(
         this: Instance<Self>,
         condition: Callback<(), bool>,
@@ -2496,7 +2516,7 @@ impl App {
                 ))
                 .with_code(failure::TIMED_OUT));
             }
-            if let (Some(moved), Some(clock_left)) = (&mut moved, clock_left)
+            if let Some(clock_left) = clock_left
                 && !clock_left.is_zero()
             {
                 let by = serve(
@@ -2506,7 +2526,9 @@ impl App {
                 .await
                 .and_then(|framed| framed)
                 .map_err(step_error)?;
-                *moved += by;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
                 continue;
             }
             let wait = left.min(Duration::from_millis(50));
