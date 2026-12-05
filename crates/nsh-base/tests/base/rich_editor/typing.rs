@@ -1040,6 +1040,60 @@ fn on_android_the_space_bar_moves_the_caret_through_the_sink() {
     see(&mut app, &doc("hellxo"));
 }
 
+/// The keyboard's trackpad can put the sink's caret at the start of the
+/// text it holds (UIKit's own floating cursor does as it starts), and the
+/// editor's caret follows. A letter typed there goes in once: the caret was
+/// read in the value the sink was set to, which the platform holds, not in
+/// the text it held before (nothing), read against which all of "ahello"
+/// was typed.
+#[test]
+fn on_ios_typing_where_the_trackpad_took_the_caret_to_the_sinks_start() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 0);
+    see(&mut app, "Sel 1-1");
+    sink_text(&mut app, "ahello");
+    see(&mut app, &doc("ahello"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// Gboard's space bar on Android, to the start of the text the sink holds:
+/// as after iOS's trackpad, what is typed there goes in once.
+#[test]
+fn on_android_typing_where_the_space_bar_took_the_caret_to_the_sinks_start() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_caret(&mut app, 0);
+    see(&mut app, "Sel 1-1");
+    sink_text(&mut app, "ahello");
+    see(&mut app, &doc("ahello"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// The user types before the value the sink was set to arrives: the
+/// platform drops the value and edits the text it held (nothing here).
+/// The edit's caret comes before its text and, read in the value set, is a
+/// move back, to after the "h". The editor waits for the text rather than
+/// follow it: the letter goes in at the editor's caret, not after the "h",
+/// and is not read against the value set with the caret there, which would
+/// take "hello" with it.
+#[test]
+fn on_ios_typing_before_the_sinks_value_arrives_moves_no_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret_then_later_text(&mut app, 1, "a");
+    see(&mut app, &doc("helloa"));
+    see(&mut app, "Sel 7-7");
+}
+
 /// A platform that does not say where it deleted: the text is still the
 /// sink's, read at the caret the platform moved (it was read at the end of
 /// the text set, and "hel|lo" became "holo").

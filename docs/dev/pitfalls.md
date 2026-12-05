@@ -172,6 +172,14 @@ Things that were found the hard way. Read the section of the area you change bef
   text came, and the deletion, made at the editor's caret, took the one before it: "abcd|" to "ab|d", a held Delete on
   "bxcdefgh|" to "|xdfh". The `RichEditor` does not follow a caret at the start of the deletion just announced
   (`sink_selection`).
+- **A value set on an input is not known to be the text it holds**: iOS drops a value that arrives after the user
+  typed (`Input::set_value`) without telling the engine, and UIKit reports an edit's caret before its text. The
+  `RichEditor` keeps the texts the sink may still hold (`Sink::emptied`) until the platform shows which it holds, and a
+  caret it reports meanwhile waits for an edit's text. Kept past a value the platform took, they misread the keyboard's
+  trackpad: UIKit's floating cursor starts by putting the sink's caret at its start, and the next letter, read as typed
+  into the earlier, empty text, typed the sink's text again ("aSecond line hereSecond line here"). Dropped at once at
+  a caret UIKit reported before a dropped edit's text, they let that text be read against the value set, which deleted
+  the text before the caret ("hello", then "a" typed before the value arrived, to "a").
 
 - **Retained navigation tabs hide the stack's container or an ancestor, not the navigation controller's view**:
   check the entire ancestor chain before a stack updates a shared system tab bar, including from transition
