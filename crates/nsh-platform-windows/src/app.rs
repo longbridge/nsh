@@ -873,10 +873,15 @@ fn content_size(hwnd: HWND) -> Option<Size<nsh_core::Points>> {
 }
 
 /// The standalone app's window shortcuts: F11 toggles full screen, as in
-/// Windows' own apps (Alt+F4, which closes the window, is the system's).
-fn install_shortcuts(view: &AppView) {
+/// Windows' own apps (Alt+F4, which closes the window, is the system's),
+/// on the window that got the key
+/// ([`full_screen_target`](crate::app_window::full_screen_target)). In a
+/// window that cannot go full screen (a dialog, a panel) F11 goes on to
+/// the app.
+pub(crate) fn install_shortcuts(view: &AppView) {
     const VK_F11: u16 = 0x7A;
-    let hwnd = view.hwnd();
+    let host = view.hwnd();
+    let surface = Rc::downgrade(view.surface());
     view.surface()
         .shortcuts
         .borrow_mut()
@@ -885,6 +890,12 @@ fn install_shortcuts(view: &AppView) {
             if event.vk != VK_F11 || m.ctrl || m.alt || m.shift || m.meta {
                 return false;
             }
+            let Some(hwnd) = surface
+                .upgrade()
+                .and_then(|surface| crate::app_window::full_screen_target(&surface, host))
+            else {
+                return false;
+            };
             // A key held down toggles once.
             if !event.repeat {
                 crate::window::toggle_full_screen(hwnd);
