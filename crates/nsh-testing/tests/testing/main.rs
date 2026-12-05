@@ -751,6 +751,22 @@ fn layout_and_accessibility_read_what_is_on_screen() {
 }
 
 #[test]
+fn role_selectors_and_accessibility_skip_hidden_subtrees() {
+    let run = TestRun {
+        ui_sets: vec![nsh_base::registry()],
+        compile: compiler(vec![nsh_base::registry()]),
+        ..test_run(None)
+    };
+    let file = todo()
+        .parent()
+        .unwrap()
+        .join("queries/AccessibilityHidden.test.tsx");
+    let results = run_file(&run, &file, &mut |_| {}).unwrap();
+    assert_eq!(results.len(), 1);
+    assert!(results[0].failure.is_none(), "{:?}", results[0]);
+}
+
+#[test]
 fn expect_compares_values_as_jest_does() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testing/expect");
     let results = run_file(&test_run(None), &dir.join("Expect.test.ts"), &mut |_| {}).unwrap();

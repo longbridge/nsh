@@ -2595,6 +2595,7 @@ impl Screen {
                 Matcher::Role { role, name } => matching(&|id, v| {
                     v.role != AccessibilityRole::None
                         && v.role.js_name() == role
+                        && !self.is_accessibility_hidden(id)
                         && name
                             .as_ref()
                             .is_none_or(|name| name.matches(&self.name(id)))
@@ -4671,5 +4672,137 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(by_role.name, "Shown");
+    }
+
+    #[test]
+    fn role_selectors_skip_accessibility_hidden_subtrees() {
+        let mut screen = Screen::default();
+        let props = |id, mut edit: Box<dyn FnMut(&mut nsh_core::ViewProps)>| {
+            let mut p = nsh_core::ViewProps::default();
+            edit(&mut p);
+            MountItem::ViewProps {
+                id,
+                props: Box::new(p),
+            }
+        };
+        let label_text = |id, value: &str| MountItem::Text {
+            id,
+            text: Arc::new(nsh_core::AttributedText {
+                text: value.into(),
+                ..Default::default()
+            }),
+            layout: nsh_core::TextLayout(Arc::new(())),
+            content: Bounds::default(),
+        };
+        let mut press_mask = EventMask::default();
+        press_mask.set(EventKind::Press, true);
+        let pressable_events = |id| MountItem::Events {
+            id,
+            events: press_mask,
+        };
+        screen.apply(&batch(vec![
+            create(2, ViewKind::View),
+            create(3, ViewKind::View),
+            create(4, ViewKind::View),
+            create(5, ViewKind::Text),
+            create(6, ViewKind::View),
+            create(7, ViewKind::Text),
+            create(8, ViewKind::View),
+            create(9, ViewKind::Text),
+            frame(2, 0.0, 0.0, 400.0, 200.0),
+            frame(3, 0.0, 0.0, 200.0, 40.0),
+            frame(4, 0.0, 0.0, 100.0, 40.0),
+            frame(5, 0.0, 0.0, 100.0, 40.0),
+            frame(6, 0.0, 40.0, 200.0, 40.0),
+            frame(7, 0.0, 0.0, 200.0, 40.0),
+            frame(8, 0.0, 80.0, 200.0, 40.0),
+            frame(9, 0.0, 0.0, 200.0, 40.0),
+            insert(1, 2),
+            insert(2, 3),
+            insert(3, 4),
+            insert(4, 5),
+            insert(2, 6),
+            insert(6, 7),
+            insert(2, 8),
+            insert(8, 9),
+            props(
+                3,
+                Box::new(|p| {
+                    p.test_id = Some("hidden-wrap".into());
+                    p.accessibility.hidden = true;
+                }),
+            ),
+            props(
+                4,
+                Box::new(|p| {
+                    p.test_id = Some("hidden-btn".into());
+                    p.accessibility.role = AccessibilityRole::Button;
+                }),
+            ),
+            pressable_events(4),
+            label_text(5, "Hidden"),
+            props(
+                6,
+                Box::new(|p| {
+                    p.test_id = Some("shown-btn".into());
+                    p.accessibility.role = AccessibilityRole::Button;
+                }),
+            ),
+            pressable_events(6),
+            label_text(7, "Shown"),
+            props(
+                8,
+                Box::new(|p| {
+                    p.test_id = Some("self-hidden-btn".into());
+                    p.accessibility.role = AccessibilityRole::Button;
+                    p.accessibility.hidden = true;
+                }),
+            ),
+            pressable_events(8),
+            label_text(9, "SelfHidden"),
+        ]));
+
+        // `role:` selectors ignore both hidden descendants and directly hidden controls.
+        assert_eq!(screen.count("role:button").unwrap(), 1);
+        assert_eq!(screen.count("role:button[Hidden]").unwrap(), 0);
+        assert_eq!(screen.count("role:button[SelfHidden]").unwrap(), 0);
+        assert_eq!(screen.count("id:hidden-wrap >> role:button").unwrap(), 0);
+        assert_eq!(screen.id("role:button[Shown]").unwrap(), 6);
+        assert!(screen.id("role:button[Hidden]").is_err());
+        assert_eq!(
+            screen.pressable(&Selector::parse("role:button[Hidden]").unwrap()),
+            Pick::None
+        );
+
+        // `text:`, `id:` and `layout()` keep seeing drawn views inside hidden subtrees.
+        assert_eq!(screen.id("id:hidden-btn").unwrap(), 4);
+        assert_eq!(screen.count("text:Hidden").unwrap(), 1);
+        assert!(screen.layout("id:hidden-btn").unwrap().is_some());
+
+        // A visible button sharing a name with a hidden one resolves unambiguously for press too.
+        screen.apply(&batch(vec![label_text(5, "Shown")]));
+        assert_eq!(screen.count("role:button[Shown]").unwrap(), 1);
+        assert_eq!(
+            screen.pressable(&Selector::parse("role:button[Shown]").unwrap()),
+            Pick::One(6)
+        );
+
+        // Clearing `accessibility.hidden` makes the descendant match `role:` again.
+        screen.apply(&batch(vec![
+            label_text(5, "Hidden"),
+            props(
+                3,
+                Box::new(|p| {
+                    p.test_id = Some("hidden-wrap".into());
+                    p.accessibility.hidden = false;
+                }),
+            ),
+        ]));
+        assert_eq!(screen.count("role:button").unwrap(), 2);
+        assert_eq!(screen.id("role:button[Hidden]").unwrap(), 4);
+        assert_eq!(
+            screen.pressable(&Selector::parse("role:button[Hidden]").unwrap()),
+            Pick::One(4)
+        );
     }
 }
