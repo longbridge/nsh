@@ -820,6 +820,19 @@ function cssClass(text, weight = 2) {
   return name;
 }
 
+/** Marks `el`'s inline transform as transiently owned by navigation/modal motion. */
+function setTransientTransform(el, value) {
+  el._transientTransform = true;
+  el.style.transform = value;
+}
+
+/** Releases transient transform ownership and restores `el`'s active animation or static style transform. */
+function restoreTransform(el) {
+  el._transientTransform = false;
+  const base = el._animation?.transform || el._transform || "";
+  if (el.style.transform !== base) el.style.transform = base;
+}
+
 /** Puts `el` in class `name` in place of its previous one of `slot`. */
 function swapClass(el, slot, name) {
   const old = el[slot];
@@ -3181,12 +3194,17 @@ class Player {
     defineClass(own ? this.classPrefix + name : name, text, own);
   }
 
-  /** Visual style: its class replaces the previous one; the frame and
-   * animated properties are inline. */
-  op_s([, id, css, border, tint, ...corners]) {
+  /** Visual style: its class replaces the previous one; the frame,
+   * style transform, and animated properties are inline. */
+  op_s([, id, css, border, tint, transform, ...corners]) {
     const el = this.view(id);
     if (!el) return;
     swapClass(el, "_class", this.styleClass(css));
+    const nextTransform = transform || "";
+    if (nextTransform !== (el._transform || "")) {
+      el._transform = nextTransform;
+      if (!el._animation.transform && !el._transientTransform) el.style.transform = nextTransform;
+    }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
       const backdrop = CLASSES.rules.get(el._class)?.style.backdropFilter;
@@ -3292,6 +3310,14 @@ class Player {
     // The animator sends every bound value with each batch. Compared with
     // what the view shows, not what was last sent: navigation and modals'
     // motions write a view's transform and opacity too.
+    if (prop === "transform" && value === "") {
+      el._animation[prop] = "";
+      if (!el._transientTransform) {
+        const base = el._transform || "";
+        if (el.style.transform !== base) el.style.transform = base;
+      }
+      return;
+    }
     const shown = prop === "border-color" || prop === "color" ? el._animation[prop] : el.style.getPropertyValue(prop);
     if (shown === value) return;
     el._animation[prop] = value;
@@ -6795,7 +6821,7 @@ class Player {
     if (below) {
       clearTimeout(stack._hideTimer);
       below.classList.remove("nsh-hidden");
-      below.style.transform = "";
+      restoreTransform(below);
     }
     stack._top = below ?? null;
     screen._popping = true;
@@ -6853,7 +6879,7 @@ class Player {
       a = top.animate(motion.fade ? [{ opacity: 0 }, { opacity: 1 }] : shift(100, 0), options);
       if (!motion.fade && old) {
         old.animate(shift(0, parallax), options);
-        old.style.transform = `translateX(${parallax}%)`;
+        setTransientTransform(old, `translateX(${parallax}%)`);
       }
     } else {
       a = old.animate(motion.fade ? [{ opacity: 1 }, { opacity: 0 }] : shift(0, 100), { ...options, fill: "forwards" });
@@ -7470,7 +7496,7 @@ class Player {
         if (focus && focus !== document.body && this.root.contains(focus) && !added.contains(focus)) added._restoreFocus = focus;
       }
       // A slide leaves the one under it shifted (`moveScreens`).
-      if (top) screen.style.transform = "";
+      if (top) restoreTransform(screen);
       this.placeHeader(screen);
     });
     if (added && stack._frame) this.reportRoot(added, stack._frame[2], stack._frame[3], this.screenInsets(added));
@@ -7492,7 +7518,7 @@ class Player {
     // Its config comes after its insert in the batch that presents it: it
     // starts out of sight the way it now comes in.
     if (el._entering) {
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       this.hideModal(el, this.modalMotion(el));
     }
@@ -7535,7 +7561,7 @@ class Player {
   hideModal(el, motion) {
     const frame = el._frame ?? [0, 0, ...this.size];
     const below = (this.viewportDialogs ? frame[3] : this.size[1]) - frame[1];
-    if (motion === "slide") el.style.transform = `translateY(${below}px)`;
+    if (motion === "slide") setTransientTransform(el, `translateY(${below}px)`);
     if (motion === "fade") el.style.opacity = "0";
   }
 
@@ -7580,7 +7606,7 @@ class Player {
       el._entering = false;
       if (el._navShader && !this.viewportDialogs) {
         // Through its `transitionShader` over the root: it shows at once under it.
-        el.style.transform = "";
+        restoreTransform(el);
         el.style.opacity = "";
         if (this.shaderNav(this.root, el, el._navShader, false, () => this.event(el._id, "onShow"))) {
           requestAnimationFrame(() => { el.style.transition = ""; });
@@ -7588,7 +7614,7 @@ class Player {
         }
       }
       el.style.transition = "";
-      el.style.transform = "";
+      restoreTransform(el);
       el.style.opacity = "";
       el._showTimer = setTimeout(() => {
         el._showTimer = 0;

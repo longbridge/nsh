@@ -5542,6 +5542,179 @@ test("animated values skip a view that left the page until it is back, and reach
   assert.equal(inline.get("opacity"), "0.6");
 });
 
+test("op_s applies style transform inline and coordinates with op_a animations", () => {
+  const { player } = fakePlayer();
+  const inline = new Map();
+  const classes = new Set();
+  const el = {
+    isConnected: true,
+    _animation: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      toggle: () => {},
+      contains: (c) => classes.has(c),
+    },
+    style: {
+      get transform() {
+        return inline.get("transform") ?? "";
+      },
+      set transform(v) {
+        inline.set("transform", v);
+      },
+      getPropertyValue: (name) => inline.get(name) ?? "",
+      setProperty: (name, value) => inline.set(name, value),
+    },
+  };
+  player.views = new Map([[2, el]]);
+  player.placeCorners = () => {};
+
+  // Unset transform does not clobber a transient inline transform (e.g. navigation motion).
+  el.style.transform = "translateY(24px)";
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "translateY(24px)");
+
+  // Static style transform is applied inline without changing the class.
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(12px) translateY(34px)"]);
+  assert.equal(el.style.transform, "translateX(12px) translateY(34px)");
+
+  // Animated transform overrides the static transform; clearing restores it.
+  player.op_a(["a", 2, "transform", "scale(1.5)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_s(["s", 2, "nsh-11111111", null, null, "translateX(56px)"]);
+  assert.equal(el.style.transform, "scale(1.5)");
+  player.op_a(["a", 2, "transform", ""]);
+  assert.equal(el.style.transform, "translateX(56px)");
+
+  // Resetting style transform to identity clears inline transform.
+  player.op_s(["s", 2, "nsh-11111111", null, null, null]);
+  assert.equal(el.style.transform, "");
+});
+
+test("navigation and modal cleanup restore a view's cached style transform", () => {
+  const { player } = fakePlayer();
+  const makeEl = (id, kind) => {
+    const classes = new Set();
+    return {
+      _id: id,
+      _kind: kind,
+      _animation: {},
+      _transform: "",
+      isConnected: true,
+      style: { transform: "", opacity: "", transition: "", pointerEvents: "" },
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, on) => (on ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: () => {},
+      animate: () => ({ addEventListener: () => {}, onfinish: null }),
+    };
+  };
+
+  // Navigation: stackChanged (push/pop) and goBack restore cached _transform on screens.
+  const first = makeEl(1, "screen");
+  const second = makeEl(2, "screen");
+  const stack = { _frame: null, children: [first, second] };
+  first.parentNode = stack;
+  second.parentNode = stack;
+  first._transform = "translateY(8px)";
+  first.style.transform = "translateX(-25%)";
+  second._transform = "scale(0.95)";
+  second.style.transform = "translateX(100%)";
+  player.placeHeader = () => {};
+  player.moveScreens = () => {};
+  player.syncHistorySoon = () => {};
+  const savedDoc = globalThis.document;
+  globalThis.document = { activeElement: null, body: {} };
+  try {
+    player.stackChanged(stack, second);
+    assert.equal(second.style.transform, "scale(0.95)");
+
+    // Navigation push parallax: op_s on the underlying page caches the new base transform
+    // without clobbering parallax, and goBack() restores the latest cached base transform.
+    player.views = new Map([[1, first], [2, second]]);
+    player.placeCorners = () => {};
+    player.endNavShader = () => {};
+    player.screenMotion = () => ({ duration: 300, fade: false });
+    player.moveScreens = Object.getPrototypeOf(player).moveScreens;
+    player.moveScreens(first, second, true);
+    assert.equal(first.style.transform, "translateX(-30%)");
+    player.op_s(["s", 1, "nsh-11111111", null, null, "translateY(16px)"]);
+    assert.equal(first.style.transform, "translateX(-30%)");
+
+    player.moveScreens = () => {};
+    player.goBack(second);
+    assert.equal(first.style.transform, "translateY(16px)");
+
+    // Modal: present() restores cached _transform when entrance completes.
+    const dialog = makeEl(3, "modal");
+    dialog._transform = "scale(0.9)";
+    dialog.style.transform = "scale(0.9)";
+    const rafs = [];
+    const savedRaf = globalThis.requestAnimationFrame;
+    const savedSetTimeout = globalThis.setTimeout;
+    const timers = [];
+    globalThis.requestAnimationFrame = (fn) => { rafs.push(fn); return rafs.length; };
+    globalThis.setTimeout = (fn) => { timers.push(fn); return timers.length; };
+    try {
+      player.root = { contains: () => false, append: () => {} };
+      player.size = [800, 600];
+      player.placeModal = () => {};
+      player.endNavShader = () => {};
+      player.dropLeftWith = () => {};
+      player.scopeFocus = () => {};
+      player.views = new Map([[3, dialog]]);
+
+      player.present(dialog);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      // Switching animation to "none" while entering restores _transform rather than clearing it.
+      player.op_mc(["mc", 3, "none", true]);
+      assert.equal(dialog.style.transform, "scale(0.9)");
+      // Switch back to slide, then run the two entrance rAFs.
+      player.op_mc(["mc", 3, "slide", true]);
+      assert.equal(dialog.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(dialog.style.transform, "scale(0.9)");
+
+      // Fresh non-slide modal (config -> present -> op_s): base transform applies immediately
+      // while transitions are disabled, rather than waiting for enter().
+      for (const motion of ["none", "fade"]) {
+        const fresh = makeEl(4, "modal");
+        player.views = new Map([[4, fresh]]);
+        player.placeCorners = () => {};
+        player.op_mc(["mc", 4, motion, true]);
+        player.present(fresh);
+        assert.equal(fresh.style.transition, "none");
+        player.op_s(["s", 4, "nsh-11111111", null, null, "scale(0.9)"]);
+        assert.equal(fresh.style.transform, "scale(0.9)");
+        rafs.shift()();
+        rafs.shift()();
+        assert.equal(fresh.style.transform, "scale(0.9)");
+      }
+
+      // Fresh slide modal (config -> present -> op_s): stays offscreen until enter(), then restores.
+      const sliding = makeEl(5, "modal");
+      player.views = new Map([[5, sliding]]);
+      player.placeCorners = () => {};
+      player.op_mc(["mc", 5, "slide", true]);
+      player.present(sliding);
+      player.op_s(["s", 5, "nsh-11111111", null, null, "scale(0.9)"]);
+      assert.equal(sliding.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(sliding.style.transform, "scale(0.9)");
+    } finally {
+      globalThis.requestAnimationFrame = savedRaf;
+      globalThis.setTimeout = savedSetTimeout;
+    }
+  } finally {
+    globalThis.document = savedDoc;
+  }
+});
+
 test("the runtime's rules are sheets the document adopts, which a strict style-src allows", () => {
   const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
   const appended = [];
