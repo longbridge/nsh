@@ -547,6 +547,11 @@ setTimeout(() => {
     { cssVars: { light: { brand: "rgb(255 0 0)inset-x" } } },
     { cssVars: { light: { brand: "color-mix(in srgb, rgb(255 0 0) 50%, blue)garbage" } } },
     { cssVars: { light: { brand: "var(--primary)garbage" } } },
+    { cssVars: { theme: { "radius-card": "calc(var(--missing) + 4px)" } } },
+    { cssVars: { theme: { "radius-card": "calc(100% - 4px)" } } },
+    { cssVars: { theme: { "radius-card": "calc(10px / 0)" } } },
+    { cssVars: { light: { brand: "rgb(255 0 0))" } } },
+    { cssVars: { theme: { "radius-card": "calc(var(--radius) + 4px))" } } },
   ];
   const results = invalid.map(theme => {
     setTheme({ cssVars: { light: { brand: "#00ff00" } } });
@@ -560,7 +565,7 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
     let config = r##"{ "theme": { "cssVars": { "light": { "brand": "#123456" } } } }"##;
     let (_engine, rx) =
         crate::components::start_with(source, Environment::default(), None, Some(config));
-    let expected = ["TypeError kept #00ff00ff"; 13].join("; ");
+    let expected = ["TypeError kept #00ff00ff"; 18].join("; ");
     let batches = crate::components::until(&rx, |b| crate::components::shows(b, &expected));
     let texts: Vec<&str> = batches
         .iter()
@@ -593,4 +598,54 @@ mount(() => <View><View class="h-4 bg-brand" /><Text>{status()}</Text></View>);
         .collect();
     backgrounds.dedup();
     assert_eq!(backgrounds, [Color(0x123456ff), Color(0x00ff00ff)]);
+}
+
+#[test]
+fn set_theme_resolves_number_var_and_calc_tokens() {
+    let source = r##"import { mount, setTheme, signal, Text, token, View } from "nsh";
+const status = signal("start");
+setTimeout(() => {
+  setTheme({
+    cssVars: {
+      theme: {
+        radius: "0.5rem",
+        "radius-card": "var(--radius)",
+        "radius-popover": "calc(var(--radius) + 4px)",
+      },
+    },
+  });
+  status.set(`numbers ${token("radius")} ${token("radius-card")} ${token("radius-popover")}`);
+}, 100);
+mount(() => (
+  <View>
+    <View class="h-4 w-4 rounded-(--radius-popover)" />
+    <Text>{status()}</Text>
+  </View>
+));
+"##;
+    let config = r##"{ "theme": { "cssVars": { "theme": { "radius-popover": "4px" } } } }"##;
+    let (_engine, rx) =
+        crate::components::start_with(source, Environment::default(), None, Some(config));
+    let batches = crate::components::until(&rx, |b| crate::components::shows(b, "numbers 8 8 12"));
+    let texts: Vec<&str> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::Text { text, .. } => Some(&*text.text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["start", "numbers 8 8 12"]);
+    let mut radii: Vec<f32> = batches
+        .iter()
+        .flat_map(|b| &b.items)
+        .filter_map(|item| match item {
+            MountItem::ViewStyle { style, .. } if style.border_radius.0 > 0.0 => {
+                Some(style.border_radius.0)
+            }
+            _ => None,
+        })
+        .collect();
+    radii.dedup();
+    assert_eq!(radii, [4.0, 12.0]);
 }
