@@ -98,6 +98,9 @@ export function createDom(invoke, values, reactive, live, wake) {
     for (const key of Object.keys(next)) set(key, next[key]);
   };
   const dynamic = (value, depth = 0) => typeof value === "function" || (depth < 64 && Array.isArray(value) && value.some(item => dynamic(item, depth + 1)));
+  // Array results may be mutated in place and re-notified via `signal(arr, { equals: false })`,
+  // so an item memo must not suppress updates by array identity.
+  const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
   const memoize = (value, depth = 0) => {
     if (typeof value === "function") return itemMemo(value);
     if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) {
@@ -105,7 +108,7 @@ export function createDom(invoke, values, reactive, live, wake) {
     }
     return value;
   };
-  const itemMemo = fn => reactive.computed(() => memoize(fn()));
+  const itemMemo = fn => reactive.computed(() => memoize(fn()), { equals: itemEquals });
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.

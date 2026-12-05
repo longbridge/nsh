@@ -3578,12 +3578,13 @@
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
+		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
 		const memoize = (value, depth = 0) => {
 			if (typeof value === "function") return itemMemo(value);
 			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
 			return value;
 		};
-		const itemMemo = (fn) => reactive.computed(() => memoize(fn()));
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
