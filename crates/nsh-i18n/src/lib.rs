@@ -43,8 +43,8 @@ pub const ENGLISH: &str = include_str!("../data/en.json");
 /// The languages with data here an app ships (English is the runtime's
 /// own: [`ENGLISH`]).
 pub const LANGUAGES: &[&str] = &[
-    "de", "es", "fr", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv", "th", "tr", "vi",
-    "zh",
+    "de", "es", "fa", "fr", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv", "th", "tr",
+    "vi", "zh",
 ];
 
 /// The data of `language` (`"de"`, a language subtag): JSON, as the
@@ -54,6 +54,7 @@ pub fn language_data(language: &str) -> Option<&'static str> {
     Some(match language {
         "de" => include_str!("../data/de.json"),
         "es" => include_str!("../data/es.json"),
+        "fa" => include_str!("../data/fa.json"),
         "fr" => include_str!("../data/fr.json"),
         "hi" => include_str!("../data/hi.json"),
         "id" => include_str!("../data/id.json"),

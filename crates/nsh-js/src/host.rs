@@ -3167,6 +3167,23 @@ const report = (v) => text(String(v));
         );
     }
 
+    /// `resolvedOptions().numberingSystem` names a language's own digits
+    /// where a class reports it.
+    #[test]
+    fn resolved_options_report_the_numbering_system() {
+        let host = host_with_languages(&["fa", "de"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            report(new Intl.DateTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("fa").resolvedOptions().numberingSystem);
+            report(new Intl.DateTimeFormat("de").resolvedOptions().numberingSystem);
+            report(new Intl.RelativeTimeFormat("de").resolvedOptions().numberingSystem);
+            "#
+        ))
+        .unwrap();
+        assert_eq!(reported(&host), ["arabext", "arabext", "latn", "latn"]);
+    }
+
     /// An invalid value, unit, style or numeric option throws, and
     /// `format` needs a `RelativeTimeFormat`.
     #[test]

@@ -592,6 +592,40 @@ mod tests {
     }
 
     #[test]
+    fn persian_writes_its_own_digits_and_dari_shares_them() {
+        let fa = resolve(&["fa-IR".to_owned()], "en-US");
+        assert_eq!(fa.tag.as_str(), "fa-IR");
+        assert_eq!(fa.numbers.numbering.system, "arabext");
+        let mut part = [Part {
+            kind: "integer",
+            value: "a1b23".to_owned(),
+        }];
+        fa.numbers.write_digits(&mut part);
+        assert_eq!(part[0].value, "a۱b۲۳");
+        assert_eq!(fa.numbers.decimal, "٫");
+        assert_eq!(fa.numbers.plus, "\u{200e}+");
+        assert_eq!(fa.numbers.nan, "ناعدد");
+        assert_eq!(fa.numbers.exponential, "×۱۰^");
+        assert_eq!(fa.numbers.compact_short[0].1, "\u{a0}هزار");
+        assert_eq!(fa.numbers.compact_long[3].1, " هزارمیلیارد");
+        assert_eq!(fa.numbers.currency_mark, "\u{200e}");
+        // Dari: the same digits and separators, its own months, a space
+        // after the currency (CLDR's `¤ #,##0.00`) and no mark before it.
+        let af = resolve(&["fa-AF".to_owned()], "en-US");
+        assert_eq!(af.numbers.numbering.system, "arabext");
+        assert_eq!(af.numbers.decimal, fa.numbers.decimal);
+        assert_eq!(af.numbers.currency_space, "\u{a0}");
+        assert_eq!(af.numbers.currency_mark, "");
+        fn names(locale: &Locale) -> &Names {
+            locale.dates.names.as_ref().unwrap()
+        }
+        assert_eq!(names(&fa).months[0], "ژانویه");
+        assert_eq!(names(&af).months[0], "جنوری");
+        assert_eq!(names(&af).months_short[6], "جول");
+        assert_eq!(names(&af).weekdays[2], "سه\u{200c}شنبه");
+    }
+
+    #[test]
     fn the_symbols_every_language_shares_may_be_left_out() {
         let en = resolve(&["en-US".to_owned()], "en-US");
         assert_eq!(en.numbers.plus, "+");

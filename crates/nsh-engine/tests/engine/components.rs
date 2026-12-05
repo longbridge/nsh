@@ -3415,6 +3415,48 @@ fn locale_and_font_scale_follow_the_environment() {
     assert!(after.iter().any(|b| shows(b, "de-DE 1.234,5 1.5")));
 }
 
+/// Persian's data, as the bundle of an app listing it carries it: numbers
+/// and dates in its own digits, which `resolvedOptions()` names. The date
+/// is written in UTC, so the test holds in every machine's zone.
+const PERSIAN: &str = r#"import { mount, Text } from "nsh";
+import { locale } from "nsh";
+import { i18n } from "nsh:rt";
+
+i18n(JSON.stringify({ languages: { fa: PERSIAN } }));
+
+const date = new Date(Date.UTC(2026, 9, 16));
+
+mount(() => (
+  <Text>{`${locale()} ${new Intl.NumberFormat().resolvedOptions().numberingSystem} ${new Intl.NumberFormat().format(1234.5)} ${new Intl.DateTimeFormat("fa", { year: "numeric", month: "numeric", day: "numeric", timeZone: "UTC" }).format(date)}`}</Text>
+));
+"#;
+
+#[test]
+fn persian_data_writes_its_own_digits() {
+    let app = PERSIAN.replace("PERSIAN", nsh_i18n::language_data("fa").unwrap());
+    let (engine, rx) = start(&app);
+    // The device's language is not Persian's: Latin digits, as before.
+    let first = until(&rx, |b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        first
+            .iter()
+            .any(|b| shows(b, "en-US latn 1,234.5 ۲۰۲۶/۱۰/۱۶"))
+    );
+    let mut environment = Environment::default();
+    nsh_engine::HostEnvironment {
+        locale: nsh_engine::Locale::parse("fa-IR"),
+        font_scale: None,
+    }
+    .apply(&mut environment);
+    engine.control().set_environment(environment);
+    let after = until(&rx, |b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"));
+    assert!(
+        after
+            .iter()
+            .any(|b| shows(b, "fa-IR arabext ۱٬۲۳۴٫۵ ۲۰۲۶/۱۰/۱۶"))
+    );
+}
+
 const BASE_BUTTON: &str = r#"import { mount, signal, Text } from "nsh";
 import { Button } from "nsh/base";
 

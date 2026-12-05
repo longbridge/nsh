@@ -443,7 +443,12 @@ fn currency_symbol(code: &str, display: CurrencyDisplay, lang: &str, region: &st
                 "$".to_owned()
             }
         }
-        "USD" if lang == "de" || lang == "fr" || lang == "it" || lang == "nl" => "$".to_owned(),
+        "USD" if lang == "de" || lang == "fr" || lang == "it" || lang == "nl" || lang == "fa" => {
+            "$".to_owned()
+        }
+        // The rial and the afghani, as Persian writes them.
+        "IRR" if lang == "fa" => "ریال".to_owned(),
+        "AFN" if lang == "fa" => "؋".to_owned(),
         "USD" => "US$".to_owned(),
         "CAD" => "CA$".to_owned(),
         "AUD" => "A$".to_owned(),
@@ -772,6 +777,152 @@ mod tests {
         assert_eq!(fmt("en-US", 0.0, &min_sig), "0.000");
         let int = with(|f| f.min_integer = 3);
         assert_eq!(fmt("en-US", 7.5, &int), "007.5");
+    }
+
+    /// Persian as ICU 78 formats it (`fa-IR`): its own (`arabext`) digits,
+    /// its own separators, and a left-to-right mark keeping the sign and
+    /// the currency on the number's side.
+    #[test]
+    fn persian_numbers_like_browsers() {
+        let d = Format::DEFAULT;
+        assert_eq!(fmt("fa-IR", 1234567.891, &d), "۱٬۲۳۴٬۵۶۷٫۸۹۱");
+        assert_eq!(fmt("fa-IR", 123.5, &d), "۱۲۳٫۵");
+        assert_eq!(fmt("fa-IR", -1234.5, &d), "\u{200e}\u{2212}۱٬۲۳۴٫۵");
+        assert_eq!(fmt("fa-IR", -0.0, &d), "\u{200e}\u{2212}۰");
+        assert_eq!(fmt("fa-IR", f64::NAN, &d), "ناعدد");
+        assert_eq!(fmt("fa-IR", f64::INFINITY, &d), "∞");
+        let plus = with(|f| f.sign = SignDisplay::Always);
+        assert_eq!(fmt("fa-IR", 5.0, &plus), "\u{200e}+۵");
+        let percent = with(|f| {
+            f.style = Style::Percent;
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        assert_eq!(fmt("fa-IR", -0.12, &percent), "\u{200e}\u{2212}۱۲\u{66a}");
+        let money = with(|f| {
+            f.style = Style::Currency {
+                code: "USD".to_owned(),
+                display: CurrencyDisplay::Symbol,
+            };
+            f.rounding = Rounding::Fraction { min: 2, max: 2 };
+        });
+        assert_eq!(fmt("fa-IR", 1234.5, &money), "\u{200e}$۱٬۲۳۴٫۵۰");
+        // The zero fraction digits are set by hand: `currency_digits` gives
+        // the rial two, where ICU gives none.
+        let rial = with(|f| {
+            f.style = Style::Currency {
+                code: "IRR".to_owned(),
+                display: CurrencyDisplay::Symbol,
+            };
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        assert_eq!(fmt("fa-IR", 1234.5, &rial), "\u{200e}ریال\u{a0}۱٬۲۳۵");
+        let compact = with(|f| f.notation = Notation::Compact { long: false });
+        assert_eq!(fmt("fa-IR", 1500000.0, &compact), "۱٫۵\u{a0}میلیون");
+        assert_eq!(fmt("fa-IR", 2500.0, &compact), "۲٫۵\u{a0}هزار");
+        let long = with(|f| f.notation = Notation::Compact { long: true });
+        assert_eq!(fmt("fa-IR", 1500000.0, &long), "۱٫۵ میلیون");
+        let sci = with(|f| f.notation = Notation::Scientific);
+        assert_eq!(fmt("fa-IR", 12345.0, &sci), "۱٫۲۳۵×۱۰^۴");
+        assert_eq!(fmt("fa-IR", 0.0012345, &sci), "۱٫۲۳۵×۱۰^\u{200e}\u{2212}۳");
+        let int = with(|f| f.min_integer = 3);
+        assert_eq!(fmt("fa-IR", 7.0, &int), "۰۰۷");
+    }
+
+    /// Every part carries the digits: the sign with its mark, the
+    /// separators, the exponent.
+    #[test]
+    fn persian_parts_carry_their_digits() {
+        let fa = resolve(&["fa-IR".to_owned()], "en-US");
+        let parts = |x: f64, f: &Format| -> Vec<(String, String)> {
+            format(&Value::from_f64(x), f, &fa.numbers, "fa-IR")
+                .into_iter()
+                .map(|p| (p.kind.to_owned(), p.value))
+                .collect()
+        };
+        let expected = |parts: &[(&str, &str)]| -> Vec<(String, String)> {
+            parts
+                .iter()
+                .map(|(kind, value)| ((*kind).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            parts(-1234.5, &Format::DEFAULT),
+            expected(&[
+                ("minusSign", "\u{200e}\u{2212}"),
+                ("integer", "۱"),
+                ("group", "٬"),
+                ("integer", "۲۳۴"),
+                ("decimal", "٫"),
+                ("fraction", "۵"),
+            ])
+        );
+        let sci = with(|f| f.notation = Notation::Scientific);
+        assert_eq!(
+            parts(12345.0, &sci),
+            expected(&[
+                ("integer", "۱"),
+                ("decimal", "٫"),
+                ("fraction", "۲۳۵"),
+                ("exponentSeparator", "×۱۰^"),
+                ("exponentInteger", "۴"),
+            ])
+        );
+    }
+
+    /// The currency's mark is a part of its own before the symbol, as
+    /// browsers write it: Persian has one, Dari and English none.
+    #[test]
+    fn the_currencys_mark_is_a_part_of_its_own() {
+        let money = with(|f| {
+            f.style = Style::Currency {
+                code: "USD".to_owned(),
+                display: CurrencyDisplay::Symbol,
+            };
+            f.rounding = Rounding::Fraction { min: 2, max: 2 };
+        });
+        let parts = |tag: &str| -> Vec<(&str, String)> {
+            let locale = resolve(&[tag.to_owned()], "en-US");
+            format(&Value::from_f64(1234.5), &money, &locale.numbers, tag)
+                .into_iter()
+                .map(|p| (p.kind, p.value))
+                .collect()
+        };
+        let s = str::to_owned;
+        assert_eq!(
+            parts("fa-IR"),
+            [
+                ("literal", s("\u{200e}")),
+                ("currency", s("$")),
+                ("integer", s("۱")),
+                ("group", s("٬")),
+                ("integer", s("۲۳۴")),
+                ("decimal", s("٫")),
+                ("fraction", s("۵۰")),
+            ]
+        );
+        assert_eq!(
+            parts("fa-AF"),
+            [
+                ("currency", s("$")),
+                ("literal", s("\u{a0}")),
+                ("integer", s("۱")),
+                ("group", s("٬")),
+                ("integer", s("۲۳۴")),
+                ("decimal", s("٫")),
+                ("fraction", s("۵۰")),
+            ]
+        );
+        assert_eq!(
+            parts("en-US"),
+            [
+                ("currency", s("$")),
+                ("integer", s("1")),
+                ("group", s(",")),
+                ("integer", s("234")),
+                ("decimal", s(".")),
+                ("fraction", s("50")),
+            ]
+        );
     }
 
     #[test]
