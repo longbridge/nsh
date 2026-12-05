@@ -118,3 +118,12 @@ test('one page: preloads with no output context, plays, and releases the output 
   await tick();
   expect(closedCount).toBe(3);
 });
+
+test('a sound whose first download failed plays after the next press', async () => {
+  // Continues the page of the test above: `tap`'s first download failed, and
+  // the page's first press loaded it again.
+  const before = sources.length;
+  playSound('tap');
+  await tick();
+  expect(sources).toHaveLength(before + 1);
+});

@@ -568,6 +568,8 @@ export interface KeyEvent {
   repeat: boolean;
   /** The mounted `captureKeys` policy decided this transition: the platform runs no native default and types no text. It is this transition's decision, observed as the DOM's `defaultPrevented` is; a listener cannot veto handling after the fact. */
   defaultPrevented: boolean;
+  /** When the key went down or came up, in milliseconds since an arbitrary origin: the time the platform recorded, not when the listener ran, so `up.timestamp - down.timestamp` is how long the key was held. On the clock of the platform's touch events (a `TouchPoint`'s `timestamp`). The terminal, GPUI and synthetic input give the time the host received the key: a delay before that is not taken out, a wait for JS after it still is. */
+  timestamp: number;
 }
 
 /** Where the core placed an overlay: the payload of `onPosition`. */
@@ -946,6 +948,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "The source failed to load. `code` is `\"ERR_ACCESS_DENIED\"` when the app's capabilities do not grant it (an image's or video's URL: `network`; a web view's page or `html`: `webview`), `\"ERR_FEATURE_UNAVAILABLE_ON_PLATFORM\"` for a web view where the platform shows none (`WebView.available()`), and `\"ERR_NSH_WEBVIEW_TERMINATED\"` when a web view's web content process ended (it shows no page until `reload()`, `load()` or a new source).",
     ),
     (
+        EventKind::Error,
+        on::FILL,
+        "(e: { message: string }) => void",
+        "The device refused this fill's pipeline. Fires once for the current source.",
+    ),
+    (
         EventKind::LoadEnd,
         on::IMAGE,
         "() => void",
@@ -1174,6 +1182,9 @@ pub const INTERNAL_EVENTS: &[EventKind] = &[
     EventKind::ViewableItemsChange,
     // Text dropped on a Rust component (`RichEditor` inserts it).
     EventKind::TextDrop,
+    // The keyboard's trackpad over a Rust component's input (`RichEditor`
+    // moves its caret).
+    EventKind::FloatingCursor,
     // `NavPage`'s `onDismiss` / `onBackPress` and `Dialog`'s `onClose` /
     // `onCancel` / `onOpenChange` / `onOpen`: the navigation's handlers
     // (`nsh-js` `navigation.rs`), declared with its components.

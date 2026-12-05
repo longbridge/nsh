@@ -425,3 +425,4 @@ NSH 的界面以自定义外观为主。应用决定组件的样式，也可以�
 - [简介](./index.md)：NSH 是什么，以及它所说的 Native 是什么意思。
 - [架构](./architecture.md)：NSH 内部什么在哪里运行。
 - [性能](./performance.md)：NSH 遵循的规则，以及如何测量一个应用。
+- [GUI Bench](https://huacnlee.github.io/gui-bench/)：NSH 与其他 GUI 框架用同一个应用的实测对比。

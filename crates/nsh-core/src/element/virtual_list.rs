@@ -238,19 +238,6 @@ pub fn list<R: IntoElement>(
     List(node)
 }
 
-/// The old name of [`list`].
-#[deprecated(since = "0.9.0", note = "renamed to `list`, matching TSX `<List>`")]
-pub fn virtual_list<R: IntoElement>(
-    count: impl IntoReactive<usize>,
-    row: impl Fn(Position) -> R + 'static,
-) -> List {
-    list(count, row)
-}
-
-/// The old name of [`List`].
-#[deprecated(since = "0.9.0", note = "renamed to `List`, matching TSX `<List>`")]
-pub type VirtualList = List;
-
 /// One of a list's own cells (header, footer, empty) holding `content`.
 fn extra_cell(slot: CellSlot, key: &'static str, content: AnyElement) -> ElNode {
     let mut cell = ElNode::new(Tag::Cell);

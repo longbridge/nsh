@@ -1420,7 +1420,7 @@ final class Mounter {
         applyDynamic(v, d);
         if (from != null) transition(v, id, decor, from, d, fx);
         if (keyframesChanged) keyframes(v, id, fx);
-        v.invalidate();
+        Decor.owner(v).invalidate();
     }
 
     /** The effects last applied to each view. */
@@ -1539,7 +1539,7 @@ final class Mounter {
             // back).
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
-            v.invalidate();
+            Decor.owner(v).invalidate();
         });
         a.addListener(new AnimatorListenerAdapter() {
             @Override
@@ -1763,7 +1763,7 @@ final class Mounter {
         if (decor != null && (decor.fill != d.background || !java.util.Arrays.equals(decor.borderColors, d.borderColors))) {
             decor.fill = d.background;
             System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
-            v.invalidate();
+            Decor.owner(v).invalidate();
             filled(v);
         }
         if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
@@ -2239,7 +2239,7 @@ final class Mounter {
                 int color = Float.floatToRawIntBits(value);
                 if (decor != null && decor.fill != color) {
                     decor.fill = color;
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
                     filled(v);
                 }
                 break;
@@ -2250,7 +2250,7 @@ final class Mounter {
                 if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
                         || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
                     java.util.Arrays.fill(decor.borderColors, color);
-                    v.invalidate();
+                    Decor.owner(v).invalidate();
                 }
                 break;
             }
@@ -4289,9 +4289,9 @@ final class Mounter {
     }
 
     /** An event with an object payload. */
-    void paste(int id, String text, byte[][] images, String[] uris, String[] largeNames, String[] largeTypes,
-               long[] largeLengths) {
-        Native.paste(handle(), id, text, images, uris, largeNames, largeTypes, largeLengths);
+    void paste(int id, String text, java.util.List<Picker.Opened> images, int maxBytes, String[] uris) {
+        Picker.Handles h = new Picker.Handles(images);
+        Native.paste(handle(), id, text, h.names, h.types, h.fds, h.offsets, h.lengths, maxBytes, uris);
     }
 
     /** A file drag's enter or drop for {@code id} ({@link FileDrops}); a drop's point in the surface's pixels. */

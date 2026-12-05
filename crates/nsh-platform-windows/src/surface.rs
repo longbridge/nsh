@@ -25,7 +25,10 @@ use crossbeam_channel::{Receiver, Sender};
 use nsh_core::{
     Bounds, Command, EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, ROOT_ID, Size,
 };
-use nsh_engine::{Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink};
+use nsh_engine::{
+    Engine, EngineConfig, EngineControl, Environment, MainThreadTask, MountSink,
+    shader::{PixelFormat, Renderer},
+};
 use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, RECT};
 
@@ -48,6 +51,17 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+}
+
+#[derive(Default)]
+enum ShaderDevice {
+    #[default]
+    Unopened,
+    Opening {
+        result: Receiver<Option<Renderer>>,
+        published: Arc<AtomicBool>,
+    },
+    Open(Option<Rc<Renderer>>),
 }
 
 /// How long the main thread waits for the layout at a new window size
@@ -256,12 +270,16 @@ pub(crate) struct Surface {
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
+    /// The last key's time ([`Surface::event_time`]): keys never go back.
+    key_time: Cell<f64>,
     epoch: std::time::Instant,
     on_error: RefCell<Option<ErrorHandler>>,
     on_hot_update_failed: RefCell<Option<Box<dyn Fn()>>>,
     /// The GPU device shader views render with, opened when the first
-    /// shader is mounted (`None` inside: there is none).
-    shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
+    /// shader is mounted. Only the current request's receiver can deliver.
+    shader_device: RefCell<ShaderDevice>,
+    /// A one-shot retry of a published open that found a busy view.
+    shader_retry: Cell<bool>,
     /// The views whose shader or backdrop filter reads what is behind them
     /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
     /// per-root queries prune dead readers without depending on `NodeId` reuse
@@ -374,10 +392,12 @@ impl Surface {
             #[cfg(feature = "dev")]
             testing: Cell::new(false),
             now: Cell::new(0.0),
+            key_time: Cell::new(f64::MIN),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
             on_hot_update_failed: RefCell::new(None),
-            shader_renderer: std::cell::OnceCell::new(),
+            shader_device: RefCell::default(),
+            shader_retry: Cell::new(false),
             backdrop_readers: RefCell::default(),
             asset_base: RefCell::new(None),
             audio: Default::default(),
@@ -418,27 +438,113 @@ impl Surface {
         surface
     }
 
-    /// The GPU device shader views render with ([`crate::shader`]), opened
-    /// the first time one asks; without one the app hears that shader views
-    /// draw nothing (`shadersAvailable()`).
-    pub(crate) fn shader_renderer(&self) -> Option<Rc<nsh_engine::shader::Renderer>> {
-        self.shader_renderer
-            .get_or_init(|| {
-                let renderer =
-                    nsh_engine::shader::Renderer::new(nsh_engine::shader::PixelFormat::Bgra);
-                if renderer.is_none() {
-                    self.control(EngineControl::shaders_unavailable);
+    /// The device, or `None` while it opens or if none opened. A mounted
+    /// shader's current layer is started when the device arrives; navigation
+    /// never replays a transition.
+    pub(crate) fn shader_renderer(&self) -> Option<Rc<Renderer>> {
+        let mut device = self.shader_device.borrow_mut();
+        match &*device {
+            ShaderDevice::Open(renderer) => return renderer.clone(),
+            ShaderDevice::Opening { .. } => return None,
+            ShaderDevice::Unopened => {}
+        }
+        let (tx, result) = crossbeam_channel::bounded(1);
+        let published = Arc::new(AtomicBool::new(false));
+        *device = ShaderDevice::Opening {
+            result,
+            published: published.clone(),
+        };
+        drop(device);
+        let hwnd = self.hwnd.clone();
+        Renderer::open(PixelFormat::Bgra, move |renderer| {
+            if tx.send(renderer).is_err() {
+                return;
+            }
+            // A bounded channel can observe a reserved but not yet written
+            // slot. Only a completed send may be collected on the UI thread.
+            published.store(true, Ordering::Release);
+            crate::window::wake_shader(hwnd.load(Ordering::Acquire));
+        });
+        None
+    }
+
+    fn collect_shader_renderer(&self) {
+        if self.stop_deferred.get() {
+            return;
+        }
+        let device = self.shader_device.borrow();
+        let ShaderDevice::Opening { result, published } = &*device else {
+            return;
+        };
+        if !published.load(Ordering::Acquire) || self.shader_retry.get() {
+            return;
+        }
+        let Some(views) = self.views.try_shader_views() else {
+            // A native hit test or drawing callback can pump a nested loop.
+            // Keep the result in its slot until all live views can be visited.
+            drop(device);
+            self.shader_retry.set(true);
+            let key = self.key;
+            if !crate::input::after_ms(16, move || {
+                if let Some(surface) = Surface::by_key(key) {
+                    surface.shader_retry.set(false);
+                    surface.shader_ready();
                 }
-                renderer.map(Rc::new)
-            })
-            .clone()
+            }) {
+                self.shader_retry.set(false);
+            }
+            return;
+        };
+        let renderer = result.try_recv().expect("published renderer result");
+        drop(device);
+        self.install_shader_renderer(renderer, views);
+    }
+
+    fn install_shader_renderer(&self, renderer: Option<Renderer>, views: Vec<NshView>) {
+        let renderer = renderer.map(Rc::new);
+        *self.shader_device.borrow_mut() = ShaderDevice::Open(renderer.clone());
+        if let Some(renderer) = renderer {
+            for view in views {
+                crate::shader::renderer_opened(self, &view, &renderer);
+            }
+        } else {
+            self.control(EngineControl::shaders_unavailable);
+        }
+    }
+
+    /// A worker wake never changes the engine's wake flag. A nested message
+    /// during a batch or resize drain leaves delivery to its outer drain.
+    pub(crate) fn shader_ready(&self) {
+        if !self.draining.get() {
+            self.collect_shader_renderer();
+        }
     }
 
     /// Settles [`Surface::shader_renderer`] as opened without a device, as
     /// on a machine with none (tests open no GPU device).
     #[cfg(test)]
     pub(crate) fn without_shader_renderer(&self) {
-        let _ = self.shader_renderer.set(None);
+        *self.shader_device.borrow_mut() = ShaderDevice::Open(None);
+    }
+
+    /// A drawing fixture without a running message loop needs the settled
+    /// device, not the fallback used during startup.
+    #[cfg(test)]
+    pub(crate) fn wait_for_shader_renderer(&self) -> bool {
+        let _ = self.shader_renderer();
+        let renderer = match &*self.shader_device.borrow() {
+            ShaderDevice::Open(renderer) => return renderer.is_some(),
+            ShaderDevice::Opening { result, .. } => result
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("device open completed"),
+            ShaderDevice::Unopened => panic!("device open did not start"),
+        };
+        let available = renderer.is_some();
+        self.install_shader_renderer(
+            renderer,
+            self.views.try_shader_views().expect("idle fixture"),
+        );
+        available
     }
 
     /// The surface with `key`, if it is alive.
@@ -496,6 +602,27 @@ impl Surface {
     /// Seconds since the surface was made (the animation clock).
     pub(crate) fn clock(&self) -> f64 {
         self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// When a key message posted at `time` (`GetMessageTime`,
+    /// `GetTickCount`'s milliseconds; `None` for input the backend made,
+    /// timed now) happened, in milliseconds on [`Self::clock`], the clock of
+    /// the touches' timestamps. The tick count is 32 bits and wraps after
+    /// 49.7 days, so only its distance back from now is used, never its
+    /// value. It is as precise as the system tick (about 16 ms), and never
+    /// earlier than the key before: a release read just across a tick from
+    /// its press would otherwise be timed before it.
+    pub(crate) fn event_time(&self, time: Option<u32>) -> f64 {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let now = self.clock() * 1000.0;
+        let at = match time {
+            // SAFETY: a plain query.
+            Some(time) => now - message_age(unsafe { GetTickCount() }, time),
+            None => now,
+        };
+        let at = at.max(self.key_time.get());
+        self.key_time.set(at);
+        at
     }
 
     /// Measures the surface's frames and commits from now on; one
@@ -606,6 +733,9 @@ impl Surface {
             return;
         }
         self.stop_deferred.set(false);
+        if matches!(*self.shader_device.borrow(), ShaderDevice::Opening { .. }) {
+            *self.shader_device.borrow_mut() = ShaderDevice::Unopened;
+        }
         crate::quit_request::stopped(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
@@ -1141,6 +1271,7 @@ impl Surface {
     fn as_the_drain(&self, f: impl FnOnce()) {
         self.draining.set(true);
         f();
+        self.collect_shader_renderer();
         self.draining.set(false);
         if self.drain_deferred.take() {
             self.wake();
@@ -1873,6 +2004,14 @@ mod damage_tests {
     }
 }
 
+/// How long ago, in milliseconds, a message posted at tick `time` was
+/// when the tick count reads `ticks`: their distance across a wrap of the
+/// 32-bit count, and never in the future (a message's time is taken
+/// before it is handled; a tick read in between is the only way back).
+fn message_age(ticks: u32, time: u32) -> f64 {
+    f64::from((ticks.wrapping_sub(time) as i32).max(0))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -1888,6 +2027,38 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn a_message_age_counts_across_the_tick_wrap() {
+        assert_eq!(message_age(1_000, 990), 10.0);
+        // The tick count started over after 49.7 days.
+        assert_eq!(message_age(5, u32::MAX - 4), 10.0);
+        // A message stamped a tick after the count was read is not weeks old.
+        assert_eq!(message_age(1_000, 1_002), 0.0);
+    }
+
+    /// A key message's time lands on the clock the touches use
+    /// (`Surface::clock`), back by its age.
+    #[test]
+    fn a_key_message_is_timed_on_the_touches_clock() {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        let surface = Surface::new(Environment::default());
+        let before = surface.clock() * 1000.0;
+        // SAFETY: a plain query.
+        let posted = unsafe { GetTickCount() }.wrapping_sub(500);
+        let at = surface.event_time(Some(posted));
+        let after = surface.clock() * 1000.0;
+        // The tick count moves by its resolution (about 16 ms).
+        assert!(
+            at >= before - 500.0 - 20.0 && at <= after - 500.0 + 20.0,
+            "{before} {at} {after}"
+        );
+        // A key made by the backend is timed now.
+        let now = surface.event_time(None);
+        assert!(now >= after && now <= surface.clock() * 1000.0);
+        // A key posted before it is not timed before it.
+        assert_eq!(surface.event_time(Some(posted)), now);
+    }
 
     /// Dispatches what this thread's queue holds, as a modal loop does
     /// (`ShellExecuteW`'s, a COM call's to another process).
@@ -1918,6 +2089,271 @@ mod tests {
             // SAFETY: the test's own window.
             let _ = unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    #[test]
+    fn mounting_a_navigation_shader_opens_the_device_and_wakes_an_idle_window() {
+        let surface = Surface::new(Environment::default());
+        let _window = TestWindow(
+            crate::window::create(&surface, "NSH shader device", (160, 120), None, false).unwrap(),
+        );
+        pump();
+        let shader = nsh_core::shader::Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return sample_to(uv); }",
+        )
+        .unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(shader, &[], &mut Vec::new());
+        let transition = nsh_core::NavShader::new(Arc::new(layer), Duration::from_secs(1));
+        surface.pending.borrow().store(true, Ordering::Release);
+        crate::navigation::nav_shader(&surface, 2, Some(transition));
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Opening { .. }
+        ));
+        assert!(!surface.wants_frames(), "opening alone needs no ticker");
+        assert!(pump_until(Duration::from_secs(30), || {
+            matches!(*surface.shader_device.borrow(), ShaderDevice::Open(_))
+        }));
+        assert!(surface.pending.borrow().load(Ordering::Acquire));
+        assert!(!surface.wants_frames());
+    }
+
+    #[test]
+    fn a_sent_shader_wake_returns_to_the_loop_before_installing() {
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH shader wake", (160, 120), None, false).unwrap(),
+        );
+        pump();
+        let (tx, result) = crossbeam_channel::bounded(1);
+        tx.send(None).unwrap();
+        *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+            result,
+            published: Arc::new(AtomicBool::new(true)),
+        };
+        let hwnd = window.0.0 as isize;
+        std::thread::spawn(move || {
+            // SAFETY: the quota fallback's pointer-free notification, from another thread.
+            unsafe {
+                SendNotifyMessageW(
+                    HWND(hwnd as *mut _),
+                    crate::window::WM_NSH_SHADER_READY,
+                    WPARAM(1),
+                    LPARAM(0),
+                )
+            }
+            .unwrap();
+        })
+        .join()
+        .unwrap();
+        // SAFETY: dispatch sent messages, without retrieving the deferred timer.
+        unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, WM_NULL, WM_NULL, PM_NOREMOVE);
+        }
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Opening { .. }
+        ));
+        assert!(pump_until(Duration::from_secs(2), || {
+            matches!(*surface.shader_device.borrow(), ShaderDevice::Open(None))
+        }));
+    }
+
+    #[test]
+    fn stopping_or_dropping_a_surface_discards_its_outstanding_open() {
+        let opening = |surface: &Surface| {
+            let (tx, result) = crossbeam_channel::bounded(1);
+            let published = Arc::new(AtomicBool::new(false));
+            *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+                result,
+                published: published.clone(),
+            };
+            (tx, published)
+        };
+        let surface = Surface::new(Environment::default());
+        let (stale, _) = opening(&surface);
+        surface.stop();
+        assert!(stale.send(None).is_err());
+        let (current, published) = opening(&surface);
+        current.send(None).unwrap();
+        surface.drain();
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Opening { .. }
+        ));
+        published.store(true, Ordering::Release);
+        surface.shader_ready();
+        assert!(surface.shader_renderer().is_none());
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Open(None)
+        ));
+
+        let surface = Surface::new(Environment::default());
+        let (stale, _) = opening(&surface);
+        drop(surface);
+        assert!(stale.send(None).is_err());
+
+        let surface = Surface::new(Environment::default());
+        let (busy, published) = opening(&surface);
+        busy.send(None).unwrap();
+        published.store(true, Ordering::Release);
+        {
+            let _borrowed = surface.root.state();
+            surface.shader_ready();
+            assert!(surface.shader_retry.get());
+        }
+        surface.stop();
+        assert!(pump_until(Duration::from_secs(2), || !surface
+            .shader_retry
+            .get()));
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Unopened
+        ));
+    }
+
+    #[test]
+    fn a_published_shader_device_is_discarded_during_deferred_stop() {
+        let surface = Surface::new(Environment::default());
+        let (tx, result) = crossbeam_channel::bounded(1);
+        tx.send(None).unwrap();
+        *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+            result,
+            published: Arc::new(AtomicBool::new(true)),
+        };
+        {
+            let _nav = surface.nav.borrow_mut();
+            surface.stop();
+            surface.drain();
+            assert!(matches!(
+                *surface.shader_device.borrow(),
+                ShaderDevice::Opening { .. }
+            ));
+        }
+        pump();
+        assert!(matches!(
+            *surface.shader_device.borrow(),
+            ShaderDevice::Unopened
+        ));
+    }
+
+    #[test]
+    fn a_published_shader_device_waits_for_a_native_hit_to_unwind() {
+        struct PumpHit {
+            surface: Weak<Surface>,
+            published: Arc<AtomicBool>,
+            pending_in_hit: Rc<Cell<Option<bool>>>,
+        }
+
+        impl crate::NativeComponent for PumpHit {
+            fn set_prop(&mut self, _: &str, _: Option<&nsh_core::JsonValue>) {}
+
+            fn hit(&self, _: f32, _: f32, _: (f32, f32)) -> bool {
+                let surface = self.surface.upgrade().unwrap();
+                self.published.store(true, Ordering::Release);
+                let hwnd = surface.hwnd();
+                let wake = crate::window::WM_NSH_SHADER_READY;
+                let mut message = MSG::default();
+                // SAFETY: dispatch only the device wake of this test's window.
+                unsafe {
+                    if PostMessageW(Some(hwnd), wake, WPARAM(0), LPARAM(0)).is_ok()
+                        && PeekMessageW(&mut message, Some(hwnd), wake, wake, PM_REMOVE).as_bool()
+                    {
+                        DispatchMessageW(&message);
+                        surface.drain();
+                        self.pending_in_hit.set(Some(matches!(
+                            *surface.shader_device.borrow(),
+                            ShaderDevice::Opening { .. }
+                        )));
+                    }
+                }
+                true
+            }
+
+            fn wheel(&mut self, _: &crate::native::Wheel) -> bool {
+                true
+            }
+        }
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH shader during hit", (160, 120), None, false)
+                .unwrap(),
+        );
+        surface.start(EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<Still>(|| ()),
+        )));
+        let _sink = surface.queue_for_test();
+        let renderer = Renderer::new(PixelFormat::Bgra);
+        let available = renderer.is_some();
+        let (tx, result) = crossbeam_channel::bounded(1);
+        tx.send(renderer).unwrap();
+        let published = Arc::new(AtomicBool::new(false));
+        *surface.shader_device.borrow_mut() = ShaderDevice::Opening {
+            result,
+            published: published.clone(),
+        };
+        let observed = Rc::new(Cell::new(None));
+        let pending_in_hit = observed.clone();
+        let weak = Rc::downgrade(&surface);
+        surface.native.components().register(
+            "test/pump-hit",
+            Rc::new(move |_| {
+                Box::new(PumpHit {
+                    surface: weak.clone(),
+                    published: published.clone(),
+                    pending_in_hit: pending_in_hit.clone(),
+                })
+            }),
+        );
+        let source = nsh_core::shader::Shader::compile(
+            "fn shade(uv: vec2f) -> vec4f { return sample_content(uv); }",
+        )
+        .unwrap();
+        let layer = nsh_core::shader::ShaderLayer::new(source, &[], &mut Vec::new())
+            .with_role(nsh_core::shader::ShaderRole::Effect);
+        let frame = crate::geom::rect(0.0, 0.0, 80.0, 60.0);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Shader {
+                    id: ROOT_ID,
+                    layer: Some(Arc::new(layer)),
+                },
+                MountItem::Create {
+                    id: 302,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 302,
+                    before: None,
+                },
+                MountItem::Frame { id: 302, frame },
+                MountItem::Component {
+                    id: 302,
+                    name: "test/pump-hit".into(),
+                },
+            ],
+        });
+        let mut at = POINT { x: 4, y: 4 };
+        // SAFETY: a wheel event addressed only to the hidden test window,
+        // with a point inside its component. No focus or capture changes.
+        unsafe {
+            assert!(ClientToScreen(window.0, &mut at).as_bool());
+            let point = u32::from(at.x as u16) | (u32::from(at.y as u16) << 16);
+            SendMessageW(
+                window.0,
+                WM_MOUSEWHEEL,
+                Some(WPARAM(120 << 16)),
+                Some(LPARAM(point as isize)),
+            );
+        }
+        assert_eq!(observed.get(), Some(true), "not installed inside hit");
+        assert!(pump_until(Duration::from_secs(2), || {
+            matches!(*surface.shader_device.borrow(), ShaderDevice::Open(_))
+        }));
+        assert_eq!(crate::shader::effect(&surface.root.state()), available);
     }
 
     /// A call a batch makes may pump the thread's messages: opening a link

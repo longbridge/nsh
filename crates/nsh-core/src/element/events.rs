@@ -214,6 +214,14 @@ pub struct WebNavigation {
     pub can_go_forward: bool,
 }
 
+/// A device refused a shader fill's pipeline ([`super::ShaderView::on_error`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ShaderErrorEvent {
+    /// The refusal message, without driver diagnostics.
+    pub message: String,
+}
+
 /// A video loaded (`on_load`): its length in seconds and size in pixels.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VideoInfo {
@@ -550,6 +558,12 @@ pub(crate) fn message(p: &EventPayload) -> Option<Cow<'_, str>> {
         EventPayload::Error { message } => Some(Cow::Borrowed(message)),
         _ => string(p, "message").map(Cow::Borrowed),
     }
+}
+
+pub(crate) fn shader_error(p: &EventPayload) -> Option<Cow<'_, ShaderErrorEvent>> {
+    Some(Cow::Owned(ShaderErrorEvent {
+        message: message(p)?.into_owned(),
+    }))
 }
 
 pub(crate) fn data(p: &EventPayload) -> Option<Cow<'_, str>> {

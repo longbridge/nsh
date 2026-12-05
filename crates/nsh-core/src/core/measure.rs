@@ -3,7 +3,7 @@
 //! outside their parents' bounds, which platforms hit-test
 //! ([`MountItem::Overflow`]).
 
-use super::{Core, Key, Kind, NO_KEY, ScrollState, list::ListState};
+use super::{Core, Key, Kind, NO_KEY, list::ListState};
 use crate::{
     EventPayload, HeaderSlot, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
@@ -179,7 +179,7 @@ impl<M: TextEngine> Core<M> {
         }
         let inner = match node.scroll.as_deref() {
             Some(scroll) => {
-                let (sx, sy) = self.content_offset(scroll, node.list.as_deref());
+                let (sx, sy) = self.content_offset(node, scroll);
                 point(
                     Points((p.x.0 + sx) / scroll.zoom),
                     Points((p.y.0 + sy) / scroll.zoom),
@@ -360,13 +360,14 @@ impl<M: TextEngine> Core<M> {
     /// last report, plus the instant scrolls the core sent or queued which
     /// that report does not count yet. An animated scroll not applied yet
     /// has not moved the content; its movement is what the platform
-    /// reports while it runs. The cross axis is the reported one. `list`
-    /// is the node's own list (`None` for a plain scroll view).
+    /// reports while it runs. The cross axis is the reported one. Uses
+    /// `node.list` when `node` is a list (plain scroll views have `None`).
     pub(super) fn content_offset(
         &self,
-        scroll: &ScrollState,
-        list: Option<&ListState>,
+        node: &super::Node,
+        scroll: &super::ScrollState,
     ) -> (f32, f32) {
+        let list = node.list.as_deref();
         // Nothing sent or queued is unreported: what shows is the report.
         // A list keeps the scrolls it issued in its own `pending`.
         if list.is_none_or(ListState::settled)
@@ -384,10 +385,9 @@ impl<M: TextEngine> Core<M> {
             Some(list) => list.shown_offset(reported),
             None => super::list::replay_shown(reported, &scroll.pending),
         };
-        let shown = scroll
-            .asked
-            .as_ref()
-            .map_or(shown, |asked| asked.shown(shown));
+        let shown = scroll.asked.as_ref().map_or(shown, |asked| {
+            asked.shown(shown, super::parent_viewport::scroll_bounds(node))
+        });
         if scroll.horizontal {
             (shown, scroll.offset.1)
         } else {
@@ -453,7 +453,7 @@ impl<M: TextEngine> Core<M> {
             // this batch (`Core::content_offset`).
             let parent_node = &self.nodes[parent as usize];
             if let Some(scroll) = parent_node.scroll.as_deref() {
-                let (sx, sy) = self.content_offset(scroll, parent_node.list.as_deref());
+                let (sx, sy) = self.content_offset(parent_node, scroll);
                 x = x * scroll.zoom - sx;
                 y = y * scroll.zoom - sy;
             }

@@ -1638,6 +1638,7 @@ enum Message {
     /// The platform found no GPU to draw shader views with
     /// ([`EngineControl::shaders_unavailable`]).
     ShadersUnavailable,
+    ShaderPipelineRefused(NodeId, u64),
     /// The displays (desktops).
     Displays(Arc<[nsh_core::desktop::Display]>),
     RootSize(NodeId, Size<Points>, EdgeInsets),
@@ -1917,6 +1918,14 @@ impl EngineControl {
     /// platform reports later. Telling it again does nothing.
     pub fn shaders_unavailable(&self) {
         let _ = self.tx.send(Message::ShadersUnavailable);
+    }
+
+    /// Reports the device's confirmed pipeline refusal for a fill's mounted
+    /// [source revision](nsh_core::shader::ShaderLayer::source_revision).
+    pub fn shader_pipeline_refused(&self, id: NodeId, source_revision: u64) {
+        let _ = self
+            .tx
+            .send(Message::ShaderPipelineRefused(id, source_revision));
     }
 
     /// Reports the displays (desktops: on start, in
@@ -3178,6 +3187,24 @@ impl<M: TextEngine + 'static> Driver<M> {
             self.last_display_frame = Some(self.last_active);
         }
         match message {
+            Message::ShaderPipelineRefused(id, revision) => {
+                // A preceding handler may have replaced the source in this same
+                // turn. Apply its JS ops and Rust bindings before checking the result.
+                let script = self.script.as_ref();
+                self.state.deliver_queued_events(script);
+                self.state.dispatch_mouse_moves(script);
+                let batch = self.state.commit(script);
+                if !self.quitting {
+                    self.state.submit_mount(&*self.sink, batch);
+                }
+                if let Some(payload) = self.state.core.shader_pipeline_refused(id, revision) {
+                    self.state
+                        .events
+                        .push(JsEvent::Event(id, EventKind::Error, payload));
+                    self.state.deliver_events(script);
+                }
+                true
+            }
             Message::Advance(by, advance, done) => {
                 // Withdrawn, the move came too late for its sender: moving
                 // the clock now would move it under a later step.
@@ -4476,6 +4503,12 @@ impl<M: TextEngine> State<M> {
                 self.core.node_count(),
             );
         }
+        self.core.reattach_shader_refusals(|id, revision| {
+            let _ = self
+                .net
+                .tx
+                .send(Message::ShaderPipelineRefused(id, revision));
+        });
         merged
     }
 
@@ -4563,7 +4596,8 @@ fn class_environment(env: &Environment) -> nsh_core::tailwind::ClassEnvironment 
         platform: match env.os {
             Os::Web => nsh_core::tailwind::Platform::Web,
             Os::Android => nsh_core::tailwind::Platform::Android,
-            _ => nsh_core::tailwind::Platform::Ios,
+            Os::Ios => nsh_core::tailwind::Platform::Ios,
+            Os::MacOs | Os::Windows | Os::Linux => nsh_core::tailwind::Platform::Other,
         },
         reduce_motion: env.reduce_motion,
         pointer: if env.desktop() {
@@ -4878,6 +4912,9 @@ fn handle<M: TextEngine>(script: Option<&Script>, state: &mut State<M>, message:
             let env = state.window_state.report(*env, nsh_core::time::now());
             apply_environment(script, state, env);
         }
+        // Only the startup drain bypasses the driver's refusal handling:
+        // before the first mount there is no fill that could be refused.
+        Message::ShaderPipelineRefused(..) => {}
         Message::ShadersUnavailable => {
             state.shaders_unavailable = true;
             if state.environment.shaders {
@@ -5181,6 +5218,27 @@ fn media_files(config: &EngineConfig, access: &Access) -> nsh_core::access::Medi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_class_variants_match_only_their_own_os() {
+        use super::{Environment, Os};
+        use nsh_core::tailwind::Platform;
+        // iOS covers Mac Catalyst (it runs as `Os::Ios`).
+        for (os, expected) in [
+            (Os::Ios, Platform::Ios),
+            (Os::Android, Platform::Android),
+            (Os::Web, Platform::Web),
+            (Os::MacOs, Platform::Other),
+            (Os::Windows, Platform::Other),
+            (Os::Linux, Platform::Other),
+        ] {
+            let env = Environment {
+                os,
+                ..Environment::default()
+            };
+            assert_eq!(super::class_environment(&env).platform, expected, "{os:?}");
+        }
+    }
+
     #[cfg(feature = "js-core")]
     #[test]
     fn an_apps_directory_is_its_own_or_the_one_named_by_its_id() {

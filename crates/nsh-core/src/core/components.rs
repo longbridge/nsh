@@ -2694,33 +2694,43 @@ impl<M: TextEngine> Core<M> {
                 self.apply_actions();
                 self.settle(call, result);
             }
-            RustCall::Task(start) => match caught(start) {
-                Ok(future) => {
-                    let executor = Rc::downgrade(&self.components.executor);
-                    let pending =
-                        crate::element::quit::Pending::new(&self.components.executor.calls);
-                    // A task of the root: it never goes away.
-                    crate::element::task::spawn_raw(
-                        &self.components.executor,
-                        ROOT_ID,
-                        Box::pin(async move {
-                            let result = crate::element::module::catching(future).await;
-                            drop(pending);
-                            match executor.upgrade() {
-                                Some(executor) if call != 0 => {
-                                    executor.act(Action::Return(call, result));
-                                }
-                                _ => {
-                                    if let Err(e) = &result {
-                                        log::warn!(target: "js", "an async call into Rust failed: {e}");
+            RustCall::Task(start) => {
+                // A listener's mark another path left behind is not this
+                // start's.
+                crate::element::take_listens();
+                match caught(start) {
+                    Ok(future) => {
+                        let executor = Rc::downgrade(&self.components.executor);
+                        // A listener's task (`CallCx::listen`) waits for events
+                        // for the VM's life: it never counts as work in
+                        // progress, or the app would never be idle. Other tasks
+                        // count until they end.
+                        let pending = (!crate::element::take_listens()).then(|| {
+                            crate::element::quit::Pending::new(&self.components.executor.calls)
+                        });
+                        // A task of the root: it never goes away.
+                        crate::element::task::spawn_raw(
+                            &self.components.executor,
+                            ROOT_ID,
+                            Box::pin(async move {
+                                let result = crate::element::module::catching(future).await;
+                                drop(pending);
+                                match executor.upgrade() {
+                                    Some(executor) if call != 0 => {
+                                        executor.act(Action::Return(call, result));
+                                    }
+                                    _ => {
+                                        if let Err(e) = &result {
+                                            log::warn!(target: "js", "an async call into Rust failed: {e}");
+                                        }
                                     }
                                 }
-                            }
-                        }),
-                    );
+                            }),
+                        );
+                    }
+                    Err(message) => self.settle(call, Err(message.into())),
                 }
-                Err(message) => self.settle(call, Err(message.into())),
-            },
+            }
             RustCall::Method(host, method) if self.view_pending(host) => {
                 // Called from its ref, which the app gets as the component
                 // is made, before its view is (`render_components`).
@@ -5781,18 +5791,24 @@ impl<M: TextEngine> Core<M> {
             let made = std::cell::Cell::new(false);
             let memo = crate::element::computed(move || {
                 let (count, keys) = rows();
-                let diff = match (&*last.borrow(), &keys) {
-                    (Some(old), Some(new)) => ListDiff::new(old, new),
+                let from = last.borrow().clone();
+                let diff = match (&from, &keys) {
+                    (Some(old), Some(new)) => ListDiff::new(old, new).map(Rc::new),
                     _ => None,
                 };
                 last.replace(keys.clone());
                 if made.replace(true) {
-                    move_rows(&cells, diff.as_ref(), count);
+                    move_rows(&cells, diff.as_deref(), count);
                     count_signal.set(count as usize);
                     patches.borrow_mut().push(super::views::Patch::Rows {
                         list: id,
                         binding: crate::element::Owner::current(),
                         count,
+                        // The list's rows are the keys this memo read
+                        // last, unless another binding changed them.
+                        diff: from
+                            .filter(|_| keys.is_some())
+                            .map(|from| super::views::RowsDiff { from, diff }),
                         keys,
                     });
                 } else {
@@ -5810,7 +5826,7 @@ impl<M: TextEngine> Core<M> {
             }
             (count, keys)
         };
-        self.send_list_rows(id, before.as_ref(), count, keys.as_ref());
+        self.send_list_rows(id, before.as_ref(), count, keys.as_ref(), None);
         if before.is_none()
             && let Some(command) = list.initial_scroll
         {
@@ -5834,14 +5850,20 @@ impl<M: TextEngine> Core<M> {
         before: Option<&Rows>,
         count: u32,
         keys: Option<&Rc<[u64]>>,
+        made: Option<super::views::RowsDiff>,
     ) {
-        if let (Some((_, Some(old))), Some(new)) = (before, keys)
-            && let Some(diff) = ListDiff::new(old, new)
-        {
-            let _ = self.apply_op(Op::SetProp {
-                id,
-                prop: Prop::ListDiff(Rc::new(diff)),
-            });
+        if let (Some((_, Some(old))), Some(new)) = (before, keys) {
+            // A diff the binding made from these same keys is the one to send.
+            let diff = match made {
+                Some(made) if Rc::ptr_eq(&made.from, old) => made.diff,
+                _ => ListDiff::new(old, new).map(Rc::new),
+            };
+            if let Some(diff) = diff {
+                let _ = self.apply_op(Op::SetProp {
+                    id,
+                    prop: Prop::ListDiff(diff),
+                });
+            }
         }
         if before.map(|(count, _)| *count) != Some(count) {
             let _ = self.apply_op(Op::SetProp {
@@ -5855,12 +5877,18 @@ impl<M: TextEngine> Core<M> {
     /// sent to the list. Its cells' bindings already follow their rows
     /// ([`move_rows`]); the core takes their indices, and the cells whose row
     /// went show nothing until the list shows another row in them.
-    pub(super) fn set_list_rows(&mut self, id: NodeId, count: u32, keys: Option<Rc<[u64]>>) {
+    pub(super) fn set_list_rows(
+        &mut self,
+        id: NodeId,
+        count: u32,
+        keys: Option<Rc<[u64]>>,
+        diff: Option<super::views::RowsDiff>,
+    ) {
         let Some(state) = self.components.virtual_lists.get(&id) else {
             return;
         };
         let before = (state.count, state.keys.clone());
-        self.send_list_rows(id, Some(&before), count, keys.as_ref());
+        self.send_list_rows(id, Some(&before), count, keys.as_ref(), diff);
         let state = self.components.virtual_lists.get_mut(&id).expect("list");
         state.count = count;
         state.keys = keys;
@@ -8905,12 +8933,19 @@ fn move_rows(cells: &CellRows, diff: Option<&ListDiff>, count: u32) {
         .collect();
     let mut gone = Vec::new();
     // The new index of each cell's row, `None` for a row that went.
+    let olds: Vec<u32> = parts
+        .iter()
+        .map(|&(_, index, _)| index.get_untracked() as u32)
+        .collect();
+    // One pass over the diff's runs for all the cells, not one per cell.
+    let news = diff.map(|d| d.new_indices_of(&olds));
     let moves: Vec<_> = parts
         .iter()
-        .map(|&(id, index, owner)| {
+        .enumerate()
+        .map(|(n, &(id, index, owner))| {
             let i = index.get_untracked();
-            let to = match diff {
-                Some(d) => d.new_index(i as u32).map(|(to, _)| to as usize),
+            let to = match &news {
+                Some(news) => news[n].map(|to| to as usize),
                 None => Some(i),
             };
             (id, index, owner, i, to)

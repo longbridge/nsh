@@ -2324,6 +2324,13 @@ impl Agent {
                 _ => id,
             };
             let at = self.scroll_into_view(view, selector)?;
+            // A match the core draws without a native view of its own (a
+            // cell's text in a row) is pressed at its middle as laid out,
+            // not at the middle of the view that takes the press.
+            let at = match inner {
+                Some(_) if view == id => self.drawn_match_center(id, selector).unwrap_or(at),
+                _ => at,
+            };
             if matches!(target, PickTarget::Input) {
                 // Scrolling can bring the field underneath another view.
                 self.scene.pick(selector, target)?;
@@ -2345,6 +2352,20 @@ impl Agent {
                 )
             })?;
         Ok((text, at.center()))
+    }
+
+    /// The middle of what `selector` matches as laid out, when it lies in
+    /// view `id` on screen (the view a press of it goes to).
+    fn drawn_match_center(&self, id: NodeId, selector: &str) -> Option<Point<Points>> {
+        let layout = self.scene.layout(selector).ok().flatten()?;
+        if layout.hidden || layout.width <= 0.0 || layout.height <= 0.0 {
+            return None;
+        }
+        let at = point(
+            px(layout.x + layout.width / 2.0),
+            px(layout.y + layout.height / 2.0),
+        );
+        self.native.bounds(id)?.contains(&at).then_some(at)
     }
 
     /// The middle of view `id` on screen, scrolled into view first when it
@@ -3184,6 +3205,8 @@ mod tests {
         bar: f32,
         /// Where each press landed, down the window.
         pressed: Arc<Mutex<Vec<f32>>>,
+        /// Where each press landed, across the window.
+        pressed_x: Arc<Mutex<Vec<f32>>>,
     }
 
     impl Page {
@@ -3228,6 +3251,7 @@ mod tests {
         }
         fn press(&self, at: Point<Points>) {
             self.pressed.lock().unwrap().push(at.y.0);
+            self.pressed_x.lock().unwrap().push(at.x.0);
         }
         fn long_press(&self, _: Point<Points>, _: Duration) {}
         fn scroll(&self, at: Point<Points>, delta: Point<Points>) {
@@ -3454,6 +3478,53 @@ mod tests {
             !landed.is_empty() && landed.iter().all(|y| (103.0..=526.0).contains(y)),
             "{landed:?}"
         );
+    }
+
+    #[test]
+    fn a_press_of_a_text_drawn_without_a_native_view_lands_on_the_text() {
+        use nsh_core::{MountItem, ViewKind};
+        // A row that takes presses, with a cell's text the core draws in
+        // it (no native view, as a data table's): a press of the text goes
+        // to its middle, not to the row's.
+        let model = page_model();
+        model.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 5,
+                    kind: ViewKind::Text,
+                },
+                MountItem::Insert {
+                    parent: 4,
+                    child: 5,
+                    before: None,
+                },
+                MountItem::Frame {
+                    id: 5,
+                    frame: Bounds::new(point(px(200.0), px(0.0)), size(px(60.0), px(40.0))),
+                },
+                MountItem::Text {
+                    id: 5,
+                    text: Arc::new(nsh_core::AttributedText {
+                        text: "Oslo".into(),
+                        ..Default::default()
+                    }),
+                    layout: nsh_core::TextLayout(Arc::new(())),
+                    content: Bounds::default(),
+                },
+            ],
+        });
+        let page = Page {
+            target: 0.0,
+            ..Page::default()
+        };
+        let (pressed, pressed_x) = (page.pressed.clone(), page.pressed_x.clone());
+        let agent = Agent::new(model, Box::new(page));
+        let outcome = agent.take(TestStep::Press {
+            selector: "text:Oslo".into(),
+        });
+        assert!(matches!(outcome, StepOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(*pressed_x.lock().unwrap(), vec![230.0]);
+        assert_eq!(*pressed.lock().unwrap(), vec![20.0]);
     }
 
     #[test]

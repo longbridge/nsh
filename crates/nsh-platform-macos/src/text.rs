@@ -16,7 +16,7 @@ use nsh_core::{
 use nsh_platform_apple::core_text::{
     background_key, decoration_key, ellipsis_key, flush_factor, italic, italic_face, reaches_past,
     run_visual_span, slant_fallbacks, strikethrough_key, stroke_decoration, truncated_line_growth,
-    underline_key,
+    underline_key, with_weights,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -101,7 +101,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
         .font_family
         .and_then(|family| listed_fonts(&family.name(), size, style.font_weight))
         .unwrap_or_else(|| (system_font(size, style.font_weight), Vec::new()));
-    let (font, fallbacks) = if style.italic {
+    let (font, mut fallbacks) = if style.italic {
         // The listed families' italic faces. A family without one leans
         // ([`italic`]); as a fallback it stays upright here, where CoreText
         // would ignore the lean, and `slant_fallbacks` leans its runs.
@@ -113,6 +113,7 @@ pub(crate) fn make_font(style: &ResolvedTextStyle) -> CFRetained<CTFont> {
     } else {
         (font, fallbacks)
     };
+    let font = with_weights(font, &mut fallbacks, style.font_weight);
     with_cascade(with_features(font, style.font_variant), &fallbacks)
 }
 

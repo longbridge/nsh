@@ -4110,6 +4110,7 @@ impl Mounter {
         }
         if let Native::Input(input) = &mut slot.native {
             input.set_paste_listens(events.contains(EventKind::Paste));
+            input.set_floating_listens(events.contains(EventKind::FloatingCursor));
         }
         let v = slot.values;
         let handoff = slot.pan_scroll_handoff;
@@ -6377,7 +6378,7 @@ impl Mounter {
 
     /// The shaders' display link fired.
     pub(crate) fn shader_frame(&mut self) {
-        self.shaders.frame();
+        self.shaders.frame(&self.control);
     }
 
     /// The GPU views' display link fired.

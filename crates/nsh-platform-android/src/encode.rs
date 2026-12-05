@@ -1000,10 +1000,11 @@ const DIALOG_TOKENS: [&str; 5] = [
 ];
 
 /// An audio command after its opcode (47), as `Audio.command` reads it:
-/// 0 load (id, bytes, hint, max duration in ms), 1 load from a URL (id),
-/// 2 play (id, volume, rate), 3 stop (id), 4 unload (id), 5 open (id, src,
-/// volume, rate, loop), 6 preload (id), 7 resume (id), 8 pause (id), 9 seek
-/// (id, ms), 10 set (id, volume, rate, loop), 11 close (id).
+/// 0 load (id, bytes, hint, max duration in ms), 1 load from a MediaStore
+/// item (id, URL, max bytes, max duration in ms), 2 play (id, volume,
+/// rate), 3 stop (id), 4 unload (id), 5 open (id, src, volume, rate, loop),
+/// 6 preload (id), 7 resume (id), 8 pause (id), 9 seek (id, ms), 10 set
+/// (id, volume, rate, loop), 11 close (id).
 fn audio_command(e: &mut Encoded, command: AudioCommand) {
     let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
     match command {
@@ -1021,9 +1022,17 @@ fn audio_command(e: &mut Encoded, command: AudioCommand) {
             e.string(hint);
             e.int(ms(max_duration));
         }
-        AudioCommand::LoadUrl { id, .. } => {
+        AudioCommand::LoadUrl {
+            id,
+            url,
+            max_bytes,
+            max_duration,
+        } => {
             e.int(1);
             e.int(id as i32);
+            e.string(url);
+            e.int(max_bytes.min(i32::MAX as usize) as i32);
+            e.int(ms(max_duration));
         }
         AudioCommand::Play { id, volume, rate } => {
             e.int(2);
@@ -1342,11 +1351,13 @@ fn effects(e: &mut Encoded, s: &ViewStyle) {
         Cursor::NotAllowed => 11,
         Cursor::ZoomIn => 12,
         Cursor::ZoomOut => 13,
-        Cursor::ColResize => 14,
-        Cursor::RowResize => 15,
+        // Android's pointer icons have no single-arrow or barred resize
+        // shapes: each resize cursor shows its axis's double arrow.
+        Cursor::ColResize | Cursor::EwResize | Cursor::EResize | Cursor::WResize => 14,
+        Cursor::RowResize | Cursor::NsResize | Cursor::NResize | Cursor::SResize => 15,
         Cursor::None => 16,
-        Cursor::NwseResize => 17,
-        Cursor::NeswResize => 18,
+        Cursor::NwseResize | Cursor::NwResize | Cursor::SeResize => 17,
+        Cursor::NeswResize | Cursor::NeResize | Cursor::SwResize => 18,
     });
     // The duration a spring takes to settle; then the curve: 0 a cubic
     // Bézier's control points, 1 a spring's stiffness, damping and mass.
@@ -1852,8 +1863,8 @@ fn input(e: &mut Encoded, c: &InputConfig) {
     e.bool(c.caret_hidden);
     // `pasteBehavior`: whether a paste inserts its text.
     e.bool(c.paste_behavior == nsh_core::PasteBehavior::Insert);
-    // `pasteMaxSize` in bytes (-1: none); a Java array holds at most
-    // `i32::MAX` bytes, so a larger limit reads what the heap holds.
+    // `pasteMaxSize` in bytes (-1: none), an `int`: a larger limit, as
+    // none, reads at most `i32::MAX` bytes.
     e.int(
         c.paste_max_size
             .map_or(-1, |max| max.min(i32::MAX as u64) as i32),

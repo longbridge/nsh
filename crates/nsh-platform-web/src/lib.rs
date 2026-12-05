@@ -490,13 +490,23 @@ impl log::Log for Logger {
 
 static LOGGER: Logger = Logger;
 
-/// Memory for JS to write strings and bytes into.
+/// Memory for JS to write strings and bytes into: freed by
+/// [`nsh_dealloc`], or taken over as a `Vec<u8>` ([`owned`]).
 #[unsafe(no_mangle)]
 pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len.max(1));
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
+    let layout = alloc_layout(len);
+    // SAFETY: the layout is at least one byte.
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
     ptr
+}
+
+/// The layout of [`nsh_alloc`]'s `len` bytes: a `Vec<u8>` of capacity
+/// `len.max(1)`, which [`owned`] rebuilds.
+fn alloc_layout(len: usize) -> std::alloc::Layout {
+    std::alloc::Layout::array::<u8>(len.max(1)).expect("an allocation within the address space")
 }
 
 /// Frees what [`nsh_alloc`] returned.
@@ -507,7 +517,47 @@ pub extern "C" fn nsh_alloc(len: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_dealloc(ptr: *mut u8, len: usize) {
     // SAFETY: the caller passes what `nsh_alloc` returned for `len`.
-    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+    unsafe { std::alloc::dealloc(ptr, alloc_layout(len)) };
+}
+
+/// The `len` bytes JS wrote into one [`nsh_alloc`]`(len)`, taken over
+/// without a copy: a file's bytes are as large as the files a pick or a
+/// drop reads, so they stay where JS put them.
+///
+/// # Safety
+///
+/// `ptr` comes from one [`nsh_alloc`]`(len)` call, all `len` bytes written,
+/// and is neither freed nor taken over again.
+unsafe fn owned(ptr: *mut u8, len: usize) -> Vec<u8> {
+    // SAFETY: `nsh_alloc` allocated `ptr` with the global allocator as an
+    // array of `len.max(1)` bytes (`alloc_layout`), the layout of a
+    // `Vec<u8>` of that capacity; the caller wrote `len` of them and hands
+    // the allocation over.
+    unsafe { Vec::from_raw_parts(ptr, len, len.max(1)) }
+}
+
+/// The files `nsh.js` hands over in memory of their own (`withFiles`):
+/// `table..table + count * 8` holds each one's pointer and length as
+/// little-endian `u32`s, in order. Each is taken over ([`owned`]); the
+/// table stays the caller's.
+///
+/// # Safety
+///
+/// `table` is memory from [`nsh_alloc`] holding `count` pairs, each one
+/// an allocation [`owned`] may take over.
+unsafe fn owned_files(table: *const u8, count: usize) -> Vec<Vec<u8>> {
+    // SAFETY: guaranteed by the caller.
+    let table = unsafe { bytes(table, count * 8) };
+    let (pairs, _) = table.as_chunks::<8>();
+    pairs
+        .iter()
+        .map(|&[p0, p1, p2, p3, l0, l1, l2, l3]| {
+            let ptr = u32::from_le_bytes([p0, p1, p2, p3]) as usize as *mut u8;
+            let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+            // SAFETY: guaranteed by the caller.
+            unsafe { owned(ptr, len) }
+        })
+        .collect()
 }
 
 /// # Safety
@@ -1344,30 +1394,28 @@ pub unsafe extern "C" fn nsh_event(
 }
 
 /// `onPaste` of input `id`: what the user pasted, as JSON `{ text, files:
-/// [{ name, type, size, read }], uris }` and the bytes of the files read
-/// one after the other (they never cross as JS strings); a file with
-/// `read: false` is larger than the input's `pasteMaxSize`.
+/// [{ name, type, size, read }], uris }`, and the bytes of the files read,
+/// in order, each in memory of its own taken over ([`owned_files`]: they
+/// never cross as JS strings, nor joined); a file with `read: false` is
+/// larger than the input's `pasteMaxSize`.
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` and `data..data + data_len` are memory from
-/// [`nsh_alloc`].
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_paste(
     id: u32,
     ptr: *const u8,
     len: usize,
-    data: *const u8,
-    data_len: usize,
+    files: *const u8,
+    count: usize,
 ) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let mut read = unsafe { owned_files(files, count) }.into_iter();
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
-    // SAFETY: guaranteed by the caller.
-    let bytes: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, data_len) }
-    };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
     let text = |v: &serde_json::Value, k: &str| {
         v.get(k)
@@ -1377,7 +1425,6 @@ pub unsafe extern "C" fn nsh_paste(
     };
     let mut paste = nsh_core::PasteEvent::new(text(&value, "text"));
     paste.html = text(&value, "html");
-    let mut at = 0usize;
     for file in value
         .get("files")
         .and_then(|f| f.as_array())
@@ -1394,15 +1441,13 @@ pub unsafe extern "C" fn nsh_paste(
             ));
             continue;
         }
-        let size = size as usize;
-        let Some(part) = bytes.get(at..at + size) else {
+        let Some(data) = read.next() else {
             break;
         };
-        at += size;
         paste.files.push(nsh_core::PastedFile::new(
             text(file, "name"),
             text(file, "type"),
-            part.to_vec(),
+            data,
         ));
     }
     paste.uris = value
@@ -1420,32 +1465,30 @@ pub unsafe extern "C" fn nsh_paste(
 
 /// A file drag over view `id` (`kind` 0: `onFileDragEnter`, 1:
 /// `onFileDrop`): JSON `{ mimeTypes, x, y, files: [{ name, type, size,
-/// read, lastModified }] }` and the read files' bytes one after the other.
+/// read, lastModified }] }`, and the read files' bytes, in order, each in
+/// memory of its own taken over ([`owned_files`]).
 /// The Web hands over contents, never paths: `uris` stays empty.
 ///
 /// # Safety
 ///
-/// `ptr..ptr + len` and `data..data + data_len` are memory from
-/// [`nsh_alloc`].
+/// `ptr..ptr + len` is memory from [`nsh_alloc`]; `files` and `count` are
+/// as [`owned_files`] takes them.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nsh_file_drop(
     id: u32,
     kind: u32,
     ptr: *const u8,
     len: usize,
-    data: *const u8,
-    data_len: usize,
+    files: *const u8,
+    count: usize,
 ) -> f64 {
+    // Taken over first: whatever the JSON says, every file is freed.
+    // SAFETY: guaranteed by the caller.
+    let read = unsafe { owned_files(files, count) };
     // SAFETY: guaranteed by the caller.
     let json = unsafe { string(ptr, len) };
-    // SAFETY: guaranteed by the caller.
-    let bytes: &[u8] = if data_len == 0 {
-        &[]
-    } else {
-        unsafe { std::slice::from_raw_parts(data, data_len) }
-    };
     let value: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let (files, mime_types, page_position) = file_contents(&value, bytes);
+    let (files, mime_types, page_position) = file_contents(&value, read);
     let (kind, page_position) = match kind {
         0 => (EventKind::FileDragEnter, None),
         _ => (EventKind::FileDrop, Some(page_position)),
@@ -1457,10 +1500,11 @@ pub unsafe extern "C" fn nsh_file_drop(
     })
 }
 
-/// The files, types and drop point of [`nsh_file_drop`]'s JSON over `bytes`.
+/// The files, types and drop point of [`nsh_file_drop`]'s JSON, the files
+/// read holding `read` in order.
 fn file_contents(
     value: &serde_json::Value,
-    bytes: &[u8],
+    read: Vec<Vec<u8>>,
 ) -> (
     Vec<nsh_core::picker::PickedFile>,
     Vec<String>,
@@ -1474,7 +1518,7 @@ fn file_contents(
     };
     let num = |v: &serde_json::Value, k: &str| v.get(k).and_then(|n| n.as_f64()).unwrap_or(0.0);
     let mut files = Vec::new();
-    let mut at = 0usize;
+    let mut read = read.into_iter();
     for file in value
         .get("files")
         .and_then(|f| f.as_array())
@@ -1482,16 +1526,15 @@ fn file_contents(
         .flatten()
     {
         let size = num(file, "size").max(0.0) as u64;
-        let read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
-        let mut picked = if read {
-            let Some(part) = bytes.get(at..at + size as usize) else {
+        let is_read = file.get("read").and_then(|r| r.as_bool()).unwrap_or(false);
+        let mut picked = if is_read {
+            let Some(data) = read.next() else {
                 break;
             };
-            at += size as usize;
             nsh_core::picker::PickedFile::new(
                 text(file, "name"),
                 text(file, "type"),
-                nsh_core::ImageData::new(part.to_vec()),
+                nsh_core::ImageData::new(data),
             )
         } else {
             nsh_core::picker::PickedFile::too_large(text(file, "name"), text(file, "type"), size)
@@ -1522,13 +1565,15 @@ thread_local! {
     static PICKED: RefCell<Vec<nsh_core::picker::PickedFile>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`):
-/// its name, its type, its bytes, its size in pixels (0: unknown) and when
-/// it was last changed (ms since the Unix epoch). [`nsh_picked`] sends them.
+/// A file picked for the pick `nsh.js` is answering (`Picker.pickImages`,
+/// `Picker.pickFiles`): its name, its type, its bytes (taken over,
+/// [`owned`]), its size in pixels (0: unknown) and when it was last changed
+/// (ms since the Unix epoch). [`nsh_picked`] sends them.
 ///
 /// # Safety
 ///
-/// The three ranges are memory from [`nsh_alloc`].
+/// The name and type are memory from [`nsh_alloc`]; `ptr` and `len` are
+/// as [`owned`] takes them.
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn nsh_picked_file(
@@ -1536,7 +1581,7 @@ pub unsafe extern "C" fn nsh_picked_file(
     name_len: usize,
     mime: *const u8,
     mime_len: usize,
-    ptr: *const u8,
+    ptr: *mut u8,
     len: usize,
     width: u32,
     height: u32,
@@ -1547,7 +1592,7 @@ pub unsafe extern "C" fn nsh_picked_file(
         (
             string(name, name_len),
             string(mime, mime_len),
-            bytes(ptr, len).to_vec(),
+            owned(ptr, len),
         )
     };
     let mut file = nsh_core::picker::PickedFile::new(name, mime, nsh_core::ImageData::new(data));
@@ -1969,8 +2014,9 @@ pub unsafe extern "C" fn nsh_key_typed_command(id: u32, text: *const u8, text_le
 /// `captureKeys`, the raw logical key `KeyboardEvent.key` names (`"A"`,
 /// `"é"`, `"ArrowLeft"`), and the DOM's own `KeyboardEvent.code` (`"KeyA"`,
 /// `"ArrowLeft"`, `"NumpadEnter"`; empty when the page names none), with
-/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta and `repeat` for an
-/// auto-repeat.
+/// `modifiers` bits 1 Ctrl, 2 Alt, 4 Shift, 8 Meta, `repeat` for an
+/// auto-repeat and `time`, the event's `timeStamp` (milliseconds since the
+/// page's time origin, the clock of the touches' time).
 ///
 /// The core builds the event, decides from the mounted `captureKeys` rules
 /// of `id` and its enabled ancestors whether the policy took this
@@ -1999,6 +2045,7 @@ pub unsafe extern "C" fn nsh_key_event(
     code_len: usize,
     modifiers: u32,
     repeat: u32,
+    time: f64,
 ) -> f64 {
     // SAFETY: guaranteed by the caller.
     let key = unsafe { string(key, key_len) };
@@ -2017,6 +2064,7 @@ pub unsafe extern "C" fn nsh_key_event(
     event.code = nsh_core::element::SharedString::from(code);
     event.modifiers = modifiers;
     event.repeat = repeat != 0;
+    event.timestamp = time;
     let kind = if down != 0 {
         EventKind::KeyDown
     } else {

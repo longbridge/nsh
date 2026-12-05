@@ -42,6 +42,10 @@ pub struct BundleOptions {
     /// imports are named from its app. The theme, capabilities and
     /// resolution stay the entry's. `None`: the entry's.
     pub asset_root_from: Option<PathBuf>,
+    /// Validate JS and regular-expression syntax on the emitted entry and
+    /// chunks during the `NativeUse` pass (used when QuickJS bytecode
+    /// compilation is skipped, e.g. `nsh package --target web`).
+    pub validate_output: bool,
 }
 
 /// The app's identity a build gives it in place of `nsh.json`'s (what a
@@ -886,12 +890,23 @@ async fn bundle_impl(
     }
     let is_native = |specifier: &str| natives.contains(specifier);
     let mut entry_native_use = crate::NativeUse::default();
-    entry_native_use.add(&code, is_native);
+    if options.validate_output {
+        entry_native_use
+            .add_checked("bundle.js", &code, is_native)
+            .map_err(BundleError::other)?;
+    } else {
+        entry_native_use.add(&code, is_native);
+    }
     let mut native_use = entry_native_use.clone();
     let mut chunk_native_use = std::collections::BTreeMap::new();
     for chunk in &chunks {
         let mut uses = crate::NativeUse::default();
-        uses.add(&chunk.code, is_native);
+        if options.validate_output {
+            uses.add_checked(&chunk.id, &chunk.code, is_native)
+                .map_err(BundleError::other)?;
+        } else {
+            uses.add(&chunk.code, is_native);
+        }
         native_use.merge(&uses);
         chunk_native_use.insert(chunk.id.clone(), uses);
     }

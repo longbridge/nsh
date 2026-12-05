@@ -168,3 +168,47 @@ fn clamped_truncation_keeps_whole_clusters_and_counts_ellipsis_letter_spacing() 
         );
     }
 }
+
+/// A text a line limit cut is named by all of it (`op_t`'s label), as
+/// iOS and macOS name theirs, not by the lines left and their `…`;
+/// one nothing cut by its runs.
+#[test]
+fn a_cut_text_is_spoken_whole() {
+    let engine = WebTextEngine::default();
+    let spoken = |t: &AttributedText, width: f32| {
+        let p = engine.prepare(t);
+        let size = engine.measure(&p, Some(Points(width)));
+        let layout = engine.layout(&p, size);
+        layout.downcast::<WebLayout>().unwrap().spoken_label(t)
+    };
+    let long = "The quick brown fox jumps over the lazy dog";
+    assert_eq!(spoken(&clamped(long, 1), 150.0).as_deref(), Some(long));
+    assert_eq!(spoken(&clamped(long, 2), 60.0).as_deref(), Some(long));
+    // Clipped with no ellipsis, the lines past the limit are cut too.
+    let mut clip = clamped(long, 1);
+    clip.ellipsize = EllipsizeMode::Clip;
+    assert_eq!(spoken(&clip, 150.0).as_deref(), Some(long));
+    // Nothing cut: no line limit, or one the text fits in.
+    assert_eq!(spoken(&clamped(long, 0), 150.0), None);
+    assert_eq!(spoken(&clamped("The quick", 1), 150.0), None);
+    // Hidden runs and attachments are not spoken.
+    let mut t = clamped("", 1);
+    t.push("The quick ", ResolvedTextStyle::default());
+    t.push_attachment(
+        nsh_core::Size::new(Points(10.0), Points(10.0)),
+        ResolvedTextStyle::default(),
+    );
+    let hidden = ResolvedTextStyle {
+        hidden: true,
+        ..ResolvedTextStyle::default()
+    };
+    t.push("secret ", hidden);
+    t.push(
+        "brown fox jumps over the lazy dog",
+        ResolvedTextStyle::default(),
+    );
+    assert_eq!(
+        spoken(&t, 150.0).as_deref(),
+        Some("The quick brown fox jumps over the lazy dog")
+    );
+}

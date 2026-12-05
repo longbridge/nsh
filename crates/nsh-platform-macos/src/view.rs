@@ -136,7 +136,11 @@ pub(crate) struct Native {
     pub(crate) rect: Bounds<Points>,
     /// The child it is hosted directly above in the node's container (a
     /// lifted input's pad), or `None` for a subview of the node's view.
-    pub(crate) above: Option<Retained<NSView>>,
+    /// Weak: that child is the root of the subtree holding the input, so a
+    /// strong reference here would keep the whole subtree, the input and
+    /// its state included, alive after the child is deleted, and the
+    /// input's drop, which forgets this entry, would never run (#4473).
+    pub(crate) above: Option<objc2::rc::Weak<NSView>>,
 }
 
 /// Everything the mounter set on one view.
@@ -4055,12 +4059,12 @@ impl NshView {
             match s.natives.iter_mut().find(|n| &*n.view == view) {
                 Some(n) => {
                     n.rect = rect;
-                    n.above = Some(Retained::from(anchor));
+                    n.above = Some(objc2::rc::Weak::new(anchor));
                 }
                 None => s.natives.push(Native {
                     view: Retained::from(view),
                     rect,
-                    above: Some(Retained::from(anchor)),
+                    above: Some(objc2::rc::Weak::new(anchor)),
                 }),
             }
         }
@@ -4089,23 +4093,24 @@ impl NshView {
 
     /// Puts each raised native back directly above its anchor: moving a
     /// child in the container (a reparent, an insert) can leave a pad below
-    /// it. A pad whose anchor left the container is taken out; placing its
-    /// input again hosts it anew.
+    /// it. A pad whose anchor left the container (or was freed) is taken
+    /// out; placing its input again hosts it anew.
     pub(crate) fn raise_natives(&self) {
-        let raised: Vec<(Retained<NSView>, Retained<NSView>, Bounds<Points>)> = self
+        type Raised = (Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>);
+        let raised: Vec<Raised> = self
             .state()
             .natives
             .iter()
-            .filter_map(|n| {
-                n.above
-                    .as_ref()
-                    .map(|a| (n.view.clone(), a.clone(), n.rect))
-            })
+            .filter_map(|n| n.above.as_ref().map(|a| (n.view.clone(), a.load(), n.rect)))
             .collect();
         if raised.is_empty() {
             return;
         }
         for (view, anchor, rect) in raised {
+            let Some(anchor) = anchor else {
+                view.removeFromSuperview();
+                continue;
+            };
             let container = self.raised_container(&anchor);
             if superview(&anchor).as_deref() != Some(&*container) {
                 view.removeFromSuperview();

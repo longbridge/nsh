@@ -552,7 +552,7 @@ impl Shaders {
 
     /// A tick of the display link: renders what is due, shows the frames
     /// that came back, and pauses the link once nothing is left to do.
-    pub(crate) fn frame(&mut self) {
+    pub(crate) fn frame(&mut self, control: &nsh_engine::EngineControl) {
         let Some(Some(renderer)) = self.renderer.get() else {
             self.set_running(false);
             return;
@@ -560,7 +560,7 @@ impl Shaders {
         let now = Instant::now();
         let mut wants = false;
         let mut masks = Vec::new();
-        for state in self.views.values_mut() {
+        for (&id, state) in &mut self.views {
             if !state.due() {
                 continue;
             }
@@ -572,7 +572,12 @@ impl Shaders {
                 continue;
             }
             state.take_pictures(renderer, now);
-            if state.view.render(renderer, now) {
+            if state
+                .view
+                .render_with_refusal(renderer, now, &mut |revision| {
+                    control.shader_pipeline_refused(id, revision);
+                })
+            {
                 state.show();
             }
             // A transition that ended: its children show as they are

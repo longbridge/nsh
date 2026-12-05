@@ -201,6 +201,33 @@ pub(super) enum PendingScroll {
     To { offset: f32, animated: bool },
 }
 
+/// Records an issued scroll, dropping earlier entries it makes redundant:
+/// an instant `To` supersedes all earlier pending scrolls in both `replay` and
+/// `replay_shown`, and consecutive animated `To` entries collapse to the
+/// latest target/sequence so platforms omitting no-op scroll events cannot
+/// grow `pending` unboundedly.
+pub(super) fn push_pending(
+    pending: &mut Vec<(u32, PendingScroll)>,
+    issued: u32,
+    scroll: PendingScroll,
+) {
+    match scroll {
+        PendingScroll::To {
+            animated: false, ..
+        } => pending.clear(),
+        PendingScroll::To { animated: true, .. } => {
+            if matches!(
+                pending.last(),
+                Some((_, PendingScroll::To { animated: true, .. }))
+            ) {
+                pending.pop();
+            }
+        }
+        PendingScroll::By(_) => {}
+    }
+    pending.push((issued, scroll));
+}
+
 /// Where the platform's reported `offset` ends up once the `pending`
 /// scrolls (issued, not applied yet) are applied.
 pub(super) fn replay(offset: f32, pending: &[(u32, PendingScroll)]) -> f32 {
@@ -611,6 +638,7 @@ impl ListState {
         start: f32,
         offset: f32,
         viewport: f32,
+        min: f32,
         max: f32,
         settled: bool,
     ) -> bool {
@@ -623,7 +651,7 @@ impl ListState {
             pin.at -= shift;
         }
         self.outer_start = start;
-        self.limits = (-start, (max - start).max(-start));
+        self.limits = (min - start, (max - start).max(min - start));
         let resized = viewport != self.viewport;
         self.viewport = viewport;
         let before = self.offset;
@@ -639,7 +667,7 @@ impl ListState {
 
     /// The offsets the list can be scrolled to: its own content's, or in
     /// parent mode its view's, in the list's coordinates.
-    fn offset_limits(&self) -> (f32, f32) {
+    pub(super) fn offset_limits(&self) -> (f32, f32) {
         if self.parent {
             self.limits
         } else {
@@ -717,6 +745,8 @@ impl ListState {
         }
         self.items_changed = true;
         self.pin = None;
+        // Where each row went, once: the anchor and the cells read it.
+        let indices = diff.new_indices();
         let anchor = self.visible_anchor().and_then(|(cut, _)| {
             let (first, _) = self.reading_anchor()?;
             let top = self.natural_offset();
@@ -724,26 +754,22 @@ impl ListState {
             (first..self.count)
                 .take_while(|&i| self.item_at(i) < bottom)
                 .chain(cut..first)
-                .find_map(|i| match diff.new_index(i) {
-                    Some((to, false)) => Some((to, self.item_at(i) - top)),
-                    _ => None,
-                })
+                .find_map(|i| Some((diff.stayed(&indices, i)?, self.item_at(i) - top)))
         });
         let natural_before = self.natural_offset();
         let mut sizes = Vec::with_capacity(diff.new_len as usize);
-        for run in &diff.runs {
-            let len = run.len() as usize;
-            match run.from().and_then(|from| {
+        diff.for_each_source(|from, len| {
+            let len = len as usize;
+            match from.and_then(|from| {
                 let from = from as usize;
                 self.sizes.get(from..from + len)
             }) {
                 Some(measured) => sizes.extend_from_slice(measured),
                 None => sizes.resize(sizes.len() + len, f32::NAN),
             }
-        }
+        });
         self.sizes = sizes;
         self.count = diff.new_len;
-        let indices = diff.new_indices();
         self.follow_items(|i| indices.get(i as usize).copied().flatten());
         self.kept.sort_unstable();
         self.rebuild_offsets();
@@ -1020,8 +1046,11 @@ impl ListState {
     /// Records a `ScrollTo` sent to the platform.
     pub(super) fn issue_scroll_to(&mut self, offset: f32, animated: bool) {
         self.issued += 1;
-        self.pending
-            .push((self.issued, PendingScroll::To { offset, animated }));
+        push_pending(
+            &mut self.pending,
+            self.issued,
+            PendingScroll::To { offset, animated },
+        );
     }
 
     /// The platform reports its offset after applying `applied` of the
@@ -1029,8 +1058,10 @@ impl ListState {
     /// report that predates them does not move the window backwards.
     pub(super) fn reported(&mut self, offset: f32, applied: u32) {
         self.pending.retain(|&(n, _)| n > applied);
-        let at = replay(offset, &self.pending);
-        self.moved_to(at, self.pending.is_empty());
+        // Any uncommitted splice anchor shifts the pending coordinate frame
+        // after every already-issued scroll until `commit` emits its ScrollBy.
+        let at = replay(offset, &self.pending) + self.splice_anchor;
+        self.moved_to(at, self.settled());
     }
 
     /// Where `reported`, the platform's last reported offset, shows the
@@ -1039,9 +1070,10 @@ impl ListState {
         replay_shown(reported, &self.pending)
     }
 
-    /// No scroll the core issued is waiting for the platform.
+    /// No scroll the core issued (or uncommitted splice anchor) is waiting for
+    /// the platform.
     pub(super) fn settled(&self) -> bool {
-        self.pending.is_empty()
+        self.pending.is_empty() && self.splice_anchor == 0.0
     }
 
     /// The list is at `at`; `settled`: with every scroll the core issued
@@ -1675,7 +1707,9 @@ impl ListState {
     /// first shows it, so one cut at its first measurement was never seen
     /// (rows inserted right after a cut row): its estimate only placed it.
     /// A row already measured is being read and keeps its start, the rows
-    /// below it moving.
+    /// below it moving; in an inverted list that keeps the visible rows,
+    /// one ending below the viewport's top keeps its top (its end) instead,
+    /// the rows above it staying.
     pub(super) fn measured(&mut self, i: u32, size: f32) -> f32 {
         let idx = i as usize;
         if idx >= self.sizes.len() || self.sizes[idx] == size {
@@ -1689,7 +1723,13 @@ impl ListState {
         let above_viewport = row_start < natural
             && (row_start + before <= natural
                 || (unseen && self.cut_above_a_row_in_view(row, natural)));
-        let keep = above_viewport && self.keeps_visible_rows_at(natural);
+        // An inverted list lays its rows out from the bottom, but each row
+        // still reads from its top, where a measured row that changes keeps
+        // its place: one ending below the viewport's top moves the rows
+        // under it (its newer rows), not those above.
+        let read_from_its_top =
+            self.inverted && !unseen && row_start + before <= natural + self.viewport;
+        let keep = (above_viewport || read_from_its_top) && self.keeps_visible_rows_at(natural);
         self.sizes[idx] = size;
         let delta = self.row_size(row) - before;
         if delta != 0.0 {
@@ -3752,7 +3792,7 @@ mod tests {
     fn in_page(start: f32, offset: f32, max: f32) -> ListState {
         let mut l = list(100, 50.0, 0.0);
         l.set_parent(true);
-        l.set_outer(start, offset, 400.0, max, true);
+        l.set_outer(start, offset, 400.0, 0.0, max, true);
         l
     }
 
@@ -3789,7 +3829,7 @@ mod tests {
         l.set_parent(true);
         let mut binds = Vec::new();
         for (offset, fires) in [(0.0, false), (1100.0, false), (1300.0, true)] {
-            l.set_outer(1000.0, offset, 400.0, 1600.0, true);
+            l.set_outer(1000.0, offset, 400.0, 0.0, 1600.0, true);
             assert_eq!(l.update_window(&mut binds).end, fires, "at {offset}");
         }
     }
@@ -3871,7 +3911,7 @@ mod tests {
         assert_eq!(last.start, 100.0 + 1500.0 - 20.0);
         assert_eq!(last.end, 100.0 + 5000.0 - 50.0 - 20.0);
         // Pinned in list coordinates, as in a list of its own.
-        l.set_outer(100.0, 1700.0, 400.0, 4700.0, true);
+        l.set_outer(100.0, 1700.0, 400.0, 0.0, 4700.0, true);
         assert_eq!(l.active_sticky(), Some(30));
     }
 
@@ -3889,10 +3929,10 @@ mod tests {
         );
         // A header above the list grows by 40: the page did not scroll,
         // the list moved.
-        l.set_outer(140.0, 600.0, 400.0, 4740.0, true);
+        l.set_outer(140.0, 600.0, 400.0, 0.0, 4740.0, true);
         assert!(l.pinned());
         // The user scrolls.
-        l.set_outer(140.0, 900.0, 400.0, 4740.0, true);
+        l.set_outer(140.0, 900.0, 400.0, 0.0, 4740.0, true);
         assert!(!l.pinned());
     }
 
@@ -4131,6 +4171,83 @@ mod tests {
         assert_eq!(l.offset, l.content_len() - l.viewport);
     }
 
+    /// An inverted chat that loads at its start, its rows 0..10 measured,
+    /// scrolled `natural` points up from its end.
+    fn inverted_near_its_end(natural: f32) -> ListState {
+        let mut l = inverted_history(true);
+        l.reported(l.anchored_end, 0);
+        lay_out(&mut l, &(0..10).map(|i| (i, 50.0)).collect::<Vec<_>>());
+        l.reported(l.anchored_end - natural, 0);
+        lay_out(&mut l, &[]);
+        l
+    }
+
+    /// Where the top of item `i` is on screen.
+    fn top_on_screen(l: &ListState, i: u32) -> f32 {
+        let size = l.row_size(l.row_of(i));
+        l.to_content(l.item_at(i), size) - l.offset
+    }
+
+    #[test]
+    fn inverted_scrolled_up_keeps_the_top_of_a_row_growing_at_its_bottom() {
+        // The newest row shows its top above the viewport's bottom, 20 of
+        // its points below it: a reply streaming into it grows it below
+        // the viewport, and nothing on screen moves.
+        let mut l = inverted_near_its_end(20.0);
+        let (newest, above) = (top_on_screen(&l, 0), top_on_screen(&l, 1));
+        assert!(newest > 300.0 && newest < 400.0, "{newest}");
+        for size in [80.0, 140.0, 141.5] {
+            lay_out(&mut l, &[(0, size)]);
+            assert_eq!(top_on_screen(&l, 0), newest, "{size}");
+            assert_eq!(top_on_screen(&l, 1), above, "{size}");
+        }
+        // A row whole in view grows the same way: the rows above it stay,
+        // those below it (newer) move down.
+        let (row, older, newer) = (
+            top_on_screen(&l, 3),
+            top_on_screen(&l, 4),
+            top_on_screen(&l, 2),
+        );
+        lay_out(&mut l, &[(3, 90.0)]);
+        assert_eq!(top_on_screen(&l, 3), row);
+        assert_eq!(top_on_screen(&l, 4), older);
+        assert_eq!(top_on_screen(&l, 2), newer + 40.0);
+        // So does one that shrinks.
+        lay_out(&mut l, &[(3, 60.0)]);
+        assert_eq!(top_on_screen(&l, 4), older);
+        assert_eq!(top_on_screen(&l, 2), newer + 10.0);
+    }
+
+    #[test]
+    fn inverted_scrolled_up_lets_rows_measured_first_or_cut_at_the_top_grow_up() {
+        // Rows scrolled into view at the top, measured for the first time,
+        // and a row the top of the viewport cuts through keep the rows
+        // below them (on screen) in place, as before.
+        let mut l = inverted_near_its_end(20.0);
+        let below = top_on_screen(&l, 7);
+        lay_out(&mut l, &[(8, 70.0)]);
+        assert_eq!(top_on_screen(&l, 7), below);
+        let below = top_on_screen(&l, 9);
+        lay_out(&mut l, &[(10, 70.0)]);
+        assert_eq!(top_on_screen(&l, 9), below);
+    }
+
+    #[test]
+    fn inverted_at_its_end_follows_a_growing_newest_row() {
+        let mut l = inverted_near_its_end(0.0);
+        lay_out(&mut l, &[(0, 120.0)]);
+        assert_eq!(l.offset, l.content_len() - l.viewport);
+    }
+
+    #[test]
+    fn inverted_without_load_more_at_start_keeps_its_distance_from_the_end_as_rows_grow() {
+        let mut l = inverted_near_its_end(20.0);
+        l.loads_at_start = false;
+        let distance = l.content_len() - l.offset;
+        lay_out(&mut l, &[(0, 120.0), (3, 90.0)]);
+        assert_eq!(l.content_len() - l.offset, distance);
+    }
+
     #[test]
     fn list_not_inverted_keeps_rows_when_rows_above_are_measured() {
         let mut l = list(100, 50.0, 400.0);
@@ -4140,6 +4257,95 @@ mod tests {
         l.splice(100, 0, 10);
         lay_out(&mut l, &[(15, 80.0), (30, 80.0)]);
         assert_eq!(at(&l), before);
+    }
+
+    #[test]
+    fn repeated_scroll_to_collapses_pending_while_preserving_replay_and_shown() {
+        let mut l = list(100, 50.0, 400.0);
+        l.issue_scroll_by(30.0);
+        l.issue_scroll_to(100.0, true);
+        l.issue_scroll_to(200.0, true);
+        l.issue_scroll_to(300.0, true);
+        assert_eq!(l.issued, 4);
+        assert_eq!(
+            l.pending,
+            vec![
+                (1, PendingScroll::By(30.0)),
+                (
+                    4,
+                    PendingScroll::To {
+                        offset: 300.0,
+                        animated: true,
+                    }
+                ),
+            ]
+        );
+        // Replay uses the latest animated target while replay_shown preserves the
+        // pre-animation relative shift and skips the unapplied animated jump.
+        assert_eq!(replay(50.0, &l.pending), 300.0);
+        assert_eq!(replay_shown(50.0, &l.pending), 80.0);
+
+        // An instant ScrollTo supersedes every earlier pending entry.
+        l.issue_scroll_to(400.0, false);
+        assert_eq!(l.issued, 5);
+        assert_eq!(
+            l.pending,
+            vec![(
+                5,
+                PendingScroll::To {
+                    offset: 400.0,
+                    animated: false,
+                }
+            )]
+        );
+        assert_eq!(replay(50.0, &l.pending), 400.0);
+        assert_eq!(replay_shown(50.0, &l.pending), 400.0);
+
+        // A stale report before seq 5 keeps the pending target; seq 5 settles it.
+        l.reported(50.0, 4);
+        assert!(!l.settled());
+        assert_eq!(l.offset, 400.0);
+        l.reported(400.0, 5);
+        assert!(l.settled());
+        assert_eq!(l.offset, 400.0);
+    }
+
+    #[test]
+    fn pre_commit_scroll_report_preserves_uncommitted_splice_anchor() {
+        let mut l = list(100, 50.0, 400.0);
+        let mut binds = Vec::new();
+        l.update_window(&mut binds);
+        l.reported(200.0, 0);
+        assert_eq!(l.offset, 200.0);
+
+        // Prepending two rows above the viewport shifts offset and accumulates
+        // splice_anchor until commit emits ScrollBy.
+        l.splice(0, 0, 2);
+        assert_eq!(l.offset, 300.0);
+        // A platform scroll report arriving before commit must keep the
+        // uncommitted splice anchor instead of jumping back to pre-splice coords.
+        l.reported(200.0, 0);
+        assert_eq!(l.offset, 300.0);
+        assert!(!l.settled());
+
+        // A second pre-commit prepend compounds with the first.
+        l.splice(0, 0, 1);
+        assert_eq!(l.offset, 350.0);
+        l.reported(210.0, 0);
+        assert_eq!(l.offset, 360.0);
+        assert!(!l.settled());
+
+        // Commit hands the anchor off to PendingScroll::By; stale reports keep
+        // the shifted offset, and the acked report settles cleanly.
+        let anchor = l.take_splice_anchor();
+        assert_eq!(anchor, 150.0);
+        l.issue_scroll_by(anchor);
+        l.reported(210.0, 0);
+        assert_eq!(l.offset, 360.0);
+        assert!(!l.settled());
+        l.reported(360.0, 1);
+        assert_eq!(l.offset, 360.0);
+        assert!(l.settled());
     }
 }
 

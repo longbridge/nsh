@@ -106,12 +106,24 @@ fn an_ipad_in_a_regular_width_opens_a_popup_at_the_trigger() {
 }
 
 #[test]
+fn a_touch_tablets_browser_in_a_regular_width_opens_a_popup_like_the_ipad() {
+    // The page can't reliably tell an iPad from another tablet: every
+    // `pad` page follows the iPad.
+    let mut app = start(Os::Web, Idiom::Pad, Some(SizeClass::Regular));
+    open_file(&mut app);
+    app.wait_for("Side: Some(Bottom)").unwrap();
+}
+
+#[test]
 fn a_compact_ipad_a_phone_and_other_tablets_open_the_sheet() {
     for (os, idiom, width) in [
         (Os::Ios, Idiom::Pad, Some(SizeClass::Compact)),
         // A large phone in landscape is regular in width: still a phone.
         (Os::Ios, Idiom::Phone, Some(SizeClass::Regular)),
         (Os::Android, Idiom::Pad, None),
+        // A tablet's browser in a narrow window, and a phone's browser.
+        (Os::Web, Idiom::Pad, Some(SizeClass::Compact)),
+        (Os::Web, Idiom::Phone, Some(SizeClass::Compact)),
     ] {
         let mut app = start(os, idiom, width);
         open_file(&mut app);

@@ -265,7 +265,8 @@ jobs:
       - name: Check every platform's archive
         run: |
           for platform in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
-            ls assets/nsh-$platform.tar.gz assets/nsh-$platform.zip 2> /dev/null | grep -q . || {
+            # One of the two exists; under `pipefail` an `ls` of both fails.
+            [[ -e assets/nsh-$platform.tar.gz || -e assets/nsh-$platform.zip ]] || {
               echo "::error::nsh-$platform is missing"
               exit 1
             }
@@ -325,7 +326,8 @@ jobs:
       - name: Check every platform's archive
         run: |
           for platform in macos-arm64 macos-x86_64 linux-x86_64 linux-arm64 windows-x86_64 windows-arm64; do
-            ls assets/nsh-$platform.tar.gz assets/nsh-$platform.zip 2> /dev/null | grep -q . || {
+            # One of the two exists; under `pipefail` an `ls` of both fails.
+            [[ -e assets/nsh-$platform.tar.gz || -e assets/nsh-$platform.zip ]] || {
               echo "::error::nsh-$platform is missing"
               exit 1
             }

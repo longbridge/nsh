@@ -1992,10 +1992,17 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			const value = nativeCrypto.getRandomValues(/* @__PURE__ */ new Uint8Array(16));
+			value[6] = value[6] & 15 | 64;
+			value[8] = value[8] & 63 | 128;
+			const hex = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+			return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID: () => nativeCrypto.randomUUID ? nativeCrypto.randomUUID() : randomUUID(),
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2175,10 +2182,12 @@
 			const read = () => value();
 			finalizers.register(read, id);
 			let refetching = false;
+			let controller;
 			const settle = (run, ok, result) => {
 				if (!live()) return;
 				const next = invoke(ok ? 804 : 805, [id, run]);
 				if (next === void 0) return;
+				controller = void 0;
 				reactive.batch(() => {
 					if (ok) value.set(result);
 					error.set(ok ? void 0 : result);
@@ -2207,7 +2216,6 @@
 			reactive.renderEffect(() => {
 				trigger();
 				const key = sourced ? typeof source === "function" ? source() : source : void 0;
-				let controller;
 				reactive.cleanup(() => {
 					invoke(803, [id]);
 					controller?.abort();
@@ -2598,12 +2606,13 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
 		}
 		get(id) {
-			const slot = this.slot(id >>> 0);
+			const slot = this.slot(id);
 			const value = slot.weak ? slot.weak.deref() : slot.value;
 			if (slot.weak && value === void 0) throw new ReferenceError("a browser value was collected");
 			return value;
@@ -2696,6 +2705,7 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
@@ -2767,7 +2777,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length >>> 0);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2819,6 +2829,9 @@
 				return at;
 			};
 			return { value: (op, a, b, c, number) => {
+				a >>>= 0;
+				b >>>= 0;
+				c >>>= 0;
 				try {
 					switch (op) {
 						case 0: {
@@ -3511,7 +3524,7 @@
 		const prop = (node, name, value) => {
 			if (name === "children") return;
 			if (touches?.isProp(name)) {
-				touches.set(node, name, value);
+				touches.set(node, name, value, owners.get(node));
 				return;
 			}
 			if (name === "panActivation") touches?.gate(node, value);
@@ -3565,11 +3578,13 @@
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
-		const itemMemo = (fn) => reactive.computed(() => {
-			const value = fn();
-			return typeof value === "function" ? itemMemo(value) : value;
-		});
-		const memoize = (items) => items.length > 1 && items.some((item) => typeof item === "function") ? items.map((item) => typeof item === "function" ? itemMemo(item) : item) : items;
+		const itemEquals = (a, b) => !Array.isArray(a) && Object.is(a, b);
+		const memoize = (value, depth = 0) => {
+			if (typeof value === "function") return itemMemo(value);
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
+			return value;
+		};
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()), { equals: itemEquals });
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -3937,7 +3952,7 @@
 			...questions.map((n) => n + "Capture"),
 			...responderNames
 		]);
-		const handlers = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
+		const handlers = /* @__PURE__ */ new WeakMap(), owners = /* @__PURE__ */ new WeakMap(), gated = /* @__PURE__ */ new WeakSet(), paths = /* @__PURE__ */ new Map();
 		let responder = null, blocks = false, nextState = 0;
 		const call = (op, args) => {
 			if (!live()) throw new Error("the app was disposed");
@@ -3963,7 +3978,8 @@
 		const node = (id) => values.nodes.get(id)?.deref();
 		const handler = (id, name) => handlers.get(node(id))?.get(name);
 		const run = (id, name, ...args) => {
-			return handler(id, name)?.(...args);
+			const fn = handler(id, name);
+			if (fn) return reactive.runWithOwner(owners.get(node(id)), () => reactive.protect(() => fn(...args)));
 		};
 		const command = (id, name, value) => call(314, [
 			id,
@@ -4149,11 +4165,13 @@
 				if (value == null) gated.delete(node);
 				else gated.add(node);
 			},
-			set(node, name, value) {
+			set(node, name, value, owner) {
 				let map = handlers.get(node);
 				if (!map) handlers.set(node, map = /* @__PURE__ */ new Map());
-				if (typeof value === "function") map.set(name, value);
-				else map.delete(name);
+				if (typeof value === "function") {
+					map.set(name, value);
+					owners.set(node, owner);
+				} else map.delete(name);
 				dom.listen(node, "onTouch", map.size ? () => {} : void 0);
 			},
 			dispatch
@@ -4412,7 +4430,8 @@
 				record(this, 30, [dash]);
 			},
 			getLineDash() {
-				return [...data(this).state.lineDash ?? []];
+				const dash = [...data(this).state.lineDash ?? []];
+				return dash.length % 2 ? [...dash, ...dash] : dash;
 			},
 			fill(first, rule) {
 				fillLike(this, 18, first, rule);
@@ -4443,7 +4462,7 @@
 				return { width: call(603, [
 					this.font,
 					this.fontVariantNumeric,
-					typeof text === "string" ? text : ""
+					String(text)
 				]) };
 			},
 			isPointInPath(...args) {
@@ -4969,7 +4988,7 @@
 					}, channels.map((channel) => motion[channel]));
 				},
 				play(value, config) {
-					return rejecting(() => this.animation(value, config).start());
+					return rejecting(() => motion.animation(value, config).start());
 				},
 				stop() {
 					for (const channel of channels) send(5, idOf(motion[channel]));
@@ -5255,6 +5274,8 @@
 						rt.bindProp(view, "style", () => props.backdropStyle);
 						rt.bindProp(view, "testID", () => props.backdropTestID);
 						rt.prop(view, "onPress", () => close("backdropPress"));
+						rt.prop(view, "focusable", false);
+						rt.prop(view, "accessibilityElementsHidden", true);
 						return view;
 					});
 					const popup = rt.element("view");
@@ -5451,9 +5472,9 @@
 			catalyst: false,
 			select(spec) {
 				if (!spec || typeof spec !== "object") return void 0;
-				const keys = this.name !== this.os ? [this.name, this.os] : [this.os];
-				keys.push(this.desktop ? "desktop" : "mobile");
-				if (this.os !== "web") keys.push("native");
+				const keys = platform.name !== platform.os ? [platform.name, platform.os] : [platform.os];
+				keys.push(platform.desktop ? "desktop" : "mobile");
+				if (platform.os !== "web") keys.push("native");
 				keys.push("default");
 				for (const key of keys) {
 					const value = spec[key];
@@ -5608,7 +5629,7 @@
 					const { locale = shown(), ...args } = options && typeof options === "object" ? options : {};
 					const text = lookup(String(locale), key);
 					if (text === void 0) return `${locale}.${key}`;
-					return text.replace(/%\{(\w+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
+					return text.replace(/%\{([^{}]+)\}/g, (pattern, name) => Object.hasOwn(args, name) ? String(args[name]) : pattern);
 				},
 				setLocale(locale) {
 					if (locale == null) {

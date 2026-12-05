@@ -9,15 +9,16 @@ demo: el-menu
 
 A menu is a list of actions its trigger opens. One structure serves every device, presented as each expects:
 
-- On the desktops, in desktop browsers and on an iPad whose window is regular in width, a popup at the trigger; a
+- On the desktops, in desktop browsers and on an iPad or a touch tablet's browser whose window is regular in width, a popup at the trigger; a
   `Submenu` cascades beside its item as the pointer comes over it or presses it, its first item level with that item
   (inside the padding and border of your `popupClass`).
-- On phones and the other tablets, and on an iPad in a compact width (Slide Over, a narrow Split View or Stage
+- On phones and native Android tablets, and on an iPad or a tablet's browser in a compact width (Slide Over, a narrow Split View or Stage
   Manager window), a sheet at the bottom of the screen over a backdrop; a `Submenu` shows its items in the sheet in
   place of the menu's, with a row of yours leading back.
 
 An iPad follows UIKit's horizontal size class, as the system's own menus do: resizing its window across it presents
-the menu the other way.
+the menu the other way. A page on a touch tablet's browser (the `pad` idiom on the web) does the same with its
+window's width, since the page cannot reliably tell an iPad from another tablet.
 
 Choosing an item, a press outside, Escape, the Android back button and VoiceOver's escape gesture close it.
 

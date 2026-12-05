@@ -72,8 +72,8 @@ use nsh_core::{
 };
 use objc2::{
     AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
-    rc::Retained,
-    runtime::{AnyObject, ProtocolObject, Sel},
+    rc::{Allocated, Retained},
+    runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel},
     sel,
 };
 use objc2_app_kit::{
@@ -227,14 +227,38 @@ impl Editor {
 
     /// The caret at the selection's end in `target`'s coordinates, while
     /// the editor edits: where the text system draws its insertion point.
-    fn caret(editing: &NSText, target: &NSView) -> Option<Bounds<Points>> {
+    fn caret(editing: &NSText, target: &NSView, precise: bool) -> Option<Bounds<Points>> {
         let text_view = editing.downcast_ref::<NSTextView>()?;
         let window = text_view.window()?;
         let range = text_view.selectedRange();
         let at = NSRange::new(range.location + range.length, 0);
-        // SAFETY: no actual range is asked for (null).
-        let screen =
-            unsafe { text_view.firstRectForCharacterRange_actualRange(at, std::ptr::null_mut()) };
+        // A multiline input's text view answers the strict query, without
+        // the input-method fallback its `firstRectForCharacterRange` adds
+        // for marked text: the visible part that falls back to is not where
+        // the caret is. The deferred report asks for the laid-out insertion
+        // point instead: TextKit 2 can answer zero, or a non-zero estimate,
+        // while its lazy layout is still settling.
+        let screen: NSRect = if text_view.downcast_ref::<TextArea>().is_some() {
+            // SAFETY: TextArea implements both queries; no actual range is
+            // asked for (null).
+            unsafe {
+                if precise {
+                    msg_send![text_view, nshPreciseRectForCharacterRange: at, actualRange: std::ptr::null_mut::<NSRange>()]
+                } else {
+                    msg_send![text_view, nshStrictRectForCharacterRange: at, actualRange: std::ptr::null_mut::<NSRange>()]
+                }
+            }
+        } else {
+            // SAFETY: no actual range is asked for (null).
+            unsafe { text_view.firstRectForCharacterRange_actualRange(at, std::ptr::null_mut()) }
+        };
+        if screen == NSRect::ZERO {
+            // TextKit 2 lays text out lazily, from estimates: until it has
+            // laid the caret's lines out the platform cannot place the
+            // caret, which the event reports as empty bounds. The deferred
+            // report after the edit's layout places it for real.
+            return Some(Bounds::default());
+        }
         let rect = target.convertRect_fromView(window.convertRectFromScreen(screen), None);
         Some(Bounds {
             origin: Point::new(px(rect.origin.x as f32), px(rect.origin.y as f32)),
@@ -374,7 +398,8 @@ pub(crate) struct InputState {
     count: Cell<u32>,
     /// A change made here, not by the user, is being applied.
     applying: Cell<bool>,
-    /// A clipped insertion (`maxLength`) is being applied.
+    /// A programmatic editor mutation (clipped `maxLength` insertion or
+    /// clearing marked text on cancel) is running; skip `should_change`.
     clipping: Cell<bool>,
     /// An input method is setting what it composes (the editor's marked
     /// text), which `maxLength` leaves whole: it limits what is committed.
@@ -385,6 +410,8 @@ pub(crate) struct InputState {
     selection: Cell<(u32, u32)>,
     /// The caret as last reported, in the input view.
     caret: Cell<Bounds<Points>>,
+    /// A deferred authoritative caret report is already queued.
+    caret_queued: Cell<bool>,
     /// A selection set while the field was not edited, applied when it is.
     pending_selection: Cell<Option<(u32, u32)>>,
     /// A pointer press (`mouseDown:`) is tracking on this input.
@@ -527,6 +554,7 @@ impl Ctx {
             input.flush_pending_placeholder_if_empty();
         }
         self.selection_changed();
+        self.caret_later();
     }
 
     /// The editor's composition may have started, changed or ended
@@ -653,7 +681,38 @@ impl Ctx {
             }
         }
         if caret {
-            Self::report_caret(&surface, &view, &input, &editing);
+            Self::report_caret(&surface, &view, &input, &editing, false);
+        }
+    }
+
+    /// Reports the caret on the run loop's next turn, when the edit that
+    /// moved it ends: a text view whose frame changed (its lines moved)
+    /// while neither the input nor the scroll offset did otherwise says
+    /// nothing of it. One report is queued per run-loop turn however many
+    /// edits and layout notifications coalesce there; it always asks for
+    /// the laid-out insertion point, as TextKit 2's synchronous answer can
+    /// be an estimate even when it is not zero.
+    fn caret_later(&self) {
+        let Some((_, view, input)) = self.get() else {
+            return;
+        };
+        if !view.state().events.contains(EventKind::CaretMove) || input.caret_queued.replace(true) {
+            return;
+        }
+        let editor = input.editor.borrow();
+        let Editor::Area { view, .. } = &*editor else {
+            input.caret_queued.set(false);
+            return;
+        };
+        // SAFETY: the text view answers the selector (`TextArea`'s
+        // `nshReportCaret`), which takes no argument.
+        unsafe {
+            let _: () = msg_send![
+                view,
+                performSelector: sel!(nshReportCaret),
+                withObject: std::ptr::null::<AnyObject>(),
+                afterDelay: 0.0f64
+            ];
         }
     }
 
@@ -661,6 +720,16 @@ impl Ctx {
     /// view scrolled or the input was laid out again. Only an editor that
     /// edits has a caret.
     fn caret_moved(&self) {
+        self.caret_moved_with(false);
+    }
+
+    /// `onCaretMove` from TextKit's laid-out insertion point rather than
+    /// the synchronous rect, which can be TextKit 2's estimate.
+    fn caret_moved_precise(&self) {
+        self.caret_moved_with(true);
+    }
+
+    fn caret_moved_with(&self, precise: bool) {
         let Some((surface, view, input)) = self.get() else {
             return;
         };
@@ -669,15 +738,21 @@ impl Ctx {
         }
         let editing = input.editor.borrow().editing();
         if let Some(editing) = editing {
-            Self::report_caret(&surface, &view, &input, &editing);
+            Self::report_caret(&surface, &view, &input, &editing, precise);
         }
     }
 
     /// Reports geometry from the editor already resolved for this callback.
-    fn report_caret(surface: &Surface, view: &NshView, input: &InputState, editing: &NSText) {
+    fn report_caret(
+        surface: &Surface,
+        view: &NshView,
+        input: &InputState,
+        editing: &NSText,
+        precise: bool,
+    ) {
         // The pad's space is the input view's, while the pad may be hosted
         // above the transforms around it.
-        let Some(caret) = Editor::caret(editing, &input.pad) else {
+        let Some(caret) = Editor::caret(editing, &input.pad, precise) else {
             return;
         };
         if input.caret.replace(caret) != caret {
@@ -1047,9 +1122,46 @@ impl Ctx {
             return true;
         }
         if command == sel!(cancelOperation:) {
-            // Escape leaves the field (navigation leaves Escape alone while
-            // a field has the focus).
-            self.key_press("Escape");
+            if text_view.hasMarkedText() || input.composition.borrow().is_some() {
+                if text_view.hasMarkedText() {
+                    let empty = NSString::new();
+                    let replacement = NSRange::new(isize::MAX as usize, 0);
+                    // Suppress `should_change` while clearing preedit so AppKit's
+                    // empty replacement does not emit a synthetic Backspace key.
+                    let was = input.clipping.replace(true);
+                    // SAFETY: NSTextInputClient::setMarkedText with an empty NSString clears the marked range.
+                    let _: () = unsafe {
+                        msg_send![text_view, setMarkedText: &*empty, selectedRange: NSRange::new(0, 0), replacementRange: replacement]
+                    };
+                    text_view.unmarkText();
+                    input.clipping.set(was);
+                }
+                if input.editor.borrow().text() != *input.known.borrow() {
+                    self.changed();
+                } else {
+                    self.composition_changed();
+                }
+                return true;
+            }
+            // AppKit also maps Command+. to `cancelOperation:`; only a bare
+            // Escape reports "Escape" and escalates to window-level dismissal.
+            let surface = self.surface.upgrade();
+            let bare_escape = surface
+                .as_ref()
+                .is_some_and(|surface| crate::navigation::current_bare_escape(surface.mtm));
+            if bare_escape {
+                self.key_press("Escape");
+                // AppKit consumes cancelOperation here instead of bubbling through
+                // NshView's navigation path. Resolve the editor's own window
+                // explicitly rather than mutating input's event_root.
+                if let Some(surface) = surface
+                    && let Some(window) = text_view.window()
+                    && let Some(root) = crate::window::root_in(&surface, &window)
+                    && crate::navigation::escape_focused(&surface, &root)
+                {
+                    return true;
+                }
+            }
             self.unfocus();
             return true;
         }
@@ -1620,8 +1732,10 @@ define_text_view!(
             if let Some(input) = &input {
                 input.key_mods.set(event.modifierFlags());
             }
-            // SAFETY: NSTextView's own method.
-            let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSTextView's own method.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
             if let Some(input) = &input {
                 input.key_mods.set(NSEventModifierFlags::empty());
             }
@@ -1652,25 +1766,67 @@ define_text_view!(
         }
 
         /// Scrolls the selection into view once AppKit laid the text out
-        /// ([`reveal_caret_later`]).
+        /// ([`reveal_caret_later`]), then says where the caret ended up:
+        /// the reports the edit already sent used its estimates.
         #[unsafe(method(nshRevealSelection))]
         fn reveal_selection(&self) {
             let range = self.selectedRange();
-            // SAFETY: NSTextView's TextKit 2 objects and their methods, when
-            // it has them (nil otherwise: TextKit 1 lays out as it scrolls).
+            ensure_text_layout(self);
+            self.scrollRangeToVisible(range);
+            if let Some(cx) = self.ivars().get() {
+                cx.caret_moved_precise();
+            }
+        }
+
+        /// Reports the caret once the turn's editing ends
+        /// ([`Ctx::caret_later`]). This deliberately does not trust the
+        /// strict synchronous rect: TextKit 2 can answer with an estimate
+        /// even when it is non-zero, so the laid-out insertion point is
+        /// reported unconditionally.
+        #[unsafe(method(nshReportCaret))]
+        fn report_caret(&self) {
+            if let Some(cx) = self.ivars().get() {
+                if let Some(input) = cx.input.upgrade() {
+                    input.caret_queued.set(false);
+                }
+                cx.caret_moved_precise();
+            }
+        }
+
+        /// The rect the text system really has for `range`, without the
+        /// input-method fallback below: where the caret is, which the
+        /// visible part is not. Zero while TextKit 2 has not laid it out.
+        #[unsafe(method(nshStrictRectForCharacterRange:actualRange:))]
+        fn strict_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            // SAFETY: NSTextView's own method (NSTextInputClient); `actual`
+            // is the caller's.
             unsafe {
-                let manager: Option<Retained<AnyObject>> = msg_send![self, textLayoutManager];
-                if let Some(manager) = manager {
-                    let content: Option<Retained<AnyObject>> = msg_send![&manager, textContentManager];
-                    if let Some(content) = content {
-                        let all: Option<Retained<AnyObject>> = msg_send![&content, documentRange];
-                        if let Some(all) = all {
-                            let _: () = msg_send![&manager, ensureLayoutForRange: &*all];
-                        }
+                msg_send![super(self), firstRectForCharacterRange: range, actualRange: actual]
+            }
+        }
+
+        /// The insertion point's laid-out rect in screen coordinates, with
+        /// the strict query as the TextKit 1 (or failed conversion) fallback.
+        /// TextKit 2's first-rect query can remain zero for an insertion
+        /// point outside the old viewport after layout is ensured; its
+        /// segment enumeration has the exact line frame.
+        #[unsafe(method(nshPreciseRectForCharacterRange:actualRange:))]
+        fn precise_rect(&self, range: NSRange, actual: *mut NSRange) -> NSRect {
+            if range.length == 0
+                && let Some(rect) = textkit2_insertion_rect(self, range.location)
+                && let Some(window) = self.window()
+            {
+                // SAFETY: `actual` is the caller's out range when non-null.
+                unsafe {
+                    if !actual.is_null() {
+                        *actual = range;
                     }
                 }
+                let in_window = self.convertRect_toView(rect, None);
+                return window.convertRectToScreen(in_window);
             }
-            self.scrollRangeToVisible(range);
+            // SAFETY: the class's strict query; `actual` is the caller's.
+            unsafe { msg_send![self, nshStrictRectForCharacterRange: range, actualRange: actual] }
         }
 
         #[unsafe(method(resignFirstResponder))]
@@ -2036,6 +2192,14 @@ define_text_view!(
                 // SAFETY: NSTextView's own method.
                 None => unsafe { msg_send![super(self), scrollWheel: event] },
             }
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            crate::navigation::with_key_event(event, || {
+                // SAFETY: NSTextView's own method.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
         }
 
         #[unsafe(method(mouseDown:))]
@@ -2742,10 +2906,12 @@ define_class!(
         }
 
         /// A text view or its clip view changed size: the content or the
-        /// viewport a built-in bar shows.
+        /// viewport a built-in bar shows. The caret can have moved with the
+        /// text's lines and nothing else to say so.
         #[unsafe(method(textFrameChanged:))]
         fn text_frame_changed(&self, _notification: &NSNotification) {
             self.ivars().resized();
+            self.ivars().caret_later();
         }
     }
 
@@ -2907,6 +3073,7 @@ impl InputState {
         self.flush_pending_placeholder_if_empty();
         self.update_placeholder();
         self.cx.selection_changed();
+        self.cx.caret_later();
     }
 
     /// JS's text, unless the user typed since JS saw `count`.
@@ -2955,7 +3122,7 @@ impl InputState {
         // Only a pending caret or partial selection needs a layout query.
         let selection = view.selectedRange();
         let selects_all = selection.location == 0 && selection.length == view.string().length();
-        if !selects_all && let Some(caret) = Editor::caret(view, field) {
+        if !selects_all && let Some(caret) = Editor::caret(view, field, false) {
             // AppKit's clip extends slightly past the borderless field.
             // Use its viewport rather than the field's narrower bounds.
             let viewport = field.convertRect_fromView(bounds, Some(&clip));
@@ -3091,6 +3258,7 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
             focused: Cell::new(false),
             selection: Cell::new((0, 0)),
             caret: Cell::new(Bounds::default()),
+            caret_queued: Cell::new(false),
             pending_selection: Cell::new(None),
             pressing: Cell::new(false),
             focus_click: Cell::new(false),
@@ -3212,9 +3380,24 @@ fn text_scroll_room(text: &NSTextView) -> Option<(CGFloat, CGFloat)> {
     Some((above, below))
 }
 
-/// Laid-out height of `text`'s content (TextKit 1 used rect, else frame).
+/// Laid-out height of `text`'s content. TextKit 2 reports its usage
+/// bounds, estimates included; they are already kept for the viewport and
+/// are not worth forcing a whole document's layout for a wheel decision.
+/// Never ask a TextKit 2 view for `layoutManager`: AppKit answers by
+/// silently switching it to TextKit 1. Only a view already without a
+/// TextKit 2 manager takes the TextKit 1 query.
 fn text_layout_height(text: &NSTextView) -> CGFloat {
-    // SAFETY: TextKit 1 objects when the view has them (nil on TextKit 2).
+    // SAFETY: TextKit 2's manager and usage bounds, when the view uses it
+    // (nil otherwise), on the main thread.
+    let manager2: Option<Retained<AnyObject>> = unsafe { msg_send![text, textLayoutManager] };
+    if let Some(manager) = manager2 {
+        // SAFETY: the manager's own usage bounds.
+        let used: NSRect = unsafe { msg_send![&manager, usageBoundsForTextContainer] };
+        let inset = text.textContainerInset().height;
+        return used.size.height + inset * 2.0;
+    }
+    // SAFETY: TextKit 1 objects when the view has them; reaching them here
+    // cannot downgrade the view, which already has no TextKit 2 manager.
     unsafe {
         let manager: Option<Retained<AnyObject>> = msg_send![text, layoutManager];
         let container: Option<Retained<AnyObject>> = msg_send![text, textContainer];
@@ -4349,6 +4532,86 @@ fn place(view: &NshView, input: &InputState) {
     }
 }
 
+/// The insertion point at UTF-16 offset `at` in `text_view`'s coordinates,
+/// from TextKit 2's own segments. `firstRectForCharacterRange` can keep
+/// answering zero for a point outside the old viewport even after
+/// `ensureLayoutForRange`; enumerating the empty range lays the insertion
+/// point's line out and returns its exact frame. The frame is in the text
+/// container's coordinates, so the container origin joins it here.
+fn textkit2_insertion_rect(text_view: &NSTextView, at: usize) -> Option<NSRect> {
+    // SAFETY: TextKit 2's documented objects and methods, dynamically
+    // because this crate's AppKit bindings do not enable their types. All
+    // are used on the main thread on the objects of this text view.
+    unsafe {
+        let manager: Option<Retained<AnyObject>> = msg_send![text_view, textLayoutManager];
+        let manager = manager?;
+        let content: Option<Retained<AnyObject>> = msg_send![&manager, textContentManager];
+        let content = content?;
+        let document: Retained<AnyObject> = msg_send![&content, documentRange];
+        let start: Retained<AnyObject> = msg_send![&document, location];
+        let at = isize::try_from(at).ok()?;
+        let location: Option<Retained<AnyObject>> =
+            msg_send![&content, locationFromLocation: &*start, withOffset: at];
+        let location = location?;
+        let class = AnyClass::get(c"NSTextRange")?;
+        let alloc: Allocated<AnyObject> = msg_send![class, alloc];
+        let insertion: Option<Retained<AnyObject>> = msg_send![alloc, initWithLocation: &*location];
+        let insertion = insertion?;
+        // Laying out even this empty range is enough for the segment query
+        // below, and avoids a full-document layout on every key.
+        let _: () = msg_send![&manager, ensureLayoutForRange: &*insertion];
+        let frame = Rc::new(Cell::new(None));
+        let in_block = Rc::clone(&frame);
+        let block = RcBlock::new(
+            move |_range: *mut AnyObject,
+                  rect: CGRect,
+                  _baseline: CGFloat,
+                  _container: NonNull<AnyObject>|
+                  -> Bool {
+                in_block.set(Some(rect));
+                // NO stops the enumeration after its first segment.
+                Bool::NO
+            },
+        );
+        const RANGE_NOT_REQUIRED: usize = 1;
+        const UPSTREAM_AFFINITY: usize = 1 << 4;
+        const STANDARD: isize = 0;
+        let _: () = msg_send![
+            &manager,
+            enumerateTextSegmentsInRange: &*insertion,
+            type: STANDARD,
+            options: RANGE_NOT_REQUIRED | UPSTREAM_AFFINITY,
+            usingBlock: &*block
+        ];
+        let mut rect = frame.get()?;
+        let origin = text_view.textContainerOrigin();
+        rect.origin.x += origin.x;
+        rect.origin.y += origin.y;
+        Some(rect)
+    }
+}
+
+/// Lays all of the text view's text out with TextKit 2, when it is there
+/// (TextKit 1 lays out as it goes). TextKit 2 otherwise lays out lazily,
+/// from estimates: a paste's caret rect or scroll target is approximate
+/// until this runs.
+fn ensure_text_layout(text_view: &NSTextView) {
+    // SAFETY: NSTextView's TextKit 2 objects and their methods, when it
+    // has them (nil otherwise).
+    unsafe {
+        let manager: Option<Retained<AnyObject>> = msg_send![text_view, textLayoutManager];
+        if let Some(manager) = manager {
+            let content: Option<Retained<AnyObject>> = msg_send![&manager, textContentManager];
+            if let Some(content) = content {
+                let all: Option<Retained<AnyObject>> = msg_send![&content, documentRange];
+                if let Some(all) = all {
+                    let _: () = msg_send![&manager, ensureLayoutForRange: &*all];
+                }
+            }
+        }
+    }
+}
+
 /// Keeps the caret of a multiline input being edited in view as the input
 /// is resized or its text styled again, as typing keeps it: an input that grows with its text (a
 /// paste past its maximum height) kept its old offset, the line being
@@ -4947,6 +5210,7 @@ pub(crate) fn set_selection(view: &NshView, start: u32, end: u32) {
         // A field only has a selection while it is edited.
         input.pending_selection.set(Some((start, end)));
     }
+    input.cx.caret_later();
 }
 
 /// Sets the `focused` interaction state of `view`, which the core hears

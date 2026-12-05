@@ -77,6 +77,12 @@ pub(crate) struct UiAnimation {
     gestures: FxHashMap<u32, Gestures>,
     /// Scroll view id -> (value node, horizontal).
     scrolls: FxHashMap<u32, (NodeId, bool)>,
+    /// Scroll view id -> the offset it last reported (points). Java applies
+    /// a batch before handing its items here (`Native.afterBatch`): a
+    /// scroll view that moves while the batch binding its scroll value is
+    /// applied (a looping carousel placed on its middle copy) reports
+    /// before the value is bound, and the value starts from this offset.
+    offsets: FxHashMap<u32, (f32, f32)>,
     /// Vertical scroll view id -> pull value node.
     pulls: FxHashMap<u32, NodeId>,
     /// Scroll view id -> its sticky cells that stick an animated value
@@ -134,7 +140,18 @@ impl UiAnimation {
             } => {
                 match scroll_value {
                     Some(node) => {
-                        self.scrolls.insert(id, (node, horizontal));
+                        let bound = self.scrolls.insert(id, (node, horizontal));
+                        // Newly bound: the value starts where the view is.
+                        if bound != Some((node, horizontal))
+                            && let Some(&(x, y)) = self.offsets.get(&id)
+                        {
+                            self.next_tick = None;
+                            self.graph.set(
+                                node,
+                                if horizontal { x } else { y },
+                                &mut self.finished,
+                            );
+                        }
                     }
                     None => {
                         self.scrolls.remove(&id);
@@ -168,6 +185,7 @@ impl UiAnimation {
                 self.statics.remove(&id);
                 self.gestures.remove(&id);
                 self.scrolls.remove(&id);
+                self.offsets.remove(&id);
                 self.pulls.remove(&id);
                 self.sticky.remove(&id);
             }
@@ -243,6 +261,7 @@ impl UiAnimation {
 
     /// A scroll view moved: feeds its scroll value.
     pub(crate) fn scrolled(&mut self, id: u32, x: f32, y: f32) -> bool {
+        self.offsets.insert(id, (x, y));
         let Some(&(node, horizontal)) = self.scrolls.get(&id) else {
             return false;
         };
@@ -504,6 +523,64 @@ mod tests {
         assert!(anim.should_tick(1.0340));
         anim.tick(1.0340, 1.0340);
         assert!(anim.should_tick(1.0423));
+    }
+
+    fn scroll_config(id: u32, scroll_value: Option<u32>) -> MountItem {
+        MountItem::ScrollConfig {
+            id,
+            horizontal: true,
+            scrollbar_visible: false,
+            replaced: false,
+            scroll_value,
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        }
+    }
+
+    /// Java scrolls a looping carousel to its middle copy while it applies
+    /// the batch, before `afterBatch` binds the scroll value here: the value
+    /// starts at that offset, not at 0 (pages translated out of view, #4496).
+    #[test]
+    fn a_scroll_value_bound_after_its_view_moved_starts_at_the_offset() {
+        let mut anim = UiAnimation::default();
+        assert!(!anim.scrolled(4, 2862.0, 0.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 1,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(2862.0));
+        // Configured again with the same value: it is not set again.
+        assert!(anim.scrolled(4, 3000.0, 0.0));
+        anim.graph.set(1, 5.0, &mut anim.finished);
+        anim.apply(scroll_config(4, Some(1)));
+        assert_eq!(anim.graph.value(1), Some(5.0));
+        // A deleted view's offset is forgotten.
+        anim.apply(MountItem::Delete { id: 4 });
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 2,
+            value: 0.0,
+        }));
+        anim.apply(scroll_config(4, Some(2)));
+        assert_eq!(anim.graph.value(2), Some(0.0));
+        // A vertical view's value starts at its y offset.
+        assert!(!anim.scrolled(5, 0.0, 120.0));
+        anim.apply(MountItem::Animation(AnimationOp::CreateValue {
+            node: 3,
+            value: 0.0,
+        }));
+        anim.apply(MountItem::ScrollConfig {
+            id: 5,
+            horizontal: false,
+            scrollbar_visible: true,
+            replaced: false,
+            scroll_value: Some(3),
+            pull_value: None,
+            keyboard_dismiss: Default::default(),
+            mirrored: false,
+        });
+        assert_eq!(anim.graph.value(3), Some(120.0));
     }
 
     #[test]

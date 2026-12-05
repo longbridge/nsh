@@ -66,10 +66,17 @@ impl Timers {
             };
             let callback = timer.callback.clone();
             match timer.interval {
-                // Schedule from `now` so a slow callback cannot cause a burst.
-                Some(interval) => self
-                    .heap
-                    .push(Reverse((now + interval.max(Duration::from_millis(1)), id))),
+                // An interval after the run was due, so a late wake-up
+                // does not slow the rate; a run later than a whole
+                // interval waits a whole one from `now` (not at once, as
+                // `set_interval` in Rust), so a slow callback cannot
+                // cause a burst.
+                Some(interval) => {
+                    let interval = interval.max(Duration::from_millis(1));
+                    let next = at + interval;
+                    let next = if next > now { next } else { now + interval };
+                    self.heap.push(Reverse((next, id)));
+                }
                 None => {
                     self.timers.remove(&id);
                 }
