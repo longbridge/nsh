@@ -8,8 +8,8 @@ import test from "node:test";
 
 const source = await readFile(new URL("nsh.js", import.meta.url), "utf8");
 // `Player` is not exported; the page only gets it from `createPlayer`.
-const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity } = await import(
-  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
+const { Player, keyCode, elementTag, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl } = await import(
+  `data:text/javascript,${encodeURIComponent(`${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity, inlineUrl };`)}`
 );
 
 test("the network is the browser's link, none while it is offline", () => {
@@ -5639,8 +5639,39 @@ test("an SVG whose text failed to load gets its color when it is shown again", a
   await new Promise((resolve) => setTimeout(resolve, 0));
   // It was not kept, so the next view of the icon loads it and colors it.
   assert.equal(calls, 1);
-  assert.match(await player.svgInColor(src, "red"), /^blob:/);
+  assert.equal(
+    await player.svgInColor(src, "red"),
+    `data:image/svg+xml,${encodeURIComponent(svg.replace("currentColor", "red"))}`,
+  );
   assert.equal(calls, 2);
+});
+
+// #4578: a new blob: URL paints a frame after the view showing it; a data: URL in that frame.
+test("an in-memory SVG shows from a data: URL, a raster image or a large SVG from a blob: URL", () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1"/></svg>';
+  assert.equal(inlineUrl(svg, "image/svg+xml"), `data:image/svg+xml,${encodeURIComponent(svg)}`);
+  assert.match(inlineUrl(new Uint8Array([137, 80, 78, 71]), "image/png"), /^blob:/);
+  assert.match(inlineUrl(`<svg>${" ".repeat(20000)}</svg>`, "image/svg+xml"), /^blob:/);
+});
+
+test("a released SVG keeps its text while another source shows the same data: URL", () => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="currentColor"/></svg>';
+  const url = inlineUrl(svg, "image/svg+xml");
+  player.inlineImages.set("data:image/svg+xml;nsh-key=a", url);
+  player.inlineImages.set("data:image/svg+xml;nsh-key=b", url);
+  player.svgTexts.set(url, svg);
+  const red = player.svgInColor(url, "red");
+  player.inlineImages.delete("data:image/svg+xml;nsh-key=a");
+  player.forgetInlineUrl(url);
+  assert.equal(player.svgTexts.get(url), svg);
+  assert.equal(player.coloredSvgs.get(`${url}\nred`), red);
+  player.inlineImages.delete("data:image/svg+xml;nsh-key=b");
+  player.forgetInlineUrl(url);
+  assert.equal(player.svgTexts.has(url), false);
+  assert.equal(player.coloredSvgs.size, 0);
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
