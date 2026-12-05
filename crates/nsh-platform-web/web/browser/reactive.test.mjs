@@ -1269,3 +1269,47 @@ test("native video loads nest their size as the native JS host does", { skip: !p
     assert.deepEqual(f.videoLoadEvent(), { duration: 12.5, size: { width: 1920, height: 1080 } });
   } finally { f.close(); }
 });
+
+test("released DOM nodes and disposed row lists reject stale operations including re-entrant dispose", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  let disposedRows = 0;
+  let stopInner = null;
+  const items = api.signal(["a", "b"]);
+  api.root(stop => {
+    stopInner = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, dom.rt.each(items, item => {
+      api.cleanup(() => disposedRows++);
+      if (item() === "dispose-now") stopInner();
+      return dom.rt.text(item());
+    }, item => item));
+  });
+  assert.equal(disposedRows, 0);
+  // Trigger re-entrant disposal mid-update: both previous and newly created rows must dispose cleanly.
+  items.set(["a", "dispose-now"]);
+  assert.equal(disposedRows, 3);
+
+  // Explicitly create and dispose row lists; slot reuse bumps generation so
+  // stale handles fail cleanly and never alias a newly allocated list.
+  const listId = invoke(310, []);
+  invoke(312, [listId]);
+  const reusedListId = invoke(310, []);
+  assert.notEqual(reusedListId, listId);
+  assert.throws(() => invoke(311, [listId, ["x"], () => ({ output: null, dispose() {} }), null]), /row list disposed/);
+  invoke(312, [reusedListId]);
+
+  // Creating, populating, and releasing nodes drops them from the active table and rejects stale ops.
+  const released = [];
+  for (let i = 0; i < 64; i++) {
+    const parent = dom.rt.element("view");
+    const child = dom.rt.text("row-" + i);
+    dom.rt.append(parent, child);
+    const parentId = values.nodeIds.get(parent);
+    const childId = values.nodeIds.get(child);
+    invoke(307, [parentId]);
+    invoke(307, [childId]);
+    released.push(parent);
+  }
+  assert.throws(() => dom.rt.prop(released[0], "testID", "stale"), /released node/);
+  close();
+});
