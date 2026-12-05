@@ -164,10 +164,11 @@ export async function mountPlayground(root: HTMLElement) {
     doc: initial,
     parent: root.querySelector<HTMLElement>('[data-editor]')!,
     extensions: [
+      // basicSetup's keymap binds Mod-Enter to insertBlankLine; earlier wins.
+      keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       basicSetup,
       javascript({ jsx: true, typescript: true }),
       syntaxHighlighting(classHighlighter),
-      keymap.of([{ key: 'Mod-Enter', run: () => (run(), true) }]),
       EditorView.updateListener.of((update) => {
         if (!update.docChanged) return;
         try {
