@@ -328,9 +328,15 @@ fn a_word_cut_by_style_changes_is_as_wide_as_all_its_pieces() {
         a("中"),
         a("文"),
     ];
-    assert_eq!(wide_words(&runs, 80.0), [2..4]);
-    assert!(wide_words(&runs, 90.0).is_empty());
-    assert_eq!(wide_words(&runs, 15.0), [0..1, 2..4]);
+    let wide = |max| -> Vec<_> {
+        wide_words(&runs, max)
+            .iter()
+            .map(|r| (r.start, r.end))
+            .collect()
+    };
+    assert_eq!(wide(80.0), [(2, 4)]);
+    assert!(wide(90.0).is_empty());
+    assert_eq!(wide(15.0), [(0, 1), (2, 4)]);
     assert!(breaks_between(&Split("r"), &Split("e")));
     assert!(breaks_between(&a("the"), &Split("r")));
     assert!(!breaks_between(&Split("a"), &Split(".")));
