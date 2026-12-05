@@ -383,6 +383,15 @@ impl<M: TextEngine> Core<M> {
             return (false, true);
         }
         let (w, h) = (node.frame.size.width.0, node.frame.size.height.0);
+        // In a subtree hidden with `display: none` (itself or a view around
+        // it), it shows none of its content: the subtree is laid out at zero
+        // frames, and its culled views would all count as empty, so as
+        // showing, and be made at once (thousands of them in a long list,
+        // given up again once it shows). What it culls waits, as it does
+        // far away; shown again, a relayout looks again.
+        if self.displays_none(scope) {
+            return (false, true);
+        }
         let (x, y) = scroll.offset;
         // Each reaches ahead of a scroll as far as its next frames take it.
         let ahead = scroll.lead(w, h, LEAD_STEPS);

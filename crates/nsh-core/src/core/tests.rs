@@ -46464,6 +46464,46 @@ fn a_fast_scroll_makes_its_content_ahead_by_its_steps() {
 }
 
 #[test]
+fn a_hidden_scroll_view_makes_none_of_what_it_culls() {
+    let row = |i: u32| 10 + 2 * i;
+    // Rows of 50 under a viewport of 100: the far ones wait.
+    let mut c = culled_rows(80, 50.0);
+    // Hidden (`display: none`): it and its rows are laid out at zero
+    // frames, and a zero frame must not count as showing. Every row would
+    // be made at once (a sidebar of conversations hidden as it slides
+    // shut made thousands of views in one batch).
+    apply(
+        &mut c,
+        vec![style_op(
+            2,
+            &[
+                ("display", StyleValue::Str("none")),
+                ("height", StyleValue::Number(100.0)),
+            ],
+        )],
+    );
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.is_empty(), "{made:?}");
+    // Shown again: what is near its viewport is made, the far rows wait.
+    apply(
+        &mut c,
+        vec![style_op(2, &[("height", StyleValue::Number(100.0))])],
+    );
+    let mut made = Vec::new();
+    for _ in 0..200 {
+        made.extend(created_in(&c.commit().unwrap()));
+        if !c.has_paced_mounts() {
+            break;
+        }
+    }
+    assert!(!made.contains(&row(79)), "{made:?}");
+    // And they come as it scrolls to them.
+    c.set_scroll_offset(2, point(Points::ZERO, Points(3900.0)), 0);
+    let made = created_in(&c.commit().unwrap());
+    assert!(made.contains(&row(79)), "{made:?}");
+}
+
+#[test]
 fn a_scroll_the_core_sent_makes_nothing_ahead() {
     let row = |i: u32| 10 + 2 * i;
     let mut c = culled_rows(80, 50.0);
