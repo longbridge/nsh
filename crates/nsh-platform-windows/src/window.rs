@@ -128,8 +128,8 @@ struct WindowData {
     tracking: Cell<crate::chrome::Tracking>,
     /// Buttons held (capture is released when none is).
     buttons: Cell<u8>,
-    /// The last press, for double-click counting: time (ms), point, count.
-    last_press: Cell<(u32, (i32, i32), u32)>,
+    /// The last mouse press, for double-click counting.
+    last_press: Cell<Option<MousePress>>,
     /// A high surrogate waiting for its low half (`WM_CHAR`).
     surrogate: Cell<u16>,
     /// The Alt key combination just handled: its `WM_SYSCHAR` (Alt+Return
@@ -261,7 +261,7 @@ pub(crate) fn create(
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -381,7 +381,7 @@ pub(crate) fn create_app_window(
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
         buttons: Cell::new(0),
-        last_press: Cell::new((0, (0, 0), 0)),
+        last_press: Cell::new(None),
         surrogate: Cell::new(0),
         sys_char: Cell::new(false),
         extents: Cell::new(None),
@@ -1731,7 +1731,7 @@ fn handle(
                 unsafe { SetCapture(hwnd) };
             }
             data.buttons.set(data.buttons.get() | (1 << button));
-            let clicks = count_clicks(data, lparam);
+            let clicks = count_clicks(data, button, lparam);
             let (x, y) = point(lparam);
             // The window takes the keyboard when clicked (an embedded
             // child window does not get it by itself), unless a web view
@@ -2330,7 +2330,39 @@ fn button_of(msg: u32, wparam: WPARAM) -> u8 {
     }
 }
 
-fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
+#[derive(Clone, Copy)]
+struct MousePress {
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    count: u32,
+}
+
+fn next_press(
+    last: Option<MousePress>,
+    button: u8,
+    time: u32,
+    point: (i32, i32),
+    max_ms: u32,
+    max_offset: (i32, i32),
+) -> MousePress {
+    let count = last
+        .filter(|last| {
+            button == last.button
+                && time.wrapping_sub(last.time) <= max_ms
+                && (point.0 - last.point.0).abs() <= max_offset.0
+                && (point.1 - last.point.1).abs() <= max_offset.1
+        })
+        .map_or(1, |last| last.count + 1);
+    MousePress {
+        button,
+        time,
+        point,
+        count,
+    }
+}
+
+fn count_clicks(data: &WindowData, button: u8, lparam: LPARAM) -> u32 {
     // SAFETY: plain system queries.
     let (time, max_ms, max_x, max_y) = unsafe {
         (
@@ -2341,15 +2373,16 @@ fn count_clicks(data: &WindowData, lparam: LPARAM) -> u32 {
         )
     };
     let p = (lo(lparam.0), hi(lparam.0));
-    let (last, lp, count) = data.last_press.get();
-    let near = (p.0 - lp.0).abs() <= max_x / 2 && (p.1 - lp.1).abs() <= max_y / 2;
-    let clicks = if near && time.wrapping_sub(last) <= max_ms {
-        count + 1
-    } else {
-        1
-    };
-    data.last_press.set((time, p, clicks));
-    clicks
+    let press = next_press(
+        data.last_press.get(),
+        button,
+        time,
+        p,
+        max_ms,
+        (max_x / 2, max_y / 2),
+    );
+    data.last_press.set(Some(press));
+    press.count
 }
 
 /// The mouse buttons a mouse message's `wparam` holds (`MK_LBUTTON`,
@@ -3473,6 +3506,26 @@ mod tests {
         // SAFETY: as above.
         unsafe { DestroyWindow(hwnd).unwrap() };
         assert!(after >= 2, "the frame asked for while drawing never came");
+    }
+
+    #[test]
+    fn click_count_only_continues_for_the_same_button_within_the_interval() {
+        let left = button_of(WM_LBUTTONDOWN, WPARAM(0));
+        for (msg, elapsed, expected) in [
+            (WM_MBUTTONDOWN, 1, 1),
+            (WM_RBUTTONDOWN, 1, 1),
+            (WM_LBUTTONDOWN, 500, 2),
+            (WM_LBUTTONDOWN, 501, 1),
+        ] {
+            let press = |last, button, time| next_press(last, button, time, (0, 0), 500, (2, 2));
+            let first = press(None, button_of(msg, WPARAM(0)), 0);
+            let second = press(Some(first), left, elapsed);
+            assert_eq!(
+                (first.count, second.count),
+                (1, expected),
+                "{msg:#x}, {elapsed} ms"
+            );
+        }
     }
 
     #[test]

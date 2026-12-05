@@ -283,8 +283,8 @@ impl ElementRef {
     /// every platform, whether its own toolkit or the core orders Tab:
     /// the key itself stops at the popup, whose window may be the key one.
     #[doc(hidden)]
-    pub fn focus_past(&self, from: ElementRef, forward: bool) {
-        let from = from.node();
+    pub fn focus_past(&self, from: impl Into<Option<ElementRef>>, forward: bool) {
+        let from = from.into().and_then(|from| from.node());
         self.reach(|to, executor| {
             executor.act(Action::FocusBack {
                 to,

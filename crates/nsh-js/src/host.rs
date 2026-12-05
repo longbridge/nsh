@@ -2008,6 +2008,25 @@ mod tests {
         assert_eq!(Host::new().unwrap().target(), Release::FIRST_COMPATIBLE);
     }
 
+    /// An interval keeps its rate when the engine wakes late: the next run
+    /// is due an interval after this one was due, not after it ran; one
+    /// run later than a whole interval starts again from then, without a
+    /// burst of catch-up runs.
+    #[test]
+    fn an_interval_keeps_its_rate_when_runs_wake_late() {
+        let host = Host::new().unwrap();
+        host.eval_source("globalThis.runs = 0; setInterval(() => globalThis.runs++, 33);")
+            .unwrap();
+        let ms = Duration::from_millis;
+        let first = host.next_timer().unwrap();
+        host.run_timers(first + ms(5));
+        assert_eq!(host.next_timer(), Some(first + ms(33)));
+        host.run_timers(first + ms(33) + ms(40));
+        assert_eq!(host.next_timer(), Some(first + ms(33) + ms(40) + ms(33)));
+        let runs: i32 = host.cx.with(|cx| cx.globals().get("runs").unwrap());
+        assert_eq!(runs, 2);
+    }
+
     /// Nodes inserted before what follows them find it at once: looked for
     /// from the front, n rows before a last child looked at n²/2 children.
     #[test]

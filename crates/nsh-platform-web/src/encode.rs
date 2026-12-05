@@ -533,7 +533,7 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
     if s.hidden {
         css.push_str("visibility:hidden;");
     }
-    let cursor = kebab(&format!("{:?}", s.cursor));
+    let cursor = s.cursor.name();
     if cursor != "auto" {
         let _ = write!(css, "cursor:{cursor};");
     }

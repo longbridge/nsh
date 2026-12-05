@@ -31,6 +31,33 @@ test("the network is the browser's link, none while it is offline", () => {
   assert.deepEqual(webNetwork(undefined).kind, "unknown");
 });
 
+test("an image's placeholder stays while a source that replaced a fading one loads", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  const classes = () => {
+    const names = new Set();
+    return {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle: (name, on) => (on ? names.add(name) : names.delete(name)),
+    };
+  };
+  const img = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const ph = { style: {}, src: "", classList: classes(), removeAttribute() {}, getAttribute() {} };
+  const el = { _id: 1, _img: img, _ph: ph, _events: new Set(), classList: classes(), insertBefore() {}, append() {} };
+  player.views = new Map([[1, el]]);
+  player.op_img([, 1, "https://a.test/1.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(100);
+  player.op_img([, 1, "https://a.test/2.jpg", "cover", "https://a.test/ph.jpg", 0, 300, ""]);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), false, "the placeholder shows while the new source loads");
+  player.imageLoaded(el, img);
+  t.mock.timers.tick(300);
+  assert.equal(ph.classList.contains("nsh-hidden"), true, "the placeholder fades out once the new source has loaded");
+});
+
 /** A player on a fake engine; `sent` holds `[name, payload]` of the events it got. */
 function fakePlayer(options = {}) {
   const sent = [];
@@ -293,6 +320,116 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+test("an app replacing a field's text keeps the caret where the user types", () => {
+  const { player, sent } = fakePlayer();
+  const ranges = [];
+  const field = {
+    _count: 0,
+    _value: "abc",
+    selectionStart: 1,
+    selectionEnd: 1,
+    get value() { return this._value; },
+    set value(text) {
+      this._value = text;
+      this.selectionStart = this.selectionEnd = text.length;
+    },
+    setSelectionRange(start, end) {
+      ranges.push([start, end]);
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    removeAttribute() {},
+  };
+  const el = { _field: field, _id: 1, _events: new Set(["onSelectionChange"]) };
+  player.view = () => el;
+  globalThis.document = { activeElement: field };
+  try {
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 1);
+    assert.equal(field.selectionEnd, 1);
+    assert.deepEqual(sent, [["onSelectionChange", { start: 1, end: 1 }]]);
+
+    field.value = "abc";
+    player.op_iv(["iv", 1, "abc-1", field._count]);
+    assert.equal(field.selectionStart, 5);
+    assert.equal(field.selectionEnd, 5);
+
+    field.value = "abcdef";
+    field.selectionStart = field.selectionEnd = 4;
+    player.op_iv(["iv", 1, "ab", field._count]);
+    assert.equal(field.selectionStart, 2);
+    assert.equal(field.selectionEnd, 2);
+
+    field.value = "ab";
+    field.selectionStart = field.selectionEnd = 1;
+    player.op_iv(["iv", 1, "😀😀", field._count]);
+    assert.equal(field.selectionStart, 0);
+    assert.equal(field.selectionEnd, 0);
+
+    ranges.length = 0;
+    field.value = "abc";
+    field.selectionStart = field.selectionEnd = 1;
+    document.activeElement = {};
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 3);
+    assert.equal(field.selectionEnd, 3);
+    assert.deepEqual(ranges, []);
+
+    const email = {
+      _count: 0,
+      value: "abc",
+      selectionStart: null,
+      selectionEnd: null,
+      setSelectionRange() { throw new Error("email inputs have no selection"); },
+      removeAttribute() {},
+    };
+    el._field = email;
+    document.activeElement = email;
+    assert.doesNotThrow(() => player.op_iv(["iv", 1, "ABC", email._count]));
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("insertText leaves a read-only input as it is and still edits a writable one", () => {
+  const { player } = fakePlayer();
+  const focused = [];
+  const inserted = [];
+  const dispatched = [];
+  const field = {
+    readOnly: true,
+    value: "keep",
+    selectionStart: 4,
+    selectionEnd: 4,
+    focus() { focused.push("focus"); },
+    setRangeText(...args) {
+      inserted.push(args);
+      this.value = this.value.slice(0, args[1]) + args[0] + this.value.slice(args[2]);
+    },
+    dispatchEvent(event) { dispatched.push(event.type); },
+  };
+  player.view = () => ({ _field: field });
+  const savedDocument = globalThis.document;
+  globalThis.document = { activeElement: null, execCommand: () => false };
+  try {
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keep");
+    assert.deepEqual(inserted, []);
+    assert.deepEqual(dispatched, []);
+    assert.deepEqual(focused, []);
+
+    field.readOnly = false;
+    player.op_cmd([0, 1, "insertText", "x"]);
+    assert.equal(field.value, "keepx");
+    assert.deepEqual(inserted, [["x", 4, 4, "end"]]);
+    assert.deepEqual(dispatched, ["input"]);
+    assert.deepEqual(focused, ["focus"]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 /** The files a `withFiles` table at `table` lists: each one's bytes. */
 function filesAt(memory, table, count) {
   const view = new DataView(memory.buffer, table, count * 8);
@@ -453,6 +590,56 @@ test("a picked file's bytes are taken over by the engine and let go by the page"
   // Only the names and types are freed by the page.
   assert.equal(frees.filter(([ptr]) => picked.some((p) => p.ptr === ptr)).length, 0);
   assert.equal(frees.length, 4);
+});
+
+test("a picked image is encoded to the compatible format and keeps its name for the core", async () => {
+  const saved = [globalThis.createImageBitmap, globalThis.OffscreenCanvas];
+  globalThis.createImageBitmap = async () => ({ width: 400, height: 300, close() {} });
+  globalThis.OffscreenCanvas = class {
+    constructor(width, height) {
+      Object.assign(this, { width, height });
+    }
+    getContext() {
+      return { drawImage() {} };
+    }
+    async convertToBlob({ type }) {
+      return new Blob([`${this.width}x${this.height}`], { type });
+    }
+  };
+  try {
+    const { player } = fakePlayer();
+    const file = (name, type, bytes = [1, 2, 3, 4]) => ({
+      name,
+      type,
+      lastModified: 1,
+      arrayBuffer: () => Promise.resolve(new Uint8Array(bytes).buffer),
+    });
+    const picked = (name, type, maxDimension = 0, quality = -1, current = false, bytes) =>
+      player.preparePicked(file(name, type, bytes), maxDimension, quality, current);
+
+    // An AVIF is not compatible: a JPEG, its name left for the core to change.
+    const avif = await picked("photo.avif", "image/avif");
+    assert.deepEqual([avif.type, avif.name, avif.width, avif.height], ["image/jpeg", "photo.avif", 400, 300]);
+    // The app asked for the current format: kept as it is.
+    const kept = await picked("photo.avif", "image/avif", 0, -1, true, [5, 6]);
+    assert.deepEqual([kept.type, kept.name, kept.width, kept.height], ["image/avif", "photo.avif", 400, 300]);
+    assert.deepEqual([...kept.bytes], [5, 6]);
+    // A PNG larger than the limit is scaled and stays a PNG.
+    const png = await picked("photo.png", "image/png", 100);
+    assert.deepEqual([png.type, png.name, png.width, png.height], ["image/png", "photo.png", 100, 75]);
+    // A JPEG with a quality is encoded again.
+    const jpeg = await picked("photo.jpg", "image/jpeg", 0, 0.5);
+    assert.deepEqual([jpeg.type, jpeg.name], ["image/jpeg", "photo.jpg"]);
+    // A compatible format with nothing asked is kept.
+    const webp = await picked("photo.webp", "image/webp");
+    assert.deepEqual([webp.type, webp.name, webp.width, webp.height], ["image/webp", "photo.webp", 400, 300]);
+    // A name without an extension is not cut at its last dot.
+    const named = await picked("v1.2 draft", "image/jpeg", 0, 0.5);
+    assert.deepEqual([named.type, named.name], ["image/jpeg", "v1.2 draft"]);
+  } finally {
+    globalThis.createImageBitmap = saved[0];
+    globalThis.OffscreenCanvas = saved[1];
+  }
 });
 
 test("a textarea reports its scrolling only while a bar of the app's follows it", () => {
@@ -1063,6 +1250,127 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let answer;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { readText: () => new Promise((resolve) => (answer = resolve)) } },
+  });
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.readClipboard(7, false);
+    player.app = 2;
+    answer("late");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.readClipboard(8, false);
+    answer("now");
+    await current;
+    assert.deepEqual(sent, [["onClipboard", { id: 8, has: true, text: "now" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  }
+});
+
+test("an eyedropper answer for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "EyeDropper");
+  let answer;
+  globalThis.EyeDropper = class {
+    open() {
+      return new Promise((resolve) => (answer = resolve));
+    }
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.pickScreenColor(7);
+    player.app = 2;
+    answer({ sRGBHex: "#112233" });
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.pickScreenColor(8);
+    answer({ sRGBHex: "#445566" });
+    await current;
+    assert.deepEqual(sent, [["onScreenColor", { id: 8, color: 0x445566ff }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "EyeDropper", saved);
+    else delete globalThis.EyeDropper;
+  }
+});
+
+test("a notification permission for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  let answer;
+  globalThis.window = {
+    Notification: {
+      permission: "default",
+      requestPermission: () => new Promise((resolve) => (answer = resolve)),
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.notificationPermission(7, true);
+    player.app = 2;
+    answer("granted");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.notificationPermission(8, true);
+    answer("denied");
+    await current;
+    assert.deepEqual(sent, [["onNotification", { id: 8, permission: "denied" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("a notification press for a replaced app is dropped", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  globalThis.window = {
+    focus() {},
+    Notification: class {
+      static permission = "granted";
+      constructor() {
+        shown.push(this);
+      }
+      close() {}
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    player.showNotification(7, "old", "Old", "", false);
+    sent.length = 0;
+    player.app = 2;
+    shown[0].onclick();
+    assert.deepEqual(sent, []);
+    player.showNotification(8, "new", "New", "", false);
+    sent.length = 0;
+    shown[1].onclick();
+    assert.deepEqual(sent, [["onNotification", { pressed: "new" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("reset forgets a replaced app's notifications without closing them", () => {
+  const { player } = fakePlayer();
+  const notification = { closed: false, close() { this.closed = true; } };
+  player.notifications = new Map([["old", notification]]);
+  resettable(player);
+  player.askBeforeLeaving = () => {};
+  player.watchPageEnd = () => {};
+  player.reset();
+  assert.equal(notification.closed, false);
+  assert.equal(player.notifications.size, 0);
+});
+
 test("a browser-cancelled pan reports cancellation rather than a release", () => {
   for (const [cancelled, phase] of [[true, 3], [false, 2]]) {
     const { player } = fakePlayer();
@@ -1442,6 +1750,19 @@ test("setAccessibilityFocus leaves the keyboard focus in a field the user is typ
   }
 });
 
+test("announce writes messages that arrive together in order", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { player } = fakePlayer();
+  player.live = { textContent: "" };
+  player.announce("First");
+  player.announce("Second");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "First\nSecond");
+  player.announce("Third");
+  t.mock.timers.tick(50);
+  assert.equal(player.live.textContent, "Third");
+});
+
 test("blur takes the focus off its own view only; the root's off any", () => {
   const { player } = fakePlayer();
   const focusable = (children = []) => {
@@ -1487,6 +1808,104 @@ test("blur takes the focus off its own view only; the root's off any", () => {
     delete globalThis.document;
   }
 });
+
+for (const exitMotion of [false, true]) {
+  test(`a keyboard opening focuses a menu's reused first item${exitMotion ? " after its exit motion" : ""}`, () => {
+    const saved = [globalThis.document, globalThis.Animation];
+    globalThis.Animation = class {};
+    const page = {};
+    const element = (id) => {
+      const el = {
+        _id: id,
+        _kind: "view",
+        children: [],
+        parentNode: null,
+        tabIndex: 0,
+        style: {},
+        focusCalls: [],
+        get isConnected() {
+          let at = this;
+          while (at.parentNode) at = at.parentNode;
+          return at === page;
+        },
+        insertBefore(child, ref) {
+          child.remove();
+          const at = ref ? this.children.indexOf(ref) : this.children.length;
+          this.children.splice(at < 0 ? this.children.length : at, 0, child);
+          child.parentNode = this;
+        },
+        remove() {
+          if (!this.parentNode) return;
+          if (this.contains(document.activeElement)) document.activeElement = page;
+          const siblings = this.parentNode.children;
+          siblings.splice(siblings.indexOf(this), 1);
+          this.parentNode = null;
+        },
+        contains(other) {
+          return other === this || this.children.some((child) => child.contains(other));
+        },
+        querySelectorAll() {
+          return this.children.flatMap((child) => [child, ...child.querySelectorAll()]);
+        },
+        focus() {
+          this.focusCalls.push({ connected: this.isConnected, leftWith: !!this._leftWith, tabIndex: this.tabIndex });
+          if (this.isConnected) document.activeElement = this;
+        },
+      };
+      return el;
+    };
+    Object.assign(page, element(1), { isConnected: true });
+    const popup = element(2);
+    const item = element(3);
+    const trigger = element(4);
+    page.insertBefore(trigger, null);
+    globalThis.document = { activeElement: trigger, body: page };
+    try {
+      const { player } = fakePlayer();
+      Object.assign(player, {
+        root: page,
+        views: new Map([[1, page], [2, popup], [3, item], [4, trigger]]),
+        mouseTracked: new Set(),
+        wheelTracked: new Set(),
+        removals: [],
+        disappearing: [],
+        changedStacks: new Set(),
+        endLayoutAnimation() {},
+        screenGone() {},
+      });
+      player.op_x = () => (player.layoutAnimation = null);
+      const open = (reinsertItem) => player.apply([
+        ...(exitMotion && reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ["i", 1, 2],
+        ...(reinsertItem ? [] : [["i", 2, 3]]),
+        ...(!exitMotion || !reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ...(reinsertItem ? [["i", 2, 3]] : []),
+      ]);
+      const close = (withItem) => player.apply([
+        ...(exitMotion ? [["la", true, true, true]] : []),
+        ["r", 2],
+        ...(exitMotion ? [["x"]] : []),
+        ...(withItem ? [["r", 3]] : []),
+        ["cmd", 4, "focus"],
+      ]);
+
+      open(false);
+      assert.equal(document.activeElement, item, "the first opening");
+      close(exitMotion);
+      open(exitMotion);
+      if (!exitMotion) {
+        assert.equal(document.activeElement, item, "the second opening");
+        close(true);
+        open(true);
+      }
+      assert.equal(item.tabIndex, 0, "the reused item is still a Tab stop");
+      assert.equal(document.activeElement, item, "every later keyboard opening");
+      assert.deepEqual(item.focusCalls.at(-1), { connected: true, leftWith: false, tabIndex: 0 });
+    } finally {
+      [globalThis.document, globalThis.Animation] = saved;
+    }
+  });
+}
 
 test("a touch whose press focused a field leaves the focus there", () => {
   const { player } = fakePlayer();
@@ -2275,6 +2694,47 @@ test("a replaced app's open alert does not take the next app's keys", () => {
     delete globalThis.document;
   }
 });
+
+test("on a Mac, Cmd+Left goes back in the app when it keeps no history entries", async () => {
+  // `APPLE` is read from `navigator` as nsh.js imports, so this copy sees a
+  // Mac wherever the test itself runs.
+  const mac = `const navigator = { platform: "MacIntel", userAgentData: undefined };\n`;
+  const { Player: MacPlayer } = await import(
+    `data:text/javascript,${encodeURIComponent(`${mac}${source}\nexport { Player, keyCode, runtimeSheet, charLength, clipChars, webNetwork, imageDensity };`)}`
+  );
+  const { player } = keyPlayer();
+  // The same player, its methods from the copy that sees a Mac.
+  Object.setPrototypeOf(player, MacPlayer.prototype);
+  player.history = false;
+  const backs = [];
+  player.back = () => {
+    backs.push("back");
+    return true;
+  };
+  keyFocus(player);
+  const press = (fields) => {
+    let prevented = false;
+    player.keyDown(keyEvent({ preventDefault() { prevented = true; }, stopPropagation() {}, ...fields }));
+    return prevented;
+  };
+  try {
+    assert.equal(press({ key: "ArrowLeft", code: "ArrowLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back"], "Cmd+Left goes back in the app");
+    assert.equal(press({ key: "[", code: "BracketLeft", metaKey: true }), true);
+    assert.deepEqual(backs, ["back", "back"], "Cmd+[ still goes back");
+    // These stay the browser's: no app back, no default taken.
+    for (const fields of [
+      { key: "ArrowLeft", code: "ArrowLeft", metaKey: true, shiftKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true },
+    ]) {
+      assert.equal(press(fields), false);
+    }
+    assert.deepEqual(backs, ["back", "back"], "the other combinations are the browser's");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /**
  * Runs `f` in a page with a window of 1280 × 720 whose system UI covers 44
  * points at the top and 34 at the bottom; `f` gets the `ResizeObserver`s
@@ -2435,6 +2895,55 @@ test("alerts stay above a dialog presented over the window after them", () => {
   });
 });
 
+test("an alert describes its message, unless the message is its title", () => {
+  const saved = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    body: {},
+    createElement: (tag) => {
+      const el = Object.assign(fakeElement(tag), { focus() {} });
+      el.classList.add = () => {};
+      Object.defineProperty(el, "firstChild", { get() { return this.childNodes[0] ?? null; } });
+      return el;
+    },
+  };
+  try {
+    const { player } = fakePlayer();
+    Object.assign(player, {
+      root: { contains: () => false, append() {} },
+      scopeFocus() {},
+      viewportDialogs: false,
+      dialogs: [],
+    });
+    const open = (title, message, sheet = false) => {
+      player.dialog(7, title, message, ["Cancel"], ["cancel"], true, sheet);
+      return player.dialogs.at(-1).childNodes[0];
+    };
+    const alert = open("Delete the project?", "This cannot be undone.");
+    const text = alert.childNodes.find((el) => el.localName === "p");
+    assert.equal(text.textContent, "This cannot be undone.");
+    assert.ok(alert.getAttribute("aria-describedby"));
+    assert.equal(alert.getAttribute("aria-describedby"), text.getAttribute("id"));
+
+    const untitled = open(null, "This cannot be undone.");
+    assert.equal(untitled.getAttribute("aria-describedby"), null);
+    assert.equal(untitled.getAttribute("aria-label"), "This cannot be undone.");
+
+    const sheet = open("Delete the project?", "This cannot be undone.", true);
+    const head = sheet.childNodes[0].childNodes[0];
+    const span = head.childNodes.find((el) => el.localName === "span");
+    assert.equal(span.textContent, "This cannot be undone.");
+    assert.ok(sheet.getAttribute("aria-describedby"));
+    assert.equal(sheet.getAttribute("aria-describedby"), span.getAttribute("id"));
+
+    const untitledSheet = open(null, "This cannot be undone.", true);
+    assert.equal(untitledSheet.getAttribute("aria-describedby"), null);
+    assert.equal(untitledSheet.getAttribute("aria-label"), "This cannot be undone.");
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("a press in a dialog over the window reports its place in the window", () => {
   inPage(() => {
     for (const [viewport, pagePosition] of [[true, { x: 642, y: 321 }], [false, { x: 542, y: -79 }]]) {
@@ -2552,6 +3061,47 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
   });
 });
 
+/** A player whose only scroll view snaps at 0, 300, 600 and 900, with
+ * `snapTo` recording where it goes instead of scrolling. */
+function snapScrollPlayer(scrollTop) {
+  const { player } = fakePlayer();
+  const el = {
+    _kind: "scroll",
+    _snapPoints: [0, 300, 600, 900],
+    scrollTop,
+    scrollHeight: 1200,
+    clientHeight: 300,
+  };
+  const targets = [];
+  player.scrollChain = () => [el];
+  player.snapTo = (_el, target) => {
+    targets.push(target);
+    return true;
+  };
+  player.call = () => {};
+  return { player, targets };
+}
+
+test("End takes a snapping scroll view to its last snap point", () => {
+  const { player, targets } = snapScrollPlayer(300);
+  assert.equal(player.scrollKey({ key: "End", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [900]);
+});
+
+test("Home takes a snapping scroll view to its first snap point", () => {
+  const { player, targets } = snapScrollPlayer(600);
+  assert.equal(player.scrollKey({ key: "Home", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [0]);
+});
+
+test("Page Down and the down arrow still take a snapping scroll view one point on", () => {
+  for (const key of ["PageDown", "ArrowDown"]) {
+    const { player, targets } = snapScrollPlayer(300);
+    assert.equal(player.scrollKey({ key, shiftKey: false }, {}), true);
+    assert.deepEqual(targets, [600], key);
+  }
+});
+
 test("the page does not scroll under a dialog or an alert over the window", () => {
   const cases = [
     [true, true, true],
@@ -2628,6 +3178,60 @@ test("data that does not load reaches the engine as none", async () => {
     console.warn = warn;
   }
   assert.deepEqual(handed, [["syntaxes", [], 0]]);
+});
+
+test("fs exists is false for a missing path or one through a file, and true for a file", async () => {
+  const { player } = fakePlayer();
+  const failure = (name) => Object.assign(new Error(name), { name });
+  const directory = (entries = new Map()) => ({
+    kind: "directory",
+    async getDirectoryHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "file") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = directory();
+      entries.set(name, created);
+      return created;
+    },
+    async getFileHandle(name, { create = false } = {}) {
+      const entry = entries.get(name);
+      if (entry?.kind === "directory") throw failure("TypeMismatchError");
+      if (entry) return entry;
+      if (!create) throw failure("NotFoundError");
+      const created = { kind: "file" };
+      entries.set(name, created);
+      return created;
+    },
+  });
+  const root = directory(new Map([["cache", { kind: "file" }]]));
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode("app"));
+  const namespace = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+  const apps = directory(new Map([[namespace, root]]));
+  const origin = directory(new Map([["nsh-files", apps]]));
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { storage: { getDirectory: async () => origin } },
+  });
+  let answer;
+  player.wasm.nsh_filesystem_reply = (_id, p, l) => {
+    answer(JSON.parse(player.str(p, l)));
+    return -1;
+  };
+  player.call = (f) => f(player.wasm);
+  const exists = async (id, path) => {
+    const reply = new Promise((resolve) => { answer = resolve; });
+    player.filesystemStart(id, { op: "exists", path, namespace: "app" }, new Uint8Array());
+    return reply;
+  };
+  try {
+    assert.deepEqual(await exists(1, "cache/index.json"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(2, "missing/x"), { kind: "exists", value: false });
+    assert.deepEqual(await exists(3, "cache"), { kind: "exists", value: true });
+  } finally {
+    Object.defineProperty(globalThis, "navigator", saved);
+  }
 });
 
 test("a paused WebSocket holds its events, in order, until the engine resumes it", async () => {
@@ -3223,6 +3827,35 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
   });
 });
 
+test("a resized scroll view places its snap points for the new viewport", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => Object.assign(fakeElement(tag), { remove() {} }) };
+  try {
+    const { player } = fakePlayer();
+    const classes = new Set();
+    const el = {
+      _kind: "scroll",
+      _horizontal: true,
+      _content: [3000, 200],
+      _frame: [0, 0, 400, 200],
+      _behavior: { snapInterval: 300, snapAlignment: "center", snapOffsets: [], paging: false },
+      classList: {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
+      append() {},
+    };
+    Object.assign(player, { view: () => el, placeFrame() {}, readingChanged() {}, seenByKeys: () => null });
+    player.snapMarkers(el);
+    player.op_f([0, 2, 0, 0, 800, 200]);
+    assert.deepEqual(el._snapPoints, [0, 50, 350, 650, 950, 1250, 1550, 1850, 2150, 2200]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
   const { player } = fakePlayer();
   const scroll = (behavior) => ({
@@ -3629,6 +4262,139 @@ test("a canvas that drew a cross-origin image is left out of shaders' pictures",
     globalThis.getComputedStyle = savedStyle;
   }
   assert.deepEqual(drawn, ["clean"]);
+});
+
+test("an image whose download failed is requested again when the canvas gets a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "the first drawing asks for it");
+    assert.deepEqual(drawn, [], "it draws nothing before it loads");
+    made[0].onerror();
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+    made[1].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[1]], "and it draws once that one loads");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image whose download failed is not requested again by a redraw an animated value causes", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => new Proxy({}, { get: () => () => {} }) },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onerror();
+    player.op_a(["a", view._id, "canvas:0", "0.5"]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "an animated redraw does not ask again");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 2, "a new drawing asks again");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
+});
+
+test("an image that loaded is not requested again by a new drawing", () => {
+  const { player } = fakePlayer();
+  const made = [];
+  class StubImage {
+    constructor() {
+      made.push(this);
+      this.naturalWidth = 10;
+      this.naturalHeight = 10;
+    }
+    removeAttribute() {}
+    onload() {}
+    onerror() {}
+  }
+  const drawn = [];
+  const cx = new Proxy({}, { get: (_, name) => (name === "drawImage" ? (...args) => drawn.push(args[0]) : () => {}) });
+  const view = {
+    _id: 7,
+    _frame: [0, 0, 10, 10],
+    _slots: [],
+    _canvas: { width: 0, height: 0, getContext: () => cx },
+  };
+  player.images = new Map();
+  player.view = (id) => (id === view._id ? view : null);
+  const frames = [];
+  const saved = [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio];
+  globalThis.Image = StubImage;
+  globalThis.requestAnimationFrame = (callback) => frames.push(callback);
+  globalThis.location = { href: "https://app.example/", origin: "https://app.example" };
+  globalThis.devicePixelRatio = 1;
+  try {
+    const ops = [["drawImage", "https://app.example/a.png", null, 0, 0, 10, 10]];
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    made[0].onload();
+    frames.shift()(16);
+    assert.deepEqual(drawn, [made[0]], "the drawing draws it");
+    player.op_cv(["cv", view._id, ops]);
+    frames.shift()(16);
+    assert.equal(made.length, 1, "a loaded image is not asked for again");
+    assert.deepEqual(drawn, [made[0], made[0]], "and the new drawing draws it");
+  } finally {
+    [globalThis.Image, globalThis.requestAnimationFrame, globalThis.location, globalThis.devicePixelRatio] = saved;
+  }
 });
 
 test("a frame the browser refuses shows the view's children, and the frame goes on with the others", () => {
@@ -4748,6 +5514,31 @@ test("imageDensity ignores query and fragment on remote URLs only", () => {
   // Local paths and asset URIs may contain `?` or `#` in file names.
   assert.equal(imageDensity("/a/b#1@2x.png"), 2);
   assert.equal(imageDensity("asset:/a/b?1@2x.png"), 2);
+});
+
+test("an SVG whose text failed to load gets its color when it is shown again", async (t) => {
+  const { player } = fakePlayer();
+  player.svgTexts = new Map();
+  player.coloredSvgs = new Map();
+  const src = "https://example.test/icon.svg";
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><rect fill="currentColor"/></svg>';
+  const saved = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    if (calls === 1) throw new Error("offline");
+    return { ok: true, text: async () => svg };
+  };
+  t.after(() => {
+    globalThis.fetch = saved;
+  });
+  // A failed download is no text: the first answer is the address itself.
+  assert.equal(await player.svgInColor(src, "red"), src);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // It was not kept, so the next view of the icon loads it and colors it.
+  assert.equal(calls, 1);
+  assert.match(await player.svgInColor(src, "red"), /^blob:/);
+  assert.equal(calls, 2);
 });
 
 test("an offscreen canvas without a context, or the encoder's range error, answers too large", async (t) => {
@@ -6123,6 +6914,89 @@ test("a text drawn as a heading after its links keeps their hover", () => {
   }
 });
 
+test("a tinted image clears its mask and follows its resize mode", async (t) => {
+  const savedDocument = globalThis.document, savedSheet = globalThis.CSSStyleSheet;
+  class Sheet {
+    constructor() { this.cssRules = []; }
+    insertRule(text) {
+      this.cssRules.push({ text, style: {} });
+      return this.cssRules.length - 1;
+    }
+    replaceSync(text) { this.text = text; }
+  }
+  globalThis.CSSStyleSheet = Sheet;
+  globalThis.document = { adoptedStyleSheets: [], head: { append() {} } };
+  const classList = (el, initial = "") => {
+    const names = new Set(initial.split(/\s+/).filter(Boolean));
+    Object.assign(el.classList, {
+      add: (name) => names.add(name),
+      remove: (name) => names.delete(name),
+      contains: (name) => names.has(name),
+      toggle(name, force) {
+        if (force ?? !names.has(name)) names.add(name);
+        else names.delete(name);
+      },
+    });
+  };
+  const imageView = (src, tintClass = null) => {
+    const el = fakeElement("div");
+    const img = fakeElement("img");
+    classList(el, tintClass ?? "");
+    classList(img);
+    Object.assign(el, {
+      _kind: "image", _img: img, _tint: "rgb(255, 0, 0)", _src: src, _tintClass: tintClass, _events: new Set(),
+    });
+    return el;
+  };
+  try {
+    await t.test("removing the source removes the mask", () => {
+      const { player } = fakePlayer();
+      const el = imageView("https://example.test/icon.svg", "nsh-old-tint");
+      player.views = new Map([[8, el]]);
+      player.op_img([, 8, null, "contain", null, 0, 0, "", null]);
+      assert.equal(el.classList.contains("nsh-old-tint"), false);
+      assert.equal(el._tintClass, null);
+    });
+    await t.test("the same source follows a new resize mode", () => {
+      const { player } = fakePlayer();
+      const el = imageView(null);
+      player.views = new Map([[8, el]]);
+      player.setImageSource = () => {};
+      const uri = "https://example.test/icon.svg";
+      player.op_img([, 8, uri, "contain", null, 0, 0, "", null]);
+      const contain = el._tintClass;
+      assert.ok(contain);
+      player.op_img([, 8, uri, "cover", null, 0, 0, "", null]);
+      assert.notEqual(el._tintClass, contain);
+    });
+  } finally {
+    globalThis.document = savedDocument;
+    globalThis.CSSStyleSheet = savedSheet;
+  }
+});
+
+test("a text drawn as a heading after its links keeps their focus", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag) };
+  try {
+    const { player } = fakePlayer();
+    const focused = [];
+    player.linkFocus = (el, node) => focused.push([el, node]);
+    player.views = new Map();
+    const el = fakeElement("div", { class: "nsh-v" });
+    Object.assign(el, { _id: 8, _kind: "text" });
+    player.views.set(8, el);
+    player.installLinkFocus(el);
+    const heading = player.retag(el, "h2");
+    const run = { _link: { node: 10, stop: true }, matches: () => true };
+    fire(heading, "focusin", { target: run });
+    fire(heading, "focusout", { target: run });
+    assert.deepEqual(focused, [[heading, 10], [heading, null]]);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("a click with a modifier key on a link is the browser's: the link takes no press", () => {
   inPage(() => {
     globalThis.document.elementFromPoint = () => null;
@@ -6572,6 +7446,52 @@ test("window blur resets hoverButtons and cancels all active pointers", () => {
   }
 });
 
+test("window blur lets go of a Space press on a focused control", () => {
+  const windowListeners = new Map();
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const noop = () => {};
+  globalThis.window = {
+    addEventListener: (type, fn) => windowListeners.set(type, fn),
+  };
+  globalThis.document = {
+    addEventListener: noop,
+    createElement: (tag) => fakeElement(tag),
+  };
+  try {
+    const { player } = fakePlayer();
+    player.root = fakeElement("div");
+    player.installFileDrop = noop;
+    player.installInput();
+    // Space went down on the focused view and the page never sees its keyup:
+    // no `onPress`, and the long-press timer goes with `pressOut`.
+    const view = { _id: 7 };
+    const outs = [];
+    const states = [];
+    player.pointers = new Map();
+    player.keyPress = { press: view, states: [view] };
+    player.pressOut = (p, inside) => outs.push([p.press, inside]);
+    player.setState = (v, bit, on) => states.push([v, bit, on]);
+    const onBlur = windowListeners.get("blur");
+    assert.equal(typeof onBlur, "function", "registers window blur listener");
+    onBlur();
+    assert.deepEqual(outs, [[view, false]], "the press ends outside once");
+    assert.deepEqual(states, [[view, 1, false]], "the PRESSED state clears");
+    assert.equal(player.keyPress, null, "no press stays pending");
+    // The keyup that never came reports nothing more afterwards.
+    player.modifiersChanged = noop;
+    player.takesKeys = () => false;
+    player.keyUp({ key: " " });
+    assert.deepEqual(outs, [[view, false]], "the lost keyup does not press out again");
+    assert.deepEqual(states, [[view, 1, false]]);
+  } finally {
+    if (savedWindow === undefined) delete globalThis.window;
+    else globalThis.window = savedWindow;
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("point, corner, wheel, context menu, pinch, and scrollbar drag undo ancestor CSS zoom", () => {
   const savedStyle = globalThis.getComputedStyle;
   const styles = new Map();
@@ -6836,6 +7756,60 @@ test("registering replaces a component of that name and refuses NSH's own names"
   assert.throws(() => player.registerComponent("embed.map", null), /not a function/);
 });
 
+test("a native component's input takes a mouse click", () => {
+  const { player } = fakePlayer();
+  const root = { _id: 1, parentNode: null };
+  const view = { _id: 4, _component: {}, parentNode: root };
+  const input = { parentNode: view };
+  const plain = { _id: 5, parentNode: root };
+  player.root = root;
+  globalThis.document = { activeElement: null, hasFocus: () => true };
+  let prevented = 0;
+  const event = (target) => ({ target, button: 0, detail: 1, preventDefault: () => prevented++ });
+  try {
+    player.mouseDown(event(input));
+    assert.equal(prevented, 0);
+    player.mouseDown(event(plain));
+    assert.equal(prevented, 1);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test("a native component's input takes editing keys", () => {
+  const { player } = keyPlayer();
+  const view = keyFocus(player);
+  view._component = {};
+  const input = {
+    tagName: "INPUT",
+    parentNode: view,
+    closest: () => null,
+    matches: (selector) => selector === "input, textarea, select",
+    classList: { contains: () => false },
+  };
+  player.root.contains = (el) => el === view || el === input;
+  globalThis.document.activeElement = input;
+  const keys = [];
+  player.wasm.nsh_key = (...args) => {
+    keys.push(args);
+    return -1;
+  };
+  let scrolled = 0;
+  player.scrollKey = () => {
+    scrolled++;
+    return true;
+  };
+  try {
+    player.keyDown(keyEvent({ key: "j", code: "KeyJ", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(keys.length, 1);
+    assert.equal(keys[0][2] & 1, 1);
+    player.keyDown(keyEvent({ key: " ", code: "Space", preventDefault() {}, stopPropagation() {} }));
+    assert.equal(scrolled, 0);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("a player opened at 1.5× keeps that rate when its source loads", (t) => {
   const original = globalThis.Audio;
   t.after(() => { globalThis.Audio = original; });
@@ -6886,6 +7860,69 @@ test("a playing video stops when its source goes away", () => {
   assert.equal(el._progressTimer, 0);
 });
 
+test("a video keeps its other props when the browser refuses its rate", (t) => {
+  const { player } = fakePlayer();
+  const src = "https://example.test/app/movie.mp4";
+  let rate = 1;
+  const video = {
+    get playbackRate() { return rate; },
+    set playbackRate(value) {
+      if (value !== 0 && (value < 0.0625 || value > 16)) throw new DOMException("Unsupported rate", "NotSupportedError");
+      rate = value;
+    },
+  };
+  const el = { _id: 7, _video: video, _src: src, _paused: true, _poster: "" };
+  player.views = new Map([[7, el]]);
+  const props = (rate) => ["video", 7, src, null, true, false, 1, rate, true, "contain", true, 250];
+  const warnings = [];
+  const warn = console.warn;
+  t.after(() => { console.warn = warn; });
+  console.warn = (...args) => warnings.push(args.join(" "));
+  assert.doesNotThrow(() => player.op_video(props(32)));
+  assert.equal(video.loop, true);
+  assert.equal(video.controls, true);
+  assert.equal(video.className, "nsh-fill nsh-fit-contain");
+  assert.equal(video.playbackRate, 1);
+  player.op_video(props(2));
+  assert.equal(video.playbackRate, 2);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /32/);
+});
+
+test("a playing video follows a changed progress interval", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { player, sent } = fakePlayer();
+  const video = Object.assign(new EventTarget(), { duration: 10, currentTime: 1, isConnected: true });
+  const el = {
+    _id: 7,
+    _video: video,
+    _events: new Set(["onProgress"]),
+    _src: "https://example.test/app/movie.mp4",
+    _paused: false,
+    _poster: "",
+    _progressInterval: 1000,
+  };
+  player.views = new Map([[7, el]]);
+  player.wireVideo(el, video);
+  video.dispatchEvent(new Event("playing"));
+  player.op_video(["video", 7, "movie.mp4", null, false, false, 1, 1, false, "cover", false, 250]);
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 4);
+
+  sent.length = 0;
+  t.mock.timers.tick(125);
+  player.op_video(["video", 7, "movie.mp4", null, false, false, 0.5, 1, false, "cover", false, 250]);
+  t.mock.timers.tick(125);
+  assert.equal(sent.length, 1);
+
+  video.dispatchEvent(new Event("pause"));
+  el._paused = true;
+  sent.length = 0;
+  player.op_video(["video", 7, "movie.mp4", null, true, false, 0.5, 1, false, "cover", false, 1000]);
+  t.mock.timers.tick(1000);
+  assert.equal(sent.length, 0);
+});
+
 test("a live video loads and reports progress with a zero duration", () => {
   const { player, sent } = fakePlayer();
   const video = Object.assign(new EventTarget(), {
@@ -6913,4 +7950,33 @@ test("a Tab that Android sends as 229 still stays in the overlay", () => {
   } finally {
     delete globalThis.document;
   }
+});
+
+test("one Ctrl + wheel notch pinches a view by one step in every browser", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const view = { _id: 7, _gestures: { pinch: true } };
+  const calls = [];
+  const player = Object.create(Player.prototype);
+  player.viewOf = () => view;
+  player.ancestors = () => [view];
+  player.call = (f) => f({ nsh_transform_gesture: (...args) => calls.push(args) });
+  // One event from rest: the scale it reports, then its 150 ms end, so the
+  // next event starts from rest too.
+  const scale = (deltaY, deltaMode) => {
+    calls.length = 0;
+    player.wheelPinch({ target: view, deltaY, deltaMode });
+    const value = calls.find(([, , phase]) => phase === 1)[3];
+    t.mock.timers.tick(150);
+    return value;
+  };
+  const close = (actual, expected, message) =>
+    assert.ok(Math.abs(actual - expected) < 1e-9, `${message}: ${actual} is not ${expected}`);
+  // Chromium sends a mouse notch as about 100 pixels, Firefox as 3 lines.
+  const chromium = scale(100, 0);
+  close(chromium, 1 / 1.1, "a Chromium notch out");
+  close(scale(-100, 0), 1.1, "a Chromium notch in");
+  close(scale(3, 1), chromium, "a Firefox notch out is a Chromium notch");
+  close(scale(-3, 1), 1.1, "a Firefox notch in");
+  // A touchpad pinch sends small pixel deltas, which keep their rate.
+  close(scale(-10, 0), Math.exp(0.1), "a touchpad pinch step");
 });

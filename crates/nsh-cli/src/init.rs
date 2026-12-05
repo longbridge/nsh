@@ -345,7 +345,11 @@ pub(crate) const EXT_DIR: &str = "ext";
 /// The name of the app's own nshm crate in [`EXT_DIR`], and its import
 /// specifier (`My App` → `my-app-native`).
 fn ext_crate(slug: &str) -> String {
-    format!("{slug}-native")
+    if slug.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("app-{slug}-native")
+    } else {
+        format!("{slug}-native")
+    }
 }
 
 /// A valid, non-reserved Cargo name, even for display names containing
@@ -711,6 +715,21 @@ mod tests {
         for file in ["Cargo.toml", "src/lib.rs", "src/main.rs", "native"] {
             assert!(!dir.join(file).exists(), "{file}");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mixed_app_with_a_leading_digit_uses_a_valid_extension_name() {
+        let dir = directory("mixed-digit");
+        init(&dir, Some("2026 Demo".into()), Template::Mixed, None).unwrap();
+        let ext = "app-2026-demo-native";
+        let path = format!("ext/{ext}");
+        assert_eq!(
+            config(&dir)["dependencies"],
+            serde_json::json!({ ext: { "path": path } })
+        );
+        assert!(read(&dir, &format!("{path}/Cargo.toml")).contains(&format!("name = \"{ext}\"")));
+        assert!(read(&dir, "App.tsx").contains(&format!("from \"{ext}\"")));
         fs::remove_dir_all(dir).unwrap();
     }
 

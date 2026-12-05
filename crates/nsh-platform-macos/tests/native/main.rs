@@ -113,6 +113,8 @@ mod press_momentum;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
+mod raised_input_unmount;
+#[cfg(target_os = "macos")]
 mod refresh_dismiss;
 #[cfg(target_os = "macos")]
 mod removed_focus;
@@ -153,6 +155,8 @@ mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
+mod window_escape;
+#[cfg(target_os = "macos")]
 mod window_frames;
 #[cfg(target_os = "macos")]
 mod window_hover;
@@ -162,6 +166,8 @@ mod window_layout;
 mod window_mode_layout;
 #[cfg(target_os = "macos")]
 mod window_press;
+#[cfg(target_os = "macos")]
+mod window_tab_layout;
 #[cfg(target_os = "macos")]
 mod zoom;
 fn main() {
@@ -174,6 +180,8 @@ fn main() {
                 caret_report::run();
             } else if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
+                window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
@@ -198,6 +206,8 @@ fn main() {
                 modal_focus::run();
             } else if std::env::var_os("NSH_NAVIGATION_UNMOUNT_CHECK_ONLY").is_some() {
                 navigation_unmount::run();
+            } else if std::env::var_os("NSH_RAISED_INPUT_UNMOUNT_CHECK_ONLY").is_some() {
+                raised_input_unmount::run();
             } else if std::env::var_os("NSH_GPU_VIEW_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 gpu_view::run();
@@ -345,6 +355,8 @@ fn main() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
                 window_mode_layout::run();
+            } else if std::env::var_os("NSH_WINDOW_TAB_LAYOUT_CHECK_ONLY").is_some() {
+                window_tab_layout::run();
             } else if std::env::var_os("NSH_PRESENTING_CHECK_ONLY").is_some() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
@@ -360,6 +372,7 @@ fn main() {
                 modal_fade::run();
                 modal_focus::run();
                 navigation_unmount::run();
+                raised_input_unmount::run();
                 hover_cursor::run();
                 #[cfg(feature = "shader")]
                 shader_content::run();
@@ -380,6 +393,7 @@ fn main() {
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
+                window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
                 ime::run();
@@ -427,6 +441,7 @@ fn main() {
                 backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
+                window_escape::run();
                 momentum_bounce::run();
                 tap_feedback::run();
                 unbound_animation::run();

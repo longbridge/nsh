@@ -205,7 +205,7 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
-        mounter = new Mounter(this, new Images(this::readAsset));
+        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);

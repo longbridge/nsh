@@ -127,8 +127,10 @@ caret. A double tap selects a word, a triple tap the paragraph. The selection a 
 the system's edit menu opens over the selection with Cut, Copy, Paste and Select All; a tap on the selection opens it
 again, and a tap on the caret opens Paste and Select All. The menu offers only what applies: Select All is left out
 once everything is selected, and a read-only editor offers Copy and Select All. Each action is a transaction of the editor, so the
-toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. Taps,
-keys, input methods and the mouse select as before.
+toolbar's `isActive` follows the selection, `toggleMark` formats it, and undo takes a cut or a paste back. On iOS 17
+and later the keyboard's trackpad (the space bar held down, or two fingers on an iPad's keyboard) moves the caret as
+in a text view, along the line and from line to line, scrolling to keep it in view. Taps, keys, input methods and the
+mouse select as before.
 
 ### A bar over the keyboard
 
