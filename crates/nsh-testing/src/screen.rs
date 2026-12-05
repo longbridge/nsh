@@ -3466,8 +3466,7 @@ impl Screen {
                 return false;
             };
             if let Some(input) = &v.input {
-                return input.config.editable
-                    && v.focusable != Some(false)
+                return v.focusable.unwrap_or(input.config.editable)
                     && !self.disabled_from(id, None);
             }
             // A link in a text view is a stop after it, in text order
@@ -3523,7 +3522,7 @@ impl Screen {
             return false;
         }
         if let Some(input) = &v.input {
-            return input.config.editable && v.focusable != Some(false);
+            return v.focusable.unwrap_or(input.config.editable);
         }
         // A link in a text view is a stop after it, in text order
         // (`TextLink::focus_stop`).
