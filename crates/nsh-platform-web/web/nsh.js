@@ -822,6 +822,7 @@ function cssClass(text, weight = 2) {
 
 /** Restores a view's inline transform to its active animation or static style transform. */
 function restoreTransform(el) {
+  el._slideHidden = false;
   const base = el._animation?.transform || el._transform || "";
   if (el.style.transform !== base) el.style.transform = base;
 }
@@ -3196,7 +3197,7 @@ class Player {
     const nextTransform = transform || "";
     if (nextTransform !== (el._transform || "")) {
       el._transform = nextTransform;
-      if (!el._animation.transform && !el._entering) el.style.transform = nextTransform;
+      if (!el._animation.transform && !el._slideHidden) el.style.transform = nextTransform;
     }
     if (CORNER_SHAPE) {
       // Marks the views a clipping `corner-shape` ancestor must not hide (`.nsh-curve-clip`).
@@ -7544,7 +7545,10 @@ class Player {
   hideModal(el, motion) {
     const frame = el._frame ?? [0, 0, ...this.size];
     const below = (this.viewportDialogs ? frame[3] : this.size[1]) - frame[1];
-    if (motion === "slide") el.style.transform = `translateY(${below}px)`;
+    if (motion === "slide") {
+      el._slideHidden = true;
+      el.style.transform = `translateY(${below}px)`;
+    }
     if (motion === "fade") el.style.opacity = "0";
   }
 

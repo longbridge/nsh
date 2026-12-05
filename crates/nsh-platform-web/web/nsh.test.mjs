@@ -5578,6 +5578,34 @@ test("navigation and modal cleanup restore a view's cached style transform", () 
       rafs.shift()();
       rafs.shift()();
       assert.equal(dialog.style.transform, "scale(0.9)");
+
+      // Fresh non-slide modal (config -> present -> op_s): base transform applies immediately
+      // while transitions are disabled, rather than waiting for enter().
+      for (const motion of ["none", "fade"]) {
+        const fresh = makeEl(4, "modal");
+        player.views = new Map([[4, fresh]]);
+        player.placeCorners = () => {};
+        player.op_mc(["mc", 4, motion, true]);
+        player.present(fresh);
+        assert.equal(fresh.style.transition, "none");
+        player.op_s(["s", 4, "nsh-11111111", null, null, "scale(0.9)"]);
+        assert.equal(fresh.style.transform, "scale(0.9)");
+        rafs.shift()();
+        rafs.shift()();
+        assert.equal(fresh.style.transform, "scale(0.9)");
+      }
+
+      // Fresh slide modal (config -> present -> op_s): stays offscreen until enter(), then restores.
+      const sliding = makeEl(5, "modal");
+      player.views = new Map([[5, sliding]]);
+      player.placeCorners = () => {};
+      player.op_mc(["mc", 5, "slide", true]);
+      player.present(sliding);
+      player.op_s(["s", 5, "nsh-11111111", null, null, "scale(0.9)"]);
+      assert.equal(sliding.style.transform, "translateY(600px)");
+      rafs.shift()();
+      rafs.shift()();
+      assert.equal(sliding.style.transform, "scale(0.9)");
     } finally {
       globalThis.requestAnimationFrame = savedRaf;
       globalThis.setTimeout = savedSetTimeout;
