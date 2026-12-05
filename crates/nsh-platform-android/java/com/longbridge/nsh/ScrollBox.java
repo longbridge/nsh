@@ -26,6 +26,13 @@ import android.widget.ScrollView;
  * effect) whose content box is sized by the core, plus pull to refresh,
  * paging and snapping, drag / momentum events and
  * `keyboardShouldPersistTaps`.
+ *
+ * Pull to refresh looks like Material's swipe-to-refresh: the content stays
+ * where it is and a round indicator (a spinner on a raised disc) comes down
+ * from the top edge with the pull, resting below it while refreshing. An app
+ * that draws its own indicator (`refreshIndicator`) gets the room for it
+ * instead: the content moves down with the pull and keeps that room while
+ * refreshing.
  */
 @SuppressLint("ViewConstructor")
 final class ScrollBox extends FrameLayout implements Node {
@@ -55,9 +62,14 @@ final class ScrollBox extends FrameLayout implements Node {
     int dismissMode; // 0 none, 1 on drag, 2 interactive
     private FrameLayout scroller;
     final Content content;
+    /** The platform's refresh indicator: a spinner on a raised disc ({@link #disc}). */
     private final ProgressBar spinner;
+    private final android.graphics.drawable.GradientDrawable disc = new android.graphics.drawable.GradientDrawable();
     private boolean refreshing;
-    /** Content offset while pulling or refreshing (px). */
+    /**
+     * How far it is pulled past its top, or the travel kept while refreshing (px): the platform's indicator comes
+     * down this far from above the top edge; an app's own indicator gets it as the content's offset.
+     */
     private float pull;
     private boolean pulling;
     private float startY;
@@ -147,7 +159,14 @@ final class ScrollBox extends FrameLayout implements Node {
         spinner = new ProgressBar(context);
         spinner.setIndeterminate(true);
         spinner.setVisibility(GONE);
-        int size = Math.round(28 * mounter.density);
+        float d = mounter.density;
+        int size = Math.round(DISC * d);
+        int padding = Math.round(DISC_PADDING * d);
+        disc.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        spinner.setBackground(disc);
+        spinner.setPadding(padding, padding, padding, padding);
+        // Raised above the content (drawn and touched over it), as Material's indicator is.
+        spinner.setElevation(DISC_ELEVATION * d);
         addView(spinner, new LayoutParams(size, size, android.view.Gravity.CENTER_HORIZONTAL | android.view.Gravity.TOP));
         content.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> payOwed());
         build();
@@ -1235,24 +1254,34 @@ final class ScrollBox extends FrameLayout implements Node {
     private boolean zooms, bouncesZoom = true, pinch = true, centerContent;
     private float minZoom = 1, maxZoom = 1;
 
-    /** Pull to refresh: whether the spinner shows, where (dp) a pull refreshes and the room kept while refreshing. */
+    /**
+     * The platform's indicator (Material's swipe-to-refresh, dp): the disc's size, the room around its spinner, its
+     * elevation, where its top rests below the top edge while refreshing, and how far past that a pull drags it.
+     */
+    private static final float DISC = 40, DISC_PADDING = 8, DISC_ELEVATION = 6, DISC_REST = 24, DISC_STRETCH = 32;
+
+    /**
+     * Pull to refresh: whether the platform's indicator shows, where (dp) a pull refreshes and the travel kept while
+     * refreshing (the disc's rest; an app's own indicator, the room above the content).
+     */
     private boolean refreshIndicator = true;
-    private float refreshThreshold = 64, refreshInset = 56;
+    private float refreshThreshold = DISC + DISC_REST, refreshInset = DISC + DISC_REST;
 
     /** `refreshIndicator`: the app draws its own, {@code height} dp tall, in place of the spinner. */
     void setRefresh(boolean own, float height) {
-        float inset = own ? height : 56;
+        float inset = own ? height : DISC + DISC_REST;
         boolean changed = refreshIndicator == own || inset != refreshInset;
         refreshIndicator = !own;
-        refreshThreshold = own ? height : 64;
+        refreshThreshold = own ? height : DISC + DISC_REST;
         refreshInset = inset;
         if (!changed) return;
         if (own) {
             spinner.setVisibility(GONE);
         } else if (refreshing) {
-            spinner.setVisibility(VISIBLE);
-            spinner.setAlpha(1);
+            showSpinner(1);
         }
+        // The content moves only for an app's own indicator.
+        place();
         // A refresh in progress keeps the room of the indicator now showing.
         if (refreshing && !pulling) animatePull(inset * mounter.density, null);
     }
@@ -1847,14 +1876,13 @@ final class ScrollBox extends FrameLayout implements Node {
             case MotionEvent.ACTION_MOVE:
                 // Resistance like a rubber band.
                 setPull(Math.max(0, (e.getY() - startY) * 0.5f));
-                if (refreshIndicator) {
-                    spinner.setVisibility(VISIBLE);
-                    spinner.setAlpha(Math.min(1, pull / (refreshThreshold * d)));
-                }
+                if (refreshIndicator) showSpinner(Math.min(1, pull / (refreshThreshold * d)));
                 return true;
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 pulling = false;
+                // The disc stops short of a long pull: let go, it heads back from where it is, not after a pause.
+                if (refreshIndicator) setPull(Math.min(pull, discTravel()));
                 if (pull >= refreshThreshold * d) {
                     setRefreshing(true);
                     mounter.event(id, Native.REFRESH);
@@ -1871,10 +1899,7 @@ final class ScrollBox extends FrameLayout implements Node {
         refreshing = on;
         float d = mounter.density;
         if (on) {
-            if (refreshIndicator) {
-                spinner.setVisibility(VISIBLE);
-                spinner.setAlpha(1);
-            }
+            if (refreshIndicator) showSpinner(1);
             animatePull(refreshInset * d, null);
         } else {
             animatePull(0, () -> spinner.setVisibility(GONE));
@@ -1884,10 +1909,50 @@ final class ScrollBox extends FrameLayout implements Node {
     private void setPull(float px) {
         if (px == pull) return;
         pull = px;
-        scroller.setTranslationY(px);
-        spinner.setTranslationY(Math.max(0, px / 2 - spinner.getHeight() / 2f));
-        // The pull is a translation, not a scroll: the offset stays 0.
+        place();
+        // The pull is not a scroll: the offset stays 0.
         mounter.pull(id, px / mounter.density);
+    }
+
+    /**
+     * Places the pull: the platform's disc comes down from just above the top edge (below the content inset, where
+     * the content starts) as far as the pull, up to a little past where it rests, and the content stays; for an app's
+     * own indicator the content moves down by the pull instead.
+     */
+    private void place() {
+        float d = mounter.density;
+        if (refreshIndicator) {
+            scroller.setTranslationY(0);
+            spinner.setTranslationY(insetTop - DISC * d + Math.min(pull, discTravel()));
+        } else {
+            scroller.setTranslationY(pull);
+        }
+    }
+
+    /** How far (px) a pull takes the platform's disc down: a little past where it rests. */
+    private float discTravel() {
+        return (refreshInset + DISC_STRETCH) * mounter.density;
+    }
+
+    /** Shows the platform's indicator at {@code alpha}, in the colors of the current light or dark appearance. */
+    private void showSpinner(float alpha) {
+        if (spinner.getVisibility() != VISIBLE) {
+            boolean dark = mounter.night();
+            // Material 3's indicator: the primary color on a high surface container.
+            disc.setColor(systemColor(dark ? 0xff2b2930 : 0xfff7f2fa,
+                    dark ? android.R.color.system_neutral1_800 : android.R.color.system_neutral1_10));
+            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(systemColor(
+                    dark ? 0xffd0bcff : 0xff6750a4,
+                    dark ? android.R.color.system_accent1_200 : android.R.color.system_accent1_600)));
+            spinner.setVisibility(VISIBLE);
+        }
+        spinner.setAlpha(alpha);
+    }
+
+    /** A system color (Android 12's dynamic colors), or {@code baseline} before them. */
+    private int systemColor(int baseline, int res) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return getContext().getColor(res);
+        return baseline;
     }
 
     private void animatePull(float to, Runnable end) {
