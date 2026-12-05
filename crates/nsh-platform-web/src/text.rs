@@ -241,7 +241,8 @@ impl RunStyle {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AtomKind {
-    /// Text; the line may break after it.
+    /// Text; the line may break after it where the characters on either
+    /// side allow ([`wrap::breaks_between`]).
     Text,
     /// Spaces (do not count at the end of a line).
     Space,
@@ -264,6 +265,8 @@ struct Atom {
     /// UTF-16 offsets in the text.
     start: u32,
     end: u32,
+    /// A character of a word wider than a line ([`wrap::Item::in_wide_word`]).
+    in_wide_word: bool,
 }
 
 /// What [`WebTextEngine::prepare`] makes.
@@ -447,6 +450,10 @@ impl wrap::Item for Atom {
 
     fn text(&self) -> &str {
         &self.text
+    }
+
+    fn in_wide_word(&self) -> bool {
+        self.in_wide_word
     }
 }
 
@@ -724,6 +731,7 @@ impl WebTextEngine {
                     kind,
                     start,
                     end,
+                    in_wide_word: false,
                 });
             };
             // Walk by extended grapheme clusters (with a byte fast path on
@@ -955,13 +963,9 @@ impl WebTextEngine {
         if let Some(broken) = p.lines.borrow().iter().find(|b| b.key == key) {
             return Rc::clone(broken);
         }
-        let wide = max.is_some_and(|max| {
-            p.atoms
-                .iter()
-                .any(|a| a.kind == AtomKind::Text && a.width > max + 0.01)
-        });
-        let broken = Rc::new(if wide {
-            self.break_split(p, max, key)
+        let wide = max.map_or_else(Vec::new, |max| wrap::wide_words(&p.atoms, max));
+        let broken = Rc::new(if !wide.is_empty() {
+            self.break_split(p, max, key, &wide)
         } else {
             Broken {
                 key,
@@ -1025,14 +1029,22 @@ impl WebTextEngine {
         lines
     }
 
-    /// The lines of `p` with words wider than a line split into
-    /// characters.
-    fn break_split(&self, p: &Prepared, max: Option<f32>, key: Option<u32>) -> Broken {
+    /// The lines of `p` with its words wider than a line (`wide`, ranges
+    /// of atoms) split into characters.
+    fn break_split(
+        &self,
+        p: &Prepared,
+        max: Option<f32>,
+        key: Option<u32>,
+        wide: &[Range<usize>],
+    ) -> Broken {
         // Words wider than a line are split into characters first.
         let mut atoms: Vec<Atom> = Vec::with_capacity(p.atoms.len());
-        for atom in p.atoms.iter() {
-            match max {
-                Some(max) if atom.kind == AtomKind::Text && atom.width > max + 0.01 => {
+        let mut wide = wide.iter().peekable();
+        for (i, atom) in p.atoms.iter().enumerate() {
+            while wide.next_if(|w| w.end <= i).is_some() {}
+            match wide.peek() {
+                Some(w) if w.contains(&i) => {
                     let run = &p.styles[atom.style as usize];
                     let mut at = atom.start;
                     let mut from = 0;
@@ -1050,6 +1062,7 @@ impl WebTextEngine {
                             kind: AtomKind::Text,
                             start: at,
                             end: at + len,
+                            in_wide_word: true,
                         });
                         at += len;
                         from = to;
