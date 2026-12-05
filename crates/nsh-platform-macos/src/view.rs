@@ -4096,7 +4096,8 @@ impl NshView {
     /// it. A pad whose anchor left the container (or was freed) is taken
     /// out; placing its input again hosts it anew.
     pub(crate) fn raise_natives(&self) {
-        let raised: Vec<(Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>)> = self
+        type Raised = (Retained<NSView>, Option<Retained<NSView>>, Bounds<Points>);
+        let raised: Vec<Raised> = self
             .state()
             .natives
             .iter()
