@@ -48,7 +48,7 @@ use std::cell::RefCell;
 use nsh_core::{
     EventKind, EventPayload, NodeId, PointerEvents, ViewKind,
     element::SharedString,
-    keymap::{Key, Keystroke},
+    keymap::Keystroke,
 };
 use rustc_hash::FxHashMap;
 #[cfg(test)]
@@ -510,12 +510,10 @@ fn key_name(event: &KeyEvent) -> SharedString {
         0x2F => Some("Help"),
         0x5D => Some("ContextMenu"),
         0x5F => Some("Sleep"),
-        0x6A => Some("Multiply"),
-        0x6B => Some("Add"),
+        // The keypad's operators and decimal point are named by the
+        // character they type (`+`, `.` or the locale's `,`), as in DOM and
+        // on the other backends; only the separator has no character.
         0x6C => Some("Separator"),
-        0x6D => Some("Subtract"),
-        0x6E => Some("Decimal"),
-        0x6F => Some("Divide"),
         // The Windows, Command/Super key.
         0x5B | 0x5C => Some("Meta"),
         // The modifier keys themselves (the left and right ones too).
@@ -884,10 +882,7 @@ fn dom_code(event: &KeyEvent) -> &'static str {
 /// for a key no shortcut names (a modifier key, an unidentified one) —
 /// only [`nsh_core::KeyCapture::All`] takes those.
 fn capture_keystroke(event: &KeyEvent) -> Option<Keystroke> {
-    Some(Keystroke {
-        modifiers: event.modifiers.core(),
-        key: Key::from_virtual_key(event.vk)?,
-    })
+    crate::keymap::virtual_keystroke(event.vk, event.modifiers.core())
 }
 
 /// The core event of `event`, with the transition's capture decision.
@@ -1136,6 +1131,7 @@ mod tests {
     };
 
     use super::*;
+    use nsh_core::keymap::Key;
     use crate::{geom::rect, input::Modifiers};
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
@@ -1259,6 +1255,11 @@ mod tests {
             (0x74, "F5"),
             (0x87, "F24"),
         ] {
+            assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
+        }
+        // The keypad's operators are the characters they type, not
+        // `Add` / `Multiply`.
+        for (vk, name) in [(0x6A, "*"), (0x6B, "+"), (0x6D, "-"), (0x6F, "/")] {
             assert_eq!(key_name(&key(vk)).as_str(), name, "{vk:#x}");
         }
         // A key the system means to a text service has no name of its own.
