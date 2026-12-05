@@ -2670,6 +2670,31 @@ test("an Escape that ends an input method's composition leaves the open dialog a
     delete globalThis.document;
   }
 });
+
+test("a replaced app's open alert does not take the next app's keys", () => {
+  // `stop` cancels the frame it asked for; node has no frames.
+  globalThis.cancelAnimationFrame ??= () => {};
+  const { player } = keyPlayer();
+  const view = keyFocus(player);
+  view._pressable = true;
+  let cancelled = 0;
+  player.dialogs = [{ _cancel: () => cancelled++ }];
+  const pressed = [];
+  player.pressIn = (p) => pressed.push(p.press);
+  player.pressOut = () => {};
+  try {
+    // The app is replaced while its alert is open, as `reset` does.
+    player.stop();
+    assert.deepEqual(player.dialogs ?? [], [], "the replaced app's alert is forgotten");
+    player.keyDown(keyEvent({ key: "Escape", code: "Escape", keyCode: 27, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.equal(cancelled, 0, "Escape no longer cancels the replaced app's alert");
+    player.keyDown(keyEvent({ key: "Enter", code: "Enter", keyCode: 13, isComposing: false, preventDefault() {}, stopPropagation() {} }));
+    assert.deepEqual(pressed, [view], "Return presses the next app's focused control");
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test("on a Mac, Cmd+Left goes back in the app when it keeps no history entries", async () => {
   // `APPLE` is read from `navigator` as nsh.js imports, so this copy sees a
   // Mac wherever the test itself runs.
