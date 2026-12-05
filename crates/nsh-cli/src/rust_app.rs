@@ -2899,13 +2899,14 @@ impl RustApp {
     }
 
     /// The profile the describing program builds with. A command that
-    /// also builds a host, runner or headless runner of this machine with
-    /// `dev` keeps `dev` (`None`): they share one build
-    /// ([`Self::unify_features`]). Every other command (packages for phones
-    /// and the web, `nsh build`, `nsh check`, `nsh publish`, development
-    /// sessions for another target, `nsh dev --server-only`) gains nothing
-    /// from `dev`'s optimized dependencies and debug info: it builds with
-    /// [`DESCRIBE_PROFILE`], smaller, and as fast after an edit.
+    /// also builds a host, debug runner or headless runner of this machine
+    /// with `dev` keeps `dev` (`None`): they share one build
+    /// ([`Self::unify_features`]). Every other command (`nsh package`,
+    /// whose release runners build with [`RUNNER_PROFILE`], `nsh build`,
+    /// `nsh check`, `nsh publish`, development sessions for another target,
+    /// `nsh dev --server-only`) gains nothing from `dev`'s optimized
+    /// dependencies and debug info: it builds with [`DESCRIBE_PROFILE`],
+    /// smaller, and as fast after an edit.
     fn describe_profile(&self) -> Option<&'static str> {
         (!self.unify).then_some(DESCRIBE_PROFILE)
     }
@@ -2973,17 +2974,17 @@ codegen-units = 1
 strip = true
 
 # The program that describes the app's sets, when the command builds no
-# `dev` program for this machine to share its build with (packages for
-# phones and the web, `nsh build`, `nsh check`, `nsh publish`, development
-# sessions for another target, `nsh dev --server-only`): no optimization,
-# debug info or incremental cache. It is a fraction of `dev`'s size and
-# rebuilds after an edit as fast. It inherits `release`, for which nothing
-# here names a package: a profile inheriting `dev` would take `dev`'s
-# package tables (optimized dependencies, the app's crates with full debug
-# info). `lto` and `codegen-units` are pinned; other `release` settings in
-# the app's Cargo config (`panic`, `strip`, package tables) still apply,
-# and the program depends on none of them. Its assertions stay as in `dev`,
-# so it describes the same.
+# `dev` program for this machine to share its build with (`nsh package`,
+# `nsh build`, `nsh check`, `nsh publish`, development sessions for another
+# target, `nsh dev --server-only`): no optimization, debug info or
+# incremental cache. It is a fraction of `dev`'s size and rebuilds after
+# an edit as fast. It inherits `release`, for which nothing here names a
+# package: a profile inheriting `dev` would take `dev`'s package tables
+# (optimized dependencies, the app's crates with full debug info). `lto`
+# and `codegen-units` are pinned; other `release` settings in the app's
+# Cargo config (`panic`, `strip`, package tables) still apply, and the
+# program depends on none of them. Its assertions stay as in `dev`, so it
+# describes the same.
 [profile.{DESCRIBE_PROFILE}]
 inherits = \"release\"
 opt-level = 0
