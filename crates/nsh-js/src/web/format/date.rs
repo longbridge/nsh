@@ -209,7 +209,8 @@ fn zone_name(
 /// `offset` minutes east of UTC (the zone's offset at that time), the zone
 /// named by `abbr` where it has one (a named zone's: `EST`) and by `long`
 /// where the data has that (`Eastern Standard Time`). A second's fraction
-/// follows the language's decimal separator.
+/// follows the language's decimal separator, and the digits are the
+/// language's.
 pub(crate) fn format(
     ms: f64,
     offset: i32,
@@ -219,7 +220,7 @@ pub(crate) fn format(
     f: &Format,
     locale: &Locale,
 ) -> Vec<Part> {
-    let dates = &locale.dates;
+    let (dates, numbers) = (&locale.dates, &locale.numbers);
     let c = civil(ms + f64::from(offset) * 60_000.0);
     let mut parts = Vec::new();
     let date = date_parts(&c, f, dates);
@@ -230,6 +231,7 @@ pub(crate) fn format(
         literal(&mut parts, &dates.date_time_sep);
     }
     parts.extend(time);
+    numbers.write_digits(&mut parts);
     parts
 }
 

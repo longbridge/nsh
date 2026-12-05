@@ -18,7 +18,9 @@
 //! `nsh-i18n`'s `data/`), which the bundle registers before the app runs
 //! (`nsh:rt`'s `i18n`, [`add_languages`]). A locale without data resolves
 //! to the next requested one, then the device's (`Environment::locale`),
-//! then `en-US`. Local time is
+//! then `en-US`. A language's data may say it writes numbers with digits
+//! of its own (Persian's `arabext`). `resolvedOptions().numberingSystem`
+//! names them. Local time is
 //! `Date`'s, and is named as the zone it is computed in: as the C library
 //! computing it reads that zone (`TZ`, `/etc/localtime`; the browser's on
 //! the web), or where that is out of its sight (Windows, Android) as the
@@ -43,9 +45,10 @@
 //! `Intl.Locale`; named time
 //! zones the app does not ship, long zone names of languages other than
 //! English;
-//! calendars other than the Gregorian, non-Latin digits, `currencySign:
-//! "accounting"` (written as `standard`) and currency names (written as
-//! codes). The constructors need `new`.
+//! calendars other than the Gregorian, a numbering system other than the
+//! language's own (`fa-u-nu-latn` still writes Persian digits),
+//! `currencySign: "accounting"` (written as `standard`) and currency names
+//! (written as codes). The constructors need `new`.
 
 mod date;
 mod list;
@@ -486,7 +489,10 @@ native!(
         let set = |key: &str, value: V| js::define(cx, o.raw(), key, value, true);
         let text = |s: &str| js::string(cx, s);
         set("locale", text(locale.tag.as_str())?)?;
-        set("numberingSystem", text("latn")?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         match &f.style {
             Style::Decimal => set("style", text("decimal")?)?,
             Style::Percent => set("style", text("percent")?)?,
@@ -836,7 +842,10 @@ native!(
         set("locale", text(locale.tag.as_str())?)?;
         set("style", text(format.style.name())?)?;
         set("numeric", text(format.numeric.name())?)?;
-        set("numberingSystem", text("latn")?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         Ok(o)
     }
 );
@@ -1373,7 +1382,10 @@ native!(
         let text = |s: &str| js::string(cx, s);
         set("locale", text(locale.tag.as_str())?)?;
         set("calendar", text("gregory")?)?;
-        set("numberingSystem", text("latn")?)?;
+        set(
+            "numberingSystem",
+            text(locale.numbers.numbering.system.as_str())?,
+        )?;
         let zone = match zone {
             Zone::Utc => "UTC".to_owned(),
             Zone::Offset(m) => format!("{}{:02}:{:02}", if m < 0 { '-' } else { '+' }, m.abs() / 60, m.abs() % 60),

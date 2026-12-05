@@ -7,17 +7,27 @@
 //! to the next requested one, then the device's, then `en-US`.
 //!
 //! A file holds a language's `numbers`, `dates`, `lists` (the patterns
-//! `Intl.ListFormat` joins with) and `relative` time patterns, every field
-//! present, and `regions`: by region (`"CH"`; `""` for a tag without one)
-//! the fields of `numbers` and `dates` that differ there, each replacing
-//! the language's.
+//! `Intl.ListFormat` joins with) and `relative` time patterns, and
+//! `regions`: by region (`"CH"`; `""` for a tag without one) the fields
+//! of `numbers` and `dates` that differ there, each replacing the
+//! language's. Every field is present but `plus`, `nan`, `exponential`,
+//! `currencyMark` and `digits` with `numberingSystem`, which a language
+//! may leave out when they are what English writes: `+`, `NaN`, `E`, no
+//! mark and Latin digits.
+//!
+//! A language that writes numbers with digits of its own says so in
+//! `numbers`: `numberingSystem`, their name as `resolvedOptions()` reports
+//! it, and `digits`, the ten of them. [`Numbers::write_digits`] applies
+//! them in one pass where formatted parts leave `number::format` and
+//! `date::format`. A language without them writes Latin digits and pays
+//! one comparison.
 
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::relative::Relative;
+use super::{Part, relative::Relative};
 
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
@@ -31,16 +41,120 @@ pub(crate) struct Numbers {
     /// Groups of two after the first three (`12,34,567`, India).
     pub(crate) indian: bool,
     pub(crate) minus: String,
+    /// Before a positive number a sign asks to show (`+`).
+    #[serde(default = "plus")]
+    pub(crate) plus: String,
     /// After the number (`12%`, `12 %`).
     pub(crate) percent: String,
+    /// `NaN`, in the language's words where it has them.
+    #[serde(default = "not_a_number")]
+    pub(crate) nan: String,
+    /// Between a scientific mantissa and its exponent (`E`).
+    #[serde(default = "exponential")]
+    pub(crate) exponential: String,
     /// The currency before the number (`$1.00`) or after (`1,00 €`).
     pub(crate) currency_before: bool,
     /// Between the currency and the number.
     pub(crate) currency_space: String,
+    /// Before a currency written first, where CLDR's currency pattern
+    /// starts with a left-to-right mark (U+200E) keeping the currency on
+    /// the number's side in right-to-left text (Persian's pattern starts
+    /// with one). Written as a part of its own, as browsers do.
+    #[serde(default)]
+    pub(crate) currency_mark: String,
     /// Compact notation: the power of ten of each unit and its suffix.
     pub(crate) compact_short: Vec<(u8, String)>,
     /// `compactDisplay: "long"` (the short ones where there are none).
     pub(crate) compact_long: Vec<(u8, String)>,
+    /// The digits numbers are written with. A file's `numbers` states
+    /// them with `digits` and `numberingSystem`, which [`read`] resolves.
+    #[serde(skip)]
+    pub(crate) numbering: Numbering,
+}
+
+fn plus() -> String {
+    "+".to_owned()
+}
+
+fn not_a_number() -> String {
+    "NaN".to_owned()
+}
+
+fn exponential() -> String {
+    "E".to_owned()
+}
+
+/// Latin digits, which every language writes with but those saying otherwise.
+const LATIN: [char; 10] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+/// The digits a language writes numbers with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Numbering {
+    /// Their numbering system, as `resolvedOptions()` reports it (`latn`,
+    /// Persian's `arabext`).
+    pub(crate) system: String,
+    /// The digits `0`…`9` are written with.
+    pub(crate) digits: [char; 10],
+}
+
+impl Default for Numbering {
+    fn default() -> Self {
+        Self {
+            system: "latn".to_owned(),
+            digits: LATIN,
+        }
+    }
+}
+
+impl Numbering {
+    /// `numbers`' `digits` and `numberingSystem`: a language states both
+    /// (ten digits and their name, both strings) or neither.
+    fn read(numbers: &Value) -> Result<Self, serde_json::Error> {
+        use serde::de::Error as _;
+        match (numbers.get("digits"), numbers.get("numberingSystem")) {
+            (None, None) => Ok(Self::default()),
+            (Some(Value::String(digits)), Some(Value::String(system)))
+                if digits.chars().count() == 10 && !system.is_empty() =>
+            {
+                let digits: Vec<char> = digits.chars().collect();
+                Ok(Self {
+                    system: system.to_owned(),
+                    digits: digits.try_into().expect("ten digits"),
+                })
+            }
+            _ => Err(serde_json::Error::custom(
+                "numbers: `digits` and `numberingSystem` come together, ten digits and their name",
+            )),
+        }
+    }
+}
+
+impl Numbers {
+    /// Whether the language writes digits of its own (not Latin's).
+    fn own_digits(&self) -> bool {
+        self.numbering.digits != LATIN
+    }
+
+    /// `parts` with every digit written in the numbering system: the pass
+    /// a language with digits of its own pays, once, where formatted parts
+    /// leave their formatter. One with Latin digits is given back as it is.
+    pub(crate) fn write_digits(&self, parts: &mut [Part]) {
+        if !self.own_digits() {
+            return;
+        }
+        for part in parts {
+            if part.value.bytes().any(|b| b.is_ascii_digit()) {
+                part.value = part
+                    .value
+                    .chars()
+                    .map(|c| match c.to_digit(10) {
+                        Some(d) => self.numbering.digits[d as usize],
+                        None => c,
+                    })
+                    .collect();
+            }
+        }
+    }
 }
 
 /// What a language formats dates and times with.
@@ -251,7 +365,10 @@ fn read(
         }
         base
     };
-    let mut numbers = Numbers::deserialize(merged("numbers"))?;
+    let numbers_value = merged("numbers");
+    let numbering = Numbering::read(&numbers_value)?;
+    let mut numbers = Numbers::deserialize(numbers_value)?;
+    numbers.numbering = numbering;
     if numbers.compact_long.is_empty() {
         numbers.compact_long = numbers.compact_short.clone();
     }
@@ -414,5 +531,71 @@ mod tests {
         );
         languages.add(map);
         assert!(!languages.supported("xx"));
+    }
+
+    #[test]
+    fn a_language_with_digits_of_its_own_writes_them() {
+        let mut languages = Languages::default();
+        let mut data = english().clone();
+        data["numbers"]["numberingSystem"] = "test".into();
+        data["numbers"]["digits"] = "abcdefghij".into();
+        let mut map = serde_json::Map::new();
+        map.insert("xx".into(), data);
+        languages.add(map);
+        let locale = languages.resolve(&["xx".to_owned()], "en-US");
+        assert_eq!(locale.numbers.numbering.system, "test");
+        let mut parts = [
+            Part {
+                kind: "integer",
+                value: "a1b23".to_owned(),
+            },
+            Part {
+                kind: "literal",
+                value: "GMT+08:00".to_owned(),
+            },
+            Part {
+                kind: "currency",
+                value: "$".to_owned(),
+            },
+        ];
+        locale.numbers.write_digits(&mut parts);
+        let written: Vec<&str> = parts.iter().map(|p| p.value.as_str()).collect();
+        assert_eq!(written, ["abbcd", "GMT+ai:aa", "$"]);
+        // English states no digits: Latin's, and nothing is written.
+        let en = resolve(&["en-US".to_owned()], "en-US");
+        assert_eq!(en.numbers.numbering.system, "latn");
+        en.numbers.write_digits(&mut parts);
+        assert_eq!(parts[1].value, "GMT+ai:aa");
+    }
+
+    #[test]
+    fn digits_come_with_their_numbering_system_or_not_at_all() {
+        for numbers in [
+            serde_json::json!({ "digits": "۰۱۲۳۴۵۶۷۸۹" }),
+            serde_json::json!({ "numberingSystem": "arabext" }),
+            serde_json::json!({ "numberingSystem": "arabext", "digits": "۱۲۳" }),
+            // Present but not a string: Latin's digits are not guessed.
+            serde_json::json!({ "digits": 123 }),
+            serde_json::json!({ "digits": null }),
+            serde_json::json!({ "numberingSystem": "arabext", "digits": 123 }),
+        ] {
+            let mut languages = Languages::default();
+            let mut data = english().clone();
+            for (key, value) in numbers.as_object().unwrap() {
+                data["numbers"][key] = value.clone();
+            }
+            let mut map = serde_json::Map::new();
+            map.insert("xx".into(), data);
+            languages.add(map);
+            assert!(!languages.supported("xx"), "{numbers}");
+        }
+    }
+
+    #[test]
+    fn the_symbols_every_language_shares_may_be_left_out() {
+        let en = resolve(&["en-US".to_owned()], "en-US");
+        assert_eq!(en.numbers.plus, "+");
+        assert_eq!(en.numbers.nan, "NaN");
+        assert_eq!(en.numbers.exponential, "E");
     }
 }

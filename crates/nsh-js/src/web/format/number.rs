@@ -3,7 +3,9 @@
 //! shortest representation of a double, as ICU does: `1.005` rounds to
 //! `1.01`), grouped and signed by the locale, with percent, currency, unit,
 //! compact and scientific forms. The output is a list of parts
-//! (`formatToParts`); `format` joins them.
+//! (`formatToParts`); `format` joins them. A language with digits of its
+//! own has them written once, where the parts leave [`format`]
+//! (`Numbers::write_digits`), so every caller gets them.
 
 use super::{Part, locale::Numbers};
 
@@ -501,7 +503,7 @@ pub(crate) fn known_unit(unit: &str) -> bool {
     unit_forms(unit).is_some()
 }
 
-/// The parts of `value`.
+/// The parts of `value`, their digits the language's.
 pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) -> Vec<Part> {
     let lang = tag.split('-').next().unwrap_or("en");
     let region = tag
@@ -519,7 +521,7 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
     let mut zero = false;
     let mut plural = true;
     match number {
-        None if matches!(value, Value::Nan) => push(&mut body, "nan", "NaN"),
+        None if matches!(value, Value::Nan) => push(&mut body, "nan", numbers.nan.as_str()),
         None => push(&mut body, "infinity", "∞"),
         Some(mut d) => {
             if f.style == Style::Percent && !d.is_zero() {
@@ -538,7 +540,7 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
     };
     let sign = |parts: &mut Vec<Part>| match sign {
         Some(true) => push(parts, "minusSign", numbers.minus.as_str()),
-        Some(false) => push(parts, "plusSign", "+"),
+        Some(false) => push(parts, "plusSign", numbers.plus.as_str()),
         None => {}
     };
     match &f.style {
@@ -556,6 +558,7 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
             let letters = symbol.chars().last().is_some_and(char::is_alphabetic);
             sign(&mut parts);
             if numbers.currency_before && *display != CurrencyDisplay::Name {
+                push(&mut parts, "literal", numbers.currency_mark.as_str());
                 push(&mut parts, "currency", symbol);
                 let space = if numbers.currency_space.is_empty() && letters {
                     "\u{a0}"
@@ -593,6 +596,7 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
             }
         }
     }
+    numbers.write_digits(&mut parts);
     parts
 }
 
@@ -642,7 +646,7 @@ fn number_body(
                 (rounded, min_fraction) = scaled.rounded(f.rounding);
             }
             digits(parts, &rounded, min_fraction, f, numbers, Grouping::Off);
-            push(parts, "exponentSeparator", "E");
+            push(parts, "exponentSeparator", numbers.exponential.as_str());
             if exponent < 0 {
                 push(parts, "exponentMinusSign", numbers.minus.as_str());
             }
