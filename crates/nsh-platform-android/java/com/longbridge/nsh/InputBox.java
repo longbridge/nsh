@@ -60,6 +60,8 @@ final class InputBox extends FrameLayout implements Node {
     private int submit = SUBMIT_AND_BLUR;
     private boolean applying;
     private boolean configured;
+    /** {@link #configure} gives the focus back to the EditText, which has kept it for the app. */
+    private boolean refocusing;
 
     /** It has had its first props (an `autoFocus` then focuses it). */
     boolean isConfigured() {
@@ -336,11 +338,10 @@ final class InputBox extends FrameLayout implements Node {
             }
             // Moving to the activity made again: the field keeps the focus for the app.
             if (mounter != null && mounter.moving) return;
-            mounter.inputFocused(this, focused);
-            mounter.reportState(id, Mounter.STATE_FOCUSED, focused);
-            if (mounter.wants(id, focused ? Native.FOCUS : Native.BLUR)) {
-                mounter.event(id, focused ? Native.FOCUS : Native.BLUR);
-            }
+            // A focused `readonly` field made editable: the EditText drops the focus and takes it back
+            // (`configure`), while for the app it never left.
+            if (refocusing) return;
+            reportFocus(focused);
         });
         addView(edit, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         // Keeps the EditText's toolbar at hand for a paste to end
@@ -425,6 +426,14 @@ final class InputBox extends FrameLayout implements Node {
         mounter.paste(id, text.toString(), images, maxBytes, uris.toArray(new String[0]));
     }
 
+    private void reportFocus(boolean focused) {
+        mounter.inputFocused(this, focused);
+        mounter.reportState(id, Mounter.STATE_FOCUSED, focused);
+        if (mounter.wants(id, focused ? Native.FOCUS : Native.BLUR)) {
+            mounter.event(id, focused ? Native.FOCUS : Native.BLUR);
+        }
+    }
+
     void configure(float fontSizeDp, int weight, boolean italic, int color, String family, float letterSpacingDp,
                    int align, String placeholder, boolean hasPlaceholderColor, int placeholderColor,
                    boolean secure, int keyboard, int returnKey, int capitalize, boolean autoCorrect,
@@ -503,16 +512,41 @@ final class InputBox extends FrameLayout implements Node {
         // `readonly` keeps focus and selection, as the docs say: the text selects as a selectable TextView's does (a
         // long press on a word, the handles, Copy) while no key listener edits it and no keyboard comes up. Disabling
         // the EditText instead, as before, took the selection away too.
-        if (!editable) {
-            edit.setKeyListener(null);
-            edit.setTextIsSelectable(true);
-        } else if (edit.isTextSelectable()) {
-            edit.setTextIsSelectable(false);
-            edit.setInputType(type);
-            // As above: a password type set again resets the typeface.
-            edit.setTypeface(TextLayouts.typeface(family, weight, italic));
-            edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
-            edit.setFocusableInTouchMode(true);
+        // Every time: the input type set above brings back a key listener.
+        if (!editable) edit.setKeyListener(null);
+        if (editable == edit.isTextSelectable()) {
+            // Either way TextView sets the text again, which puts the caret at 0: the selection stays where it was
+            // (an editor's hidden input keeps the caret its editor has), and the move there and back is not one to
+            // report.
+            int a = edit.getSelectionStart(), b = edit.getSelectionEnd();
+            // Making the field editable, TextView takes the focus away: `setTextIsSelectable(false)` makes the view
+            // not focusable in touch mode, nor clickable or long-clickable, before anything below makes it editable
+            // again. A focused field keeps the focus, as on the desktop: the next key types into it rather
+            // than reaching the window, and a tap brings up the keyboard, as for any focused field it is hidden for.
+            boolean focused = editable && edit.hasFocus();
+            applying = true;
+            refocusing = focused;
+            try {
+                if (!editable) {
+                    edit.setTextIsSelectable(true);
+                } else {
+                    edit.setTextIsSelectable(false);
+                    edit.setInputType(type);
+                    // As above: a password type set again resets the typeface.
+                    edit.setTypeface(TextLayouts.typeface(family, weight, italic));
+                    edit.setMovementMethod(ArrowKeyMovementMethod.getInstance());
+                    edit.setFocusableInTouchMode(true);
+                    edit.setClickable(true);
+                    edit.setLongClickable(true);
+                    if (focused && !edit.hasFocus()) edit.requestFocus();
+                }
+                if (a >= 0 && b >= 0 && Math.max(a, b) <= edit.length()) edit.setSelection(a, b);
+            } finally {
+                applying = false;
+                refocusing = false;
+            }
+            // The focus did not come back: the app hears the blur it would have.
+            if (focused && !edit.hasFocus() && !mounter.moving) reportFocus(false);
         }
         if (hasCaretColor && Build.VERSION.SDK_INT >= 29) {
             edit.setTextCursorDrawable(new ColorDrawable(caretColor) {
