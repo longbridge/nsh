@@ -745,9 +745,13 @@ impl Surface {
         // Measured as main-thread work: the wait is part of the frame.
         self.measure(true, || {
             quiet(|| {
-                // What waited for a frame comes before the new layout.
-                let queued = std::mem::take(&mut *self.queued.borrow_mut());
-                for message in queued {
+                // What waited for a frame comes before the new layout:
+                // one at a time, as in [`Surface::drain`], for a nested
+                // pass takes what follows.
+                loop {
+                    let Some(message) = self.queued.borrow_mut().pop_front() else {
+                        break;
+                    };
                     applied |= self.handle(message, monitor.as_deref());
                 }
                 loop {
@@ -808,13 +812,21 @@ impl Surface {
         let monitor = self.perf.borrow().clone();
         let start = monitor.as_ref().map(|_| Instant::now());
         self.pending.borrow().store(false, Ordering::Release);
-        let messages: Vec<Message> = match &*self.rx.borrow() {
-            Some(rx) => rx.try_iter().collect(),
-            None => return,
+        let Some(rx) = self.rx.borrow().clone() else {
+            return;
         };
         let mut applied = false;
         quiet(|| {
-            for message in messages {
+            // Taken one at a time, never collected first: applying one may
+            // wait for a layout in a nested pass that reads what follows
+            // (a window AppKit resizes as it shows, [`Surface::await_layout`],
+            // #4389), and what this pass would then apply after it is older
+            // than what it already applied. What came by the start is all
+            // this pass takes, so a busy engine cannot hold it.
+            for _ in 0..rx.len() {
+                let Ok(message) = rx.try_recv() else {
+                    break;
+                };
                 // A batch waits while the platform's own animations run;
                 // whatever follows a waiting batch waits behind it, which
                 // keeps the order (a frame request only sets a flag).
@@ -961,13 +973,15 @@ impl Surface {
         if let Some(window) = self.root.ns().window() {
             self.set_raster_scale(window.backingScaleFactor());
         }
-        crate::access::batch_applied();
-        crate::window::batch_applied(self);
-        crate::popup::sync(self);
+        // Before a window shows: AppKit may resize it as it does, and the
+        // batches of its new layout apply then ([`Surface::await_layout`]).
         #[cfg(feature = "dev")]
         if let Some(model) = &*self.test_model.borrow() {
             model.apply(batch);
         }
+        crate::access::batch_applied();
+        crate::window::batch_applied(self);
+        crate::popup::sync(self);
     }
 
     /// Writes the animated values to the views and reports finished
