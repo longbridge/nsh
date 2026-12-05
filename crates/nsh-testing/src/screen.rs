@@ -600,6 +600,11 @@ pub(crate) struct Input {
     /// What an input method composes in it (`app.compose`), at the end of
     /// its text: marked, not in `text` until it commits.
     pub(crate) composition: Option<String>,
+    /// The app set its value while it composed: committing the
+    /// composition (`commitComposition`) leaves that value, which replaces
+    /// what was composed, as on the platforms that hold such a value for
+    /// the composition's end.
+    pub(crate) valued_while_composing: bool,
     /// Where its text goes in the view (inside padding and border); the
     /// whole view until the core says.
     pub(crate) content: Option<Bounds<Points>>,
@@ -852,6 +857,7 @@ impl Screen {
                         input.selected_all = false;
                     }
                     input.text = text.clone();
+                    input.valued_while_composing |= input.composition.is_some();
                 }
             }
             MountItem::ScrollConfig { id, horizontal, .. } => {
