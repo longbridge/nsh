@@ -165,6 +165,8 @@ mod window_mode_layout;
 #[cfg(target_os = "macos")]
 mod window_press;
 #[cfg(target_os = "macos")]
+mod window_tab_layout;
+#[cfg(target_os = "macos")]
 mod zoom;
 fn main() {
     if !std::env::args().any(|arg| arg == "--ignored") {
@@ -349,6 +351,8 @@ fn main() {
                 nested_run_loop::run();
             } else if std::env::var_os("NSH_WINDOW_MODE_LAYOUT_CHECK_ONLY").is_some() {
                 window_mode_layout::run();
+            } else if std::env::var_os("NSH_WINDOW_TAB_LAYOUT_CHECK_ONLY").is_some() {
+                window_tab_layout::run();
             } else if std::env::var_os("NSH_PRESENTING_CHECK_ONLY").is_some() {
                 presenting::run();
             } else if std::env::var_os("NSH_UNBOUND_ANIMATION_CHECK_ONLY").is_some() {
@@ -385,6 +389,7 @@ fn main() {
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
+                window_tab_layout::run();
                 presenting::run();
                 keyboard::run();
                 ime::run();
