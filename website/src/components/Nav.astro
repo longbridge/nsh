@@ -191,7 +191,8 @@ const onRootPage = /^\/(zh-CN\/)?(apps|directory|releases)(\/|$)/.test(pagePath)
 <script>
   const menus = document.querySelectorAll<HTMLDetailsElement>('.site-nav__projects, .site-nav__versions');
   document.addEventListener('click', (event) => {
-    for (const menu of menus) if (menu.open && !menu.contains(event.target as Node)) menu.open = false;
+    const target = event.target as HTMLElement;
+    for (const menu of menus) if (menu.open && (!menu.contains(target) || target.closest('a'))) menu.open = false;
   });
   // The same page may not be in another version (added later, or App
   // Stories, the latest's alone): that version's home then.
