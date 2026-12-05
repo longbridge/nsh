@@ -2284,6 +2284,55 @@ test("alerts stay above a dialog presented over the window after them", () => {
   });
 });
 
+test("an alert describes its message, unless the message is its title", () => {
+  const saved = globalThis.document;
+  globalThis.document = {
+    activeElement: null,
+    body: {},
+    createElement: (tag) => {
+      const el = Object.assign(fakeElement(tag), { focus() {} });
+      el.classList.add = () => {};
+      Object.defineProperty(el, "firstChild", { get() { return this.childNodes[0] ?? null; } });
+      return el;
+    },
+  };
+  try {
+    const { player } = fakePlayer();
+    Object.assign(player, {
+      root: { contains: () => false, append() {} },
+      scopeFocus() {},
+      viewportDialogs: false,
+      dialogs: [],
+    });
+    const open = (title, message, sheet = false) => {
+      player.dialog(7, title, message, ["Cancel"], ["cancel"], true, sheet);
+      return player.dialogs.at(-1).childNodes[0];
+    };
+    const alert = open("Delete the project?", "This cannot be undone.");
+    const text = alert.childNodes.find((el) => el.localName === "p");
+    assert.equal(text.textContent, "This cannot be undone.");
+    assert.ok(alert.getAttribute("aria-describedby"));
+    assert.equal(alert.getAttribute("aria-describedby"), text.getAttribute("id"));
+
+    const untitled = open(null, "This cannot be undone.");
+    assert.equal(untitled.getAttribute("aria-describedby"), null);
+    assert.equal(untitled.getAttribute("aria-label"), "This cannot be undone.");
+
+    const sheet = open("Delete the project?", "This cannot be undone.", true);
+    const head = sheet.childNodes[0].childNodes[0];
+    const span = head.childNodes.find((el) => el.localName === "span");
+    assert.equal(span.textContent, "This cannot be undone.");
+    assert.ok(sheet.getAttribute("aria-describedby"));
+    assert.equal(sheet.getAttribute("aria-describedby"), span.getAttribute("id"));
+
+    const untitledSheet = open(null, "This cannot be undone.", true);
+    assert.equal(untitledSheet.getAttribute("aria-describedby"), null);
+    assert.equal(untitledSheet.getAttribute("aria-label"), "This cannot be undone.");
+  } finally {
+    globalThis.document = saved;
+  }
+});
+
 test("a press in a dialog over the window reports its place in the window", () => {
   inPage(() => {
     for (const [viewport, pagePosition] of [[true, { x: 642, y: 321 }], [false, { x: 542, y: -79 }]]) {
