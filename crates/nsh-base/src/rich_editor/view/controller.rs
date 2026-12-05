@@ -59,6 +59,10 @@ const SINK_LIMIT: usize = 256;
 /// (bytes, [`Rv::sink_context`]).
 const SINK_CONTEXT: usize = 128;
 
+/// Maximum number of superseded sink texts retained until the platform's
+/// next report (`Sink::emptied`).
+const SINK_STALE_LIMIT: usize = 16;
+
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
 const SINK_TEXT_WAIT: Duration = Duration::from_millis(50);
@@ -207,8 +211,11 @@ struct Sink {
     /// The sink's own caret as the platform last reported it (UTF-16), to
     /// be read against the text it belongs to (`follow_sink_caret`).
     reported: Option<u32>,
-    /// The text the platform last reported, once the sink was set since.
-    emptied: Option<String>,
+    /// Texts the sink may still hold on the platform after `empty_sink`
+    /// changed it since the platform's last report: index 0 is the text the
+    /// platform last reported, followed by any intermediate context values
+    /// committed before a later `empty_sink` replaced them.
+    emptied: Vec<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
     composition: Option<i64>,
@@ -233,6 +240,19 @@ impl Sink {
     fn holds(&self, context: &str) -> bool {
         let before = &self.text[..self.caret.unwrap_or(self.text.len())];
         before.ends_with(context) && (before.is_empty() || !context.is_empty())
+    }
+
+    /// Records a prior sink text that may still be live on the platform until
+    /// the next change report arrives, keeping index 0 (the text the platform
+    /// last reported) and the most recent intermediate values.
+    fn record_emptied(&mut self, held: String) {
+        if self.emptied.last().is_some_and(|last| last == &held) {
+            return;
+        }
+        if self.emptied.len() >= SINK_STALE_LIMIT {
+            self.emptied.remove(1);
+        }
+        self.emptied.push(held);
     }
 }
 
@@ -1048,9 +1068,14 @@ impl Rv {
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
-        // while it lasts; the document takes only the commit.
+        // while it lasts; the document takes only the commit. Any prior sink
+        // text that is no longer a prefix of what the platform now reports is
+        // gone from the platform and must not match the later commit.
         if self.sink.borrow().composing {
-            self.sink.borrow_mut().held = Some(text.to_owned());
+            let mut sink = self.sink.borrow_mut();
+            sink.emptied.retain(|old| text.starts_with(old.as_str()));
+            sink.held = Some(text.to_owned());
+            drop(sink);
             self.sink_value.set(text.to_owned());
             return;
         }
@@ -1070,14 +1095,16 @@ impl Rv {
             // unless the platform moved the sink's own caret since
             // (`follow_sink_caret`, the keyboard's trackpad).
             let set_caret = sink.caret.take().unwrap_or(set.len());
-            let emptied = sink.emptied.take();
+            let emptied = std::mem::take(&mut sink.emptied);
             // A deletion the platform said it makes, where it makes it: read
             // against the text it held, the value set or, when it dropped
-            // that, the text it last reported.
+            // that, one of the texts it may still hold.
             let exact = sink.deletion.take().and_then(|range| {
                 exact_deletion(&set, set_caret, range, text).or_else(|| {
-                    let old = emptied.as_deref()?;
-                    exact_deletion(old, old.len(), range, text)
+                    emptied
+                        .iter()
+                        .rev()
+                        .find_map(|old| exact_deletion(old, old.len(), range, text))
                 })
             });
             if let Some((edit, aligned)) = exact {
@@ -1087,26 +1114,31 @@ impl Rv {
                 sink.editing = holds_context;
                 (edit, sink.composition.is_some(), !aligned)
             } else {
-                let (base, caret) = match emptied {
-                    // The platform dropped the value set: the text still extends
-                    // what it last reported, at least as far as it extends the
-                    // value set (read against the value set, the edit would have
-                    // typed again the text the platform held). A text equal to
-                    // what it held was typed again into the emptied sink:
-                    // platforms report each edit, so an edit to the text the
-                    // platform kept would show. Linux reports the edits made
-                    // before it is idle as one: there, the text deleted and typed
-                    // again before the empty value arrives reads the same, and is
-                    // inserted a second time.
-                    Some(old)
-                        if text != old
+                let set_prefix = common_prefix(&set, text);
+                // The platform dropped the latest value set: the text still
+                // extends a prior text it held (either what it last reported or
+                // an intermediate context value it already applied before a
+                // subsequent `empty_sink`), at least as far as it extends the
+                // latest value set. A text equal to what it held was typed
+                // again into the emptied sink: platforms report each edit, so
+                // an edit to the text the platform kept would show. Linux
+                // reports the edits made before it is idle as one: there, the
+                // text deleted and typed again before the empty value arrives
+                // reads the same, and is inserted a second time.
+                let matched = emptied
+                    .into_iter()
+                    .filter(|old| {
+                        text != old
                             && text.starts_with(old.as_str())
-                            && old.len() >= common_prefix(&set, text) =>
-                    {
+                            && (old.len() > set_prefix || (set_prefix == 0 && old.is_empty()))
+                    })
+                    .max_by_key(String::len);
+                let (base, caret) = match matched {
+                    Some(old) => {
                         let len = old.len();
                         (old, len)
                     }
-                    Some(_) | None => (set, set_caret),
+                    None => (set, set_caret),
                 };
                 let edit = sink_edit(&base, caret, text);
                 sink.reported = None;
@@ -1280,6 +1312,7 @@ impl Rv {
         self.dispatch(tr);
         let mut sink = self.sink.borrow_mut();
         sink.caret = (to < sink.text.len()).then_some(to);
+        sink.emptied.clear();
     }
 
     /// Empties the sink, unless an input method is composing there or its
@@ -1294,10 +1327,10 @@ impl Rv {
         sink.caret = None;
         sink.reported = None;
         let held = std::mem::replace(&mut sink.text, context.clone());
-        // Kept until the platform's next report: the text it last reported,
-        // which it still holds if it drops the values set since (an edit
-        // made before they arrived), not a value set and replaced since.
-        sink.emptied.get_or_insert(held);
+        // Kept until the platform's next report: both the text it last reported
+        // and any intermediate context value it may already have applied before
+        // this replacement arrives.
+        sink.record_emptied(held);
         drop(sink);
         self.sink_value.set(context);
     }
