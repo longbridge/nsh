@@ -284,6 +284,10 @@ struct Floating {
     /// The trackpad's point that stands for `from`: where it started,
     /// moved on by as far as it went past the content's edges.
     origin: Point<Points>,
+    /// The innermost table holding the caret the trackpad last moved, and
+    /// how far it was scrolled sideways then. Scrolled since, to show the
+    /// caret, it took what the point was over along with it.
+    table: Option<(u64, Points)>,
 }
 
 /// Whether the sink holds the text before the caret ([`Rv::sink_context`])
@@ -3294,9 +3298,11 @@ impl Rv {
         let Some(caret) = self.caret_rect().or_else(|| self.selection_box()) else {
             return;
         };
+        let head = self.st.borrow().selection().head();
         self.floating.set(Some(Floating {
             from: caret.center(),
             origin: at,
+            table: self.scrolled_table_at(head),
         }));
         self.goal_x.set(None);
         self.close_edit_menu();
@@ -3309,18 +3315,38 @@ impl Rv {
         let Some(mut floating) = self.floating.get() else {
             return;
         };
-        // Within the content box. A move past its edge moves the origin
-        // on, so the caret comes back as soon as the finger turns, as
-        // UIKit's floating cursor does at a text view's edges.
+        // The point moves with what it is over when the caret's table
+        // scrolls to show it, or it would run on a column ahead at each
+        // move.
+        if let Some((table, was)) = floating.table
+            && let Some(now) = self.geo.borrow().table_scroll.get(&table).map(|s| s.0)
+        {
+            floating.from.x -= now - was;
+            floating.table = Some((table, now));
+        }
+        // Within the content: the content box, and along a table's rows
+        // its columns past the box's edges, which the table scrolls to
+        // show. A move past an edge moves the origin on, so the caret
+        // comes back as soon as the finger turns, as UIKit's floating
+        // cursor does at a text view's edges.
         let wanted = floating.from + (at - floating.origin);
-        let end = Point::new(
-            self.viewport.get_untracked().width.max(px(0.0)),
-            self.content_height.get_untracked().max(px(0.0)),
-        );
-        let to = wanted.clamp(&Point::default(), &end);
+        let width = self.viewport.get_untracked().width.max(px(0.0));
+        let y = wanted
+            .y
+            .clamp(px(0.0), self.content_height.get_untracked().max(px(0.0)));
+        let (left, right) = self
+            .table_reach(y)
+            .map_or((px(0.0), width), |(left, right)| {
+                (left.min(px(0.0)), right.max(width))
+            });
+        let to = Point::new(wanted.x.clamp(left, right), y);
         floating.origin += wanted - to;
+        let hit = self.hit(to);
+        if let Some(Hit::Text(pos, _)) = hit {
+            floating.table = self.scrolled_table_at(pos);
+        }
         self.floating.set(Some(floating));
-        let Some(Hit::Text(pos, side)) = self.hit(to) else {
+        let Some(Hit::Text(pos, side)) = hit else {
             return;
         };
         let state = self.session.state();
@@ -3335,6 +3361,19 @@ impl Rv {
             TextSelection::with_affinity(head.clone(), head, side).into(),
             true,
         );
+    }
+
+    /// The innermost table holding `pos`, and how far it is scrolled
+    /// sideways: [`Self::scroll_selected_cell`] scrolls it to show a caret
+    /// there.
+    fn scrolled_table_at(&self, pos: usize) -> Option<(u64, Points)> {
+        let cell = {
+            let state = self.st.borrow();
+            cell_around(&state.doc().resolve(pos).ok()?)?
+        };
+        let table = self.tree.borrow().id_at(cell.before(cell.depth - 1))?;
+        let offset = self.geo.borrow().table_scroll.get(&table)?.0;
+        Some((table, offset))
     }
 
     /// The trackpad let go, or the editor lost the focus: the caret blinks
