@@ -295,6 +295,37 @@ fn sink_caret(app: &mut Headless, at: u32) {
     app.wait(Duration::from_millis(50)).unwrap();
 }
 
+/// What UIKit reports as the user types `text` into the sink: the edit's
+/// caret (UTF-16 offset `at`), then its text, which the engine can take
+/// after the caret's turn and the next (it can wake between the two).
+fn sink_caret_then_later_text(app: &mut Headless, at: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::SelectionChange,
+            EventPayload::Map(vec![
+                ("start", PayloadValue::Number(f64::from(at))),
+                ("end", PayloadValue::Number(f64::from(at))),
+            ]),
+        );
+    }
+    // The turn that takes the caret, then the next: what it left to run at
+    // once runs there.
+    app.wait(Duration::from_millis(5)).unwrap();
+    app.wait(Duration::from_millis(5)).unwrap();
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::ChangeText,
+            EventPayload::Text {
+                text: text.to_owned(),
+                count: 0,
+            },
+        );
+    }
+    app.wait(Duration::from_millis(50)).unwrap();
+}
+
 /// What AppKit reports as an input method types `text` with its caret at
 /// UTF-16 offset `at`: the caret first, then the text, in one turn.
 fn sink_caret_then_text(app: &mut Headless, at: u32, text: &str) {
