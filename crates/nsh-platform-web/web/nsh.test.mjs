@@ -3098,6 +3098,35 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
   });
 });
 
+test("a resized scroll view places its snap points for the new viewport", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => Object.assign(fakeElement(tag), { remove() {} }) };
+  try {
+    const { player } = fakePlayer();
+    const classes = new Set();
+    const el = {
+      _kind: "scroll",
+      _horizontal: true,
+      _content: [3000, 200],
+      _frame: [0, 0, 400, 200],
+      _behavior: { snapInterval: 300, snapAlignment: "center", snapOffsets: [], paging: false },
+      classList: {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
+      append() {},
+    };
+    Object.assign(player, { view: () => el, placeFrame() {}, readingChanged() {}, seenByKeys: () => null });
+    player.snapMarkers(el);
+    player.op_f([0, 2, 0, 0, 800, 200]);
+    assert.deepEqual(el._snapPoints, [0, 50, 350, 650, 950, 1250, 1550, 1850, 2150, 2200]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
+});
+
 test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
   const { player } = fakePlayer();
   const scroll = (behavior) => ({
