@@ -2327,6 +2327,13 @@ pub trait Interactive: Element {
         self
     }
 
+    /// Enables Android's drag sharing for a bottom sheet whose upper detent is at y = 0.
+    #[doc(hidden)]
+    fn sheet_scroll_handoff(mut self, enabled: impl IntoReactive<bool>) -> Self {
+        super::host::bind_prop(self.node(), enabled, Prop::SheetScrollHandoff);
+        self
+    }
+
     /// Two-finger pinches scale `scale` natively (multiplying the value it
     /// has when the pinch starts; TS: `pinch={{ scale }}`); bind it to its
     /// transform ([`Element::bind_scale`]). `on_pinch_start` /
