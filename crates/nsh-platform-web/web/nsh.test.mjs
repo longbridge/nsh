@@ -6482,6 +6482,28 @@ test("a tinted image clears its mask and follows its resize mode", async (t) => 
   }
 });
 
+test("a text drawn as a heading after its links keeps their focus", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => fakeElement(tag) };
+  try {
+    const { player } = fakePlayer();
+    const focused = [];
+    player.linkFocus = (el, node) => focused.push([el, node]);
+    player.views = new Map();
+    const el = fakeElement("div", { class: "nsh-v" });
+    Object.assign(el, { _id: 8, _kind: "text" });
+    player.views.set(8, el);
+    player.installLinkFocus(el);
+    const heading = player.retag(el, "h2");
+    const run = { _link: { node: 10, stop: true }, matches: () => true };
+    fire(heading, "focusin", { target: run });
+    fire(heading, "focusout", { target: run });
+    assert.deepEqual(focused, [[heading, 10], [heading, null]]);
+  } finally {
+    globalThis.document = savedDocument;
+  }
+});
+
 test("a click with a modifier key on a link is the browser's: the link takes no press", () => {
   inPage(() => {
     globalThis.document.elementFromPoint = () => null;
