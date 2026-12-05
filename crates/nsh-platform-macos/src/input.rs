@@ -1930,8 +1930,9 @@ fn raised_above(root: &NshView, overlay: &NshView, p: (f32, f32)) -> Option<Hit>
         .rev()
         .find(|n| {
             n.above
-                .as_deref()
-                .is_some_and(|a| std::ptr::eq(a, overlay.ns()))
+                .as_ref()
+                .and_then(|a| a.load())
+                .is_some_and(|a| std::ptr::eq(&*a, overlay.ns()))
                 && native_contains(n, p)
         })
         .map(|n| n.view.clone())?;

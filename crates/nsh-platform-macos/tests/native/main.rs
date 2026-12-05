@@ -113,6 +113,8 @@ mod press_momentum;
 #[cfg(target_os = "macos")]
 mod quit_requests;
 #[cfg(target_os = "macos")]
+mod raised_input_unmount;
+#[cfg(target_os = "macos")]
 mod refresh_dismiss;
 #[cfg(target_os = "macos")]
 mod removed_focus;
@@ -198,6 +200,8 @@ fn main() {
                 modal_focus::run();
             } else if std::env::var_os("NSH_NAVIGATION_UNMOUNT_CHECK_ONLY").is_some() {
                 navigation_unmount::run();
+            } else if std::env::var_os("NSH_RAISED_INPUT_UNMOUNT_CHECK_ONLY").is_some() {
+                raised_input_unmount::run();
             } else if std::env::var_os("NSH_GPU_VIEW_CHECK_ONLY").is_some() {
                 #[cfg(feature = "shader")]
                 gpu_view::run();
@@ -360,6 +364,7 @@ fn main() {
                 modal_fade::run();
                 modal_focus::run();
                 navigation_unmount::run();
+                raised_input_unmount::run();
                 hover_cursor::run();
                 #[cfg(feature = "shader")]
                 shader_content::run();
