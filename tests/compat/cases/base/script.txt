@@ -5429,6 +5429,15 @@ prop label:AccessoryNotes inputAccessoryViewID format
 prop label:AccessoryNotes inputAccessoryView true
 covers [props] RichEditor.inputAccessoryViewID
 
+# base-rich-editor-corrections
+tap id:case-base-rich-editor-corrections
+# The input each editor types with says what the keyboard corrects and capitalizes: unset, nothing.
+expect Rendered
+prop label:CorrectedNotes autoCorrect true
+prop label:CorrectedNotes autoCapitalize sentences
+prop label:UncorrectedNotes autoCorrect false
+prop label:UncorrectedNotes autoCapitalize none
+
 # base-rich-editor-node-view
 tap id:case-base-rich-editor-node-view
 # The app's component renders the atom with its props, once.

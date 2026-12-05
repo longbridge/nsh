@@ -107,6 +107,16 @@ import { InputAccessoryView } from "nsh/mobile";
 
 输入附件视图是 iOS 的功能，其他平台上编辑器不显示它。
 
+### 自动更正与自动大写
+
+`autoCorrect` 和 `autoCapitalize`（Rust 中为 `.auto_correct(true)`、`.auto_capitalize(AutoCapitalize::Sentences)`）就是 [`Input`](./input.md) 的同名属性，设置在编辑器用来输入的输入框上。两者默认关闭，因为文档里可能有代码和标识符。编辑正文（笔记、消息）时把它们打开：
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。
+
 ### 气泡菜单
 
 `bubbleMenu` 即 Tiptap 的气泡菜单：应用的内容显示在选区旁，默认在其上方（`bubbleMenuPlacement`，没有空间时翻到另一侧），相距 `bubbleMenuOffset` 点（8），位于一个随文本滚动的浮层中。应用在希望显示它时传入，依据会话的状态：

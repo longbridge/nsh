@@ -158,6 +158,20 @@ import { InputAccessoryView } from "nsh/mobile";
 
 Input accessories are iOS's; elsewhere the editor shows none.
 
+### Corrections and capitals
+
+`autoCorrect` and `autoCapitalize` (Rust `.auto_correct(true)`, `.auto_capitalize(AutoCapitalize::Sentences)`) are an
+[`Input`](./input.md)'s props of the same names, set on the input the editor types with. Both are off by default,
+since a document may hold code and identifiers. Turn them on for an editor of prose, such as notes or a message:
+
+```tsx
+<RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
+```
+
+With `autoCorrect` the keyboard corrects what is typed as it does in an `Input`, and a soft keyboard shows its
+suggestions; a word it replaces is replaced in the document. `autoCapitalize` takes `"none"`, `"sentences"`, `"words"`
+or `"characters"`; with `"sentences"` a soft keyboard starts each sentence and each new block with a capital.
+
 ### Bubble menu
 
 `bubbleMenu` is Tiptap's bubble menu: the app's content shown next to the selection, above it by default
