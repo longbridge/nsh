@@ -1236,6 +1236,33 @@ test("nested dynamic arrays isolate sibling memos and prevent effect-driven remo
   dispose(); close();
 });
 
+test("item memo does not swallow in-place array updates notified via equals: false signals", { skip: !path }, async () => {
+  const { api, dom, values, invoke, close } = await fixture();
+  const contains = (p, c) => Boolean(invoke(313, [values.nodeIds.get(p), values.nodeIds.get(c)]));
+  for (const withSibling of [false, true]) {
+    let dispose;
+    const parent = dom.rt.element("view");
+    const a = dom.rt.element("view");
+    const b = dom.rt.element("view");
+    const footer = dom.rt.element("view");
+    const items = [a];
+    const children = api.signal(items, { equals: false });
+    api.root(stop => {
+      dispose = stop;
+      dom.rt.insert(parent, withSibling ? [children, footer] : [children]);
+    });
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), false);
+    items.push(b);
+    children.set(items);
+    assert.equal(contains(parent, a), true);
+    assert.equal(contains(parent, b), true);
+    if (withSibling) assert.equal(contains(parent, footer), true);
+    dispose();
+  }
+  close();
+});
+
 test("native video loads nest their size as the native JS host does", { skip: !path }, async () => {
   const f = await fixture();
   try {
