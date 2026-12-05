@@ -555,7 +555,11 @@ final class Decor extends Drawable {
         if (Color.alpha(fill) > 0) {
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(fill);
-            canvas.drawPath(shape(b, 0, path), paint);
+            if (uniformRadius()) {
+                drawCircularRect(canvas, b, 0, fit(b)[0]);
+            } else {
+                canvas.drawPath(shape(b, 0, path), paint);
+            }
         }
         drawGradients(canvas, b);
         drawInsetShadows(canvas, b);
@@ -966,12 +970,28 @@ final class Decor extends Drawable {
     private void drawGradients(Canvas canvas, Rect b) {
         if (gradients.length == 0) return;
         paint.setStyle(Paint.Style.FILL);
-        Path box = shape(b, 0, path);
+        boolean circular = uniformRadius();
+        float radius = circular ? fit(b)[0] : 0;
+        Path box = circular ? null : shape(b, 0, path);
         for (int i = gradients.length - 1; i >= 0; i--) {
             paint.setShader(shader(gradients[i], b));
             paint.setColor(0xff000000);
-            canvas.drawPath(box, paint);
+            if (circular) {
+                drawCircularRect(canvas, b, 0, radius);
+            } else {
+                canvas.drawPath(box, paint);
+            }
             paint.setShader(null);
+        }
+    }
+
+    private void drawCircularRect(Canvas canvas, Rect b, float inset, float radius) {
+        float left = b.left + inset, top = b.top + inset;
+        float right = b.right - inset, bottom = b.bottom - inset;
+        if (radius == 0) {
+            canvas.drawRect(left, top, right, bottom, paint);
+        } else {
+            canvas.drawRoundRect(left, top, right, bottom, radius, radius, paint);
         }
     }
 
@@ -1107,7 +1127,12 @@ final class Decor extends Drawable {
                 paint.setPathEffect(new DashPathEffect(new float[] {0, w * 2}, 0));
                 paint.setStrokeCap(Paint.Cap.ROUND);
             }
-            canvas.drawPath(shape(b, w / 2, path), paint);
+            float inset = w / 2;
+            if (borderStyle == 0 && uniformRadius() && b.width() > w && b.height() > w) {
+                drawCircularRect(canvas, b, inset, Math.max(0, fit(b)[0] - inset));
+            } else {
+                canvas.drawPath(shape(b, inset, path), paint);
+            }
             paint.setPathEffect(null);
             paint.setStrokeCap(Paint.Cap.BUTT);
             return;
