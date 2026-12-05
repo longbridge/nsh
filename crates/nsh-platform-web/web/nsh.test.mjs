@@ -1418,6 +1418,104 @@ test("blur takes the focus off its own view only; the root's off any", () => {
   }
 });
 
+for (const exitMotion of [false, true]) {
+  test(`a keyboard opening focuses a menu's reused first item${exitMotion ? " after its exit motion" : ""}`, () => {
+    const saved = [globalThis.document, globalThis.Animation];
+    globalThis.Animation = class {};
+    const page = {};
+    const element = (id) => {
+      const el = {
+        _id: id,
+        _kind: "view",
+        children: [],
+        parentNode: null,
+        tabIndex: 0,
+        style: {},
+        focusCalls: [],
+        get isConnected() {
+          let at = this;
+          while (at.parentNode) at = at.parentNode;
+          return at === page;
+        },
+        insertBefore(child, ref) {
+          child.remove();
+          const at = ref ? this.children.indexOf(ref) : this.children.length;
+          this.children.splice(at < 0 ? this.children.length : at, 0, child);
+          child.parentNode = this;
+        },
+        remove() {
+          if (!this.parentNode) return;
+          if (this.contains(document.activeElement)) document.activeElement = page;
+          const siblings = this.parentNode.children;
+          siblings.splice(siblings.indexOf(this), 1);
+          this.parentNode = null;
+        },
+        contains(other) {
+          return other === this || this.children.some((child) => child.contains(other));
+        },
+        querySelectorAll() {
+          return this.children.flatMap((child) => [child, ...child.querySelectorAll()]);
+        },
+        focus() {
+          this.focusCalls.push({ connected: this.isConnected, leftWith: !!this._leftWith, tabIndex: this.tabIndex });
+          if (this.isConnected) document.activeElement = this;
+        },
+      };
+      return el;
+    };
+    Object.assign(page, element(1), { isConnected: true });
+    const popup = element(2);
+    const item = element(3);
+    const trigger = element(4);
+    page.insertBefore(trigger, null);
+    globalThis.document = { activeElement: trigger, body: page };
+    try {
+      const { player } = fakePlayer();
+      Object.assign(player, {
+        root: page,
+        views: new Map([[1, page], [2, popup], [3, item], [4, trigger]]),
+        mouseTracked: new Set(),
+        wheelTracked: new Set(),
+        removals: [],
+        disappearing: [],
+        changedStacks: new Set(),
+        endLayoutAnimation() {},
+        screenGone() {},
+      });
+      player.op_x = () => (player.layoutAnimation = null);
+      const open = (reinsertItem) => player.apply([
+        ...(exitMotion && reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ["i", 1, 2],
+        ...(reinsertItem ? [] : [["i", 2, 3]]),
+        ...(!exitMotion || !reinsertItem ? [["cmd", 3, "focus"]] : []),
+        ...(reinsertItem ? [["i", 2, 3]] : []),
+      ]);
+      const close = (withItem) => player.apply([
+        ...(exitMotion ? [["la", true, true, true]] : []),
+        ["r", 2],
+        ...(exitMotion ? [["x"]] : []),
+        ...(withItem ? [["r", 3]] : []),
+        ["cmd", 4, "focus"],
+      ]);
+
+      open(false);
+      assert.equal(document.activeElement, item, "the first opening");
+      close(exitMotion);
+      open(exitMotion);
+      if (!exitMotion) {
+        assert.equal(document.activeElement, item, "the second opening");
+        close(true);
+        open(true);
+      }
+      assert.equal(item.tabIndex, 0, "the reused item is still a Tab stop");
+      assert.equal(document.activeElement, item, "every later keyboard opening");
+      assert.deepEqual(item.focusCalls.at(-1), { connected: true, leftWith: false, tabIndex: 0 });
+    } finally {
+      [globalThis.document, globalThis.Animation] = saved;
+    }
+  });
+}
+
 test("a touch whose press focused a field leaves the focus there", () => {
   const { player } = fakePlayer();
   player.editable = (target) => target.field === true;
