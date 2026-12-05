@@ -8284,6 +8284,10 @@ class Player {
           console.warn("insertText: an input method is composing; nothing inserted");
           break;
         }
+        if (field.readOnly) {
+          console.warn("insertText: the input is read-only; nothing inserted");
+          break;
+        }
         if (document.activeElement !== field) field.focus();
         if (!document.execCommand("insertText", false, args[0])) {
           field.setRangeText(args[0], field.selectionStart, field.selectionEnd, "end");
