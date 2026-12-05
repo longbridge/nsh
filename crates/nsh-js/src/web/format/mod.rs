@@ -1275,7 +1275,7 @@ fn format_date(
         abbr.as_deref(),
         long.as_deref(),
         f,
-        &locale.dates,
+        locale,
     ))
 }
 

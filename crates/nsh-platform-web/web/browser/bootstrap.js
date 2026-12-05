@@ -2318,8 +2318,18 @@
 				const next = props.each ?? [], old = previous ?? [];
 				if (old.length && old !== next) {
 					let start = 0, end = old.length, nextEnd = next.length;
-					while (start < end && start < nextEnd && old[start] === next[start]) start++;
-					while (end > start && nextEnd > start && old[end - 1] === next[nextEnd - 1]) {
+					const keyed = typeof props.keyExtractor === "function";
+					const same = (i, j) => {
+						if (old[i] === next[j]) return true;
+						if (!keyed) return false;
+						try {
+							return props.keyExtractor(old[i], i) === props.keyExtractor(next[j], j);
+						} catch {
+							return false;
+						}
+					};
+					while (start < end && start < nextEnd && same(start, start)) start++;
+					while (end > start && nextEnd > start && same(end - 1, nextEnd - 1)) {
 						end--;
 						nextEnd--;
 					}
@@ -2464,6 +2474,7 @@
 								existing.index.set(first);
 								continue;
 							}
+							if (first >= reactive.untracked(() => state.items().length)) continue;
 							const entry = reactive.runWithOwner(state.owner, () => reactive.root((dispose) => {
 								const index = reactive.signal(first);
 								let previous;

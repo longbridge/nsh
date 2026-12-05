@@ -186,7 +186,13 @@ final class InputBox extends FrameLayout implements Node {
             }
 
             @Override
+            public boolean onCheckIsTextEditor() {
+                return editable && super.onCheckIsTextEditor();
+            }
+
+            @Override
             public InputConnection onCreateInputConnection(EditorInfo info) {
+                if (!editable) return null;
                 InputConnection connection = super.onCreateInputConnection(info);
                 // TextView hides the action key of multiline inputs; one that
                 // submits shows it, as React Native does.
@@ -335,6 +341,8 @@ final class InputBox extends FrameLayout implements Node {
                 // stays, committed (the keyboard may not say so).
                 edit.clearComposingText();
                 syncComposition();
+            } else if (!editable) {
+                hideKeyboard();
             }
             // Moving to the activity made again: the field keeps the focus for the app.
             if (mounter != null && mounter.moving) return;
@@ -440,7 +448,8 @@ final class InputBox extends FrameLayout implements Node {
                    boolean multiline, int maxLength, boolean editable, boolean autoFocus, boolean selectOnFocus,
                    boolean hasSelectionColor, int selectionColor, boolean hasCaretColor, int caretColor,
                    int submit, boolean rtl, int fontVariant) {
-        boolean restart = this.submit != submit && multiline && configured;
+        boolean wasEditable = this.editable;
+        boolean restart = ((this.submit != submit && multiline) || (!wasEditable && editable)) && configured;
         this.multiline = multiline;
         this.editable = editable;
         this.submit = submit;
@@ -548,6 +557,9 @@ final class InputBox extends FrameLayout implements Node {
             // The focus did not come back: the app hears the blur it would have.
             if (focused && !edit.hasFocus() && !mounter.moving) reportFocus(false);
         }
+        // A focused field that turns read-only keeps its focus and selection, but its keyboard goes away.
+        if (!editable && edit.hasFocus()) hideKeyboard();
+        edit.setShowSoftInputOnFocus(editable);
         if (hasCaretColor && Build.VERSION.SDK_INT >= 29) {
             edit.setTextCursorDrawable(new ColorDrawable(caretColor) {
                 @Override
@@ -565,7 +577,7 @@ final class InputBox extends FrameLayout implements Node {
         configured = true;
         if (first && autoFocus) post(this::focus);
         // The keyboard reads the action key when the input connects.
-        if (restart && edit.hasFocus()) {
+        if (restart && editable && edit.hasFocus()) {
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) imm.restartInput(edit);
         }
@@ -1067,7 +1079,8 @@ final class InputBox extends FrameLayout implements Node {
     void focus() {
         if (edit.isShown() && edit.hasWindowFocus() && edit.getWidth() > 0) {
             edit.requestFocus();
-            showKeyboard();
+            if (editable) showKeyboard();
+            else hideKeyboard();
             return;
         }
         // A field focused as it mounts (`autoFocus`, or `ref.focus()` from a
@@ -1081,8 +1094,12 @@ final class InputBox extends FrameLayout implements Node {
                 if (!edit.isShown() || !edit.hasWindowFocus() || edit.getWidth() <= 0) return;
                 cancelPendingFocus();
                 edit.requestFocus();
-                // The IME serves the field once the focus change is dispatched.
-                edit.post(InputBox.this::showKeyboard);
+                if (editable) {
+                    // The IME serves the field once the focus change is dispatched.
+                    edit.post(InputBox.this::showKeyboard);
+                } else {
+                    hideKeyboard();
+                }
             }
         };
         getViewTreeObserver().addOnGlobalLayoutListener(pendingFocus);
@@ -1130,11 +1147,12 @@ final class InputBox extends FrameLayout implements Node {
      * no show flags (as React Native does), so the keyboard still rises.
      */
     private void showKeyboard() {
+        if (!editable) return;
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
         if (imm == null) return;
         if (imm.showSoftInput(edit, 0)) return;
         edit.post(() -> {
-            if (!edit.hasFocus()) return;
+            if (!editable || !edit.hasFocus()) return;
             InputMethodManager again = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (again != null) again.showSoftInput(edit, 0);
         });
@@ -1151,7 +1169,9 @@ final class InputBox extends FrameLayout implements Node {
 
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
-        imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+        if (imm != null && edit.getWindowToken() != null) {
+            imm.hideSoftInputFromWindow(edit.getWindowToken(), 0);
+        }
     }
 
     @Override
