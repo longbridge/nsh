@@ -37,6 +37,7 @@ function withPalette(source: string): string {
 }
 
 const STORAGE_KEY = 'nsh-playground-code';
+const EXAMPLE_KEY = 'nsh-playground-example';
 const RUN_DELAY = 450;
 
 type Copy = Record<string, string>;
@@ -142,7 +143,12 @@ export async function mountPlayground(root: HTMLElement) {
     select.set(named);
     initial = await demoSource(named);
   }
-  if (!initial) initial = storage()?.getItem(STORAGE_KEY) ?? null;
+  if (!initial) {
+    const store = storage();
+    initial = store?.getItem(STORAGE_KEY) ?? null;
+    const example = initial && store?.getItem(EXAMPLE_KEY);
+    if (example) select.set(example);
+  }
   if (!initial) initial = (await demoSource(select.value)) ?? '';
 
   let ready = false;
@@ -174,6 +180,7 @@ export async function mountPlayground(root: HTMLElement) {
         try {
           const store = storage();
           store?.setItem(STORAGE_KEY, update.state.doc.toString());
+          store?.setItem(EXAMPLE_KEY, select.value);
           // The address still names the pre-edit code; the saved copy is newer.
           if (store && location.hash) history.replaceState(null, '', location.pathname + location.search);
         } catch {}
