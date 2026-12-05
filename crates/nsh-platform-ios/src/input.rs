@@ -1658,6 +1658,7 @@ impl Input {
         let reports = config.report_scroll;
         self.config = Some(config);
         self.sync_locale(false);
+        self.layout_placeholder();
         self.update_placeholder();
         if reload {
             self.reload_keyboard();
@@ -1827,7 +1828,7 @@ impl Input {
                 field.ivars().insets.set(insets);
                 field.setNeedsLayout();
             }
-            Editor::Area { view, placeholder } => {
+            Editor::Area { view, .. } => {
                 // At the content box, as every platform's editor is: the
                 // scroll view clips its text there, so text scrolled past
                 // it never shows in the padding or under the border. Its
@@ -1846,19 +1847,31 @@ impl Input {
                     bottom: 0.0,
                     right: 0.0,
                 });
-                let width = content.size.width.0 as CGFloat;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, content.size.height.0 as CGFloat),
-                ));
-                placeholder.sizeToFit();
-                let size = placeholder.frame().size;
-                placeholder.setFrame(CGRect::new(
-                    CGPoint::new(0.0, 0.0),
-                    CGSize::new(width, size.height),
-                ));
             }
         }
+        self.layout_placeholder();
+    }
+
+    /// Sizes the text area's placeholder to its words at the content box's
+    /// width. The words come with the configuration and the width with the
+    /// content box, in either order: a batch can lay an input out before it
+    /// configures it, and a text area that takes a line's place gets the
+    /// content box before its words.
+    fn layout_placeholder(&self) {
+        let Editor::Area { placeholder, .. } = &self.editor else {
+            return;
+        };
+        let width = self.content.size.width.0 as CGFloat;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, self.content.size.height.0 as CGFloat),
+        ));
+        placeholder.sizeToFit();
+        let size = placeholder.frame().size;
+        placeholder.setFrame(CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width, size.height),
+        ));
     }
 
     /// Shows the text area's placeholder while it is empty.
@@ -2502,5 +2515,93 @@ mod tests {
         assert!(reports_trackpad(true, true));
         assert!(!reports_trackpad(true, false));
         assert!(!reports_trackpad(false, true));
+    }
+
+    /// A text area's placeholder is sized to its words at the content box's
+    /// width whichever comes first: a batch can lay an input out (its
+    /// content box) before it configures it (its placeholder). Sized only
+    /// with the content box, the placeholder had no words then, and stayed
+    /// zero points tall.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn a_text_area_placeholder_is_laid_out_with_its_words_and_its_content_box() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{
+            MountBatch,
+            prelude::{IntoElement, component, view},
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the input and its views are made, used and dropped on this
+        // test thread alone, never in a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared.clone(),
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+        let placeholder_frame = |input: &Input| match &input.editor {
+            Editor::Area { placeholder, .. } => placeholder.frame(),
+            Editor::Line(_) => panic!("a multiline input has a text area"),
+        };
+        let content = Bounds::new(point(px(10.0), px(7.0)), size(px(200.0), px(24.0)));
+        let mut config = InputConfig::default();
+        config.multiline = true;
+        config.placeholder = "Add a note (optional)".into();
+
+        // The content box, then the configuration.
+        let mut first = Input::new(mtm, 2, &target);
+        first.set_content(content);
+        first.configure(config.clone(), &target, mtm);
+        let content_first = placeholder_frame(&first);
+
+        // The configuration, then the content box.
+        let mut second = Input::new(mtm, 4, &target);
+        second.configure(config.clone(), &target, mtm);
+        second.set_content(content);
+        let config_first = placeholder_frame(&second);
+
+        // Longer words, wrapped at the content box's width.
+        config.placeholder = "Add a note (optional), one line after another".repeat(3);
+        first.configure(config, &target, mtm);
+        let wrapped = placeholder_frame(&first);
+
+        // Taken apart before the checks: a `MainThreadBound` dropped off the
+        // main thread waits for it, which a failed check would leave waiting.
+        drop((first, second, target));
+        drop(engine);
+        if let Ok(bound) = Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+
+        assert_eq!(content_first.size.width, 200.0);
+        assert!(content_first.size.height > 0.0, "{content_first:?}");
+        assert_eq!(config_first, content_first);
+        assert_eq!(wrapped.size.width, 200.0);
+        assert!(
+            wrapped.size.height > content_first.size.height,
+            "{wrapped:?}"
+        );
     }
 }
