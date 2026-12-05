@@ -1200,6 +1200,127 @@ test("a host reply for an app that was replaced is dropped", async () => {
   assert.deepEqual(sent, []);
 });
 
+test("a clipboard read for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let answer;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { clipboard: { readText: () => new Promise((resolve) => (answer = resolve)) } },
+  });
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.readClipboard(7, false);
+    player.app = 2;
+    answer("late");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.readClipboard(8, false);
+    answer("now");
+    await current;
+    assert.deepEqual(sent, [["onClipboard", { id: 8, has: true, text: "now" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "navigator", saved);
+    else delete globalThis.navigator;
+  }
+});
+
+test("an eyedropper answer for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "EyeDropper");
+  let answer;
+  globalThis.EyeDropper = class {
+    open() {
+      return new Promise((resolve) => (answer = resolve));
+    }
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.pickScreenColor(7);
+    player.app = 2;
+    answer({ sRGBHex: "#112233" });
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.pickScreenColor(8);
+    answer({ sRGBHex: "#445566" });
+    await current;
+    assert.deepEqual(sent, [["onScreenColor", { id: 8, color: 0x445566ff }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "EyeDropper", saved);
+    else delete globalThis.EyeDropper;
+  }
+});
+
+test("a notification permission for a replaced app is dropped, but the current app's answers", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  let answer;
+  globalThis.window = {
+    Notification: {
+      permission: "default",
+      requestPermission: () => new Promise((resolve) => (answer = resolve)),
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    const replaced = player.notificationPermission(7, true);
+    player.app = 2;
+    answer("granted");
+    await replaced;
+    assert.deepEqual(sent, []);
+    const current = player.notificationPermission(8, true);
+    answer("denied");
+    await current;
+    assert.deepEqual(sent, [["onNotification", { id: 8, permission: "denied" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("a notification press for a replaced app is dropped", () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const shown = [];
+  globalThis.window = {
+    focus() {},
+    Notification: class {
+      static permission = "granted";
+      constructor() {
+        shown.push(this);
+      }
+      close() {}
+    },
+  };
+  try {
+    const { player, sent } = fakePlayer();
+    player.app = 1;
+    player.showNotification(7, "old", "Old", "", false);
+    sent.length = 0;
+    player.app = 2;
+    shown[0].onclick();
+    assert.deepEqual(sent, []);
+    player.showNotification(8, "new", "New", "", false);
+    sent.length = 0;
+    shown[1].onclick();
+    assert.deepEqual(sent, [["onNotification", { pressed: "new" }]]);
+  } finally {
+    if (saved) Object.defineProperty(globalThis, "window", saved);
+    else delete globalThis.window;
+  }
+});
+
+test("reset forgets a replaced app's notifications without closing them", () => {
+  const { player } = fakePlayer();
+  const notification = { closed: false, close() { this.closed = true; } };
+  player.notifications = new Map([["old", notification]]);
+  resettable(player);
+  player.askBeforeLeaving = () => {};
+  player.watchPageEnd = () => {};
+  player.reset();
+  assert.equal(notification.closed, false);
+  assert.equal(player.notifications.size, 0);
+});
+
 test("a browser-cancelled pan reports cancellation rather than a release", () => {
   for (const [cancelled, phase] of [[true, 3], [false, 2]]) {
     const { player } = fakePlayer();
