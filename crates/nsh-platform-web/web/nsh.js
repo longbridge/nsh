@@ -9940,6 +9940,7 @@ class Player {
         this._selectionDrag = null;
         this.areaSelectionChanged();
       }
+      if (this.keyPress) this.keyPressEnd(false);
     });
     // A drag never drags images or text out of the app.
     root.addEventListener("dragstart", (e) => e.preventDefault());
