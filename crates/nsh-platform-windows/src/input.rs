@@ -1092,10 +1092,12 @@ pub(crate) fn css_cursor(cursor: nsh_core::Cursor) -> Option<Cursor> {
         C::NotAllowed => Cursor::NotAllowed,
         // Nor zoom cursors.
         C::ZoomIn | C::ZoomOut => Cursor::Crosshair,
-        C::ColResize => Cursor::ResizeEw,
-        C::RowResize => Cursor::ResizeNs,
-        C::NwseResize => Cursor::ResizeNwse,
-        C::NeswResize => Cursor::ResizeNesw,
+        // Nor single-arrow or barred resize cursors: each resize cursor
+        // shows its axis's double arrow.
+        C::ColResize | C::EwResize | C::EResize | C::WResize => Cursor::ResizeEw,
+        C::RowResize | C::NsResize | C::NResize | C::SResize => Cursor::ResizeNs,
+        C::NwseResize | C::NwResize | C::SeResize => Cursor::ResizeNwse,
+        C::NeswResize | C::NeResize | C::SwResize => Cursor::ResizeNesw,
         C::None => Cursor::Hidden,
     })
 }

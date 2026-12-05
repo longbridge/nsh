@@ -546,6 +546,16 @@ fn cursor_name(cursor: Cursor) -> Option<&'static str> {
         Cursor::RowResize => "row-resize",
         Cursor::NwseResize => "nwse-resize",
         Cursor::NeswResize => "nesw-resize",
+        Cursor::EwResize => "ew-resize",
+        Cursor::NsResize => "ns-resize",
+        Cursor::NResize => "n-resize",
+        Cursor::EResize => "e-resize",
+        Cursor::SResize => "s-resize",
+        Cursor::WResize => "w-resize",
+        Cursor::NeResize => "ne-resize",
+        Cursor::NwResize => "nw-resize",
+        Cursor::SeResize => "se-resize",
+        Cursor::SwResize => "sw-resize",
         Cursor::None => "none",
     })
 }

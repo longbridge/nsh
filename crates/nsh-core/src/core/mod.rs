@@ -4865,8 +4865,16 @@ impl<M: TextEngine> Core<M> {
                 .any(|(p, _)| matches!(p, AnimationProp::BackgroundColor)),
             border_color,
             splitter: match view.cursor {
-                crate::Cursor::ColResize => terminal_layout::Splitter::Columns,
-                crate::Cursor::RowResize => terminal_layout::Splitter::Rows,
+                // Every horizontal or vertical resize cursor, as when
+                // they all were the dividers' (#4535).
+                crate::Cursor::ColResize
+                | crate::Cursor::EwResize
+                | crate::Cursor::EResize
+                | crate::Cursor::WResize => terminal_layout::Splitter::Columns,
+                crate::Cursor::RowResize
+                | crate::Cursor::NsResize
+                | crate::Cursor::NResize
+                | crate::Cursor::SResize => terminal_layout::Splitter::Rows,
                 _ => terminal_layout::Splitter::No,
             },
             left_out,
