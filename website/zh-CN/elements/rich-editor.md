@@ -115,7 +115,7 @@ import { InputAccessoryView } from "nsh/mobile";
 <RichEditor editor={editor} autoCorrect autoCapitalize="sentences" />
 ```
 
-打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。
+打开 `autoCorrect` 后，键盘像在 `Input` 中一样更正输入的内容，软键盘显示候选词；键盘替换的词在文档中也被替换。`autoCapitalize` 可取 `"none"`、`"sentences"`、`"words"` 或 `"characters"`；取 `"sentences"` 时，软键盘在每句话和每个新块的开头使用大写。被更正的单词保留原有格式：粗体单词仍是粗体。代码块中的文本总是按原样输入。
 
 ### 气泡菜单
 

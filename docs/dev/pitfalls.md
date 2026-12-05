@@ -160,6 +160,11 @@ Things that were found the hard way. Read the section of the area you change bef
 - **UIKit repeats a held Delete only while the input has text** (`hasText`) before its caret: in an empty input the
   keyboard deletes once. A sink (no caret and transparent text, `is_sink`: an editor's, which holds the text itself)
   answers `hasText` YES whatever it holds, and the `RichEditor` keeps the text before its caret in its sink.
+- **A correction can share nothing with the text it replaces**: "i" to "I" at the start of the text a `RichEditor` set
+  its sink to reads, from the texts alone, as typed into the text the platform reported before that (nothing: the sink
+  before the caret moved there), and would go in after the word ("iI"). The iOS input says what each edit replaces and
+  with what (`onKeyPress`'s `start`, `end` and `key`), and a replacement the text bears out is read against the text
+  set (`is_replacement`).
 - **A deletion in a sink that holds text cannot be read from the texts alone**: "hello" to "helo" reads the same
   whichever "l" went, and read from the start it is the one after the caret. After the keyboard's trackpad moved the
   sink's caret into "hel|lo", Delete took the letter after the caret, and the next ones went astray ("holo"). The iOS
@@ -280,6 +285,16 @@ Things that were found the hard way. Read the section of the area you change bef
   since a `&T` is a null reference then and objc2's debug-build nil check on messaging it aborts the app.
 - **UIKit implements the `UITextInputTraits` setters of `UITextField` by message forwarding**: objc2's debug-build signature
   check cannot find them on the class and panics, so `input.rs` sends them with a raw `objc_msgSend`.
+- **UIKit reads an input's `UITextInputTraits` when it becomes first responder**: a trait set on a focused input (a
+  RichEditor's sink entering a code block turns its corrections off) shows once its keyboard is reloaded
+  (`reloadInputViews`), which `input.rs` does when one changes, after an IME composition (`keyboard_traits_changed`).
+  A sink's spelling underlines and inline predictions (iOS 17) are off: UIKit would draw them at the sink, apart from
+  the editor's text.
+- **UIKit anchors the keyboard's autocorrection prompt to the input's `firstRectForRange:`**: on iOS 26 a highlight over
+  the word it will correct (`UIKeyboardImpl`'s `autocorrectPromptRectsForInput:`, drawn in the text effects window). A
+  sink's own layout is a point wide, a glyph to a line, so the prompt showed lines above the editor's caret: a sink
+  gives no rect (`CGRectNull`, for which UIKit shows no prompt), unless an input method composes in it, whose
+  candidates are placed by its marked text's rect (`sink_text_rect`).
 - **objc2 crates are used with `default-features = false`** and an explicit feature list in the root `Cargo.toml` (one feature per
   header): the defaults link CloudKit, CoreData, CoreImage, CoreLocation, Metal, ... into every app (each one costs dyld time at
   launch). When a method is missing after using a new API, enable the header feature named in its `#[cfg(feature = ...)]`; check

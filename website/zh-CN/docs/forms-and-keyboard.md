@@ -264,6 +264,8 @@ input()
 
 未开启 `masked` 的密码框（例如点了“显示密码”之后）就是以明文显示的密码：`autoComplete` 为 `"current-password"` 或 `"new-password"`（`AutoFill::Password`、`AutoFill::NewPassword`）且 `masked` 关闭时，Android 使用可见密码键盘，iOS 使用 ASCII 键盘，各平台都不会自动大写、提供建议或自动更正，无论 `autoCapitalize` 和 `autoCorrect` 如何设置。显示/隐藏按钮只需切换 `masked`。
 
+在 iOS 上，修改 `keyboardType`、`returnKeyType`、`autoCapitalize`、`autoCorrect`、`autoComplete` 或 `keyboardAppearance` 会立即反映到键盘上，输入框有焦点时也是如此。
+
 ```tsx tabs
 <Input keyboardType="email-address" autoCapitalize="none" autoCorrect={false} autoComplete="email" placeholder="E-mail" />
 <Input masked autoComplete="new-password" placeholder="Password" />
