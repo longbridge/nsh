@@ -14,6 +14,7 @@ mod component;
 mod dev;
 mod dev_port;
 mod entry;
+mod icon_resize;
 mod init;
 mod linux_pkg;
 mod linux_store;
