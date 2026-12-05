@@ -6783,7 +6783,8 @@ class Player {
   }
 
   op_iv([, id, text, count]) {
-    const field = this.view(id)?._field;
+    const el = this.view(id);
+    const field = el?._field;
     if (!field) return;
     if (count < field._count) {
       (this.staleValues ??= new Set()).add(id);
@@ -6795,9 +6796,20 @@ class Player {
     }
     field._known = text;
     if (field.value !== text) {
+      const end = field.selectionEnd;
+      const atEnd = end === field.value.length;
       // The app's value is never cut to `maxLength`, as on every platform
       // (the browser's `maxlength` limits only the user's edits).
       field.value = text;
+      // Keep the caret as core and the native platforms do, at the end if it was there.
+      if (document.activeElement === field && field.selectionStart != null) {
+        let caret = atEnd ? text.length : Math.min(end, text.length);
+        if (caret > 0 && caret < text.length &&
+            text.charCodeAt(caret - 1) >= 0xd800 && text.charCodeAt(caret - 1) <= 0xdbff &&
+            text.charCodeAt(caret) >= 0xdc00 && text.charCodeAt(caret) <= 0xdfff) caret--;
+        field.setSelectionRange(caret, caret);
+        this.selectionChanged(el, field);
+      }
       this.fieldLimit(field);
     }
   }

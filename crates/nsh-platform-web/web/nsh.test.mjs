@@ -293,6 +293,77 @@ test("a field's maxlength lets in what fits by characters, an emoji counting onc
   assert.equal(field.maxLength, undefined);
 });
 
+test("an app replacing a field's text keeps the caret where the user types", () => {
+  const { player, sent } = fakePlayer();
+  const ranges = [];
+  const field = {
+    _count: 0,
+    _value: "abc",
+    selectionStart: 1,
+    selectionEnd: 1,
+    get value() { return this._value; },
+    set value(text) {
+      this._value = text;
+      this.selectionStart = this.selectionEnd = text.length;
+    },
+    setSelectionRange(start, end) {
+      ranges.push([start, end]);
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    },
+    removeAttribute() {},
+  };
+  const el = { _field: field, _id: 1, _events: new Set(["onSelectionChange"]) };
+  player.view = () => el;
+  globalThis.document = { activeElement: field };
+  try {
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 1);
+    assert.equal(field.selectionEnd, 1);
+    assert.deepEqual(sent, [["onSelectionChange", { start: 1, end: 1 }]]);
+
+    field.value = "abc";
+    player.op_iv(["iv", 1, "abc-1", field._count]);
+    assert.equal(field.selectionStart, 5);
+    assert.equal(field.selectionEnd, 5);
+
+    field.value = "abcdef";
+    field.selectionStart = field.selectionEnd = 4;
+    player.op_iv(["iv", 1, "ab", field._count]);
+    assert.equal(field.selectionStart, 2);
+    assert.equal(field.selectionEnd, 2);
+
+    field.value = "ab";
+    field.selectionStart = field.selectionEnd = 1;
+    player.op_iv(["iv", 1, "😀😀", field._count]);
+    assert.equal(field.selectionStart, 0);
+    assert.equal(field.selectionEnd, 0);
+
+    ranges.length = 0;
+    field.value = "abc";
+    field.selectionStart = field.selectionEnd = 1;
+    document.activeElement = {};
+    player.op_iv(["iv", 1, "ABC", field._count]);
+    assert.equal(field.selectionStart, 3);
+    assert.equal(field.selectionEnd, 3);
+    assert.deepEqual(ranges, []);
+
+    const email = {
+      _count: 0,
+      value: "abc",
+      selectionStart: null,
+      selectionEnd: null,
+      setSelectionRange() { throw new Error("email inputs have no selection"); },
+      removeAttribute() {},
+    };
+    el._field = email;
+    document.activeElement = email;
+    assert.doesNotThrow(() => player.op_iv(["iv", 1, "ABC", email._count]));
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 /** The files a `withFiles` table at `table` lists: each one's bytes. */
 function filesAt(memory, table, count) {
   const view = new DataView(memory.buffer, table, count * 8);
