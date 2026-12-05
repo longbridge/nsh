@@ -2720,3 +2720,37 @@ fn text_view_selection_change_forwards_dragging_state() {
         "expected dragging=false after release, got {events:?}"
     );
 }
+
+/// Tasks of every combination of states, nested two deep under checked
+/// and unchecked parents.
+#[component]
+fn NestedTasks() -> impl IntoElement {
+    text_view().markdown(
+        "- [x] Done parent\n  - [ ] Open child\n    - [x] Done grandchild\n      - [ ] Open great\n  - [x] Done child\n  - Plain child\n- [ ] Open parent\n  - [x] Done under open\n  - [ ] Open under open",
+    )
+}
+
+#[test]
+fn a_checked_tasks_style_stays_on_its_own_text() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<NestedTasks>(),
+    ))
+    .unwrap();
+    app.wait_for("Open under open").unwrap();
+    let style = |text: &str| app.screen().span_style(&format!("text:{text}")).unwrap();
+    let open = style("Open parent");
+    let done = style("Done parent");
+    assert!(done.decoration.line_through);
+    assert!(!open.decoration.line_through);
+    assert_ne!(done.color, open.color);
+    for text in ["Open child", "Open great", "Plain child", "Open under open"] {
+        let s = style(text);
+        assert!(!s.decoration.line_through, "{text} is struck through");
+        assert_eq!(s.color, open.color, "{text} is muted");
+    }
+    for text in ["Done grandchild", "Done child", "Done under open"] {
+        let s = style(text);
+        assert!(s.decoration.line_through, "{text} is not struck through");
+        assert_eq!(s.color, done.color, "{text} is not muted");
+    }
+}
