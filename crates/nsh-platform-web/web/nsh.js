@@ -8699,7 +8699,7 @@ class Player {
   playerOpen(id, src, settings) {
     const audio = this.audioState();
     audio.players.get(id) && this.playerClose(id);
-    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, timer: 0, closed: false });
+    audio.players.set(id, { id, src, settings, el: null, failed: false, buffering: false, stopped: false, timer: 0, closed: false });
   }
 
   playerEmit(player, event, fields) {
@@ -8744,11 +8744,15 @@ class Player {
       buffer(false);
       this.playerStopTimer(player);
       player.timer = setInterval(() => this.playerProgress(player), 250);
+      // Media keys, headsets and lock screens can resume the element too.
+      if (player.stopped) this.playerEmit(player, "playing");
+      player.stopped = false;
     });
     el.addEventListener("waiting", () => buffer(true));
     el.addEventListener("canplay", () => buffer(false));
     el.addEventListener("pause", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       // The end pauses the element too: `ended` is what that reports.
       if (el.ended) return;
       this.playerProgress(player);
@@ -8756,6 +8760,7 @@ class Player {
     });
     el.addEventListener("ended", () => {
       this.playerStopTimer(player);
+      player.stopped = true;
       this.playerProgress(player);
       this.playerEmit(player, "ended");
     });
@@ -8796,6 +8801,7 @@ class Player {
     player.failed = false;
     const el = this.playerElement(player);
     if (el.ended) el.currentTime = 0;
+    player.stopped = false;
     el.play().then(() => {
       this.playerEmit(player, "playing");
     }, (err) => {

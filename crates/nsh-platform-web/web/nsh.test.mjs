@@ -2493,6 +2493,35 @@ test("a paused WebSocket holds its events, in order, until the engine resumes it
   }
 });
 
+test("an AudioPlayer the user resumes outside the app reports playing", async (t) => {
+  const original = globalThis.Audio;
+  t.after(() => { globalThis.Audio = original; });
+  globalThis.Audio = class extends EventTarget {
+    ended = false;
+    play() { return Promise.resolve(); }
+    pause() {}
+    load() {}
+    getAttribute(name) { return name === "src" ? this.src : null; }
+    removeAttribute(name) { if (name === "src") this.src = ""; }
+  };
+  const { player } = fakePlayer();
+  const emitted = [];
+  player.audioEvent = (_id, event) => {
+    if (event === "playing" || event === "paused") emitted.push(event);
+  };
+  player.playerOpen(1, "https://example.test/sound.mp3", { volume: 1, rate: 1, loop: false });
+  player.playerResume(1);
+  const el = player.audioState().players.get(1).el;
+  el.dispatchEvent(new Event("playing"));
+  await Promise.resolve();
+  assert.deepEqual(emitted, ["playing"]);
+  el.dispatchEvent(new Event("pause"));
+  assert.deepEqual(emitted, ["playing", "paused"]);
+  el.dispatchEvent(new Event("playing"));
+  player.playerClose(1);
+  assert.deepEqual(emitted, ["playing", "paused", "playing"]);
+});
+
 test("another tab's changes to the app's storage reach the engine as this tab now reads them", () => {
   const { player } = fakePlayer();
   const text = (p, l) => new TextDecoder().decode(new Uint8Array(player.wasm.memory.buffer, p, l));
