@@ -6404,20 +6404,37 @@ class Player {
     if (!el) return;
     let field = el._field;
     const tag = config.multiline ? "TEXTAREA" : "INPUT";
+    // The field the new kind replaces, if any: the text and the edit count
+    // are the user's (the core sends a value only when it changes), and the
+    // selection and the focus move with them, as on iOS and macOS.
+    let restoreFocus = false;
+    let restoreSelection = null;
     if (!field || field.tagName !== tag) {
-      field?.remove();
+      const old = field;
+      const value = old ? old.value : "";
+      const known = old ? old._known : "";
+      const count = old ? old._count : 0;
+      // An email field has no selection range (`selectionStart` is null).
+      const range = old && old.type !== "email" ? [old.selectionStart, old.selectionEnd] : null;
+      const focused = !!old && document.activeElement === old;
+      old?.remove();
       field = document.createElement(tag);
       field.className = "nsh-field";
-      field._count = 0;
+      field.value = value;
+      field._count = count;
       // The text last reported or set: an `input` event that leaves it
       // (a composition's end in Safari, after the text it committed was
       // reported) reports nothing.
-      field._known = "";
+      field._known = known;
       this.wireInput(el, field);
       el._field = field;
       el.append(field);
       if (el._content) this.placeContent(el);
       else this.fieldStop(el);
+      if (focused) {
+        restoreFocus = true;
+        restoreSelection = range;
+      }
     }
     swapClass(field, "_class", this.styleClass(css));
     this.fieldAria(el, field);
@@ -6459,6 +6476,17 @@ class Player {
       el._autoFocused = true;
       // Focused once the batch has put it in the page (`focusAppeared`).
       (this.autoFocusing ??= new Set()).add(el);
+    }
+    // Focused and placed after its type and `_config` are set: its focus
+    // listener selects all for `selectTextOnFocus`, and the user's selection
+    // goes back after that. `_selectOnUp` is cleared so a later mouseup does
+    // not select all again.
+    if (restoreFocus) {
+      field.focus();
+      if (restoreSelection?.[0] != null && field.type !== "email") {
+        setFieldSelection(field, restoreSelection[0], restoreSelection[1]);
+      }
+      field._selectOnUp = false;
     }
   }
 
