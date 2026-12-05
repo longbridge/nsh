@@ -151,6 +151,8 @@ mod window_blur;
 #[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
+mod window_escape;
+#[cfg(target_os = "macos")]
 mod window_frames;
 #[cfg(target_os = "macos")]
 mod window_hover;
@@ -170,6 +172,8 @@ fn main() {
         {
             if std::env::var_os("NSH_LAYOUT_ANIMATION_BENCH").is_some() {
                 layout_animation_bench::run();
+            } else if std::env::var_os("NSH_WINDOW_ESCAPE_CHECK_ONLY").is_some() {
+                window_escape::run();
             } else if std::env::var_os("NSH_TAP_FEEDBACK_CHECK_ONLY").is_some() {
                 tap_feedback::run();
             } else if std::env::var_os("NSH_TEXT_VIEW_SELECTION_CHECK_ONLY").is_some() {
@@ -423,6 +427,7 @@ fn main() {
                 backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
+                window_escape::run();
                 momentum_bounce::run();
                 tap_feedback::run();
                 unbound_animation::run();

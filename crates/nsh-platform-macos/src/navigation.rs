@@ -23,7 +23,8 @@
 //! what is under the stack shows through it.
 //!
 //! Going back (Escape, Option+Left, Command+[, the mouse's back button;
-//! Escape in a focused text field or web view only leaves it) sends
+//! Escape in a focused text field or web view only leaves it unless its
+//! window opts into `closeOnEscape`) sends
 //! `onBackPress` (`BackRequest`) to the top screen when the app listens,
 //! then pops natively unless its `popOnBack` is false, then sends
 //! `onDismiss`, which removes the route in JS; until the app removes the
@@ -60,7 +61,7 @@ use objc2::{
     MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, runtime::AnyObject,
 };
 use objc2_app_kit::{
-    NSEvent, NSEventModifierFlags, NSResponder, NSText, NSView, NSWindowOrderingMode,
+    NSEvent, NSEventModifierFlags, NSEventType, NSResponder, NSText, NSView, NSWindowOrderingMode,
 };
 use objc2_core_foundation::{CFRetained, CGFloat};
 use objc2_core_graphics::{
@@ -1510,11 +1511,13 @@ pub(crate) fn focus_scope(surface: &Surface) -> Retained<NSView> {
 /// `onBackPress`): whether something took it. The mouse's back button
 /// calls it too.
 pub(crate) fn go_back(surface: &Rc<Surface>) -> bool {
+    let root = crate::input::event_root(surface);
+    go_back_in(surface, &root)
+}
+
+fn go_back_in(surface: &Rc<Surface>, root: &NshView) -> bool {
     match surface.nav.try_borrow_mut() {
-        Ok(mut nav) => {
-            let root = crate::input::event_root(surface);
-            crate::surface::quiet(|| nav.go_back(surface, &root))
-        }
+        Ok(mut nav) => crate::surface::quiet(|| nav.go_back(surface, root)),
         Err(_) => false,
     }
 }
@@ -1541,12 +1544,60 @@ fn focused_field(root: &NshView) -> bool {
         .is_some_and(|r| r.downcast_ref::<NSText>().is_some())
 }
 
-/// A key nothing in the window used: Escape, Option+Left and Command+[ go
-/// back. Whether it was taken. Escape in a focused text field or web view
-/// only leaves it (a desktop convention: it never navigates away from what
-/// is being typed); Option+Left and Command+[ still go back.
-pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
+/// A focused field normally keeps Escape from navigating away from a form.
+/// Windows opting into `closeOnEscape` instead dismiss on the first unused
+/// Escape, with their inner modals/stacks taking priority over the window.
+pub(crate) fn escape_focused(surface: &Rc<Surface>, root: &NshView) -> bool {
+    crate::window::closes_on_escape(surface, root)
+        && (go_back_in(surface, root) || crate::window::escape(surface, root))
+}
+
+thread_local! {
+    /// Whether the `KeyDown` currently being dispatched by an NSH window or
+    /// text editor is an unmodified Escape (`None` outside key dispatch).
+    static CURRENT_BARE_ESCAPE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// True for an unmodified Escape `KeyDown` event.
+pub(crate) fn is_bare_escape(event: &NSEvent) -> bool {
     const ESCAPE: u16 = 53;
+    let mods = event.modifierFlags()
+        & (NSEventModifierFlags::Control
+            | NSEventModifierFlags::Option
+            | NSEventModifierFlags::Shift
+            | NSEventModifierFlags::Command);
+    event.r#type() == NSEventType::KeyDown && event.keyCode() == ESCAPE && mods.is_empty()
+}
+
+/// Tracks whether a `KeyDown` event is a bare Escape for the duration of `f`.
+/// Non-key events pass through without touching thread-local state.
+pub(crate) fn with_key_event<R>(event: &NSEvent, f: impl FnOnce() -> R) -> R {
+    if event.r#type() != NSEventType::KeyDown {
+        return f();
+    }
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CURRENT_BARE_ESCAPE.set(self.0);
+        }
+    }
+    let _guard = Guard(CURRENT_BARE_ESCAPE.replace(Some(is_bare_escape(event))));
+    f()
+}
+
+/// Whether the event currently triggering `cancelOperation:` is a bare Escape.
+pub(crate) fn current_bare_escape(mtm: MainThreadMarker) -> bool {
+    CURRENT_BARE_ESCAPE.get().unwrap_or_else(|| {
+        objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .currentEvent()
+            .is_some_and(|event| is_bare_escape(&event))
+    })
+}
+
+/// A key nothing in the window used: Escape, Option+Left and Command+[ go
+/// back. Escape in a focused text field or web view only leaves it unless
+/// the window opts into `closeOnEscape`; the other back keys still go back.
+pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     const LEFT: u16 = 123;
     let mods = event.modifierFlags()
         & (NSEventModifierFlags::Control
@@ -1555,17 +1606,19 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
             | NSEventModifierFlags::Command);
     let code = event.keyCode();
     let bracket = || crate::input::shortcut_key(event) == Some('[');
-    let escape = code == ESCAPE && mods.is_empty();
+    let escape = is_bare_escape(event);
     let back = escape
         || (code == LEFT && mods == NSEventModifierFlags::Option)
         || (mods == NSEventModifierFlags::Command && bracket());
     // A page's Escape reaches here only when the page let it go (WebKit
     // sends the keys a page does not use up the responder chain): it
-    // hands the keyboard back to the app, as a field's does, rather than
-    // closing the screen under a form being filled in. Option+Left and
-    // Command+[ a page does not use still go back.
+    // hands the keyboard back to the app unless closeOnEscape is enabled.
+    // Option+Left and Command+[ a page does not use still go back.
     let root = crate::input::event_root(surface);
     if escape && (focused_field(&root) || crate::native::web_focused(surface)) {
+        if escape_focused(surface, &root) {
+            return true;
+        }
         if let Some(window) = root.ns().window() {
             crate::popup::make_first_responder(&window, Some(root.ns()));
         }
@@ -1573,7 +1626,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
     }
     // In the window the key is in (the main one, a window of the app's
     // own): its modals and stacks, then its `closeOnEscape`.
-    (back && go_back(surface)) || (escape && crate::window::escape(surface))
+    (back && go_back_in(surface, &root)) || (escape && crate::window::escape(surface, &root))
 }
 
 /// A screen was pushed (`added`) or popped in `stack`.
