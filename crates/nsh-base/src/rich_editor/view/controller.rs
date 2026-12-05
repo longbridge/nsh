@@ -241,6 +241,13 @@ struct Sink {
     /// that text, the next key (`sink_key`) or a caret the editor follows
     /// (`follow_sink_caret`).
     deletion: Option<(usize, usize)>,
+    /// The lengths (UTF-16) of the values the pointer's selections set the
+    /// sink to, while the platform may still report where its caret landed
+    /// after them (Android does after each value): a report at the end of
+    /// one the sink no longer holds is that value's, come late, not a move
+    /// (`sink_selection`). Cleared once a report reads at the end of the
+    /// text the sink holds, or the sink's text is reported.
+    pointer_ends: Vec<usize>,
     /// The range of its text (UTF-16) the platform said it is about to
     /// replace with text, and that text, read with the text it reports next
     /// (`sink_edited`): iOS says so for a correction (autocorrect, a picked
@@ -1087,6 +1094,7 @@ impl Rv {
 
     /// The sink's text changed: what was deleted and typed since.
     pub(crate) fn sink_changed(&self, text: &str) {
+        self.sink.borrow_mut().pointer_ends.clear();
         // Platforms report the uncommitted text (pinyin, kana) as the sink's
         // while it lasts; the document takes only the commit. Any prior sink
         // text that is no longer a prefix of what the platform now reports is
@@ -1349,6 +1357,17 @@ impl Rv {
             let Some(to) = utf16_to_byte(&sink.text, selection.end as usize) else {
                 return;
             };
+            let end = selection.end as usize;
+            let held = sink.text.encode_utf16().count();
+            if end == held {
+                sink.pointer_ends.clear();
+            } else if sink.pointer_ends.contains(&end) {
+                // Where the caret landed after a value a pointer's selection
+                // set and a newer one replaced (a dragged insertion handle
+                // sets one per step): read against the newer text it would
+                // be a move back, and the editor's caret would step back.
+                return;
+            }
             let from = sink.caret.unwrap_or(sink.text.len());
             if to == from {
                 return;
@@ -1457,6 +1476,9 @@ impl Rv {
     fn empty_sink(&self) {
         let context = self.sink_context();
         let mut sink = self.sink.borrow_mut();
+        // The editor's caret moved otherwise (`select` keeps them for the
+        // pointer's moves).
+        sink.pointer_ends.clear();
         if sink.composing || sink.editing || sink.text == context {
             return;
         }
@@ -2122,8 +2144,20 @@ impl Rv {
         if pointer {
             tr.set_meta(POINTER_META, Value::Bool(true));
         }
+        let mut ends = std::mem::take(&mut self.sink.borrow_mut().pointer_ends);
         self.dispatch(tr);
         self.empty_sink();
+        if pointer {
+            let mut sink = self.sink.borrow_mut();
+            let end = sink.text.encode_utf16().count();
+            if ends.last() != Some(&end) {
+                if ends.len() >= SINK_STALE_LIMIT {
+                    ends.remove(0);
+                }
+                ends.push(end);
+            }
+            sink.pointer_ends = ends;
+        }
     }
 
     /// Selects `anchor..head` (the ref's `setSelection`).
