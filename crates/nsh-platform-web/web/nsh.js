@@ -9400,7 +9400,7 @@ class Player {
         return {};
       }
       let item;
-      try {item = await locate(request.path);} catch(e) {if(request.op === "exists" && e.name === "NotFoundError") return {kind:"exists",value:false}; throw e;}
+      try {item = await locate(request.path);} catch(e) {if(request.op === "exists" && (e.name === "NotFoundError" || e.name === "TypeMismatchError")) return {kind:"exists",value:false}; throw e;}
       const {handle,parent} = item;
       const isDir = handle.kind === "directory";
       switch(request.op) {
