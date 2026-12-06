@@ -376,12 +376,21 @@ impl<M: TextEngine> Core<M> {
             },
         );
         let patches = self.components.patches.clone();
-        region.bind(Rc::new(move |elements| {
-            patches.borrow_mut().push(Patch::Region {
-                region: id,
-                elements,
-            });
-        }));
+        region.bind(
+            Rc::new(move |elements| {
+                patches.borrow_mut().push(Patch::Region {
+                    region: id,
+                    elements,
+                });
+            }),
+            // Lazy only where culling makes the rows as they come near: a
+            // column of rows elsewhere is made whole anyway.
+            self.culls_content
+                && (self.components.in_scroll > 0
+                    || [parent, host]
+                        .into_iter()
+                        .any(|id| self.key(id).is_ok_and(|key| self.cull_scope(key).is_some()))),
+        );
         id
     }
 
