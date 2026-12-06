@@ -679,6 +679,37 @@ editor.dragBlock(start!, { x: e.pageX, y: e.pageY }); // then dragTo(point) whil
 - `pageNodeRect(pos)` and `posAtPageCoords(point)` answer in page points, the coordinates of `Overlay`'s `anchor` and of pointer events, so a handle sits in the editor's margin as an overlay that follows the block.
 - `dragBlock(pos, point)`, `dragTo(point)` and `endDrag()` move a block with the pointer: the drop line follows it and the drop is one undo step. A handle that also opens a menu on a tap claims the pointer only once it has moved (`onMoveShouldSetResponder`), so the tap keeps its `onPress`; a `Button` takes its own presses and passes the drag no responder.
 
+## Details
+
+`Details` brings a block that folds away: a title line, and content that is not drawn while it is
+closed (`<details><summary>`, like Notion's toggles). It is not part of `StarterKit`; add it
+yourself:
+
+```tsx
+import { Details, StarterKit, createRichEditor, insertContent, setNodeAttribute } from "nsh/base";
+
+const editor = createRichEditor({ extensions: [StarterKit, Details] });
+
+editor.run(insertContent({
+  type: "details",
+  attrs: { title: "More", open: true },
+  content: [{ type: "paragraph", content: [{ type: "text", text: "Inside" }] }],
+}));
+```
+
+Its two attributes are `title` (the title line, `""`) and `open` (whether the content shows,
+`true`), changed with `setNodeAttribute`. The editor draws a triangle and the title; a press on
+them opens or closes it, and a closed one draws none of its content.
+
+The title is not a block to edit in place: a node with content cannot have a node view yet
+(`addNodeView` takes atoms only), so the app sets the title, say by asking in a dialog and writing
+it back.
+
+The triangle and the title are the `detailsMarker` and `detailsTitle` parts, styled with `classes`
+and `styles`. A closed one draws none of its content, and a caret inside moves to the block after
+it; a `details` with nothing after it keeps the caret where it was, so a document's last block is
+better left to `TrailingNode`.
+
 ## Tables
 
 `TableKit` brings Tiptap's tables: `RichTable` (Tiptap's `Table`), `RichTableRow`, `RichTableHeader` and
