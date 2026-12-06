@@ -984,13 +984,14 @@ pub struct Dialog {
     pub sheet: bool,
 }
 
-/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`), as a
-/// test reads it.
+/// A pick the app asked for (`Picker.pickImages`, `Picker.pickFiles`,
+/// `Picker.pickFolder`), as a test reads it.
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct PickRequest {
-    /// What was asked for: `"images"` or `"files"`.
+    /// What was asked for: `"images"`, `"files"` or `"folder"` (one folder,
+    /// whose files the handler gives with their `relativePath`).
     pub kind: String,
-    /// The user may pick several.
+    /// The user may pick several (a folder: one).
     pub multiple: bool,
     /// At most this many.
     pub limit: u32,
@@ -1004,7 +1005,7 @@ pub struct PickRequest {
     pub format: String,
     /// The file types offered (`pickFiles`); empty: any.
     pub filters: Vec<PickFilter>,
-    /// The largest file read, in bytes (`pickFiles`' `maxSize`, at most
+    /// The largest file read, in bytes (`pickFiles`' and `pickFolder`'s `maxSize`, at most
     /// 512 MiB); `null` for images. A larger file the handler gives answers
     /// with its name and size only.
     pub max_size: Option<f64>,
@@ -1038,7 +1039,7 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
                 max_size: None,
             },
             Pick::Files(request) => PickRequest {
-                kind: "files".into(),
+                kind: if request.folder { "folder" } else { "files" }.into(),
                 multiple: request.multiple(),
                 limit: request.limit,
                 max_dimension: None,
@@ -1133,15 +1134,20 @@ pub struct PickFile {
     pub mime: Option<String>,
     /// Its bytes.
     pub data: Vec<u8>,
+    /// Its path in the folder picked, from the folder's own name
+    /// (`"skills/review/SKILL.md"`: `Picker.pickFolder`); none: `""`.
+    pub relative_path: Option<String>,
 }
 
 impl PickFile {
     fn into_picked(self) -> nsh_core::picker::PickedFile {
-        nsh_core::picker::PickedFile::new(
+        let mut file = nsh_core::picker::PickedFile::new(
             self.name,
             self.mime.unwrap_or_default(),
             nsh_core::ImageData::new(self.data),
-        )
+        );
+        file.relative_path = self.relative_path.unwrap_or_default();
+        file
     }
 }
 
@@ -2738,7 +2744,8 @@ impl App {
     }
 
     /// Answers the picks the app asks for from now on (`Picker.pickImages`,
-    /// `Picker.pickFiles`; the request's `kind` says which):
+    /// `Picker.pickFiles`, `Picker.pickFolder`; the request's `kind` says
+    /// which):
     /// `handler` gets what the pick asks and returns the files the user
     /// picks, given as they are (no scaling or conversion), or `null` to
     /// cancel. Without a handler, every pick is cancelled. Headless runs
@@ -3933,6 +3940,29 @@ mod tests {
     #[test]
     fn every_export_is_documented() {
         assert_eq!(registry().undocumented(), Vec::<String>::new());
+    }
+
+    /// `app.onPick`'s handler reads a pick of a folder as its kind, and the
+    /// files it gives keep their paths in the folder.
+    #[test]
+    fn folder_picks_read_as_their_kind_and_files_keep_their_paths() {
+        use nsh_core::picker::{FilePickRequest, MAX_PICKED, Pick};
+        let request = PickRequest::from(&Pick::Files(FilePickRequest::folder(0)));
+        assert_eq!(
+            (request.kind.as_str(), request.multiple, request.limit),
+            ("folder", false, MAX_PICKED)
+        );
+        let files = PickRequest::from(&Pick::Files(FilePickRequest::default()));
+        assert_eq!(files.kind, "files");
+        let file = PickFile {
+            name: "SKILL.md".into(),
+            mime: None,
+            data: b"skill".to_vec(),
+            relative_path: Some("skills/review/SKILL.md".into()),
+        }
+        .into_picked();
+        assert_eq!(file.relative_path, "skills/review/SKILL.md");
+        assert_eq!(file.name, "SKILL.md");
     }
 
     /// Runs `checks`, a module importing `expect` from `nsh/test`, on a VM

@@ -2062,6 +2062,100 @@ fn picked_files_past_the_apps_limit_reach_js_unread() {
     assert_eq!(asked.expect("a pick").max_size, Some(4));
 }
 
+const FOLDER_PICKER: &str = r#"import { mount, signal, Text } from "nsh";
+import { Picker } from "nsh";
+
+const shown = signal("");
+setTimeout(async () => {
+  const refused = await Picker.pickFolder({ limit: 0 }).catch((e) => e.name);
+  const files = await Picker.pickFolder({ limit: 2 }).catch((e) => e.code);
+  shown.set(
+    `${refused} ` +
+      (typeof files === "string"
+        ? files
+        : files.map((f) => `${f.relativePath}:${f.name}:${f.file === null ? "none" : f.file.size}`).join(" ")),
+  );
+}, 0);
+
+mount(() => <Text>{shown()}</Text>);
+"#;
+
+const FOLDER_PICKED: &str =
+    "RangeError skills/README.md:README.md:5 skills/review/SKILL.md:SKILL.md:5";
+
+/// `Picker.pickFolder` on a desktop: one folder asked for, its files
+/// reaching JS with their paths in it, at most `limit`.
+#[test]
+fn picked_folders_reach_js_with_their_relative_paths() {
+    let (engine, rx) = start_in(
+        FOLDER_PICKER,
+        Environment {
+            os: nsh_engine::Os::MacOs,
+            ..Environment::default()
+        },
+    );
+    let control = engine.control();
+    let mut asked = None;
+    let batches = until(&rx, |batch| {
+        for item in &batch.items {
+            if let MountItem::Command {
+                id: ROOT_ID,
+                command: Command::PickFiles { id, request },
+            } = item
+            {
+                asked = Some(request.clone());
+                let file = |path: &str| {
+                    let mut file = nsh_core::picker::PickedFile::default();
+                    file.name = path.rsplit('/').next().unwrap().into();
+                    file.relative_path = path.into();
+                    file.data = nsh_core::ImageData::new(b"skill".to_vec());
+                    file
+                };
+                let files = vec![
+                    file("skills/README.md"),
+                    file("skills/review/SKILL.md"),
+                    file("skills/review/refs.md"),
+                ];
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::Pick,
+                    EventPayload::Picked { id: *id, files },
+                );
+            }
+        }
+        shows(batch, FOLDER_PICKED)
+    });
+    assert!(
+        batches.iter().any(|b| shows(b, FOLDER_PICKED)),
+        "{batches:?}"
+    );
+    let asked = asked.expect("a pick");
+    assert!(asked.folder && !asked.multiple());
+    assert_eq!(asked.limit, 2);
+}
+
+/// iOS and Android pick no folder: `pickFolder` rejects at once, and no
+/// picker is shown.
+#[test]
+fn picked_folders_are_unavailable_on_mobile() {
+    let (_engine, rx) = start(FOLDER_PICKER);
+    let unavailable = "RangeError ERR_FEATURE_UNAVAILABLE_ON_PLATFORM";
+    let batches = until(&rx, |batch| {
+        assert!(
+            !batch.items.iter().any(|item| matches!(
+                item,
+                MountItem::Command {
+                    command: Command::PickFiles { .. },
+                    ..
+                }
+            )),
+            "no picker shown"
+        );
+        shows(batch, unavailable)
+    });
+    assert!(batches.iter().any(|b| shows(b, unavailable)), "{batches:?}");
+}
+
 const PASTE_LIMIT: &str = r#"import { mount, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 

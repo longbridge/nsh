@@ -153,6 +153,12 @@ go elsewhere under these rules rather than into them.
   `img`, `video` and `iframe`), any other address is a `url` (`ImageAsset.url`, `WebViewNavigation.url`); never
   `source` or `{ uri }` wrappers. `onFileDrop({ uris })` keeps its name (decided by the user, 2026-10-21). Inline content has its own prop (`html`,
   with `baseUrl`, as `srcdoc`).
+- **Picked folders**: picking a folder is a function of its own, `Picker.pickFolder` (as the web's
+  `showDirectoryPicker` beside `showOpenFilePicker`, and `OpenDialog::folders()` beside `files()`), not an option of
+  `pickFiles`: a mode is never a boolean (`folder: true`), and `multiple` and `filters` mean nothing for one folder.
+  Rust keeps one call, `pick_files(FilePickRequest::folder(limit))`. A file's path in the folder is `relativePath`
+  (`PickedFile`, Rust `relative_path`): the DOM's `File.webkitRelativePath` without the vendor prefix, with the same
+  value (from the folder's own name, `/`-separated; `""` when no folder was picked).
 - **Environment**: a value that can change while the app runs is an accessor (`colorScheme()`, `pixelRatio()`,
   `locale()`), with `set<Value>(value | "system")` when the app may override it (`setColorScheme`); a value fixed for the life of the engine is a constant (`platform.os`). Never React Native's
   static objects (`Platform.OS`, `PixelRatio.get()`, `I18nManager.isRTL`).

@@ -1,6 +1,7 @@
-//! The system's pickers (`nsh/picker`'s `Picker.pickImages` and
-//! `Picker.pickFiles`): the user picks photos or files of any type, which
-//! reach the app as `File`s whose bytes stay native.
+//! The system's pickers (`nsh/picker`'s `Picker.pickImages`,
+//! `Picker.pickFiles` and `Picker.pickFolder`): the user picks photos, files
+//! of any type or a folder, which reach the app as `File`s whose bytes stay
+//! native.
 //!
 //! A pick is a [`Command::PickImages`](crate::Command::PickImages) on the
 //! root with a [`PickRequest`]; the platform shows its picker (iOS
@@ -22,6 +23,14 @@
 //! app's [`FilePickRequest::max_size`], at most [`MAX_PICKED_FILE_BYTES`])
 //! is not read into memory: it answers with its name and size only
 //! ([`PickedStatus::TooLarge`]), so the app can tell the user.
+//!
+//! A pick of a folder is the same command with a request for one
+//! ([`FilePickRequest::folder`]): the platform shows its dialog for folders
+//! (the open dialog on the desktops, `<input type=file webkitdirectory>` on
+//! the web) and answers with the files in the folder and its subfolders,
+//! each with its path in it ([`PickedFile::relative_path`]). iOS and Android
+//! pick no folder for `Picker`: the core answers such a pick with no files
+//! there, and `pickFolder` rejects first.
 //!
 //! An embedding app can show a picker of its own instead: a
 //! [`PickerBackend`] given to the core
@@ -191,6 +200,10 @@ pub struct FilePickRequest {
     /// and size only ([`PickedStatus::TooLarge`]). `None`:
     /// [`MAX_PICKED_FILE_BYTES`], which also caps a larger one.
     pub max_size: Option<u64>,
+    /// The user picks one folder, and its files answer, those of its
+    /// subfolders too, at most [`Self::limit`] of them
+    /// ([`Self::folder`]). [`Self::filters`] are not offered then.
+    pub folder: bool,
 }
 
 impl Default for FilePickRequest {
@@ -207,6 +220,17 @@ impl FilePickRequest {
             limit: PickRequest::new(multiple, limit).limit,
             filters: Vec::new(),
             max_size: None,
+            folder: false,
+        }
+    }
+
+    /// A request for one folder, whose files answer with their paths in it
+    /// ([`PickedFile::relative_path`]), at most `limit` of them (0: as many
+    /// as [`MAX_PICKED`]).
+    pub fn folder(limit: u32) -> Self {
+        Self {
+            folder: true,
+            ..Self::new(true, limit)
         }
     }
 
@@ -230,13 +254,17 @@ impl FilePickRequest {
         self
     }
 
-    /// Whether the user may pick several.
+    /// Whether the user may pick several files; a pick of a folder picks
+    /// one.
     pub fn multiple(&self) -> bool {
-        self.limit > 1
+        !self.folder && self.limit > 1
     }
 
     /// The open dialog that shows this request on a desktop.
     pub fn dialog(&self) -> OpenDialog {
+        if self.folder {
+            return OpenDialog::folders();
+        }
         self.filters
             .iter()
             .cloned()
@@ -288,6 +316,10 @@ pub struct PickedFile {
     pub len: u64,
     /// Whether its bytes were read.
     pub status: PickedStatus,
+    /// Its path in the folder picked, from the folder's own name, its
+    /// folders separated by `/` (`skills/review/SKILL.md`), as the web's
+    /// `File.webkitRelativePath`; empty when no folder was picked.
+    pub relative_path: String,
 }
 
 /// Whether a picked file's bytes were read ([`PickedFile::status`]).
@@ -312,6 +344,7 @@ impl std::fmt::Debug for PickedFile {
             .field("size", &self.size)
             .field("len", &self.len)
             .field("status", &self.status)
+            .field("relative_path", &self.relative_path)
             .finish()
     }
 }
@@ -594,7 +627,11 @@ pub fn finish(request: &PickRequest, mut files: Vec<PickedFile>) -> Vec<PickedFi
 /// platform that could not tell its size before) keeps only its name and
 /// size ([`PickedStatus::TooLarge`]).
 pub fn finish_files(request: &FilePickRequest, mut files: Vec<PickedFile>) -> Vec<PickedFile> {
-    files.truncate(request.limit.max(1) as usize);
+    let most = request.limit.max(1) as usize;
+    if request.folder && files.len() > most {
+        log::warn!("the picked folder holds more than {most} files: the others are left out");
+    }
+    files.truncate(most);
     let limit = request.size_limit();
     for file in &mut files {
         if file.status == PickedStatus::Read {
@@ -718,10 +755,21 @@ fn read_paths(
     request: &FilePickRequest,
     max_bytes: u64,
 ) -> Vec<PickedFile> {
-    let files = paths
-        .iter()
-        .take(request.limit.max(1) as usize)
-        .filter_map(|path| {
+    let most = request.limit.max(1) as usize;
+    let entries = if request.folder {
+        let entries = folder_files(paths, most);
+        if entries.len() > most {
+            log::warn!("the picked folder holds more than {most} files: the others are left out");
+        }
+        entries
+    } else {
+        paths.iter().map(|p| (p.clone(), String::new())).collect()
+    };
+    let files = entries
+        .into_iter()
+        .take(most)
+        .filter_map(|(path, relative_path)| {
+            let path = path.as_path();
             let metadata = std::fs::metadata(path)
                 .inspect_err(|e| log::warn!("cannot read the picked {}: {e}", path.display()))
                 .ok()?;
@@ -733,6 +781,7 @@ fn read_paths(
                 );
                 let mut file = PickedFile::too_large(name, "", metadata.len());
                 file.last_modified = metadata.modified().ok();
+                file.relative_path = relative_path;
                 return Some(file);
             }
             let bytes = std::fs::read(path)
@@ -742,11 +791,68 @@ fn read_paths(
                 name,
                 data: ImageData::new(bytes),
                 last_modified: metadata.modified().ok(),
+                relative_path,
                 ..PickedFile::default()
             })
         })
         .collect();
     finish_files(request, files)
+}
+
+/// The files in the folders at `paths` and their subfolders, each with its
+/// path from its folder's own name (`skills/review/SKILL.md`, as the web's
+/// `webkitRelativePath`): a folder's files in name order, then its
+/// subfolders' in name order. It stops after `most` + 1, the one past the
+/// limit telling the caller the folder holds more. Symbolic links to
+/// folders are not followed (one to a folder around it would never end);
+/// those to files are files. A folder that cannot be listed is logged and
+/// left out.
+#[cfg(not(target_arch = "wasm32"))]
+fn folder_files(paths: &[std::path::PathBuf], most: usize) -> Vec<(std::path::PathBuf, String)> {
+    let join = |folder: &str, name: &str| {
+        if folder.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{folder}/{name}")
+        }
+    };
+    let mut files = Vec::new();
+    let mut folders: Vec<_> = paths
+        .iter()
+        .rev()
+        .map(|path| {
+            let name = path.file_name().unwrap_or_default();
+            (path.clone(), name.to_string_lossy().into_owned())
+        })
+        .collect();
+    while let Some((folder, relative)) = folders.pop() {
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e) => {
+                log::warn!("cannot read the picked folder {}: {e}", folder.display());
+                continue;
+            }
+        };
+        let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut inner = Vec::new();
+        for entry in entries {
+            let path = entry.path();
+            let name = join(&relative, &entry.file_name().to_string_lossy());
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => inner.push((path, name)),
+                Ok(kind) if kind.is_file() || path.is_file() => {
+                    files.push((path, name));
+                    if files.len() > most {
+                        return files;
+                    }
+                }
+                _ => {}
+            }
+        }
+        folders.extend(inner.into_iter().rev());
+    }
+    files
 }
 
 #[cfg(test)]
@@ -927,6 +1033,68 @@ mod tests {
         assert!(dialog.multiple && dialog.picks_files() && !dialog.picks_folders());
         assert_eq!(dialog.filters[0].extensions, ["pdf", "md"]);
         assert!(FilePickRequest::new(false, 0).dialog().filters.is_empty());
+    }
+
+    #[test]
+    fn folder_requests() {
+        let request = FilePickRequest::folder(0);
+        assert!(request.folder && !request.multiple());
+        assert_eq!(request.limit, MAX_PICKED);
+        assert_eq!(FilePickRequest::folder(3).limit, 3);
+        let dialog = request.dialog();
+        assert!(dialog.picks_folders() && !dialog.picks_files() && !dialog.multiple);
+        assert!(!FilePickRequest::default().folder);
+    }
+
+    #[test]
+    fn picked_folders_answer_with_their_files_and_paths() {
+        let dir = TempDir::new("picked-folder");
+        let root = dir.0.join("skills");
+        std::fs::create_dir_all(root.join("review/refs")).unwrap();
+        std::fs::create_dir_all(root.join("a-empty")).unwrap();
+        std::fs::write(root.join("README.md"), b"top").unwrap();
+        std::fs::write(root.join("review/SKILL.md"), b"skill").unwrap();
+        std::fs::write(root.join("review/refs/notes.txt"), b"notes").unwrap();
+        std::fs::write(root.join("review/big.bin"), [0; 32]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("review/loop")).unwrap();
+        let request = FilePickRequest::folder(0).max_size(16);
+        let files = read_picked_files(std::slice::from_ref(&root), &request);
+        let got: Vec<_> = files
+            .iter()
+            .map(|f| (f.relative_path.as_str(), f.name.as_str(), f.len, f.status))
+            .collect();
+        // A folder's files, then its subfolders' in name order; a link to
+        // a folder around it is not followed.
+        assert_eq!(
+            got,
+            [
+                ("skills/README.md", "README.md", 3, PickedStatus::Read),
+                ("skills/review/SKILL.md", "SKILL.md", 5, PickedStatus::Read),
+                (
+                    "skills/review/big.bin",
+                    "big.bin",
+                    32,
+                    PickedStatus::TooLarge
+                ),
+                (
+                    "skills/review/refs/notes.txt",
+                    "notes.txt",
+                    5,
+                    PickedStatus::Read
+                ),
+            ]
+        );
+        assert_eq!(&files[1].data[..], b"skill");
+        // At most the limit.
+        let two = read_picked_files(&[root], &FilePickRequest::folder(2));
+        assert_eq!(two.len(), 2);
+        // A pick of files has no paths.
+        let one = read_picked_files(
+            &[dir.0.join("skills/README.md")],
+            &FilePickRequest::default(),
+        );
+        assert_eq!(one[0].relative_path, "");
     }
 
     #[test]

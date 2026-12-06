@@ -2,7 +2,9 @@
 //! `PHPickerViewController`, Android's Photo Picker, an open panel on the
 //! desktops, `<input type=file>` in a browser) and for files of any type
 //! (iOS `UIDocumentPickerViewController`, Android's `ACTION_OPEN_DOCUMENT`,
-//! the same panel and input). What is picked reaches JS as `File`s whose
+//! the same panel and input) and for a folder (the open dialog on the
+//! desktops, `<input type=file webkitdirectory>` in a browser; none on iOS
+//! and Android). What is picked reaches JS as `File`s whose
 //! bytes stay native ([`crate::picker`]). Needs the
 //! `picker` capability when the app declares capabilities: without it a
 //! pick rejects with `ERR_ACCESS_DENIED` (checked here, in the call; the
@@ -11,7 +13,7 @@
 use crate::{
     element::{
         JsError, JsHost, JsIn, JsObject, JsOwned, JsValue, Later, PropEnum, PropError, System,
-        TsTypes, module,
+        TsTypes, codes, module,
     },
     file_dialog,
     geometry::DevicePixels,
@@ -80,6 +82,75 @@ impl Picker {
             Ok::<_, JsError>(files.into_iter().map(PickedDocument).collect())
         }))
     }
+
+    /// Shows the system's picker for a folder (the open dialog on the
+    /// desktops, a folder input on the web) and resolves with the files in
+    /// the folder the user picked and in its subfolders, as `pickFiles`
+    /// gives them, each with its path in the folder (`relativePath`, from
+    /// the folder's own name: `"skills/review/SKILL.md"`); `[]` when the
+    /// user cancels. At most `limit` files (100, also the most) answer; a
+    /// file larger than `maxSize` (or 512 MiB) comes unread, as with
+    /// `pickFiles`. Needs no permission. Rejects with
+    /// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android, which pick
+    /// no folder here, with `ERR_ACCESS_DENIED` when the `picker`
+    /// capability is not granted, and with a `RangeError` for options out
+    /// of range.
+    pub(crate) fn pick_folder(
+        options: Option<PickFolderOptions>,
+        sys: System,
+    ) -> Result<Later<Vec<PickedDocument>>, JsError> {
+        let request = options.unwrap_or_default().request()?;
+        if !sys.access.allows_picker() {
+            return Err(JsError::access_denied(
+                "the picker is not granted: add `\"picker\": true` to capabilities in nsh.json",
+                "picker",
+                "",
+            ));
+        }
+        if matches!(
+            sys.os,
+            crate::platform::Os::Ios | crate::platform::Os::Android
+        ) {
+            return Err(JsError::Error(format!(
+                "Picker.pickFolder: no folder is picked on {}",
+                sys.os.name()
+            ))
+            .with_code(codes::UNAVAILABLE));
+        }
+        Ok(Later::new(async move {
+            let files = crate::prelude::pick_files(request).await;
+            Ok::<_, JsError>(files.into_iter().map(PickedDocument).collect())
+        }))
+    }
+}
+
+/// How `pickFolder` picks a folder.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[prop(exact)]
+pub(crate) struct PickFolderOptions {
+    /// At most this many of its files (none: up to 100, the most one pick
+    /// gives).
+    limit: Option<u32>,
+    /// The largest file read, in bytes (none: 512 MiB, also the most a
+    /// larger one reads): a larger one comes with its name and size only
+    /// (`status` `"tooLarge"`).
+    max_size: Option<f64>,
+}
+
+impl PickFolderOptions {
+    /// The request these options make, or why they make none: `pickFiles`'
+    /// checks, for one folder.
+    fn request(self) -> Result<FilePickRequest, JsError> {
+        let mut request = PickFilesOptions {
+            multiple: Some(true),
+            limit: self.limit,
+            max_size: self.max_size,
+            filters: None,
+        }
+        .request()?;
+        request.folder = true;
+        Ok(request)
+    }
 }
 
 /// How `pickFiles` picks files.
@@ -145,12 +216,14 @@ pub(crate) struct PickedDocument(PickedFile);
 impl JsValue for PickedDocument {
     fn ts_type(types: &mut TsTypes) -> String {
         types.declare("PickedFile", |_| {
-            "/** A file the user picked (`Picker.pickFiles`). */\n\
+            "/** A file the user picked (`Picker.pickFiles`, `Picker.pickFolder`). */\n\
              export interface PickedFile {\n\
              \x20 /** The file: its name, type, size in bytes and bytes; `null` when its bytes were not read (`status`). */\n\
              \x20 file: File | null;\n\
              \x20 /** Its name, without its folders. */\n\
              \x20 name: string;\n\
+             \x20 /** Its path in the folder picked (`Picker.pickFolder`), from the folder's own name, its folders separated by `/` (`\"skills/review/SKILL.md\"`), as the web's `File.webkitRelativePath`; `\"\"` for a pick of files. */\n\
+             \x20 relativePath: string;\n\
              \x20 /** Its media type (`application/pdf`; `application/octet-stream` when unknown). */\n\
              \x20 type: string;\n\
              \x20 /** Its size in bytes, read or not. */\n\
@@ -179,6 +252,11 @@ impl JsValue for PickedDocument {
         };
         host.set_field(object, "file", js_file)?;
         host.set_field(object, "name", host.new_string(&file.name)?)?;
+        host.set_field(
+            object,
+            "relativePath",
+            host.new_string(&file.relative_path)?,
+        )?;
         host.set_field(object, "type", host.new_string(&file.mime)?)?;
         host.set_field(object, "size", host.new_number(file.len as f64))?;
         host.set_field(object, "status", host.new_string(status)?)?;

@@ -1932,6 +1932,7 @@ use nsh_core::prelude::*; // pick_images
 const Picker: {
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
   pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
+  pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 };
 
 interface PickFilesOptions {
@@ -1941,9 +1942,15 @@ interface PickFilesOptions {
   maxSize?: number; // 读入的最大文件，单位字节（不给时 512 MiB，也是上限）
 }
 
+interface PickFolderOptions {
+  limit?: number; // 最多取文件夹中的几个文件（最多 100）
+  maxSize?: number; // 读入的最大文件，单位字节（不给时 512 MiB，也是上限）
+}
+
 interface PickedFile {
   file: File | null; // 名称、类型、字节大小和内容，都保持原样；没读入时为 null
   name: string;
+  relativePath: string; // 在所选文件夹中的路径（"skills/review/SKILL.md"）；pickFiles 时为 ""
   type: string;
   size: number; // 字节数，读没读都有
   status: "read" | "tooLarge"; // "tooLarge"：超过 maxSize，内容没有读入
@@ -1969,6 +1976,8 @@ interface PickedImage {
 | `await Picker.pickFiles(options)` | `pick_files(request).await -> Vec<PickedFile>` |
 | `maxSize` | `FilePickRequest::new(multiple, limit).max_size(10 << 20)` |
 | `picked.status`、`.size` | `file.status`（`PickedStatus::TooLarge`）、`file.len` |
+| `await Picker.pickFolder(options)` | `pick_files(FilePickRequest::folder(limit)).await`（`limit` 为 0 表示最多 100） |
+| `picked.relativePath` | `file.relative_path` |
 | `multiple`、`limit` | `PickRequest::new(multiple, limit)`（`limit` 为 0 表示最多 100） |
 | `maxDimension` | `request.max_dimension = Some(DevicePixels(2048))` |
 | `quality` | `request.quality = Some(Percentage(0.8))` |
@@ -2118,12 +2127,47 @@ for (const { file, name } of picked) {
 给了也不超过它）：更大的文件不读入，只带回名称、类型和大小（`file` 为 null，`status` 为 `"tooLarge"`），应用可以据此提示
 用户。过滤器只决定选择器提供什么，并不保证结果：请检查拿到的文件。
 
+### Picker.pickFolder
+
+```ts
+pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
+```
+
+显示系统的文件夹选择器，resolve 为用户所选文件夹及其子文件夹中的文件；用户取消时 resolve 为 `[]`。每个文件与 `pickFiles`
+给出的相同，另带 `relativePath`：从文件夹自身名称开始的路径，各级以 `/` 分隔（文件夹名为 `skills` 时是
+`"skills/review/SKILL.md"`），与浏览器的 `File.webkitRelativePath` 相同。桌面上先按名称顺序给出文件夹里的文件，再按名称顺序
+给出各子文件夹的文件；浏览器按它自己的顺序给出。最多给出 `limit` 个文件（不给时 100，给了也不超过它）；超过 `maxSize`
+的文件不读入，与 `pickFiles` 相同。reject 的情况与 `pickFiles` 相同（`limit: 0` 或负的 `maxSize` 以 `RangeError` reject，
+没有 `picker` 能力时以 `ERR_ACCESS_DENIED` reject），在 iOS 和 Android 上以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject。
+Rust：`pick_files(FilePickRequest::folder(limit))`，在 iOS 和 Android 上不返回文件。
+
+```tsx
+const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
+for (const { file, relativePath } of picked) {
+  if (file && relativePath.endsWith("/SKILL.md")) {
+    await importSkill(relativePath, await file.text());
+  }
+}
+```
+
+| 平台 | 选择器 |
+|---|---|
+| macOS | 选择文件夹的 `NSOpenPanel`，显示方式与 `pickFiles` 相同 |
+| Windows | 选择文件夹的 `IFileOpenDialog` |
+| Linux | 选择文件夹的 `GtkFileDialog`（有 portal 时用 portal 的） |
+| Web | `<input type=file webkitdirectory>`，由浏览器提供 |
+| GPUI | GPUI 选择目录的打开对话框 |
+| iOS、Android | 无：`pickFolder` 以 `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` reject |
+
+所有平台都不需要权限。桌面上不跟随指向文件夹的符号链接，指向文件的链接按文件给出。
+
 ### 嵌入 NSH 的应用
 
 嵌入 NSH、并且有自己选择器（比如带有应用自己的相册）的应用可以自己回答选取：在 Rust 中，把 `PickerBackend`
 （`nsh_core::picker`）交给引擎（`EngineConfig::picker`，GPUI 和 GPUI Kit 应用用 `AppView::set_picker`），它会收到每次选取的
 `PickRequest` 并返回文件，系统的选择器不会出现。它返回的文件和平台给的一样会被补全：截到请求的数量上限，大小、类型和
-扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles`；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
+扩展名从字节中读出。`pick_files` 以同样的方式回答 `pickFiles` 和 `pickFolder`（选文件夹的请求 `folder` 为 true，返回的文件带
+`relative_path`）；没有实现它的 backend 会取消这些选取，系统的选择器同样不会出现。
 
 ### 测试
 

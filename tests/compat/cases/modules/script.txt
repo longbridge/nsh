@@ -114,6 +114,9 @@ tap id:pick-files
 expect Files refused: rejected RangeError
 expect Size refused: rejected RangeError
 expect Files: pending
+tap id:pick-folder
+expect Folder refused: rejected RangeError
+expect Folder: rejected ERR_FEATURE_UNAVAILABLE_ON_PLATFORM
 covers [nsh] Picker
 # mod-app-settings
 tap id:case-mod-app-settings

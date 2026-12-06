@@ -4,7 +4,10 @@
 // with a `RangeError`, and a pick the app may make waits for the user
 // (pending there; a picker the user cancels resolves it with no images).
 // `pickFiles` behaves the same, `maxSize` (bytes) out of range rejecting it
-// too. Its script checks each.
+// too. `pickFolder` rejects options out of range the same way, and on iOS
+// (the platform the case runs as), which picks no folder, rejects with
+// `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` rather than resolving as a cancel.
+// Its script checks each.
 import { Text, View, signal } from "nsh";
 import { Picker, type PickedFile, type PickedImage } from "nsh";
 
@@ -14,6 +17,8 @@ function App() {
   const files = signal("not picked");
   const filesRefused = signal("none");
   const sizeRefused = signal("none");
+  const folderRefused = signal("none");
+  const folder = signal("not picked");
   return (
     <View style={{ flex: 1, paddingTop: 64 }}>
       <Text>{`Picked: ${result()}`}</Text>
@@ -21,6 +26,8 @@ function App() {
       <Text>{`Files: ${files()}`}</Text>
       <Text>{`Files refused: ${filesRefused()}`}</Text>
       <Text>{`Size refused: ${sizeRefused()}`}</Text>
+      <Text>{`Folder refused: ${folderRefused()}`}</Text>
+      <Text>{`Folder: ${folder()}`}</Text>
       <View
         testID="pick"
         onPress={() => {
@@ -62,6 +69,18 @@ function App() {
         }}
       >
         <Text>Pick files</Text>
+      </View>
+      <View
+        testID="pick-folder"
+        onPress={() => {
+          Picker.pickFolder({ limit: 0 }).catch((e: Error) => folderRefused.set(`rejected ${e.name}`));
+          Picker.pickFolder({ limit: 50, maxSize: 1024 * 1024 }).then(
+            (picked: PickedFile[]) => folder.set(`${picked.length} files ${picked.map((p) => p.relativePath).join(",")}`),
+            (e: Error & { code?: string }) => folder.set(`rejected ${e.code}`),
+          );
+        }}
+      >
+        <Text>Pick folder</Text>
       </View>
     </View>
   );

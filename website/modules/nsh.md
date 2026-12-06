@@ -1998,6 +1998,7 @@ use nsh_core::prelude::*; // pick_images
 const Picker: {
   pickImages(options?: PickImagesOptions): Promise<PickedImage[]>;
   pickFiles(options?: PickFilesOptions): Promise<PickedFile[]>;
+  pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
 };
 
 interface PickFilesOptions {
@@ -2007,9 +2008,15 @@ interface PickFilesOptions {
   maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
 }
 
+interface PickFolderOptions {
+  limit?: number; // at most this many of the folder's files (up to 100)
+  maxSize?: number; // the largest file read, in bytes (512 MiB, also the most)
+}
+
 interface PickedFile {
   file: File | null; // name, type, size in bytes and the bytes, as they are; null when not read
   name: string;
+  relativePath: string; // its path in the folder picked ("skills/review/SKILL.md"); "" for pickFiles
   type: string;
   size: number; // in bytes, read or not
   status: "read" | "tooLarge"; // "tooLarge": larger than maxSize, its bytes not read
@@ -2042,6 +2049,8 @@ interface PickedImage {
 | `filters` | `FilePickRequest::new(multiple, limit).filter(FileFilter::new("Documents", ["pdf"]))` |
 | `maxSize` | `.max_size(10 << 20)` |
 | `picked.status`, `.size` | `file.status` (`PickedStatus::TooLarge`), `file.len` |
+| `await Picker.pickFolder(options)` | `pick_files(FilePickRequest::folder(limit)).await` (`limit`: 0 for up to 100) |
+| `picked.relativePath` | `file.relative_path` |
 
 ### Picker.pickImages
 
@@ -2187,14 +2196,51 @@ read into memory, up to `maxSize` (512 MiB when not given, and never more): a la
 name, type and size only (`file` null, `status` `"tooLarge"`), so the app can tell the user. A filter is what the
 picker offers, not a promise: check what you get.
 
+### Picker.pickFolder
+
+```ts
+pickFolder(options?: PickFolderOptions): Promise<PickedFile[]>;
+```
+
+Shows the system's picker for a folder and resolves with the files in the folder the user picked and in its subfolders,
+or `[]` when the user cancels. Each comes as `pickFiles` gives it, with `relativePath`: its path from the folder's own
+name, its folders separated by `/` (`"skills/review/SKILL.md"` for a folder named `skills`), as a browser's
+`File.webkitRelativePath`. On the desktops a folder's files come in name order, then its subfolders' in name order; a
+browser gives them in its own order. At most `limit` files come (100 when not given, and never more); a file larger than
+`maxSize` comes unread, as with `pickFiles`. It rejects as `pickFiles` does (a `RangeError` for `limit: 0` or a
+negative `maxSize`, `ERR_ACCESS_DENIED` without the `picker` capability), and with
+`ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` on iOS and Android. Rust: `pick_files(FilePickRequest::folder(limit))`, which
+answers no files on iOS and Android.
+
+```tsx
+const picked = await Picker.pickFolder({ maxSize: 1024 * 1024 });
+for (const { file, relativePath } of picked) {
+  if (file && relativePath.endsWith("/SKILL.md")) {
+    await importSkill(relativePath, await file.text());
+  }
+}
+```
+
+| Platform | Picker |
+|---|---|
+| macOS | `NSOpenPanel` for folders, shown as for `pickFiles` |
+| Windows | `IFileOpenDialog` picking folders |
+| Linux | `GtkFileDialog` selecting a folder (the portal's where there is one) |
+| Web | `<input type=file webkitdirectory>`, as the browser offers it |
+| GPUI | GPUI's open dialog for directories |
+| iOS, Android | None: `pickFolder` rejects with `ERR_FEATURE_UNAVAILABLE_ON_PLATFORM` |
+
+None needs a permission. On the desktops, symbolic links to folders are not followed and links to files come as files.
+
 ### Embedding apps
 
 An app that embeds NSH and has a picker of its own (one with the app's own albums, say) answers the picks itself: in
 Rust, a `PickerBackend` (`nsh_core::picker`) given to the engine (`EngineConfig::picker`, or `AppView::set_picker` in
 GPUI and GPUI Kit apps) receives every pick's `PickRequest` and returns the files, and the system's picker is not
 shown. The files it returns are completed as the platform's are: cut to the request's limit, their sizes, types and
-extensions read from their bytes. `pick_files` answers `pickFiles` the same way; a backend that does not implement it
-cancels those picks, and the system's picker is still not shown.
+extensions read from their bytes. `pick_files` answers `pickFiles` and `pickFolder` the same way (a request for a folder
+has `folder` set, and the files it returns carry their `relative_path`); a backend that does not implement it cancels
+those picks, and the system's picker is still not shown.
 
 ### Tests
 

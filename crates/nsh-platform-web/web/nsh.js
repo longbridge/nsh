@@ -9115,7 +9115,7 @@ class Player {
       case "pickScreenColor": this.pickScreenColor(args[0]); break;
       case "renderCanvas": this.renderCanvas(...args); break;
       case "pickImages": this.pickImages(args[0], args[1], args[2], args[3], args[4]); break;
-      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3]); break;
+      case "pickFiles": this.pickFiles(args[0], args[1], args[2], args[3], args[4]); break;
       case "hostCall": this.hostCall(args[0], args[1], args[2]); break;
       case "hostPost": this.hostPost(args[0], args[1]); break;
       // `ref.command(name, args)` of a registered native component.
@@ -9863,14 +9863,17 @@ class Player {
    * `Picker.pickFiles`: a file input offering `accept` (empty: any file). The
    * bytes and names stay as they are; a file larger than `maxBytes` is not
    * read (its `size` tells first): it answers with its name and size only.
-   * A cancelled input sends none.
+   * With `folder` (`Picker.pickFolder`) the input picks a folder
+   * (`webkitdirectory`) and each file keeps its path in it
+   * (`webkitRelativePath`). A cancelled input sends none.
    */
-  pickFiles(request, limit, accept, maxBytes) {
+  pickFiles(request, limit, accept, maxBytes, folder) {
     const app = this.app;
     const input = document.createElement("input");
     input.type = "file";
     if (accept) input.accept = accept;
     input.multiple = limit > 1;
+    input.webkitdirectory = !!folder;
     input.style.display = "none";
     let answered = false;
     const answer = async (files) => {
@@ -9878,10 +9881,14 @@ class Player {
       answered = true;
       input.remove();
       const picked = [];
+      if (folder && files.length > limit) {
+        console.warn(`nsh: the picked folder holds more than ${limit} files: the others are left out`);
+      }
       for (const file of files.slice(0, limit)) {
+        const relativePath = file.webkitRelativePath ?? "";
         if (file.size > maxBytes) {
           console.warn(`nsh: the picked ${file.name} is not read: larger than ${maxBytes} bytes`);
-          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified });
+          picked.push({ name: file.name, type: file.type, bytes: null, size: file.size, lastModified: file.lastModified, relativePath });
           continue;
         }
         try {
@@ -9890,6 +9897,7 @@ class Player {
             type: file.type,
             bytes: new Uint8Array(await file.arrayBuffer()),
             lastModified: file.lastModified,
+            relativePath,
           });
         } catch {
           // Unreadable: left out.
@@ -9901,10 +9909,13 @@ class Player {
           if (p.bytes === null) {
             this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
               w.nsh_picked_too_large(np, nl, tp, tl, p.size, p.lastModified));
-            continue;
+          } else {
+            this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
+              w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
           }
-          this.withStrings([p.name, p.type], (np, nl, tp, tl) =>
-            w.nsh_picked_file(np, nl, tp, tl, ...this.giveFile(p), 0, 0, p.lastModified));
+          if (p.relativePath) {
+            this.withStrings([p.relativePath], (rp, rl) => w.nsh_picked_relative_path(rp, rl));
+          }
         }
         return w.nsh_picked(request);
       });
