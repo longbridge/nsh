@@ -46,8 +46,7 @@
 use std::cell::RefCell;
 
 use nsh_core::{
-    EventKind, EventPayload, NodeId, PointerEvents, ViewKind,
-    element::SharedString,
+    EventKind, EventPayload, NodeId, PointerEvents, ViewKind, element::SharedString,
     keymap::Keystroke,
 };
 use rustc_hash::FxHashMap;
@@ -108,16 +107,19 @@ pub(crate) fn has_area(view: &NshView) -> bool {
 }
 
 /// Whether the keyboard may act on `view`: it has an area and neither it
-/// nor a view around it is `visibility: hidden` (macOS's `seen_by_keys`).
+/// nor a view around it is `visibility: hidden` (macOS's `seen_by_keys`)
+/// or disabled: a region that is disabled gives the focus up (#4612).
 pub(crate) fn seen(view: &NshView) -> bool {
     if !has_area(view) {
         return false;
     }
     let mut current = Some(view.clone());
     while let Some(view) = current {
-        if view.state().style.hidden {
+        let state = view.state();
+        if state.style.hidden || state.props.accessibility.state.disabled {
             return false;
         }
+        drop(state);
         current = view.parent_view();
     }
     true
@@ -1134,8 +1136,8 @@ mod tests {
     };
 
     use super::*;
-    use nsh_core::keymap::Key;
     use crate::{geom::rect, input::Modifiers};
+    use nsh_core::keymap::Key;
 
     fn apply(surface: &std::rc::Rc<Surface>, items: &[MountItem]) {
         for item in items {
@@ -1755,6 +1757,47 @@ mod tests {
             translated(&event, &state).is_none(),
             "{vk:#x} composed with itself: the dead key was stored"
         );
+    }
+
+    /// A disabled region (#4612): Tab passes every stop in it, and a stop
+    /// in it that has the focus gives the focus up once the batch that
+    /// disabled the region is applied.
+    #[test]
+    fn tab_passes_a_disabled_region_and_its_focus_is_given_up() {
+        let surface = surface();
+        let first = focusable(&surface, 2);
+        let panel = focusable(&surface, 3);
+        let inner = focusable(&surface, 4);
+        apply(
+            &surface,
+            &[
+                MountItem::Remove { id: 4 },
+                MountItem::Insert {
+                    parent: 3,
+                    child: 4,
+                    before: None,
+                },
+            ],
+        );
+        assert!(focus_control(&surface, &inner));
+        let mut props: ViewProps = (*panel.state().props).clone();
+        props.focusable = None;
+        props.accessibility.state.disabled = true;
+        apply(
+            &surface,
+            &[MountItem::ViewProps {
+                id: 3,
+                props: Box::new(props),
+            }],
+        );
+        release_hidden_focus(&surface);
+        assert!(surface.keyboard.focus.borrow().is_empty());
+        assert!(focus_control(&surface, &first));
+        // Only `first` is left: Tab stays on it.
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
+        crate::input::tab(&surface, &key(0x09));
+        assert_eq!(focused_in(&surface, ROOT_ID).as_ref(), Some(&first));
     }
 
     /// A stop `display: none` holds (laid out at no size) is passed by Tab,
