@@ -964,7 +964,8 @@ browsers' touches into what phones report:
 - **History**: when the app is the page (`window.top === window`, or `createPlayer`'s `history` option) every page
   above a stack's first and every dialog is a history entry (`pushState`, state `{ nsh: depth }`), so the browser's
   back button and the mouse's go back in the app; while the root hears the back button (`onBackPress`: a back listener
-  of the app's, or an overlay listening to `onCancel`) the app has one entry more, so the browser's back reaches it
+  of the app's, or an overlay listening to `onCancel`) the app has one entry more, always the top one (pages and
+  dialogs that come meanwhile go under it, with the address shown), so the browser's back reaches it
   as Android's back button does instead of leaving the page (a back none of them takes, with nothing to go back, lets
   the browser go on, and the entry waits until the app listens again); entries the app takes away itself are gone back over with
   `history.go`, whose `popstate` is ignored, and a back the app refuses gets its entry again; a new `run` goes back
