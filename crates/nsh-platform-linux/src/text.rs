@@ -381,6 +381,13 @@ pub(crate) struct Prepared {
     natural: Option<NaturalHeights>,
     /// The layout width and text length the rises were measured for.
     natural_for: Cell<(i32, i32)>,
+    /// The layout widths (Pango units, from inclusive, until exclusive)
+    /// the layout's lines break the same at, when they are wrapped at
+    /// its current width, start at its left edge and run left to right:
+    /// every line still fits and no line's first word fits on the line
+    /// before, so a new width in the range keeps the layout rather than
+    /// breaking (and shaping) it again.
+    same_breaks: Cell<Option<(i32, i32)>>,
 }
 
 /// What [`natural_line_heights`] measures the line heights from: the
@@ -619,6 +626,37 @@ fn context(font_map: &pango::FontMap, rendering: FontRendering, draw: bool) -> p
     context
 }
 
+/// `PangoLogAttr::is_line_break` and `is_mandatory_break`: the first two
+/// bits of each attribute (a `guint` of bit fields, which the bindings do
+/// not expose; low bits first on little-endian targets).
+const LINE_BREAK: u32 = 1;
+const MANDATORY_BREAK: u32 = 1 << 1;
+
+/// The layout's character attributes (one more than its characters), as
+/// the `guint` of bit fields each one is.
+///
+/// # Safety
+///
+/// The slice is Pango's own array: the layout must not change (text,
+/// width, attributes) while it is alive.
+unsafe fn log_attrs(layout: &pango::Layout) -> &[u32] {
+    const _: () = assert!(std::mem::size_of::<u32>() == 4);
+    let mut n = 0;
+    // SAFETY: Pango keeps the array alive until the layout changes (the
+    // caller's promise), and
+    // each `PangoLogAttr` is one `guint` of bit fields (is_line_break first).
+    unsafe {
+        let ptr = pango::ffi::pango_layout_get_log_attrs_readonly(
+            glib::translate::ToGlibPtr::to_glib_none(layout).0,
+            &mut n,
+        );
+        if ptr.is_null() || n <= 0 {
+            return &[];
+        }
+        std::slice::from_raw_parts(ptr.cast::<u32>(), n as usize)
+    }
+}
+
 impl PangoTextEngine {
     /// Ascent and descent of the font `desc` names (its primary face,
     /// not fallbacks), in Pango units; cached.
@@ -753,6 +791,80 @@ impl PangoTextEngine {
         );
     }
 
+    /// [`Prepared::same_breaks`] for `layout`, laid out at its width:
+    /// from the right edge of its widest line up to (not including) the
+    /// narrowest width the first word of some line would fit at the end
+    /// of the line before it. Only for lines placed from the left edge
+    /// (left aligned, not justified, all left to right) that each end at
+    /// a break opportunity, so a width in the range moves and breaks none
+    /// of them.
+    fn same_breaks(layout: &pango::Layout) -> Option<(i32, i32)> {
+        if layout.alignment() != pango::Alignment::Left || layout.is_justify() {
+            return None;
+        }
+        let text = layout.text();
+        if cfg!(target_endian = "big") {
+            return None;
+        }
+        // SAFETY: nothing here changes the layout while `attrs` is alive.
+        let attrs = unsafe { log_attrs(layout) };
+        let mut iter = layout.iter();
+        let mut right = 0;
+        let mut until = i32::MAX;
+        let mut prev_right: Option<i32> = None;
+        loop {
+            let line = iter.line_readonly()?;
+            if line.resolved_direction() != pango::Direction::Ltr {
+                return None;
+            }
+            let start = line.start_index().max(0) as usize;
+            if let Some(prev) = prev_right {
+                // The line before broke here: it must be a break
+                // opportunity (not a word broken by characters), and,
+                // unless the break is a new paragraph's, the line's first
+                // word must not have fit after it.
+                let mut ci = text.get(..start)?.chars().count();
+                let at = *attrs.get(ci)?;
+                if at & LINE_BREAK == 0 {
+                    return None;
+                }
+                if at & MANDATORY_BREAK != 0 {
+                    let (_, logical) = iter.line_extents();
+                    let r = logical.x() + logical.width();
+                    right = right.max(r);
+                    prev_right = Some(r);
+                    if !iter.next_line() {
+                        return (right < until).then_some((right, until));
+                    }
+                    continue;
+                }
+                let end = (start + line.length().max(0) as usize).min(text.len());
+                let mut word_end = start;
+                let mut chars = text.get(start..end)?.char_indices().peekable();
+                while let Some((off, c)) = chars.next() {
+                    ci += 1;
+                    let next = start + off + c.len_utf8();
+                    if !c.is_whitespace() {
+                        word_end = next;
+                    }
+                    if attrs.get(ci).is_some_and(|a| a & LINE_BREAK != 0) || chars.peek().is_none()
+                    {
+                        break;
+                    }
+                }
+                let word = line.index_to_x(word_end as i32, false);
+                until = until.min(prev + word);
+            }
+            let (_, logical) = iter.line_extents();
+            let r = logical.x() + logical.width();
+            right = right.max(r);
+            prev_right = Some(r);
+            if !iter.next_line() {
+                return (right < until).then_some((right, until));
+            }
+        }
+    }
+
     fn configure(&self, p: &Prepared, width: Option<f32>) -> usize {
         let layout = &p.layout;
         let ellipsize = p.max_lines > 0 && p.ellipsize != pango::EllipsizeMode::None;
@@ -761,7 +873,17 @@ impl PangoTextEngine {
             Some(w) if !p.no_wrap || ellipsize => to_pango(w).max(0) + p.slack,
             _ => -1,
         };
-        layout.set_width(width);
+        let wraps = !p.no_wrap && !ellipsize;
+        let keep = wraps
+            && width >= 0
+            && layout.width() >= 0
+            && p.same_breaks
+                .get()
+                .is_some_and(|(from, until)| width >= from && width < until);
+        if !keep && layout.width() != width {
+            p.same_breaks.set(None);
+            layout.set_width(width);
+        }
         if p.no_wrap || (ellipsize && p.paragraphs.is_none()) {
             // One line per paragraph (`nowrap`), or at most `max_lines`
             // (Pango limits lines per paragraph).
@@ -810,6 +932,9 @@ impl PangoTextEngine {
             }
         }
         let count = layout.line_count().max(0) as usize;
+        if wraps && layout.width() >= 0 && p.same_breaks.get().is_none() {
+            p.same_breaks.set(Self::same_breaks(layout));
+        }
         match p.max_lines {
             0 => count,
             n => count.min(n as usize),
@@ -1065,6 +1190,7 @@ impl TextEngine for PangoTextEngine {
             no_wrap: text.no_wrap,
             natural_for,
             natural,
+            same_breaks: Cell::new(None),
             paragraphs: (text.max_lines > 0
                 && text.ellipsize != EllipsizeMode::Clip
                 && s.contains(['\n', '\r', '\u{2029}']))
@@ -2951,6 +3077,44 @@ mod tests {
             t.push(s, *style);
         }
         t
+    }
+
+    /// A wrapped layout kept across a width change (its lines break the
+    /// same) measures and breaks as one laid out again at that width,
+    /// narrowing and widening, over spaces, hyphens, soft hyphens, CJK
+    /// and a word too long for a line.
+    #[test]
+    fn kept_layouts_break_as_fresh_ones() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        for s in [
+            "The quick brown fox jumps over the lazy dog, again and again.",
+            "co-operate  with  well-known\u{AD}hyphen\u{AD}ation and spaces   ",
+            "中文排版测试，一行一行地断开。Mixed 英文 words here.",
+            "Supercalifragilisticexpialidocious_without_any_break short words",
+            "One\nTwo lines after a break, then more words to wrap around",
+        ] {
+            let kept = engine.prepare(&text(&[(s, style)]));
+            let mut widths: Vec<f32> = (0..500).map(|i| 400.0 - i as f32 * 0.73).collect();
+            widths.extend((0..500).map(|i| 35.0 + i as f32 * 0.79));
+            for w in widths {
+                let fresh = engine.prepare(&text(&[(s, style)]));
+                let a = engine.measure(&kept, Some(Points(w)));
+                let b = engine.measure(&fresh, Some(Points(w)));
+                let starts = |p: &Prepared| -> Vec<i32> {
+                    p.layout
+                        .lines_readonly()
+                        .iter()
+                        .map(|l| l.start_index())
+                        .collect()
+                };
+                assert_eq!(starts(&kept), starts(&fresh), "{s:?} at {w}");
+                assert!(
+                    (a.width - b.width).0.abs() < 0.01 && (a.height - b.height).0.abs() < 0.01,
+                    "{s:?} at {w}: {a:?} {b:?}"
+                );
+            }
+        }
     }
 
     /// What is measured at a width lays out in as many lines at the
