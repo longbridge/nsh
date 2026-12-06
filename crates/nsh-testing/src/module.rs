@@ -1639,7 +1639,12 @@ impl JsValue for NetworkOption {
              application/json` unless `headers` name one). */\n  body?: unknown;\n  \
              /** The request fails with this message instead: no response (offline, a \
              reset connection). */\n  error?: string;\n  \
-             /** How long the response takes, in milliseconds. */\n  delay?: number;\n}"
+             /** How long the response takes, in milliseconds. */\n  delay?: number;\n  \
+             /** Later parts of the body, sent after `body`, each `delay` milliseconds (on \
+             the app's clock) after the one before. */\n  \
+             parts?: { body: string; delay?: number }[];\n  \
+             /** The body does not end after its last part: the response stays open until \
+             the app aborts the request or the test closes the app. */\n  open?: boolean;\n}"
                 .to_owned()
         });
         let request = <StubRequest as JsValue>::ts_type(types);
@@ -1705,6 +1710,21 @@ fn response_json(response: &StubResponse) -> JsonValue {
     });
     if let Some(error) = &response.error {
         json["error"] = JsonValue::String(error.clone());
+    }
+    if !response.parts.is_empty() {
+        json["parts"] = response
+            .parts
+            .iter()
+            .map(|(delay, body)| {
+                serde_json::json!({
+                    "body": String::from_utf8_lossy(body),
+                    "delay": delay.as_millis() as f64,
+                })
+            })
+            .collect();
+    }
+    if response.open {
+        json["open"] = JsonValue::Bool(true);
     }
     json
 }
@@ -1998,12 +2018,20 @@ fn stub_response(value: &JsonValue) -> Result<StubResponse, PropError> {
         Some(JsonValue::String(message)) => Some(message.clone()),
         Some(other) => return Err(PropError::expected("a string", other)),
     };
-    let delay = match map.get("delay") {
-        None | Some(JsonValue::Null) => Duration::ZERO,
-        Some(JsonValue::Number(ms)) => {
-            Duration::from_secs_f64(ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0)
-        }
-        Some(other) => return Err(PropError::expected("a number of milliseconds", other)),
+    let delay = stub_delay(map.get("delay"))?;
+    let parts = match map.get("parts") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Array(parts)) => parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| stub_part(i, part))
+            .collect::<Result<_, _>>()?,
+        Some(other) => return Err(PropError::expected("an array of parts", other)),
+    };
+    let open = match map.get("open") {
+        None | Some(JsonValue::Null) => false,
+        Some(JsonValue::Bool(open)) => *open,
+        Some(other) => return Err(PropError::expected("a boolean", other)),
     };
     Ok(StubResponse {
         status,
@@ -2011,7 +2039,37 @@ fn stub_response(value: &JsonValue) -> Result<StubResponse, PropError> {
         body,
         error,
         delay,
+        parts,
+        open,
     })
+}
+
+/// Part `i` of a response's body as a test writes it (`{ body, delay }`).
+fn stub_part(i: usize, value: &JsonValue) -> Result<(Duration, Vec<u8>), PropError> {
+    let field = |name: &str, e: PropError| PropError(format!("`parts[{i}]{name}`: {}", e.0));
+    let JsonValue::Object(map) = value else {
+        return Err(field("", PropError::expected("a part object", value)));
+    };
+    let body = match map.get("body") {
+        Some(JsonValue::String(body)) => body.clone().into_bytes(),
+        other => {
+            let got = other.unwrap_or(&JsonValue::Null);
+            return Err(field(".body", PropError::expected("a string", got)));
+        }
+    };
+    let delay = stub_delay(map.get("delay")).map_err(|e| field(".delay", e))?;
+    Ok((delay, body))
+}
+
+/// A response's or part's `delay` as a test writes it, in milliseconds (none: zero).
+fn stub_delay(value: Option<&JsonValue>) -> Result<Duration, PropError> {
+    match value {
+        None | Some(JsonValue::Null) => Ok(Duration::ZERO),
+        Some(JsonValue::Number(ms)) => Ok(Duration::from_secs_f64(
+            ms.as_f64().unwrap_or(0.0).max(0.0) / 1000.0,
+        )),
+        Some(other) => Err(PropError::expected("a number of milliseconds", other)),
+    }
 }
 
 /// The app a test opened (`open`), on a headless engine of its
@@ -4214,6 +4272,47 @@ const fails = (f, message) => {{
         assert_eq!(
             stub_response(&json!({ "status": 99999 })).unwrap_err().0,
             "`status`: not a status code: 99999"
+        );
+    }
+
+    #[test]
+    fn parts_and_open_read_as_tests_write_them() {
+        let r = stub_response(&json!({ "body": "a" })).unwrap();
+        assert_eq!((r.parts.len(), r.open), (0, false), "none unless written");
+        let r = stub_response(&json!({
+            "body": "a",
+            "parts": [{ "body": "b", "delay": 100 }, { "body": "c" }],
+            "open": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            r.parts,
+            [
+                (Duration::from_millis(100), b"b".to_vec()),
+                (Duration::ZERO, b"c".to_vec())
+            ]
+        );
+        assert!(r.open);
+        assert_eq!(
+            response_json(&r)["parts"][0],
+            json!({ "body": "b", "delay": 100.0 })
+        );
+        assert_eq!(response_json(&r)["open"], json!(true));
+        assert_eq!(
+            stub_response(&json!({ "parts": [{ "body": "b" }, { "body": 3 }] }))
+                .unwrap_err()
+                .0,
+            "`parts[1].body`: expected a string, got 3"
+        );
+        assert_eq!(
+            stub_response(&json!({ "parts": [{ "body": "b", "delay": "1s" }] }))
+                .unwrap_err()
+                .0,
+            "`parts[0].delay`: expected a number of milliseconds, got \"1s\""
+        );
+        assert_eq!(
+            stub_response(&json!({ "open": 1 })).unwrap_err().0,
+            "expected a boolean, got 1"
         );
     }
 }

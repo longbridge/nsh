@@ -1035,6 +1035,15 @@ pauses where the clock stands (a test that wants a jump first calls `fastForward
 app asks for while paused waits for the next explicit move. Rust's `Headless::pause_clock` / `resume_clock`. Native
 agents reject both for now. A test-driver extension without a corresponding GPUI control API.
 
+## Test stub response parts
+
+A `StubResponse`'s `parts` (`{ body, delay }[]`, Rust's `Vec<(Duration, Vec<u8>)>`) and `open` are data on the
+response, as WireMock's chunked dribble delay and an MSW response with a `ReadableStream` body describe a body sent
+over time, not a streaming handle on `StubReply` with a lifecycle of its own. Each part's `delay` counts from the
+part before it, as a route's `delay` counts from the request, so a test writes the gaps a server leaves. `open` says
+what the response does after its last part: it stays open, its body never ending, until an abort or the app's end
+closes it.
+
 ## Test multi-touch
 
 `app.touch(pointers)` follows W3C WebDriver's Actions for touch pointers (Perform Actions): each `TouchPointer`
