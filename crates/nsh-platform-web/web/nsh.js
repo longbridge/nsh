@@ -3917,13 +3917,16 @@ class Player {
   updateFocusable(el) {
     const p = el._props;
     const seen = this.seenByKeys(el);
-    const off = this.keysOff(el);
-    const focusable = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !off && !p?.hidden && seen;
+    // The walk up (`keysOff`) only for a view that could be a stop.
+    const stop = el._kind !== "input" && (p?.focusable ?? !!el._pressable) && !p?.hidden && seen;
+    const native = !el._a11yFocus && el.matches?.(NATIVE_STOPS);
+    const off = (stop || (native && seen)) && this.keysOff(el);
+    const focusable = stop && !off;
     if (focusable) el.tabIndex = 0;
     // Programmatic focus only for what screen-reader focus moved to; an
     // element Tab reaches without a `tabindex` (a link, `web={{ element }}`)
-    // keeps none while it has no area.
-    else if (el._a11yFocus || ((!seen || off) && el.matches?.(NATIVE_STOPS))) el.tabIndex = -1;
+    // keeps none while it has no area or is in a disabled view.
+    else if (el._a11yFocus || (native && (!seen || off))) el.tabIndex = -1;
     else if (el.hasAttribute("tabindex")) el.removeAttribute("tabindex");
     // No longer a stop with the focus on it: it leaves, as on macOS (browsers
     // move it without a `blur`, which would leave `focus:` on).
