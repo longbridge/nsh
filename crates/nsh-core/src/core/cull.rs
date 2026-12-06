@@ -326,6 +326,7 @@ impl<M: TextEngine> Core<M> {
     /// they always did). Turned off, what is culled is made in the next
     /// commit.
     pub fn set_content_culling(&mut self, enabled: bool) {
+        self.components.runtime.set_lazy_rows(enabled);
         if self.culls_content == enabled {
             return;
         }
@@ -335,6 +336,7 @@ impl<M: TextEngine> Core<M> {
         if !self.culling.is_empty() {
             self.cull_dirty = true;
         }
+        self.refresh_row_culling();
     }
 
     /// Makes the culled views that came within the window of the scroll
@@ -375,6 +377,7 @@ impl<M: TextEngine> Core<M> {
         let Some(scroll) = node.scroll.as_deref() else {
             return (false, false);
         };
+        let zooms = scroll.behavior.zooms();
         // Gone (its slot may hold another node now).
         if node.kind != Kind::Scroll || !scroll.culls {
             return (false, false);
@@ -412,7 +415,7 @@ impl<M: TextEngine> Core<M> {
         while let Some((parent, px, py, ex, ey)) = stack.pop() {
             // In a long column, the children within reach of `far` and the
             // made ones only; noted again as the walk makes and gives up.
-            let (start, end) = self.column_range(parent, py, ey, far);
+            let (start, end) = self.column_range(parent, py, ey, far, zooms);
             let mut i = start;
             while let Some(&child) = self.nodes[parent as usize].children.get(i) {
                 if i >= end {
@@ -440,8 +443,10 @@ impl<M: TextEngine> Core<M> {
                 let c = &self.nodes[child as usize];
                 if c.created {
                     // Far away, holding nothing a view keeps: given up.
+                    // A zoomable scroll no longer culls: never race its
+                    // drain by giving the same views back again.
                     let away = cw > 0.0 && ch > 0.0 && !meets(far);
-                    if away && self.culls_content && self.reclaimable(child, &holders) {
+                    if away && !zooms && self.culls_content && self.reclaimable(child, &holders) {
                         self.reclaim(child);
                         continue;
                     }
@@ -452,6 +457,21 @@ impl<M: TextEngine> Core<M> {
                     continue;
                 }
                 if !c.culled {
+                    continue;
+                }
+                // Zooming makes the scope's geometry inexact. Drain what
+                // it held without the overscan budget; the scope leaves
+                // `culling` below instead of reclaiming these views again.
+                if zooms {
+                    if self.nodes[child as usize].placeholder {
+                        self.ask_row(child);
+                        continue;
+                    }
+                    self.make_culled(parent, child);
+                    made = true;
+                    if self.nodes[child as usize].kind.is_container() {
+                        stack.push((child, cx, cy, rx, ry));
+                    }
                     continue;
                 }
                 // Not placed yet (NaN), empty (what it holds may overflow
@@ -495,8 +515,10 @@ impl<M: TextEngine> Core<M> {
         self.cull_scratch = stack;
         // Still to be looked at as it scrolls, though all its content is
         // made: what is far away is given up (with culling off too, so that
-        // turned on again it gives up what went far away meanwhile).
-        (made, true)
+        // turned on again it gives up what went far away meanwhile). A
+        // zoomable scope instead finishes here: it no longer reclaims, so
+        // keeping it would race the drain it just started.
+        (made, !zooms)
     }
 
     /// The children of `parent` culling looks at, from the first to the
@@ -510,8 +532,9 @@ impl<M: TextEngine> Core<M> {
         py: f32,
         ey: f32,
         far: (f32, f32, f32, f32),
+        zooms: bool,
     ) -> (usize, usize) {
-        if !self.culls_content || self.nodes[parent as usize].children.len() < COLUMN_MIN {
+        if zooms || !self.culls_content || self.nodes[parent as usize].children.len() < COLUMN_MIN {
             return (0, usize::MAX);
         }
         if self.columns_epoch != self.cull_epoch {
@@ -849,15 +872,40 @@ impl<M: TextEngine> Core<M> {
         let node = &mut self.nodes[key as usize];
         if !node.row_asked {
             node.row_asked = true;
-            self.asked_rows.push(node.id);
+            let id = node.id;
+            if self.rust_rows.contains_key(&id) {
+                self.rust_asked_rows.push(id);
+            } else {
+                self.asked_rows.push(id);
+            }
         }
+    }
+
+    /// Renders the Rust `each` rows whose placeholders were asked since the
+    /// last drain, in one batch. Whether any were asked.
+    pub(super) fn materialize_rust_rows(&mut self) -> bool {
+        if self.rust_asked_rows.is_empty() {
+            return false;
+        }
+        let ids = std::mem::take(&mut self.rust_asked_rows);
+        let _entered = self.components.runtime.enter();
+        crate::element::batch(|| {
+            for id in ids {
+                if let Some(materialize) = self.rust_rows.get(&id).cloned() {
+                    materialize();
+                }
+            }
+        });
+        true
     }
 
     /// Sizes each placeholder as the rows rendered beside it are on
     /// average (as lists estimate rows not measured); whether any changed
-    /// (then laid out again).
+    /// (then laid out again). Each parent is scanned once for all its
+    /// regions, however many placeholders wait in it.
     pub(super) fn size_placeholders(&mut self) -> bool {
-        let mut sizes: Vec<(Key, Option<(f32, f32)>)> = Vec::new();
+        let mut parents = rustc_hash::FxHashMap::default();
+        let mut row_counts = rustc_hash::FxHashMap::default();
         let mut changed = false;
         let mut i = 0;
         while i < self.placeholders.len() {
@@ -878,14 +926,32 @@ impl<M: TextEngine> Core<M> {
             let Some(layout) = layout.filter(|_| parent != NO_KEY && !node.row_asked) else {
                 continue;
             };
-            let size = match sizes.iter().find(|(p, _)| *p == parent) {
-                Some(&(_, size)) => size,
-                None => {
-                    let size = self.rendered_size(parent);
-                    sizes.push((parent, size));
-                    size
+            if let std::collections::hash_map::Entry::Vacant(entry) = parents.entry(parent) {
+                #[cfg(test)]
+                {
+                    self.placeholder_size_scans += 1;
                 }
-            };
+                entry.insert(self.rendered_sizes(parent));
+            }
+            let group = self.rust_row_groups.get(&id).copied();
+            let rows = group.map(|group| match row_counts.entry(group) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    #[cfg(test)]
+                    {
+                        self.placeholder_row_count_queries += 1;
+                    }
+                    let rows = self
+                        .components
+                        .regions
+                        .get(&(group as u32))
+                        .and_then(|state| state.rows.as_ref())
+                        .map(|rows| rows.materialized_rows())
+                        .unwrap_or(0);
+                    *entry.insert(rows)
+                }
+            });
+            let size = self.rendered_size(group, &parents[&parent], rows);
             let Some((width, height)) = size else {
                 continue;
             };
@@ -910,10 +976,11 @@ impl<M: TextEngine> Core<M> {
         changed
     }
 
-    /// The average size of the children of `parent` in its flow that are
-    /// not placeholders, when it has any.
-    fn rendered_size(&self, parent: Key) -> Option<(f32, f32)> {
-        let (mut width, mut height, mut count) = (0.0f32, 0.0f32, 0u32);
+    /// The sizes of `parent`'s rendered children in one pass: `all` keeps
+    /// JS placeholders' former sibling average, while every Rust `each`
+    /// region also has the total size of its own row roots.
+    fn rendered_sizes(&self, parent: Key) -> ParentSizeTotals {
+        let mut out = ParentSizeTotals::default();
         for &child in &self.nodes[parent as usize].children {
             let node = &self.nodes[child as usize];
             let Some(layout) = node.layout else { continue };
@@ -926,17 +993,63 @@ impl<M: TextEngine> Core<M> {
                 continue;
             }
             let size = self.layout.unrounded_layout(layout).size;
-            width += size.width;
-            height += size.height;
-            count += 1;
+            out.all.width += size.width;
+            out.all.height += size.height;
+            out.all.count += 1;
+            if let Some(group) = self.rust_row_groups.get(&node.id).copied() {
+                let group = out.groups.entry(group).or_default();
+                group.width += size.width;
+                group.height += size.height;
+                group.count += 1;
+            }
         }
-        (count > 0).then(|| {
+        out
+    }
+
+    /// The row estimate of one region from the totals of one parent scan.
+    /// Rust rows divide their roots' total size by the number of live
+    /// materialized rows, not by root count: a row with several roots is
+    /// as tall as all of them together, and a live zero-root row still
+    /// counts as a zero measurement. JS's placeholders keep their former
+    /// sibling average.
+    fn rendered_size(
+        &self,
+        group: Option<usize>,
+        sizes: &ParentSizeTotals,
+        rows: Option<usize>,
+    ) -> Option<(f32, f32)> {
+        if let Some(group) = group {
+            let rows = rows?;
+            if rows == 0 {
+                return None;
+            }
+            let size = sizes.groups.get(&group).copied().unwrap_or_default();
+            return Some((
+                (size.width / rows as f32).round().max(1.0),
+                (size.height / rows as f32).round().max(1.0),
+            ));
+        }
+        (sizes.all.count > 0).then(|| {
             (
-                (width / count as f32).round(),
-                (height / count as f32).round(),
+                (sizes.all.width / sizes.all.count as f32).round(),
+                (sizes.all.height / sizes.all.count as f32).round(),
             )
         })
     }
+}
+
+/// Size totals gathered in one scan of a placeholder parent.
+#[derive(Default)]
+struct ParentSizeTotals {
+    all: SizeTotals,
+    groups: rustc_hash::FxHashMap<usize, SizeTotals>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SizeTotals {
+    width: f32,
+    height: f32,
+    count: u32,
 }
 
 /// Whether `dimension` is a length within 5% (and a point) of `value`: a

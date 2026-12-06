@@ -17,11 +17,15 @@ pub(super) struct ResizeAnchor {
     view: Key,
     anchor: Key,
     at: f32,
+    /// Distance from the viewport's end to the content's end when the
+    /// resize started, for a scroll that materializing rows had pinned
+    /// there.
+    end: Option<f32>,
 }
 
 impl<M: TextEngine> Core<M> {
     /// What the scroll views show now, from where the last commit put it.
-    pub(super) fn resize_anchors(&self) -> Vec<ResizeAnchor> {
+    pub(super) fn resize_anchors(&self, pin_rows: bool) -> Vec<ResizeAnchor> {
         self.nodes
             .iter()
             .filter_map(|(view, node)| {
@@ -35,8 +39,24 @@ impl<M: TextEngine> Core<M> {
                     return None;
                 }
                 let view = view as Key;
-                let (anchor, at) = self.first_shown(view, offset)?;
-                Some(ResizeAnchor { view, anchor, at })
+                let end = pin_rows
+                    .then(|| {
+                        let viewport = node.frame.size.height.0;
+                        let content = scroll.content.map_or(0.0, |c| c.height.0);
+                        content - (offset + viewport)
+                    })
+                    .filter(|gap| gap.abs() <= 1.0);
+                let (anchor, at) = match self.first_shown(view, offset) {
+                    Some(anchor) => anchor,
+                    None if end.is_some() => (view, 0.0),
+                    None => return None,
+                };
+                Some(ResizeAnchor {
+                    view,
+                    anchor,
+                    at,
+                    end,
+                })
             })
             .collect()
     }
@@ -100,9 +120,20 @@ impl<M: TextEngine> Core<M> {
     /// Scrolls by as much as the anchors moved in this layout, within the
     /// content.
     pub(super) fn keep_resize_anchors(&mut self, anchors: Vec<ResizeAnchor>) {
-        for ResizeAnchor { view, anchor, at } in anchors {
-            let Some(y) = self.content_y(view, anchor).filter(|y| !y.is_nan()) else {
-                continue;
+        for ResizeAnchor {
+            view,
+            anchor,
+            at,
+            end,
+        } in anchors
+        {
+            let anchor_y = if end.is_none() {
+                let Some(y) = self.content_y(view, anchor).filter(|y| !y.is_nan()) else {
+                    continue;
+                };
+                Some(y)
+            } else {
+                None
             };
             let node = &mut self.nodes[view as usize];
             let viewport = node.frame.size.height.0;
@@ -111,7 +142,12 @@ impl<M: TextEngine> Core<M> {
             };
             let content = scroll.content.map_or(0.0, |c| c.height.0);
             let offset = scroll.offset.1;
-            let to = (offset + y - at).min(content - viewport).max(0.0);
+            let to = match end {
+                Some(gap) => (content - viewport - gap).max(0.0),
+                None => (offset + anchor_y.unwrap() - at)
+                    .min(content - viewport)
+                    .max(0.0),
+            };
             let by = to - offset;
             if by.abs() < 0.01 {
                 continue;

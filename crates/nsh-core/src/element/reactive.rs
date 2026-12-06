@@ -64,6 +64,9 @@ pub(crate) struct RustData {
     /// The error boundaries ([`super::catch_error`]): what fails under the
     /// owner sets its signal.
     boundaries: rustc_hash::FxHashMap<Owner, Signal<Option<super::ComponentError>>>,
+    /// Whether Rust `each` rows past the eager ones may wait as placeholders
+    /// (the core's content culling).
+    lazy_rows: bool,
 }
 
 /// Makes the current owner an error boundary: what fails under it sets
@@ -86,6 +89,21 @@ pub(crate) fn boundary_of(owner: Owner) -> Option<Signal<Option<super::Component
         at = owner.parent();
     }
     None
+}
+
+/// Records a failure of code running outside a computation as one of
+/// `owner`'s, for the core to report as a binding's.
+pub(crate) fn record_failure(owner: Owner, message: String) {
+    if owner.is_live()
+        && let Some(handle) = owner.0
+    {
+        with_data(|d| d.failures.push((handle.id, message)));
+    }
+}
+
+/// Whether Rust `each` rows past the eager ones may wait as placeholders.
+pub(crate) fn lazy_rows() -> bool {
+    with_data(|d| d.lazy_rows)
 }
 
 /// A registered [`super::Api`], its type erased (a method's call, made
@@ -323,6 +341,12 @@ impl Runtime {
     pub(crate) fn take_emits(&self) -> Vec<super::once::Emitted> {
         let _entered = self.enter();
         std::mem::take(&mut graph().data.emits)
+    }
+
+    /// Whether Rust `each` rows past the eager ones may wait as placeholders.
+    pub(crate) fn set_lazy_rows(&self, lazy: bool) {
+        let _entered = self.enter();
+        graph().data.lazy_rows = lazy;
     }
 
     /// The graph's slots in use.
@@ -1248,6 +1272,26 @@ fn create_root_dyn(f: &mut dyn FnMut()) -> Owner {
     match result {
         Ok(()) => owner,
         Err(panic) => dispose_and_resume(owner, panic),
+    }
+}
+
+/// Runs `f` in a new owner as if under `owner` (its context and error
+/// boundary pass through it), for work whose owner is captured and run
+/// later; the owner, to dispose, and `f`'s result.
+pub(crate) fn create_root_under<R>(owner: Owner, f: impl FnOnce() -> R) -> (Owner, R) {
+    let mut root = Owner::detached();
+    let r = erased(f, |f| root = create_root_under_dyn(owner, f));
+    (root, r)
+}
+
+/// [`create_root_under`] of `f` with its type erased.
+#[inline(never)]
+fn create_root_under_dyn(owner: Owner, f: &mut dyn FnMut()) -> Owner {
+    let (id, result) = r::with_root_under(Rust, owner.graph_id(), shielded(f));
+    let root = root_owner(id);
+    match result {
+        Ok(()) => root,
+        Err(panic) => dispose_and_resume(root, panic),
     }
 }
 

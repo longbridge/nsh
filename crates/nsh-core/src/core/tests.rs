@@ -57563,12 +57563,17 @@ mod each_updates {
         static START: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) };
         static SHAPE: Cell<Shape> = const { Cell::new(Shape::Text) };
         static LISTED: Cell<Option<Signal<Vec<Item>>>> = const { Cell::new(None) };
+        /// Whether the rows are in a 100 point scroll view.
+        static IN_SCROLL: Cell<bool> = const { Cell::new(false) };
         /// Rows made, rows disposed and calls of the key function.
         static MADE: Cell<usize> = const { Cell::new(0) };
         static GONE: Cell<usize> = const { Cell::new(0) };
         static KEYED: Cell<usize> = const { Cell::new(0) };
         /// What the rows' effects saw, in the order they ran.
         static SEEN: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// The items and error-boundary reset of [`PanicRows`].
+        static PANIC_ITEMS: Cell<Option<Signal<Vec<Item>>>> = const { Cell::new(None) };
+        static PANIC_RESET: Cell<Option<crate::element::Reset>> = const { Cell::new(None) };
     }
 
     /// The elements a row of `shape` makes for a key (`Mixed` decides by it).
@@ -57621,10 +57626,15 @@ mod each_updates {
                 }
             },
         );
-        view()
+        let content = view()
             .child(text("before"))
             .child(rows)
-            .child(text("after"))
+            .child(text("after"));
+        if IN_SCROLL.with(Cell::get) {
+            scroll().h(px(100.0)).child(content).into_element()
+        } else {
+            content.into_element()
+        }
     }
 
     /// [`Listed`] mounted with `start`'s rows of `shape`, and the view its
@@ -57636,6 +57646,7 @@ mod each_updates {
             count.with(|count| count.set(0));
         }
         SEEN.with(|seen| seen.borrow_mut().clear());
+        IN_SCROLL.with(|in_scroll| in_scroll.set(false));
         let mut c = core();
         c.set_content_culling(false);
         c.mount_root(&Root::new::<Listed>(|| ()));
@@ -57707,6 +57718,965 @@ mod each_updates {
                 _ => None,
             })
             .collect()
+    }
+
+    /// [`Listed`] mounted in a scroll view, content culling on, and the
+    /// scroll view's node.
+    fn scrolled(shape: Shape, start: &[Item]) -> (Core<FakeEngine>, NodeId, NodeId) {
+        START.with(|s| *s.borrow_mut() = start.to_vec());
+        SHAPE.with(|s| s.set(shape));
+        for count in [&MADE, &GONE, &KEYED] {
+            count.with(|count| count.set(0));
+        }
+        SEEN.with(|seen| seen.borrow_mut().clear());
+        IN_SCROLL.with(|in_scroll| in_scroll.set(true));
+        let mut c = core();
+        c.mount_root(&Root::new::<Listed>(|| ()));
+        let batch = c.commit().unwrap();
+        let scroll = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        let host = views::root_host(&batch);
+        (c, scroll, host)
+    }
+
+    #[test]
+    fn lazy_rows_wait_as_placeholders_and_render_where_scrolled() {
+        let start: Vec<Item> = (0..300).map(|key| (key, 0)).collect();
+        let (mut c, scroll, host) = scrolled(Shape::Text, &start);
+        assert_eq!(MADE.with(Cell::get), 32);
+        assert_eq!(c.placeholders.len(), 268);
+        let texts = shown(&c, host);
+        assert!(texts.iter().any(|text| text == "31:31:0@31"));
+        assert!(!texts.iter().any(|text| text.starts_with("40:")));
+        // Halfway down 100 rows of 16 points: rows there render, with their
+        // item and index, while rows still outside stay pending.
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        assert!(MADE.with(Cell::get) > 32);
+        assert!(MADE.with(Cell::get) < 300);
+        let texts = shown(&c, host);
+        assert!(
+            texts.iter().any(|text| text.ends_with(":50:0@50")),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|text| text.ends_with(":299:0@299")));
+    }
+
+    #[test]
+    fn a_pending_row_renders_its_latest_item_and_index() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        let (mut c, scroll, host) = scrolled(Shape::Text, &start);
+        let mut items = start.clone();
+        items[50].1 = 9;
+        write(&mut c, &items);
+        c.commit();
+        assert_eq!(
+            MADE.with(Cell::get),
+            32,
+            "updating one pending row renders none"
+        );
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        let texts = shown(&c, host);
+        assert!(
+            texts.iter().any(|text| text.ends_with(":50:9@50")),
+            "{texts:?}"
+        );
+    }
+
+    #[test]
+    fn pending_rows_go_without_rendering_or_leaving_ghosts() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        let (mut c, scroll, host) = scrolled(Shape::Text, &start);
+        let placeholders = c.placeholders.len();
+        let materializers = c.rust_rows.len();
+        let mut items = start.clone();
+        items.drain(40..60);
+        write(&mut c, &items);
+        c.commit();
+        assert_eq!(c.placeholders.len(), placeholders - 20);
+        assert_eq!(c.rust_rows.len(), materializers - 20);
+        assert_eq!(MADE.with(Cell::get), 32);
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        let texts = shown(&c, host);
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.split(':').nth(1) == Some("40"))
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.split(':').nth(1) == Some("59"))
+        );
+    }
+
+    #[test]
+    fn rows_outside_a_culling_scroll_render_at_once() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        // A plain view: nothing culls the placeholders, so they are asked and
+        // rendered within the mount commit rather than staying blank.
+        START.with(|s| *s.borrow_mut() = start.to_vec());
+        SHAPE.with(|s| s.set(Shape::Text));
+        for count in [&MADE, &GONE, &KEYED] {
+            count.with(|count| count.set(0));
+        }
+        IN_SCROLL.with(|in_scroll| in_scroll.set(false));
+        let mut c = core();
+        c.mount_root(&Root::new::<Listed>(|| ()));
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 100);
+        assert!(c.placeholders.is_empty());
+    }
+
+    #[test]
+    fn content_culling_off_keeps_every_row_eager() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        let (c, _) = mounted(Shape::Text, &start);
+        assert_eq!(MADE.with(Cell::get), 100);
+        assert!(c.placeholders.is_empty());
+    }
+
+    #[test]
+    fn pending_rows_render_zero_one_or_many_elements_and_go() {
+        let start: Vec<Item> = (0..120).map(|key| (key, 0)).collect();
+        let (mut c, scroll, host) = scrolled(Shape::Mixed, &start);
+        assert_eq!(MADE.with(Cell::get), 32);
+        // Every pending row keeps its latest raw item until it renders.
+        let changed: Vec<Item> = start
+            .iter()
+            .map(|&(key, value)| (key, value + 10))
+            .collect();
+        write(&mut c, &changed);
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 32);
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        assert!(MADE.with(Cell::get) > 32);
+        let texts = shown(&c, host);
+        // Key 48 renders no element, key 49 one, and key 50 two (its text
+        // and the marker after it). Materialization is of a contiguous
+        // range, so the visible rows around them prove key 48 rendered too.
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.split(':').nth(1) == Some("48")),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.ends_with(":49:10@49")),
+            "{texts:?}"
+        );
+        let at = texts
+            .iter()
+            .position(|text| text.ends_with(":50:10@50"))
+            .unwrap_or_else(|| panic!("row 50 missing: {texts:?}"));
+        assert!(
+            texts.get(at + 1).is_some_and(|text| text.starts_with('/')),
+            "row 50's second element missing: {texts:?}"
+        );
+        // Deleting materialized zero/one/multi-element rows releases their
+        // owners and leaves none of their texts.
+        let gone = GONE.with(Cell::get);
+        let left: Vec<Item> = changed
+            .iter()
+            .copied()
+            .filter(|&(key, _)| !(45..=55).contains(&key))
+            .collect();
+        write(&mut c, &left);
+        c.commit();
+        assert!(GONE.with(Cell::get) > gone);
+        let texts = shown(&c, host);
+        for key in 45..=55 {
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text.split(':').nth(1) == Some(&key.to_string())),
+                "key {key} left a ghost: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_keys_stay_distinct_while_pending_and_materialize() {
+        // Each key occurs twice; reconciliation therefore uses the keyed
+        // map even while the rows themselves are still pending.
+        let start: Vec<Item> = (0..100).map(|at| (at % 50, at)).collect();
+        let (mut c, scroll, host) = scrolled(Shape::Text, &start);
+        assert_eq!(MADE.with(Cell::get), 32);
+        let changed: Vec<Item> = start.iter().map(|&(key, value)| (key, value + 1)).collect();
+        write(&mut c, &changed);
+        c.commit();
+        // A repeated key is ambiguous by design: the keyed map keeps its
+        // last row, so the first rows are replaced. Moving those pending
+        // last rows toward the viewport may materialize some of them, but
+        // never the whole list; the replaced materialized rows are disposed
+        // rather than leaking their owners.
+        assert_eq!(GONE.with(Cell::get), 32);
+        assert!(MADE.with(Cell::get) < 100, "made {}", MADE.with(Cell::get));
+        for step in 1..=20 {
+            c.set_scroll_offset(scroll, point(px(0.0), px(100.0 * step as f32)), 0);
+            c.commit();
+        }
+        let texts = shown(&c, host);
+        let key = "25".to_owned();
+        let copies = texts
+            .iter()
+            .filter(|text| text.split(':').nth(1) == Some(&key))
+            .count();
+        assert_eq!(copies, 2, "duplicate key 25 lost a row: {texts:?}");
+    }
+
+    /// Rows under an error boundary in a scroll view. Item value 13 makes
+    /// its row panic when rendered; the row is placed at index 50 so the
+    /// first 32 eager rows do not render it.
+    #[component]
+    fn PanicRows() -> impl IntoElement {
+        let items = signal((0..100).map(|key| (key, 0)).collect::<Vec<Item>>());
+        PANIC_ITEMS.with(|cell| cell.set(Some(items)));
+        catch_error(
+            move || {
+                scroll().h(px(100.0)).child(each(
+                    items,
+                    |item| item.0,
+                    |item, index| {
+                        assert!(item.get_untracked().1 != 13, "row boom");
+                        text(move || format!("row {}@{}", item.get().0, index.get()))
+                    },
+                ))
+            },
+            |error, reset| {
+                PANIC_RESET.with(|cell| cell.set(Some(reset)));
+                text(format!("failed: {}", error.message))
+            },
+        )
+    }
+
+    #[test]
+    fn a_pending_row_panic_is_caught_without_corrupting_the_rows() {
+        let mut c = core();
+        c.mount_root(&Root::new::<PanicRows>(|| ()));
+        let batch = c.commit().unwrap();
+        let scroll = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("the scroll view");
+        assert!(
+            c.placeholders.len() >= 50,
+            "{} placeholders",
+            c.placeholders.len()
+        );
+        // Make only the pending row at index 50 fail.
+        {
+            let _entered = c.components.runtime.enter();
+            PANIC_ITEMS
+                .with(Cell::get)
+                .unwrap()
+                .update(|items| items[50].1 = 13);
+        }
+        c.commit();
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        let host = views::root_host(&batch);
+        assert!(
+            shown(&c, host)
+                .iter()
+                .any(|text| text == "failed: row boom"),
+            "{:?}",
+            shown(&c, host)
+        );
+        assert!(
+            c.placeholders.is_empty(),
+            "the failed region went with its placeholders"
+        );
+        assert!(c.rust_rows.is_empty(), "no row materializer leaked");
+        // The row stayed pending rather than half-materialized: fix its
+        // item and reset the boundary; scrolling renders it normally.
+        {
+            let _entered = c.components.runtime.enter();
+            PANIC_ITEMS
+                .with(Cell::get)
+                .unwrap()
+                .update(|items| items[50].1 = 0);
+            PANIC_RESET.with(Cell::get).expect("the reset").reset();
+        }
+        c.commit();
+        let scroll = c
+            .nodes
+            .iter()
+            .find(|(_, node)| node.kind == Kind::Scroll)
+            .map(|(_, node)| node.id)
+            .expect("the reset scroll view");
+        c.set_scroll_offset(scroll, point(px(0.0), px(800.0)), 0);
+        c.commit();
+        let texts = shown(&c, host);
+        assert!(texts.iter().any(|text| text == "row 50@50"), "{texts:?}");
+    }
+
+    #[test]
+    fn materialized_lazy_rows_match_the_eager_oracle() {
+        let start: Vec<Item> = (0..150).map(|key| (key, 0)).collect();
+        let (mut lazy, scroll, lazy_host) = scrolled(Shape::Text, &start);
+        // Materialize the whole column in steps, then reorder it and change
+        // values. The row number before the first colon is a render-order
+        // implementation detail (lazy rows render when reached); everything
+        // after it is the observable key, value and index.
+        for step in 1..=30 {
+            lazy.set_scroll_offset(scroll, point(px(0.0), px(100.0 * step as f32)), 0);
+            lazy.commit();
+        }
+        let mut items: Vec<Item> = start.iter().rev().copied().collect();
+        for item in &mut items {
+            item.1 += 7;
+        }
+        write(&mut lazy, &items);
+        lazy.commit();
+        let semantic = |texts: Vec<String>| {
+            texts
+                .into_iter()
+                .filter_map(|text| text.split_once(':').map(|(_, rest)| rest.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let lazy_shown = semantic(shown(&lazy, lazy_host));
+        let (eager, eager_host) = mounted(Shape::Text, &items);
+        assert_eq!(lazy_shown, semantic(shown(&eager, eager_host)));
+    }
+
+    #[test]
+    fn content_culling_turned_back_on_makes_new_rows_lazy() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        START.with(|s| *s.borrow_mut() = start.to_vec());
+        SHAPE.with(|s| s.set(Shape::Text));
+        for count in [&MADE, &GONE, &KEYED] {
+            count.with(|count| count.set(0));
+        }
+        IN_SCROLL.with(|in_scroll| in_scroll.set(true));
+        let mut c = core();
+        // The region is first bound while culling is off: every row is
+        // eager. Turning culling on refreshes the region's decision, so
+        // rows appended now are placeholders rather than frozen eager.
+        c.set_content_culling(false);
+        c.mount_root(&Root::new::<Listed>(|| ()));
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 100);
+        assert!(c.placeholders.is_empty());
+        c.set_content_culling(true);
+        c.commit();
+        let mut items = start.clone();
+        items.extend((100..120).map(|key| (key, 0)));
+        write(&mut c, &items);
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 100);
+        assert_eq!(c.placeholders.len(), 20);
+        IN_SCROLL.with(|in_scroll| in_scroll.set(false));
+    }
+
+    thread_local! {
+        static SCALE_FACTOR: Cell<Option<Signal<f32>>> = const { Cell::new(None) };
+        static SCALE_ITEMS: Cell<Option<Signal<Vec<Item>>>> = const { Cell::new(None) };
+        static REPARENT_ITEMS: Cell<Option<Signal<Vec<Item>>>> = const { Cell::new(None) };
+    }
+
+    /// Rows under a scaling view: the transform first makes culling
+    /// inexact, and resetting it lets the region cull rows added later.
+    #[component]
+    fn ScaleRefreshRows() -> impl IntoElement {
+        let items = signal((0..1200).map(|key| (key, 24)).collect::<Vec<Item>>());
+        SCALE_ITEMS.with(|cell| cell.set(Some(items)));
+        let scale = signal(1.3_f32);
+        SCALE_FACTOR.with(|cell| cell.set(Some(scale)));
+        scroll()
+            .h(px(320.0))
+            .w(px(240.0))
+            .child(view().scale(scale).child(each(
+                items,
+                |item| item.0,
+                |item, _| {
+                    MADE.with(|made| made.set(made.get() + 1));
+                    text(move || format!("{}", item.get().0)).h(px(24.0))
+                },
+            )))
+    }
+
+    /// Rows first outside a scroll view, moved into a bounded one with
+    /// their host: rows added afterwards are lazy.
+    #[component]
+    fn ReparentRefreshRows() -> impl IntoElement {
+        let items = signal((0..1200).map(|key| (key, 24)).collect::<Vec<Item>>());
+        REPARENT_ITEMS.with(|cell| cell.set(Some(items)));
+        let rows = each(
+            items,
+            |item| item.0,
+            |item, _| {
+                MADE.with(|made| made.set(made.get() + 1));
+                text(move || format!("{}", item.get().0)).h(px(24.0))
+            },
+        );
+        view()
+            .child(view().child(rows))
+            .child(scroll().h(px(320.0)).w(px(240.0)))
+    }
+
+    /// A list whose first rows render no elements and whose last row is
+    /// the only visible content once their zero height is known.
+    #[component]
+    fn ZeroHeightRows() -> impl IntoElement {
+        let items = signal((0..1200).map(|key| (key, 0)).collect::<Vec<Item>>());
+        scroll().h(px(320.0)).w(px(240.0)).child(each(
+            items,
+            |item| item.0,
+            |item, _| {
+                MADE.with(|made| made.set(made.get() + 1));
+                let id = item.get_untracked().0;
+                if id == 1199 {
+                    vec![text("1199:220").h(px(220.0)).into_element()]
+                } else {
+                    Vec::new()
+                }
+            },
+        ))
+    }
+
+    /// Thirty-two ordinary rows, one taller lazy row and a footer outside
+    /// the region. The footer must neither set the row estimate nor jump
+    /// when the row materializes at the pinned end.
+    #[component]
+    fn FooterRows() -> impl IntoElement {
+        let items = signal((0..33).map(|key| (key, 0)).collect::<Vec<Item>>());
+        scroll()
+            .h(px(320.0))
+            .w(px(240.0))
+            .child(each(
+                items,
+                |item| item.0,
+                |item, _| {
+                    let id = item.get_untracked().0;
+                    let height = if id == 32 { 220.0 } else { 24.0 };
+                    text(move || format!("{id}")).h(px(height))
+                },
+            ))
+            .child(text("footer").h(px(280.0)))
+    }
+
+    #[test]
+    fn empty_rows_converge_to_their_first_screen_in_one_commit() {
+        MADE.with(|made| made.set(0));
+        let mut c = core();
+        c.mount_root(&Root::new::<ZeroHeightRows>(|| ()));
+        let batch = c.commit().expect("the first commit");
+        let host = views::root_host(&batch);
+        assert_eq!(MADE.with(Cell::get), 1200);
+        assert!(c.rust_rows.is_empty());
+        let scroll = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.kind == Kind::Scroll).then_some(key as Key))
+            .expect("the scroll view");
+        let content = c.nodes[scroll as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .content
+            .unwrap();
+        assert_eq!(content.height.0, 220.0);
+        assert!(shown(&c, host).contains(&"1199:220".to_owned()));
+    }
+
+    #[test]
+    fn zooming_out_of_culling_drains_the_rows_already_pending() {
+        let start: Vec<Item> = (0..100).map(|key| (key, 0)).collect();
+        let (mut c, scroll, _) = scrolled(Shape::Text, &start);
+        assert!(!c.rust_rows.is_empty());
+        c.apply_op(Op::SetProp {
+            id: scroll,
+            prop: crate::ops::Prop::Scroll(ScrollProp::MaxZoom(3.0)),
+        })
+        .unwrap();
+        c.commit();
+        assert!(c.rust_rows.is_empty());
+        assert_eq!(MADE.with(Cell::get), 100);
+    }
+
+    #[test]
+    fn resetting_an_ancestor_scale_lets_new_rows_be_lazy() {
+        MADE.with(|made| made.set(0));
+        let mut c = core();
+        c.mount_root(&Root::new::<ScaleRefreshRows>(|| ()));
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 1200);
+        {
+            let _entered = c.components.runtime.enter();
+            SCALE_FACTOR.with(Cell::get).unwrap().set(1.0);
+        }
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            SCALE_ITEMS.with(Cell::get).unwrap().update(|items| {
+                items.extend((1200..1300).map(|key| (key, 24)));
+            });
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 1200);
+        assert_eq!(c.rust_rows.len(), 100);
+    }
+
+    #[test]
+    fn reparenting_a_host_into_a_scroll_lets_new_rows_be_lazy() {
+        MADE.with(|made| made.set(0));
+        let mut c = core();
+        c.mount_root(&Root::new::<ReparentRefreshRows>(|| ()));
+        let batch = c.commit().expect("the first commit");
+        let scroll = batch
+            .items
+            .iter()
+            .find_map(|item| match item {
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Scroll,
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("the scroll view");
+        assert_eq!(MADE.with(Cell::get), 1200);
+        let inner = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.children.len() == 1200).then_some(key as Key))
+            .expect("the row parent");
+        let host = c.nodes[inner as usize].id;
+        c.apply_op(Op::Insert {
+            parent: scroll,
+            child: host,
+            before: None,
+        })
+        .unwrap();
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            REPARENT_ITEMS.with(Cell::get).unwrap().update(|items| {
+                items.extend((1200..1300).map(|key| (key, 24)));
+            });
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 1200);
+        assert_eq!(c.rust_rows.len(), 100);
+    }
+
+    #[test]
+    fn row_estimates_stay_in_their_region_and_the_end_stays_pinned() {
+        let mut c = core();
+        c.mount_root(&Root::new::<FooterRows>(|| ()));
+        c.commit();
+        let scroll_key = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.kind == Kind::Scroll).then_some(key as Key))
+            .expect("the scroll view");
+        let scroll_id = c.nodes[scroll_key as usize].id;
+        let content = c.nodes[scroll_key as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .content
+            .unwrap();
+        assert_eq!(content.height.0, 32.0 * 24.0 + 24.0 + 280.0);
+        let footer = *c.nodes[scroll_key as usize].children.last().unwrap();
+        let y = content.height.0 - 320.0;
+        let before = c.nodes[footer as usize].frame.origin.y.0 - y;
+        c.set_scroll_offset(scroll_id, point(px(0.0), px(y)), 0);
+        c.commit();
+        let offset = c.nodes[scroll_key as usize]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .offset
+            .1;
+        let after = c.nodes[footer as usize].frame.origin.y.0 - offset;
+        assert!((before - 40.0).abs() < 0.01, "before {before}");
+        assert!(
+            (after - before).abs() < 0.01,
+            "before {before}, after {after}"
+        );
+    }
+
+    type ReplacementItems = Signal<Vec<(u64, u64)>>;
+
+    thread_local! {
+        static REPLACEMENT_ITEMS: Cell<Option<ReplacementItems>> = const { Cell::new(None) };
+    }
+
+    /// Empty rows replaced by ordinary rows must no longer pollute the
+    /// live-row average of their region.
+    #[component]
+    fn ReplacingEmptyRows() -> impl IntoElement {
+        let items = signal((0..128).map(|key| (key, 0)).collect::<Vec<_>>());
+        REPLACEMENT_ITEMS.with(|slot| slot.set(Some(items)));
+        scroll().h(px(320.0)).child(each(
+            items,
+            |item| item.0,
+            |item, _| {
+                let height = item.get_untracked().1;
+                if height == 0 {
+                    Vec::new()
+                } else {
+                    vec![text("replacement").h(px(height as f32)).into_element()]
+                }
+            },
+        ))
+    }
+
+    #[test]
+    fn replacing_empty_rows_restores_the_average_of_the_rows_now_live() {
+        let mut c = core();
+        c.mount_root(&Root::new::<ReplacingEmptyRows>(|| ()));
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            REPLACEMENT_ITEMS.with(|slot| {
+                slot.get()
+                    .unwrap()
+                    .set((0..256).map(|key| (1000 + key, 40)).collect());
+            });
+        }
+        c.commit();
+        let scroll = c
+            .nodes
+            .iter()
+            .find(|(_, node)| node.kind == Kind::Scroll)
+            .expect("the scroll view")
+            .0;
+        let height = c.nodes[scroll]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .content
+            .unwrap()
+            .height
+            .0;
+        assert!(
+            (height - 256.0 * 40.0).abs() < 2.0,
+            "estimated content height {height}"
+        );
+    }
+
+    /// A row's height is the sum of its roots, not their average.
+    #[component]
+    fn TwoRootRows() -> impl IntoElement {
+        let items = signal((0..1000).collect::<Vec<u64>>());
+        scroll().h(px(320.0)).child(each(
+            items,
+            |item| *item,
+            |_, _| {
+                vec![
+                    text("first").h(px(20.0)).into_element(),
+                    view().h(px(60.0)).child(text("second")).into_element(),
+                ]
+            },
+        ))
+    }
+
+    #[test]
+    fn rows_with_several_roots_estimate_their_total_height() {
+        let mut c = core();
+        c.mount_root(&Root::new::<TwoRootRows>(|| ()));
+        c.commit();
+        let scroll = c
+            .nodes
+            .iter()
+            .find(|(_, node)| node.kind == Kind::Scroll)
+            .expect("the scroll view")
+            .0;
+        let height = c.nodes[scroll]
+            .scroll
+            .as_ref()
+            .unwrap()
+            .content
+            .unwrap()
+            .height
+            .0;
+        assert!(
+            (height - 1000.0 * 80.0).abs() < 2.0,
+            "estimated content height {height}"
+        );
+    }
+
+    /// Rows with a translated sibling cannot use the stacked-column fast
+    /// path; draining them for zoom must still finish instead of trading
+    /// reclaim and remake forever.
+    #[component]
+    fn ZoomTranslatedRows() -> impl IntoElement {
+        let items = signal((0..200).collect::<Vec<u64>>());
+        scroll()
+            .h(px(320.0))
+            .child(each(
+                items,
+                |item| *item,
+                |item, _| {
+                    MADE.with(|made| made.set(made.get() + 1));
+                    vec![
+                        text(format!("zoom row {}", item.get_untracked()))
+                            .h(px(24.0))
+                            .into_element(),
+                    ]
+                },
+            ))
+            .child(text("translated sibling").translate_y(px(1.0)))
+    }
+
+    #[test]
+    fn zooming_out_of_culling_converges_even_off_the_stacked_fast_path() {
+        let mut c = core();
+        MADE.with(|made| made.set(0));
+        c.mount_root(&Root::new::<ZoomTranslatedRows>(|| ()));
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 32);
+        let scroll = c
+            .nodes
+            .iter()
+            .find(|(_, node)| node.kind == Kind::Scroll)
+            .expect("the scroll view")
+            .0;
+        let scroll_id = c.nodes[scroll].id;
+        c.apply_op(Op::SetProp {
+            id: scroll_id,
+            prop: crate::ops::Prop::Scroll(ScrollProp::MaxZoom(3.0)),
+        })
+        .unwrap();
+        c.commit();
+        // Give any legitimate paced remainder a bounded number of display
+        // turns. The regression never finished, however many it received.
+        for _ in 0..5 {
+            c.begin_mount_turn();
+            c.commit();
+        }
+        assert!(
+            c.rust_rows.is_empty(),
+            "{} rows left pending",
+            c.rust_rows.len()
+        );
+        assert_eq!(MADE.with(Cell::get), 200);
+        assert!(
+            !c.has_paced_mounts(),
+            "the zoomed scope still schedules frames"
+        );
+    }
+
+    #[test]
+    fn placeholder_estimates_scan_each_parent_once_for_long_columns() {
+        for count in [3000usize, 10_000] {
+            let start: Vec<Item> = (0..count as u32).map(|key| (key, 0)).collect();
+            let (c, _, _) = scrolled(Shape::Text, &start);
+            assert!(
+                c.placeholder_size_scans <= 4,
+                "{count} rows scanned parents {} times",
+                c.placeholder_size_scans
+            );
+            assert!(
+                c.placeholder_row_count_queries <= 4,
+                "{count} rows scanned row counts {} times",
+                c.placeholder_row_count_queries
+            );
+        }
+    }
+
+    #[test]
+    fn remove_then_insert_into_a_scroll_lets_new_rows_be_lazy() {
+        let mut c = core();
+        c.mount_root(&Root::new::<ReparentRefreshRows>(|| ()));
+        c.commit();
+        let scroll = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.kind == Kind::Scroll).then_some(key as Key))
+            .expect("scroll key");
+        let scroll_id = c.nodes[scroll as usize].id;
+        let inner = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.children.len() == 1200).then_some(key as Key))
+            .expect("the row host key");
+        let host = c.nodes[inner as usize].id;
+        let outer = c.nodes[c.nodes[inner as usize].parent as usize].id;
+        // Remove and insert in separate commits: the dirty bit consumed
+        // while detached must not be the only invalidation the host gets.
+        c.apply_op(Op::Remove {
+            parent: outer,
+            child: host,
+        })
+        .unwrap();
+        c.commit();
+        c.apply_op(Op::Insert {
+            parent: scroll_id,
+            child: host,
+            before: None,
+        })
+        .unwrap();
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            REPARENT_ITEMS.with(|slot| {
+                slot.get().unwrap().update(|items| {
+                    items.extend((1200..1300).map(|key| (key, 24)));
+                });
+            });
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 1200);
+        assert_eq!(c.rust_rows.len(), 100);
+    }
+
+    /// A region whose host is culled before its native views exist still
+    /// needs its culling scope reconsidered after a detached reparent.
+    #[component]
+    fn CulledHostRows() -> impl IntoElement {
+        let items = signal((0..100).collect::<Vec<u64>>());
+        let shown = signal(false);
+        CULLED_ITEMS.with(|slot| slot.set(Some(items)));
+        CULLED_SHOWN.with(|slot| slot.set(Some(shown)));
+        scroll()
+            .h(px(320.0))
+            .child(view().h(px(10000.0)))
+            .child(dynamic(move || {
+                shown.get().then(|| {
+                    view().child(each(
+                        items,
+                        |item| *item,
+                        |item, _| {
+                            MADE.with(|made| made.set(made.get() + 1));
+                            vec![
+                                text(format!("culled row {}", item.get_untracked()))
+                                    .h(px(24.0))
+                                    .into_element(),
+                            ]
+                        },
+                    ))
+                })
+            }))
+    }
+
+    thread_local! {
+        static CULLED_ITEMS: Cell<Option<Signal<Vec<u64>>>> = const { Cell::new(None) };
+        static CULLED_SHOWN: Cell<Option<Signal<bool>>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn reinserting_a_culled_host_into_a_scroll_lets_new_rows_be_lazy() {
+        let mut c = core();
+        MADE.with(|made| made.set(0));
+        c.mount_root(&Root::new::<CulledHostRows>(|| ()));
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            CULLED_SHOWN.with(|slot| slot.get().unwrap().set(true));
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 32);
+        let host = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.children.len() == 100).then_some(key as Key))
+            .expect("the row host key");
+        assert!(!c.nodes[host as usize].created, "the host was not culled");
+        let scroll = c.nodes[host as usize].parent;
+        let (host_id, scroll_id) = (c.nodes[host as usize].id, c.nodes[scroll as usize].id);
+        c.apply_op(Op::Remove {
+            parent: scroll_id,
+            child: host_id,
+        })
+        .unwrap();
+        c.commit();
+        // While detached the region is uncullable and drains; that part is
+        // required. The regression is what happens to rows appended after
+        // the still-uncreated subtree returns to the bounded scroll.
+        assert!(c.rust_rows.is_empty());
+        c.apply_op(Op::Insert {
+            parent: scroll_id,
+            child: host_id,
+            before: None,
+        })
+        .unwrap();
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            CULLED_ITEMS.with(|slot| {
+                slot.get().unwrap().update(|items| items.extend(100..200));
+            });
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 100);
+        assert_eq!(c.rust_rows.len(), 100);
+    }
+
+    /// Rows inside a bounded scroll drain while their host is fixed, then
+    /// newly appended rows become lazy again when the host returns.
+    #[component]
+    fn FixedHostRows() -> impl IntoElement {
+        let items = signal((0..1200).collect::<Vec<u64>>());
+        FIXED_ITEMS.with(|slot| slot.set(Some(items)));
+        scroll().h(px(320.0)).child(view().child(each(
+            items,
+            |item| *item,
+            |item, _| {
+                MADE.with(|made| made.set(made.get() + 1));
+                vec![
+                    text(format!("fixed row {}", item.get_untracked()))
+                        .h(px(24.0))
+                        .into_element(),
+                ]
+            },
+        )))
+    }
+
+    thread_local! {
+        static FIXED_ITEMS: Cell<Option<Signal<Vec<u64>>>> = const { Cell::new(None) };
+    }
+
+    #[test]
+    fn unfixing_a_host_refreshes_row_culling_after_the_topology_returns() {
+        let mut c = core();
+        MADE.with(|made| made.set(0));
+        c.mount_root(&Root::new::<FixedHostRows>(|| ()));
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 32);
+        let inner = c
+            .nodes
+            .iter()
+            .find_map(|(key, node)| (node.children.len() == 1200).then_some(key as Key))
+            .expect("the row host key");
+        let host = c.nodes[inner as usize].id;
+        c.apply_op(class_op(host, "fixed top-0 left-0 w-5 h-5"))
+            .unwrap();
+        c.commit();
+        assert!(c.rust_rows.is_empty(), "fixed host did not drain");
+        assert_eq!(MADE.with(Cell::get), 1200);
+        c.apply_op(class_op(host, "")).unwrap();
+        c.commit();
+        {
+            let _entered = c.components.runtime.enter();
+            FIXED_ITEMS.with(|slot| {
+                slot.get().unwrap().update(|items| items.extend(1200..1300));
+            });
+        }
+        c.commit();
+        assert_eq!(MADE.with(Cell::get), 1200);
+        assert_eq!(c.rust_rows.len(), 100);
     }
 
     #[test]
@@ -58504,12 +59474,14 @@ mod each_updates {
 
     /// The rows end up in order, after the text before them and before the
     /// view after them, mounted at once and made as they scroll into
-    /// sight.
+    /// sight. In a scroll view the rows past the eager ones are lazy now:
+    /// scroll the whole column so every one is materialized, then make the
+    /// same full-order assertion.
     #[test]
     fn rows_mounted_at_once_keep_their_order() {
         for scrolled in [false, true] {
             SCROLLED.with(|s| s.set(scrolled));
-            let (c, _) = rows_mounted(300, 40);
+            let (c, _) = rows_mounted(300, if scrolled { 400 } else { 0 });
             // The column: the view of the text, the rows and the view.
             let mut stack = vec![c.root];
             let column = std::iter::from_fn(|| {
