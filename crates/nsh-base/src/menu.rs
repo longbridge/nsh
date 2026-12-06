@@ -2089,15 +2089,13 @@ fn surface(
             let dismiss = dismiss.clone();
             let placed = placed.clone();
             let room = signal(None::<Points>);
-            let popup = popup
+            let popup = presence
+                .part(popup)
                 .placement(parts.placement)
                 .align(parts.align)
                 .offset(parts.offset)
                 .margin(parts.margin)
                 .role(AccessibilityRole::Menu)
-                .element_ref(&presence.popup())
-                .app_class(move || presence.class())
-                .state_inline_style(move || presence.style())
                 // Never past the room on its side: its items scroll. Until
                 // the core says where it went, the window bounds it.
                 .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
@@ -3807,15 +3805,13 @@ pub fn Submenu(props: SubmenuProps, cx: Scope<SubmenuEvent>) -> impl IntoElement
             move || presence.mounted(),
             move || {
                 let room = signal(None::<Points>);
-                overlay()
+                presence
+                    .part(overlay())
                     .anchor_beside(&anchor, &edges)
                     .offset(props.offset)
                     .placement(Placement::Right)
                     .align(Align::Start)
                     .role(AccessibilityRole::Menu)
-                    .element_ref(&presence.popup())
-                    .app_class(move || presence.class())
-                    .state_inline_style(move || presence.style())
                     // As the menu's: held to its room, its items scroll.
                     .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
                     .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))

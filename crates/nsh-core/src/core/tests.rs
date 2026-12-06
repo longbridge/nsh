@@ -63057,6 +63057,69 @@ fn an_overlay_leaves_escape_to_focused_content_that_captures_it() {
 }
 
 #[test]
+fn an_overlay_on_its_way_out_leaves_escape_and_back_to_what_is_under_it() {
+    // A popup closing over another (its exit running) is still shown, but
+    // Escape and back go to the one under it; with both closing, nothing
+    // takes them.
+    let mut c = core();
+    add(&mut c, 2, Tag::View, ROOT_ID, &[]);
+    add(&mut c, 4, Tag::Overlay, 2, &[]);
+    add(&mut c, 6, Tag::Overlay, 4, &[]);
+    let anchored = |id| {
+        overlay_prop(
+            id,
+            crate::OverlayProp::Anchor(crate::overlay::OverlayAnchor::Node(2)),
+        )
+    };
+    let cancels = |id| Op::Listen {
+        id,
+        event: EventKind::Cancel,
+        enabled: true,
+    };
+    apply(
+        &mut c,
+        vec![anchored(4), cancels(4), anchored(6), cancels(6)],
+    );
+    let escape_bound = |c: &mut Core<FakeEngine>| -> Option<bool> {
+        let batch = c.commit()?;
+        batch.items.iter().rev().find_map(|i| match i {
+            MountItem::Keymap(k) => {
+                Some(k.bindings().iter().any(|b| b.id == overlay::ESCAPE_BINDING))
+            }
+            _ => None,
+        })
+    };
+    let closing = |id, closing| overlay_prop(id, crate::OverlayProp::Closing(closing));
+    assert_eq!(escape_bound(&mut c), Some(true));
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
+
+    apply(&mut c, vec![closing(6, true)]);
+    assert!(c.overlay_cancel());
+    let events = js_events(&mut c);
+    assert!(
+        events.contains(&(4, EventKind::Cancel, EventPayload::None))
+            && !events.iter().any(|e| e.0 == 6),
+        "the one under it: {events:?}"
+    );
+
+    apply(&mut c, vec![closing(4, true)]);
+    assert_eq!(
+        escape_bound(&mut c),
+        Some(false),
+        "both leaving: no binding"
+    );
+    assert!(!c.overlay_cancel(), "nor back");
+
+    apply(&mut c, vec![closing(6, false)]);
+    assert_eq!(escape_bound(&mut c), Some(true), "taken back");
+    js_events(&mut c);
+    assert!(c.overlay_cancel());
+    assert!(js_events(&mut c).contains(&(6, EventKind::Cancel, EventPayload::None)));
+}
+
+#[test]
 fn a_focus_outside_the_overlay_does_not_take_its_escape() {
     use crate::{KeyCapture, keymap::Keystroke, tailwind::state::FOCUSED};
     let mut c = core();

@@ -303,11 +303,12 @@ pub(crate) fn note_focus_origin(open: impl Fn() -> bool + 'static, trigger: Elem
 /// `data-starting-style` / `data-ending-style`: opened, it is mounted with
 /// its starting look until its first display frame, so the app's
 /// `transition-*` classes run its entrance; closed, it stays mounted with
-/// its ending look (taking no presses, nor keys once its component gave
-/// the focus back: [`Self::focus_back_on_close`]) for as long as its
-/// transitions then run (the core says, [`ElementRef::transition_time`];
-/// two seconds at most), then goes. Opened again on its way out, it is taken back (its
-/// transitions run back). Without a look for a state, or when the user
+/// its ending look (taking no presses, nor Escape or back, nor keys once
+/// its component gave the focus back: [`Self::focus_back_on_close`]) for
+/// as long as its transitions then run (the core says,
+/// [`ElementRef::transition_time`]; two seconds at most), then goes.
+/// Opened again on its way out, it is taken back (its transitions run
+/// back). Without a look for a state, or when the user
 /// asked for less motion, it skips that state: a popup with no ending look
 /// goes at once, as one with no motion did.
 #[derive(Clone, Copy)]
@@ -465,9 +466,20 @@ impl PopupPresence {
         });
     }
 
+    /// Makes `overlay` its popup part: the ref its exit waits for, its
+    /// state's classes and style, and on its way out no presses, nor
+    /// Escape or back, which go to what is under it.
+    pub(crate) fn part(self, overlay: Overlay) -> Overlay {
+        overlay
+            .element_ref(&self.popup)
+            .app_class(move || self.class())
+            .state_inline_style(move || self.style())
+            .closing(move || self.status.get() == Status::Ending)
+    }
+
     /// The part's classes now: its own with its state's over them
     /// (important), and none of its presses while it goes.
-    pub(crate) fn class(self) -> Option<SharedString> {
+    fn class(self) -> Option<SharedString> {
         let own = self.looks.class.and_then(|c| c.get());
         let state = match self.status.get() {
             Status::Open => return own,
@@ -487,7 +499,7 @@ impl PopupPresence {
     }
 
     /// The part's inline style now: its own with its state's over it.
-    pub(crate) fn style(self) -> Style {
+    fn style(self) -> Style {
         let own = self.looks.style.map(|s| s.get()).unwrap_or_default();
         match self.status.get() {
             Status::Open => own,
@@ -967,7 +979,8 @@ pub(crate) fn dropdown(
                 Points::ZERO
             }
         };
-        let popup = overlay()
+        let popup = popup
+            .part(overlay())
             // The trigger itself: in a TSX app the app's element, whose
             // box is what shows (not the slot's view, which a column
             // stretches).
@@ -994,9 +1007,6 @@ pub(crate) fn dropdown(
             // virtualize against (unbounded, a list of thousands would
             // make every row).
             .max_h(move || Length::from(room.get().unwrap_or_else(|| window().height)))
-            .element_ref(&popup.popup())
-            .app_class(move || popup.class())
-            .state_inline_style(move || popup.style())
             .on_position(move |p: &OverlayPosition| room.set(Some(p.available.height)))
             .on_press_outside(move |_: &Point<Points>| dismiss(OpenChangeReason::PressOutside))
             .on_cancel(cancel)
