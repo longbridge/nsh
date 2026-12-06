@@ -1792,7 +1792,12 @@ pub(crate) fn tab(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
 fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
     let skipped = |view: &NshView| {
         let s = view.state();
-        s.style.hidden || s.concealed || s.props.pointer_events == PointerEvents::None
+        // A disabled view takes everything in it out of the order, as a
+        // browser's disabled `fieldset` does (#4612).
+        s.style.hidden
+            || s.concealed
+            || s.props.pointer_events == PointerEvents::None
+            || s.props.accessibility.state.disabled
     };
     let order = input::tab_order(
         view.clone(),
@@ -1809,16 +1814,10 @@ fn collect_stops(view: &NshView, out: &mut Vec<NshView>) {
         if skipped(view) {
             return false;
         }
-        let (field, disabled) = {
-            let s = view.state();
-            (
-                s.kind == ViewKind::Input,
-                s.props.accessibility.state.disabled,
-            )
-        };
+        let field = view.state().kind == ViewKind::Input;
         // A field in a `display: none` view has no area, as a custom stop
         // there has none (`keyboard::has_area`).
-        !disabled && ((field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view))
+        (field && crate::keyboard::has_area(view)) || crate::keyboard::is_stop(view)
     }));
 }
 
