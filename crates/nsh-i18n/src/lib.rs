@@ -2,7 +2,8 @@
 //! so that it shows in the languages it lists.
 //!
 //! - **Language data**: what `Intl` formats a language's numbers, dates
-//!   and relative times with (separators, digits, compact units, date
+//!   and relative times with (separators, digits, the symbols of another
+//!   numbering system a locale tag asks for, compact units, date
 //!   patterns, relative time patterns, month and day names), one file per
 //!   language in `data/`. The runtime has English
 //!   ([`ENGLISH`]); an app ships the other languages its `nsh.json`

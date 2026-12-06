@@ -2,9 +2,9 @@
 // `nsh/i18n` with this app's `locales/app.yml`: `t` in the language shown,
 // its arguments and fallback, `setLocale` and its reset, `addTranslations`
 // merging locales and keys at run time, the number data of the languages
-// nsh.json `locales` lists (German, and Persian in its own digits; not
-// French), and a currency's fraction digits (the forint has none). Its
-// script checks each.
+// nsh.json `locales` lists (German; Persian in its own digits, and in Latin
+// ones where the tag asks for them; not French), and a currency's fraction
+// digits (the forint has none). Its script checks each.
 import { Text, View, locale } from "nsh";
 import { addTranslations, availableLocales, setLocale, t } from "nsh/i18n";
 
@@ -33,6 +33,7 @@ function App() {
           currency: "HUF",
         })}`}
       </Text>
+      <Text>{`PersianLatin: ${(1234.5).toLocaleString("fa-u-nu-latn")}`}</Text>
       <View testID="chinese" onPress={() => setLocale("zh-CN")}>
         <Text>Chinese</Text>
       </View>

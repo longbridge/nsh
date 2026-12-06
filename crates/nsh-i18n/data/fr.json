@@ -11,6 +11,9 @@
     "compactShort": [[3, " k"], [6, " M"], [9, " Md"], [12, " Bn"]],
     "compactLong": [[3, " mille"], [6, " millions"], [9, " milliards"], [12, " billions"]]
   },
+  "numberingSystems": {
+    "arab": {"plus": "‏+"}
+  },
   "dates": {
     "hour12": false,
     "padHour24": true,

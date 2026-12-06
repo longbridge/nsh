@@ -3,9 +3,11 @@
 //! shortest representation of a double, as ICU does: `1.005` rounds to
 //! `1.01`), grouped and signed by the locale, with percent, currency, unit,
 //! compact and scientific forms. The output is a list of parts
-//! (`formatToParts`); `format` joins them. A language with digits of its
-//! own has them written once, where the parts leave [`format`]
-//! (`Numbers::write_digits`), so every caller gets them.
+//! (`formatToParts`); `format` joins them. The digits are the
+//! numbering system's: the language's own, or the one the tag asks for
+//! (`fa-u-nu-latn`). A language whose are not Latin has them written once,
+//! where the parts leave [`format`] (`Numbers::write_digits`), so every
+//! caller gets them.
 
 use super::{Part, locale::Numbers};
 
@@ -330,10 +332,18 @@ fn push(parts: &mut Vec<Part>, kind: &'static str, value: impl Into<String>) {
     }
 }
 
-/// `text` as parts: its leading and trailing spaces literals, the rest
-/// `kind`.
+/// Whether `c` is a bidi mark CLDR puts at a sign's ends (`\u{200e}−`,
+/// `\u{61c}+`), keeping the sign on the number's side in right-to-left
+/// text.
+fn is_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{61c}')
+}
+
+/// `text` as parts: the spaces and bidi marks at its ends literals, the
+/// rest `kind`. Browsers write the mark before a sign the way they
+/// write the one before a currency, as a literal of its own.
 fn push_spaced(parts: &mut Vec<Part>, kind: &'static str, text: &str) {
-    let core = text.trim_matches(|c: char| c.is_whitespace());
+    let core = text.trim_matches(|c: char| c.is_whitespace() || is_mark(c));
     let start = text.find(core).unwrap_or(0);
     push(parts, "literal", &text[..start]);
     push(parts, kind, core);
@@ -375,6 +385,18 @@ fn group(parts: &mut Vec<Part>, int: &str, numbers: &Numbers, grouping: Grouping
     push(parts, "integer", &int[start..]);
 }
 
+/// The language (`zh`) and the region (`TW`) of a tag, which a
+/// currency's symbol is chosen by.
+fn language_and_region(tag: &str) -> (&str, &str) {
+    (
+        tag.split('-').next().unwrap_or("en"),
+        tag.split('-')
+            .skip(1)
+            .find(|p| p.len() == 2 || p.len() == 3)
+            .unwrap_or(""),
+    )
+}
+
 /// A currency's symbol for a locale's region.
 fn currency_symbol(code: &str, display: CurrencyDisplay, lang: &str, region: &str) -> String {
     let narrow = match code {
@@ -408,10 +430,12 @@ fn currency_symbol(code: &str, display: CurrencyDisplay, lang: &str, region: &st
         CurrencyDisplay::NarrowSymbol if !narrow.is_empty() => return narrow.to_owned(),
         _ => {}
     }
-    // The currency of the locale's own region gets its plain symbol.
+    // The currency of the locale's region gets its plain symbol (`USD` in
+    // `en-US`, `JPY` in `ja`); a tag without a region has what its
+    // language states below.
     let home = matches!(
         (code, region),
-        ("USD", "US" | "")
+        ("USD", "US")
             | ("CAD", "CA")
             | ("AUD", "AU")
             | ("NZD", "NZ")
@@ -447,7 +471,16 @@ fn currency_symbol(code: &str, display: CurrencyDisplay, lang: &str, region: &st
                 "$".to_owned()
             }
         }
-        "USD" if lang == "de" || lang == "fr" || lang == "it" || lang == "nl" || lang == "fa" => {
+        "USD"
+            if lang == "de"
+                || lang == "fr"
+                || lang == "it"
+                || lang == "nl"
+                || lang == "fa"
+                || lang == "hi"
+                || lang == "ru"
+                || lang == "tr" =>
+        {
             "$".to_owned()
         }
         // The rial and the afghani, as Persian writes them.
@@ -514,12 +547,7 @@ pub(crate) fn known_unit(unit: &str) -> bool {
 
 /// The parts of `value`, their digits the language's.
 pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) -> Vec<Part> {
-    let lang = tag.split('-').next().unwrap_or("en");
-    let region = tag
-        .split('-')
-        .skip(1)
-        .find(|p| p.len() == 2 || p.len() == 3)
-        .unwrap_or("");
+    let (lang, region) = language_and_region(tag);
     let mut parts = Vec::new();
     let (negative, number) = match value {
         Value::Nan => (false, None),
@@ -548,8 +576,8 @@ pub(crate) fn format(value: &Value, f: &Format, numbers: &Numbers, tag: &str) ->
         _ => None,
     };
     let sign = |parts: &mut Vec<Part>| match sign {
-        Some(true) => push(parts, "minusSign", numbers.minus.as_str()),
-        Some(false) => push(parts, "plusSign", numbers.plus.as_str()),
+        Some(true) => push_spaced(parts, "minusSign", &numbers.minus),
+        Some(false) => push_spaced(parts, "plusSign", &numbers.plus),
         None => {}
     };
     match &f.style {
@@ -657,7 +685,7 @@ fn number_body(
             digits(parts, &rounded, min_fraction, f, numbers, Grouping::Off);
             push(parts, "exponentSeparator", numbers.exponential.as_str());
             if exponent < 0 {
-                push(parts, "exponentMinusSign", numbers.minus.as_str());
+                push_spaced(parts, "exponentMinusSign", &numbers.minus);
             }
             push(parts, "exponentInteger", exponent.abs().to_string());
             rounded.is_zero()
@@ -860,10 +888,13 @@ mod tests {
                 .map(|(kind, value)| ((*kind).to_owned(), (*value).to_owned()))
                 .collect()
         };
+        // The mark before the sign is a literal of its own, as browsers
+        // write it (Node 26: `literal` U+200E, then `minusSign` U+2212).
         assert_eq!(
             parts(-1234.5, &Format::DEFAULT),
             expected(&[
-                ("minusSign", "\u{200e}\u{2212}"),
+                ("literal", "\u{200e}"),
+                ("minusSign", "\u{2212}"),
                 ("integer", "۱"),
                 ("group", "٬"),
                 ("integer", "۲۳۴"),
@@ -881,6 +912,206 @@ mod tests {
                 ("exponentSeparator", "×۱۰^"),
                 ("exponentInteger", "۴"),
             ])
+        );
+    }
+
+    /// A tag's numbering system (`-u-nu-latn`) writes its digits with the
+    /// symbols browsers give it, as Node 26 (ICU 78.3) formats it.
+    #[test]
+    fn a_tags_numbering_system_writes_its_digits_and_symbols() {
+        let d = Format::DEFAULT;
+        // Persian's Latin system has Latin separators; any other system
+        // takes them too.
+        assert_eq!(fmt("fa-u-nu-latn", 1234567.89, &d), "1,234,567.89");
+        assert_eq!(fmt("fa-u-nu-arabext", 1234567.89, &d), "۱٬۲۳۴٬۵۶۷٫۸۹");
+        assert_eq!(fmt("fa-u-nu-beng", 1234567.89, &d), "১,২৩৪,৫৬৭.৮৯");
+        assert_eq!(fmt("fa-u-nu-latn", 12345.6, &d), "12,345.6");
+        assert_eq!(fmt("fa-u-nu-latn", 1234.5, &d), "1,234.5");
+        // CLDR root's `arab` and `arabext` for a language without symbols of its own for them.
+        assert_eq!(fmt("en-US-u-nu-arab", 1234567.89, &d), "١٬٢٣٤٬٥٦٧٫٨٩");
+        assert_eq!(fmt("en-US-u-nu-arabext", 1234567.89, &d), "۱٬۲۳۴٬۵۶۷٫۸۹");
+        assert_eq!(fmt("de-DE-u-nu-arab", 1234567.89, &d), "١٬٢٣٤٬٥٦٧٫٨٩");
+        // Any other system keeps the language's symbols.
+        assert_eq!(fmt("de-DE-u-nu-beng", 1234567.89, &d), "১.২৩৪.৫৬৭,৮৯");
+        assert_eq!(fmt("hi-u-nu-deva", 1234.5, &d), "१,२३४.५");
+        assert_eq!(fmt("th-u-nu-thai", 1234.5, &d), "๑,๒๓๔.๕");
+        assert_eq!(fmt("zh-u-nu-hanidec", 1234.5, &d), "一,二三四.五");
+        assert_eq!(fmt("ja-u-nu-fullwide", 1234.5, &d), "１,２３４.５");
+        assert_eq!(fmt("fa-u-nu-LATN", 1234.5, &d), "1,234.5");
+        // Swedish states its own separators for them.
+        assert_eq!(fmt("sv-u-nu-arab", 1234.5, &d), "١\u{a0}٢٣٤٫٥");
+        assert_eq!(fmt("sv-u-nu-arabext", 1234.5, &d), "۱\u{a0}۲۳۴,۵");
+        // An algorithmic or an unknown system is ignored: no error, and the
+        // language's own digits are written.
+        for tag in ["en-US-u-nu-roman", "en-US-u-nu-unknown"] {
+            assert_eq!(fmt(tag, 1234567.89, &d), "1,234,567.89", "{tag}");
+        }
+        assert_eq!(fmt("fa-u-nu-roman", 1234.5, &d), "۱٬۲۳۴٫۵");
+        assert_eq!(fmt("fa-u-nu-jpan", 1234.5, &d), "۱٬۲۳۴٫۵");
+    }
+
+    #[test]
+    fn a_numbering_systems_signs_percent_and_exponent() {
+        let d = Format::DEFAULT;
+        assert_eq!(fmt("fa-u-nu-latn", -1234.5, &d), "\u{200e}\u{2212}1,234.5");
+        assert_eq!(fmt("fa-u-nu-arab", -1234.5, &d), "\u{61c}-١٬٢٣٤٫٥");
+        assert_eq!(fmt("en-US-u-nu-arab", -1234.5, &d), "\u{61c}-١٬٢٣٤٫٥");
+        assert_eq!(
+            fmt("en-US-u-nu-arabext", -1234.5, &d),
+            "\u{200e}-\u{200e}۱٬۲۳۴٫۵"
+        );
+        // The marks French and Korean put before a sign, and Swedish's minus.
+        assert_eq!(fmt("fr-u-nu-arab", -1.0, &d), "\u{61c}-١");
+        assert_eq!(fmt("ko-u-nu-arab", -1.0, &d), "\u{200f}-١");
+        assert_eq!(fmt("fr-u-nu-arabext", -1.0, &d), "\u{200e}-\u{200e}۱");
+        assert_eq!(fmt("ko-u-nu-arabext", -1.0, &d), "\u{200e}-\u{200e}۱");
+        assert_eq!(fmt("sv-u-nu-arab", -1.0, &d), "\u{61c}\u{2212}١");
+        assert_eq!(
+            fmt("sv-u-nu-arabext", -1.0, &d),
+            "\u{200e}\u{2212}\u{200e}۱"
+        );
+        let plus = with(|f| f.sign = SignDisplay::Always);
+        assert_eq!(fmt("fa-u-nu-latn", 5.0, &plus), "\u{200e}+5");
+        assert_eq!(fmt("fa-u-nu-arab", 5.0, &plus), "\u{61c}+٥");
+        assert_eq!(fmt("fr-u-nu-arab", 5.0, &plus), "\u{200f}+٥");
+        assert_eq!(fmt("ko-u-nu-arab", 5.0, &plus), "\u{200f}+٥");
+        assert_eq!(fmt("sv-u-nu-arabext", 5.0, &plus), "\u{200e}+\u{200e}۵");
+
+        let percent = with(|f| {
+            f.style = Style::Percent;
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        assert_eq!(fmt("fa-u-nu-latn", 0.5, &percent), "50%");
+        assert_eq!(fmt("fa-u-nu-beng", 0.5, &percent), "৫০%");
+        // Persian with `arab` states its percent sign without root's mark.
+        assert_eq!(fmt("fa-u-nu-arab", 0.5, &percent), "٥٠٪");
+        assert_eq!(fmt("en-US-u-nu-arab", 0.5, &percent), "٥٠٪\u{61c}");
+        assert_eq!(fmt("ru-u-nu-arab", 0.5, &percent), "٥٠٪\u{61c}");
+        // Dutch puts a space before it; `arabext` keeps the language's spacing.
+        assert_eq!(fmt("nl-u-nu-arab", 0.5, &percent), "٥٠\u{a0}٪\u{61c}");
+        assert_eq!(fmt("de-DE-u-nu-arabext", 0.5, &percent), "۵۰\u{a0}٪");
+        assert_eq!(fmt("sv-u-nu-arabext", 0.5, &percent), "۵۰\u{a0}٪");
+        assert_eq!(fmt("en-US-u-nu-arabext", 0.5, &percent), "۵۰٪");
+
+        let scientific = with(|f| f.notation = Notation::Scientific);
+        assert_eq!(fmt("fa-u-nu-latn", 12345.0, &scientific), "1.235E4");
+        assert_eq!(fmt("en-US-u-nu-beng", 12345.0, &scientific), "১.২৩৫E৪");
+        assert_eq!(fmt("fa-u-nu-arab", 12345.0, &scientific), "١٫٢٣٥E٤");
+        assert_eq!(fmt("en-US-u-nu-arab", 12345.0, &scientific), "١٫٢٣٥اس٤");
+        assert_eq!(
+            fmt("en-US-u-nu-arabext", 12345.0, &scientific),
+            "۱٫۲۳۵×۱۰^۴"
+        );
+        assert_eq!(fmt("sv-u-nu-arab", 12345.0, &scientific), "١٫٢٣٥×۱۰^٤");
+        assert_eq!(fmt("sv-u-nu-arabext", 12345.0, &scientific), "۱,۲۳۵×۱۰^۴");
+        assert_eq!(
+            fmt("fa-u-nu-latn", 1e-5, &scientific),
+            "1E\u{200e}\u{2212}5"
+        );
+        assert_eq!(fmt("en-US-u-nu-arab", 1e-5, &scientific), "١اس\u{61c}-٥");
+
+        // `arab` puts the currency after the number where Persian and Chinese
+        // do not state otherwise. USD's two fraction digits are the
+        // constructor's (`currency_digits`), set here by hand.
+        let usd = with(|f| {
+            f.style = Style::Currency {
+                code: "USD".to_owned(),
+                display: CurrencyDisplay::Symbol,
+            };
+            f.rounding = Rounding::Fraction { min: 2, max: 2 };
+        });
+        assert_eq!(fmt("fa-u-nu-latn", 1234.5, &usd), "\u{200e}$\u{a0}1,234.50");
+        assert_eq!(fmt("fa-AF-u-nu-latn", 1234.5, &usd), "$\u{a0}1,234.50");
+        assert_eq!(fmt("fa-u-nu-beng", 1234.5, &usd), "\u{200e}$\u{a0}১,২৩৪.৫০");
+        assert_eq!(fmt("fa-u-nu-arab", 1234.5, &usd), "\u{200e}$١٬٢٣٤٫٥٠");
+        assert_eq!(fmt("fa-AF-u-nu-arab", 1234.5, &usd), "\u{200e}$١٬٢٣٤٫٥٠");
+        assert_eq!(fmt("en-US-u-nu-arab", 1234.5, &usd), "١٬٢٣٤٫٥٠\u{a0}$");
+        assert_eq!(
+            fmt("en-US-u-nu-arab", -1234.5, &usd),
+            "\u{61c}-١٬٢٣٤٫٥٠\u{a0}$"
+        );
+        assert_eq!(fmt("en-US-u-nu-arabext", 1234.5, &usd), "$۱٬۲۳۴٫۵۰");
+        assert_eq!(fmt("zh-u-nu-arab", 1234.5, &usd), "US$١٬٢٣٤٫٥٠");
+        assert_eq!(fmt("zh-u-nu-arabext", 1234.5, &usd), "US$۱٬۲۳۴٫۵۰");
+        assert_eq!(fmt("sv-u-nu-arab", 1234.5, &usd), "١\u{a0}٢٣٤٫٥٠\u{a0}US$");
+        // Chinese as written in Taiwan states its own signs and keeps CLDR
+        // root's currency after the number.
+        assert_eq!(fmt("zh-TW-u-nu-arab", 1234.5, &usd), "١٬٢٣٤٫٥٠\u{a0}US$");
+        assert_eq!(fmt("zh-TW-u-nu-arab", -1.0, &d), "-١");
+        assert_eq!(fmt("zh-TW-u-nu-arabext", 5.0, &plus), "+\u{200e}۵");
+
+        // Compact's rounding is the constructor's default for it.
+        let compact = with(|f| {
+            f.notation = Notation::Compact { long: false };
+            f.rounding = Rounding::Both {
+                min_fraction: 0,
+                max_fraction: 0,
+                min_significant: 1,
+                max_significant: 2,
+                more: true,
+            };
+        });
+        assert_eq!(fmt("en-US-u-nu-arab", 1234567.0, &compact), "١٫٢M");
+        assert_eq!(fmt("fa-u-nu-latn", 1234567.0, &compact), "1.2\u{a0}میلیون");
+        // What is not a number stays the language's.
+        assert_eq!(fmt("fa-u-nu-latn", f64::NAN, &d), "ناعدد");
+        assert_eq!(fmt("fa-u-nu-arab", f64::NAN, &d), "ناعدد");
+        assert_eq!(fmt("en-US-u-nu-arab", f64::NAN, &d), "NaN");
+        assert_eq!(fmt("fa-u-nu-latn", f64::INFINITY, &d), "∞");
+    }
+
+    /// The bidi mark at a sign's or the percent sign's end is a literal
+    /// part of its own, before or after it, as browsers write the parts.
+    #[test]
+    fn a_signs_mark_is_a_part_of_its_own() {
+        let parts = |tag: &str, x: f64, f: &Format| -> Vec<(&'static str, String)> {
+            let locale = resolve(&[tag.to_owned()], "en-US");
+            format(&Value::from_f64(x), f, &locale.numbers, tag)
+                .into_iter()
+                .map(|p| (p.kind, p.value))
+                .collect()
+        };
+        let s = str::to_owned;
+        assert_eq!(
+            parts("sv-u-nu-arabext", -1.0, &Format::DEFAULT),
+            [
+                ("literal", s("\u{200e}")),
+                ("minusSign", s("\u{2212}")),
+                ("literal", s("\u{200e}")),
+                ("integer", s("۱")),
+            ]
+        );
+        let percent = with(|f| {
+            f.style = Style::Percent;
+            f.rounding = Rounding::Fraction { min: 0, max: 0 };
+        });
+        assert_eq!(
+            parts("en-US-u-nu-arab", 0.5, &percent),
+            [
+                ("integer", s("٥٠")),
+                ("percentSign", s("٪")),
+                ("literal", s("\u{61c}")),
+            ]
+        );
+        assert_eq!(
+            parts("nl-u-nu-arab", 0.5, &percent),
+            [
+                ("integer", s("٥٠")),
+                ("literal", s("\u{a0}")),
+                ("percentSign", s("٪")),
+                ("literal", s("\u{61c}")),
+            ]
+        );
+        let scientific = with(|f| f.notation = Notation::Scientific);
+        assert_eq!(
+            parts("en-US-u-nu-arab", 1e-5, &scientific),
+            [
+                ("integer", s("١")),
+                ("exponentSeparator", s("اس")),
+                ("literal", s("\u{61c}")),
+                ("exponentMinusSign", s("-")),
+                ("exponentInteger", s("٥")),
+            ]
         );
     }
 
@@ -1059,6 +1290,35 @@ mod tests {
             fmt("en-US", 1234.5, &money("XPF", CurrencyDisplay::Code)),
             "XPF\u{a0}1,235"
         );
+    }
+
+    /// A region's currency takes its plain symbol there (`USD` in `en-US`);
+    /// a tag without a region writes what its language states, as Node 26
+    /// (ICU 78.3) does: `US$` in Chinese, `$` in Hindi.
+    #[test]
+    fn a_currency_symbol_is_the_regions_or_the_languages() {
+        let symbol = |tag: &str| {
+            let (lang, region) = language_and_region(tag);
+            currency_symbol("USD", CurrencyDisplay::Symbol, lang, region)
+        };
+        for (tag, expected) in [
+            ("en", "$"),
+            ("en-US", "$"),
+            ("en-GB", "US$"),
+            ("zh", "US$"),
+            ("zh-Hant", "US$"),
+            ("zh-TW", "US$"),
+            ("vi", "US$"),
+            ("sv", "US$"),
+            ("hi", "$"),
+            ("hi-IN", "$"),
+            ("ru", "$"),
+            ("ru-RU", "$"),
+            ("tr", "$"),
+            ("tr-TR", "$"),
+        ] {
+            assert_eq!(symbol(tag), expected, "{tag}");
+        }
     }
 
     #[test]

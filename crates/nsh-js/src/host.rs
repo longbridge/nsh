@@ -3184,6 +3184,103 @@ const report = (v) => text(String(v));
         assert_eq!(reported(&host), ["arabext", "arabext", "latn", "latn"]);
     }
 
+    /// A tag's numbering system (`-u-nu-`) is honored where CLDR has its
+    /// digits: `NumberFormat`, `DateTimeFormat` and `RelativeTimeFormat`
+    /// write them, report the tag with the system, and ignore one browsers
+    /// spell by rules. The values are Node 26's (ICU 78.3), on the Gregorian
+    /// calendar and in UTC.
+    #[test]
+    fn a_tags_numbering_system_is_honored() {
+        let host = host_with_languages(&["fa", "de", "ko", "vi"]);
+        host.eval_source(&format!(
+            r#"{REPORT}
+            const nf = (tag, options) => new Intl.NumberFormat(tag, options);
+            const date = new Date(Date.UTC(2026, 0, 5, 14, 3, 7));
+            const dt = (tag, options) => new Intl.DateTimeFormat(tag, {{ timeZone: "UTC", ...options }}).format(date);
+            const resolved = (f) => [f.resolvedOptions().locale, f.resolvedOptions().numberingSystem].join(" ");
+            // Persian with Latin digits: Latin separators, a space after the currency.
+            report(nf("fa-u-nu-latn").format(1234567.89));
+            report(nf("fa-u-nu-latn", {{ style: "percent" }}).format(0.5));
+            report(nf("fa-u-nu-latn", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report((1234567.89).toLocaleString("fa-u-nu-latn"));
+            // CLDR root's `arab` where a language has no symbols of its own, and the
+            // language's symbols with any other system's digits.
+            report(nf("en-US-u-nu-arab").format(1234567.89));
+            report(nf("en-US-u-nu-arab", {{ notation: "scientific" }}).format(12345));
+            report(nf("en-US-u-nu-arab", {{ style: "currency", currency: "USD" }}).format(1234.5));
+            report(nf("de-DE-u-nu-beng").format(1234567.89));
+            // A system browsers spell by rules is ignored, as `fa`'s keyword with
+            // several values is.
+            report(nf("en-US-u-nu-roman").format(1234567.89));
+            report(resolved(nf("en-US-u-nu-roman")));
+            report(resolved(nf("fa-u-nu-latn-arab")));
+            // Dates take the digits; names keep theirs.
+            report(dt("fa-u-nu-latn", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("fa-u-nu-arab", {{ year: "numeric", month: "numeric", day: "numeric" }}));
+            report(dt("en-US-u-nu-arab", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("ko-u-nu-fullwide", {{ year: "numeric", month: "long", day: "numeric" }}));
+            report(dt("vi-u-nu-fullwide", {{ day: "numeric", month: "long" }}));
+            report(dt("fa-u-nu-arab", {{ hour: "numeric", minute: "numeric", second: "numeric", fractionalSecondDigits: 3 }}));
+            report(date.toLocaleDateString("fa-u-nu-arab", {{ timeZone: "UTC" }}));
+            report(date.toLocaleTimeString("fa-u-nu-latn", {{ timeZone: "UTC" }}));
+            // The classes that honor the system report the tag with it.
+            report(resolved(nf("fa-u-nu-latn")));
+            report(resolved(nf("fa-IR-u-nu-arabext")));
+            report(resolved(new Intl.DateTimeFormat("fa-u-nu-latn")));
+            report(resolved(new Intl.RelativeTimeFormat("fa-u-nu-latn")));
+            report(new Intl.ListFormat("fa-u-nu-latn").resolvedOptions().locale);
+            report(new Intl.RelativeTimeFormat("fa-u-nu-latn").format(-3, "day"));
+            report(new Intl.RelativeTimeFormat("en-US-u-nu-arab").format(-3, "day"));
+            // The canonical tag keeps the keyword.
+            report(JSON.stringify(Intl.getCanonicalLocales("FA-u-nu-LATN")));
+            report(JSON.stringify(Intl.getCanonicalLocales("en-US-u-nu-roman")));
+            report(JSON.stringify(Intl.NumberFormat.supportedLocalesOf(["fa-u-nu-latn"])));
+            // A sign's mark is a literal of its own, as the currency's is.
+            report(JSON.stringify(nf("fa").formatToParts(-1234.5)));
+            report(JSON.stringify(nf("en-US-u-nu-arab", {{ style: "percent" }}).formatToParts(0.5)));
+            report(JSON.stringify(new Intl.DateTimeFormat("ko-u-nu-fullwide", {{ timeZone: "UTC", year: "numeric", month: "long", day: "numeric" }}).formatToParts(date)));
+            "#,
+        ))
+        .unwrap();
+        assert_eq!(
+            reported(&host),
+            [
+                "1,234,567.89",
+                "50%",
+                "\u{200e}$\u{a0}1,234.50",
+                "1,234,567.89",
+                "١٬٢٣٤٬٥٦٧٫٨٩",
+                "١٫٢٣٥اس٤",
+                "١٬٢٣٤٫٥٠\u{a0}$",
+                "১.২৩৪.৫৬৭,৮৯",
+                "1,234,567.89",
+                "en-US latn",
+                "fa arabext",
+                "2026/1/5",
+                "٢٠٢٦/١/٥",
+                "January ٥, ٢٠٢٦",
+                "２０２６년 1월 ５일",
+                "５ tháng 1",
+                "١٤:٠٣:٠٧٫٠٠٠",
+                "٢٠٢٦/١/٥",
+                "14:03:07",
+                "fa-u-nu-latn latn",
+                "fa-IR-u-nu-arabext arabext",
+                "fa-u-nu-latn latn",
+                "fa-u-nu-latn latn",
+                "fa",
+                "3 روز پیش",
+                "٣ days ago",
+                "[\"fa-u-nu-latn\"]",
+                "[\"en-US-u-nu-roman\"]",
+                "[\"fa-u-nu-latn\"]",
+                "[{\"type\":\"literal\",\"value\":\"\u{200e}\"},{\"type\":\"minusSign\",\"value\":\"−\"},{\"type\":\"integer\",\"value\":\"۱\"},{\"type\":\"group\",\"value\":\"٬\"},{\"type\":\"integer\",\"value\":\"۲۳۴\"},{\"type\":\"decimal\",\"value\":\"٫\"},{\"type\":\"fraction\",\"value\":\"۵\"}]",
+                "[{\"type\":\"integer\",\"value\":\"٥٠\"},{\"type\":\"percentSign\",\"value\":\"٪\"},{\"type\":\"literal\",\"value\":\"\u{61c}\"}]",
+                r#"[{"type":"year","value":"２０２６"},{"type":"literal","value":"년 "},{"type":"month","value":"1월"},{"type":"literal","value":" "},{"type":"day","value":"５"},{"type":"literal","value":"일"}]"#,
+            ]
+        );
+    }
+
     /// An invalid value, unit, style or numeric option throws, and
     /// `format` needs a `RelativeTimeFormat`.
     #[test]
