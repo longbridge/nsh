@@ -426,8 +426,16 @@ FPS columns show the locked display's rate, not what NSH can draw.
 Stocks is slower than before. On the MacBook Pro it drew all 120 frames a second at a p95 of 2.7–3.7 ms and 33–36%
 CPU; here it draws 36–38 of the display's 52, its main thread spends 8.0–8.7 ms a frame in ticks (2.5 ms of them
 replaying the canvases) and the GPU column reads 0%. The gallery's first page, which shows the same kind of live data,
-reads the same (31–33 frames a second, a p95 of 14.9–15.8 ms, 53–54% CPU). Whether the cause is 0.8.1 or the locked
-screen of this machine is not known yet; the numbers have to be read again on the MacBook Pro.
+reads the same (31–33 frames a second, a p95 of 14.9–15.8 ms, 53–54% CPU).
+
+Read again on the MacBook Pro (Apple M3, its 120 Hz display awake and unlocked, released 0.8.1 and the `v0.8.1`
+gallery), Stocks draws 116–119 of 120 frames a second at a p95 of 6.7–6.8 ms, 2% of the frames over one refresh, and
+67–71% CPU, the main thread spending 2.9 ms a frame in ticks; Canvas draws 111–119 at 3.8–5.0 ms and 12–17%,
+Animations 119 at 1.0–2.8 ms and 14–18%. The 36–38 frames on the Mac mini came from its locked screen. The same machine
+ran released 0.8.0 (whose gallery has the same Stocks page) in turns with 0.8.1, both reading 6.8–9.0 ms and 67–73% in
+the quieter rounds, so 0.8.1 did not make Stocks slower. The machine was busy with other work while it measured (a
+load of 10–16 on 8 cores, more than 100 in the last rounds), so these numbers are upper bounds; that Stocks takes about
+twice the time and CPU of the earlier MacBook Pro numbers is not explained by 0.8.1 and has to be read on an idle machine.
 
 ### Every page
 
